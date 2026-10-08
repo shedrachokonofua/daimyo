@@ -5,9 +5,7 @@ created: 2026-10-06
 updated: 2026-10-06
 ---
 
-# Agent Core v1 — Design
-
-> **Working name.** "Agent Core" / "the core" is a placeholder until a name is chosen. Renaming is mechanical: repo `agent-core`, crates `core-*`, server `core-server`, CLI `corectl`, sidecar `core-sidecar`, CRD group `core.shdr.ch`, NATS prefix `core.`, namespace `agent-core-system`.
+# Daimyo v1 — Design
 
 ## 1. Summary
 
@@ -28,11 +26,11 @@ v1 runs on Kubernetes with Kata pods, stores declarative configuration as CRDs, 
 7. Sandboxes as a service, owned by a run (Siege) or by an external principal (Colony, later).
 8. Event-native: every state change is a CloudEvent on JetStream; triggers start runs and workflows from events and webhooks.
 9. Every run archived and fingerprinted so results are reproducible and comparable.
-10. Interfaces: REST + SSE, A2A, MCP, and `corectl`.
+10. Interfaces: REST + SSE, A2A, MCP, and `daimyoctl`.
 
 ### v1 non-goals
 
-Listed with their target version in §23. Most important: no Substrate backend, no network isolation or egress allowlists built into the core, no long-lived sessions API, no product event bridge, no delegated OAuth or consent portal, no web console, no Slack.
+Listed with their target version in §23. Most important: no Substrate backend, no network isolation or egress allowlists built into Daimyo, no long-lived sessions API, no product event bridge, no delegated OAuth or consent portal, no web console, no Slack.
 
 ## 3. Context and constraints
 
@@ -52,44 +50,44 @@ Listed with their target version in §23. Most important: no Substrate backend, 
 
 | # | Decision | Rationale |
 |---|---|---|
-| D1 | Build our own core; adopt infrastructure underneath | No OSS control plane fits (RESEARCH-0002); building the agent layer unlocks product-tier features we need (§23) |
+| D1 | Build our own control plane; adopt infrastructure underneath | No OSS control plane fits (RESEARCH-0002); building the agent layer unlocks product-tier features we need (§23) |
 | D2 | Rust for the control plane | Operator preference; mature crates for every concern (§19) |
 | D3 | CRDs for configuration, PostgreSQL for runtime state, JetStream for events | etcd is wrong for high-churn runtime state; transactional invariants (budgets, leases) need SQL; events need replay. kagent v1 and Colony converged on the same split |
 | D4 | Kata pods are the only runtime backend in v1 | Proven on aether; Substrate is alpha and needs host components. The launcher keeps a backend trait so Substrate can be added later without changing agents |
-| D5 | No network isolation built into the core in v1 | Not needed for v1 tenants; credential safety comes from D6, not from egress control. Run namespaces still inherit aether's `sandbox` tier policy (§18) |
+| D5 | No network isolation built into Daimyo in v1 | Not needed for v1 tenants; credential safety comes from D6, not from egress control. Run namespaces still inherit aether's `sandbox` tier policy (§18) |
 | D6 | Per-run credentials live only in a localhost sidecar | A hijacked agent can call anywhere but has nothing to send. No TLS interception or CA distribution needed |
 | D7 | The agent contract is A2A 0.3.0 over HTTP (JSON-RPC binding) | Widest support today: Strands, Agno, LiteLLM default. Pinned per contract version |
 | D8 | Agents run their loop inside their own pod; external loops use the Sandbox service | Colony keeps its in-process loop and uses sandboxes; Marrow and Siege run inside their pods |
 | D9 | Workflows ship in v1 with the full step set | Cross-agent pipelines and human approvals are core to every tenant |
 | D10 | CEL for all expressions (filters, conditions, input mapping) | Same language Kubernetes uses; safe, non-Turing-complete, mature Rust implementation |
 | D11 | Cedar for authorization | Shared with Palisade; official Rust crate |
-| D12 | The core is an OIDC issuer for run identities, one issuer per org | Lets any OIDC-trusting system (OpenBao, clouds, other services) federate on runs without stored credentials |
+| D12 | Daimyo is an OIDC issuer for run identities, one issuer per org | Lets any OIDC-trusting system (OpenBao, clouds, other services) federate on runs without stored credentials |
 | D13 | CloudEvents 1.0 is the only event envelope | Same shape on JetStream, SSE, and webhooks |
 | D14 | Runs execute at most once; retries belong to workflow steps | Re-running an agent spends money twice and can duplicate side effects |
-| D15 | Core runs on the aether host, not in a vcluster | It serves several orgs; it needs pod and exec rights in run namespaces |
-| D16 | Dedicated NATS cluster for the core, one NATS account per org | Hard subject isolation between orgs; product NATS bridging is v2 |
+| D15 | Daimyo runs on the aether host, not in a vcluster | It serves several orgs; it needs pod and exec rights in run namespaces |
+| D16 | Dedicated NATS cluster for Daimyo, one NATS account per org | Hard subject isolation between orgs; product NATS bridging is v2 |
 | D17 | Singleton loops (controllers, timers, outbox) are gated by PostgreSQL advisory locks | One coordination mechanism; no extra leader-election dependency |
 | D18 | Sessions are modelled in the schema in v1 but have no API or lifecycle code | v2 adds features, not migrations |
-| D19 | Operator surfaces in v1 are `corectl`, MCP, and Grafana | A console is v2 |
+| D19 | Operator surfaces in v1 are `daimyoctl`, MCP, and Grafana | A console is v2 |
 
 ## 5. Architecture
 
 ```mermaid
 flowchart TB
   subgraph Callers
-    H[Humans: corectl, MCP clients]
+    H[Humans: daimyoctl, MCP clients]
     M[Machines: Kestra, CI, Foundry, ivy]
     W[Webhooks: GitLab, product CI]
   end
-  subgraph CS[agent-core-system namespace]
-    API[core-server: api role<br/>REST+SSE, A2A, MCP, webhooks, OIDC discovery]
-    ENG[core-server: engine role<br/>runs, workflows, human tasks, timers, outbox, triggers]
-    CTL[core-server: controller role<br/>CRDs to revisions]
+  subgraph CS[daimyo-system namespace]
+    API[daimyo-server: api role<br/>REST+SSE, A2A, MCP, webhooks, OIDC discovery]
+    ENG[daimyo-server: engine role<br/>runs, workflows, human tasks, timers, outbox, triggers]
+    CTL[daimyo-server: controller role<br/>CRDs to revisions]
     PG[(PostgreSQL, CNPG)]
     NATS[(NATS JetStream<br/>account per org)]
   end
   subgraph RUNS["&lt;org&gt;-runs namespaces (tier sandbox, kata)"]
-    RP[Run pod: core-sidecar + agent]
+    RP[Run pod: daimyo-sidecar + agent]
     SP[Sandbox pods]
   end
   S3[(S3: archive, artifacts, audit export)]
@@ -102,15 +100,15 @@ flowchart TB
   NATS --> ENG
   ENG -->|create, exec, delete| RP
   ENG -->|create, exec, delete| SP
-  RP -->|sidecar: model, git, http, core API| EXT
-  RP -->|sidecar: core API with run JWT| API
+  RP -->|sidecar: model, git, http, Daimyo API| EXT
+  RP -->|sidecar: Daimyo API with run JWT| API
   ENG --> S3
   ENG --> EXT
 ```
 
 ### Components
 
-`core-server` is one binary; each replica runs the `api` role and competes for the singleton loops of the `engine` and `controller` roles (D17). Modules communicate through traits and the database, so roles can be split into separate deployments later without code changes.
+`daimyo-server` is one binary; each replica runs the `api` role and competes for the singleton loops of the `engine` and `controller` roles (D17). Modules communicate through traits and the database, so roles can be split into separate deployments later without code changes.
 
 | Module | Responsibility |
 |---|---|
@@ -125,11 +123,11 @@ flowchart TB
 | **Sandbox service** | Creates, executes in, transfers files to, and deletes sandbox pods (§10). |
 | **Identity** | Validates inbound tokens, issues run tokens, serves per-org OIDC discovery and JWKS (§7). |
 | **Archive** | Writes each run's record to S3 and indexes it (§15). |
-| **core-sidecar** | Separate binary injected into every run pod; holds the run's grants and proxies to them (§9.2). |
+| **daimyo-sidecar** | Separate binary injected into every run pod; holds the run's grants and proxies to them (§9.2). |
 
 ## 6. Tenancy and resource model
 
-### 6.1 Configuration: CRDs (`core.shdr.ch/v1alpha1`)
+### 6.1 Configuration: CRDs (`daimyo.shdr.ch/v1alpha1`)
 
 Org configuration lives in host namespace `org-<org>`, applied by each org's own repositories through the GitLab Agent with `ci_access` scoped to that namespace. `Org` is cluster-scoped and applied by the platform operator.
 
@@ -146,22 +144,22 @@ Org configuration lives in host namespace `org-<org>`, applied by each org's own
 Example `Org`:
 
 ```yaml
-apiVersion: core.shdr.ch/v1alpha1
+apiVersion: daimyo.shdr.ch/v1alpha1
 kind: Org
 metadata: { name: seven30 }
 spec:
   issuers:
     - issuer: https://auth.shdr.ch/realms/seven30
-      audiences: [agent-core]
+      audiences: [daimyo]
       principal: { claim: preferred_username, prefix: "user:" }
       groups: { claim: groups }
     - issuer: https://gitlab.home.shdr.ch
-      audiences: [agent-core]
+      audiences: [daimyo]
       principal: { claim: project_path, prefix: "ci:" }
   namespaces: { config: org-seven30, runs: seven30-runs }
   quotas: { concurrentRuns: 10, concurrentSandboxes: 10 }
   budget: { monthlyUsd: 500 }
-  storage: { bucket: agent-core-seven30 }
+  storage: { bucket: daimyo-seven30 }
   secrets: { openbaoPath: orgs/seven30 }
   webhooks:
     - name: gitlab
@@ -173,7 +171,7 @@ spec:
 Example `Agent`:
 
 ```yaml
-apiVersion: core.shdr.ch/v1alpha1
+apiVersion: daimyo.shdr.ch/v1alpha1
 kind: Agent
 metadata: { name: marrow, namespace: org-seven30 }
 spec:
@@ -200,7 +198,7 @@ spec:
   sandboxes: []
   calls: []
   triggers:
-    - subject: core.seven30.ext.gitlab
+    - subject: daimyo.seven30.ext.gitlab
       filter: 'event.data.object_kind == "push" && event.data.project.path_with_namespace == "seven30/plan-artifacts"'
       operation: revise
       input: '{"commit": event.data.after}'
@@ -240,19 +238,19 @@ Migrations are forward-only (`sqlx migrate`). API request handlers run queries u
 
 ### 7.1 Inbound authentication
 
-Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `agent-core`, and `exp`/`nbf` hold. Principals:
+Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. Principals:
 
 | Principal type | Source | Example |
 |---|---|---|
 | `User` | Human OIDC login (Keycloak) | `user:shdrch` |
 | `Service` | Machine OIDC: GitLab CI ID token, Kubernetes projected service-account token, OAuth client credentials | `ci:seven30/marrow`, `svc:kestra` |
-| `Run` | A run token issued by the core (§7.2), presented through the sidecar | `run:seven30/marrow/marrow/01J…` |
+| `Run` | A run token issued by Daimyo (§7.2), presented through the sidecar | `run:seven30/marrow/marrow/01J…` |
 
 There are no API keys.
 
-### 7.2 Run identity: the core as an OIDC issuer
+### 7.2 Run identity: Daimyo as an OIDC issuer
 
-Each org has an issuer `https://agent-core.home.shdr.ch/orgs/<org>` with discovery at `/.well-known/openid-configuration` and keys at `/jwks.json`. Signing keys live in OpenBao Transit (`transit/keys/agent-core-<org>`, ES256), rotate every 30 days, and old keys stay in JWKS for 7 days after rotation.
+Each org has an issuer `https://daimyo.home.shdr.ch/orgs/<org>` with discovery at `/.well-known/openid-configuration` and keys at `/jwks.json`. Signing keys live in OpenBao Transit (`transit/keys/daimyo-<org>`, ES256), rotate every 30 days, and old keys stay in JWKS for 7 days after rotation.
 
 Run token claims:
 
@@ -260,16 +258,16 @@ Run token claims:
 |---|---|
 | `iss` | org issuer URL |
 | `sub` | `run:<org>/<project>/<agent>/<run_id>` |
-| `aud` | one destination per token (`agent-core` for core API calls) |
+| `aud` | one destination per token (`daimyo` for Daimyo API calls) |
 | `exp` | run deadline + 5 minutes |
 | `org`, `project`, `agent`, `revision`, `operation`, `trigger` | run context |
 | `act` | delegation chain (§7.3) |
 
-v1 uses run tokens for core API calls made by agents (through the sidecar) and in audit records. Federation of external systems on run tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
+v1 uses run tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. Federation of external systems on run tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
 
 ### 7.3 Delegation
 
-When a run creates another run or a sandbox through the core API, the new resource records the calling principal, and the new run's token carries `act: {sub: <caller sub>, act: <caller's act>}` (RFC 8693 actor claim). Cedar policies can reason about the chain; audit records keep it.
+When a run creates another run or a sandbox through the Daimyo API, the new resource records the calling principal, and the new run's token carries `act: {sub: <caller sub>, act: <caller's act>}` (RFC 8693 actor claim). Cedar policies can reason about the chain; audit records keep it.
 
 ### 7.4 Authorization: Cedar
 
@@ -345,9 +343,9 @@ Rejections return RFC 9457 problems (§16) and are audited; no run row is create
 1. Broker mints grants (§9) and writes them to a per-run Kubernetes Secret `run-<id>-grants` in `<org>-runs`.
 2. Launcher creates the run pod:
    - `runtimeClassName: kata`, `restartPolicy: Never`, `automountServiceAccountToken: false`, `activeDeadlineSeconds` = deadline + 300.
-   - Native sidecar `core-sidecar` (init container with `restartPolicy: Always`) mounting the grants Secret; the agent container does not mount it.
+   - Native sidecar `daimyo-sidecar` (init container with `restartPolicy: Always`) mounting the grants Secret; the agent container does not mount it.
    - Agent container: revision image by digest, non-secret environment (§13.3), `/workspace` emptyDir sized by `resources.workspace`, `/run/config/bundle.json` from a per-revision ConfigMap, restricted security context, no privilege escalation.
-   - Labels `core.shdr.ch/org`, `/project`, `/agent`, `/run`; no owner reference, so runs survive core restarts.
+   - Labels `daimyo.shdr.ch/org`, `/project`, `/agent`, `/run`; no owner reference, so runs survive Daimyo restarts.
 3. Wait for sidecar and agent readiness (`/readyz`) with a 120-second start timeout; failure → `failed` with reason `start`.
 4. Open the A2A stream (`message/stream`) with the run input (§13.2); state → `running`.
 
@@ -375,7 +373,7 @@ The engine relays each A2A event into `run_events` and the outbox. On the termin
 | `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = run deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, run}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
 | `git` | The org's GitLab bot token from OpenBao `orgs/<org>/gitlab` | Reverse proxy `http://localhost:15002/` → GitLab over HTTPS, adding the token; **only paths under the granted repository** (`/<repo>.git/…`) are forwarded; `access: read` additionally rejects `git-receive-pack` |
 | `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
-| core API (implicit) | The run token with `aud: agent-core` | Reverse proxy `http://localhost:15003/` → core API, adding `Authorization: Bearer <run token>` |
+| Daimyo API (implicit) | The run token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <run token>` |
 
 Example `http` grant (Siege filing issues):
 
@@ -390,7 +388,7 @@ Example `http` grant (Siege filing issues):
 
 ### 9.2 Sidecar
 
-`core-sidecar` is a small Rust binary (hyper) that reads `/grants/grants.json` from its Secret mount, binds only to `127.0.0.1`, rejects requests outside each grant's allowed paths with `403`, never logs header values, and emits one OTel span per proxied request with status, bytes, and latency. It exits when the agent container exits.
+`daimyo-sidecar` is a small Rust binary (hyper) that reads `/grants/grants.json` from its Secret mount, binds only to `127.0.0.1`, rejects requests outside each grant's allowed paths with `403`, never logs header values, and emits one OTel span per proxied request with status, bytes, and latency. It exits when the agent container exits.
 
 The agent container never has the grants Secret mounted, never receives credentials in its environment, and reaches upstreams only through these localhost URLs. A compromise of the guest kernel or a container escape inside the Kata VM could read the sidecar's mount; that threat is accepted in v1 (§22).
 
@@ -454,7 +452,7 @@ CEL scope: `input`, `steps.<id>.output`, `steps.<id>.state`, `item` and `index` 
 ### 11.2 Example: attack staging after a deploy
 
 ```yaml
-apiVersion: core.shdr.ch/v1alpha1
+apiVersion: daimyo.shdr.ch/v1alpha1
 kind: Workflow
 metadata: { name: staging-attack, namespace: org-seven30 }
 spec:
@@ -462,7 +460,7 @@ spec:
   input:
     schema: { type: object, required: [product, stagingUrl, sha], properties: { product: {type: string}, stagingUrl: {type: string}, sha: {type: string} } }
   triggers:
-    - subject: core.seven30.ext.ci
+    - subject: daimyo.seven30.ext.ci
       filter: 'event.data.status == "smoke_passed"'
       input: '{"product": event.data.product, "stagingUrl": event.data.url, "sha": event.data.sha}'
   timeout: 6h
@@ -495,7 +493,7 @@ The workflow engine advances a workflow run only inside PostgreSQL transactions:
 
 ### 11.4 Human tasks
 
-Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assignee=me`, `POST /v1/human-tasks/{id}:resolve`), `corectl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `humantask::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
+Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assignee=me`, `POST /v1/human-tasks/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `humantask::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
 
 ## 12. Triggers and events
 
@@ -503,14 +501,14 @@ Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assign
 
 | `type` | Emitted when |
 |---|---|
-| `core.run.state.v1` | A run changes state |
-| `core.run.event.v1` | An agent emits a progress event (§13.4) |
-| `core.run.artifact.v1` | An artifact is stored |
-| `core.workflow.run.v1` | A workflow run changes state |
-| `core.workflow.step.v1` | A workflow step changes state |
-| `core.humantask.v1` | A human task is created, resolved, or expires |
-| `core.sandbox.v1` | A sandbox changes state |
-| `core.audit.v1` | An audit record is written |
+| `daimyo.run.state.v1` | A run changes state |
+| `daimyo.run.event.v1` | An agent emits a progress event (§13.4) |
+| `daimyo.run.artifact.v1` | An artifact is stored |
+| `daimyo.workflow.run.v1` | A workflow run changes state |
+| `daimyo.workflow.step.v1` | A workflow step changes state |
+| `daimyo.humantask.v1` | A human task is created, resolved, or expires |
+| `daimyo.sandbox.v1` | A sandbox changes state |
+| `daimyo.audit.v1` | An audit record is written |
 
 `source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/runs/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence.
 
@@ -518,11 +516,11 @@ Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assign
 
 | Subject | Stream | Retention |
 |---|---|---|
-| `core.<org>.runs.<project>.<agent>.<run>.state` | `RUNS` | 30 days |
-| `core.<org>.runs.<project>.<agent>.<run>.event` | `RUNS` | 30 days |
-| `core.<org>.workflows.<project>.<workflow>.<run>.>` | `WORKFLOWS` | 30 days |
-| `core.<org>.humantasks.>` | `WORKFLOWS` | 30 days |
-| `core.<org>.ext.<name>` | `TRIGGERS` (work queue) | until acknowledged, max 7 days |
+| `daimyo.<org>.runs.<project>.<agent>.<run>.state` | `RUNS` | 30 days |
+| `daimyo.<org>.runs.<project>.<agent>.<run>.event` | `RUNS` | 30 days |
+| `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` | `WORKFLOWS` | 30 days |
+| `daimyo.<org>.humantasks.>` | `WORKFLOWS` | 30 days |
+| `daimyo.<org>.ext.<name>` | `TRIGGERS` (work queue) | until acknowledged, max 7 days |
 
 The outbox publisher sets `Nats-Msg-Id` to the event ID so JetStream deduplicates republishes after a crash.
 
@@ -532,7 +530,7 @@ One durable pull consumer per org on `TRIGGERS` and on run and workflow state su
 
 ### 12.4 Webhooks
 
-`POST /v1/orgs/{org}/webhooks/{name}` accepts external events. Each webhook is declared in the `Org` spec with a verification method (`gitlabToken` header or HMAC-SHA256 signature over the body with a secret in OpenBao). A verified body is published as a CloudEvent to `core.<org>.ext.<name>`. Product CI and GitLab use this in v1.
+`POST /v1/orgs/{org}/webhooks/{name}` accepts external events. Each webhook is declared in the `Org` spec with a verification method (`gitlabToken` header or HMAC-SHA256 signature over the body with a secret in OpenBao). A verified body is published as a CloudEvent to `daimyo.<org>.ext.<name>`. Product CI and GitLab use this in v1.
 
 ### 12.5 SSE
 
@@ -551,7 +549,7 @@ One durable pull consumer per org on `TRIGGERS` and on run and workflow state su
 
 ### 13.2 Input
 
-The core sends one `message/stream` per run. The message has a single data part:
+Daimyo sends one `message/stream` per run. The message has a single data part:
 
 ```json
 {
@@ -573,13 +571,13 @@ No variable contains a secret.
 
 | Variable | Value |
 |---|---|
-| `CORE_RUN_ID` | Run ID |
-| `CORE_MODEL_BASE_URL` | `http://127.0.0.1:15001/v1` (OpenAI-compatible) |
-| `CORE_GIT_BASE_URL` | `http://127.0.0.1:15002` |
-| `CORE_API_URL` | `http://127.0.0.1:15003` |
-| `CORE_HTTP_<GRANT>_URL` | `http://127.0.0.1:15004/<grant>` per `http` grant |
-| `CORE_WORKSPACE` | `/workspace` |
-| `CORE_CONFIG` | `/run/config/bundle.json` |
+| `DAIMYO_RUN_ID` | Run ID |
+| `DAIMYO_MODEL_BASE_URL` | `http://127.0.0.1:15001/v1` (OpenAI-compatible) |
+| `DAIMYO_GIT_BASE_URL` | `http://127.0.0.1:15002` |
+| `DAIMYO_API_URL` | `http://127.0.0.1:15003` |
+| `DAIMYO_HTTP_<GRANT>_URL` | `http://127.0.0.1:15004/<grant>` per `http` grant |
+| `DAIMYO_WORKSPACE` | `/workspace` |
+| `DAIMYO_CONFIG` | `/run/config/bundle.json` |
 | `TRACEPARENT` | W3C trace context of the run's root span |
 
 ### 13.4 Output
@@ -599,11 +597,11 @@ Progress is sent as A2A `status-update` events whose data part is one event of t
 
 The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. A2A task state `failed` maps to run `failed` with reason `agent_error`.
 
-Artifacts larger than 256 KiB are uploaded with `PUT $CORE_API_URL/v1/runs/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event. stdout and stderr are captured for debugging only and are never parsed as events.
+Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/runs/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event. stdout and stderr are captured for debugging only and are never parsed as events.
 
 ### 13.5 Cancellation and deadline
 
-The agent must stop work and emit a terminal event within 60 seconds of `tasks/cancel`. It receives its deadline in `run.deadline` and should finish before it; the core enforces the deadline regardless (§8.5).
+The agent must stop work and emit a terminal event within 60 seconds of `tasks/cancel`. It receives its deadline in `run.deadline` and should finish before it; Daimyo enforces the deadline regardless (§8.5).
 
 ### 13.6 Operation kinds
 
@@ -613,9 +611,9 @@ The contract is identical for **agent** operations (an LLM loop) and **job** ope
 
 | Deliverable | v1 content |
 |---|---|
-| `sdk/python/core-agent` | A2A 0.3.0 server on `a2a-sdk`; event emitter; Strands hook provider mapping model, tool, and result events to the vocabulary; config bundle loader; sandbox, artifact, and agent-call clients for `CORE_API_URL`; job mode |
-| `sdk/typescript/core-agent` | The same contract for TypeScript agents, plus adapters for pi/omp and for JSON-event CLIs (Codex `exec --json`, Claude Code `--output-format stream-json`) |
-| `corectl conformance <image>` | Runs the image locally with a fake core and sidecar; checks readiness, card/operation match, `message/stream` with a schema-valid result, `tasks/cancel` within 60 s, `tasks/resubscribe`, `/status`, and that no environment variable or mounted file in the agent container matches any granted secret |
+| `sdk/python/daimyo-agent-sdk` | A2A 0.3.0 server on `a2a-sdk`; event emitter; Strands hook provider mapping model, tool, and result events to the vocabulary; config bundle loader; sandbox, artifact, and agent-call clients for `DAIMYO_API_URL`; job mode |
+| `sdk/typescript/daimyo-agent-sdk` | The same contract for TypeScript agents, plus adapters for pi/omp and for JSON-event CLIs (Codex `exec --json`, Claude Code `--output-format stream-json`) |
+| `daimyoctl conformance <image>` | Runs the image locally with a fake Daimyo and sidecar; checks readiness, card/operation match, `message/stream` with a schema-valid result, `tasks/cancel` within 60 s, `tasks/resubscribe`, `/status`, and that no environment variable or mounted file in the agent container matches any granted secret |
 
 Each agent repository runs conformance in CI and records the outcome with `POST /v1/orgs/{org}/attestations` (body: image digest, contract version, result, conformance kit version), authenticated as the CI principal. From M5, the controller marks a revision `Ready` only if its image digest has a passing attestation for its contract version.
 
@@ -652,9 +650,9 @@ Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated 
 
 Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `run_create`, `run_get`, `run_cancel`, `run_events_tail`, `workflow_start`, `workflow_run_get`, `humantasks_list`, `humantask_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 
-### 14.4 `corectl`
+### 14.4 `daimyoctl`
 
-`corectl login` (OIDC device flow against the org issuer), `corectl agents ls|get`, `corectl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `corectl runs ls|get|events|cancel`, `corectl workflows start|get|events|cancel`, `corectl tasks ls|resolve`, `corectl sandbox create|exec|cp|rm`, `corectl conformance <image>`.
+`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl runs ls|get|events|cancel`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl tasks ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.
 
 ## 15. Observability, audit, archive, quality loop
 
@@ -675,12 +673,12 @@ Every mutation and admission decision appends an `audit` row: timestamp, org, pr
 ### 15.4 Telemetry
 
 - Traces: OpenTelemetry OTLP to aether's collector. Root span per run; `traceparent` passed in the A2A request and `TRACEPARENT`; sidecar spans per proxied call.
-- Metrics (Prometheus, prefix `core_`): `runs_total{org,project,agent,state,reason}`, `run_duration_seconds`, `admission_rejections_total{limit}`, `active_runs`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `humantasks_open`.
+- Metrics (Prometheus, prefix `daimyo_`): `runs_total{org,project,agent,state,reason}`, `run_duration_seconds`, `admission_rejections_total{limit}`, `active_runs`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `humantasks_open`.
 - Logs: JSON with `org`, `project`, `agent`, `run_id`, `trace_id`.
 
 ## 16. Errors
 
-API errors are RFC 9457 `application/problem+json` with `type` URIs under `https://agent-core.home.shdr.ch/errors/`:
+API errors are RFC 9457 `application/problem+json` with `type` URIs under `https://daimyo.home.shdr.ch/errors/`:
 
 | `type` | HTTP | Extra fields |
 |---|---|---|
@@ -717,17 +715,17 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 
 | Namespace | Tier | Contents |
 |---|---|---|
-| `agent-core-system` | `platform` | `core-server` (2 replicas), CNPG cluster `agent-core-pg` (2 instances), NATS (3 replicas, JetStream), Helm-managed |
+| `daimyo-system` | `platform` | `daimyo-server` (2 replicas), CNPG cluster `daimyo-pg` (2 instances), NATS (3 replicas, JetStream), Helm-managed |
 | `org-<org>` | `guest` | The org's CRDs, schema ConfigMaps; written by the org's repos via GitLab Agent `ci_access` |
 | `<org>-runs` | `sandbox` | Run pods and sandbox pods (Kata), grants Secrets |
 
-Run namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The tier's egress declarations for each `<org>-runs` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). The core builds no egress feature of its own in v1 (D5).
+Run namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The tier's egress declarations for each `<org>-runs` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). Daimyo builds no egress feature of its own in v1 (D5).
 
-API exposure: cluster DNS `core-api.agent-core-system.svc` for in-cluster callers on the host; `https://agent-core.home.shdr.ch` through the LAN Caddy for vcluster callers (added to the vcluster SNI allowlist) and humans.
+API exposure: cluster DNS `daimyo-api.daimyo-system.svc` for in-cluster callers on the host; `https://daimyo.home.shdr.ch` through the LAN Caddy for vcluster callers (added to the vcluster SNI allowlist) and humans.
 
-### 18.2 RBAC for `core-server`
+### 18.2 RBAC for `daimyo-server`
 
-- Read/watch the core CRDs in `org-*` namespaces; patch their status.
+- Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status.
 - In `*-runs` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create, `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
 - No cluster-admin; no access to other namespaces.
 
@@ -735,55 +733,55 @@ API exposure: cluster DNS `core-api.agent-core-system.svc` for in-cluster caller
 
 | Dependency | Change |
 |---|---|
-| Namespaces | Contracts for `agent-core-system`, `org-seven30`, `org-attaining`, `org-personal`, `seven30-runs`, `attaining-runs`, `personal-runs` |
+| Namespaces | Contracts for `daimyo-system`, `org-seven30`, `org-attaining`, `org-personal`, `seven30-runs`, `attaining-runs`, `personal-runs` |
 | GitLab Agent | `ci_access` grants from each org's agent repos to its `org-<org>` namespace |
-| OpenBao | Kubernetes auth role for `core-server`; KV `orgs/<org>/…`; Transit keys `agent-core-<org>` |
-| Keycloak | Client `agent-core` (public, device flow) in each org realm; audience mapper `agent-core` |
+| OpenBao | Kubernetes auth role for `daimyo-server`; KV `orgs/<org>/…`; Transit keys `daimyo-<org>` |
+| Keycloak | Client `daimyo` (public, device flow) in each org realm; audience mapper `daimyo` |
 | GitLab | Trust of GitLab CI ID tokens via `Org.spec.issuers`; one bot account per org with minimal memberships |
 | LiteLLM | An admin key for the broker scoped to key management |
-| S3 | Buckets `agent-core-<org>` with lifecycle rules per §17 |
-| Caddy / vcluster | Route `agent-core.home.shdr.ch`; add it to `seven30-egress-external` SNI allowlist |
+| S3 | Buckets `daimyo-<org>` with lifecycle rules per §17 |
+| Caddy / vcluster | Route `daimyo.home.shdr.ch`; add it to `seven30-egress-external` SNI allowlist |
 | OTel / Grafana | OTLP endpoint; dashboards for §15.4 metrics |
 
 ### 18.4 High availability and upgrades
 
-- Two `core-server` replicas; API traffic on both; singleton loops gated by PostgreSQL advisory locks (D17); runs survive replica loss via leases (§8.5).
+- Two `daimyo-server` replicas; API traffic on both; singleton loops gated by PostgreSQL advisory locks (D17); runs survive replica loss via leases (§8.5).
 - PostgreSQL via CNPG with continuous backup to S3; NATS JetStream with 3 replicas per stream.
 - Rolling upgrades: migrations run before the new version serves; the previous version must tolerate the new schema (expand-then-contract migrations).
 - CRD API `v1alpha1` in v1; conversion webhooks are introduced only when `v1beta1` exists.
-- The core supports contract versions N and N−1.
+- Daimyo supports contract versions N and N−1.
 
 ## 19. Repository layout
 
-Cargo workspace plus SDKs, in repository `agent-core`:
+Cargo workspace plus SDKs, in repository `daimyo`:
 
 ```
-agent-core/
+daimyo/
   Cargo.toml
   crates/
-    core-types/        shared domain types, IDs, CRD structs (kube derive)
-    core-store/        sqlx queries, migrations, RLS session setup
-    core-identity/     inbound JWT validation, run-token issuer, JWKS, discovery
-    core-authz/        Cedar entities, baseline policies, evaluation
-    core-expr/         CEL evaluation helpers
-    core-config/       CRD controller, revision compiler, endpoint resolution
-    core-engine/       run state machine, admission, leases, adoption, timers, outbox
-    core-workflow/     workflow and human-task engine
-    core-launcher/     backend trait, KataPodBackend
-    core-broker/       grants: LiteLLM, GitLab, OpenBao, Secret delivery, revocation
-    core-sandbox/      sandbox service over pods/exec
-    core-events/       CloudEvents, JetStream publisher and consumers, SSE
-    core-a2a/          A2A 0.3.0 types, client, server facade
-    core-api/          axum routes: REST, SSE, A2A, MCP, webhooks
-    core-archive/      run archive and audit export
+    daimyo-types/        shared domain types, IDs, CRD structs (kube derive)
+    daimyo-store/        sqlx queries, migrations, RLS session setup
+    daimyo-identity/     inbound JWT validation, run-token issuer, JWKS, discovery
+    daimyo-authz/        Cedar entities, baseline policies, evaluation
+    daimyo-expr/         CEL evaluation helpers
+    daimyo-config/       CRD controller, revision compiler, endpoint resolution
+    daimyo-engine/       run state machine, admission, leases, adoption, timers, outbox
+    daimyo-workflow/     workflow and human-task engine
+    daimyo-launcher/     backend trait, KataPodBackend
+    daimyo-broker/       grants: LiteLLM, GitLab, OpenBao, Secret delivery, revocation
+    daimyo-sandbox/      sandbox service over pods/exec
+    daimyo-events/       CloudEvents, JetStream publisher and consumers, SSE
+    daimyo-a2a/          A2A 0.3.0 types, client, server facade
+    daimyo-api/          axum routes: REST, SSE, A2A, MCP, webhooks
+    daimyo-archive/      run archive and audit export
   bins/
-    core-server/       composes api, engine, controller roles
-    core-sidecar/      localhost credential proxy
-    corectl/           CLI, including conformance
+    daimyo-server/       composes api, engine, controller roles
+    daimyo-sidecar/      localhost credential proxy
+    daimyoctl/           CLI, including conformance
   sdk/
-    python/core-agent/
-    typescript/core-agent/
-  deploy/helm/agent-core/
+    python/daimyo-agent-sdk/
+    typescript/daimyo-agent-sdk/
+  deploy/helm/daimyo/
   examples/echo-agent/      Python reference agent
   docs/
 ```
@@ -797,7 +795,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | Unit | Property-based tests (`proptest`) for the run and workflow state machines: only legal transitions; every terminal state schedules revocation and deletion; replay of any prefix of committed transitions reaches the same state. CEL and Cedar policy tests. Schema validation tests. |
 | Integration | Real PostgreSQL (testcontainers) and an embedded NATS server with a `FakeBackend` launcher running the echo agent in-process: admission, idempotency, quotas, budgets, streaming, outbox, triggers, workflows, human tasks. |
 | Recovery | Kill the engine mid-run (adoption and resubscribe); delete the agent pod (`lost`); deadline (`timed_out`); restart during outbox publication (no duplicate events); duplicate trigger delivery (one run). |
-| Contract | `corectl conformance` against the Python and TypeScript echo agents in CI. |
+| Contract | `daimyoctl conformance` against the Python and TypeScript echo agents in CI. |
 | End-to-end | kind cluster in CI with the RuntimeClass mapped to runc; full Marrow-shaped run and a sandbox exec. |
 | Staging | aether staging with real Kata: a Marrow run, a Siege run with a `browser` sandbox, the `staging-attack` workflow with a human task. |
 | Security | Cross-org reads fail at Cedar and at RLS independently; agent container environment and filesystem contain no granted secret; tokens with a wrong `aud` or untrusted `iss` are rejected; sidecar rejects paths outside a grant. |
@@ -806,13 +804,13 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 
 | Milestone | Delivers | Acceptance |
 |---|---|---|
-| **M1 — Run spine** | store, identity (inbound + run tokens), authz baseline, config controller with `Org`/`Project`/`Agent`, KataPodBackend, sidecar with `model` grant, REST runs + SSE, outbox + JetStream, echo agent, Python SDK | `corectl run seven30/marrow/echo.say` completes on aether in a Kata pod; the agent container holds no secret; killing `core-server` mid-run ends in `succeeded` after adoption |
+| **M1 — Run spine** | store, identity (inbound + run tokens), authz baseline, config controller with `Org`/`Project`/`Agent`, KataPodBackend, sidecar with `model` grant, REST runs + SSE, outbox + JetStream, echo agent, Python SDK | `daimyoctl run seven30/marrow/echo.say` completes on aether in a Kata pod; the agent container holds no secret; killing `daimyo-server` mid-run ends in `succeeded` after adoption |
 | **M2 — Broker and archive** | `git` and `http` grants, revocation sweep, ledger and budgets, quotas, run archive, audit chain, metrics and traces | Marrow `shape` opens an MR in `plan-artifacts` through the git grant; spend is recorded; a budget overrun is rejected at admission |
 | **M3 — Sandboxes and Siege** | sandbox service, `shell` and `browser` classes, run-owned sandboxes, `calls` delegation | Siege `attack` creates a `browser` sandbox, runs a Playwright reproduction against a staging URL, and returns schema-valid findings |
 | **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
-| **M5 — Interfaces and quality** | A2A facade, MCP, full `corectl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
+| **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 
-**v1 is done** when M1–M5 acceptance passes on aether and Marrow and Siege run in production on the core.
+**v1 is done** when M1–M5 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
 
 ## 22. Risks and verification items
 
@@ -824,7 +822,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | A2A 0.3.0 support in the Strands/`a2a-sdk` versions we pin | M1 | The Python SDK implements the 0.3.0 JSON-RPC surface directly |
 | `pods/exec` stdin streaming for archive upload at multi-hundred-MB sizes | M3 | Upload through an object-store presigned URL fetched inside the sandbox |
 | LiteLLM key spend reporting latency at run end | M2 | Reconcile spend in the 5-minute sweep and mark ledger rows provisional |
-| vcluster callers reaching `agent-core.home.shdr.ch` via the SNI allowlist | M1 | vcluster host-service replication |
+| vcluster callers reaching `daimyo.home.shdr.ch` via the SNI allowlist | M1 | vcluster host-service replication |
 
 ## 23. Later versions
 
@@ -834,7 +832,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | v2 — product tier | Sessions API and lifecycle (idle TTL, max lifetime, busy-aware suspension); per-customer scoping; interactive streaming to product frontends (AG-UI); product event bridge from product NATS via leafnodes; delegated OAuth with a consent flow; Slack human-task interface; web console |
 | v2 — runtime | Substrate backend (gVisor and microVM classes, snapshots, egress gateway with credential injection, egress allowlists); Colony sandbox engine on the Sandbox API |
 | v2 — quality | Online evaluation of live runs, statistically tested A/B experiments, prompt and tool-description recommendations from archived traces |
-| Open source | Rename, license, public repository, generic defaults for every pluggable interface (issuer, secrets, model gateway, git provider, object store, runtime backend) |
+| Open source | License, public repository, generic defaults for every pluggable interface (issuer, secrets, model gateway, git provider, object store, runtime backend) |
 
 ## 24. References
 
