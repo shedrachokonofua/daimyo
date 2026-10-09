@@ -55,6 +55,7 @@ RUN cargo chef cook --release --recipe-path /tmp/recipe.json
 FROM cacher AS builder-sidecar
 COPY crates/ crates/
 COPY bins/ bins/
+COPY .sqlx/ .sqlx/
 RUN cargo build --release --bin daimyo-sidecar \
     && strip target/release/daimyo-sidecar \
     && ls -la target/release/daimyo-sidecar
