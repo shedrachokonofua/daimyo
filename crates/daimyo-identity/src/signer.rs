@@ -235,7 +235,9 @@ impl Signer for TransitSigner {
             .post(self.url(&path)?)
             .header("X-Vault-Token", self.token.expose_secret())
             .json(&json!({
-                "input": URL_SAFE_NO_PAD.encode(signing_input),
+                // OpenBao decodes `input` with Go's StdEncoding: standard
+                // alphabet, padded. Unpadded input is rejected with a 400.
+                "input": base64::engine::general_purpose::STANDARD.encode(signing_input),
                 "marshaling_algorithm": "jws",
             }))
             .send()

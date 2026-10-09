@@ -631,7 +631,8 @@ async fn transit_signer_posts_jws_marshaling_and_reads_live_keys() {
         .and(path("/v1/transit/sign/daimyo-seven30"))
         .and(header("X-Vault-Token", "test-token"))
         .and(body_json(json!({
-            "input": URL_SAFE_NO_PAD.encode(signing_input),
+            // Standard, padded base64: `header.payload` needs one `=`.
+            "input": "aGVhZGVyLnBheWxvYWQ=",
             "marshaling_algorithm": "jws",
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
