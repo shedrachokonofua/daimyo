@@ -500,6 +500,17 @@ The workflow engine advances a workflow run only inside PostgreSQL transactions:
 
 Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assignee=me`, `POST /v1/human-tasks/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `humantask::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
 
+### 11.5 Script workflows (M8)
+
+A **script workflow** is orchestration written as code instead of a graph: a TypeScript module, written by a person or by an agent for the task at hand, that fans out to many agent runs, cross-checks results, and returns one output. It complements graph workflows (§11.1): graphs suit fixed, audited processes; scripts suit one-off or repeated fan-out work (audits, migrations, research with adversarial verification).
+
+- **Definition.** `Workflow.spec.script: {source: <inline TypeScript> | {configMap, key}, phases?: [names]}` instead of `steps`; `input.schema`, `triggers`, `schedules` (§12.6), and `timeout` work as for graph workflows. An ad-hoc script is submitted with `POST /v1/orgs/{org}/projects/{project}/workflow-scripts:run` (body `{source, input, name?}`) or MCP `workflow_run_script`; `:save` stores a run's script as a named `Workflow` so it reruns as `daimyoctl workflows start <name> --input …`.
+- **Runtime.** The script runs as a `job` operation of the built-in `workflow-runner` agent (Bun, in its own Kata VM like any run), inside the workflow run's identity. It sees only the SDK globals: `input`, `agent(ref, input, opts) → Promise<result>` (opts: `endpoint`, `timeout`, `key`), `parallel(thunks, {concurrency})`, `humanTask({title, assignees, form, decisions}) → {decision, values}`, `sleep(duration)`, `phase(name, fn)`, `log(event)`, and `fail(reason)`. No network beyond the sidecar's Daimyo API grant; no filesystem persistence.
+- **Durability.** Every `agent`, `humanTask`, and `sleep` call gets a deterministic key `<workflow_run_id>/<phase path>/<call index>` (or the caller's `key`), passed as the idempotency key of the run/task/timer it creates. If the runner VM dies, the engine restarts the script; already-finished calls return their stored results immediately and in-flight ones are re-attached, so no agent runs twice. Scripts must be deterministic apart from these calls (`Date.now()`/`Math.random()` are seeded per workflow run).
+- **Observability.** Phases and calls are workflow-step rows (`step_path` = phase path + call index) and emit `daimyo.workflow.step.v1`, so `GET /v1/workflow-runs/{id}`, SSE, and `daimyoctl workflows watch <id>` show phases → calls → each run's events, with stop/restart of a single call.
+- **Limits.** Max concurrent child runs per script (`concurrency`, default 16; capped by org quotas), max calls per run 10,000, script source ≤ 256 KiB, run timeout per §17.
+- **Authorization.** `workflow::start` to run or save; each child call is an `agent::invoke` by the workflow run's principal with `act` = the script run (§7.3), so Cedar and budgets apply per child.
+
 ## 11a. Sessions
 
 ### 11a.1 Model
@@ -611,6 +622,10 @@ The outbox publisher sets `Nats-Msg-Id` to the event ID so JetStream deduplicate
 ### 12.3 Trigger consumer
 
 One durable pull consumer per org on `TRIGGERS` and on run and workflow state subjects. For each message the consumer evaluates every `Agent` and `Workflow` trigger and every open `event_waits` row whose subject matches, using their CEL filters; it starts runs and workflow runs with the message ID as idempotency key, completes matching event waits, commits, and only then acknowledges the message.
+
+### 12.6 Schedules
+
+`Agent.spec.schedules[]` and `Workflow.spec.schedules[]`: `{name, cron, timezone (default UTC), input (CEL over {scheduledAt}), operation (agents only), endpoint?, overlap: skip|allow (default skip), jitter?}`. A schedule loop under `LockKey::Timers` computes due fire times (5-field cron, DST-correct in the given timezone), and creates the run or workflow run with idempotency key `schedule/<kind>/<name>/<scheduledAt>` and trigger `{kind: schedule, by: <schedule name>}`, so replicas and restarts never double-fire. Missed fires during an outage are not replayed beyond the most recent one. `overlap: skip` skips a fire while the previous run from the same schedule is still non-terminal. `daimyoctl schedules ls|pause|resume|run-now`.
 
 ### 12.4 Webhooks
 
@@ -906,8 +921,9 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
 | **M7 — Machines and MCP grants** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; generic `mcp` grants (§9.1) with tool allowlists, wired into the SDKs and the TS adapters (Claude Code/Codex receive the granted servers as their MCP config) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with an `mcp` grant for Deskplane's MCP server opens a browser session and scrapes a page through it, and a tool outside the grant's allowlist is refused |
+| **M8 — Script workflows and schedules** | Script workflows (§11.5) with the `workflow-runner` agent, deterministic call keys, save/rerun, `workflows watch`; schedules (§12.6) on agents and workflows | On aether: an agent submits a script over MCP that fans out 20 echo runs in two phases with an adversarial-review phase, the runner VM is killed mid-run and the workflow completes without re-running finished calls; the script is saved and rerun with new input; a `*/5 * * * *` schedule fires on time across a server restart with no duplicate run |
 
-**v1 is done** when M1–M7 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
+**v1 is done** when M1–M8 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
 
 ## 22. Risks and verification items
 
