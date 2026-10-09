@@ -37,10 +37,11 @@ spec:
         {{- include "daimyo.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: dev-postgres
     spec:
+      # Dev-only: the stock postgres image starts as root, initializes the
+      # data dir, then drops to the postgres user itself. Forcing
+      # runAsUser 999 breaks initdb's chmod on the fresh emptyDir, so only
+      # the seccomp profile is set here (kind clusters are throwaway).
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 999
-        runAsGroup: 999
         seccompProfile:
           type: RuntimeDefault
       containers:
