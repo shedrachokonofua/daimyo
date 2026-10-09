@@ -35,12 +35,20 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 
 {{- define "daimyo.image" -}}
 {{- $tag := default .Chart.AppVersion .Values.image.tag -}}
+{{- if hasPrefix "sha256:" $tag -}}
+{{- printf "%s@%s" .Values.image.repository $tag -}}
+{{- else -}}
 {{- printf "%s:%s" .Values.image.repository $tag -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "daimyo.sidecarImage" -}}
 {{- $tag := default .Chart.AppVersion .Values.sidecarImage.tag -}}
+{{- if hasPrefix "sha256:" $tag -}}
+{{- printf "%s@%s" .Values.sidecarImage.repository $tag -}}
+{{- else -}}
 {{- printf "%s:%s" .Values.sidecarImage.repository $tag -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "daimyo.configNamespace" -}}
