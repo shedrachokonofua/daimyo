@@ -620,7 +620,10 @@ async fn drive_events(
         // new turns queue and stored events land.
         let mut entries: Vec<(String, CloudEvent)> = Vec::new();
         entries.push((
-            format!("session:{}", row.created_at.timestamp_nanos_opt().unwrap_or(0)),
+            format!(
+                "session:{}",
+                row.created_at.timestamp_nanos_opt().unwrap_or(0)
+            ),
             CloudEvent::new(
                 source(&org_name, &project),
                 subject.clone(),
@@ -633,7 +636,11 @@ async fn drive_events(
         for turn in &turns {
             let run = turn.run_id().map_err(row_unreadable)?;
             entries.push((
-                format!("turn:{}:{}", turn.created_at.timestamp_nanos_opt().unwrap_or(0), run),
+                format!(
+                    "turn:{}:{}",
+                    turn.created_at.timestamp_nanos_opt().unwrap_or(0),
+                    run
+                ),
                 CloudEvent::new(
                     source(&org_name, &project),
                     subject.clone(),
@@ -664,7 +671,13 @@ async fn drive_events(
         }
         if row.state.is_terminal() {
             entries.push((
-                format!("session:{}", row.ended_at.or(Some(row.updated_at)).map(|t| t.timestamp_nanos_opt().unwrap_or(0)).unwrap_or(i64::MAX)),
+                format!(
+                    "session:{}",
+                    row.ended_at
+                        .or(Some(row.updated_at))
+                        .map(|t| t.timestamp_nanos_opt().unwrap_or(0))
+                        .unwrap_or(i64::MAX)
+                ),
                 CloudEvent::new(
                     source(&org_name, &project),
                     subject.clone(),
