@@ -1060,31 +1060,47 @@ async fn session_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result
     let session = state.sessions().get(principal, &args.session_id).await?;
     let wait = Duration::from_secs(args.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
     let deadline = tokio::time::Instant::now() + wait;
+    // One pass only: the session stream stays open while the session does,
+    // so the read is time-boxed to the wait. The replay yields the stored
+    // events first; whatever arrived before the deadline ends the call.
+    let mut stream = daimyo_engine::session::session_event_stream(
+        state.store().share(),
+        state.nats.clone(),
+        session.org.clone(),
+        args.session_id.clone(),
+        args.after.filter(|value| *value > 0),
+    );
+    let mut events = Vec::new();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let _ = tokio::time::timeout(
+        remaining.max(Duration::from_millis(1)),
+        collect_session_events(&mut stream, &mut events),
+    )
+    .await;
+    Ok(json!({
+        "events": events,
+        "nextAfter": events.last().map(|event| event.sequence),
+    }))
+}
+
+/// Reads the replayed session events into `events`.
+///
+/// The stream itself never ends while the session is open, so the caller
+/// time-boxes this future; an error aborts the read.
+async fn collect_session_events(
+    stream: &mut (
+             impl futures::Stream<Item = Result<daimyo_types::events::CloudEvent, Problem>> + Unpin
+         ),
+    events: &mut Vec<daimyo_types::events::CloudEvent>,
+) -> Result<(), Problem> {
     use futures::StreamExt;
-    loop {
-        let stream = daimyo_engine::session::session_event_stream(
-            state.store().share(),
-            state.nats.clone(),
-            session.org.clone(),
-            args.session_id.clone(),
-            args.after.filter(|value| *value > 0),
-        );
-        futures::pin_mut!(stream);
-        let mut events = Vec::new();
-        while let Some(item) = stream.next().await {
-            events.push(item?);
-            if events.len() >= usize::try_from(TAIL_LIMIT).unwrap_or(usize::MAX) {
-                break;
-            }
+    while let Some(item) = stream.next().await {
+        events.push(item?);
+        if events.len() >= usize::try_from(TAIL_LIMIT).unwrap_or(usize::MAX) {
+            break;
         }
-        if !events.is_empty() || tokio::time::Instant::now() >= deadline {
-            return Ok(json!({
-                "events": events,
-                "nextAfter": events.last().map(|event| event.sequence),
-            }));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    Ok(())
 }
 
 /// `sessions_list {org?, agent?, state?, limit?, cursor?}`.
