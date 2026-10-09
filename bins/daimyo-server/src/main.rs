@@ -74,22 +74,22 @@ fn install_crypto_provider() {
 
 /// Dispatches the subcommand.
 async fn run(cli: Cli) -> Result<(), Error> {
-    let config_path = cli.config.ok_or(Error::Usage(
-        "--config or DAIMYO_CONFIG_FILE is required".to_owned(),
-    ))?;
-    let config = Config::load(&config_path)?;
-
     match cli.command {
+        Command::Crds => {
+            // Generated manifests only; no config is needed.
+            print!("{}", wiring::crds_yaml()?);
+            Ok(())
+        }
         Command::Serve { roles, migrate } => {
+            let config_path = cli.config.ok_or(Error::Usage(
+                "--config or DAIMYO_CONFIG_FILE is required".to_owned(),
+            ))?;
+            let config = Config::load(&config_path)?;
             let roles = match roles {
                 Some(list) => Roles::parse_list(&list.join(",")).map_err(Error::Usage)?,
                 None => config.roles(),
             };
             serve(config, roles, migrate).await
-        }
-        Command::Crds => {
-            print!("{}", wiring::crds_yaml()?);
-            Ok(())
         }
     }
 }

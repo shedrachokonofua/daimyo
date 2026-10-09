@@ -11,7 +11,10 @@ use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_st
 use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer, TransitSigner};
 use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
 use daimyo_store::{Store, orgs};
-use daimyo_types::crd::{Agent, ConfigBundle, Org, Project, config_namespace, runs_namespace};
+use daimyo_types::crd::{
+    Agent, ConfigBundle, Org, Policy, Project, SandboxClass, Workflow, config_namespace,
+    runs_namespace,
+};
 use daimyo_types::ids::OrgName;
 
 use kube::CustomResourceExt;
@@ -158,6 +161,9 @@ pub fn crds_yaml() -> Result<String, Error> {
         Project::crd(),
         Agent::crd(),
         ConfigBundle::crd(),
+        SandboxClass::crd(),
+        Workflow::crd(),
+        Policy::crd(),
     ] {
         out.push_str(&serde_yaml::to_string(&crd).map_err(Error::Yaml)?);
         out.push_str("---\n");

@@ -1,0 +1,81 @@
+# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
+# (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) via
+# `CustomResourceExt::crd` — the same call the `daimyo-server crds` subcommand
+# (bins/daimyo-server/src/wiring.rs: `crds_yaml`) makes. Re-running
+# `cargo run -p daimyo-server -- crds` must reproduce these files. Do not edit
+# by hand. Installed by Helm 3 (crds/ directory, not templated).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: policies.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: Policy
+    plural: policies
+    shortNames:
+    - dpol
+    singular: policy
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for PolicySpec via `CustomResource`
+        properties:
+          spec:
+            description: '`Policy` spec (§6.1): Cedar text applied to the org or one project.'
+            properties:
+              project:
+                description: Project the policy applies to; absent means the whole org.
+                nullable: true
+                type: string
+              text:
+                description: Cedar policy text.
+                type: string
+            required:
+            - text
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Policy
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

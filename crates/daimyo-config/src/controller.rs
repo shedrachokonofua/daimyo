@@ -19,8 +19,8 @@ use sqlx::PgConnection;
 
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{
-    Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Project,
-    SandboxClass, Status, config_namespace,
+    Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Policy,
+    Project, SandboxClass, Status, Workflow, config_namespace,
 };
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
@@ -96,6 +96,15 @@ pub async fn reconcile_agent(
     let contents = bundle_contents(&mut tx, org.as_str(), agent, bundle).await?;
 
     let compiled = compile_revision(agent, contents.as_ref(), schemas).await;
+    let cel_failures = crate::cel::validate_agent_cel(agent);
+    let compiled = match compiled {
+        Ok(revision) if cel_failures.is_empty() => Ok(revision),
+        Ok(_) => Err(cel_failures),
+        Err(mut failed) => {
+            failed.extend(cel_failures);
+            Err(failed)
+        }
+    };
     let (ready, document, conditions) = match &compiled {
         Ok(revision) => (
             true,
@@ -311,8 +320,8 @@ async fn upsert_endpoints(
     Ok(())
 }
 
-/// Watches Org, Project, Agent, ConfigBundle and SandboxClass and mirrors them
-/// into the store.
+/// Watches Org, Project, Agent, ConfigBundle, SandboxClass, Workflow and
+/// Policy and mirrors them into the store.
 pub struct Controller {
     client: kube::Client,
     store: Store,
@@ -331,9 +340,9 @@ impl Controller {
     ///
     /// Holds [`LockKey::Controller`] for the whole loop (D17). A replica that
     /// cannot take the lock waits and retries until shutdown. `Org` is
-    /// cluster-scoped; `Project`, `Agent`, `ConfigBundle` and `SandboxClass`
-    /// are watched in namespaces matching `org-*`, and namespace `org-<org>`
-    /// is the org.
+    /// cluster-scoped; `Project`, `Agent`, `ConfigBundle`, `SandboxClass`,
+    /// `Workflow` and `Policy` are watched in namespaces matching `org-*`,
+    /// and namespace `org-<org>` is the org.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
         let guard = loop {
             if shutdown.is_cancelled() {
@@ -378,6 +387,18 @@ impl Controller {
             self.store.share(),
             shutdown.clone(),
             apply_sandbox_class_owned,
+        ));
+        tasks.spawn(watch_namespaced(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+            apply_workflow_owned,
+        ));
+        tasks.spawn(watch_namespaced(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+            apply_policy_owned,
         ));
 
         let mut first_error = None;
@@ -425,6 +446,13 @@ fn apply_agent_owned(store: Store, client: kube::Client, agent: Agent) -> WatchF
 
 fn apply_sandbox_class_owned(store: Store, client: kube::Client, class: SandboxClass) -> WatchFut {
     Box::pin(async move { apply_sandbox_class(&store, client, &class).await })
+}
+fn apply_workflow_owned(store: Store, client: kube::Client, workflow: Workflow) -> WatchFut {
+    Box::pin(async move { apply_workflow(&store, client, &workflow).await })
+}
+
+fn apply_policy_owned(store: Store, client: kube::Client, policy: Policy) -> WatchFut {
+    Box::pin(async move { apply_policy(&store, client, &policy).await })
 }
 
 async fn watch_orgs(
@@ -674,6 +702,78 @@ pub async fn apply_sandbox_class(
         }
     };
     let api: Api<SandboxClass> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, &status).await?;
+    Ok(())
+}
+/// Mirrors one workflow and reports CEL and shape errors on its status.
+///
+/// The row stores the spec and the CR generation (§11). A spec whose
+/// expressions do not compile, or whose graph shape is invalid, is still
+/// mirrored — the engine refuses to start it — and the status carries
+/// `Ready=False` with reason `CelInvalid` (naming the expression path) or
+/// `WorkflowInvalid`.
+pub async fn apply_workflow(
+    store: &Store,
+    client: kube::Client,
+    workflow: &Workflow,
+) -> Result<(), ControllerError> {
+    let namespace = workflow.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = workflow.name_any();
+    let generation = workflow.metadata.generation.unwrap_or(1);
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::workflows::upsert(
+        &mut tx,
+        org.as_str(),
+        workflow.spec.project.as_str(),
+        &name,
+        &serde_json::to_value(&workflow.spec).expect("workflow spec is JSON"),
+        generation,
+    )
+    .await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    let failures = crate::cel::validate_workflow(&workflow.spec);
+    let status = if failures.is_empty() {
+        ready_status("workflow mirrored")
+    } else {
+        status_from(&failures)
+    };
+    let api: Api<Workflow> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, &status).await?;
+    Ok(())
+}
+
+/// Mirrors one policy's Cedar text for `AuthzSource` (§6.1).
+///
+/// Text that [`daimyo_authz::Authorizer::new`] rejects is not stored, and the
+/// status is `Ready=False` with reason `PolicyInvalid`. A previously mirrored
+/// generation stays in place until a valid one replaces it.
+pub async fn apply_policy(
+    store: &Store,
+    client: kube::Client,
+    policy: &Policy,
+) -> Result<(), ControllerError> {
+    let namespace = policy.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = policy.name_any();
+    let generation = policy.metadata.generation.unwrap_or(1);
+    let status = if let Some(invalid) = crate::cel::validate_policy(&policy.spec) {
+        status_from(&[invalid])
+    } else {
+        let mut tx = store.engine_tx().await?;
+        daimyo_store::policies::upsert(
+            &mut tx,
+            org.as_str(),
+            &name,
+            policy.spec.project.as_deref(),
+            &policy.spec.text,
+            generation,
+        )
+        .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        ready_status("policy mirrored")
+    };
+    let api: Api<Policy> = Api::namespaced(client, &namespace);
     patch_status(&api, &name, &status).await?;
     Ok(())
 }

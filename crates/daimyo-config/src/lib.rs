@@ -8,6 +8,7 @@
 //! kube watch plumbing around it.
 #![warn(missing_docs)]
 
+mod cel;
 mod compile;
 mod controller;
 mod resolve;
@@ -17,5 +18,6 @@ pub use compile::{
 };
 pub use controller::{Controller, ControllerError, ReconcileOutcome, reconcile_agent};
 pub use resolve::{ResolveError, resolve_endpoint};
+pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

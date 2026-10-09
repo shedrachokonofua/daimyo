@@ -1,11 +1,9 @@
 # Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
-# (Org, Project, Agent, ConfigBundle, SandboxClass) via `CustomResourceExt::crd`
-# — the same call the `daimyo-server crds` subcommand (bins/daimyo-server/src/wiring.rs:
-# `crds_yaml`) makes. The server binary does not compile at chart-authoring time
-# (daimyo-store's .sqlx cache is being reworked alongside), so the YAML was emitted
-# by a helper crate calling the identical derive; re-running `cargo run -p
-# daimyo-server -- crds` once it builds must reproduce these files. Do not edit by
-# hand. Installed by Helm 3 (crds/ directory, not templated).
+# (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) via
+# `CustomResourceExt::crd` — the same call the `daimyo-server crds` subcommand
+# (bins/daimyo-server/src/wiring.rs: `crds_yaml`) makes. Re-running
+# `cargo run -p daimyo-server -- crds` must reproduce these files. Do not edit
+# by hand. Installed by Helm 3 (crds/ directory, not templated).
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -88,6 +86,15 @@ spec:
                       required:
                       - claim
                       - prefix
+                      type: object
+                    requiredClaims:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        Exact or glob claim values the token must carry to authenticate for
+                        this org (`*` and `?` wildcards; e.g. a shared GitLab issuer requires
+                        `namespace_path: "seven30*"`).
+                      nullable: true
                       type: object
                   required:
                   - audiences

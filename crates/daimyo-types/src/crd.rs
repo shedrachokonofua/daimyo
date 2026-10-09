@@ -186,6 +186,7 @@ pub struct GroupsMapping {
 
 /// A trusted OIDC issuer (§6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Issuer {
     /// The issuer URL, matched against the token's `iss`.
     pub issuer: Url,
@@ -193,6 +194,11 @@ pub struct Issuer {
     pub audiences: Vec<String>,
     /// How the principal id is derived (P1).
     pub principal: PrincipalMapping,
+    /// Exact or glob claim values the token must carry to authenticate for
+    /// this org (`*` and `?` wildcards; e.g. a shared GitLab issuer requires
+    /// `namespace_path: "seven30*"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_claims: Option<BTreeMap<String, String>>,
     /// Optional group claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<GroupsMapping>,
@@ -760,7 +766,8 @@ mod tests {
                 {
                     "issuer": "https://gitlab.home.shdr.ch",
                     "audiences": ["daimyo"],
-                    "principal": { "claim": "project_path", "prefix": "ci:" }
+                    "principal": { "claim": "project_path", "prefix": "ci:" },
+                    "requiredClaims": { "namespace_path": "seven30*" }
                 }
             ],
             "namespaces": { "config": "org-seven30", "runs": "seven30-runs" },
@@ -777,7 +784,14 @@ mod tests {
         .unwrap();
         assert_eq!(spec.issuers.len(), 2);
         assert_eq!(spec.issuers[0].principal.prefix, "user:");
-        assert_eq!(spec.namespaces.runs, "seven30-runs");
+        assert_eq!(
+            spec.issuers[1]
+                .required_claims
+                .as_ref()
+                .and_then(|claims| claims.get("namespace_path")),
+            Some(&"seven30*".to_owned()),
+            "the GitLab issuer carries requiredClaims"
+        );
         assert_eq!(spec.quotas.concurrent_runs(), 10);
         assert_eq!(spec.budget.monthly_usd, Some(500.0));
         assert_eq!(
@@ -865,5 +879,588 @@ mod tests {
             }
             .image_is_digest()
         );
+    }
+}
+
+/// `Workflow` spec (§6.1, §11): a graph of steps, an input schema and triggers.
+#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[kube(
+    group = "daimyo.shdr.ch",
+    version = "v1alpha1",
+    kind = "Workflow",
+    namespaced = true,
+    status = "Status",
+    shortname = "dwf"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowSpec {
+    /// Project the workflow belongs to.
+    pub project: ProjectName,
+    /// Input schema the workflow run validates against (§11.1).
+    pub input: WorkflowInput,
+    /// Event triggers that start a workflow run (§11.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<WorkflowTrigger>,
+    /// Deadline for the whole workflow run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+    /// The step graph, executed in order.
+    pub steps: Vec<WorkflowStep>,
+}
+
+impl WorkflowSpec {
+    /// Every CEL expression in the spec, as `(path, source)`.
+    ///
+    /// Paths name the expression's place (`triggers[0].filter`,
+    /// `steps.triage.steps.file.condition`) so a compile error can be reported
+    /// against it (§11, W1).
+    pub fn cel_expressions(&self) -> Vec<(String, &str)> {
+        let mut out = Vec::new();
+        for (index, trigger) in self.triggers.iter().enumerate() {
+            if let Some(filter) = &trigger.filter {
+                out.push((format!("triggers[{index}].filter"), filter.as_str()));
+            }
+            if let Some(input) = &trigger.input {
+                out.push((format!("triggers[{index}].input"), input.as_str()));
+            }
+        }
+        for step in &self.steps {
+            step.collect_cel(&format!("steps.{}", step.id), &mut out);
+        }
+        out
+    }
+
+    /// Checks the graph shape: at least one step, unique ids among siblings,
+    /// and `map`/`loop` limits that are usable (§11.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first shape error, naming the step path it was found at.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.steps.is_empty() {
+            return Err("workflow has no steps".to_owned());
+        }
+        validate_siblings("steps", &self.steps)
+    }
+}
+
+/// The workflow's input declaration (§11.2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkflowInput {
+    /// JSON Schema the run input is validated against.
+    pub schema: Value,
+}
+
+/// A trigger starting a workflow run from a NATS event (§11.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkflowTrigger {
+    /// NATS subject to listen on.
+    pub subject: String,
+    /// CEL filter deciding whether to start a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    /// CEL expression building the workflow input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+/// One step of a workflow graph (§11.1).
+///
+/// `kind` is flattened, so exactly one step type is a sibling of `id` — the
+/// shape §11.2 writes (`condition` next to `then`/`else`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStep {
+    /// Step id, unique among its siblings.
+    pub id: String,
+    /// Deadline for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+    /// Retry policy; absent means no retry (§11.1, D14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<StepRetry>,
+    /// Compensation step run when this step fails after retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<Box<WorkflowStep>>,
+    /// Which kind of step this is.
+    #[serde(flatten)]
+    pub kind: StepKind,
+}
+
+impl WorkflowStep {
+    fn collect_cel<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a str)>) {
+        if let StepKind::HumanTask(task) = &self.kind {
+            out.push((format!("{path}.humanTask.title"), task.title.as_str()));
+            if let Some(description) = &task.description {
+                out.push((
+                    format!("{path}.humanTask.description"),
+                    description.as_str(),
+                ));
+            }
+        }
+        self.kind.collect_cel(path, out);
+        if let Some(compensation) = &self.on_failure {
+            compensation.collect_cel(&format!("{path}.onFailure"), out);
+        }
+    }
+}
+
+/// Retry policy for one step (§11.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRetry {
+    /// How many times the step may be attempted, including the first.
+    pub max_attempts: u32,
+    /// Backoff between attempts.
+    pub backoff: StepBackoff,
+}
+
+/// Exponential backoff bounds for a step retry (§11.1, W4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct StepBackoff {
+    /// Delay before the first retry.
+    pub initial: Duration,
+    /// The longest delay between attempts.
+    pub max: Duration,
+}
+
+/// The body of a step: exactly one variant (§11.1).
+///
+/// `condition` is a CEL string sitting next to `then` and `else`, matching the
+/// §11.2 document rather than nesting those branches under the condition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StepKind {
+    /// Create a run of an agent's operation.
+    Agent(AgentStep),
+    /// Create a human task and wait for it to be resolved.
+    HumanTask(HumanTaskStep),
+    /// Wait for a CloudEvent on a subject.
+    WaitEvent(WaitEventStep),
+    /// Wait for a duration or until a timestamp.
+    Timer(TimerStep),
+    /// Run branches concurrently.
+    Parallel(ParallelStep),
+    /// Run a sub-graph for each element of a CEL list.
+    Map(MapStep),
+    /// Repeat a sub-graph while a CEL condition holds.
+    Loop(LoopStep),
+    /// Start another workflow and wait for it.
+    Workflow(WorkflowCallStep),
+    /// Evaluate CEL and take the `then` or `else` branch.
+    ///
+    /// Untagged and last: §11.2 writes `condition`, `then` and `else` as
+    /// siblings of `id`, which an internally tagged variant cannot express.
+    /// The other variants claim their key first, so this only matches a step
+    /// that carries `condition`.
+    #[serde(untagged)]
+    Condition {
+        /// CEL expression selecting the branch.
+        condition: String,
+        /// Steps run when `condition` is true.
+        #[serde(default)]
+        then: Vec<WorkflowStep>,
+        /// Steps run when `condition` is false.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        r#else: Vec<WorkflowStep>,
+    },
+}
+
+impl StepKind {
+    fn collect_cel<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a str)>) {
+        match self {
+            Self::Agent(step) => {
+                out.push((format!("{path}.agent.input"), step.input.as_str()));
+            }
+            Self::HumanTask(_) => {}
+            Self::WaitEvent(step) => {
+                if let Some(filter) = &step.filter {
+                    out.push((format!("{path}.waitEvent.filter"), filter.as_str()));
+                }
+            }
+            Self::Timer(step) => {
+                if let Some(until) = &step.until {
+                    out.push((format!("{path}.timer.until"), until.as_str()));
+                }
+            }
+            Self::Condition {
+                condition,
+                then,
+                r#else,
+            } => {
+                out.push((format!("{path}.condition"), condition.as_str()));
+                collect_steps(&format!("{path}.then"), then, out);
+                collect_steps(&format!("{path}.else"), r#else, out);
+            }
+            Self::Parallel(step) => {
+                for (index, branch) in step.branches.iter().enumerate() {
+                    collect_steps(&format!("{path}.parallel.branches[{index}]"), branch, out);
+                }
+            }
+            Self::Map(step) => {
+                out.push((format!("{path}.map.items"), step.items.as_str()));
+                collect_steps(&format!("{path}.map.steps"), &step.steps, out);
+            }
+            Self::Loop(step) => {
+                out.push((format!("{path}.loop.while"), step.r#while.as_str()));
+                collect_steps(&format!("{path}.loop.steps"), &step.steps, out);
+            }
+            Self::Workflow(step) => {
+                if let Some(input) = &step.input {
+                    out.push((format!("{path}.workflow.input"), input.as_str()));
+                }
+            }
+        }
+    }
+}
+
+fn collect_steps<'a>(path: &str, steps: &'a [WorkflowStep], out: &mut Vec<(String, &'a str)>) {
+    for step in steps {
+        step.collect_cel(&format!("{path}.{}", step.id), out);
+    }
+}
+
+/// Checks sibling step ids and recurses into every nested graph.
+fn validate_siblings(path: &str, steps: &[WorkflowStep]) -> Result<(), String> {
+    let mut seen = BTreeMap::new();
+    for step in steps {
+        if step.id.is_empty() {
+            return Err(format!("{path} contains a step with an empty id"));
+        }
+        if seen.insert(step.id.clone(), ()).is_some() {
+            return Err(format!(
+                "step id {:?} is duplicated under {path}",
+                step.id
+            ));
+        }
+        let step_path = format!("{path}.{}", step.id);
+        validate_kind(&step_path, &step.kind)?;
+        if let Some(compensation) = &step.on_failure {
+            validate_siblings(
+                &format!("{step_path}.onFailure"),
+                std::slice::from_ref(compensation),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
+    match kind {
+        StepKind::Map(step) => {
+            if step.max_concurrency == 0 {
+                return Err(format!("{path}.map.maxConcurrency must be at least 1"));
+            }
+            if step.steps.is_empty() {
+                return Err(format!("{path}.map has no steps"));
+            }
+            validate_siblings(&format!("{path}.map.steps"), &step.steps)
+        }
+        StepKind::Loop(step) => {
+            if step.max_iterations == 0 {
+                return Err(format!("{path}.loop.maxIterations must be at least 1"));
+            }
+            if step.steps.is_empty() {
+                return Err(format!("{path}.loop has no steps"));
+            }
+            validate_siblings(&format!("{path}.loop.steps"), &step.steps)
+        }
+        StepKind::Condition { then, r#else, .. } => {
+            validate_siblings(&format!("{path}.then"), then)?;
+            validate_siblings(&format!("{path}.else"), r#else)
+        }
+        StepKind::Parallel(step) => {
+            if step.branches.is_empty() {
+                return Err(format!("{path}.parallel has no branches"));
+            }
+            for (index, branch) in step.branches.iter().enumerate() {
+                if branch.is_empty() {
+                    return Err(format!("{path}.parallel.branches[{index}] is empty"));
+                }
+                validate_siblings(&format!("{path}.parallel.branches[{index}]"), branch)?;
+            }
+            Ok(())
+        }
+        StepKind::Agent(_)
+        | StepKind::HumanTask(_)
+        | StepKind::WaitEvent(_)
+        | StepKind::Timer(_)
+        | StepKind::Workflow(_) => Ok(()),
+    }
+}
+
+/// An `agent` step: one run of an operation (§11.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentStep {
+    /// Agent to run.
+    pub agent: String,
+    /// Operation of that agent.
+    pub operation: String,
+    /// CEL expression building the run input.
+    pub input: String,
+}
+
+/// A `humanTask` step (§11.1, §11.4).
+///
+/// `title` and `description` are CEL expressions evaluated when the task is
+/// created; `form` is a JSON Schema (inline or a `configmap://` reference).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HumanTaskStep {
+    /// CEL expression producing the task title.
+    pub title: String,
+    /// CEL expression producing the task description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Users or groups allowed to resolve the task.
+    pub assignees: Vec<String>,
+    /// JSON Schema form the resolution values validate against.
+    pub form: Value,
+    /// Decisions the resolver may choose.
+    pub decisions: Vec<String>,
+}
+
+/// A `waitEvent` step (§11.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WaitEventStep {
+    /// NATS subject to wait on.
+    pub subject: String,
+    /// CEL filter the event must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+}
+
+/// A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+///
+/// Exactly one of `duration` and `until` is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TimerStep {
+    /// How long to wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<Duration>,
+    /// CEL expression producing the timestamp to wait until.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// A `parallel` step (§11.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ParallelStep {
+    /// Branches run concurrently; each branch is an ordered step list.
+    pub branches: Vec<Vec<WorkflowStep>>,
+}
+
+/// A `map` step (§11.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MapStep {
+    /// CEL expression producing the list to iterate.
+    pub items: String,
+    /// How many elements may run at once.
+    pub max_concurrency: u32,
+    /// The sub-graph run for each element.
+    pub steps: Vec<WorkflowStep>,
+}
+
+/// A `loop` step (§11.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopStep {
+    /// CEL condition; the sub-graph repeats while it is true.
+    pub r#while: String,
+    /// The most iterations the loop may run.
+    pub max_iterations: u32,
+    /// The sub-graph repeated each iteration.
+    pub steps: Vec<WorkflowStep>,
+}
+
+/// A `workflow` step: start another workflow and wait (§11.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkflowCallStep {
+    /// Name of the workflow to start.
+    pub workflow: String,
+    /// CEL expression building that workflow's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+/// `Policy` spec (§6.1): Cedar text applied to the org or one project.
+#[derive(CustomResource, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[kube(
+    group = "daimyo.shdr.ch",
+    version = "v1alpha1",
+    kind = "Policy",
+    namespaced = true,
+    status = "Status",
+    shortname = "dpol"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicySpec {
+    /// Project the policy applies to; absent means the whole org.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Cedar policy text.
+    pub text: String,
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The §11.2 example, copied from the spec.
+    const SECTION_11_2: &str = r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Workflow
+metadata: { name: staging-attack, namespace: org-seven30 }
+spec:
+  project: siege
+  input:
+    schema: { type: object, required: [product, stagingUrl, sha], properties: { product: {type: string}, stagingUrl: {type: string}, sha: {type: string} } }
+  triggers:
+    - subject: daimyo.seven30.ext.ci
+      filter: 'event.data.status == "smoke_passed"'
+      input: '{"product": event.data.product, "stagingUrl": event.data.url, "sha": event.data.sha}'
+  timeout: 6h
+  steps:
+    - id: attack
+      agent: { agent: siege, operation: attack, input: '{"stagingUrl": input.stagingUrl, "repo": "seven30/" + input.product, "sha": input.sha}' }
+      timeout: 2h
+    - id: triage
+      map:
+        items: 'steps.attack.output.findings'
+        maxConcurrency: 5
+        steps:
+          - id: review
+            humanTask:
+              title: '"Siege finding: " + item.title'
+              assignees: ["group:seven30-developer"]
+              form: { $ref: "configmap://siege-schemas/triage.form.json" }
+              decisions: [accept, reject]
+            timeout: 72h
+          - id: file
+            condition: 'steps.review.output.decision == "accept"'
+            then:
+              - id: issue
+                agent: { agent: siege, operation: file-issue, input: '{"finding": item, "notes": steps.review.output.values.notes}' }
+"#;
+
+    #[test]
+    fn section_11_2_deserializes_and_round_trips() {
+        let workflow: Workflow = serde_yaml::from_str(SECTION_11_2).unwrap();
+        assert_eq!(workflow.metadata.name.as_deref(), Some("staging-attack"));
+        assert_eq!(workflow.spec.project.as_str(), "siege");
+        assert_eq!(workflow.spec.timeout.unwrap().as_secs(), 6 * 3600);
+        assert_eq!(workflow.spec.triggers.len(), 1);
+        assert_eq!(
+            workflow.spec.triggers[0].filter.as_deref(),
+            Some("event.data.status == \"smoke_passed\"")
+        );
+        assert_eq!(workflow.spec.steps.len(), 2);
+        assert!(matches!(workflow.spec.steps[0].kind, StepKind::Agent(_)));
+        assert_eq!(workflow.spec.steps[0].timeout.unwrap().as_secs(), 2 * 3600);
+        let StepKind::Map(map) = &workflow.spec.steps[1].kind else {
+            panic!("triage is a map step");
+        };
+        assert_eq!(map.items, "steps.attack.output.findings");
+        assert_eq!(map.max_concurrency, 5);
+        assert!(matches!(map.steps[0].kind, StepKind::HumanTask(_)));
+        assert_eq!(map.steps[0].timeout.unwrap().as_secs(), 72 * 3600);
+        let StepKind::Condition {
+            condition, then, ..
+        } = &map.steps[1].kind
+        else {
+            panic!("file is a condition step");
+        };
+        assert_eq!(condition, "steps.review.output.decision == \"accept\"");
+        assert_eq!(then.len(), 1);
+        assert!(matches!(then[0].kind, StepKind::Agent(_)));
+
+        assert!(
+            workflow.spec.validate().is_ok(),
+            "{:?}",
+            workflow.spec.validate()
+        );
+        let paths: Vec<_> = workflow
+            .spec
+            .cel_expressions()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "triggers[0].filter",
+                "triggers[0].input",
+                "steps.attack.agent.input",
+                "steps.triage.map.items",
+                "steps.triage.map.steps.review.humanTask.title",
+                "steps.triage.map.steps.file.condition",
+                "steps.triage.map.steps.file.then.issue.agent.input",
+            ]
+        );
+
+        let rendered = serde_yaml::to_string(&workflow).unwrap();
+        let again: Workflow = serde_yaml::from_str(&rendered).unwrap();
+        assert_eq!(again.spec, workflow.spec);
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_ids_and_zero_limits() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": [
+                {"id": "a", "timer": {"duration": "1s"}},
+                {"id": "a", "timer": {"duration": "1s"}}
+            ]
+        }))
+        .unwrap();
+        assert!(spec.validate().unwrap_err().contains("duplicated"));
+
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": []
+        }))
+        .unwrap();
+        assert!(spec.validate().unwrap_err().contains("no steps"));
+
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{"id": "each", "map": {"items": "input.xs", "maxConcurrency": 0, "steps": [
+                {"id": "one", "timer": {"duration": "1s"}}
+            ]}}]
+        }))
+        .unwrap();
+        assert!(spec.validate().unwrap_err().contains("maxConcurrency"));
+
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{"id": "again", "loop": {"while": "false", "maxIterations": 0, "steps": [
+                {"id": "one", "timer": {"duration": "1s"}}
+            ]}}]
+        }))
+        .unwrap();
+        assert!(spec.validate().unwrap_err().contains("maxIterations"));
+    }
+
+    #[test]
+    fn policy_spec_carries_optional_project_and_text() {
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "project": "siege",
+            "text": "permit(principal, action, resource);"
+        }))
+        .unwrap();
+        assert_eq!(spec.project.as_deref(), Some("siege"));
+        let rendered = serde_json::to_value(&spec).unwrap();
+        assert_eq!(rendered["text"], "permit(principal, action, resource);");
+
+        let org_wide: PolicySpec =
+            serde_json::from_value(json!({"text": "permit(principal, action, resource);"}))
+                .unwrap();
+        assert!(org_wide.project.is_none());
+        assert!(serde_json::to_value(&org_wide).unwrap()["project"].is_null());
     }
 }

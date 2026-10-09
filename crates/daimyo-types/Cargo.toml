@@ -24,3 +24,4 @@ k8s-openapi.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 insta.workspace = true
+serde_yaml.workspace = true

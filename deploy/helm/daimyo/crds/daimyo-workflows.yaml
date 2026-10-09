@@ -1,0 +1,345 @@
+# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
+# (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) via
+# `CustomResourceExt::crd` — the same call the `daimyo-server crds` subcommand
+# (bins/daimyo-server/src/wiring.rs: `crds_yaml`) makes. Re-running
+# `cargo run -p daimyo-server -- crds` must reproduce these files. Do not edit
+# by hand. Installed by Helm 3 (crds/ directory, not templated).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: workflows.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: Workflow
+    plural: workflows
+    shortNames:
+    - dwf
+    singular: workflow
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for WorkflowSpec via `CustomResource`
+        properties:
+          spec:
+            description: '`Workflow` spec (§6.1, §11): a graph of steps, an input schema and triggers.'
+            properties:
+              input:
+                description: Input schema the workflow run validates against (§11.1).
+                properties:
+                  schema:
+                    description: JSON Schema the run input is validated against.
+                required:
+                - schema
+                type: object
+              project:
+                description: Project the workflow belongs to.
+                pattern: ^[a-z][a-z0-9-]{1,30}$
+                type: string
+              steps:
+                description: The step graph, executed in order.
+                items:
+                  anyOf:
+                  - required:
+                    - agent
+                  - required:
+                    - humanTask
+                  - required:
+                    - waitEvent
+                  - required:
+                    - timer
+                  - required:
+                    - parallel
+                  - required:
+                    - map
+                  - required:
+                    - loop
+                  - required:
+                    - workflow
+                  - required:
+                    - condition
+                  description: |-
+                    One step of a workflow graph (§11.1).
+
+                    `kind` is flattened, so exactly one step type is a sibling of `id` — the
+                    shape §11.2 writes (`condition` next to `then`/`else`).
+                  properties:
+                    agent:
+                      description: 'An `agent` step: one run of an operation (§11.1).'
+                      properties:
+                        agent:
+                          description: Agent to run.
+                          type: string
+                        input:
+                          description: CEL expression building the run input.
+                          type: string
+                        operation:
+                          description: Operation of that agent.
+                          type: string
+                      required:
+                      - agent
+                      - input
+                      - operation
+                      type: object
+                    condition:
+                      description: CEL expression selecting the branch.
+                      type: string
+                    else:
+                      description: Steps run when `condition` is false.
+                      items:
+                        $ref: '#/components/schemas/WorkflowStep'
+                      type: array
+                    humanTask:
+                      description: |-
+                        A `humanTask` step (§11.1, §11.4).
+
+                        `title` and `description` are CEL expressions evaluated when the task is
+                        created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                      properties:
+                        assignees:
+                          description: Users or groups allowed to resolve the task.
+                          items:
+                            type: string
+                          type: array
+                        decisions:
+                          description: Decisions the resolver may choose.
+                          items:
+                            type: string
+                          type: array
+                        description:
+                          description: CEL expression producing the task description.
+                          nullable: true
+                          type: string
+                        form:
+                          description: JSON Schema form the resolution values validate against.
+                        title:
+                          description: CEL expression producing the task title.
+                          type: string
+                      required:
+                      - assignees
+                      - decisions
+                      - form
+                      - title
+                      type: object
+                    id:
+                      description: Step id, unique among its siblings.
+                      type: string
+                    loop:
+                      description: A `loop` step (§11.1).
+                      properties:
+                        maxIterations:
+                          description: The most iterations the loop may run.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        steps:
+                          description: The sub-graph repeated each iteration.
+                          items:
+                            $ref: '#/components/schemas/WorkflowStep'
+                          type: array
+                        while:
+                          description: CEL condition; the sub-graph repeats while it is true.
+                          type: string
+                      required:
+                      - maxIterations
+                      - steps
+                      - while
+                      type: object
+                    map:
+                      description: A `map` step (§11.1).
+                      properties:
+                        items:
+                          description: CEL expression producing the list to iterate.
+                          type: string
+                        maxConcurrency:
+                          description: How many elements may run at once.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        steps:
+                          description: The sub-graph run for each element.
+                          items:
+                            $ref: '#/components/schemas/WorkflowStep'
+                          type: array
+                      required:
+                      - items
+                      - maxConcurrency
+                      - steps
+                      type: object
+                    onFailure:
+                      $ref: '#/components/schemas/WorkflowStep'
+                      description: Compensation step run when this step fails after retries.
+                      nullable: true
+                    parallel:
+                      description: A `parallel` step (§11.1).
+                      properties:
+                        branches:
+                          description: Branches run concurrently; each branch is an ordered step list.
+                          items:
+                            items:
+                              $ref: '#/components/schemas/WorkflowStep'
+                            type: array
+                          type: array
+                      required:
+                      - branches
+                      type: object
+                    retry:
+                      description: Retry policy; absent means no retry (§11.1, D14).
+                      nullable: true
+                      properties:
+                        backoff:
+                          description: Backoff between attempts.
+                          properties:
+                            initial:
+                              description: Delay before the first retry.
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                            max:
+                              description: The longest delay between attempts.
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                          required:
+                          - initial
+                          - max
+                          type: object
+                        maxAttempts:
+                          description: How many times the step may be attempted, including the first.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                      required:
+                      - backoff
+                      - maxAttempts
+                      type: object
+                    then:
+                      default: []
+                      description: Steps run when `condition` is true.
+                      items:
+                        $ref: '#/components/schemas/WorkflowStep'
+                      type: array
+                    timeout:
+                      description: Deadline for this step.
+                      nullable: true
+                      pattern: ^[0-9]+(s|m|h|d)$
+                      type: string
+                    timer:
+                      description: |-
+                        A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                        Exactly one of `duration` and `until` is set.
+                      properties:
+                        duration:
+                          description: How long to wait.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        until:
+                          description: CEL expression producing the timestamp to wait until.
+                          nullable: true
+                          type: string
+                      type: object
+                    waitEvent:
+                      description: A `waitEvent` step (§11.1).
+                      properties:
+                        filter:
+                          description: CEL filter the event must match.
+                          nullable: true
+                          type: string
+                        subject:
+                          description: NATS subject to wait on.
+                          type: string
+                      required:
+                      - subject
+                      type: object
+                    workflow:
+                      description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                      properties:
+                        input:
+                          description: CEL expression building that workflow's input.
+                          nullable: true
+                          type: string
+                        workflow:
+                          description: Name of the workflow to start.
+                          type: string
+                      required:
+                      - workflow
+                      type: object
+                  required:
+                  - id
+                  type: object
+                type: array
+              timeout:
+                description: Deadline for the whole workflow run.
+                nullable: true
+                pattern: ^[0-9]+(s|m|h|d)$
+                type: string
+              triggers:
+                description: Event triggers that start a workflow run (§11.2).
+                items:
+                  description: A trigger starting a workflow run from a NATS event (§11.2).
+                  properties:
+                    filter:
+                      description: CEL filter deciding whether to start a run.
+                      nullable: true
+                      type: string
+                    input:
+                      description: CEL expression building the workflow input.
+                      nullable: true
+                      type: string
+                    subject:
+                      description: NATS subject to listen on.
+                      type: string
+                  required:
+                  - subject
+                  type: object
+                type: array
+            required:
+            - input
+            - project
+            - steps
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Workflow
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

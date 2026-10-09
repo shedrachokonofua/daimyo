@@ -22,14 +22,14 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
             && let Err(err) = Expr::compile(filter)
         {
             conditions.push(cel_invalid(format!(
-                "trigger {index} filter is invalid: {err}"
+                "triggers[{index}].filter expression is invalid: {err}"
             )));
         }
         if let Some(input) = &trigger.input
             && let Err(err) = Expr::compile(input)
         {
             conditions.push(cel_invalid(format!(
-                "trigger {index} input is invalid: {err}"
+                "triggers[{index}].input expression is invalid: {err}"
             )));
         }
     }
@@ -92,7 +92,9 @@ pub fn validate_policy(spec: &PolicySpec) -> Option<Condition> {
 
 /// Checks that the workflow input schema compiles as a JSON Schema.
 fn input_schema_compiles(schema: &serde_json::Value) -> Result<(), String> {
-    jsonschema::validator_for(schema).map(|_| ()).map_err(|err| err.to_string())
+    jsonschema::validator_for(schema)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -141,24 +143,33 @@ mod tests {
         assert_eq!(conditions[0].r#type, "Ready");
         assert_eq!(conditions[0].status, "False");
         assert_eq!(conditions[0].reason, CEL_INVALID_REASON);
+        assert!(
+            conditions[0].message.contains("triggers[0].filter"),
+            "{}",
+            conditions[0].message
+        );
     }
 
     #[test]
     fn section_11_2_workflow_compiles_clean() {
         let workflow: daimyo_types::crd::Workflow = serde_yaml::from_str(
             r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Workflow
+metadata: { name: staging-attack, namespace: org-seven30 }
 spec:
   project: siege
   input:
-    schema: { type: object }
+    schema: { type: object, required: [product, stagingUrl, sha], properties: { product: {type: string}, stagingUrl: {type: string}, sha: {type: string} } }
   triggers:
     - subject: daimyo.seven30.ext.ci
       filter: 'event.data.status == "smoke_passed"'
-      input: '{"product": event.data.product}'
+      input: '{"product": event.data.product, "stagingUrl": event.data.url, "sha": event.data.sha}'
   timeout: 6h
   steps:
     - id: attack
-      agent: { agent: siege, operation: attack, input: '{"sha": input.sha}' }
+      agent: { agent: siege, operation: attack, input: '{"stagingUrl": input.stagingUrl, "repo": "seven30/" + input.product, "sha": input.sha}' }
+      timeout: 2h
     - id: triage
       map:
         items: 'steps.attack.output.findings'
@@ -167,16 +178,23 @@ spec:
           - id: review
             humanTask:
               title: '"Siege finding: " + item.title'
+              assignees: ["group:seven30-developer"]
+              form: { $ref: "configmap://siege-schemas/triage.form.json" }
               decisions: [accept, reject]
+            timeout: 72h
           - id: file
             condition: 'steps.review.output.decision == "accept"'
             then:
               - id: issue
-                agent: { agent: siege, operation: file-issue, input: '{"finding": item}' }
+                agent: { agent: siege, operation: file-issue, input: '{"finding": item, "notes": steps.review.output.values.notes}' }
 "#,
         )
         .unwrap();
-        assert!(validate_workflow(&workflow.spec).is_empty());
+        assert!(
+            validate_workflow(&workflow.spec).is_empty(),
+            "{:?}",
+            validate_workflow(&workflow.spec)
+        );
     }
 
     #[test]
@@ -188,9 +206,16 @@ spec:
         }))
         .unwrap();
         let conditions = validate_workflow(&spec);
+        let invalid = conditions
+            .iter()
+            .find(|c| c.reason == CEL_INVALID_REASON)
+            .expect("a CelInvalid condition");
+        assert_eq!(invalid.r#type, "Ready");
+        assert_eq!(invalid.status, "False");
         assert!(
-            conditions.iter().any(|c| c.reason == CEL_INVALID_REASON),
-            "{conditions:?}"
+            invalid.message.contains("steps.wait.waitEvent.filter"),
+            "{}",
+            invalid.message
         );
     }
 
@@ -207,5 +232,23 @@ spec:
             conditions.iter().any(|c| c.reason == "WorkflowInvalid"),
             "{conditions:?}"
         );
+    }
+
+    #[test]
+    fn valid_cedar_loads_and_invalid_cedar_is_policy_invalid() {
+        let ok = PolicySpec {
+            project: None,
+            text: "permit(principal, action, resource);".to_owned(),
+        };
+        assert!(validate_policy(&ok).is_none());
+
+        let bad = PolicySpec {
+            project: Some("siege".to_owned()),
+            text: "permit (".to_owned(),
+        };
+        let condition = validate_policy(&bad).expect("invalid cedar");
+        assert_eq!(condition.r#type, "Ready");
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, "PolicyInvalid");
     }
 }
