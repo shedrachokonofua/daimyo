@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM event_waits WHERE workflow_run_id = $1 AND matched_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "303f1f19b7f3cbb610f0d3807514aedc5b43f56a0f704af55f21626e7471366d"
+}

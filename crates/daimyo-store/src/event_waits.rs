@@ -151,3 +151,79 @@ pub async fn delete(conn: &mut PgConnection, id: &str) -> Result<()> {
         .await?;
     Ok(())
 }
+
+/// Reads the open wait of one step, locking the row.
+pub async fn get_open_for_step(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+) -> Result<Option<EventWaitRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, subject, filter, workflow_run_id, step_path,
+               deadline, matched_at, created_at
+        FROM event_waits
+        WHERE workflow_run_id = $1 AND step_path = $2 AND matched_at IS NULL
+        FOR UPDATE
+        "#,
+        workflow_run_id,
+        step_path
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| EventWaitRow {
+        id: row.id,
+        org_id: row.org_id,
+        subject: row.subject,
+        filter: row.filter,
+        workflow_run_id: row.workflow_run_id,
+        step_path: row.step_path,
+        deadline: row.deadline,
+        matched_at: row.matched_at,
+        created_at: row.created_at,
+    }))
+}
+
+/// Deletes every still-open wait of a workflow run.
+pub async fn delete_open_for_run(conn: &mut PgConnection, workflow_run_id: &str) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM event_waits WHERE workflow_run_id = $1 AND matched_at IS NULL",
+        workflow_run_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads the matched wait of one step, if an event already completed it.
+pub async fn latest_matched(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+) -> Result<Option<EventWaitRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, subject, filter, workflow_run_id, step_path,
+               deadline, matched_at, created_at
+        FROM event_waits
+        WHERE workflow_run_id = $1 AND step_path = $2 AND matched_at IS NOT NULL
+        ORDER BY matched_at DESC
+        LIMIT 1
+        "#,
+        workflow_run_id,
+        step_path
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| EventWaitRow {
+        id: row.id,
+        org_id: row.org_id,
+        subject: row.subject,
+        filter: row.filter,
+        workflow_run_id: row.workflow_run_id,
+        step_path: row.step_path,
+        deadline: row.deadline,
+        matched_at: row.matched_at,
+        created_at: row.created_at,
+    }))
+}

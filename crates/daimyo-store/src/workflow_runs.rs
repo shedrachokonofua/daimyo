@@ -333,3 +333,36 @@ pub async fn list_by_workflow(
     .await?;
     rows.into_iter().map(|row| workflow_run_row!(row)).collect()
 }
+
+/// Clears the advance lease, so another replica can claim the run at once.
+pub async fn clear_lease(conn: &mut PgConnection, id: &str) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE workflow_runs
+        SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+        WHERE id = $1
+        "#,
+        id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one workflow run and locks its row for the rest of the transaction.
+pub async fn get_for_update(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRunRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, workflow, generation, input, state, failure,
+               output, deadline, trigger, principal, act, needs_advance,
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at
+        FROM workflow_runs
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| workflow_run_row!(row)).transpose()
+}

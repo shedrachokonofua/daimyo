@@ -12,6 +12,7 @@ daimyo-types.workspace = true
 daimyo-store.workspace = true
 daimyo-expr.workspace = true
 daimyo-events.workspace = true
+daimyo-authz.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-stream.workspace = true
@@ -22,3 +23,11 @@ serde_json.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+sqlx.workspace = true
+jsonschema.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

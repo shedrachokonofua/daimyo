@@ -1,0 +1,996 @@
+//! Integration tests for the workflow engine (§11).
+//!
+//! These need the dev stack:
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
+//! cargo test -p daimyo-workflow`. Each test migrates its own database.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use daimyo_authz::Authorizer;
+use daimyo_store::workflow_runs::WorkflowRunState;
+use daimyo_store::workflow_steps::WorkflowStepState;
+use daimyo_store::{Store, outbox, workflow_runs, workflow_steps, workflows};
+use daimyo_types::crd::WorkflowSpec;
+use daimyo_types::events::CloudEvent;
+use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_workflow::{
+    CreateRunRequest, HumanTaskQuery, HumanTasks, Resolution, RunLauncher, RunRef, StartWorkflow,
+    WorkflowAdmission, WorkflowDeps, WorkflowEngine,
+};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+const ORG: &str = "seven30";
+const PROJECT: &str = "siege";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack and export \
+             DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+async fn fresh_store() -> Store {
+    let base = base_url();
+    let name = format!(
+        "daimyo_test_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
+    let mut conn = PgConnection::connect(&base).await.expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await
+        .expect("create database");
+    conn.close().await.expect("close");
+    let owner = url_for(&base, "daimyo", &name);
+    Store::migrate(&owner).await.expect("migrate");
+    Store::connect(&url_for(&base, "daimyo_api", &name), &owner)
+        .await
+        .expect("connect pools")
+}
+
+/// An in-memory launcher. `start_run` is idempotent on the key and, unless
+/// `hold` is set, completes the run with the scripted output immediately.
+struct FakeLauncher {
+    inner: Mutex<FakeInner>,
+}
+
+struct FakeInner {
+    /// Outputs keyed by `agent/operation`.
+    scripts: HashMap<String, Value>,
+    /// Runs that stay non-terminal until [`FakeLauncher::complete`].
+    held: HashMap<String, bool>,
+    runs: HashMap<String, FakeRun>,
+    by_key: HashMap<String, String>,
+    starts: Vec<String>,
+}
+
+struct FakeRun {
+    state: RunState,
+    output: Value,
+}
+
+impl FakeLauncher {
+    fn new(scripts: &[(&str, Value)]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(FakeInner {
+                scripts: scripts
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+                held: HashMap::new(),
+                runs: HashMap::new(),
+                by_key: HashMap::new(),
+                starts: Vec::new(),
+            }),
+        })
+    }
+
+    fn hold(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .held
+            .insert(key.to_owned(), true);
+    }
+
+    fn complete(&self, run: &str, output: Value) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.runs.get_mut(run) {
+            existing.state = RunState::Succeeded;
+            existing.output = output;
+        }
+    }
+
+    fn fail(&self, run: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.runs.get_mut(run) {
+            existing.state = RunState::Failed;
+        }
+    }
+
+    /// Stops holding an operation, so later starts of it complete immediately.
+    fn release(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .held
+            .insert(key.to_owned(), false);
+    }
+
+    fn starts(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").starts.clone()
+    }
+}
+
+#[async_trait]
+impl RunLauncher for FakeLauncher {
+    async fn start_run(
+        &self,
+        _principal: &Principal,
+        req: CreateRunRequest,
+    ) -> Result<RunRef, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
+            return Ok(RunRef {
+                id: existing.parse().expect("run id"),
+            });
+        }
+        let id = RunId::generate();
+        let key = format!("{}/{}", req.agent, req.operation);
+        let output = inner.scripts.get(&key).cloned().unwrap_or(Value::Null);
+        let held = inner.held.get(&key).copied().unwrap_or(false);
+        inner.runs.insert(
+            id.to_string(),
+            FakeRun {
+                state: if held {
+                    RunState::Running
+                } else {
+                    RunState::Succeeded
+                },
+                output,
+            },
+        );
+        inner
+            .by_key
+            .insert(req.idempotency_key.clone(), id.to_string());
+        inner
+            .starts
+            .push(format!("{} {}", req.operation, req.idempotency_key));
+        Ok(RunRef { id })
+    }
+
+    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+        let inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .runs
+            .get(run.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        let value = existing
+            .state
+            .is_terminal()
+            .then(|| existing.output.clone());
+        Ok((existing.state, value))
+    }
+}
+
+struct BaselineAuthz;
+
+#[async_trait]
+impl daimyo_workflow::AuthzSource for BaselineAuthz {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        Ok(Arc::new(permit_workflows()))
+    }
+}
+fn permit_workflows() -> Authorizer {
+    let permits = [
+        (
+            "org-workflow-start",
+            r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+        ),
+        (
+            "org-workflow-read",
+            r#"permit(principal, action == Action::"workflow::read", resource is WorkflowRun);"#,
+        ),
+        (
+            "org-workflow-cancel",
+            r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
+        ),
+        (
+            "org-task-read",
+            r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+        ),
+        (
+            "org-task-resolve",
+            r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+        ),
+    ];
+    let owned: Vec<(String, String)> = permits
+        .into_iter()
+        .map(|(id, text)| (id.to_owned(), text.to_owned()))
+        .collect();
+    Authorizer::new(&owned).expect("policies validate")
+}
+
+fn user() -> Principal {
+    Principal::User {
+        org: ORG.parse().unwrap(),
+        id: "shdrch".to_owned(),
+        groups: vec!["group:seven30-developer".to_owned()],
+    }
+}
+
+struct World {
+    store: Store,
+    launcher: Arc<FakeLauncher>,
+    deps: Arc<WorkflowDeps>,
+}
+
+impl World {
+    async fn new(scripts: &[(&str, Value)]) -> Self {
+        let store = fresh_store().await;
+        let launcher = FakeLauncher::new(scripts);
+        let deps = Arc::new(WorkflowDeps {
+            store: store.share(),
+            runs: launcher.clone(),
+            replica_id: "test".to_owned(),
+        });
+        Self {
+            store,
+            launcher,
+            deps,
+        }
+    }
+
+    async fn mirror(&self, name: &str, spec: Value) {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflows::upsert(&mut tx, ORG, PROJECT, name, &spec, 1)
+            .await
+            .expect("upsert");
+        tx.commit().await.expect("commit");
+    }
+
+    fn admission(&self) -> WorkflowAdmission {
+        WorkflowAdmission::new(self.deps.clone(), Arc::new(BaselineAuthz))
+    }
+
+    fn tasks(&self) -> HumanTasks {
+        HumanTasks::new(self.deps.clone(), Arc::new(BaselineAuthz))
+    }
+
+    fn engine(&self) -> WorkflowEngine {
+        WorkflowEngine::new(self.deps.clone())
+    }
+
+    async fn start(&self, name: &str, input: Value) -> String {
+        let view = self
+            .admission()
+            .start(
+                &user(),
+                StartWorkflow {
+                    org: ORG.parse().unwrap(),
+                    project: PROJECT.parse().unwrap(),
+                    workflow: name.to_owned(),
+                    input,
+                    idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                    trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+                },
+            )
+            .await
+            .expect("start");
+        view.id
+    }
+
+    /// Advances until the run is terminal or `limit` rounds pass.
+    async fn drain(&self, id: &str, limit: usize) -> WorkflowRunState {
+        for _ in 0..limit {
+            daimyo_workflow::advance_until_idle(&self.deps, id)
+                .await
+                .expect("advance");
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let row = workflow_runs::get(&mut tx, id)
+                .await
+                .expect("get")
+                .expect("row");
+            if row.state.is_terminal() {
+                return row.state;
+            }
+        }
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflow_runs::get(&mut tx, id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state
+    }
+}
+
+fn spec(steps: Value) -> Value {
+    json!({
+        "project": PROJECT,
+        "input": {"schema": {"type": "object"}},
+        "steps": steps,
+    })
+}
+
+fn agent(id: &str, operation: &str, input: &str) -> Value {
+    json!({
+        "id": id,
+        "agent": {"agent": "siege", "operation": operation, "input": input}
+    })
+}
+
+async fn step_state(store: &Store, run: &str, path: &str) -> Option<WorkflowStepState> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, run)
+        .await
+        .expect("steps");
+    rows.into_iter()
+        .filter(|row| row.step_path == path)
+        .max_by_key(|row| row.attempt)
+        .map(|row| row.state)
+}
+
+async fn step_output(store: &Store, run: &str, path: &str) -> Option<Value> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, run)
+        .await
+        .expect("steps");
+    rows.into_iter()
+        .filter(|row| row.step_path == path)
+        .max_by_key(|row| row.attempt)
+        .and_then(|row| row.output)
+}
+
+#[tokio::test]
+async fn each_step_type_runs() {
+    let world = World::new(&[
+        ("siege/attack", json!({"findings": [{"title": "xss"}]})),
+        ("siege/file-issue", json!({"filed": true})),
+    ])
+    .await;
+    world
+        .mirror(
+            "kinds",
+            spec(json!([
+                agent("attack", "attack", "{\"url\": input.url}"),
+                {"id": "pause", "timer": {"until": "\"2000-01-01T00:00:00Z\""}},
+                {"id": "gate", "condition": "true", "then": [agent("file", "file-issue", "{\"ok\": true}")]},
+            ])),
+        )
+        .await;
+    let id = world
+        .start("kinds", json!({"url": "https://staging"}))
+        .await;
+    let state = world.drain(&id, 12).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_state(&world.store, &id, "steps.attack").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+    assert_eq!(
+        step_output(&world.store, &id, "steps.attack").await,
+        Some(json!({"findings": [{"title": "xss"}]}))
+    );
+    assert_eq!(
+        step_state(&world.store, &id, "steps.gate.then.file").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn retry_backs_off_then_succeeds() {
+    let world = World::new(&[("siege/flaky", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/flaky");
+    world
+        .mirror(
+            "retrying",
+            spec(json!([{
+                "id": "work",
+                "agent": {"agent": "siege", "operation": "flaky", "input": "{}"},
+                "retry": {"maxAttempts": 3, "backoff": {"initial": "1s", "max": "8s"}}
+            }])),
+        )
+        .await;
+    let id = world.start("retrying", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("first");
+    let run_id = {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        let rows = workflow_steps::list_by_run(&mut tx, &id)
+            .await
+            .expect("steps");
+        rows[0].run_id.clone().expect("run")
+    };
+    world.launcher.fail(&run_id);
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("failed attempt");
+    // The backoff has not elapsed, so no second attempt exists yet.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, &id)
+        .await
+        .expect("steps");
+    drop(tx);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, WorkflowStepState::Failed);
+
+    // Pretend the backoff elapsed by rewinding the attempt's end.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE workflow_steps SET ended_at = now() - interval '1 hour' WHERE workflow_run_id = $1",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .expect("rewind");
+    workflow_runs::flag_for_advance(&mut tx, &id)
+        .await
+        .expect("flag");
+    tx.commit().await.expect("commit");
+    world.launcher.release("siege/flaky");
+    let state = world.drain(&id, 6).await;
+    if state != WorkflowRunState::Succeeded {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        let rows = workflow_steps::list_by_run(&mut tx, &id)
+            .await
+            .expect("steps");
+        panic!(
+            "state {state:?} steps {rows:?} starts {:?}",
+            world.launcher.starts()
+        );
+    }
+    assert_eq!(world.launcher.starts().len(), 2);
+    assert!(world.launcher.starts()[1].ends_with("/2"));
+}
+
+#[tokio::test]
+async fn on_failure_runs_compensation() {
+    let world = World::new(&[("siege/cleanup", json!({"cleaned": true}))]).await;
+    world.launcher.hold("siege/boom");
+    world
+        .mirror(
+            "compensated",
+            spec(json!([{
+                "id": "work",
+                "agent": {"agent": "siege", "operation": "boom", "input": "{}"},
+                "onFailure": {"id": "undo", "agent": {"agent": "siege", "operation": "cleanup", "input": "{}"}}
+            }])),
+        )
+        .await;
+    let id = world.start("compensated", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("start");
+    let run_id = {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        workflow_steps::list_by_run(&mut tx, &id)
+            .await
+            .expect("steps")[0]
+            .run_id
+            .clone()
+            .expect("run")
+    };
+    world.launcher.fail(&run_id);
+    let state = world.drain(&id, 8).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_state(&world.store, &id, "steps.work.onFailure.undo").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn workflow_timeout_fails_the_run() {
+    let world = World::new(&[]).await;
+    let mut body = spec(json!([{"id": "pause", "timer": {"duration": "1h"}}]));
+    body["timeout"] = json!("1s");
+    world.mirror("slow", body).await;
+    let id = world.start("slow", json!({})).await;
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE workflow_runs SET deadline = now() - interval '1 second' WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .expect("expire");
+    tx.commit().await.expect("commit");
+    let state = world.drain(&id, 4).await;
+    assert_eq!(state, WorkflowRunState::TimedOut);
+}
+
+#[tokio::test]
+async fn step_timeout_fails_the_step() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("siege/slow");
+    world
+        .mirror(
+            "step-timeout",
+            spec(json!([{
+                "id": "work",
+                "timeout": "1s",
+                "agent": {"agent": "siege", "operation": "slow", "input": "{}"}
+            }])),
+        )
+        .await;
+    let id = world.start("step-timeout", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("start");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE workflow_steps SET started_at = now() - interval '1 hour' WHERE workflow_run_id = $1",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .expect("age");
+    workflow_runs::flag_for_advance(&mut tx, &id)
+        .await
+        .expect("flag");
+    tx.commit().await.expect("commit");
+    let state = world.drain(&id, 4).await;
+    assert_eq!(state, WorkflowRunState::Failed);
+}
+
+#[tokio::test]
+async fn crash_between_start_and_commit_does_not_duplicate_the_run() {
+    let world = World::new(&[("siege/attack", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/attack");
+    world
+        .mirror("once", spec(json!([agent("attack", "attack", "{}")])))
+        .await;
+    let id = world.start("once", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("start");
+    assert_eq!(world.launcher.starts().len(), 1);
+    let key = world.launcher.starts()[0].clone();
+    assert_eq!(key, format!("attack {id}/steps.attack/1"));
+    // Simulate the crash: the agent run exists (idempotency key recorded by
+    // the launcher) but the step row was rolled back.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query("DELETE FROM workflow_steps WHERE workflow_run_id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .expect("drop step");
+    workflow_runs::flag_for_advance(&mut tx, &id)
+        .await
+        .expect("flag");
+    tx.commit().await.expect("commit");
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("resume");
+    assert_eq!(
+        world.launcher.starts().len(),
+        1,
+        "resume reused the idempotency key"
+    );
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, &id)
+        .await
+        .expect("steps");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].run_id.is_some());
+}
+
+#[tokio::test]
+async fn human_task_resolve_checks_authz_validation_and_expiry() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "triage",
+            spec(json!([{
+                "id": "review",
+                "timeout": "72h",
+                "humanTask": {
+                    "title": "\"review\"",
+                    "assignees": ["user:shdrch"],
+                    "form": {"type": "object", "required": ["notes"], "properties": {"notes": {"type": "string"}}},
+                    "decisions": ["accept", "reject"]
+                }
+            }])),
+        )
+        .await;
+    let id = world.start("triage", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("task created");
+    let task_id = {
+        let page = world
+            .tasks()
+            .list(
+                &user(),
+                HumanTaskQuery {
+                    assignee: Some("me".to_owned()),
+                    limit: 10,
+                    ..HumanTaskQuery::default()
+                },
+            )
+            .await
+            .expect("list");
+        assert_eq!(page.items.len(), 1);
+        page.items[0].id.clone()
+    };
+    let stranger = Principal::User {
+        org: ORG.parse().unwrap(),
+        id: "other".to_owned(),
+        groups: Vec::new(),
+    };
+    let denied = world
+        .tasks()
+        .resolve(
+            &stranger,
+            &task_id,
+            Resolution {
+                decision: "accept".to_owned(),
+                values: json!({"notes": "ok"}),
+            },
+        )
+        .await
+        .expect_err("stranger");
+    assert_eq!(denied.kind, ProblemKind::PolicyDenied);
+
+    let invalid = world
+        .tasks()
+        .resolve(
+            &user(),
+            &task_id,
+            Resolution {
+                decision: "accept".to_owned(),
+                values: json!({}),
+            },
+        )
+        .await
+        .expect_err("schema");
+    assert_eq!(invalid.kind, ProblemKind::InvalidInput);
+
+    let bad_decision = world
+        .tasks()
+        .resolve(
+            &user(),
+            &task_id,
+            Resolution {
+                decision: "defer".to_owned(),
+                values: json!({"notes": "later"}),
+            },
+        )
+        .await
+        .expect_err("decision");
+    assert_eq!(bad_decision.kind, ProblemKind::InvalidInput);
+
+    let resolved = world
+        .tasks()
+        .resolve(
+            &user(),
+            &task_id,
+            Resolution {
+                decision: "accept".to_owned(),
+                values: json!({"notes": "real"}),
+            },
+        )
+        .await
+        .expect("resolve");
+    assert_eq!(resolved.state, "resolved");
+    assert_eq!(resolved.decision.as_deref(), Some("accept"));
+    let state = world.drain(&id, 4).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+
+    // Expiry: a second task past its deadline becomes `expired` and the step fails.
+    world
+        .mirror(
+            "expiring",
+            spec(json!([{
+                "id": "review",
+                "timeout": "1s",
+                "humanTask": {
+                    "title": "\"review\"",
+                    "assignees": ["user:shdrch"],
+                    "form": {"type": "object"},
+                    "decisions": ["accept"]
+                }
+            }])),
+        )
+        .await;
+    let id = world.start("expiring", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("created");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE human_tasks SET expires_at = now() - interval '1 second' WHERE workflow_run_id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .expect("expire");
+    workflow_runs::flag_for_advance(&mut tx, &id)
+        .await
+        .expect("flag");
+    tx.commit().await.expect("commit");
+    let state = world.drain(&id, 4).await;
+    assert_eq!(state, WorkflowRunState::Failed);
+}
+
+#[tokio::test]
+async fn parallel_and_map_converge_across_completion_orders() {
+    let world = World::new(&[
+        ("siege/left", json!({"n": 1})),
+        ("siege/right", json!({"n": 2})),
+        ("siege/item", json!({"seen": true})),
+    ])
+    .await;
+    world.launcher.hold("siege/left");
+    world.launcher.hold("siege/right");
+    world.launcher.hold("siege/item");
+    world
+        .mirror(
+            "fanout",
+            spec(json!([
+                {
+                    "id": "both",
+                    "parallel": {"branches": [
+                        [agent("left", "left", "{}")],
+                        [agent("right", "right", "{}")]
+                    ]}
+                },
+                {
+                    "id": "each",
+                    "map": {
+                        "items": "input.items",
+                        "maxConcurrency": 2,
+                        "steps": [agent("item", "item", "{\"item\": item}")]
+                    }
+                }
+            ])),
+        )
+        .await;
+    let id = world.start("fanout", json!({"items": ["a", "b"]})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("started");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, &id)
+        .await
+        .expect("steps");
+    drop(tx);
+    let mut pending: Vec<String> = rows.iter().filter_map(|row| row.run_id.clone()).collect();
+    // Complete in reverse order of creation; the final state must not depend on it.
+    pending.reverse();
+    world.launcher.release("siege/left");
+    world.launcher.release("siege/right");
+    world.launcher.release("siege/item");
+    for run in &pending {
+        world.launcher.complete(run, json!({"n": 1, "seen": true}));
+        world.engine().on_run_terminal(run).await.expect("flag");
+        daimyo_workflow::advance_until_idle(&world.deps, &id)
+            .await
+            .expect("advance");
+    }
+    // Branches and map elements start as earlier ones complete, so finish
+    // whatever is still running once every operation has been released.
+    for _ in 0..8 {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        let rows = workflow_steps::list_by_run(&mut tx, &id)
+            .await
+            .expect("steps");
+        drop(tx);
+        let running: Vec<String> = rows
+            .iter()
+            .filter(|row| row.state == WorkflowStepState::Running)
+            .filter_map(|row| row.run_id.clone())
+            .collect();
+        if running.is_empty() {
+            break;
+        }
+        for run in &running {
+            world.launcher.complete(run, json!({"n": 1, "seen": true}));
+            world.engine().on_run_terminal(run).await.expect("flag");
+        }
+        daimyo_workflow::advance_until_idle(&world.deps, &id)
+            .await
+            .expect("advance");
+    }
+    let state = world.drain(&id, 8).await;
+    if state != WorkflowRunState::Succeeded {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        let rows = workflow_steps::list_by_run(&mut tx, &id)
+            .await
+            .expect("steps");
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|row| format!("{} {:?} a{}", row.step_path, row.state, row.attempt))
+            .collect();
+        panic!("state {state:?} steps {summary:?}");
+    }
+}
+
+#[tokio::test]
+async fn staging_attack_files_one_issue() {
+    let findings = json!({"findings": [
+        {"title": "xss"},
+        {"title": "sqli"}
+    ]});
+    let world = World::new(&[
+        ("siege/attack", findings),
+        ("siege/file-issue", json!({"filed": true})),
+    ])
+    .await;
+    let document = serde_json::to_value(
+        serde_json::from_str::<WorkflowSpec>(
+            r#"{
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "timeout": "6h",
+                "steps": [
+                    {"id": "attack", "timeout": "2h",
+                     "agent": {"agent": "siege", "operation": "attack",
+                               "input": "{\"stagingUrl\": input.stagingUrl}"}},
+                    {"id": "triage",
+                     "map": {"items": "steps.attack.output.findings", "maxConcurrency": 5,
+                             "steps": [
+                                 {"id": "review", "timeout": "72h",
+                                  "humanTask": {"title": "\"Siege finding: \" + item.title",
+                                                "assignees": ["user:shdrch"],
+                                                "form": {"type": "object", "properties": {"notes": {"type": "string"}}},
+                                                "decisions": ["accept", "reject"]}},
+                                 {"id": "file", "condition": "steps.review.output.decision == \"accept\"",
+                                  "then": [
+                                      {"id": "issue",
+                                       "agent": {"agent": "siege", "operation": "file-issue",
+                                                 "input": "{\"finding\": item}"}}
+                                  ]}
+                             ]}}
+                ]
+            }"#,
+        )
+        .expect("spec"),
+    )
+    .expect("value");
+    world.mirror("staging-attack", document).await;
+    let id = world
+        .start(
+            "staging-attack",
+            json!({"product": "marrow", "stagingUrl": "https://staging", "sha": "abc"}),
+        )
+        .await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("attack and tasks");
+    let page = world
+        .tasks()
+        .list(
+            &user(),
+            HumanTaskQuery {
+                assignee: Some("me".to_owned()),
+                limit: 10,
+                ..HumanTaskQuery::default()
+            },
+        )
+        .await
+        .expect("tasks");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, &id).await.expect("steps");
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|row| format!("{} {:?}", row.step_path, row.input))
+        .collect();
+    assert_eq!(page.items.len(), 2, "steps {summary:?}");
+    let accept = &page.items[0].id;
+    let reject = &page.items[1].id;
+    world
+        .tasks()
+        .resolve(
+            &user(),
+            accept,
+            Resolution {
+                decision: "accept".to_owned(),
+                values: json!({"notes": "real"}),
+            },
+        )
+        .await
+        .expect("accept");
+    world
+        .tasks()
+        .resolve(
+            &user(),
+            reject,
+            Resolution {
+                decision: "reject".to_owned(),
+                values: json!({"notes": "noise"}),
+            },
+        )
+        .await
+        .expect("reject");
+    let state = world.drain(&id, 12).await;
+    if state != WorkflowRunState::Succeeded {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        let rows = workflow_steps::list_by_run(&mut tx, &id).await.expect("steps");
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|row| format!("{} {:?} task={:?}", row.step_path, row.state, row.human_task_id))
+            .collect();
+        panic!("state {state:?} steps {summary:?}");
+    }
+    let filed = world
+        .launcher
+        .starts()
+        .into_iter()
+        .filter(|key| key.starts_with("file-issue "))
+        .count();
+    assert_eq!(filed, 1, "exactly one file-issue run");
+}
+
+#[tokio::test]
+async fn wait_event_completes_on_a_matching_event() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "waiting",
+            spec(json!([{
+                "id": "deployed",
+                "waitEvent": {"subject": "daimyo.seven30.ext.ci", "filter": "event.data.status == \"ok\""}
+            }])),
+        )
+        .await;
+    let id = world.start("waiting", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("waiting");
+    let event = CloudEvent::new(
+        "/orgs/seven30/projects/siege",
+        "daimyo.seven30.ext.ci",
+        "daimyo.ext.v1",
+        1,
+        json!({"status": "ok"}),
+    );
+    let matched = world
+        .engine()
+        .on_event(&ORG.parse().unwrap(), "daimyo.seven30.ext.ci", &event)
+        .await
+        .expect("match");
+    assert_eq!(matched, 1);
+    let state = world.drain(&id, 4).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+}
+
+#[tokio::test]
+async fn state_changes_land_in_the_outbox() {
+    let world = World::new(&[("siege/attack", json!({"ok": true}))]).await;
+    world
+        .mirror("events", spec(json!([agent("attack", "attack", "{}")])))
+        .await;
+    let id = world.start("events", json!({})).await;
+    world.drain(&id, 6).await;
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = outbox::fetch_unpublished(&mut tx, 100)
+        .await
+        .expect("outbox");
+    let types: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.event
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(types.iter().any(|t| t == "daimyo.workflow.run.v1"));
+    assert!(types.iter().any(|t| t == "daimyo.workflow.step.v1"));
+}
+

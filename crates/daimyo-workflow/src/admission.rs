@@ -1,0 +1,233 @@
+//! Starting, reading and cancelling workflow runs (§11, §14.1).
+//!
+//! [`WorkflowAdmission::start`] authorizes `workflow::start`, validates the
+//! input against the workflow's schema, pins the mirrored generation and
+//! inserts the run flagged for advance. A repeated idempotency key returns
+//! the existing run.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use daimyo_authz::{Action, Authorizer, AuthzRequest, Resource};
+use daimyo_store::idempotency;
+use daimyo_store::workflow_runs::{self, NewWorkflowRun};
+use daimyo_store::workflows;
+use daimyo_types::crd::WorkflowSpec;
+use daimyo_types::ids::OrgName;
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use serde_json::json;
+use sqlx::PgConnection;
+
+use crate::engine::{self, WorkflowDeps};
+use crate::error::{denied, into_problem, invalid_input, not_found};
+use crate::events::emit_run;
+use crate::view::{StartWorkflow, WorkflowRunView};
+
+/// Scope of the idempotency keys workflow admission records.
+const IDEMPOTENCY_SCOPE: &str = "workflow_runs";
+
+/// Where admission reads an org's Cedar policies from.
+#[async_trait]
+pub trait AuthzSource: Send + Sync {
+    /// The authorizer for `org`, built from its policies plus the baseline.
+    async fn authorizer(&self, org: &OrgName) -> Result<Arc<Authorizer>, Problem>;
+}
+
+/// Starts, reads and cancels workflow runs.
+pub struct WorkflowAdmission {
+    deps: Arc<WorkflowDeps>,
+    authz: Arc<dyn AuthzSource>,
+}
+
+impl WorkflowAdmission {
+    /// Admission over `deps`, authorizing through `authz`.
+    pub fn new(deps: Arc<WorkflowDeps>, authz: Arc<dyn AuthzSource>) -> Self {
+        Self { deps, authz }
+    }
+
+    /// Starts a workflow run, or returns the run `idempotency_key` already created.
+    pub async fn start(
+        &self,
+        principal: &Principal,
+        req: StartWorkflow,
+    ) -> Result<WorkflowRunView, Problem> {
+        if principal.org() != &req.org {
+            return Err(denied(&[]));
+        }
+        self.authorize(
+            principal,
+            Action::WorkflowStart,
+            Resource::Workflow {
+                org: req.org.clone(),
+                project: req.project.clone(),
+                workflow: req.workflow.clone(),
+            },
+        )
+        .await?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        if let Some(key) = &req.idempotency_key
+            && let Some(existing) =
+                idempotency::get(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
+                    .await
+                    .map_err(into_problem)?
+        {
+            return load_view(&mut tx, &existing).await;
+        }
+        let row = workflows::get(&mut tx, req.org.as_str(), &req.workflow)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow", &req.workflow))?;
+        let spec: WorkflowSpec = serde_json::from_value(row.spec).map_err(into_problem)?;
+        if spec.project != req.project {
+            return Err(not_found("workflow", &req.workflow));
+        }
+        validate_input(&spec, &req.input)?;
+        let id = ulid::Ulid::generate().to_string();
+        let deadline = spec
+            .timeout
+            .map(|timeout| Utc::now() + timeout.to_time_delta())
+            .or_else(|| Some(Utc::now() + chrono::Duration::hours(24)));
+        let trigger = serde_json::to_value(&req.trigger).map_err(into_problem)?;
+        workflow_runs::insert(
+            &mut tx,
+            &NewWorkflowRun {
+                id: id.clone(),
+                org: req.org.as_str().to_owned(),
+                project: req.project.as_str().to_owned(),
+                workflow: req.workflow.clone(),
+                generation: row.generation,
+                input: req.input,
+                deadline,
+                trigger,
+                principal: principal.sub(),
+                act: None,
+            },
+        )
+        .await
+        .map_err(into_problem)?;
+        if let Some(key) = &req.idempotency_key {
+            idempotency::insert(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
+                .await
+                .map_err(into_problem)?;
+        }
+        emit_run(
+            &mut tx,
+            &req.org,
+            &req.project,
+            &req.workflow,
+            &id,
+            "pending",
+            None,
+        )
+        .await?;
+        let view = load_view(&mut tx, &id).await?;
+        tx.commit().await.map_err(into_problem)?;
+        Ok(view)
+    }
+
+    /// Reads one workflow run, authorizing `workflow::read` on its org.
+    pub async fn get(&self, principal: &Principal, id: &str) -> Result<WorkflowRunView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let view = load_view(&mut tx, id).await?;
+        self.authorize(
+            principal,
+            Action::WorkflowRead,
+            Resource::WorkflowRun {
+                org: view.org.clone(),
+                workflow: view.workflow.clone(),
+                id: view.id.clone(),
+                owner: String::new(),
+            },
+        )
+        .await?;
+        Ok(view)
+    }
+
+    /// Cancels a workflow run, authorizing `workflow::cancel`.
+    pub async fn cancel(
+        &self,
+        principal: &Principal,
+        id: &str,
+    ) -> Result<WorkflowRunView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let view = load_view(&mut tx, id).await?;
+        drop(tx);
+        self.authorize(
+            principal,
+            Action::WorkflowCancel,
+            Resource::WorkflowRun {
+                org: view.org.clone(),
+                workflow: view.workflow.clone(),
+                id: view.id.clone(),
+                owner: String::new(),
+            },
+        )
+        .await?;
+        if matches!(
+            view.state.as_str(),
+            "succeeded" | "failed" | "canceled" | "timed_out"
+        ) {
+            return Err(crate::error::conflict(format!(
+                "workflow run {id} is {}, which is terminal",
+                view.state
+            )));
+        }
+        let row = engine::cancel_run(&self.deps.store, id).await?;
+        WorkflowRunView::from_row(&row)
+    }
+
+    async fn authorize(
+        &self,
+        principal: &Principal,
+        action: Action,
+        resource: Resource,
+    ) -> Result<(), Problem> {
+        let authorizer = self.authz.authorizer(principal.org()).await?;
+        let decision = authorizer.authorize(&AuthzRequest {
+            principal: principal.clone(),
+            action,
+            resource,
+            context: daimyo_authz::AuthzContext::default(),
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(denied(&decision.policy_ids))
+        }
+    }
+}
+
+fn validate_input(spec: &WorkflowSpec, input: &serde_json::Value) -> Result<(), Problem> {
+    let validator = jsonschema::validator_for(&spec.input.schema).map_err(|err| {
+        Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!("workflow input schema failed to compile: {err}"))
+    })?;
+    let errors: Vec<String> = validator
+        .iter_errors(input)
+        .map(|err| err.to_string())
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid_input(
+            "input does not match the workflow schema",
+            errors,
+        ))
+    }
+}
+
+async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView, Problem> {
+    let row = workflow_runs::get(conn, id)
+        .await
+        .map_err(into_problem)?
+        .ok_or_else(|| not_found("workflow run", id))?;
+    WorkflowRunView::from_row(&row)
+}
+
+/// Silence the unused import when admission builds a trigger payload itself.
+#[allow(dead_code)]
+fn _trigger_shape() -> serde_json::Value {
+    json!({})
+}

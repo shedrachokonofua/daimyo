@@ -307,3 +307,47 @@ pub async fn set_run(
     .await?;
     Ok(())
 }
+
+/// Finds the running step attempt that created agent run `run_id`.
+pub async fn find_by_run(
+    conn: &mut PgConnection,
+    run_id: &str,
+) -> Result<Option<WorkflowStepRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, run_id, human_task_id, timer_id,
+               started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE run_id = $1 AND state = 'running'
+        ORDER BY attempt DESC
+        LIMIT 1
+        "#,
+        run_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| workflow_step_row!(row)).transpose()
+}
+
+/// Finds the running `workflow` step whose input records child run `child_id`.
+pub async fn find_child_workflow(
+    conn: &mut PgConnection,
+    child_id: &str,
+) -> Result<Option<WorkflowStepRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, run_id, human_task_id, timer_id,
+               started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE step_type = 'workflow' AND state = 'running'
+          AND input->>'child' = $1
+        LIMIT 1
+        "#,
+        child_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| workflow_step_row!(row)).transpose()
+}

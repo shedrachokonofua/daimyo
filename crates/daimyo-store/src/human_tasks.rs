@@ -284,3 +284,72 @@ pub async fn claim_open(conn: &mut PgConnection, id: &str) -> Result<Option<Huma
     .await?;
     row.map(|row| human_task_row!(row)).transpose()
 }
+
+/// Lists open tasks of an org, optionally restricted to one assignee, newest
+/// first and paginated by keyset on the task id.
+pub async fn list_open(
+    conn: &mut PgConnection,
+    org_id: &str,
+    assignee: Option<&str>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<HumanTaskRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, expires_at, created_at, updated_at,
+               resolved_at
+        FROM human_tasks
+        WHERE org_id = $1 AND state = 'open'
+          AND ($2::text IS NULL OR $2::text = ANY(assignees))
+          AND ($3::text IS NULL OR id < $3::text)
+        ORDER BY id DESC
+        LIMIT $4
+        "#,
+        org_id,
+        assignee,
+        cursor,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| human_task_row!(row)).collect()
+}
+
+/// Cancels an open task. Returns `false` when the task is not `open`.
+pub async fn cancel(conn: &mut PgConnection, id: &str) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE human_tasks
+        SET state = 'canceled', resolved_at = now(), updated_at = now()
+        WHERE id = $1 AND state = 'open'
+        "#,
+        id
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Lists the open tasks of one workflow run.
+pub async fn list_open_by_run(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+) -> Result<Vec<HumanTaskRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, expires_at, created_at, updated_at,
+               resolved_at
+        FROM human_tasks
+        WHERE workflow_run_id = $1 AND state = 'open'
+        ORDER BY id
+        "#,
+        workflow_run_id
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| human_task_row!(row)).collect()
+}
