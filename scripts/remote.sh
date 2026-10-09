@@ -17,4 +17,5 @@ rsync -a --delete \
   "$ROOT/" "$HOST:$DIR/"
 
 printf -v cmd '%q ' "$@"
-exec ssh "$HOST" "cd ~/$DIR && nix develop -c sh -c $(printf %q "$cmd") 2>&1 | grep -v '^warning: Git tree'"
+inner="cd ~/$DIR && nix develop -c sh -c $(printf %q "$cmd") 2>&1 | { grep -v '^warning: Git tree' || true; }; exit \${PIPESTATUS[0]}"
+exec ssh "$HOST" "bash -c $(printf %q "$inner")"

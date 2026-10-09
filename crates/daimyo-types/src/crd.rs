@@ -1128,10 +1128,7 @@ fn validate_siblings(path: &str, steps: &[WorkflowStep]) -> Result<(), String> {
             return Err(format!("{path} contains a step with an empty id"));
         }
         if seen.insert(step.id.clone(), ()).is_some() {
-            return Err(format!(
-                "step id {:?} is duplicated under {path}",
-                step.id
-            ));
+            return Err(format!("step id {:?} is duplicated under {path}", step.id));
         }
         let step_path = format!("{path}.{}", step.id);
         validate_kind(&step_path, &step.kind)?;
@@ -1284,7 +1281,9 @@ pub struct WorkflowCallStep {
 }
 
 /// `Policy` spec (§6.1): Cedar text applied to the org or one project.
-#[derive(CustomResource, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    CustomResource, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[kube(
     group = "daimyo.shdr.ch",
     version = "v1alpha1",

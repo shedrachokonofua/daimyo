@@ -65,6 +65,10 @@ default:
 .buildah-image:
   extends: .buildah
   stage: images
+  # Images build per commit without waiting for check/test, so a red lint on
+  # main never blocks the cluster e2e that needs this commit's images. The
+  # quality gate still fails the pipeline.
+  needs: []
   script:
     - CACHE_IMAGE="$IMAGE/cache"
     - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h $BUILD_ARGS -f "$DOCKERFILE" -t "$IMAGE:$CI_COMMIT_SHA" "$CONTEXT"
