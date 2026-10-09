@@ -1,0 +1,9 @@
+[project]
+name = "echo-agent"
+version = "0.1.0"
+description = "Daimyo echo agent: operation say returns its input."
+requires-python = ">=3.12"
+dependencies = ["daimyo-agent-sdk==0.1.0"]
+
+[tool.uv.sources]
+daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }

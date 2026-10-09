@@ -1,0 +1,503 @@
+"""The agent application: spec §13.1 served as a Starlette app.
+
+``a2a-sdk`` 0.3.x speaks a newer protocol revision than the pinned A2A 0.3.0
+JSON-RPC binding (spec §22), so this server implements that surface directly:
+``message/stream``, ``tasks/get``, ``tasks/cancel``, and ``tasks/resubscribe``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import jsonschema
+from pydantic import BaseModel, ValidationError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from daimyo_agent_sdk import a2a
+from daimyo_agent_sdk.context import RunContext, RunScope, terminal_data
+from daimyo_agent_sdk.events import Blocked
+
+Handler = Callable[[RunContext, Any], Awaitable[Any]]
+
+CANCEL_GRACE_SECONDS = 60.0
+
+
+@dataclass
+class Operation:
+    """One operation the agent card advertises and the server dispatches."""
+
+    name: str
+    handler: Handler
+    input_schema: dict[str, Any]
+    output_schema: dict[str, Any]
+    description: str = ""
+    job: bool = False
+
+
+@dataclass
+class _Task:
+    """One accepted A2A task and everything a subscriber needs to follow it."""
+
+    id: str
+    context_id: str
+    request_id: Any
+    user_message: dict[str, Any]
+    state: str = a2a.STATE_SUBMITTED
+    status: dict[str, Any] = field(default_factory=dict)
+    history: list[dict[str, Any]] = field(default_factory=list)
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+    frames: list[bytes] = field(default_factory=list)
+    subscribers: list[asyncio.Queue[bytes | None]] = field(default_factory=list)
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    worker: asyncio.Task[None] | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        return a2a.task_object(
+            task_id=self.id,
+            context_id=self.context_id,
+            status=self.status,
+            history=self.history,
+            artifacts=self.artifacts or None,
+        )
+
+
+class Agent:
+    """A Daimyo agent: operations plus the A2A 0.3.0 JSON-RPC server.
+
+    Register operations with :meth:`operation` before serving. The ASGI app is
+    :meth:`asgi`; :meth:`serve` runs it on port 8080. ``job=True`` is job mode
+    (spec §13.6): the same contract with no model endpoint exposed.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        description: str = "",
+        version: str = "0.1.0",
+        url: str = "http://127.0.0.1:8080/",
+        config: Any = None,
+        job: bool = False,
+        cancel_grace: float = CANCEL_GRACE_SECONDS,
+    ) -> None:
+        self.name = name
+        self.description = description
+        self.version = version
+        self.url = url
+        self._config = config
+        self._job = job
+        self._cancel_grace = cancel_grace
+        self._operations: dict[str, Operation] = {}
+        self._tasks: dict[str, _Task] = {}
+        self._lock = asyncio.Lock()
+
+    def operation(
+        self,
+        name: str,
+        *,
+        input_schema: dict[str, Any] | None = None,
+        output_schema: dict[str, Any] | None = None,
+        description: str = "",
+        job: bool | None = None,
+    ) -> Callable[[Handler], Handler]:
+        """Register ``name`` and return the decorator for its async handler.
+
+        The handler receives ``(ctx, input)`` and returns the result. Raising
+        :class:`Blocked` reports that the operation cannot finish. ``job``
+        overrides the agent's mode for this operation only.
+        """
+
+        def decorate(handler: Handler) -> Handler:
+            if name in self._operations:
+                raise ValueError(f"operation {name!r} is already registered")
+            self._operations[name] = Operation(
+                name=name,
+                handler=handler,
+                input_schema=input_schema or {},
+                output_schema=output_schema or {},
+                description=description or f"Operation {name}.",
+                job=self._job if job is None else job,
+            )
+            return handler
+
+        return decorate
+
+    @property
+    def operations(self) -> dict[str, Operation]:
+        """The registered operations, keyed by name."""
+        return dict(self._operations)
+
+    def card(self) -> dict[str, Any]:
+        """The A2A agent card; one skill per operation (spec §13.1)."""
+        skills = [
+            {
+                "id": op.name,
+                "name": op.name,
+                "description": op.description,
+                "tags": ["job" if op.job else "agent"],
+                "examples": [],
+            }
+            for op in self._operations.values()
+        ]
+        return {
+            "protocolVersion": "0.3.0",
+            "name": self.name,
+            "description": self.description,
+            "url": self.url,
+            "preferredTransport": "JSONRPC",
+            "version": self.version,
+            "capabilities": {"streaming": True, "pushNotifications": False},
+            "defaultInputModes": ["application/json"],
+            "defaultOutputModes": ["application/json"],
+            "skills": skills,
+        }
+
+    def _busy(self) -> bool:
+        return any(not task.done.is_set() for task in self._tasks.values())
+
+    def asgi(self) -> Starlette:
+        """The Starlette application serving spec §13.1."""
+        agent = self
+
+        async def readyz(_: Request) -> Response:
+            return Response(status_code=200)
+
+        async def status(_: Request) -> JSONResponse:
+            state = "busy" if agent._busy() else "idle"
+            return JSONResponse({"state": state})
+
+        async def agent_card(_: Request) -> JSONResponse:
+            return JSONResponse(agent.card())
+
+        async def rpc(request: Request) -> Response:
+            return await agent._rpc(request)
+
+        return Starlette(
+            routes=[
+                Route("/readyz", readyz, methods=["GET"]),
+                Route("/status", status, methods=["GET"]),
+                Route("/.well-known/agent-card.json", agent_card, methods=["GET"]),
+                Route("/", rpc, methods=["POST"]),
+            ]
+        )
+
+    def serve(self, host: str = "0.0.0.0", port: int = 8080) -> None:
+        """Serve the agent until interrupted."""
+        import uvicorn
+
+        uvicorn.run(self.asgi(), host=host, port=port)
+
+    async def _rpc(self, request: Request) -> Response:
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return JSONResponse(a2a.failure(None, a2a.CODE_PARSE_ERROR, "Invalid JSON payload"))
+        if not isinstance(body, dict) or body.get("jsonrpc") != a2a.JSONRPC or "method" not in body:
+            return JSONResponse(
+                a2a.failure(body.get("id") if isinstance(body, dict) else None, a2a.CODE_INVALID_REQUEST, "Invalid JSON-RPC Request")
+            )
+        request_id = body.get("id")
+        method = body["method"]
+        params = body.get("params") or {}
+        if not isinstance(params, dict):
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_INVALID_PARAMS, "Invalid method parameters"))
+        if method == a2a.METHOD_MESSAGE_STREAM:
+            return await self._message_stream(request_id, params)
+        if method == a2a.METHOD_TASKS_GET:
+            return await self._tasks_get(request_id, params)
+        if method == a2a.METHOD_TASKS_CANCEL:
+            return await self._tasks_cancel(request_id, params)
+        if method == a2a.METHOD_TASKS_RESUBSCRIBE:
+            return await self._tasks_resubscribe(request_id, params)
+        return JSONResponse(a2a.failure(request_id, a2a.CODE_METHOD_NOT_FOUND, "Method not found"))
+
+    async def _message_stream(self, request_id: Any, params: dict[str, Any]) -> Response:
+        try:
+            incoming, run, payload = self._parse_message(params)
+        except _ParamError as exc:
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_INVALID_PARAMS, str(exc)))
+        operation = self._operations.get(payload["operation"])
+        if operation is None:
+            return JSONResponse(
+                a2a.failure(request_id, a2a.CODE_INVALID_PARAMS, f"Unknown operation {payload['operation']!r}")
+            )
+        if operation.input_schema and not _valid(operation.input_schema, payload["input"]):
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_INVALID_PARAMS, "Input does not match the operation schema"))
+
+        task_id = str(uuid.uuid4())
+        context_id = incoming.get("contextId") or str(uuid.uuid4())
+        user_message = dict(incoming)
+        user_message["taskId"] = task_id
+        user_message["contextId"] = context_id
+        task = _Task(
+            id=task_id,
+            context_id=context_id,
+            request_id=request_id,
+            user_message=user_message,
+            history=[user_message],
+            status=a2a.task_status(a2a.STATE_SUBMITTED),
+        )
+        async with self._lock:
+            self._tasks[task_id] = task
+        task.worker = asyncio.create_task(self._run(task, operation, run, payload["input"]))
+        return self._stream(task, replay=True)
+
+    def _parse_message(self, params: dict[str, Any]) -> tuple[dict[str, Any], RunScope, dict[str, Any]]:
+        message = params.get("message")
+        if not isinstance(message, dict) or message.get("kind") not in (None, a2a.KIND_MESSAGE):
+            raise _ParamError("message/stream requires a message")
+        parts = message.get("parts")
+        if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+            raise _ParamError("the message must have a single data part")
+        part = parts[0]
+        if part.get("kind") != "data" or not isinstance(part.get("data"), dict):
+            raise _ParamError("the message must have a single data part")
+        data = part["data"]
+        for key in ("operation", "input", "run"):
+            if key not in data:
+                raise _ParamError(f"the data part is missing {key!r}")
+        if not isinstance(data["operation"], str):
+            raise _ParamError("operation must be a string")
+        try:
+            run = RunScope.model_validate(data["run"])
+        except ValidationError as exc:
+            raise _ParamError(f"run is not a valid run context: {exc.errors()[0]['msg']}") from exc
+        return message, run, data
+
+    def _stream(self, task: _Task, *, replay: bool) -> Response:
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        if replay:
+            for frame in task.frames:
+                queue.put_nowait(frame)
+            if task.done.is_set():
+                queue.put_nowait(None)
+        task.subscribers.append(queue)
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    frame = await queue.get()
+                    if frame is None:
+                        return
+                    yield frame
+            finally:
+                if queue in task.subscribers:
+                    task.subscribers.remove(queue)
+
+        return StreamingResponse(body(), status_code=200, media_type="text/event-stream")
+
+    async def _publish(self, task: _Task, result: dict[str, Any]) -> None:
+        frame = a2a.sse(task.request_id, result)
+        task.frames.append(frame)
+        for queue in list(task.subscribers):
+            await queue.put(frame)
+
+    async def _finish(self, task: _Task) -> None:
+        task.done.set()
+        for queue in list(task.subscribers):
+            await queue.put(None)
+
+    async def _set_status(self, task: _Task, state: str, status_message: dict[str, Any] | None, *, final: bool) -> None:
+        task.state = state
+        task.status = a2a.task_status(state, status_message)
+        await self._publish(
+            task,
+            a2a.status_update(
+                task_id=task.id,
+                context_id=task.context_id,
+                status=task.status,
+                final=final,
+            ),
+        )
+
+    async def _run(self, task: _Task, operation: Operation, run: RunScope, payload: Any) -> None:
+        events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        ctx = RunContext(run, self._config, job=operation.job, events=events, cancel=task.cancel, task_id=task.id)
+        await self._publish(task, task.snapshot())
+        await self._set_status(task, a2a.STATE_WORKING, None, final=False)
+        outcome: dict[str, Any] = {}
+
+        async def drive() -> None:
+            try:
+                result = await operation.handler(ctx, payload)
+            except Blocked as blocked:
+                outcome["blocked"] = blocked
+                return
+            except asyncio.CancelledError:
+                outcome["canceled"] = True
+                return
+            except Exception as exc:  # noqa: BLE001 — an agent failure is a terminal task state
+                if task.cancel.is_set():
+                    outcome["canceled"] = True
+                    return
+                outcome["failed"] = str(exc) or exc.__class__.__name__
+                return
+            if task.cancel.is_set():
+                outcome["canceled"] = True
+                return
+            if operation.output_schema and not _valid(operation.output_schema, result):
+                outcome["failed"] = "result does not match the operation output schema"
+                return
+            outcome["result"] = result
+
+        worker = asyncio.create_task(drive())
+        try:
+            while not worker.done():
+                event = await self._next_event(events, task, worker)
+                if event is not None:
+                    await self._emit_progress(task, event)
+                if task.cancel.is_set():
+                    # Handlers are expected to notice ctx.cancelled and return.
+                    # If one does not, force it after the 60 s grace (spec §13.5).
+                    try:
+                        await asyncio.wait_for(asyncio.shield(worker), self._cancel_grace)
+                    except TimeoutError:
+                        worker.cancel()
+                    break
+            if not worker.done():
+                # A cancel requested from inside the handler cannot be awaited
+                # here: the handler is blocked on this very request returning.
+                worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+            await self._drain(task, events)
+            await self._close(task, outcome)
+        finally:
+            task.done.set()
+
+    async def _next_event(
+        self,
+        events: asyncio.Queue[dict[str, Any] | None],
+        task: _Task,
+        worker: asyncio.Task[None],
+    ) -> dict[str, Any] | None:
+        """The next progress event, or ``None`` when the handler finishes or is canceled."""
+        while not worker.done():
+            try:
+                return await asyncio.wait_for(events.get(), timeout=0.05)
+            except TimeoutError:
+                if task.cancel.is_set():
+                    return None
+        return None
+
+    async def _drain(self, task: _Task, events: asyncio.Queue[dict[str, Any] | None]) -> None:
+        while True:
+            try:
+                event = events.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            if event is not None:
+                await self._emit_progress(task, event)
+
+    async def _emit_progress(self, task: _Task, event: dict[str, Any]) -> None:
+        status_message = a2a.message(
+            role="agent",
+            parts=[a2a.data_part(event)],
+            message_id=str(uuid.uuid4()),
+            task_id=task.id,
+            context_id=task.context_id,
+        )
+        task.history.append(status_message)
+        await self._set_status(task, a2a.STATE_WORKING, status_message, final=False)
+
+    async def _close(self, task: _Task, outcome: dict[str, Any]) -> None:
+        if "canceled" in outcome or (task.cancel.is_set() and "result" not in outcome and "blocked" not in outcome):
+            state = a2a.STATE_CANCELED
+            data = None
+        elif "blocked" in outcome:
+            state = a2a.STATE_COMPLETED
+            blocked: Blocked = outcome["blocked"]
+            data = terminal_data(blocked=blocked)
+        elif "failed" in outcome:
+            state = a2a.STATE_FAILED
+            data = {"message": outcome["failed"]}
+        else:
+            state = a2a.STATE_COMPLETED
+            data = terminal_data(result=outcome.get("result"))
+
+        # The final status data part is the terminal payload itself
+        # ({"result"} or {"blocked"}), which is what the engine decodes.
+        # A `done` vocabulary event is not also sent: the contract treats it
+        # as the terminal payload, and a non-final `done` is a contract error.
+        done_message = a2a.message(
+            role="agent",
+            parts=[a2a.data_part(data)] if data is not None else [],
+            message_id=str(uuid.uuid4()),
+            task_id=task.id,
+            context_id=task.context_id,
+        )
+        task.history.append(done_message)
+        artifact = a2a.result_artifact(task.id, data)
+        task.artifacts.append(artifact)
+        await self._publish(
+            task,
+            a2a.artifact_update(task_id=task.id, context_id=task.context_id, artifact=artifact),
+        )
+        await self._set_status(task, state, done_message, final=True)
+        await self._finish(task)
+
+    async def _tasks_get(self, request_id: Any, params: dict[str, Any]) -> JSONResponse:
+        task = self._tasks.get(params.get("id"))
+        if task is None:
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_TASK_NOT_FOUND, "Task not found"))
+        return JSONResponse(a2a.success(request_id, task.snapshot()))
+
+    async def _tasks_cancel(self, request_id: Any, params: dict[str, Any]) -> JSONResponse:
+        task = self._tasks.get(params.get("id"))
+        if task is None:
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_TASK_NOT_FOUND, "Task not found"))
+        if task.state in a2a.TERMINAL_STATES:
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_TASK_NOT_CANCELABLE, "Task cannot be canceled"))
+        task.cancel.set()
+        return JSONResponse(a2a.success(request_id, task.snapshot()))
+
+    async def _tasks_resubscribe(self, request_id: Any, params: dict[str, Any]) -> Response:
+        task = self._tasks.get(params.get("id"))
+        if task is None:
+            return JSONResponse(a2a.failure(request_id, a2a.CODE_TASK_NOT_FOUND, "Task not found"))
+        task.request_id = request_id
+        return self._stream(task, replay=True)
+
+
+class _ParamError(Exception):
+    """``params`` failed validation; mapped to JSON-RPC ``-32602``."""
+
+
+def _valid(schema: dict[str, Any], instance: Any) -> bool:
+    try:
+        jsonschema.validate(instance, schema)
+    except jsonschema.ValidationError:
+        return False
+    return True
+
+
+def load_config(path: str | None = None) -> Any:
+    """Load the config bundle from ``path`` or ``DAIMYO_CONFIG``.
+
+    Returns ``None`` when no bundle is configured. A missing file is an error:
+    the launcher always mounts the bundle the environment names.
+    """
+    import os
+
+    from daimyo_agent_sdk.env import CONFIG
+
+    bundle = path or os.environ.get(CONFIG)
+    if not bundle:
+        return None
+    with open(bundle, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def app_from(agent: Agent) -> Starlette:
+    """Return ``agent``'s ASGI app. Present so a module can do ``app = app_from(agent)``."""
+    return agent.asgi()
