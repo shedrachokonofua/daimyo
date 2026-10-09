@@ -743,45 +743,50 @@ print('child', t['id'], 'echo.say succeeded with', json.dumps(t['result']))"
   printf '{"url":"%s"}\n' "$WEB_URL" > "$WORK/probe.json"
   # Sandbox pods and the task pod are swept seconds after the task ends, so a
   # watcher snapshots them while live: the sandbox pod JSON, the Secrets in the
-  # tasks namespace, the probe task pod + its grants Secret, and — once, while
-  # the sandbox runs — the guest kernel (Kata evidence), the agent container's
+  # tasks namespace, the probe task pod + its grants Secret; once, as soon as
+  # the sandbox runs, its guest kernel (Kata evidence; the sandbox only lives
+  # for the few seconds of the script), and once while the agent runs, its
   # live env and a tar of its writable mounts (no-credential evidence).
   (
-    for _ in $(seq 1 400); do
+    for _ in $(seq 1 600); do
       sb=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/sandbox -o json 2>/dev/null || true)
       sbname=$(echo "$sb" | python3 -c \
         "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
       if [ -n "$sbname" ]; then
         echo "$sb" > "$WORK/sandboxpod.json"
+        if [ ! -s "$WORK/sandbox-kernel.txt" ]; then
+          "${KUBECTL[@]}" -n "$TASKS_NS" exec "$sbname" -- uname -r > "$WORK/sandbox-kernel.txt" 2>/dev/null || true
+        fi
         "${KUBECTL[@]}" -n "$TASKS_NS" get secrets -o json > "$WORK/secrets-during.json" 2>/dev/null || true
       fi
-      tp=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/agent=browser-probe -o json 2>/dev/null || true)
-      tpname=$(echo "$tp" | python3 -c \
-        "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
-      if [ -n "$tpname" ]; then
-        echo "$tp" > "$WORK/probepod.json"
-        echo "$tpname" > "$WORK/probepod.name"
-        if g=$("${KUBECTL[@]}" -n "$TASKS_NS" get secret "${tpname}-grants" -o json 2>/dev/null); then
-          printf '%s' "$g" > "$WORK/probegrants.json"
-        fi
-      fi
-      if [ -n "$sbname" ] && [ -n "$tpname" ] && [ -f "$WORK/probegrants.json" ] \
-        && [ ! -f "$WORK/live.done" ]; then
-        if "${KUBECTL[@]}" -n "$TASKS_NS" exec "$sbname" -- uname -r > "$WORK/sandbox-kernel.txt" 2>/dev/null \
-          && "${KUBECTL[@]}" -n "$TASKS_NS" exec "$tpname" -c agent -- env > "$WORK/probe-env-live.log" 2>/dev/null; then
-          mounts=$(python3 -c "
+      if [ ! -f "$WORK/probegrants.json" ] || [ ! -f "$WORK/env.done" ]; then
+        tp=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/agent=browser-probe -o json 2>/dev/null || true)
+        tpname=$(echo "$tp" | python3 -c \
+          "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
+        if [ -n "$tpname" ]; then
+          echo "$tp" > "$WORK/probepod.json"
+          echo "$tpname" > "$WORK/probepod.name"
+          if g=$("${KUBECTL[@]}" -n "$TASKS_NS" get secret "${tpname}-grants" -o json 2>/dev/null); then
+            printf '%s' "$g" > "$WORK/probegrants.json"
+          fi
+          # Mid-operation (its sandbox exists): the agent has used its API
+          # grant by now, so anything it could have written is on disk.
+          if [ -n "$sbname" ] && [ ! -f "$WORK/env.done" ] \
+            && "${KUBECTL[@]}" -n "$TASKS_NS" exec "$tpname" -c agent -- env > "$WORK/probe-env-live.log" 2>/dev/null; then
+            mounts=$(python3 -c "
 import json
 pod = json.load(open('$WORK/probepod.json'))['items'][0]
 agent = [c for c in pod['spec']['containers'] if c['name'] == 'agent'][0]
 print(' '.join(m['mountPath'] for m in agent.get('volumeMounts', [])))")
-          # shellcheck disable=SC2086
-          "${KUBECTL[@]}" -n "$TASKS_NS" exec "$tpname" -c agent -- tar -cf - $mounts \
-            > "$WORK/probe-mounts.tar" 2>/dev/null || true
-          echo "$mounts" > "$WORK/probe-mounts.list"
-          touch "$WORK/live.done"
+            # shellcheck disable=SC2086
+            "${KUBECTL[@]}" -n "$TASKS_NS" exec "$tpname" -c agent -- tar -cf - $mounts \
+              > "$WORK/probe-mounts.tar" 2>/dev/null || true
+            echo "$mounts" > "$WORK/probe-mounts.list"
+            touch "$WORK/env.done"
+          fi
         fi
       fi
-      sleep 2
+      sleep 1
     done
   ) &
   M3_WATCHER=$!
@@ -856,7 +861,7 @@ EOF
 
   log "=== NO-CREDENTIAL CHECK (browser-probe agent container) ==="
   [ -f "$WORK/probegrants.json" ] || fail "watcher never snapshotted the probe task's grants Secret"
-  [ -f "$WORK/live.done" ] || fail "watcher never captured the probe agent's live env/mounts"
+  [ -f "$WORK/env.done" ] || fail "watcher never captured the probe agent's live env/mounts"
   python3 - "$WORK/probepod.json" "$WORK/probegrants.json" "$WORK/probe-env-live.log" \
     "$WORK/probe-mounts.tar" "$WORK/secrets-during.json" <<'EOF' | tee "$WORK/probe-nosecret.log"
 import base64, json, sys
