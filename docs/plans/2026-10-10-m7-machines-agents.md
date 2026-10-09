@@ -52,4 +52,4 @@
 
 ## Gate (aether)
 
-`scripts/e2e-aether.sh --m7`: the full §21 M7 acceptance list (machines, MCP grant + Deskplane, tool approval from the phone, harness `researcher` via `kubectl apply`, file attachment + `aws s3 cp`, memory note found by `memory_search` in a later session, approved dream, outcome iteration).
+`scripts/e2e-aether.sh --m7`: the full §21 M7 acceptance list (machines, MCP grant to a browser MCP server, tool approval from the phone, harness `researcher` via `kubectl apply`, file attachment + `aws s3 cp`, memory note found by `memory_search` in a later session, approved dream, outcome iteration).
