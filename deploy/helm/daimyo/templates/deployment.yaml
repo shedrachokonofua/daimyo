@@ -68,11 +68,13 @@ spec:
               mountPath: /etc/daimyo
               readOnly: true
             - name: litellm-admin-key
-              mountPath: {{ .Values.secretFiles.litellmAdminKey.mountPath | dir }}
+              mountPath: {{ .Values.secretFiles.litellmAdminKey.mountPath }}
+              subPath: {{ .Values.secretFiles.litellmAdminKey.key }}
               readOnly: true
             {{- if eq .Values.config.signer.kind "transit" }}
             - name: openbao-token
-              mountPath: {{ .Values.secretFiles.openbaoToken.mountPath | dir }}
+              mountPath: {{ .Values.secretFiles.openbaoToken.mountPath }}
+              subPath: {{ .Values.secretFiles.openbaoToken.key }}
               readOnly: true
             {{- end }}
             {{- with .Values.extraVolumeMounts }}
