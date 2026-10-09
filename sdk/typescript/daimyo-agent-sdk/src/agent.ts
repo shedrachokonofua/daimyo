@@ -7,11 +7,21 @@ import { createServer } from "node:http";
 import * as a2a from "./a2a.ts";
 import type { Json } from "./a2a.ts";
 import { parseRunScope, RunContext, type RunScope } from "./context.ts";
+import type { SessionCheckpoint, SessionHistoryEntry } from "./context.ts";
 import { CONFIG } from "./env.ts";
 import { Blocked } from "./events.ts";
 
 /** An operation handler receives `(ctx, input)` and returns the result. */
 export type Handler = (ctx: RunContext, input: unknown) => Promise<unknown>;
+
+/**
+ * A resume hook: `onResume(checkpoint, history)` runs before the handler
+ * when `session.resumed` is true (spec §11a.4).
+ */
+export type ResumeHook = (
+  checkpoint: SessionCheckpoint | undefined,
+  history: SessionHistoryEntry[],
+) => Promise<void> | void;
 
 export type OperationOptions = {
   inputSchema?: Record<string, unknown>;
@@ -38,6 +48,8 @@ export type AgentOptions = {
   /** Job mode (spec §13.6): same contract, no model endpoint exposed. */
   job?: boolean;
   cancelGrace?: number;
+  /** Resume hook invoked before the handler when `session.resumed` is true. */
+  onResume?: ResumeHook;
 };
 
 /** Seconds an agent has to stop after `tasks/cancel` (spec §13.5). */
@@ -93,6 +105,7 @@ export class Agent {
   private readonly config: unknown;
   private readonly job: boolean;
   private readonly cancelGrace: number;
+  private onResumeHook: ResumeHook | undefined;
   private readonly operations = new Map<string, Operation>();
   private readonly tasks = new Map<string, Task>();
   private readonly ajv = new Ajv({ strict: false });
@@ -105,6 +118,18 @@ export class Agent {
     this.config = opts.config;
     this.job = opts.job ?? false;
     this.cancelGrace = opts.cancelGrace ?? CANCEL_GRACE_SECONDS;
+    this.onResumeHook = opts.onResume;
+  }
+
+  /**
+   * Register the resume hook: `onResume(checkpoint, history)` runs before
+   * the operation handler when the message carries a session with
+   * `resumed` true (spec §11a.4). Without a hook, `history` stays
+   * available to the handler on `ctx.session`.
+   */
+  onResume(handler: ResumeHook): ResumeHook {
+    this.onResumeHook = handler;
+    return handler;
   }
 
   /**
@@ -438,6 +463,9 @@ export class Agent {
     let outcome: Outcome | null = null;
     const finished = (async (): Promise<void> => {
       try {
+        if (run.session?.resumed === true && this.onResumeHook !== undefined) {
+          await this.onResumeHook(run.session.checkpoint, run.session.history);
+        }
         const result = await operation.handler(ctx, input);
         if (task.cancelled) outcome = { kind: "canceled" };
         else if (!this.validSchema(operation.outputSchema, result)) {

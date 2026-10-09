@@ -5,9 +5,15 @@ surface of spec §13.1. Operation handlers receive a :class:`RunContext` and
 return a result, or raise :class:`Blocked`.
 """
 
-from daimyo_agent_sdk.agent import Agent, Operation
+from daimyo_agent_sdk.agent import Agent, Operation, ResumeHook
 from daimyo_agent_sdk.client import TERMINAL_STATES, AgentCallError, AgentClient, SandboxClient
-from daimyo_agent_sdk.context import RunContext, RunScope
+from daimyo_agent_sdk.context import (
+    RunContext,
+    RunScope,
+    SessionCheckpoint,
+    SessionHistoryEntry,
+    SessionScope,
+)
 from daimyo_agent_sdk.env import (
     API_URL,
     CONFIG,
@@ -59,10 +65,13 @@ __all__ = [
     "FileChangeKind",
     "Operation",
     "Reasoning",
+    "ResumeHook",
     "RunContext",
     "RunScope",
     "SandboxClient",
-    "TERMINAL_STATES",
+    "SessionCheckpoint",
+    "SessionHistoryEntry",
+    "SessionScope",
     "Text",
     "ToolCall",
     "ToolResult",

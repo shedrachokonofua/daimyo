@@ -360,6 +360,80 @@ impl From<RunId> for String {
     }
 }
 
+/// Session identifier: a ULID rendered as its 26-character Crockford string.
+///
+/// Sessions address conversations the way runs address one-shot invocations,
+/// so [`SessionId`] shares [`RunId`]'s validation and borrowed-string API.
+/// Use [`SessionId::ulid`] for the typed value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionId(String);
+
+impl SessionId {
+    /// Generates a new session ID from the current time.
+    pub fn generate() -> Self {
+        Self(ulid::Ulid::generate().to_string())
+    }
+
+    /// Parses a 26-character Crockford ULID string.
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let value = value.into();
+        match ulid::Ulid::from_string(&value) {
+            Ok(ulid) if ulid.to_string() == value => Ok(Self(value)),
+            _ => Err(IdError::new(
+                "session id",
+                &value,
+                "expected a 26-character ULID string",
+            )),
+        }
+    }
+
+    /// The typed ULID behind this session ID.
+    pub fn ulid(&self) -> ulid::Ulid {
+        // Cannot fail: the constructor validated the canonical rendering.
+        ulid::Ulid::from_string(&self.0).expect("session id holds a valid ULID")
+    }
+
+    /// The session ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SessionId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SessionId {
+    type Err = IdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for SessionId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SessionId> for String {
+    fn from(value: SessionId) -> Self {
+        value.0
+    }
+}
+
 /// Revision identifier: `r-<n>` with `n` a positive integer, per agent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -460,7 +534,7 @@ id_schema!(ProjectName, "ProjectName", "^[a-z][a-z0-9-]{1,30}$");
 id_schema!(AgentName, "AgentName", "^[a-z][a-z0-9-]{1,30}$");
 id_schema!(OperationName, "OperationName", "^[a-z][a-z0-9-]{0,62}$");
 id_schema!(RunId, "RunId", "^[0-9A-HJKMNP-TV-Z]{26}$");
-id_schema!(RevisionId, "RevisionId", "^r-[1-9][0-9]*$");
+id_schema!(SessionId, "SessionId", "^[0-9A-HJKMNP-TV-Z]{26}$");
 
 #[cfg(test)]
 mod tests {
@@ -507,11 +581,29 @@ mod tests {
         assert_eq!(json, format!("\"{text}\""));
         let back: RunId = serde_json::from_str(&json).unwrap();
         assert_eq!(back, run);
-
         assert!(RunId::new("not-a-ulid").is_err());
         assert!(RunId::new("").is_err());
         // Lowercase Crockford is not the canonical rendering.
         assert!(RunId::new(run.to_string().to_lowercase().as_str()).is_err());
+    }
+
+    #[test]
+    fn session_id_round_trips() {
+        let session = SessionId::generate();
+        let text = session.to_string();
+        assert_eq!(text.len(), 26, "ULIDs render as 26 chars");
+        assert_eq!(SessionId::from_str(&text).unwrap(), session);
+        assert_eq!(session.ulid().to_string(), text);
+
+        let json = serde_json::to_string(&session).unwrap();
+        assert_eq!(json, format!("\"{text}\""));
+        let back: SessionId = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, session);
+
+        assert!(SessionId::new("not-a-ulid").is_err());
+        assert!(SessionId::new("").is_err());
+        // Lowercase Crockford is not the canonical rendering.
+        assert!(SessionId::new(session.to_string().to_lowercase().as_str()).is_err());
     }
 
     #[test]

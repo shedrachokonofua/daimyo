@@ -32,6 +32,7 @@ fn spec() -> LaunchSpec {
             config_version: 7,
             deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            session: None,
         },
         image: "registry.example/seven30/marrow@sha256:0123456789abcdef".to_owned(),
         resources: Resources {

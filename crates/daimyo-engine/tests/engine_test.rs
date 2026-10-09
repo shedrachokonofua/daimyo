@@ -321,6 +321,7 @@ impl Harness {
             quotas: Quotas {
                 concurrent_runs,
                 concurrent_sandboxes: None,
+                concurrent_sessions: None,
             },
             budget: Default::default(),
             storage: daimyo_types::crd::Storage {

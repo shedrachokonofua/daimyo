@@ -1,0 +1,481 @@
+//! Integration tests for the `sessions` table (§11a, X1–X3).
+//!
+//! These need the dev stack: `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-store`.
+//!
+//! Each test migrates its own database through
+//! [`daimyo_store::create_test_database`] so tests run in parallel.
+
+use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::json;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+use daimyo_store::runs::{self, NewRun};
+use daimyo_store::sessions::{
+    self, NewSession, SessionFilter, count_hot_by_org, expired_idle, next_pending_turn,
+};
+use daimyo_store::{Store, create_test_database};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::run::RunState;
+use daimyo_types::session::SessionState;
+
+/// The maintenance database URL; tests create their own database inside it.
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+/// Rewrites a `postgres://user:pass@host:port/db` URL for another role and database.
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+/// Creates a migrated database and returns an owner connection to it.
+async fn fresh_conn() -> (String, PgConnection) {
+    let owner_url = create_test_database(&base_url())
+        .await
+        .expect("create test database");
+    Store::migrate(&owner_url).await.expect("migrate");
+    let conn = PgConnection::connect(&owner_url).await.expect("connect");
+    (owner_url, conn)
+}
+
+/// The database name at the end of a URL.
+fn db_name(url: &str) -> String {
+    url.rsplit('/').next().unwrap_or("daimyo").to_owned()
+}
+
+fn new_session(id: &str, org: &str) -> NewSession {
+    NewSession {
+        id: id.parse().unwrap(),
+        org: OrgName::new(org).unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("notes").unwrap(),
+        revision: RevisionId::new("r-3").unwrap(),
+        turn_operation: OperationName::new("chat").unwrap(),
+        owner: "user:shdrch".to_owned(),
+        state: SessionState::Hot,
+        idle_ttl_s: 600,
+        max_lifetime_s: 7 * 86_400,
+        expires_at: Utc::now() + ChronoDuration::days(7),
+    }
+}
+
+fn new_turn(id: &str, session: &str, state: RunState) -> NewRun {
+    NewRun {
+        id: RunId::new(id).unwrap(),
+        org: OrgName::new("seven30").unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("notes").unwrap(),
+        operation: OperationName::new("chat").unwrap(),
+        revision: RevisionId::new("r-3").unwrap(),
+        state,
+        input: json!({"text": "hi"}),
+        trigger: json!({"kind": "api", "by": "user:shdrch"}),
+        principal: "user:shdrch".to_owned(),
+        act: None,
+        deadline: Utc::now() + ChronoDuration::hours(1),
+        session_id: Some(session.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn session_crud_round_trips() {
+    let (_url, mut conn) = fresh_conn().await;
+    let session = "01JA0EXK2CHVARG90P8QW3S7D5";
+    sessions::insert(&mut conn, &new_session(session, "seven30"))
+        .await
+        .expect("insert");
+
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.org_id, "seven30");
+    assert_eq!(row.project, "marrow");
+    assert_eq!(row.agent, "notes");
+    assert_eq!(row.revision, "r-3");
+    assert_eq!(row.turn_operation, "chat");
+    assert_eq!(row.owner, "user:shdrch");
+    assert_eq!(row.state, SessionState::Hot);
+    assert_eq!(row.idle_ttl_s, 600);
+    assert_eq!(row.max_lifetime_s, 7 * 86_400);
+    assert_eq!(row.snapshot_seq, 0);
+    assert_eq!(row.next_turn, 1);
+    assert!(row.pod_handle.is_none());
+    assert!(row.workspace_ref.is_none());
+    assert!(row.checkpoint.is_none());
+    assert!(row.ended_at.is_none());
+
+    let org = OrgName::new("seven30").unwrap();
+    let listed = sessions::list(
+        &mut conn,
+        &SessionFilter {
+            org: Some(&org),
+            agent: None,
+            state: None,
+            cursor: None,
+            limit: 10,
+        },
+    )
+    .await
+    .expect("list");
+    assert_eq!(listed.len(), 1);
+
+    // The turn counter reserves numbers atomically.
+    let first = sessions::bump_next_turn(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("bump")
+        .expect("row exists");
+    let second = sessions::bump_next_turn(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("bump")
+        .expect("row exists");
+    assert_eq!((first, second), (1, 2));
+
+    // The pod handle of the hot pod, then cleared when the pod is finished.
+    sessions::set_pod_handle(
+        &mut conn,
+        &session.parse().unwrap(),
+        Some(&json!({"pod": "seven30-runs/session-01j"})),
+    )
+    .await
+    .expect("set handle");
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        row.pod_handle,
+        Some(json!({"pod": "seven30-runs/session-01j"}))
+    );
+    sessions::set_pod_handle(&mut conn, &session.parse().unwrap(), None)
+        .await
+        .expect("clear handle");
+
+    // Checkpoint events and saved workspaces.
+    sessions::set_checkpoint(
+        &mut conn,
+        &session.parse().unwrap(),
+        &json!({"label": "plan-drafted", "state": {}}),
+    )
+    .await
+    .expect("checkpoint");
+    sessions::set_workspace(
+        &mut conn,
+        &session.parse().unwrap(),
+        "sessions/marrow/notes/01JA0EXK2CHVARG90P8QW3S7D5/workspace-1.tar.zst",
+        1,
+    )
+    .await
+    .expect("workspace");
+    sessions::set_grants_expires_at(
+        &mut conn,
+        &session.parse().unwrap(),
+        Some(Utc::now() + ChronoDuration::hours(8)),
+    )
+    .await
+    .expect("grants expiry");
+    sessions::set_revision(
+        &mut conn,
+        &session.parse().unwrap(),
+        &RevisionId::new("r-4").unwrap(),
+    )
+    .await
+    .expect("upgrade");
+    sessions::touch(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("touch");
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        row.checkpoint,
+        Some(json!({"label": "plan-drafted", "state": {}}))
+    );
+    assert_eq!(
+        row.workspace_ref.as_deref(),
+        Some("sessions/marrow/notes/01JA0EXK2CHVARG90P8QW3S7D5/workspace-1.tar.zst")
+    );
+    assert_eq!(row.snapshot_seq, 1);
+    assert!(row.grants_expires_at.is_some());
+    assert_eq!(row.revision, "r-4");
+    assert_eq!(row.next_turn, 3);
+
+    // Hot to cold to closed; stale transitions are refused.
+    assert!(
+        sessions::transition(
+            &mut conn,
+            &session.parse().unwrap(),
+            SessionState::Hot,
+            SessionState::Cold
+        )
+        .await
+        .expect("transition cold")
+    );
+    assert!(
+        !sessions::transition(
+            &mut conn,
+            &session.parse().unwrap(),
+            SessionState::Hot,
+            SessionState::Closed
+        )
+        .await
+        .expect("stale transition")
+    );
+    assert!(
+        sessions::transition(
+            &mut conn,
+            &session.parse().unwrap(),
+            SessionState::Cold,
+            SessionState::Closed
+        )
+        .await
+        .expect("transition closed")
+    );
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, SessionState::Closed);
+    assert!(row.ended_at.is_some());
+    assert_eq!(count_hot_by_org(&mut conn, &org).await.expect("count"), 0);
+}
+
+#[tokio::test]
+async fn hot_lease_claim_renew_release_and_idle() {
+    let (_url, mut conn) = fresh_conn().await;
+    let first = "01JA0EXK2CHVARG90P8QW3S7D5";
+    let second = "01JA0EXK2CHVARG90P8QW3S7D6";
+    sessions::insert(&mut conn, &new_session(first, "seven30"))
+        .await
+        .expect("insert first");
+    sessions::insert(
+        &mut conn,
+        &NewSession {
+            state: SessionState::Cold,
+            ..new_session(second, "seven30")
+        },
+    )
+    .await
+    .expect("insert second");
+
+    // Only hot rows are claimable.
+    let claimed = sessions::claim_hot(
+        &mut conn,
+        "engine-1",
+        Utc::now() + ChronoDuration::minutes(2),
+        10,
+    )
+    .await
+    .expect("claim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, first);
+    assert_eq!(claimed[0].lease_owner.as_deref(), Some("engine-1"));
+
+    // A live lease blocks a second claim.
+    let again = sessions::claim_hot(
+        &mut conn,
+        "engine-2",
+        Utc::now() + ChronoDuration::minutes(2),
+        10,
+    )
+    .await
+    .expect("reclaim");
+    assert!(again.is_empty());
+
+    // An expired lease is adoptable; a live one is only renewable by its owner.
+    assert!(
+        !sessions::renew_lease(
+            &mut conn,
+            &first.parse().unwrap(),
+            "engine-2",
+            Utc::now() + ChronoDuration::minutes(2)
+        )
+        .await
+        .expect("wrong-owner renew")
+    );
+    sessions::set_lease(
+        &mut conn,
+        &first.parse().unwrap(),
+        "engine-1",
+        Utc::now() - ChronoDuration::minutes(1),
+    )
+    .await
+    .expect("expire the lease");
+    assert!(
+        sessions::renew_lease(
+            &mut conn,
+            &first.parse().unwrap(),
+            "engine-1",
+            Utc::now() + ChronoDuration::minutes(2)
+        )
+        .await
+        .expect("renew")
+    );
+    sessions::release_lease(&mut conn, &first.parse().unwrap(), "engine-1")
+        .await
+        .expect("release");
+    let claimed = sessions::claim_hot(
+        &mut conn,
+        "engine-2",
+        Utc::now() + ChronoDuration::minutes(2),
+        10,
+    )
+    .await
+    .expect("claim after release");
+    assert_eq!(claimed.len(), 1);
+
+    // An old idle session is listed; a just-touched one is not.
+    assert!(
+        expired_idle(&mut conn, Utc::now() - ChronoDuration::hours(1))
+            .await
+            .expect("past idle empty")
+            .is_empty()
+    );
+    sqlx::query("UPDATE sessions SET last_activity_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(first)
+        .execute(&mut conn)
+        .await
+        .expect("backdate activity");
+    let idle = expired_idle(&mut conn, Utc::now())
+        .await
+        .expect("idle scan");
+    assert_eq!(idle.len(), 1);
+    assert_eq!(idle[0].id, first);
+
+    // Two hot sessions in the org; the closed one of the next test comes later.
+    let org = OrgName::new("seven30").unwrap();
+    assert_eq!(count_hot_by_org(&mut conn, &org).await.expect("count"), 1);
+}
+
+#[tokio::test]
+async fn next_pending_turn_drains_in_created_at_order() {
+    let (_url, mut conn) = fresh_conn().await;
+    let session = "01JA0EXK2CHVARG90P8QW3S7D5";
+    sessions::insert(&mut conn, &new_session(session, "seven30"))
+        .await
+        .expect("insert session");
+
+    let older = "01JA0EXK2CHVARG90P8QW3S7D0";
+    let newer = "01JA0EXK2CHVARG90P8QW3S7D1";
+    runs::insert(&mut conn, &new_turn(older, session, RunState::Pending))
+        .await
+        .expect("insert older turn");
+    runs::insert(&mut conn, &new_turn(newer, session, RunState::Pending))
+        .await
+        .expect("insert newer turn");
+    // An admitted turn is already being driven; other sessions' turns are out of scope.
+    let driven = new_turn("01JA0EXK2CHVARG90P8QW3S7D2", session, RunState::Admitted);
+    runs::insert(&mut conn, &driven)
+        .await
+        .expect("insert driven");
+    let mut foreign = new_turn("01JA0EXK2CHVARG90P8QW3S7D3", "other", RunState::Pending);
+    foreign.session_id = Some("01JA0EXK2CHVARG90P8QW3S7D9".to_owned());
+    runs::insert(&mut conn, &foreign)
+        .await
+        .expect("insert foreign");
+
+    let next = next_pending_turn(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("next turn")
+        .expect("a pending turn");
+    assert_eq!(next.id, older);
+
+    // Once the oldest turn leaves `pending`, the next one surfaces.
+    runs::transition(
+        &mut conn,
+        &older.parse().unwrap(),
+        RunState::Pending,
+        RunState::Admitted,
+        None,
+        Default::default(),
+        run_state_event(&older.parse().unwrap(), 1),
+        &format!("daimyo.seven30.runs.marrow.notes.{older}.state"),
+    )
+    .await
+    .expect("admit oldest");
+    let next = next_pending_turn(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("next turn")
+        .expect("a pending turn");
+    assert_eq!(next.id, newer);
+    assert_eq!(next.session_id.as_deref(), Some(session));
+}
+
+/// A minimal run state event for turn transitions in the queue test.
+fn run_state_event(run: &RunId, sequence: i64) -> daimyo_types::events::CloudEvent {
+    daimyo_types::events::CloudEvent::new(
+        daimyo_types::events::source(
+            &OrgName::new("seven30").unwrap(),
+            &ProjectName::new("marrow").unwrap(),
+        ),
+        format!("agents/notes/runs/{run}"),
+        daimyo_types::events::RUN_STATE_V1,
+        sequence,
+        json!({"state": "admitted"}),
+    )
+}
+
+#[tokio::test]
+async fn rls_denies_cross_org_access_to_session_tables() {
+    let (owner_url, mut owner) = fresh_conn().await;
+    let db = db_name(&owner_url);
+    let session = "01JA0EXK2CHVARG90P8QW3S7D5";
+
+    sessions::insert(&mut owner, &new_session(session, "orga"))
+        .await
+        .expect("seed session");
+    runs::insert(&mut owner, &new_turn(session, session, RunState::Pending))
+        .await
+        .expect("seed turn");
+
+    // As the API role in another org, the session and its turns are invisible.
+    let api_url = url_for(&owner_url, "daimyo_api", &db);
+    let store = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let org = daimyo_types::ids::OrgName::new("orgb").unwrap();
+    let mut tx = store.org_tx(&org).await.expect("tx");
+
+    assert!(
+        sessions::get(&mut tx, &session.parse().unwrap())
+            .await
+            .expect("get")
+            .is_none()
+    );
+    assert!(
+        sessions::list(
+            &mut tx,
+            &SessionFilter {
+                org: None,
+                agent: None,
+                state: None,
+                cursor: None,
+                limit: 10,
+            }
+        )
+        .await
+        .expect("list")
+        .is_empty()
+    );
+    assert!(
+        next_pending_turn(&mut tx, &session.parse().unwrap())
+            .await
+            .expect("turns")
+            .is_none()
+    );
+    assert_eq!(count_hot_by_org(&mut tx, &org).await.expect("count"), 0);
+
+    let denied = sessions::insert(&mut tx, &new_session(session, "orga")).await;
+    assert!(denied.is_err(), "cross-org insert must be denied by RLS");
+    tx.rollback().await.expect("rollback");
+}

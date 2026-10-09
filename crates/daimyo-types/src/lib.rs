@@ -13,3 +13,4 @@ pub mod ids;
 pub mod principal;
 pub mod problem;
 pub mod run;
+pub mod session;

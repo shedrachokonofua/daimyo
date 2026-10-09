@@ -24,6 +24,11 @@ pub enum ProblemKind {
     /// 409: the resource is in a conflicting state.
     Conflict,
     /// 429: a quota was exceeded.
+    ///
+    /// The `limit` extension member says which quota fired: the numeric
+    /// concurrent-run cap (with `scope` set to `org`, `project` or `agent`),
+    /// or the string `"sessions"` for the concurrent-hot-session cap
+    /// (§11a.5, `Org.spec.quotas.concurrentSessions`).
     QuotaExceeded,
     /// 402: the budget remainder is too small.
     BudgetExceeded,

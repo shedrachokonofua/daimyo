@@ -42,6 +42,14 @@ pub enum Action {
     DatasetRead,
     /// `dataset::write` — upload an org dataset.
     DatasetWrite,
+    /// `session::create` — create a session against a turn operation.
+    SessionCreate,
+    /// `session::use` — send messages to a session.
+    SessionUse,
+    /// `session::read` — read a session and its turns.
+    SessionRead,
+    /// `session::close` — close a session.
+    SessionClose,
 }
 
 impl Action {
@@ -65,6 +73,10 @@ impl Action {
             Self::ArtifactWrite => "artifact::write",
             Self::DatasetRead => "dataset::read",
             Self::DatasetWrite => "dataset::write",
+            Self::SessionCreate => "session::create",
+            Self::SessionUse => "session::use",
+            Self::SessionRead => "session::read",
+            Self::SessionClose => "session::close",
         }
     }
 }

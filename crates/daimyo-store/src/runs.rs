@@ -26,6 +26,7 @@ pub const ACTIVE_STATES: [RunState; 5] = [
 
 /// Maps a `runs` row returned by any query below into a [`RunRow`], parsing the
 /// state and failure-reason text columns.
+#[macro_export]
 macro_rules! run_row {
     ($row:expr) => {{
         let row = $row;

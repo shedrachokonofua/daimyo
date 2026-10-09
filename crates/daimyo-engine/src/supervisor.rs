@@ -770,6 +770,7 @@ fn run_context(row: &runs::RunRow, config_version: u32) -> Result<RunContext, St
         config_version,
         deadline: row.deadline,
         trigger: serde_json::from_value(row.trigger.clone()).map_err(|err| err.to_string())?,
+        session: None,
     })
 }
 /// The delegation chain the run row stores, minted into the run token (§7.3).

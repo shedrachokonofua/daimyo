@@ -519,6 +519,7 @@ fn agent_spec() -> AgentSpec {
         calls: Vec::new(),
         triggers: Vec::new(),
         endpoints: BTreeMap::new(),
+        sessions: None,
     }
 }
 
@@ -1285,6 +1286,7 @@ fn run_context() -> RunContext {
         config_version: 1,
         deadline: chrono::Utc::now(),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+        session: None,
     }
 }
 

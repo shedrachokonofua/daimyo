@@ -739,6 +739,7 @@ impl Conformance {
                 config_version: 1,
                 deadline: Utc::now() + TimeDelta::hours(1),
                 trigger: TriggerInfo::new(TriggerKind::Api, "user:conformance"),
+                session: None,
             },
         }
     }

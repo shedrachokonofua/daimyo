@@ -132,6 +132,12 @@ spec:
                     minimum: 0.0
                     nullable: true
                     type: integer
+                  concurrentSessions:
+                    description: Concurrent hot sessions allowed; defaults to 5 (§17).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
                 type: object
               secrets:
                 description: Secret storage.

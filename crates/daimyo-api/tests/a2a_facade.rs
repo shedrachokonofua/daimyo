@@ -425,6 +425,7 @@ fn agent_spec() -> AgentSpec {
         calls: Vec::new(),
         triggers: Vec::new(),
         endpoints: Default::default(),
+        sessions: None,
     }
 }
 

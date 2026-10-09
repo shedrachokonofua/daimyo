@@ -1,0 +1,500 @@
+//! Queries over the `sessions` table (§11a, X1–X3).
+//!
+//! A session row is the durable half of a conversation: who owns it, which
+//! operation every turn invokes, whether it is `hot` (a pod exists),
+//! `cold` (only the saved workspace, checkpoint and transcript do) or
+//! `closed`, and where to find its workspace and checkpoint. Turn runs live
+//! on the `runs` table with `session_id` set; the queue is their
+//! `created_at` order, not a column here.
+//!
+//! The engine's session supervisor holds a lease on each hot row it drives
+//! (X3, same mechanics as runs, §8.5): [`claim_hot`] claims unleased or
+//! expired hot rows, [`renew_lease`] keeps the claim warm, and
+//! [`release_lease`] drops it on graceful shutdown. [`expired_idle`] lists
+//! the hot rows whose idle window passed before `now`; they go `cold`.
+//! [`next_pending_turn`] is the oldest `pending` run of a session — the turn
+//! the supervisor must admit next.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
+use daimyo_types::session::SessionState;
+
+use crate::error::{Result, StoreError};
+use crate::runs::RunRow;
+use crate::store::{parse_enum, parse_id};
+
+/// The states a session supervisor claims: everything that is `hot`.
+pub const HOT: SessionState = SessionState::Hot;
+
+/// Maps a `sessions` row returned by any query below into a [`SessionRow`].
+macro_rules! session_row {
+    ($row:expr) => {{
+        let row = $row;
+        Ok::<_, StoreError>(SessionRow {
+            id: row.id,
+            org_id: row.org_id,
+            project: row.project,
+            agent: row.agent,
+            revision: row.revision,
+            turn_operation: row.turn_operation,
+            owner: row.owner,
+            state: parse_enum("session state", &row.state)?,
+            idle_ttl_s: row.idle_ttl_s,
+            max_lifetime_s: row.max_lifetime_s,
+            expires_at: row.expires_at,
+            workspace_ref: row.workspace_ref,
+            checkpoint: row.checkpoint,
+            snapshot_seq: row.snapshot_seq,
+            next_turn: row.next_turn,
+            pod_handle: row.pod_handle,
+            grants_expires_at: row.grants_expires_at,
+            last_activity_at: row.last_activity_at,
+            lease_owner: row.lease_owner,
+            lease_expires_at: row.lease_expires_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            ended_at: row.ended_at,
+        })
+    }};
+}
+
+/// A session row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRow {
+    /// Session id, a 26-character ULID.
+    pub id: String,
+    /// Owning org.
+    pub org_id: String,
+    /// Project the agent belongs to.
+    pub project: String,
+    /// Agent the session converses with.
+    pub agent: String,
+    /// Revision the session pinned at creation (§11a.1).
+    pub revision: String,
+    /// The operation every turn invokes (§11a.1).
+    pub turn_operation: String,
+    /// `sub` of the principal that owns the session.
+    pub owner: String,
+    /// Current state.
+    pub state: SessionState,
+    /// Seconds a hot session survives with no turn before going `cold`.
+    pub idle_ttl_s: i64,
+    /// Seconds a session may live overall; `expires_at` is its deadline.
+    pub max_lifetime_s: i64,
+    /// When the session must be closed by (created + `max_lifetime`).
+    pub expires_at: DateTime<Utc>,
+    /// S3 key of the latest saved workspace, once snapshotted.
+    pub workspace_ref: Option<String>,
+    /// The agent's last `checkpoint` event state.
+    pub checkpoint: Option<Value>,
+    /// How many workspace snapshots have been saved.
+    pub snapshot_seq: i32,
+    /// The next turn number to hand out; turns start at 1.
+    pub next_turn: i32,
+    /// Backend handle of the hot pod (X2), `None` while `cold`.
+    pub pod_handle: Option<Value>,
+    /// When the session's minted grants expire (X5).
+    pub grants_expires_at: Option<DateTime<Utc>>,
+    /// When the last turn arrived or ended; the idle timer's anchor.
+    pub last_activity_at: DateTime<Utc>,
+    /// Replica currently supervising the session.
+    pub lease_owner: Option<String>,
+    /// When the current lease expires.
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    /// When the row was created.
+    pub created_at: DateTime<Utc>,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+    /// When the session reached `closed`.
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl SessionRow {
+    /// The session id as a typed [`SessionId`].
+    pub fn session_id(&self) -> Result<SessionId> {
+        parse_id("session", self.id.clone())
+    }
+
+    /// The owning org as a typed [`OrgName`].
+    pub fn org(&self) -> Result<OrgName> {
+        parse_id("org", self.org_id.clone())
+    }
+}
+
+/// The values of a session that are written on insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewSession {
+    /// Session id.
+    pub id: SessionId,
+    /// Owning org.
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    pub project: ProjectName,
+    /// Agent the session converses with.
+    pub agent: AgentName,
+    /// Revision the session pins.
+    pub revision: RevisionId,
+    /// The operation every turn invokes.
+    pub turn_operation: OperationName,
+    /// `sub` of the principal that owns the session.
+    pub owner: String,
+    /// Initial state (`hot` on creation with a turn, §11a.2).
+    pub state: SessionState,
+    /// Seconds a hot session survives with no turn before going `cold`.
+    pub idle_ttl_s: i64,
+    /// Seconds a session may live overall.
+    pub max_lifetime_s: i64,
+    /// When the session must be closed by.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Filters for [`list`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionFilter<'a> {
+    /// Restrict to one org.
+    pub org: Option<&'a OrgName>,
+    /// Restrict to one agent.
+    pub agent: Option<&'a AgentName>,
+    /// Restrict to one state.
+    pub state: Option<SessionState>,
+    /// Keyset cursor: return sessions with a smaller id.
+    pub cursor: Option<&'a str>,
+    /// Maximum number of rows.
+    pub limit: i64,
+}
+
+/// Inserts a session row.
+pub async fn insert(conn: &mut PgConnection, session: &NewSession) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, \
+         state, idle_ttl_s, max_lifetime_s, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        session.id.as_str(),
+        session.org.as_str(),
+        session.project.as_str(),
+        session.agent.as_str(),
+        session.revision.as_str(),
+        session.turn_operation.as_str(),
+        session.owner,
+        session.state.to_string(),
+        session.idle_ttl_s,
+        session.max_lifetime_s,
+        session.expires_at
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one session row.
+pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<SessionRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at \
+         FROM sessions WHERE id = $1",
+        id.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| session_row!(row)).transpose()
+}
+
+/// Lists sessions newest first, filtered and paginated by keyset on the session id.
+pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result<Vec<SessionRow>> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at \
+         FROM sessions \
+         WHERE ($1::text IS NULL OR org_id = $1) \
+           AND ($2::text IS NULL OR agent = $2) \
+           AND ($3::text IS NULL OR state = $3) \
+           AND ($4::text IS NULL OR id < $4) \
+         ORDER BY id DESC LIMIT $5",
+        filter.org.map(OrgName::as_str),
+        filter.agent.map(AgentName::as_str),
+        filter.state.map(|state| state.to_string()),
+        filter.cursor,
+        filter.limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| session_row!(row)).collect()
+}
+
+/// Moves a session from `from` to `to`, stamping `ended_at` on `closed`.
+///
+/// Returns `false` when the session is not in `from`, so a racing replica
+/// cannot double-apply a transition.
+pub async fn transition(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    from: SessionState,
+    to: SessionState,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        "UPDATE sessions \
+         SET state = $2::text, \
+             ended_at = CASE WHEN $2::text = 'closed' AND ended_at IS NULL THEN now() ELSE ended_at END, \
+             updated_at = now() \
+         WHERE id = $1 AND state = $3::text",
+        id.as_str(),
+        to.to_string(),
+        from.to_string()
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Records (or clears, when `None`) the backend handle of the session's pod (X2).
+pub async fn set_pod_handle(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    handle: Option<&Value>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET pod_handle = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        handle
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records the agent's last `checkpoint` event state.
+pub async fn set_checkpoint(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    checkpoint: &Value,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET checkpoint = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        checkpoint
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records a saved workspace: its S3 key and the snapshot sequence (§11a.2).
+pub async fn set_workspace(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    workspace_ref: &str,
+    snapshot_seq: i32,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET workspace_ref = $2, snapshot_seq = $3, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        workspace_ref,
+        snapshot_seq
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records when the session's minted grants expire (X5).
+pub async fn set_grants_expires_at(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET grants_expires_at = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        expires_at
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Moves the session to another revision (`:upgrade`, effective at the next
+/// cold start, §11a.1).
+pub async fn set_revision(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    revision: &RevisionId,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET revision = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        revision.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reserves the session's next turn number, storing `next_turn + 1`.
+///
+/// The single UPDATE keeps the numbering atomic across replicas; the value it
+/// returns is the turn the caller must run (§11a.4).
+pub async fn bump_next_turn(conn: &mut PgConnection, id: &SessionId) -> Result<Option<i32>> {
+    let turn = sqlx::query_scalar!(
+        "UPDATE sessions SET next_turn = next_turn + 1, updated_at = now() \
+         WHERE id = $1 RETURNING next_turn - 1 AS \"turn!\"",
+        id.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(turn)
+}
+
+/// Stamps `last_activity_at`, restarting the idle timer (§11a.2).
+pub async fn touch(conn: &mut PgConnection, id: &SessionId) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET last_activity_at = now(), updated_at = now() WHERE id = $1",
+        id.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Takes the lease on a session for `owner` until `expires_at`.
+pub async fn set_lease(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET lease_owner = $2, lease_expires_at = $3, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        owner,
+        expires_at
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Renews a lease, returning `false` when it no longer belongs to the claim
+/// the caller read.
+pub async fn renew_lease(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        "UPDATE sessions SET lease_expires_at = $3, updated_at = now() WHERE id = $1 AND lease_owner = $2",
+        id.as_str(),
+        owner,
+        expires_at
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Drops the lease `owner` holds, so another replica adopts the session at once.
+///
+/// Used on graceful shutdown: the alternative is waiting out the TTL.
+pub async fn release_lease(conn: &mut PgConnection, id: &SessionId, owner: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now() \
+         WHERE id = $1 AND lease_owner = $2",
+        id.as_str(),
+        owner
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Claims up to `limit` hot sessions nobody holds a live lease on, taking the
+/// lease for `owner` until `expires_at` (`FOR UPDATE SKIP LOCKED`, so two
+/// replicas never claim the same session) (X3).
+pub async fn claim_hot(
+    conn: &mut PgConnection,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<SessionRow>> {
+    let rows = sqlx::query!(
+        "UPDATE sessions \
+         SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
+         WHERE id IN ( \
+             SELECT id FROM sessions \
+             WHERE state = 'hot' AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
+             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 \
+         ) \
+         RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
+                   idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
+                   snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                   lease_owner, lease_expires_at, created_at, updated_at, ended_at",
+        owner,
+        expires_at,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| session_row!(row)).collect()
+}
+
+/// Lists hot sessions whose idle window passed before `now`.
+///
+/// The session supervisor snapshots those rows and moves them to `cold`
+/// (§11a.2). A session whose `idle_ttl_s` is zero never idles out.
+pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SessionRow>> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at \
+         FROM sessions \
+         WHERE state = 'hot' AND idle_ttl_s > 0 \
+           AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
+         ORDER BY last_activity_at",
+        now
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| session_row!(row)).collect()
+}
+
+/// Counts the hot sessions of an org (§11a.5 quota check).
+pub async fn count_hot_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        "SELECT count(*) AS \"count!\" FROM sessions WHERE org_id = $1 AND state = 'hot'",
+        org.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// The next pending turn of a session: its oldest `pending` run, queued
+/// messages ordered by `created_at` (§11a.3, X1).
+///
+/// `id` breaks `created_at` ties; the turn-run ids are time-ordered ULIDs.
+pub async fn next_pending_turn(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Option<RunRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
+                input, result, blocked, trigger, principal, act, deadline, lease_owner, \
+                lease_expires_at, backend_handle, session_id, created_at, updated_at, \
+                ended_at, next_sequence, a2a_task_id \
+         FROM runs \
+         WHERE session_id = $1 AND state = 'pending' \
+         ORDER BY created_at, id LIMIT 1",
+        session.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| crate::run_row!(row)).transpose()
+}

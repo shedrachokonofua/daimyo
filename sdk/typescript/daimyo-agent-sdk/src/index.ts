@@ -7,7 +7,7 @@
  */
 
 export { Agent, CANCEL_GRACE_SECONDS, loadConfig } from "./agent.ts";
-export type { AgentOptions, Handler, Operation, OperationOptions } from "./agent.ts";
+export type { AgentOptions, Handler, Operation, OperationOptions, ResumeHook } from "./agent.ts";
 export {
   CODE_INVALID_PARAMS,
   CODE_INVALID_REQUEST,
@@ -19,8 +19,8 @@ export {
 } from "./a2a.ts";
 export { AgentCallError, AgentClient, ArtifactClient, SandboxClient, TERMINAL_STATES } from "./clients.ts";
 export type { ExecEvent, ExecSpec, RunDoc, SandboxInfo, SandboxSpec } from "./clients.ts";
-export { RunContext, parseRunScope } from "./context.ts";
-export type { RunScope } from "./context.ts";
+export { RunContext, parseRunScope, parseSessionScope } from "./context.ts";
+export type { RunScope, SessionCheckpoint, SessionHistoryEntry, SessionScope } from "./context.ts";
 export { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp } from "./adapters.ts";
 export type { AdapterOutput } from "./adapters.ts";
 export {

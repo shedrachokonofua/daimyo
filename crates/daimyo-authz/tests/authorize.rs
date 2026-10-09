@@ -3,7 +3,9 @@
 use std::str::FromStr;
 
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId, SessionId,
+};
 use daimyo_types::principal::Principal;
 
 fn org(name: &str) -> OrgName {
@@ -24,6 +26,10 @@ fn operation(name: &str) -> OperationName {
 
 fn run_id() -> RunId {
     RunId::new("01J00000000000000000000000").expect("run id")
+}
+
+fn session_id() -> SessionId {
+    SessionId::new("01J00000000000000000000001").expect("session id")
 }
 
 fn user(org_name: &str, id: &str, groups: &[&str]) -> Principal {
@@ -439,4 +445,155 @@ fn org_services_may_write_attestations_but_runs_may_not() {
         !cross_org.allowed,
         "attestations stay in-org, got {cross_org:?}"
     );
+}
+
+fn session_resource(org_name: &str, owner: &str, call: &str) -> Resource {
+    Resource::Session {
+        org: org(org_name),
+        project: project("marrow"),
+        agent: agent("marrow"),
+        session: session_id(),
+        owner: owner.to_owned(),
+        call: call.to_owned(),
+    }
+}
+
+#[test]
+fn session_create_follows_agent_invoke_defaults() {
+    let authz = authorizer(&[]);
+    let user_create = authz.authorize(&request(
+        user("seven30", "shdrch", &[]),
+        Action::SessionCreate,
+        operation_resource("seven30", "say"),
+    ));
+    assert!(
+        user_create.allowed,
+        "users may create sessions, got {user_create:?}"
+    );
+    assert_eq!(
+        user_create.policy_ids,
+        vec!["baseline-default-session-create".to_owned()]
+    );
+
+    let service_create = authz.authorize(&request(
+        service("seven30", "ci:seven30/marrow"),
+        Action::SessionCreate,
+        operation_resource("seven30", "say"),
+    ));
+    assert!(
+        service_create.allowed,
+        "services may create sessions, got {service_create:?}"
+    );
+
+    let run_create = authz.authorize(&request(
+        run_principal("seven30"),
+        Action::SessionCreate,
+        operation_resource("seven30", "say"),
+    ));
+    assert!(
+        !run_create.allowed,
+        "runs get no default create permit, got {run_create:?}"
+    );
+
+    let cross_org = authz.authorize(&request(
+        user("seven30", "shdrch", &[]),
+        Action::SessionCreate,
+        operation_resource("attaining", "say"),
+    ));
+    assert!(
+        !cross_org.allowed,
+        "session creation stays in-org, got {cross_org:?}"
+    );
+}
+
+#[test]
+fn run_principal_creates_sessions_only_on_agents_in_calls() {
+    let authz = authorizer(&[]);
+    for op in ["say", "shape"] {
+        let mut req = request(
+            run_principal("seven30"),
+            Action::SessionCreate,
+            operation_resource("seven30", op),
+        );
+        req.context.calls = vec!["marrow.say".to_owned()];
+        let decision = authz.authorize(&req);
+        match op {
+            "say" => assert!(
+                decision.policy_ids.is_empty(),
+                "a listed call is not forbidden, got {decision:?}"
+            ),
+            _ => {
+                assert!(!decision.allowed);
+                assert!(
+                    decision
+                        .policy_ids
+                        .iter()
+                        .any(|id| id == "baseline-run-session-create")
+                );
+            }
+        }
+    }
+
+    let permitting = authorizer(&[(
+        "org-run-session-create",
+        r#"permit(principal is Run, action == Action::"session::create", resource is Operation);"#,
+    )]);
+    let mut req = request(
+        run_principal("seven30"),
+        Action::SessionCreate,
+        operation_resource("seven30", "say"),
+    );
+    req.context.calls = vec!["marrow.say".to_owned()];
+    let decision = permitting.authorize(&req);
+    assert!(
+        decision.allowed,
+        "a listed call must be creatable, got {decision:?}"
+    );
+}
+
+#[test]
+fn session_use_read_close_are_owner_only() {
+    let authz = authorizer(&[(
+        "org-widen-sessions",
+        r#"permit(principal, action in [Action::"session::use", Action::"session::read", Action::"session::close"], resource is Session);"#,
+    )]);
+    let mine = || session_resource("seven30", "user:shdrch", "marrow.say");
+    for action in [
+        Action::SessionUse,
+        Action::SessionRead,
+        Action::SessionClose,
+    ] {
+        let owner =
+            authorizer(&[]).authorize(&request(user("seven30", "shdrch", &[]), action, mine()));
+        assert!(owner.allowed, "the owner may {action}, got {owner:?}");
+        assert!(
+            owner
+                .policy_ids
+                .iter()
+                .any(|id| id == "baseline-default-session-owner")
+        );
+
+        let stranger =
+            authorizer(&[]).authorize(&request(user("seven30", "other", &[]), action, mine()));
+        assert!(
+            !stranger.allowed,
+            "a non-owner may not {action} by default, got {stranger:?}"
+        );
+
+        let widened = authz.authorize(&request(user("seven30", "other", &[]), action, mine()));
+        assert!(
+            widened.allowed,
+            "an org policy may widen session access, got {widened:?}"
+        );
+
+        let cross_org = authorizer(&[]).authorize(&request(
+            user("seven30", "shdrch", &[]),
+            action,
+            session_resource("attaining", "user:shdrch", "marrow.say"),
+        ));
+        assert!(
+            !cross_org.allowed,
+            "sessions stay in-org even for the owner, got {cross_org:?}"
+        );
+    }
 }

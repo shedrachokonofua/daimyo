@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{AgentName, OrgName, ProjectName, RunId};
+use crate::ids::{AgentName, OrgName, ProjectName, RunId, SessionId};
 
 /// CloudEvent type: a run changed state (§12.1).
 pub const RUN_STATE_V1: &str = "daimyo.run.state.v1";
@@ -20,11 +20,11 @@ pub const WORKFLOW_RUN_V1: &str = "daimyo.workflow.run.v1";
 pub const WORKFLOW_STEP_V1: &str = "daimyo.workflow.step.v1";
 /// CloudEvent type: a human task was created, resolved or expired (§12.1).
 pub const HUMANTASK_V1: &str = "daimyo.humantask.v1";
+/// CloudEvent type: a session changed state (§11a, X2).
+pub const SESSION_V1: &str = "daimyo.session.v1";
 /// CloudEvent type: a sandbox changed state (§12.1).
 pub const SANDBOX_V1: &str = "daimyo.sandbox.v1";
 /// CloudEvent type: a verified webhook body, published to `daimyo.<org>.ext.<name>` (§12.4).
-///
-/// External events have no fixed payload; triggers filter on `data`.
 pub const EXT_EVENT_V1: &str = "daimyo.ext.v1";
 /// CloudEvent type: an audit record was written (§12.1).
 pub const AUDIT_V1: &str = "daimyo.audit.v1";
@@ -81,6 +81,20 @@ pub fn audit_subject(org: &OrgName) -> String {
 /// the `daimyo.<org>.…` shape so an org's account can carry it.
 pub fn sandbox_subject(org: &OrgName, sandbox: &str) -> String {
     format!("daimyo.{org}.sandboxes.{sandbox}")
+}
+
+/// The subject a session's `SESSION_V1` events are published on (§11a, M6).
+///
+/// A session's turns each keep their own run subjects; the session subject
+/// carries the session's own state changes, so one subscription follows a
+/// session across all its turns.
+pub fn session_subject(
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    session: &SessionId,
+) -> String {
+    format!("daimyo.{org}.sessions.{project}.{agent}.{session}")
 }
 
 /// A CloudEvents 1.0 envelope with Daimyo's fixed attributes.
@@ -170,7 +184,18 @@ mod tests {
         assert_eq!(WORKFLOW_STEP_V1, "daimyo.workflow.step.v1");
         assert_eq!(HUMANTASK_V1, "daimyo.humantask.v1");
         assert_eq!(SANDBOX_V1, "daimyo.sandbox.v1");
+        assert_eq!(SESSION_V1, "daimyo.session.v1");
         assert_eq!(AUDIT_V1, "daimyo.audit.v1");
+    }
+
+    #[test]
+    fn session_subject_carries_session_across_turns() {
+        let (org, project, agent, _) = ids();
+        let session = SessionId::new("01JA0EXK2CHVARG90P8QW3S7D5").unwrap();
+        assert_eq!(
+            session_subject(&org, &project, &agent, &session),
+            "daimyo.seven30.sessions.marrow.marrow.01JA0EXK2CHVARG90P8QW3S7D5"
+        );
     }
 
     #[test]

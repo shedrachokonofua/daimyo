@@ -469,6 +469,7 @@ mod tests {
             calls: Vec::new(),
             triggers: Vec::new(),
             endpoints: BTreeMap::new(),
+            sessions: None,
         }
     }
 

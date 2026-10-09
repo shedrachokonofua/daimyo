@@ -219,3 +219,45 @@ permit (
   action == Action::"attestation::write",
   resource is Org
 );
+// Sessions (§11a.5, X6). `session::create` is authorized against the turn
+// `Operation`, exactly like `agent::invoke`: users and services of the org
+// may create sessions, and a `Run` principal may create sessions only on
+// operations listed in its revision's `calls` (the `Session.call`
+// attribute carries the same `<agent>.<operation>` shape as
+// `Operation.call`).
+@id("baseline-run-session-create")
+forbid (
+  principal is Run,
+  action == Action::"session::create",
+  resource is Operation
+)
+unless {
+  context.calls.contains(resource.call)
+};
+
+@id("baseline-default-session-create")
+permit (
+  principal is User,
+  action == Action::"session::create",
+  resource is Operation
+);
+
+@id("baseline-default-session-create-service")
+permit (
+  principal is Service,
+  action == Action::"session::create",
+  resource is Operation
+);
+
+// Baseline: only the creating principal may use, read, or close a session;
+// org policies may widen this. The default-deny leaves every non-owner
+// without a permit, so no forbid is needed to keep them out.
+@id("baseline-default-session-owner")
+permit (
+  principal,
+  action in [Action::"session::use", Action::"session::read", Action::"session::close"],
+  resource is Session
+)
+when {
+  resource.owner == principal.sub
+};

@@ -229,6 +229,26 @@ spec:
                 items:
                   type: string
                 type: array
+              sessions:
+                description: Session support (§11a.1); absent means one-shot runs only.
+                nullable: true
+                properties:
+                  enabled:
+                    description: Whether the agent serves sessions at all.
+                    type: boolean
+                  idleTtl:
+                    description: Idle time after which a `hot` session goes `cold`; `None` means 10 min.
+                    nullable: true
+                    pattern: ^[0-9]+(s|m|h|d)$
+                    type: string
+                  maxLifetime:
+                    description: How long a session may live; `None` means 7 d.
+                    nullable: true
+                    pattern: ^[0-9]+(s|m|h|d)$
+                    type: string
+                required:
+                - enabled
+                type: object
               triggers:
                 default: []
                 description: Event triggers.

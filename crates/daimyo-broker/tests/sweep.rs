@@ -188,6 +188,7 @@ fn context() -> RunContext {
         config_version: 7,
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+        session: None,
     }
 }
 

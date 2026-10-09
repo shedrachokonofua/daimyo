@@ -16,25 +16,36 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import jsonschema
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from daimyo_agent_sdk import a2a
-from daimyo_agent_sdk.context import RunContext, RunScope, terminal_data
+from daimyo_agent_sdk.context import (
+    RunContext,
+    RunScope,
+    SessionCheckpoint,
+    SessionHistoryEntry,
+    terminal_data,
+)
 from daimyo_agent_sdk.events import Blocked
 
 Handler = Callable[[RunContext, Any], Awaitable[Any]]
 
 CANCEL_GRACE_SECONDS = 60.0
 
+#: A resume hook: ``on_resume(checkpoint, history)`` runs before the handler
+#: when ``session.resumed`` is true (spec §11a.4).
+ResumeHook = Callable[
+    [SessionCheckpoint | None, list[SessionHistoryEntry]], Awaitable[None]
+]
+
 
 @dataclass
 class Operation:
     """One operation the agent card advertises and the server dispatches."""
-
     name: str
     handler: Handler
     input_schema: dict[str, Any]
@@ -100,6 +111,17 @@ class Agent:
         self._operations: dict[str, Operation] = {}
         self._tasks: dict[str, _Task] = {}
         self._lock = asyncio.Lock()
+        self._on_resume: ResumeHook | None = None
+
+    def on_resume(self, hook: ResumeHook) -> ResumeHook:
+        """Register the ``on_resume(checkpoint, history)`` hook (spec §11a.4).
+
+        The hook runs before the operation handler when the incoming
+        message carries a session with ``resumed`` true. Without a hook,
+        ``history`` stays available to the handler on ``ctx.session``.
+        """
+        self._on_resume = hook
+        return hook
 
     def operation(
         self,
@@ -329,6 +351,9 @@ class Agent:
 
         async def drive() -> None:
             try:
+                session = run.session
+                if session is not None and session.resumed and self._on_resume is not None:
+                    await self._on_resume(session.checkpoint, session.history)
                 result = await operation.handler(ctx, payload)
             except Blocked as blocked:
                 outcome["blocked"] = blocked

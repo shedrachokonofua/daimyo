@@ -78,6 +78,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
                 weight: None,
             },
         )]),
+        sessions: None,
     }
 }
 

@@ -2,7 +2,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { Agent, loadConfig } from "../src/agent.ts";
-import { parseRunScope, type RunContext } from "../src/context.ts";
+import { parseRunScope, parseSessionScope, type RunContext } from "../src/context.ts";
+import type { SessionHistoryEntry, SessionScope } from "../src/context.ts";
 import * as env from "../src/env.ts";
 import { Blocked } from "../src/events.ts";
 import type { AgentEvent, FileChangeEvent } from "../src/events.ts";
@@ -456,5 +457,86 @@ describe("run context", () => {
     expect(seen.runId).toBe(RUN.id);
     expect(typeof seen.taskId).toBe("string");
     expect(seen.config).toEqual({ voice: "plain" });
+  });
+});
+const SESSION: SessionScope = {
+  id: "01JA0EXK2CHVARG90P8QW3S7D5",
+  turn: 7,
+  resumed: true,
+  checkpoint: { label: "plan-drafted", state: {} },
+  history: [
+    { turn: 6, role: "user", input: {} },
+    { turn: 6, role: "agent", result: {} },
+  ],
+};
+
+function sessionRequest(opts: { resumed?: boolean; session?: unknown } = {}) {
+  const body = streamRequest({ text: "hi" });
+  const parts = body.params.message.parts;
+  const first = parts[0];
+  if (typeof first !== "object" || first === null || !("data" in first)) {
+    throw new Error("expected a data part");
+  }
+  const data = first.data;
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new Error("expected a data object");
+  }
+  (data as Record<string, unknown>)["run"] = {
+    ...RUN,
+    session: opts.session === undefined ? { ...SESSION, resumed: opts.resumed ?? true } : opts.session,
+  };
+  return body;
+}
+
+describe("session", () => {
+  test("session scope matches §11a.4 exactly", () => {
+    expect(parseSessionScope(SESSION)).toEqual(SESSION);
+    expect(() => parseSessionScope({ ...SESSION, turn: 0 })).toThrow("positive integer");
+    expect(() => parseSessionScope({ ...SESSION, resumed: "yes" })).toThrow("boolean");
+  });
+
+  test("ctx.session is undefined for one-shot runs", async () => {
+    const agent = new Agent("echo");
+    let seen: "unset" | SessionScope | undefined = "unset";
+    agent.operation("say")(async (ctx: RunContext, payload) => {
+      seen = ctx.session;
+      return { echo: payload };
+    });
+    await stream(agent, streamRequest({ text: "hi" }));
+    expect(seen).toBeUndefined();
+  });
+
+  test("onResume runs only when resumed", async () => {
+    const agent = new Agent("echo");
+    const calls: Array<{ checkpoint: unknown; history: unknown }> = [];
+    const seen: Array<SessionScope | undefined> = [];
+    agent.onResume((checkpoint, history) => {
+      calls.push({ checkpoint, history });
+    });
+    agent.operation("say")(async (ctx: RunContext, payload) => {
+      seen.push(ctx.session);
+      return { echo: payload };
+    });
+    await stream(agent, sessionRequest({ resumed: true }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.checkpoint).toEqual({ label: "plan-drafted", state: {} });
+    expect((calls[0]?.history as Array<{ role: string }>).map((e) => e.role)).toEqual(["user", "agent"]);
+    expect(seen[0]?.id).toBe(SESSION.id);
+    expect(seen[0]?.turn).toBe(7);
+    expect(seen[0]?.resumed).toBe(true);
+    await stream(agent, sessionRequest({ resumed: false }));
+    expect(calls).toHaveLength(1);
+    expect(seen[1]?.resumed).toBe(false);
+  });
+
+  test("history stays available without a hook", async () => {
+    const agent = new Agent("echo");
+    let history: SessionHistoryEntry[] | undefined;
+    agent.operation("say")(async (ctx: RunContext, payload) => {
+      history = ctx.session?.history;
+      return { echo: payload };
+    });
+    await stream(agent, sessionRequest({ resumed: true }));
+    expect(history?.map((e) => e.role)).toEqual(["user", "agent"]);
   });
 });

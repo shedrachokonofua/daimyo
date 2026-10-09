@@ -223,6 +223,9 @@ pub struct Quotas {
     /// Concurrent sandboxes allowed; defaults to 10 (§17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrent_sandboxes: Option<u32>,
+    /// Concurrent hot sessions allowed; defaults to 5 (§17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_sessions: Option<u32>,
 }
 
 impl Quotas {
@@ -234,6 +237,11 @@ impl Quotas {
     /// The concurrent-sandbox quota, defaulting to 10 (§17).
     pub fn concurrent_sandboxes(&self) -> u32 {
         self.concurrent_sandboxes.unwrap_or(10)
+    }
+
+    /// The concurrent-hot-session quota, defaulting to 5 (§17).
+    pub fn concurrent_sessions(&self) -> u32 {
+        self.concurrent_sessions.unwrap_or(5)
     }
 }
 
@@ -561,6 +569,46 @@ pub struct EndpointSpec {
     pub weight: Option<u8>,
 }
 
+/// Sessions opt-in and bounds for an agent (§11a.1).
+///
+/// Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl,
+/// maxLifetime}`; agents without it only ever serve one-shot runs. The
+/// defaults come from §17 (idle TTL 10 min, max lifetime 7 d), the bounds
+/// (24 h, 30 d) are enforced at session creation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsSpec {
+    /// Whether the agent serves sessions at all.
+    pub enabled: bool,
+    /// Idle time after which a `hot` session goes `cold`; `None` means 10 min.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl: Option<Duration>,
+    /// How long a session may live; `None` means 7 d.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime: Option<Duration>,
+}
+
+impl SessionsSpec {
+    /// Whether the agent serves sessions: the block is present and enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The idle TTL, defaulting to 10 minutes (§17).
+    pub fn idle_ttl(&self) -> StdDuration {
+        self.idle_ttl
+            .map(|ttl| StdDuration::from_secs(ttl.as_secs()))
+            .unwrap_or_else(|| StdDuration::from_secs(10 * 60))
+    }
+
+    /// The maximum session lifetime, defaulting to 7 days (§17).
+    pub fn max_lifetime(&self) -> StdDuration {
+        self.max_lifetime
+            .map(|ttl| StdDuration::from_secs(ttl.as_secs()))
+            .unwrap_or_else(|| StdDuration::from_secs(7 * 86_400))
+    }
+}
+
 /// `Agent` spec (§6.1).
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[kube(
@@ -603,6 +651,9 @@ pub struct AgentSpec {
     /// Named endpoints.
     #[serde(default)]
     pub endpoints: BTreeMap<String, EndpointSpec>,
+    /// Session support (§11a.1); absent means one-shot runs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionsSpec>,
 }
 
 /// One version of a config bundle (P2).
@@ -814,9 +865,14 @@ mod tests {
             GitAccess::Write
         );
         assert_eq!(spec.endpoints["stable"].revision, RevisionRef::Latest);
+        assert!(spec.sessions.is_none(), "sessions default to absent");
         // camelCase round-trip is stable.
         let rendered = serde_json::to_value(&spec).unwrap();
         assert_eq!(rendered["resources"]["workspace"], "4Gi");
+        assert!(
+            rendered.get("sessions").is_none(),
+            "an absent sessions block serializes to no key"
+        );
         assert_eq!(
             rendered["operations"][0]["inputSchema"]["$ref"],
             "configmap://marrow-schemas/shape.input.json"
@@ -949,6 +1005,51 @@ mod tests {
             }
             .image_is_digest()
         );
+    }
+
+    #[test]
+    fn sessions_spec_uses_the_11a1_shape() {
+        let spec: SessionsSpec = serde_json::from_value(json!({
+            "enabled": true,
+            "idleTtl": "10m",
+            "maxLifetime": "7d"
+        }))
+        .unwrap();
+        assert!(spec.is_enabled());
+        assert_eq!(spec.idle_ttl().as_secs(), 600);
+        assert_eq!(spec.max_lifetime().as_secs(), 7 * 86_400);
+        let rendered = serde_json::to_value(&spec).unwrap();
+        assert_eq!(
+            rendered,
+            json!({"enabled": true, "idleTtl": "10m", "maxLifetime": "7d"})
+        );
+
+        let defaults = SessionsSpec {
+            enabled: true,
+            idle_ttl: None,
+            max_lifetime: None,
+        };
+        assert_eq!(defaults.idle_ttl().as_secs(), 600);
+        assert_eq!(defaults.max_lifetime().as_secs(), 7 * 86_400);
+        let rendered = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(rendered, json!({"enabled": true}));
+
+        let disabled = SessionsSpec::default();
+        assert!(!disabled.is_enabled());
+    }
+
+    #[test]
+    fn concurrent_sessions_quota_defaults_to_five() {
+        let quotas = Quotas::default();
+        assert_eq!(quotas.concurrent_runs(), 10);
+        assert_eq!(quotas.concurrent_sessions(), 5);
+        let quotas = Quotas {
+            concurrent_sessions: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(quotas.concurrent_sessions(), 2);
+        let rendered = serde_json::to_value(&quotas).unwrap();
+        assert_eq!(rendered["concurrentSessions"], 2);
     }
 }
 

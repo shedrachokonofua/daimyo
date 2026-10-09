@@ -18,7 +18,13 @@ from daimyo_agent_sdk import (
     run_id,
 )
 from daimyo_agent_sdk.agent import load_config
-from daimyo_agent_sdk.context import RunScope
+from daimyo_agent_sdk.context import (
+    RunContext,
+    RunScope,
+    SessionCheckpoint,
+    SessionHistoryEntry,
+    SessionScope,
+)
 from daimyo_agent_sdk.events import (
     Artifact,
     Checkpoint,
@@ -321,3 +327,109 @@ def test_load_config_reads_bundle(tmp_path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("DAIMYO_CONFIG", str(bundle))
     assert load_config() == {"voice": "plain"}
     assert load_config(path=str(bundle)) == {"voice": "plain"}
+
+SESSION = {
+    "id": "01JA0EXK2CHVARG90P8QW3S7D5",
+    "turn": 7,
+    "resumed": True,
+    "checkpoint": {"label": "plan-drafted", "state": {}},
+    "history": [
+        {"turn": 6, "role": "user", "input": {}},
+        {"turn": 6, "role": "agent", "result": {}},
+    ],
+}
+
+
+def session_request(*, resumed: bool = True, session: dict[str, Any] | None = None) -> dict[str, Any]:
+    body = stream_request({"text": "hi"})
+    run = dict(body["params"]["message"]["parts"][0]["data"]["run"])
+    run["session"] = SESSION if session is None else session
+    run["session"] = dict(run["session"])
+    run["session"]["resumed"] = resumed
+    body["params"]["message"]["parts"][0]["data"]["run"] = run
+    return body
+
+
+def test_session_scope_matches_11a4_exactly() -> None:
+    scope = SessionScope.model_validate(SESSION)
+    assert scope.id == "01JA0EXK2CHVARG90P8QW3S7D5"
+    assert scope.turn == 7
+    assert scope.resumed is True
+    assert scope.checkpoint is not None
+    assert scope.checkpoint.label == "plan-drafted"
+    assert scope.checkpoint.state == {}
+    assert [(entry.turn, entry.role) for entry in scope.history] == [(6, "user"), (6, "agent")]
+    assert scope.history[0].input == {}
+    assert scope.history[1].result == {}
+    assert scope.model_dump(exclude_none=True) == SESSION
+
+
+async def test_ctx_session_is_none_for_one_shot_runs() -> None:
+    seen: dict[str, Any] = {}
+    agent = Agent("echo")
+
+    @agent.operation("say")
+    async def say(ctx: RunContext, payload: Any) -> Any:
+        seen["session"] = ctx.session
+        return {"echo": payload}
+
+    app = agent.asgi()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        async with http.stream("POST", "/", json=stream_request({"text": "hi"})) as response:
+            frames = await collect(response)
+    assert frames[-1]["result"]["final"] is True
+    assert seen["session"] is None
+
+
+async def test_on_resume_runs_only_when_resumed() -> None:
+    seen: dict[str, Any] = {}
+    agent = Agent("echo")
+
+    @agent.on_resume
+    async def resume(
+        checkpoint: SessionCheckpoint | None, history: list[SessionHistoryEntry]
+    ) -> None:
+        seen["checkpoint"] = checkpoint
+        seen["history"] = history
+
+    @agent.operation("say")
+    async def say(ctx: RunContext, payload: Any) -> Any:
+        seen.setdefault("sessions", []).append(ctx.session)
+        return {"echo": payload}
+
+    app = agent.asgi()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        async with http.stream("POST", "/", json=session_request(resumed=True)) as response:
+            await collect(response)
+        assert seen["checkpoint"].label == "plan-drafted"
+        assert seen["checkpoint"].state == {}
+        assert [entry.role for entry in seen["history"]] == ["user", "agent"]
+        resumed_session = seen["sessions"][-1]
+        assert resumed_session is not None
+        assert resumed_session.id == "01JA0EXK2CHVARG90P8QW3S7D5"
+        assert resumed_session.turn == 7
+        assert resumed_session.resumed is True
+
+        del seen["checkpoint"]
+        del seen["history"]
+        async with http.stream("POST", "/", json=session_request(resumed=False)) as response:
+            await collect(response)
+        assert "checkpoint" not in seen, "the hook must not run when resumed is false"
+        assert seen["sessions"][-1].resumed is False
+
+
+async def test_history_stays_available_without_a_hook() -> None:
+    seen: dict[str, Any] = {}
+    agent = Agent("echo")
+
+    @agent.operation("say")
+    async def say(ctx: RunContext, payload: Any) -> Any:
+        seen["history"] = ctx.session.history if ctx.session else None
+        return {"echo": payload}
+
+    app = agent.asgi()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        async with http.stream("POST", "/", json=session_request(resumed=True)) as response:
+            await collect(response)
+    assert seen["history"] is not None
+    assert [entry.role for entry in seen["history"]] == ["user", "agent"]

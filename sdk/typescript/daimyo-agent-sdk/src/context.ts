@@ -3,6 +3,29 @@
 import { modelBaseUrl } from "./env.ts";
 import type { AgentEvent, Trigger } from "./events.ts";
 
+/** The agent's last `checkpoint` event state (spec §11a.4). */
+export type SessionCheckpoint = {
+  label: string;
+  state: unknown;
+};
+
+/** One turn of the transcript sent on resume (spec §11a.4). */
+export type SessionHistoryEntry = {
+  turn: number;
+  role: "user" | "agent";
+  input?: unknown;
+  result?: unknown;
+};
+
+/** The `session` object of a session turn (spec §11a.4). */
+export type SessionScope = {
+  id: string;
+  turn: number;
+  resumed: boolean;
+  checkpoint?: SessionCheckpoint;
+  history: SessionHistoryEntry[];
+};
+
 /** The `run` object of the message data part (spec §13.2). */
 export type RunScope = {
   id: string;
@@ -14,6 +37,8 @@ export type RunScope = {
   configVersion: number;
   deadline: string;
   trigger: Trigger;
+  /** Present only for turns of a session-enabled agent (spec §11a.4). */
+  session?: SessionScope;
 };
 
 /** Validate the `run` object of a message data part; throws on mismatch. */
@@ -48,6 +73,58 @@ export function parseRunScope(data: unknown): RunScope {
     configVersion: rec["configVersion"] as number,
     deadline: rec["deadline"] as string,
     trigger: { kind: trigger["kind"] as string, by: trigger["by"] as string },
+    session: rec["session"] === undefined ? undefined : parseSessionScope(rec["session"]),
+  };
+}
+
+/** Validate the `session` object of a session turn; throws on mismatch. */
+export function parseSessionScope(data: unknown): SessionScope {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new Error("session is not a valid session scope: must be an object");
+  }
+  const rec = data as Record<string, unknown>;
+  if (typeof rec["id"] !== "string" || rec["id"] === "") {
+    throw new Error("session is not a valid session scope: id must be a string");
+  }
+  if (typeof rec["turn"] !== "number" || !Number.isInteger(rec["turn"]) || rec["turn"] < 1) {
+    throw new Error("session is not a valid session scope: turn must be a positive integer");
+  }
+  if (typeof rec["resumed"] !== "boolean") {
+    throw new Error("session is not a valid session scope: resumed must be a boolean");
+  }
+  const checkpoint = rec["checkpoint"];
+  if (checkpoint !== undefined) {
+    if (
+      typeof checkpoint !== "object" ||
+      checkpoint === null ||
+      Array.isArray(checkpoint) ||
+      typeof (checkpoint as Record<string, unknown>)["label"] !== "string"
+    ) {
+      throw new Error("session is not a valid session scope: checkpoint needs a label");
+    }
+  }
+  const history = rec["history"] ?? [];
+  if (!Array.isArray(history)) {
+    throw new Error("session is not a valid session scope: history must be an array");
+  }
+  for (const [index, entry] of history.entries()) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      Array.isArray(entry) ||
+      typeof (entry as Record<string, unknown>)["turn"] !== "number" ||
+      ((entry as Record<string, unknown>)["role"] !== "user" &&
+        (entry as Record<string, unknown>)["role"] !== "agent")
+    ) {
+      throw new Error(`session is not a valid session scope: history[${index}] needs turn and role`);
+    }
+  }
+  return {
+    id: rec["id"] as string,
+    turn: rec["turn"] as number,
+    resumed: rec["resumed"] as boolean,
+    checkpoint: checkpoint as SessionCheckpoint | undefined,
+    history: history as SessionHistoryEntry[],
   };
 }
 
@@ -62,6 +139,8 @@ export function parseRunScope(data: unknown): RunScope {
  */
 export class RunContext {
   readonly run: RunScope;
+  /** The session this turn belongs to, or `undefined` for one-shot runs (§11a.4). */
+  readonly session: SessionScope | undefined;
   readonly config: unknown;
   readonly taskId: string;
   private readonly job: boolean;
@@ -79,6 +158,7 @@ export class RunContext {
     waitCancelled: Promise<void>;
   }) {
     this.run = opts.run;
+    this.session = opts.run.session;
     this.config = opts.config;
     this.job = opts.job;
     this.taskId = opts.taskId;

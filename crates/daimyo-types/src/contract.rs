@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId, SessionId};
 use crate::run::TriggerInfo;
 
 /// The message Daimyo sends once per run on `message/stream` (§13.2).
@@ -20,7 +20,7 @@ pub struct RunMessage {
 }
 
 /// The per-run context the agent receives (§13.2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunContext {
     /// The run's ID.
     pub id: RunId,
@@ -39,6 +39,67 @@ pub struct RunContext {
     pub deadline: DateTime<Utc>,
     /// How the run was started.
     pub trigger: TriggerInfo,
+    /// The session the turn belongs to, for turns of a session-enabled
+    /// agent (§11a.4). One-shot runs never see `session`: the key is absent
+    /// rather than null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionContext>,
+}
+
+/// The `session` object of a session turn's `RunContext` (§11a.4).
+///
+/// It carries the turn number, whether the turn resumes a `cold` session,
+/// the agent's last `checkpoint` event, and the transcript `history` (the
+/// latter only when `resumed` is true, capped at 256 KiB).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionContext {
+    /// The session the turn belongs to.
+    pub id: SessionId,
+    /// This turn's number, assigned from the session's `next_turn`.
+    pub turn: u32,
+    /// Whether this turn resumes a `cold` session (§11a.2).
+    pub resumed: bool,
+    /// The agent's last `checkpoint` event state, when it emitted one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<SessionCheckpoint>,
+    /// The transcript, sent only when `resumed` is true (§11a.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<SessionHistoryEntry>>,
+}
+
+/// The agent's last `checkpoint` event state (§11a.4): the `label` it
+/// reported with its free-form `state`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionCheckpoint {
+    /// Checkpoint label.
+    pub label: String,
+    /// Free-form checkpoint state.
+    pub state: Value,
+}
+
+/// Who spoke in one transcript entry (§11a.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRole {
+    /// The user's message for that turn.
+    User,
+    /// The agent's result for that turn.
+    Agent,
+}
+
+/// One entry of the transcript sent on resume (§11a.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionHistoryEntry {
+    /// The turn this entry belongs to.
+    pub turn: u32,
+    /// Which side this entry records.
+    pub role: SessionRole,
+    /// The turn's input, on user entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    /// The turn's result, on agent entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
 }
 
 /// What kind of change a `file_change` event describes (§13.4).
@@ -182,6 +243,7 @@ mod tests {
             config_version: 7,
             deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            session: None,
         }
     }
 
@@ -281,6 +343,75 @@ mod tests {
             serde_json::to_string(&FileChangeKind::Delete).unwrap(),
             "\"delete\""
         );
+    }
+
+    fn session_context() -> SessionContext {
+        SessionContext {
+            id: SessionId::new("01JA0EXK2CHVARG90P8QW3S7D5").unwrap(),
+            turn: 7,
+            resumed: true,
+            checkpoint: Some(SessionCheckpoint {
+                label: "plan-drafted".into(),
+                state: json!({}),
+            }),
+            history: Some(vec![
+                SessionHistoryEntry {
+                    turn: 6,
+                    role: SessionRole::User,
+                    input: Some(json!({})),
+                    result: None,
+                },
+                SessionHistoryEntry {
+                    turn: 6,
+                    role: SessionRole::Agent,
+                    input: None,
+                    result: Some(json!({})),
+                },
+            ]),
+        }
+    }
+
+    #[test]
+    fn session_context_matches_11a4_exactly() {
+        let json = serde_json::to_value(session_context()).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "id": "01JA0EXK2CHVARG90P8QW3S7D5",
+                "turn": 7,
+                "resumed": true,
+                "checkpoint": {"label": "plan-drafted", "state": {}},
+                "history": [
+                    {"turn": 6, "role": "user", "input": {}},
+                    {"turn": 6, "role": "agent", "result": {}},
+                ],
+            })
+        );
+        let back: SessionContext = serde_json::from_value(json).unwrap();
+        assert_eq!(back, session_context());
+    }
+
+    #[test]
+    fn session_context_is_absent_for_one_shot_runs() {
+        let json = serde_json::to_value(context()).unwrap();
+        assert!(
+            json.get("session").is_none(),
+            "one-shot runs carry no session key"
+        );
+        let message = RunMessage {
+            operation: OperationName::new("shape").unwrap(),
+            input: json!({}),
+            run: RunContext {
+                session: Some(session_context()),
+                ..context()
+            },
+        };
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["run"]["session"]["turn"], 7);
+        assert_eq!(json["run"]["session"]["resumed"], true);
+        assert_eq!(json["run"]["session"]["history"][0]["role"], "user");
+        let back: RunMessage = serde_json::from_value(json).unwrap();
+        assert_eq!(back.run.session, Some(session_context()));
     }
 
     #[test]

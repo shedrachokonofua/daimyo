@@ -11,10 +11,49 @@ from daimyo_agent_sdk.env import model_base_url
 from daimyo_agent_sdk.events import AgentEvent, Blocked, Done, Trigger
 
 
+class SessionCheckpoint(BaseModel):
+    """The agent's last ``checkpoint`` event state (spec §11a.4)."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    label: str
+    state: Any = None
+
+
+class SessionHistoryEntry(BaseModel):
+    """One turn of the transcript sent on resume (spec §11a.4)."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    turn: int
+    role: str
+    input: Any = None
+    result: Any = None
+
+
+class SessionScope(BaseModel):
+    """The ``session`` object of a session turn (spec §11a.4).
+
+    The ``run`` object of the message data part carries this exactly
+    as §11a.4 writes it: ``id``, ``turn``, ``resumed``, an optional
+    ``checkpoint`` and the transcript ``history`` (sent only when
+    ``resumed`` is true).
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: str
+    turn: int
+    resumed: bool
+    checkpoint: SessionCheckpoint | None = None
+    history: list[SessionHistoryEntry] = Field(default_factory=list)
+
+
 class RunScope(BaseModel):
     """The ``run`` object of the message data part (spec §13.2).
 
-    Field names are the wire names: ``configVersion`` stays camelCase.
+    ``session`` is present only for turns of a session-enabled agent
+    (spec §11a.4); one-shot runs never carry it.
     """
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
@@ -27,12 +66,15 @@ class RunScope(BaseModel):
     config_version: int = Field(alias="configVersion")
     deadline: str
     trigger: Trigger
+    session: SessionScope | None = None
 
 
 class RunContext:
     """What one operation invocation can see and do.
 
-    ``task_id`` is the A2A task id. ``emit`` publishes one vocabulary event
+    ``task_id`` is the A2A task id. ``session`` is the session scope when
+    this invocation is a session turn, or ``None`` for one-shot runs
+    (spec §11a.4). ``emit`` publishes one vocabulary event
     as an A2A status update. ``cancelled`` is set when ``tasks/cancel``
     arrives; handlers should stop
     and return (or raise :class:`asyncio.CancelledError`) so the SDK can emit
@@ -51,6 +93,7 @@ class RunContext:
         task_id: str,
     ) -> None:
         self.run = run
+        self.session = run.session
         self.config = config
         self.task_id = task_id
         self._job = job

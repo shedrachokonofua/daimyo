@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET state = $2::text, ended_at = CASE WHEN $2::text = 'closed' AND ended_at IS NULL THEN now() ELSE ended_at END, updated_at = now() WHERE id = $1 AND state = $3::text",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fdd437cdbe601541651ae57d1eacf51b3b50e03138149751188775e22e92e990"
+}

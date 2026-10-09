@@ -22,6 +22,7 @@ pub mod revisions;
 pub mod run_events;
 pub mod runs;
 pub mod sandboxes;
+pub mod sessions;
 pub mod timers;
 pub mod workflow_runs;
 pub mod workflow_steps;

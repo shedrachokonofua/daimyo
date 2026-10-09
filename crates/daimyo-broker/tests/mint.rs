@@ -123,6 +123,7 @@ fn context() -> RunContext {
         config_version: 7,
         deadline: Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap(),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+        session: None,
     }
 }
 

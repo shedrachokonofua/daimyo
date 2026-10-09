@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions SET next_turn = next_turn + 1, updated_at = now() WHERE id = $1 RETURNING next_turn - 1 AS \"turn!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "turn!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "59443e08839ff6d31dd83273b72490b4b119405a529c90a662f243c93bb4073a"
+}

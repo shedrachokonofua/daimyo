@@ -26,6 +26,7 @@ fn message(input: Value) -> RunMessage {
                 kind: TriggerKind::Api,
                 by: "user:test".to_owned(),
             },
+            session: None,
         },
     }
 }
