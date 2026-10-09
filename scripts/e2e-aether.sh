@@ -702,7 +702,7 @@ print(urllib.request.urlopen(req, timeout=10).read().decode())
   log "=== TASK 4 (M3 caller.relay -> echo.say): daimyoctl output follows ==="
   run_ctl e2e-ctl-task4 "e2e-relay-${ID}" caller.relay "$WORK/relay.json" "$WORK/task4.log" \
     || fail "task 4 (caller) daimyoctl job failed"
-  grep -q "ended succeeded" "$WORK/task4.log" || fail "task 4 (caller) did not end succeeded"
+  grep -q '"state":"succeeded"' "$WORK/task4.log" || fail "task 4 (caller) did not end succeeded"
   CALLER_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task4.log" | head -n 1 | cut -d' ' -f2 || true)
   [ -n "$CALLER_ID" ] || fail "could not parse task 4 id from daimyoctl output"
   log "=== CALLER RESULT (GET /v1/tasks/$CALLER_ID) ==="
@@ -793,7 +793,7 @@ print(' '.join(m['mountPath'] for m in agent.get('volumeMounts', [])))")
   sleep 5
   kill "$M3_WATCHER" 2>/dev/null || true
   wait "$M3_WATCHER" 2>/dev/null || true
-  grep -q "ended succeeded" "$WORK/task3.log" || fail "task 3 (browser-probe) did not end succeeded"
+  grep -q '"state":"succeeded"' "$WORK/task3.log" || fail "task 3 (browser-probe) did not end succeeded"
   PROBE_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task3.log" | head -n 1 | cut -d' ' -f2 || true)
   [ -n "$PROBE_ID" ] || fail "could not parse task 3 id from daimyoctl output"
 
