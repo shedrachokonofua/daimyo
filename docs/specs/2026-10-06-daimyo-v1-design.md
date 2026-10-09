@@ -216,6 +216,44 @@ spec:
 
 The controller compiles each change to an `Agent` or its referenced `ConfigBundle` version into an immutable revision row: image digest, contract version, resolved schemas, resolved bundle contents, resources, lifecycle limits, grants, permitted sandbox classes and callees, and a content hash. A revision becomes `Ready` after validation (schemas compile, image reference is a digest, grants reference existing secrets, Cedar policies parse). Runs always pin one revision.
 
+### 6.3 Declarative agents (M7)
+
+An `Agent` may omit `image` and declare `spec.harness` instead; the controller compiles it onto a built-in harness image shipped with Daimyo (by digest), so a new agent is only a CR applied with `kubectl` or GitOps like any other Daimyo resource:
+
+```yaml
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata: { name: researcher, namespace: org-personal }
+spec:
+  project: personal
+  harness:
+    kind: claude-code          # claude-code | codex | omp
+    model: opus                # model alias resolved by the model grant (LiteLLM)
+    systemPrompt: |            # or { configMap: name, key: prompt.md }
+      You research topics and write cited reports.
+    skills: [deep-research]    # files under skills/ in the referenced ConfigBundle version
+    tools: { bash: true, files: true, web: true }   # harness built-ins to enable
+    maxTurns: 200
+  operations:
+    - name: ask                # input {prompt, files?}; output {text, artifacts?}
+      deadline: 2h
+  grants:
+    - name: models
+      model: { models: [opus], budgetUsd: 5 }
+    - name: deskplane
+      mcp: { url: http://deskplane-mcp.deskplane.svc:8100/mcp, auth: { secret: { path: orgs/personal/deskplane, key: token, header: Authorization, prefix: "Bearer " } }, tools: [scrape, search_web] }
+  sessions: { enabled: true }
+  schedules: []
+```
+
+- **Compilation.** The revision records the harness image digest, the rendered harness config (system prompt, skills, enabled tools, model alias, the granted MCP servers from `DAIMYO_MCP_SERVERS`), and their content hash, so harness agents are versioned, fingerprinted, canaried, and evaluated exactly like image agents. Default operation `ask` exists when `operations` is omitted; other operations may set `promptTemplate` (CEL producing the prompt from `input`) and `outputSchema` (the harness is instructed to finish with a JSON object matching it; invalid output fails the run with `schema`).
+- **Runtime.** The harness image is the TypeScript SDK running the selected CLI headless (Claude Code `--output-format stream-json`, Codex `exec --json`, omp RPC) through the §13.7 adapters, pointed at the sidecar's model grant (no key in the VM) with its MCP config written from the `mcp` grants. Sessions (§11a) map to the harness's native resume (`--resume`/thread id) on a hot pod and to history replay after a cold resume.
+- **Image agents are unchanged**; `image` and `harness` are mutually exclusive (condition `HarnessAndImage`).
+
+### 6.4 Outcomes (M7)
+
+A run (or session turn) may carry `outcome: {rubric: <markdown> | {configMap, key}, grader?: <agent ref, default the built-in harness grader>, maxIterations: 1–10 (default 3)}`. After the agent's result, Daimyo runs the grader as a separate run with a fresh context on `{rubric, result, artifacts}`; the grader returns `{passed, criteria: [{name, passed, note}]}`. If it fails and iterations remain, the feedback is sent to the agent as the next turn (same pod for session/harness agents; a new run with the feedback in `input.feedback` otherwise). The run's final view includes every grade; the outcome's verdict decides `succeeded` vs `failed` with reason `outcome`. Grader spend counts against the same budget.
+
 ### 6.3 Runtime state: PostgreSQL
 
 All tables carry `org_id`; row-level security restricts every query to the org of the authenticated principal (§7.5).
@@ -920,7 +958,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
-| **M7 — Machines and MCP grants** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; generic `mcp` grants (§9.1) with tool allowlists, wired into the SDKs and the TS adapters (Claude Code/Codex receive the granted servers as their MCP config) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with an `mcp` grant for Deskplane's MCP server opens a browser session and scrapes a page through it, and a tool outside the grant's allowlist is refused |
+| **M7 — Machines, MCP grants, declarative agents** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; generic `mcp` grants (§9.1) with tool allowlists, wired into the SDKs and the TS adapters; declarative harness agents (§6.3) on built-in Claude Code/Codex/omp images; outcomes with rubric graders (§6.4) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with an `mcp` grant for Deskplane's MCP server opens a browser session and scrapes a page through it, and a tool outside the grant's allowlist is refused; a `researcher` harness agent defined only by `kubectl apply` of an Agent CR answers over MCP from the phone in a session, and a run with an outcome rubric iterates until the grader passes |
 | **M8 — Script workflows and schedules** | Script workflows (§11.5) with the `workflow-runner` agent, deterministic call keys, save/rerun, `workflows watch`; schedules (§12.6) on agents and workflows | On aether: an agent submits a script over MCP that fans out 20 echo runs in two phases with an adversarial-review phase, the runner VM is killed mid-run and the workflow completes without re-running finished calls; the script is saved and rerun with new input; a `*/5 * * * *` schedule fires on time across a server restart with no duplicate run |
 
 **v1 is done** when M1–M8 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
