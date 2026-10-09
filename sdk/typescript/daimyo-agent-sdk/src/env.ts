@@ -7,7 +7,11 @@ export const API_URL = "DAIMYO_API_URL";
 export const WORKSPACE = "DAIMYO_WORKSPACE";
 export const CONFIG = "DAIMYO_CONFIG";
 export const TRACEPARENT = "TRACEPARENT";
+/** The run's local MCP endpoints (spec §13.3). */
+export const MCP_SERVERS = "DAIMYO_MCP_SERVERS";
 
+/** One entry of `DAIMYO_MCP_SERVERS`: `{"name", "url"}`. */
+export type McpServer = { name: string; url: string };
 /** The current run's ID, or `undefined` outside a run. */
 export function runId(): string | undefined {
   return process.env[RUN_ID];
@@ -51,4 +55,34 @@ export function traceparent(): string | undefined {
  */
 export function httpGrantUrl(name: string): string | undefined {
   return process.env[`DAIMYO_HTTP_${name.toUpperCase().replaceAll("-", "_")}_URL`];
+}
+
+/**
+ * The run's MCP servers from `DAIMYO_MCP_SERVERS` (spec §13.3).
+ *
+ * Returns `undefined` when the variable is absent, and throws when it is
+ * present but not a JSON list of `{"name", "url"}` objects.
+ */
+export function mcpServers(): McpServer[] | undefined {
+  const raw = process.env[MCP_SERVERS];
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`${MCP_SERVERS} is not valid JSON: ${String(error)}`);
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.some(
+      (entry) =>
+        typeof entry !== "object" ||
+        entry === null ||
+        typeof (entry as Record<string, unknown>)["name"] !== "string" ||
+        typeof (entry as Record<string, unknown>)["url"] !== "string",
+    )
+  ) {
+    throw new Error(`${MCP_SERVERS} must be a JSON list of {"name", "url"} objects`);
+  }
+  return parsed as McpServer[];
 }

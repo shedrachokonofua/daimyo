@@ -202,6 +202,7 @@ fn _model_grant_shape() -> GrantSpec {
         }),
         git: None,
         http: None,
+        mcp: None,
     }
 }
 

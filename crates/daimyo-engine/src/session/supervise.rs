@@ -938,7 +938,7 @@ impl Guard {
             run: context,
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
-            env: agent_env(&self.session()?, &self.org()?),
+            env: agent_env(&self.session()?, &grants),
             grants,
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.expires_at,
@@ -1108,8 +1108,10 @@ fn grant_expiry(session_expires: chrono::DateTime<Utc>) -> chrono::DateTime<Utc>
 }
 
 /// The non-secret environment the agent container receives (§13.3).
-fn agent_env(session: &SessionId, org: &OrgName) -> std::collections::BTreeMap<String, String> {
-    let _ = org;
+fn agent_env(
+    session: &SessionId,
+    grants: &daimyo_types::grants::GrantsFile,
+) -> std::collections::BTreeMap<String, String> {
     let mut vars = std::collections::BTreeMap::new();
     vars.insert(env::RUN_ID.to_owned(), session.to_string());
     vars.insert(
@@ -1126,6 +1128,19 @@ fn agent_env(session: &SessionId, org: &OrgName) -> std::collections::BTreeMap<S
     );
     vars.insert(env::WORKSPACE.to_owned(), "/workspace".to_owned());
     vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
+    // The session's local MCP endpoints (§9.1, §13.3): absent when it has no
+    // `mcp` grants.
+    let names: Vec<&str> = grants
+        .grants
+        .iter()
+        .filter_map(|grant| match grant {
+            daimyo_types::grants::IssuedGrant::Mcp { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if let Some(servers) = env::mcp_servers_json(&names) {
+        vars.insert(env::MCP_SERVERS.to_owned(), servers);
+    }
     vars
 }
 

@@ -16,7 +16,7 @@ use daimyo_launcher::{Handle, LaunchSpec};
 use daimyo_store::runs::{self, RunPatch};
 use daimyo_store::{revisions, run_events};
 use daimyo_types::contract::{RunContext, RunMessage, env, ports};
-use daimyo_types::grants::GrantsFile;
+use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::RunId;
 use daimyo_types::run::RunState;
 use futures::StreamExt;
@@ -826,7 +826,7 @@ impl Supervisor {
             run: self.context.clone(),
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
-            env: agent_env(&self.context),
+            env: agent_env(&self.context, &grants),
             grants,
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.deadline,
@@ -896,7 +896,7 @@ fn trigger_is_workflow(trigger: &Value) -> bool {
 }
 
 /// The non-secret environment the agent container receives (§13.3).
-fn agent_env(context: &RunContext) -> BTreeMap<String, String> {
+fn agent_env(context: &RunContext, grants: &GrantsFile) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     vars.insert(env::RUN_ID.to_owned(), context.id.to_string());
     vars.insert(
@@ -919,8 +919,22 @@ fn agent_env(context: &RunContext) -> BTreeMap<String, String> {
         env::TRACEPARENT.to_owned(),
         crate::TraceContext::from_env().traceparent().to_owned(),
     );
+    // The run's local MCP endpoints (§9.1, §13.3): absent when it has no
+    // `mcp` grants.
+    let names: Vec<&str> = grants
+        .grants
+        .iter()
+        .filter_map(|grant| match grant {
+            IssuedGrant::Mcp { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if let Some(servers) = env::mcp_servers_json(&names) {
+        vars.insert(env::MCP_SERVERS.to_owned(), servers);
+    }
     vars
 }
+
 fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
 }

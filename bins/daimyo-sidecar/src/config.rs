@@ -98,6 +98,12 @@ pub enum PathRule {
         /// Allowed path prefixes, percent-encoded.
         prefixes: Vec<String>,
     },
+    /// Only `/<grant-name>/mcp`, forwarded to the grant's Streamable HTTP
+    /// URL as-is (§9.1).
+    Mcp {
+        /// Grant name the requests are namespaced under.
+        name: String,
+    },
 }
 
 impl PathRule {
@@ -135,6 +141,13 @@ impl PathRule {
                     .any(|allowed| rest.starts_with(allowed.as_str()))
                     .then(|| rest.to_owned())?
             }
+            // The MCP grant names its server's Streamable HTTP URL in full,
+            // so the requested `/<name>/mcp` maps onto that URL as-is: the
+            // upstream path is the grant URL's own path.
+            PathRule::Mcp { name } => {
+                path.strip_prefix(&format!("/{name}"))?;
+                String::new()
+            }
         };
         Some(match query {
             Some(query) => format!("{target}?{query}"),
@@ -154,6 +167,9 @@ pub struct ProxyRoute {
     pub credential: Credential,
     /// Which request paths the route forwards.
     pub rule: PathRule,
+    /// The MCP grant's tool allowlist; `None` forwards every tool (§9.1).
+    /// Ignored by every other grant kind.
+    pub tools: Option<Vec<String>>,
 }
 
 /// One loopback listener and the grants it serves.
@@ -180,6 +196,8 @@ pub struct SidecarConfig {
     pub daimyo_api: Option<ProxyRoute>,
     /// Http grant proxy, when the file contains one.
     pub http: Option<ProxyRoute>,
+    /// Mcp grant proxy, when the file contains one.
+    pub mcp: Option<ProxyRoute>,
 }
 
 impl SidecarConfig {
@@ -212,6 +230,7 @@ impl SidecarConfig {
         let mut git = None;
         let mut daimyo_api = None;
         let mut http = None;
+        let mut mcp = None;
         for grant in &grants.grants {
             match grant {
                 IssuedGrant::Model {
@@ -225,6 +244,7 @@ impl SidecarConfig {
                         upstream,
                         Credential::bearer(token.clone()),
                         PathRule::Any,
+                        None,
                     )?);
                 }
                 IssuedGrant::DaimyoApi {
@@ -238,6 +258,7 @@ impl SidecarConfig {
                         upstream,
                         Credential::bearer(token.clone()),
                         PathRule::Any,
+                        None,
                     )?);
                 }
                 IssuedGrant::Git {
@@ -256,6 +277,7 @@ impl SidecarConfig {
                             repo: repo.clone(),
                             access: *access,
                         },
+                        None,
                     )?);
                 }
                 IssuedGrant::Http {
@@ -274,6 +296,23 @@ impl SidecarConfig {
                             name: name.clone(),
                             prefixes: path_prefixes.clone(),
                         },
+                        None,
+                    )?);
+                }
+                IssuedGrant::Mcp {
+                    name,
+                    upstream,
+                    header,
+                    token,
+                    tools,
+                } => {
+                    mcp = Some(route(
+                        ports::MCP,
+                        name,
+                        upstream,
+                        Credential::header(header, token.clone())?,
+                        PathRule::Mcp { name: name.clone() },
+                        tools.clone(),
                     )?);
                 }
             }
@@ -285,6 +324,7 @@ impl SidecarConfig {
             git,
             daimyo_api,
             http,
+            mcp,
         })
     }
 
@@ -296,6 +336,7 @@ impl SidecarConfig {
             .chain(self.git.as_ref())
             .chain(self.daimyo_api.as_ref())
             .chain(self.http.as_ref())
+            .chain(self.mcp.as_ref())
     }
 
     /// The loopback listeners this configuration serves, one per grant kind.
@@ -326,6 +367,7 @@ fn route(
     upstream: &url::Url,
     credential: Credential,
     rule: PathRule,
+    tools: Option<Vec<String>>,
 ) -> Result<ProxyRoute, Error> {
     if (upstream.scheme() != "http" && upstream.scheme() != "https")
         || upstream.host_str().is_none()
@@ -345,6 +387,7 @@ fn route(
         upstream,
         credential,
         rule,
+        tools,
     })
 }
 

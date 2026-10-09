@@ -23,10 +23,12 @@ export { RunContext, parseRunScope, parseSessionScope } from "./context.ts";
 export type { RunScope, SessionCheckpoint, SessionHistoryEntry, SessionScope } from "./context.ts";
 export { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp } from "./adapters.ts";
 export type { AdapterOutput } from "./adapters.ts";
+export { claudeMcpConfig, codexMcpToml, mcpServersFromEnv, piOmpMcpJson } from "./mcp.ts";
 export {
   API_URL,
   CONFIG,
   GIT_BASE_URL,
+  MCP_SERVERS,
   MODEL_BASE_URL,
   RUN_ID,
   TRACEPARENT,
@@ -35,11 +37,13 @@ export {
   configPath,
   gitBaseUrl,
   httpGrantUrl,
+  mcpServers,
   modelBaseUrl,
   runId,
   traceparent,
   workspace,
 } from "./env.ts";
+export type { McpServer } from "./env.ts";
 export {
   Artifact,
   Blocked,

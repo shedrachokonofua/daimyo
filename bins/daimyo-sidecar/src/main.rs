@@ -14,6 +14,7 @@ pub mod archive;
 pub mod config;
 pub mod error;
 pub mod grants;
+pub mod mcp;
 pub mod proxy;
 pub mod server;
 pub mod snapshot;
@@ -28,6 +29,10 @@ mod bin_tests;
 #[cfg(test)]
 #[path = "git_tests.rs"]
 mod git_tests;
+
+#[cfg(test)]
+#[path = "mcp_tests.rs"]
+mod mcp_tests;
 
 #[cfg(test)]
 mod test_support;

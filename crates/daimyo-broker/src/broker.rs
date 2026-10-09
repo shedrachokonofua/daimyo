@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use daimyo_identity::{RunClaims, RunTokenIssuer};
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::RunContext;
-use daimyo_types::crd::GrantSpec;
+use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::ids::{OperationName, OrgName, RunId};
 use daimyo_types::principal::Actor;
@@ -32,6 +32,9 @@ const KIND_GIT: &str = "git";
 
 /// `grants_issued.kind` for an http grant.
 const KIND_HTTP: &str = "http";
+
+/// `grants_issued.kind` for an mcp grant.
+const KIND_MCP: &str = "mcp";
 
 /// Key of the org's GitLab bot token inside `orgs/<org>/gitlab` (Q1).
 const GITLAB_TOKEN_KEY: &str = "token";
@@ -118,8 +121,8 @@ impl Broker {
         let mut issued = Vec::with_capacity(grants.len() + 1);
 
         for spec in grants {
-            match (&spec.model, &spec.git, &spec.http) {
-                (Some(model), None, None) => {
+            match (&spec.model, &spec.git, &spec.http, &spec.mcp) {
+                (Some(model), None, None, None) => {
                     let (key_id, token) = self
                         .models
                         .create(ModelKeyRequest::new(
@@ -141,7 +144,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, Some(git_grant), None) => {
+                (None, Some(git_grant), None, None) => {
                     let token = self
                         .secrets
                         .read(&gitlab_secret_path(&run.org), GITLAB_TOKEN_KEY)
@@ -160,7 +163,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, None, Some(http)) => {
+                (None, None, Some(http), None) => {
                     let token = self
                         .secrets
                         .read(&http.secret.path, &http.secret.key)
@@ -177,6 +180,24 @@ impl Broker {
                         path_prefixes: http.path_prefixes.clone(),
                         header: http.header.name.clone(),
                         token,
+                    });
+                }
+                (None, None, None, Some(mcp)) => {
+                    let (header, token) = self
+                        .mcp_credential(run, mcp, operation, act.clone())
+                        .await?;
+                    grants::insert(
+                        conn,
+                        run.org.as_str(),
+                        &grant_row(&spec.name, KIND_MCP, None, run, expires_at),
+                    )
+                    .await?;
+                    issued.push(IssuedGrant::Mcp {
+                        name: spec.name.clone(),
+                        upstream: mcp.url.clone(),
+                        header,
+                        token,
+                        tools: mcp.tools.clone(),
                     });
                 }
                 _ => {
@@ -231,6 +252,55 @@ impl Broker {
             grants::mark_revoked(conn, &row.id).await?;
         }
         Ok(())
+    }
+
+    /// The header name and value an `mcp` grant's sidecar route injects (§9.1).
+    ///
+    /// `secret` auth reads the OpenBao secret and applies the optional
+    /// prefix (`Bearer`); `runToken` auth mints a run token whose `aud` is
+    /// the configured audience, sent as `Authorization: Bearer <token>`.
+    async fn mcp_credential(
+        &self,
+        run: &RunContext,
+        grant: &McpGrant,
+        operation: &OperationName,
+        act: Option<Actor>,
+    ) -> Result<(String, SecretString)> {
+        match &grant.auth {
+            McpAuth::Secret {
+                secret,
+                header,
+                prefix,
+            } => {
+                let value = self.secrets.read(&secret.path, &secret.key).await?;
+                let value = match prefix {
+                    Some(prefix) => SecretString::new(format!("{prefix} {}", value.expose())),
+                    None => value,
+                };
+                Ok((header.name.clone(), value))
+            }
+            McpAuth::RunToken { audience } => {
+                let token = self
+                    .issuer
+                    .issue(RunClaims {
+                        org: run.org.clone(),
+                        project: run.project.clone(),
+                        agent: run.agent.clone(),
+                        run: run.id.clone(),
+                        revision: run.revision.clone(),
+                        operation: operation.clone(),
+                        trigger: run.trigger.clone(),
+                        aud: audience.clone(),
+                        exp: run.deadline + GRACE,
+                        act,
+                    })
+                    .await?;
+                Ok((
+                    "Authorization".to_owned(),
+                    SecretString::new(format!("Bearer {token}")),
+                ))
+            }
+        }
     }
 }
 

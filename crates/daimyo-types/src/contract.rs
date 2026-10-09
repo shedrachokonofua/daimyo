@@ -208,6 +208,29 @@ pub mod env {
     pub fn http_grant_url(name: &str) -> String {
         format!("DAIMYO_HTTP_{}_URL", name.to_uppercase().replace('-', "_"))
     }
+
+    /// `DAIMYO_MCP_SERVERS`: JSON list of the run's local MCP endpoints (§13.3).
+    pub const MCP_SERVERS: &str = "DAIMYO_MCP_SERVERS";
+
+    /// The `DAIMYO_MCP_SERVERS` value for the run's `mcp` grants (§13.3):
+    /// `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]`,
+    /// one entry per grant in spec order. Empty yields `None` so the
+    /// variable is absent when a run has no `mcp` grants.
+    pub fn mcp_servers_json<S: AsRef<str>>(names: &[S]) -> Option<String> {
+        if names.is_empty() {
+            return None;
+        }
+        let servers: Vec<_> = names
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "name": name.as_ref(),
+                    "url": format!("http://127.0.0.1:{}/{}/mcp", crate::contract::ports::MCP, name.as_ref()),
+                })
+            })
+            .collect();
+        Some(serde_json::to_string(&servers).expect("the JSON list is serializable"))
+    }
 }
 
 /// The ports the sidecar and the agent listen on (§9, §13.1).
@@ -220,6 +243,8 @@ pub mod ports {
     pub const API: u16 = 15003;
     /// Sidecar http grant proxy port.
     pub const HTTP: u16 = 15004;
+    /// Sidecar mcp grant proxy port.
+    pub const MCP: u16 = 15006;
     /// Sidecar readiness port.
     pub const READINESS: u16 = 15000;
     /// Agent A2A and readiness port.
@@ -427,10 +452,32 @@ mod tests {
             env::http_grant_url("gitlab-issues"),
             "DAIMYO_HTTP_GITLAB_ISSUES_URL"
         );
+        assert_eq!(env::MCP_SERVERS, "DAIMYO_MCP_SERVERS");
         assert_eq!(ports::MODEL, 15001);
         assert_eq!(ports::GIT, 15002);
         assert_eq!(ports::API, 15003);
         assert_eq!(ports::HTTP, 15004);
+        assert_eq!(ports::MCP, 15006);
         assert_eq!(ports::AGENT, 8080);
+    }
+
+    #[test]
+    fn mcp_servers_json_matches_the_spec_shape() {
+        assert_eq!(env::mcp_servers_json(&[] as &[&str]), None);
+        let json = env::mcp_servers_json(&["deskplane", "second-one"]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                {
+                    "name": "deskplane",
+                    "url": "http://127.0.0.1:15006/deskplane/mcp"
+                },
+                {
+                    "name": "second-one",
+                    "url": "http://127.0.0.1:15006/second-one/mcp"
+                }
+            ])
+        );
     }
 }

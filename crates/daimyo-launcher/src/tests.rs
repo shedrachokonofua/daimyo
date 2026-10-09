@@ -126,6 +126,32 @@ fn the_agent_container_never_sees_the_grants() {
 }
 
 #[test]
+fn the_mcp_servers_env_reaches_the_agent_container() {
+    use daimyo_types::contract::env;
+
+    let mut spec = spec();
+    spec.env.insert(
+        env::MCP_SERVERS.to_owned(),
+        env::mcp_servers_json(&["deskplane"]).unwrap(),
+    );
+    let objects = manifest::run_objects(&spec, &config());
+    let rendered = serde_json::to_value(&objects.pod).unwrap();
+    let agent = &rendered["spec"]["containers"][0];
+    let value = agent["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|var| var["name"] == env::MCP_SERVERS)
+        .and_then(|var| var["value"].as_str())
+        .expect("DAIMYO_MCP_SERVERS is on the agent container");
+    let parsed: serde_json::Value = serde_json::from_str(value).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!([{"name": "deskplane", "url": "http://127.0.0.1:15006/deskplane/mcp"}])
+    );
+}
+
+#[test]
 fn the_pod_carries_the_spec_invariants() {
     let spec = spec();
     let objects = manifest::run_objects(&spec, &config());

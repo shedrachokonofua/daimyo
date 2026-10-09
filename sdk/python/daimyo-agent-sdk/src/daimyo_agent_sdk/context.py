@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from daimyo_agent_sdk.env import model_base_url
+from daimyo_agent_sdk.env import mcp_servers, model_base_url
 from daimyo_agent_sdk.events import AgentEvent, Blocked, Done, Trigger
 
 
@@ -111,6 +111,11 @@ class RunContext:
         if self._job:
             return None
         return model_base_url()
+
+    @property
+    def mcp_servers(self) -> list[dict[str, str]] | None:
+        """The run's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3)."""
+        return mcp_servers()
 
     async def emit(self, event: AgentEvent | dict[str, Any]) -> None:
         """Publish one vocabulary event (spec §13.4).

@@ -1,4 +1,4 @@
-//! Git and http grant minting against a static secret store and a fresh database.
+//! Git, http and mcp grant minting against a static secret store and a fresh database.
 //!
 //! Needs the dev stack: `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-broker`.
@@ -10,7 +10,9 @@ use chrono::Utc;
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::contract::RunContext;
-use daimyo_types::crd::{GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, SecretRef};
+use daimyo_types::crd::{
+    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, SecretRef,
+};
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
 use daimyo_types::run::{TriggerInfo, TriggerKind};
@@ -26,6 +28,9 @@ const GITLAB_TOKEN: &str = "glpat-bot-token";
 
 /// The http grant's secret the tests plant in the secret store.
 const HTTP_TOKEN: &str = "issues-token";
+
+/// Deskplane's MCP secret the tests plant in the secret store.
+const DESKPLANE_TOKEN: &str = "deskplane-mcp-secret";
 
 struct StubSigner;
 
@@ -155,6 +160,7 @@ fn git_grant(access: GitAccess) -> GrantSpec {
             access,
         }),
         http: None,
+        mcp: None,
     }
 }
 
@@ -173,6 +179,48 @@ fn http_grant() -> GrantSpec {
             header: HeaderRef {
                 name: "PRIVATE-TOKEN".into(),
             },
+        }),
+        mcp: None,
+    }
+}
+
+/// Deskplane's MCP server with a prefixed Authorization credential.
+fn mcp_secret_grant() -> GrantSpec {
+    GrantSpec {
+        name: "deskplane".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: Some(McpGrant {
+            url: Url::parse("http://deskplane-mcp.deskplane.svc:8100/mcp").unwrap(),
+            auth: McpAuth::Secret {
+                secret: SecretRef {
+                    path: "orgs/seven30/deskplane".into(),
+                    key: "token".into(),
+                },
+                header: HeaderRef {
+                    name: "Authorization".into(),
+                },
+                prefix: Some("Bearer".into()),
+            },
+            tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
+        }),
+    }
+}
+
+/// An MCP server that trusts Daimyo's org issuer (§7.2) gets a run token.
+fn mcp_run_token_grant() -> GrantSpec {
+    GrantSpec {
+        name: "marrow-mcp".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: Some(McpGrant {
+            url: Url::parse("http://marrow-mcp.marrow.svc:8100/mcp").unwrap(),
+            auth: McpAuth::RunToken {
+                audience: "marrow-mcp".into(),
+            },
+            tools: None,
         }),
     }
 }
@@ -222,6 +270,7 @@ fn secrets() -> StaticSecrets {
     StaticSecrets::new()
         .insert("orgs/seven30/gitlab", "token", GITLAB_TOKEN)
         .insert("orgs/seven30/gitlab", "issues", HTTP_TOKEN)
+        .insert("orgs/seven30/deskplane", "token", DESKPLANE_TOKEN)
 }
 
 fn broker() -> Broker {
@@ -383,4 +432,148 @@ async fn a_missing_secret_fails_the_mint() {
         .await
         .expect("count");
     assert_eq!(rows, 0, "a failed mint records nothing");
+}
+
+/// Decodes the payload segment of the stub-signed token the tests mint.
+fn token_claims(token: &str) -> Value {
+    let payload = token.split('.').nth(1).expect("payload segment");
+    let decoded: Vec<u8> = {
+        let mut out = Vec::new();
+        let mut buf = 0u32;
+        let mut bits = 0u8;
+        for byte in payload.bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                _ => continue,
+            } as u32;
+            buf = (buf << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+                buf &= (1 << bits) - 1;
+            }
+        }
+        out
+    };
+    serde_json::from_slice(&decoded).expect("claims json")
+}
+
+#[tokio::test]
+async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
+    let broker = broker();
+    let run = context();
+    let db = TestDb::new().await;
+    let mut conn = db.connect().await;
+
+    let file = broker
+        .mint(
+            &mut conn,
+            &run,
+            &[mcp_secret_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .expect("mint");
+
+    let mcp = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Mcp {
+                name,
+                upstream,
+                header,
+                token,
+                tools,
+            } => Some((name, upstream, header, token, tools)),
+            _ => None,
+        })
+        .expect("an mcp grant");
+    assert_eq!(mcp.0, "deskplane");
+    assert_eq!(
+        mcp.1.as_str(),
+        "http://deskplane-mcp.deskplane.svc:8100/mcp"
+    );
+    assert_eq!(mcp.2, "Authorization");
+    assert_eq!(mcp.3.expose(), format!("Bearer {DESKPLANE_TOKEN}"));
+    assert_eq!(
+        mcp.4.as_deref(),
+        Some(["browser_open".to_owned(), "browser_scrape".to_owned()].as_slice())
+    );
+
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE run_id = $1 AND name = 'deskplane'",
+    )
+    .bind(run.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("row");
+    assert_eq!(row, ("mcp".into(), None));
+}
+
+#[tokio::test]
+async fn mcp_run_token_grant_mints_for_the_configured_audience() {
+    let broker = broker();
+    let run = context();
+    let db = TestDb::new().await;
+    let mut conn = db.connect().await;
+
+    let file = broker
+        .mint(
+            &mut conn,
+            &run,
+            &[mcp_run_token_grant()],
+            &parse("shape"),
+            None,
+        )
+        .await
+        .expect("mint");
+
+    let (name, header, token, tools) = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Mcp {
+                name,
+                header,
+                token,
+                tools,
+                ..
+            } => Some((name, header, token, tools)),
+            _ => None,
+        })
+        .expect("an mcp grant");
+    assert_eq!(name, "marrow-mcp");
+    assert_eq!(header, "Authorization");
+    assert!(tools.is_none());
+    let value = token.expose();
+    let jwt = value.strip_prefix("Bearer ").expect("bearer run token");
+    let claims = token_claims(jwt);
+    assert_eq!(claims["aud"], json!("marrow-mcp"));
+    assert_eq!(claims["operation"], json!("shape"));
+}
+
+#[tokio::test]
+async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
+    let broker = broker();
+    let run = context();
+    let db = TestDb::new().await;
+    let mut conn = db.connect().await;
+    let mut grant = mcp_secret_grant();
+    grant.git = Some(GitGrant {
+        repo: "seven30/plan-artifacts".into(),
+        access: GitAccess::Read,
+    });
+
+    let err = broker
+        .mint(&mut conn, &run, &[grant], &parse("shape"), None)
+        .await
+        .expect_err("ambiguous grant");
+    assert!(err.to_string().contains("deskplane"), "{err}");
 }

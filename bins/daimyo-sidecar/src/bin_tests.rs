@@ -126,6 +126,12 @@ async fn start(
     tokio::sync::MutexGuard<'static, ()>,
 ) {
     let server = SERVER.lock().await;
+    let (shutdown, handle) = start_without_lock(grants).await;
+    (shutdown, handle, server)
+}
+
+/// [`start`] after the caller took the [`SERVER`] lock itself.
+pub(crate) async fn start_without_lock(grants: GrantsFile) -> (CancellationToken, ServerHandle) {
     let config = SidecarConfig::from_grants(grants).unwrap();
     let shutdown = CancellationToken::new();
     let handle = spawn_server(config, shutdown.clone());
@@ -134,7 +140,7 @@ async fn start(
         if let Ok(response) = client().get(ready.parse::<http::Uri>().unwrap()).await
             && response.status() == StatusCode::OK
         {
-            return (shutdown, handle, server);
+            return (shutdown, handle);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -145,7 +151,7 @@ async fn start(
 ///
 /// The server drives connections on a `LocalSet`, so its future is not `Send`
 /// and cannot be spawned onto the test runtime.
-fn spawn_server(config: SidecarConfig, shutdown: CancellationToken) -> ServerHandle {
+pub(crate) fn spawn_server(config: SidecarConfig, shutdown: CancellationToken) -> ServerHandle {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -157,16 +163,14 @@ fn spawn_server(config: SidecarConfig, shutdown: CancellationToken) -> ServerHan
     });
     ServerHandle { thread, result: rx }
 }
-
-/// The thread the test server runs on, joined when the test shuts it down.
-struct ServerHandle {
+pub(crate) struct ServerHandle {
     thread: std::thread::JoinHandle<()>,
     result: std::sync::mpsc::Receiver<Result<(), crate::error::Error>>,
 }
 
 impl ServerHandle {
     /// Waits for the server thread to finish and returns its result.
-    fn join(self) -> Result<(), crate::error::Error> {
+    pub(crate) fn join(self) -> Result<(), crate::error::Error> {
         self.thread.join().unwrap();
         self.result.recv().unwrap()
     }
@@ -263,12 +267,13 @@ async fn sse_frames_are_forwarded_individually() {
 
 #[tokio::test]
 async fn request_logs_contain_no_token() {
+    let _server = SERVER.lock().await;
     let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
     install_log_capture(Arc::clone(&logs));
 
     let upstream = Arc::new(Upstream::plain(b"ok"));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
-    let (shutdown, handle, _server) = start(model_grants(&base)).await;
+    let (shutdown, handle) = start_without_lock(model_grants(&base)).await;
 
     let request = Request::builder()
         .uri(format!("http://127.0.0.1:{}/v1/models", ports::MODEL))
@@ -303,7 +308,7 @@ async fn request_logs_contain_no_token() {
 }
 
 /// Installs a JSON subscriber that writes into `logs`, once per process.
-fn install_log_capture(logs: Arc<Mutex<Vec<u8>>>) {
+pub(crate) fn install_log_capture(logs: Arc<Mutex<Vec<u8>>>) {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {

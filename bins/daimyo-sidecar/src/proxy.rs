@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
+use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -18,8 +19,16 @@ use crate::config::{Listener, ProxyRoute};
 /// Shared upstream client. Cheap to clone; the connection pool is reused.
 pub type ProxyClient = Client<HttpConnector, Incoming>;
 
+/// An upstream client for bodies the MCP allowlist read whole (§9.1).
+pub type BufferedClient = Client<HttpConnector, Full<Bytes>>;
+
 /// Builds the upstream client used by every proxy listener.
 pub fn client() -> ProxyClient {
+    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+}
+
+/// Builds the upstream client the MCP allowlist path uses.
+pub fn buffered_client() -> BufferedClient {
     Client::builder(TokioExecutor::new()).build(HttpConnector::new())
 }
 
@@ -49,7 +58,9 @@ pub async fn dispatch(
 ///
 /// The inbound `Authorization` header is removed before the grant's is set, so a
 /// client can never override or observe the credential. Request and response
-/// bodies are streamed as frames and never buffered.
+/// bodies are streamed as frames and never buffered — except on the MCP
+/// grant, where a set tool allowlist needs the request body to decide, and
+/// the response body to filter `tools/list` (§9.1).
 pub async fn forward(
     route: &ProxyRoute,
     target: &str,
@@ -68,6 +79,51 @@ pub async fn forward(
         }
     };
 
+    // An MCP grant with a tool allowlist inspects JSON-RPC bodies (§9.1).
+    let Some(tools) = mcp_tools(route) else {
+        return forward_plain(
+            route,
+            target,
+            client,
+            upstream_uri,
+            request,
+            method,
+            started,
+        )
+        .await;
+    };
+    crate::mcp::forward_filtered(
+        route,
+        target,
+        &buffered_client(),
+        request,
+        tools,
+        method,
+        started,
+    )
+    .await
+}
+
+/// The MCP grant's allowlist when `route` is an enforcing mcp route.
+fn mcp_tools(route: &ProxyRoute) -> Option<Vec<String>> {
+    // Only the mcp rule lands here with `tools` set; other kinds leave it None.
+    if matches!(route.rule, crate::config::PathRule::Mcp { .. }) {
+        route.tools.clone().filter(|tools| !tools.is_empty())
+    } else {
+        None
+    }
+}
+
+/// The unfiltered path every other grant takes.
+async fn forward_plain(
+    route: &ProxyRoute,
+    target: &str,
+    client: &ProxyClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    started: Instant,
+) -> Response<ProxyBody> {
     let (mut parts, body) = request.into_parts();
     parts.headers.remove(header::AUTHORIZATION);
     parts.headers.remove(header::HOST);
@@ -98,6 +154,8 @@ pub struct ProxyBody {
 enum ProxyBodyInner {
     Upstream(Incoming),
     Once(Option<Frame<Bytes>>),
+    /// An SSE stream whose frames the MCP allowlist filters (§9.1).
+    Filtered(crate::mcp::FilteredSseBody),
 }
 
 impl ProxyBody {
@@ -109,9 +167,23 @@ impl ProxyBody {
     }
 
     /// A body holding exactly one data frame.
-    fn once(bytes: Bytes) -> Self {
+    pub(crate) fn once(bytes: Bytes) -> Self {
         Self {
             inner: ProxyBodyInner::Once(Some(Frame::data(bytes))),
+        }
+    }
+
+    /// An SSE body whose frames are filtered as they stream (§9.1).
+    pub(crate) fn filtered(body: crate::mcp::FilteredSseBody) -> Self {
+        Self {
+            inner: ProxyBodyInner::Filtered(body),
+        }
+    }
+
+    /// An empty body.
+    pub(crate) fn empty() -> Self {
+        Self {
+            inner: ProxyBodyInner::Once(None),
         }
     }
 }
@@ -129,6 +201,7 @@ impl Body for ProxyBody {
                 .poll_frame(cx)
                 .map_err(|error| error.into()),
             ProxyBodyInner::Once(frame) => std::task::Poll::Ready(frame.take().map(Ok)),
+            ProxyBodyInner::Filtered(body) => std::pin::Pin::new(body).poll_frame(cx),
         }
     }
 
@@ -139,6 +212,7 @@ impl Body for ProxyBody {
                 SizeHint::with_exact(frame.data_ref().map(|b| b.len()).unwrap_or(0) as u64)
             }
             ProxyBodyInner::Once(None) => SizeHint::with_exact(0),
+            ProxyBodyInner::Filtered(body) => body.size_hint(),
         }
     }
 }
@@ -176,14 +250,14 @@ pub fn join_upstream(
 /// Emits the one span recorded per proxied request: method, path, status, bytes, latency.
 ///
 /// Header values are never fields of this span.
-fn record(method: &http::Method, path: &str, status: StatusCode, bytes: u64, started: Instant) {
+pub fn record(method: &http::Method, path: &str, status: StatusCode, bytes: u64, started: Instant) {
     let latency_ms = started.elapsed().as_secs_f64() * 1_000.0;
     tracing::info_span!("proxy", %method, path, status = status.as_u16(), bytes, latency_ms)
         .in_scope(|| tracing::info!("proxied"));
 }
 
 /// A small plaintext error response; its body carries no grant material.
-fn problem(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
+pub fn problem(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

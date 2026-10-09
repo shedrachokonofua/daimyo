@@ -6,6 +6,7 @@ time so tests can set them per case.
 
 from __future__ import annotations
 
+import json
 import os
 
 #: The run ID.
@@ -22,6 +23,10 @@ WORKSPACE = "DAIMYO_WORKSPACE"
 CONFIG = "DAIMYO_CONFIG"
 #: W3C trace context of the run's root span.
 TRACEPARENT = "TRACEPARENT"
+#: The run's local MCP endpoints, JSON ``[{"name": "<grant>", "url":
+#: "http://127.0.0.1:15006/<grant>/mcp"}]`` for the run's ``mcp`` grants;
+#: absent when the run has none (spec §13.3).
+MCP_SERVERS = "DAIMYO_MCP_SERVERS"
 
 
 def run_id() -> str | None:
@@ -67,3 +72,28 @@ def http_grant_url(name: str) -> str | None:
     """
     key = f"DAIMYO_HTTP_{name.upper().replace('-', '_')}_URL"
     return os.environ.get(key)
+
+
+def mcp_servers() -> list[dict[str, str]] | None:
+    """The run's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3).
+
+    Each entry is ``{"name": "<grant>", "url":
+    "http://127.0.0.1:15006/<grant>/mcp"}``. Returns ``None`` when the
+    variable is absent, and raises ``ValueError`` when it is present but
+    not a JSON list of ``{"name", "url"}`` objects.
+    """
+    raw = os.environ.get(MCP_SERVERS)
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{MCP_SERVERS} is not valid JSON: {error}") from error
+    if not isinstance(parsed, list) or any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("name"), str)
+        or not isinstance(entry.get("url"), str)
+        for entry in parsed
+    ):
+        raise ValueError(f"{MCP_SERVERS} must be a JSON list of {{\"name\", \"url\"}} objects")
+    return parsed

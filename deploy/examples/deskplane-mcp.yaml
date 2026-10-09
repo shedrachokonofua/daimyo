@@ -1,0 +1,50 @@
+# An agent using Deskplane's MCP server through an `mcp` grant (§9.1, M7):
+# desktops, CDP browsers, and web tools without Daimyo building any of that.
+#
+# Applied to the org's configuration namespace:
+#   kubectl --context <host> apply -n org-seven30 -f deploy/examples/deskplane-mcp.yaml
+#
+# The sidecar serves the grant at `http://127.0.0.1:15006/deskplane/mcp` and
+# the agent's environment gets
+# `DAIMYO_MCP_SERVERS=[{"name":"deskplane","url":"http://127.0.0.1:15006/deskplane/mcp"}]`.
+# The `tools` allowlist means the agent only ever sees the browser tools it
+# needs; `tools/list` responses are filtered and any other `tools/call` is
+# refused without contacting Deskplane.
+
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: scout
+  namespace: org-seven30
+spec:
+  project: marrow
+  description: Scrapes pages through Deskplane's MCP server.
+  contract: v1
+  image: IMAGE
+  resources: {cpu: "250m", memory: 256Mi, workspace: 512Mi}
+  operations:
+    - name: scrape
+      inputSchema:
+        type: object
+        required: [url]
+        properties: {url: {type: string}}
+      outputSchema:
+        type: object
+        required: [text]
+        properties: {text: {type: string}}
+  config: {bundle: scout, version: 1}
+  grants:
+    - name: deskplane
+      mcp:
+        url: http://deskplane-mcp.deskplane.svc:8100/mcp
+        auth:
+          secret:
+            secret: {path: orgs/seven30/deskplane, key: token}
+            header: {name: Authorization}
+            prefix: Bearer
+        tools:
+          - browser_navigate
+          - browser_snapshot
+          - browser_screenshot
+  endpoints:
+    stable: {revision: latest}

@@ -1,8 +1,8 @@
 /** The per-run context an operation handler receives (spec §13.2, §13.4). */
 
-import { modelBaseUrl } from "./env.ts";
+import { mcpServers, modelBaseUrl } from "./env.ts";
+import type { McpServer } from "./env.ts";
 import type { AgentEvent, Trigger } from "./events.ts";
-
 /** The agent's last `checkpoint` event state (spec §11a.4). */
 export type SessionCheckpoint = {
   label: string;
@@ -176,6 +176,11 @@ export class RunContext {
   get modelBaseUrl(): string | undefined {
     if (this.job) return undefined;
     return modelBaseUrl();
+  }
+
+  /** The run's MCP servers, or `undefined` when the run has none (spec §13.3). */
+  get mcpServers(): McpServer[] | undefined {
+    return mcpServers();
   }
 
   /**

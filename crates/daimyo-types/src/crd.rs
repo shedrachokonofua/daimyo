@@ -517,6 +517,45 @@ pub struct HttpGrant {
     pub header: HeaderRef,
 }
 
+/// How an mcp grant authenticates to its server (§9.1): a static secret
+/// from OpenBao, or a run token with the server as `aud`.
+///
+/// Externally tagged (`auth: {secret: {...}}` or `auth: {runToken: {...}}`)
+/// so the CRD schema stays structural.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum McpAuth {
+    /// A secret from OpenBao, sent in the configured header.
+    Secret {
+        /// OpenBao path and key holding the credential.
+        secret: SecretRef,
+        /// Header the credential is sent in.
+        header: HeaderRef,
+        /// Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+    },
+    /// A run token with the configured `aud`, for MCP servers that trust
+    /// Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+    RunToken {
+        /// Audience the run token is minted for.
+        audience: String,
+    },
+}
+
+/// An mcp grant declaration (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrant {
+    /// Upstream Streamable HTTP URL of the MCP server.
+    pub url: Url,
+    /// How the sidecar authenticates to the server.
+    pub auth: McpAuth,
+    /// Tool allowlist; `None` forwards every tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+}
+
 /// A grant an agent declares; exactly one of the variants is set (§6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GrantSpec {
@@ -531,6 +570,9 @@ pub struct GrantSpec {
     /// A secret from OpenBao.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpGrant>,
+    /// An MCP server credential with an optional tool allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpGrant>,
 }
 
 /// A trigger starting runs from NATS events (§6.1).

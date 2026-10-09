@@ -1,5 +1,6 @@
 ---
 source: crates/daimyo-launcher/src/tests.rs
+assertion_line: 271
 expression: pod
 ---
 apiVersion: v1

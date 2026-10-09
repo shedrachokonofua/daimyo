@@ -139,6 +139,77 @@ spec:
                       - pathPrefixes
                       - secret
                       type: object
+                    mcp:
+                      description: An MCP server credential with an optional tool allowlist.
+                      nullable: true
+                      properties:
+                        auth:
+                          description: How the sidecar authenticates to the server.
+                          oneOf:
+                          - required:
+                            - secret
+                          - required:
+                            - runToken
+                          properties:
+                            runToken:
+                              description: |-
+                                A run token with the configured `aud`, for MCP servers that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the run token is minted for.
+                                  type: string
+                              required:
+                              - audience
+                              type: object
+                            secret:
+                              description: A secret from OpenBao, sent in the configured header.
+                              properties:
+                                header:
+                                  description: Header the credential is sent in.
+                                  properties:
+                                    name:
+                                      description: Header name.
+                                      type: string
+                                  required:
+                                  - name
+                                  type: object
+                                prefix:
+                                  description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                  nullable: true
+                                  type: string
+                                secret:
+                                  description: OpenBao path and key holding the credential.
+                                  properties:
+                                    key:
+                                      description: Key inside the secret.
+                                      type: string
+                                    path:
+                                      description: OpenBao path.
+                                      type: string
+                                  required:
+                                  - key
+                                  - path
+                                  type: object
+                              required:
+                              - header
+                              - secret
+                              type: object
+                          type: object
+                        tools:
+                          description: Tool allowlist; `None` forwards every tool.
+                          items:
+                            type: string
+                          nullable: true
+                          type: array
+                        url:
+                          description: Upstream Streamable HTTP URL of the MCP server.
+                          format: uri
+                          type: string
+                      required:
+                      - auth
+                      - url
+                      type: object
                     model:
                       description: A LiteLLM virtual key.
                       nullable: true

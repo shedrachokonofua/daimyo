@@ -271,6 +271,7 @@ async fn seed(
             }),
             git: None,
             http: None,
+            mcp: None,
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),

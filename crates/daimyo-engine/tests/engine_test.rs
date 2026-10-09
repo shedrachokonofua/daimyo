@@ -20,7 +20,9 @@ use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
 use daimyo_store::runs::{self, RunRow};
 use daimyo_store::{Store, run_events};
 use daimyo_types::contract::Blocked;
-use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources};
+use daimyo_types::crd::{
+    ConfigRef, GrantSpec, McpAuth, McpGrant, ModelGrant, OrgSpec, Quotas, Resources,
+};
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
 use daimyo_types::principal::{Actor, Principal};
@@ -207,6 +209,7 @@ impl daimyo_engine::SandboxCleaner for RecordingCleaner {
 struct GrantsCaptor {
     inner: daimyo_launcher::FakeBackend,
     grants: Mutex<Vec<IssuedGrant>>,
+    env: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl GrantsCaptor {
@@ -214,6 +217,7 @@ impl GrantsCaptor {
         Arc::new(Self {
             inner: daimyo_launcher::FakeBackend::new(),
             grants: Mutex::new(Vec::new()),
+            env: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -234,6 +238,7 @@ impl GrantsCaptor {
 impl Backend for GrantsCaptor {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         *self.grants.lock().expect("lock") = spec.grants.grants.clone();
+        *self.env.lock().expect("lock") = spec.env.clone();
         self.inner.start(spec).await
     }
 
@@ -661,6 +666,7 @@ async fn seed_agent(
             }),
             git: None,
             http: None,
+            mcp: None,
         }],
         sandboxes: Vec::new(),
         calls,
@@ -1889,4 +1895,107 @@ async fn terminal_runs_of_api_calls_do_not_call_the_workflow_hook() {
 
     assert_eq!(row.state, RunState::Succeeded);
     assert!(hook.calls().is_empty(), "api runs never wake a workflow");
+}
+
+/// A run whose revision grants an mcp server gets `DAIMYO_MCP_SERVERS` in
+/// its launch env (§9.1, §13.3): one entry per mcp grant, in spec order.
+/// Runs without mcp grants get no such variable.
+#[tokio::test]
+async fn launched_runs_carry_mcp_servers_in_their_env() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("engine transaction");
+    let compiled = daimyo_config::CompiledRevision {
+        image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
+        contract: "v1".to_owned(),
+        operations: vec![daimyo_config::CompiledOperation {
+            name: OperationName::new("say").unwrap(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object", "required": ["echo"]}),
+            deadline: None,
+        }],
+        resources: Resources {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+        },
+        grants: vec![
+            GrantSpec {
+                name: "models".to_owned(),
+                model: Some(ModelGrant {
+                    models: vec!["marrow-author".to_owned()],
+                    budget_usd: Some(5.0),
+                }),
+                git: None,
+                http: None,
+                mcp: None,
+            },
+            GrantSpec {
+                name: "deskplane".to_owned(),
+                model: None,
+                git: None,
+                http: None,
+                mcp: Some(McpGrant {
+                    url: "http://deskplane-mcp.deskplane.svc:8100/mcp"
+                        .parse()
+                        .unwrap(),
+                    auth: McpAuth::RunToken {
+                        audience: "deskplane".to_owned(),
+                    },
+                    tools: Some(vec!["browser_open".to_owned()]),
+                }),
+            },
+        ],
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        config: ConfigRef {
+            bundle: "marrow".to_owned(),
+            version: 7,
+        },
+        config_contents: json!({"prompt": "be useful"}),
+        content_hash: "hash-mcp-2".to_owned(),
+    };
+    let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-mcp-2", &compiled)
+        .await
+        .expect("revision");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", true, &json!([]))
+        .await
+        .expect("ready");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-2", None, None)
+        .await
+        .expect("endpoint");
+    tx.commit().await.expect("commit");
+
+    let admission = harness.admission(Duration::from_secs(30));
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let captor = GrantsCaptor::new();
+    let supervising =
+        harness.deps_with_backend(Duration::from_secs(30), captor.clone() as Arc<dyn Backend>);
+    let (engine, shutdown) = start_engine(supervising);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, RunState::Succeeded);
+
+    let env = captor.env.lock().expect("lock").clone();
+    assert_eq!(
+        env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
+        Some(r#"[{"name":"deskplane","url":"http://127.0.0.1:15006/deskplane/mcp"}]"#),
+        "the launch env names the granted MCP server"
+    );
+    assert!(
+        captor
+            .grants
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|grant| matches!(grant, IssuedGrant::Mcp { name, .. } if name == "deskplane")),
+        "the mcp grant was minted"
+    );
 }

@@ -3,7 +3,8 @@
 //! `Model` and `DaimyoApi` grants are proxied by bearer token; `Git` grants
 //! inject HTTP Basic `oauth2:<token>` and are restricted to one repository;
 //! `Http` grants inject the grant's own header and are restricted to its
-//! declared path prefixes.
+//! declared path prefixes; `Mcp` grants inject the server's credential and
+//! enforce the grant's tool allowlist (§9.1).
 
 use std::fmt;
 
@@ -74,6 +75,19 @@ pub enum IssuedGrant {
         header: String,
         /// The secret value.
         token: SecretString,
+    },
+    /// An MCP server credential, proxied on port 15006 (§9.1).
+    Mcp {
+        /// Grant name from the agent spec; the sidecar serves `/<name>/mcp`.
+        name: String,
+        /// Upstream Streamable HTTP URL of the MCP server.
+        upstream: url::Url,
+        /// Name of the header the credential is sent in.
+        header: String,
+        /// The credential value, with the configured prefix applied.
+        token: SecretString,
+        /// The tool allowlist; `None` forwards every tool.
+        tools: Option<Vec<String>>,
     },
 }
 
@@ -203,6 +217,53 @@ mod tests {
                 assert_eq!(header, "PRIVATE-TOKEN");
             }
             other => panic!("expected an http grant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_grant_round_trips_and_masks_secrets() {
+        let file = GrantsFile::new(
+            RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            vec![IssuedGrant::Mcp {
+                name: "deskplane".into(),
+                upstream: url::Url::parse("http://deskplane-mcp.deskplane.svc:8100/mcp").unwrap(),
+                header: "Authorization".into(),
+                token: SecretString::new("Bearer deskplane-secret"),
+                tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
+            }],
+        );
+        let json = serde_json::to_string(&file).unwrap();
+        let back: GrantsFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, file);
+        assert!(
+            json.contains("deskplane-secret"),
+            "the file must carry the raw secret"
+        );
+        let debug = format!("{file:?}");
+        assert!(
+            !debug.contains("deskplane-secret"),
+            "Debug must mask: {debug}"
+        );
+        match &back.grants[0] {
+            IssuedGrant::Mcp {
+                name,
+                upstream,
+                header,
+                tools,
+                ..
+            } => {
+                assert_eq!(name, "deskplane");
+                assert_eq!(
+                    upstream.as_str(),
+                    "http://deskplane-mcp.deskplane.svc:8100/mcp"
+                );
+                assert_eq!(header, "Authorization");
+                assert_eq!(
+                    tools.as_deref(),
+                    Some(["browser_open".to_owned(), "browser_scrape".to_owned()].as_slice())
+                );
+            }
+            other => panic!("expected an mcp grant, got {other:?}"),
         }
     }
 }

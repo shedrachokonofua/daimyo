@@ -273,6 +273,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
                 }),
                 git: None,
                 http: None,
+                mcp: None,
             }],
             sandboxes: Vec::new(),
             calls: Vec::new(),

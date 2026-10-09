@@ -140,6 +140,7 @@ fn model_grant() -> GrantSpec {
         }),
         git: None,
         http: None,
+        mcp: None,
     }
 }
 
@@ -152,6 +153,7 @@ fn git_grant() -> GrantSpec {
             access: GitAccess::Write,
         }),
         http: None,
+        mcp: None,
     }
 }
 
