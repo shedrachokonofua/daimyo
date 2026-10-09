@@ -51,3 +51,58 @@ pub async fn list_after(
         })
         .collect::<Result<Vec<_>>>()
 }
+
+/// Appends a non-transition event, assigning the next per-run sequence and
+/// mirroring it into the outbox on `subject`.
+///
+/// State changes go through [`crate::runs::transition`]; this is for progress
+/// events the engine relays without moving the run (§8.4).
+pub async fn append_progress(
+    conn: &mut PgConnection,
+    run: &RunId,
+    mut event: CloudEvent,
+    subject: &str,
+) -> Result<i64> {
+    let row = sqlx::query!(
+        r#"
+        UPDATE runs
+        SET next_sequence = next_sequence + 1
+        WHERE id = $1
+        RETURNING org_id, next_sequence - 1 AS "sequence!"
+        "#,
+        run.as_str()
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "run",
+        id: run.to_string(),
+    })?;
+
+    event.sequence = row.sequence;
+    let payload = serde_json::to_value(&event).expect("event is serializable");
+    sqlx::query!(
+        r#"
+        INSERT INTO run_events (run_id, org_id, sequence, event)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        run.as_str(),
+        row.org_id,
+        row.sequence,
+        payload
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"
+        INSERT INTO outbox (org_id, subject, event)
+        VALUES ($1, $2, $3)
+        "#,
+        row.org_id,
+        subject,
+        payload
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(row.sequence)
+}

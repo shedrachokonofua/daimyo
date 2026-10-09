@@ -1,0 +1,422 @@
+//! Integration tests for JetStream streams, the outbox publisher and the run
+//! event stream.
+//!
+//! These need the dev stack: `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo`
+//! `DAIMYO_TEST_NATS_URL=nats://localhost:4222 cargo test -p daimyo-events`.
+//! Each test uses its own database and a unique org so streams do not collide.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use futures::StreamExt;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use daimyo_events::{
+    DUPLICATE_WINDOW, LIMITS_MAX_AGE, NatsConfig, NatsConn, NatsRouter, OutboxPublisher,
+    TRIGGERS_MAX_AGE, ensure_streams, publish_batch, run_event_stream,
+};
+use daimyo_store::outbox::{self, OutboxRow};
+use daimyo_store::run_events;
+use daimyo_store::runs::{self, NewRun, RunPatch};
+use daimyo_store::{LockKey, Store};
+use daimyo_types::events::{
+    CloudEvent, RUN_EVENT_V1, RUN_STATE_V1, RunSubjectKind, run_subject, source,
+};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::run::RunState;
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+fn nats_url() -> String {
+    std::env::var("DAIMYO_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned())
+}
+
+/// Rewrites a `postgres://user:pass@host:port/db` URL for another role and database.
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+fn db_name(url: &str) -> String {
+    url.rsplit('/').next().unwrap_or("daimyo").to_owned()
+}
+
+/// Migrates a fresh database and returns a store plus an engine transaction.
+async fn migrated_store() -> Store {
+    let owner_url = daimyo_store::create_test_database(&base_url())
+        .await
+        .expect("create database");
+    Store::migrate(&owner_url).await.expect("migrate");
+    Store::connect(
+        &url_for(&owner_url, "daimyo_api", &db_name(&owner_url)),
+        &owner_url,
+    )
+    .await
+    .expect("connect")
+}
+
+/// An org name unique to this test, so its streams never collide.
+fn unique_org() -> OrgName {
+    let suffix = RunId::generate().to_string().to_lowercase();
+    // Org names are 2-32 chars matching ^[a-z][a-z0-9-]{1,30}$.
+    OrgName::new(format!("o{}", &suffix[..8])).expect("org")
+}
+
+fn nats_config() -> NatsConfig {
+    NatsConfig {
+        default: NatsConn {
+            url: nats_url(),
+            creds_file: None,
+        },
+        orgs: HashMap::new(),
+    }
+}
+
+async fn router() -> NatsRouter {
+    NatsRouter::connect(&nats_config()).await.expect("nats")
+}
+
+fn new_run(org: &OrgName, state: RunState) -> NewRun {
+    NewRun {
+        id: RunId::generate(),
+        org: org.clone(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("marrow").unwrap(),
+        operation: OperationName::new("shape").unwrap(),
+        revision: RevisionId::new("r-1").unwrap(),
+        state,
+        input: json!({"opportunity": "0550"}),
+        trigger: json!({"kind": "api", "by": "user:shdrch"}),
+        principal: "user:shdrch".to_owned(),
+        act: None,
+        deadline: Utc::now() + ChronoDuration::hours(1),
+        session_id: None,
+    }
+}
+
+fn state_event(org: &OrgName, run: &RunId, state: &str) -> CloudEvent {
+    CloudEvent::new(
+        source(org, &ProjectName::new("marrow").unwrap()),
+        format!("agents/marrow/runs/{run}"),
+        RUN_STATE_V1,
+        0,
+        json!({"state": state}),
+    )
+}
+
+fn progress_event(org: &OrgName, run: &RunId, text: &str) -> CloudEvent {
+    CloudEvent::new(
+        source(org, &ProjectName::new("marrow").unwrap()),
+        format!("agents/marrow/runs/{run}"),
+        RUN_EVENT_V1,
+        0,
+        json!({"type": "text", "text": text}),
+    )
+}
+
+fn subject(org: &OrgName, run: &RunId, kind: RunSubjectKind) -> String {
+    run_subject(
+        org,
+        &ProjectName::new("marrow").unwrap(),
+        &AgentName::new("marrow").unwrap(),
+        run,
+        kind,
+    )
+}
+
+async fn unpublished(store: &Store) -> Vec<OutboxRow> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    outbox::fetch_unpublished(&mut tx, 100)
+        .await
+        .expect("fetch")
+}
+
+#[tokio::test]
+async fn ensure_streams_creates_the_spec_retention() {
+    let org = unique_org();
+    let nats = router().await;
+    let js = nats.for_org(&org);
+    ensure_streams(js, &org).await.expect("ensure");
+    ensure_streams(js, &org)
+        .await
+        .expect("ensure is idempotent");
+
+    let runs = js.get_stream(format!("RUNS-{org}")).await.expect("runs");
+    let runs = runs.cached_info();
+    assert_eq!(runs.config.subjects, vec![format!("daimyo.{org}.runs.>")]);
+    assert_eq!(runs.config.max_age, LIMITS_MAX_AGE);
+    assert!(runs.config.duplicate_window >= DUPLICATE_WINDOW);
+    assert_eq!(
+        runs.config.retention,
+        async_nats::jetstream::stream::RetentionPolicy::Limits
+    );
+
+    let workflows = js
+        .get_stream(format!("WORKFLOWS-{org}"))
+        .await
+        .expect("workflows");
+    let workflows = workflows.cached_info();
+    assert_eq!(
+        workflows.config.subjects,
+        vec![
+            format!("daimyo.{org}.workflows.>"),
+            format!("daimyo.{org}.humantasks.>"),
+        ]
+    );
+    assert_eq!(workflows.config.max_age, LIMITS_MAX_AGE);
+
+    let triggers = js
+        .get_stream(format!("TRIGGERS-{org}"))
+        .await
+        .expect("triggers");
+    let triggers = triggers.cached_info();
+    assert_eq!(
+        triggers.config.subjects,
+        vec![format!("daimyo.{org}.ext.>")]
+    );
+    assert_eq!(
+        triggers.config.retention,
+        async_nats::jetstream::stream::RetentionPolicy::WorkQueue
+    );
+    assert_eq!(triggers.config.max_age, TRIGGERS_MAX_AGE);
+    assert!(triggers.config.duplicate_window >= DUPLICATE_WINDOW);
+}
+
+#[tokio::test]
+async fn outbox_row_is_published_once_across_a_crash() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+
+    let event = state_event(&org, &RunId::generate(), "running");
+    let subject = format!("daimyo.{org}.runs.marrow.marrow.test.state");
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        outbox::insert(
+            &mut tx,
+            org.as_str(),
+            &subject,
+            &serde_json::to_value(&event).unwrap(),
+        )
+        .await
+        .expect("insert outbox");
+        tx.commit().await.expect("commit");
+    }
+
+    // First publish acks and marks the row. Unmarking it replays the crash
+    // between the ack and the mark committing.
+    let published = publish_batch(&store, &nats).await.expect("publish");
+    assert_eq!(published, 1);
+    assert!(unpublished(&store).await.is_empty());
+
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        outbox::unmark_all(&mut tx).await.expect("unmark");
+        tx.commit().await.expect("commit");
+    }
+    let republished = publish_batch(&store, &nats).await.expect("republish");
+    assert_eq!(republished, 1);
+
+    let js = nats.for_org(&org);
+    let mut stream = js.get_stream(format!("RUNS-{org}")).await.expect("stream");
+    let info = stream.info().await.expect("info");
+    assert_eq!(
+        info.state.messages, 1,
+        "the republish is deduplicated by Nats-Msg-Id"
+    );
+
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            name: Some("once".to_owned()),
+            filter_subject: subject,
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            inactive_threshold: Duration::from_secs(30),
+            ..Default::default()
+        })
+        .await
+        .expect("consumer");
+    let mut batch = consumer
+        .fetch()
+        .max_messages(10)
+        .expires(Duration::from_secs(2))
+        .messages()
+        .await
+        .expect("fetch");
+    let mut got = Vec::new();
+    while let Some(message) = batch.next().await {
+        let message = message.expect("message");
+        got.push(serde_json::from_slice::<CloudEvent>(&message.payload).expect("event"));
+        message.ack().await.expect("ack");
+    }
+    assert_eq!(got.len(), 1, "exactly one message: {got:?}");
+    assert_eq!(got[0].id, event.id);
+}
+
+#[tokio::test]
+async fn only_one_publisher_holds_the_outbox_lock() {
+    let store = migrated_store().await;
+    let first = store
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .expect("lock");
+    assert!(first.is_some(), "the first publisher takes the lock");
+
+    let second = store
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .expect("lock");
+    assert!(second.is_none(), "the second publisher does not");
+
+    drop(first);
+    // The dedicated connection closes on drop, which releases the session lock.
+    let third = store
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .expect("lock");
+    assert!(third.is_some(), "the lock is free once the holder stops");
+
+    let shutdown = CancellationToken::new();
+    let nats = router().await;
+    let publisher = OutboxPublisher::new(store.share(), nats);
+    let stop = shutdown.clone();
+    let handle = tokio::spawn(async move { publisher.run(stop).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let racing = store
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .expect("lock");
+    assert!(
+        racing.is_none(),
+        "OutboxPublisher::run holds LockKey::Outbox"
+    );
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("publisher stops")
+        .expect("publisher task");
+}
+
+#[tokio::test]
+async fn run_event_stream_replays_then_tails_without_a_gap() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+
+    let run = new_run(&org, RunState::Pending);
+    let run_id = run.id.clone();
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        runs::insert(&mut tx, &run).await.expect("insert");
+        runs::transition(
+            &mut tx,
+            &run_id,
+            RunState::Pending,
+            RunState::Running,
+            None,
+            RunPatch::default(),
+            state_event(&org, &run_id, "running"),
+            &subject(&org, &run_id, RunSubjectKind::State),
+        )
+        .await
+        .expect("to running");
+        tx.commit().await.expect("commit");
+    }
+    append_progress(
+        &store,
+        &org,
+        &run_id,
+        &progress_event(&org, &run_id, "hello"),
+    )
+    .await;
+
+    let mut events = std::pin::pin!(run_event_stream(
+        store.share(),
+        nats.clone(),
+        org.clone(),
+        run_id.clone(),
+        Some(1),
+    ));
+
+    let first = next_event(&mut events).await;
+    assert_eq!(first.sequence, 2, "after = 1 yields from sequence 2");
+    assert_eq!(first.r#type, RUN_EVENT_V1);
+
+    // A live event committed after the replay must arrive exactly once.
+    let live = progress_event(&org, &run_id, "more");
+    append_progress(&store, &org, &run_id, &live).await;
+    publish_batch(&store, &nats).await.expect("publish live");
+
+    let second = next_event(&mut events).await;
+    assert_eq!(second.sequence, 3);
+    assert_eq!(second.id, live.id);
+
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        runs::transition(
+            &mut tx,
+            &run_id,
+            RunState::Running,
+            RunState::Succeeded,
+            None,
+            RunPatch {
+                ended: true,
+                ..RunPatch::default()
+            },
+            state_event(&org, &run_id, "succeeded"),
+            &subject(&org, &run_id, RunSubjectKind::State),
+        )
+        .await
+        .expect("to succeeded");
+        tx.commit().await.expect("commit");
+    }
+    publish_batch(&store, &nats)
+        .await
+        .expect("publish terminal");
+
+    let last = next_event(&mut events).await;
+    assert_eq!(last.sequence, 4);
+    assert_eq!(last.data["state"], "succeeded");
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+    assert!(
+        matches!(ended, Ok(None)),
+        "the stream completes after the terminal state event, got {ended:?}"
+    );
+}
+
+/// Appends a progress event and publishes nothing; the caller publishes.
+async fn append_progress(store: &Store, org: &OrgName, run: &RunId, event: &CloudEvent) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    run_events::append_progress(
+        &mut tx,
+        run,
+        event.clone(),
+        &subject(org, run, RunSubjectKind::Event),
+    )
+    .await
+    .expect("append");
+    tx.commit().await.expect("commit");
+}
+
+async fn next_event(
+    events: &mut std::pin::Pin<&mut impl futures::Stream<Item = daimyo_events::Result<CloudEvent>>>,
+) -> CloudEvent {
+    tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("event arrives")
+        .expect("stream open")
+        .expect("event")
+}

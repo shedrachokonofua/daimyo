@@ -64,3 +64,34 @@ pub async fn mark_published(conn: &mut PgConnection, ids: &[i64]) -> Result<()> 
     .await?;
     Ok(())
 }
+
+/// Inserts one unpublished outbox row, as a committed event awaiting publication.
+pub async fn insert(
+    conn: &mut PgConnection,
+    org: &str,
+    subject: &str,
+    event: &Value,
+) -> Result<i64> {
+    let id = sqlx::query_scalar!(
+        r#"
+        INSERT INTO outbox (org_id, subject, event)
+        VALUES ($1, $2, $3)
+        RETURNING id
+        "#,
+        org,
+        subject,
+        event
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(id)
+}
+
+/// Clears `published_at` on every row, so a test can replay a crash between
+/// the JetStream ack and the mark.
+pub async fn unmark_all(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query!("UPDATE outbox SET published_at = NULL")
+        .execute(conn)
+        .await?;
+    Ok(())
+}

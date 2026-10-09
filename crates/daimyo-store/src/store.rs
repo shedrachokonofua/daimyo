@@ -107,6 +107,30 @@ where
     })
 }
 
+/// Creates an empty database named `daimyo_test_<ulid>` on the server `admin_url`
+/// points at and returns a URL for it as the same role.
+///
+/// Tests use this so each one migrates its own database and can run in parallel.
+pub async fn create_test_database(admin_url: &str) -> Result<String> {
+    let name = format!(
+        "daimyo_test_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
+    let mut conn = PgConnection::connect(admin_url).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await?;
+    conn.close().await?;
+    Ok(replace_database(admin_url, &name))
+}
+
+fn replace_database(url: &str, database: &str) -> String {
+    match url.rsplit_once('/') {
+        Some((prefix, _)) => format!("{prefix}/{database}"),
+        None => url.to_owned(),
+    }
+}
+
 /// Parses a domain enum from its stored text form, mapping rejections to
 /// [`StoreError::InvalidValue`].
 pub(crate) fn parse_enum<T>(entity: &'static str, value: &str) -> Result<T>
