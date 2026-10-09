@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run a command in the Coder dev workspace against this working tree.
+# Edits happen locally; this mirrors the tree (without build outputs or .git)
+# to the workspace and runs the command inside the nix dev shell there.
+#
+#   scripts/remote.sh cargo test -p daimyo-engine
+#   DAIMYO_REMOTE=other-host scripts/remote.sh cargo build
+set -euo pipefail
+
+HOST="${DAIMYO_REMOTE:-daimyo-dev}"
+DIR="${DAIMYO_REMOTE_DIR:-daimyo}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+rsync -a --delete \
+  --exclude /target --exclude /.git --exclude node_modules --exclude .venv \
+  --exclude __pycache__ --exclude .pytest_cache \
+  "$ROOT/" "$HOST:$DIR/"
+
+printf -v cmd '%q ' "$@"
+exec ssh "$HOST" "cd ~/$DIR && nix develop -c sh -c $(printf %q "$cmd") 2>&1 | grep -v '^warning: Git tree'"
