@@ -25,3 +25,5 @@ serde_json.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Selects the workspace-wide rustls crypto provider (aws-lc-rs) at startup.
+rustls = { workspace = true, features = ["aws-lc-rs"] }

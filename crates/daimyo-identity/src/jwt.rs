@@ -46,10 +46,20 @@ pub(crate) fn sign_es256(
     ))
 }
 
+/// Whether two issuer URLs name the same issuer, ignoring a trailing slash.
+///
+/// [`url::Url`] always renders a trailing slash on a bare-host URL, while some
+/// providers (e.g. GitLab) sign an `iss` without one. Comparing the raw
+/// strings would reject their tokens as untrusted.
+pub(crate) fn issuer_eq(configured: &str, presented: &str) -> bool {
+    configured.trim_end_matches('/') == presented.trim_end_matches('/')
+}
+
 /// Verifies a compact ES256 JWT against `key` and returns its claims.
 ///
 /// `audiences` must be non-empty; `aud` is accepted when it contains any of them.
-/// `issuer`, when set, must equal `iss`. Time checks allow [`LEEWAY_SECONDS`] of skew.
+/// `issuer`, when set, must name the same issuer as `iss` (see [`issuer_eq`]).
+/// Time checks allow [`LEEWAY_SECONDS`] of skew.
 pub fn verify_es256(
     token: &str,
     key: &Es256PublicJwk,
@@ -135,7 +145,7 @@ fn check_claims(
         .and_then(Value::as_str)
         .ok_or(AuthError::InvalidClaims)?;
     if let Some(expected) = issuer
-        && iss != expected
+        && !issuer_eq(expected, iss)
     {
         return Err(AuthError::UntrustedIssuer);
     }

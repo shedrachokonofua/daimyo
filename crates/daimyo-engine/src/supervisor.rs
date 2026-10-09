@@ -244,11 +244,11 @@ impl Supervisor {
                     self.touch_lease().await;
                 }
                 _ = &mut deadline_sleep, if self.row.state == RunState::Running => {
-                    return Ok(self.begin_cancel(&client, &mut stream, true).await?);
+                    return self.begin_cancel(&client, &mut stream, true).await;
                 }
                 _ = cancel_poll.tick(), if self.row.state == RunState::Running => {
                     if self.cancel_requested().await? {
-                        return Ok(self.begin_cancel(&client, &mut stream, false).await?);
+                        return self.begin_cancel(&client, &mut stream, false).await;
                     }
                 }
                 item = stream.next() => {
@@ -406,10 +406,10 @@ impl Supervisor {
             self.transition(RunInput::Cancel { deadline }, RunPatch::default())
                 .await?;
         }
-        if let Some(task_id) = self.row.a2a_task_id.clone() {
-            if let Err(err) = client.cancel(&task_id).await {
-                warn!(run = %self.row.id, error = %err, "tasks/cancel failed; the grace period still applies");
-            }
+        if let Some(task_id) = self.row.a2a_task_id.clone()
+            && let Err(err) = client.cancel(&task_id).await
+        {
+            warn!(run = %self.row.id, error = %err, "tasks/cancel failed; the grace period still applies");
         }
         self.await_agent_stop(stream, deadline).await
     }
@@ -521,10 +521,10 @@ impl Supervisor {
     /// Revokes the grants and finishes the backend instance (§9.3).
     async fn finish_terminal(&self) {
         let Ok(run) = self.run_id() else { return };
-        if let Some(handle) = self.row.backend_handle.clone().map(Handle) {
-            if let Err(err) = self.deps.backend.finish(&handle).await {
-                warn!(%run, error = %err, "backend finish failed");
-            }
+        if let Some(handle) = self.row.backend_handle.clone().map(Handle)
+            && let Err(err) = self.deps.backend.finish(&handle).await
+        {
+            warn!(%run, error = %err, "backend finish failed");
         }
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             warn!(%run, "grant revocation could not start");

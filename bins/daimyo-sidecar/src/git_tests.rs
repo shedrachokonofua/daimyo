@@ -87,7 +87,10 @@ impl GitBackend {
         {
             command.env("CONTENT_TYPE", content_type);
         }
-        if let Some(protocol) = headers.get("git-protocol").and_then(|value| value.to_str().ok()) {
+        if let Some(protocol) = headers
+            .get("git-protocol")
+            .and_then(|value| value.to_str().ok())
+        {
             command.env("GIT_PROTOCOL", protocol);
         }
         if !body.is_empty() {
@@ -215,7 +218,11 @@ async fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
 
 /// Runs `git` synchronously, for repository setup before the test starts.
 fn git_sync(dir: &Path, args: &[&str]) {
-    let output = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "git {args:?} failed: {}",
@@ -284,17 +291,16 @@ async fn get_status(url: &str) -> u16 {
         .output()
         .await
         .expect("curl runs");
-    String::from_utf8_lossy(&body.stdout).trim().parse().unwrap_or(0)
+    String::from_utf8_lossy(&body.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0)
 }
 
 /// The `/readyz` status of a starting sidecar, or `None` until it answers.
 async fn get(url: &str) -> Result<u16, ()> {
     let status = get_status(url).await;
-    if status == 0 {
-        Err(())
-    } else {
-        Ok(status)
-    }
+    if status == 0 { Err(()) } else { Ok(status) }
 }
 
 #[tokio::test]

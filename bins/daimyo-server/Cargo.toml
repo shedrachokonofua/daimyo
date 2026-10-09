@@ -50,3 +50,5 @@ tracing-opentelemetry.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
+# Selects the workspace-wide rustls crypto provider (aws-lc-rs) at startup.
+rustls = { workspace = true, features = ["aws-lc-rs"] }

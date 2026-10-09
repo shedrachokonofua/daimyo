@@ -33,7 +33,11 @@ struct StaticSecrets;
 
 #[async_trait::async_trait]
 impl daimyo_broker::SecretStore for StaticSecrets {
-    async fn read(&self, path: &str, key: &str) -> daimyo_broker::Result<daimyo_broker::SecretString> {
+    async fn read(
+        &self,
+        path: &str,
+        key: &str,
+    ) -> daimyo_broker::Result<daimyo_broker::SecretString> {
         assert_eq!((path, key), ("orgs/seven30/gitlab", "token"));
         Ok(daimyo_broker::SecretString::new("glpat-test"))
     }
@@ -349,7 +353,11 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         rows,
         vec![
             ("daimyo_api".into(), "daimyo_api".into(), None),
-            ("models".into(), "model".into(), Some("hashed-key-id".into())),
+            (
+                "models".into(),
+                "model".into(),
+                Some("hashed-key-id".into())
+            ),
             ("plan-artifacts".into(), "git".into(), None),
         ]
     );

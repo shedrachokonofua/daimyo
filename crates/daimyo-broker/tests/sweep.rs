@@ -51,8 +51,7 @@ impl daimyo_broker::SecretStore for StaticSecrets {
 
 /// The engine's backend-finish callback (§9.3): finishes one terminal run's
 /// backend resources, idempotently.
-pub type FinishRuns =
-    Arc<dyn Fn(&RunId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub type FinishRuns = Arc<dyn Fn(&RunId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Default)]
 struct RecordingModels {
@@ -202,7 +201,12 @@ fn _model_grant_shape() -> GrantSpec {
 }
 
 /// Inserts the run row a sweep's candidate query joins against.
-async fn insert_run(conn: &mut PgConnection, run: &RunContext, state: RunState, handle: Option<Value>) {
+async fn insert_run(
+    conn: &mut PgConnection,
+    run: &RunContext,
+    state: RunState,
+    handle: Option<Value>,
+) {
     runs::insert(
         conn,
         &NewRun {
@@ -310,7 +314,13 @@ async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
     let mut tx = harness.store.engine_tx().await.unwrap();
     insert_run(&mut tx, &expired, RunState::Running, None).await;
     tx.commit().await.unwrap();
-    mint_model(&harness, &expired, "key-expired", Utc::now() - chrono::Duration::minutes(1)).await;
+    mint_model(
+        &harness,
+        &expired,
+        "key-expired",
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
 
     // A finished run whose grant is still open.
     let terminal = context();
@@ -323,38 +333,70 @@ async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
     )
     .await;
     tx.commit().await.unwrap();
-    mint_model(&harness, &terminal, "key-terminal", Utc::now() + chrono::Duration::hours(1)).await;
+    mint_model(
+        &harness,
+        &terminal,
+        "key-terminal",
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
 
     // A live run whose grant is still valid: the sweep must leave it alone.
     let live = context();
     let mut tx = harness.store.engine_tx().await.unwrap();
     insert_run(&mut tx, &live, RunState::Running, None).await;
     tx.commit().await.unwrap();
-    mint_model(&harness, &live, "key-live", Utc::now() + chrono::Duration::hours(1)).await;
+    mint_model(
+        &harness,
+        &live,
+        "key-live",
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
 
     let finish = finish_recording(finished.clone());
-    let report = harness.broker.sweep(&harness.store, &finish).await.expect("sweep");
-    assert_eq!(report.revoked, 2, "expired and terminal grants, not the live one");
+    let report = harness
+        .broker
+        .sweep(&harness.store, &finish)
+        .await
+        .expect("sweep");
+    assert_eq!(
+        report.revoked, 2,
+        "expired and terminal grants, not the live one"
+    );
     assert_eq!(report.runs, 2);
-    assert_eq!(report.finished, 1, "only the terminal run still has a backend handle");
+    assert_eq!(
+        report.finished, 1,
+        "only the terminal run still has a backend handle"
+    );
     assert_eq!(finished.lock().as_slice(), &[terminal.id.to_string()]);
 
     let mut deleted = harness.models.deleted.lock().clone();
     deleted.sort();
-    assert_eq!(deleted, vec!["key-expired".to_owned(), "key-terminal".to_owned()]);
+    assert_eq!(
+        deleted,
+        vec!["key-expired".to_owned(), "key-terminal".to_owned()]
+    );
 
     let mut tx = harness.store.engine_tx().await.unwrap();
-    let open: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM grants_issued WHERE revoked_at IS NULL ORDER BY name",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let open: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM grants_issued WHERE revoked_at IS NULL ORDER BY name")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
     assert_eq!(open, vec!["models".to_owned()]);
 
-    let again = harness.broker.sweep(&harness.store, &finish).await.expect("second sweep");
+    let again = harness
+        .broker
+        .sweep(&harness.store, &finish)
+        .await
+        .expect("second sweep");
     assert_eq!(again.revoked, 0, "a second sweep revokes nothing again");
-    assert_eq!(harness.models.deleted.lock().len(), 2, "a second sweep deletes no key again");
+    assert_eq!(
+        harness.models.deleted.lock().len(),
+        2,
+        "a second sweep deletes no key again"
+    );
     // The engine clears the handle after finishing; until then the sweep retries it.
     assert_eq!(again.finished, 1);
 }
@@ -366,10 +408,20 @@ async fn sweep_ignores_a_grant_whose_run_is_still_running() {
     let mut tx = harness.store.engine_tx().await.unwrap();
     insert_run(&mut tx, &run, RunState::Running, None).await;
     tx.commit().await.unwrap();
-    mint_model(&harness, &run, "key-live", Utc::now() + chrono::Duration::hours(1)).await;
+    mint_model(
+        &harness,
+        &run,
+        "key-live",
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
 
     let finish = finish_recording(Arc::new(Mutex::new(Vec::new())));
-    let report = harness.broker.sweep(&harness.store, &finish).await.expect("sweep");
+    let report = harness
+        .broker
+        .sweep(&harness.store, &finish)
+        .await
+        .expect("sweep");
     assert_eq!((report.revoked, report.runs, report.finished), (0, 0, 0));
     assert!(harness.models.deleted.lock().is_empty());
 }
@@ -392,12 +444,20 @@ async fn sweeper_holds_the_lock_and_stops_on_shutdown() {
 
     // The lock is held for the sweeper's whole life.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let second = harness.store.try_advisory_lock(daimyo_store::LockKey::Sweeps).await.unwrap();
+    let second = harness
+        .store
+        .try_advisory_lock(daimyo_store::LockKey::Sweeps)
+        .await
+        .unwrap();
     assert!(second.is_none(), "the sweeper holds LockKey::Sweeps");
 
     shutdown.cancel();
     sweeper.await.unwrap().expect("sweeper exits cleanly");
 
-    let after = harness.store.try_advisory_lock(daimyo_store::LockKey::Sweeps).await.unwrap();
+    let after = harness
+        .store
+        .try_advisory_lock(daimyo_store::LockKey::Sweeps)
+        .await
+        .unwrap();
     assert!(after.is_some(), "shutdown releases the lock");
 }

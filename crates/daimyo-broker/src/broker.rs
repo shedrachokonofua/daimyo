@@ -153,7 +153,10 @@ impl Broker {
                     });
                 }
                 (None, None, Some(http)) => {
-                    let token = self.secrets.read(&http.secret.path, &http.secret.key).await?;
+                    let token = self
+                        .secrets
+                        .read(&http.secret.path, &http.secret.key)
+                        .await?;
                     grants::insert(
                         conn,
                         run.org.as_str(),

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::{SidecarConfig, ensure_loopback};
-use crate::test_support::SERVER;
 use crate::error::Error;
 use crate::server;
+use crate::test_support::SERVER;
 use bytes::Bytes;
 use daimyo_types::contract::ports;
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};

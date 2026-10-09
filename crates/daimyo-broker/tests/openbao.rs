@@ -30,7 +30,10 @@ async fn openbao_reads_a_kv_v2_secret_with_the_token_from_a_file() {
     let token = token_file("s.token\n");
     let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
 
-    let value = bao.read("orgs/seven30/gitlab", "token").await.expect("read");
+    let value = bao
+        .read("orgs/seven30/gitlab", "token")
+        .await
+        .expect("read");
     assert_eq!(value.expose(), "glpat-from-bao");
     assert!(
         !format!("{bao:?}").contains("s.token"),
@@ -53,7 +56,10 @@ async fn openbao_reports_a_missing_key_without_the_secret() {
     let token = token_file("s.token");
     let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
 
-    let err = bao.read("/orgs/seven30/gitlab/", "absent").await.expect_err("missing key");
+    let err = bao
+        .read("/orgs/seven30/gitlab/", "absent")
+        .await
+        .expect_err("missing key");
     let rendered = err.to_string();
     assert!(rendered.contains("absent"), "{rendered}");
     assert!(
@@ -72,7 +78,10 @@ async fn openbao_reports_a_non_success_status() {
 
     let token = token_file("s.token");
     let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
-    let err = bao.read("orgs/seven30/gitlab", "token").await.expect_err("forbidden");
+    let err = bao
+        .read("orgs/seven30/gitlab", "token")
+        .await
+        .expect_err("forbidden");
     assert!(err.to_string().contains("403"), "{err}");
 }
 
@@ -81,7 +90,10 @@ async fn openbao_rejects_an_empty_token_file() {
     let server = MockServer::start().await;
     let token = token_file("   ");
     let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
-    let err = bao.read("orgs/seven30/gitlab", "token").await.expect_err("empty token");
+    let err = bao
+        .read("orgs/seven30/gitlab", "token")
+        .await
+        .expect_err("empty token");
     assert!(err.to_string().contains("empty"), "{err}");
 }
 

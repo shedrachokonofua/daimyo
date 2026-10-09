@@ -47,6 +47,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    install_crypto_provider();
     init_tracing();
     let cli = Cli::parse();
     match run(cli).await {
@@ -56,6 +57,19 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Installs the workspace-wide rustls crypto provider (aws-lc-rs) before any
+/// TLS client is built (kube, reqwest, NATS).
+///
+/// Every TLS dependency unifies on aws-lc-rs via the workspace `Cargo.toml`,
+/// but Cargo feature unification is global and fragile: if a future
+/// dependency reintroduced a second provider, rustls would panic at the first
+/// TLS handshake instead of reporting an error. Installing the default
+/// explicitly pins the choice for this process; an `Err` only means another
+/// early initializer already installed it.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Dispatches the subcommand.

@@ -173,6 +173,54 @@ async fn service_prefix_maps_to_service_principal() {
 }
 
 #[tokio::test]
+async fn issuer_without_a_trailing_slash_still_matches() {
+    // GitLab signs `iss` as `https://gitlab.home.shdr.ch` (no trailing
+    // slash) while `Url` renders the configured issuer with one. Both the
+    // issuer lookup and the claim check must ignore that difference.
+    let minted = mint_key("gitlab-key");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = IssuerConfig {
+        issuer: Url::parse("https://gitlab.home.shdr.ch/").unwrap(),
+        jwks_uri: Url::parse(&format!("{}/jwks.json", server.uri())).unwrap(),
+        audiences: vec!["daimyo".to_owned()],
+        principal_claim: "preferred_username".to_owned(),
+        principal_prefix: "user:".to_owned(),
+        groups_claim: None,
+    };
+    let token = compact(
+        &minted.key,
+        "gitlab-key",
+        &user_claims(
+            "https://gitlab.home.shdr.ch",
+            Utc::now().timestamp() + 600,
+            None,
+        ),
+    );
+
+    let principal = authenticator(Jwks::empty())
+        .authenticate(&org(), &[issuer], &token)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        principal,
+        Principal::User {
+            org: org(),
+            id: "shdrch".into(),
+            groups: vec![],
+        }
+    );
+}
+
+#[tokio::test]
 async fn rejects_wrong_audience_untrusted_issuer_expired_nbf_and_bad_signature() {
     let minted = mint_key("user-key");
     let other = mint_key("other");

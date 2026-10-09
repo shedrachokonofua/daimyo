@@ -4,7 +4,7 @@
 //! transaction-scoped advisory lock, so concurrent appends from separate
 //! connections still produce a single linear chain.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnection;
@@ -140,7 +140,11 @@ async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<Aud
     .await?;
     let prev_hash = prev_hash.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
 
-    let ts = Utc::now();
+    // PostgreSQL `timestamptz` stores microseconds, while the system clock can
+    // report nanoseconds (Linux). Hashing the untruncated instant would chain
+    // a `ts` the database cannot return, so every stored row would fail to
+    // verify. Truncate to microseconds before hashing and inserting.
+    let ts = Utc::now().round_subsecs(6);
     let decision = rec.decision.as_str();
     let detail = if rec.detail.is_null() {
         json!({})

@@ -53,10 +53,12 @@ impl Credential {
 
     /// Builds a credential sent in the header an http grant declares (§9.1).
     pub fn header(name: &str, value: SecretString) -> Result<Self, Error> {
-        let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| Error::HeaderName { name: name.to_owned() })?;
-        http::HeaderValue::try_from(value.expose())
-            .map_err(|_| Error::HeaderValue { name: name.to_string() })?;
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::HeaderName {
+            name: name.to_owned(),
+        })?;
+        http::HeaderValue::try_from(value.expose()).map_err(|_| Error::HeaderValue {
+            name: name.to_string(),
+        })?;
         Ok(Self { name, value })
     }
 
@@ -396,8 +398,7 @@ mod tests {
     #[test]
     fn https_upstream_is_accepted() {
         let config =
-            SidecarConfig::from_grants(grant_file("model", "https://litellm.internal/v1"))
-                .unwrap();
+            SidecarConfig::from_grants(grant_file("model", "https://litellm.internal/v1")).unwrap();
         assert_eq!(
             config.model.as_ref().unwrap().upstream,
             "https://litellm.internal/v1"
@@ -406,8 +407,8 @@ mod tests {
 
     #[test]
     fn non_http_scheme_upstream_is_rejected() {
-        let error = SidecarConfig::from_grants(grant_file("model", "ftp://litellm.internal"))
-            .unwrap_err();
+        let error =
+            SidecarConfig::from_grants(grant_file("model", "ftp://litellm.internal")).unwrap_err();
         assert!(matches!(error, Error::Upstream { .. }));
     }
 
@@ -444,7 +445,10 @@ mod tests {
             rule.target("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack"),
             Some("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack".into())
         );
-        assert_eq!(rule.target("/seven30/plan-artifacts.git/git-receive-pack"), None);
+        assert_eq!(
+            rule.target("/seven30/plan-artifacts.git/git-receive-pack"),
+            None
+        );
         assert_eq!(
             rule.target("/seven30/plan-artifacts.git/info/refs?service=git-receive-pack"),
             None

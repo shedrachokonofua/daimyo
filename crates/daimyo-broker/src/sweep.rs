@@ -48,7 +48,11 @@ impl Broker {
     /// A grant is revoked exactly once: a second sweep finds it already
     /// revoked and skips it. Model grants also have their LiteLLM key deleted;
     /// git and http grants hold no external reference.
-    pub async fn sweep(&self, store: &daimyo_store::Store, finish: &FinishRuns) -> Result<SweepReport> {
+    pub async fn sweep(
+        &self,
+        store: &daimyo_store::Store,
+        finish: &FinishRuns,
+    ) -> Result<SweepReport> {
         let mut report = SweepReport::default();
         let mut conn = store.engine_conn().await?;
 

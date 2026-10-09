@@ -90,7 +90,9 @@ impl TestDb {
 
     /// A connection to the test database.
     async fn connect(&self) -> PgConnection {
-        PgConnection::connect(&self.url()).await.expect("connect test db")
+        PgConnection::connect(&self.url())
+            .await
+            .expect("connect test db")
     }
 }
 
@@ -197,10 +199,13 @@ impl StaticSecrets {
     }
 }
 
-
 #[async_trait]
 impl daimyo_broker::SecretStore for StaticSecrets {
-    async fn read(&self, path: &str, key: &str) -> daimyo_broker::Result<daimyo_broker::SecretString> {
+    async fn read(
+        &self,
+        path: &str,
+        key: &str,
+    ) -> daimyo_broker::Result<daimyo_broker::SecretString> {
         self.values
             .get(&(path.to_owned(), key.to_owned()))
             .map(|value| daimyo_broker::SecretString::new(value.clone()))
@@ -251,7 +256,13 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     let mut conn = db.connect().await;
 
     let file = broker
-        .mint(&mut conn, &run, &[git_grant(GitAccess::Write)], &parse("shape"), None)
+        .mint(
+            &mut conn,
+            &run,
+            &[git_grant(GitAccess::Write)],
+            &parse("shape"),
+            None,
+        )
         .await
         .expect("mint");
 
@@ -282,7 +293,11 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     .fetch_one(&mut conn)
     .await
     .expect("row");
-    assert_eq!(row, ("git".into(), None), "git grants carry no external ref");
+    assert_eq!(
+        row,
+        ("git".into(), None),
+        "git grants carry no external ref"
+    );
 }
 
 #[tokio::test]
@@ -335,7 +350,13 @@ async fn git_grant_without_any_secret_is_rejected() {
     let mut conn = db.connect().await;
 
     let err = broker
-        .mint(&mut conn, &run, &[git_grant(GitAccess::Read)], &parse("shape"), None)
+        .mint(
+            &mut conn,
+            &run,
+            &[git_grant(GitAccess::Read)],
+            &parse("shape"),
+            None,
+        )
         .await
         .expect_err("no secret");
     assert!(err.to_string().contains("token"), "{err}");

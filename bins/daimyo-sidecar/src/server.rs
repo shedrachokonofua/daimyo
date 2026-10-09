@@ -22,7 +22,6 @@ use tokio::sync::watch;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
-
 use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
 use crate::error::Error;
 use crate::proxy::{self, ProxyBody, ProxyClient};

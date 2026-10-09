@@ -439,32 +439,31 @@ async fn rls_denies_cross_org_access_to_workflow_tables() {
     let mut tx = store.org_tx(&org).await.expect("tx");
 
     assert!(
-        workflows::get(&mut *tx, "orga", "staging-attack")
+        workflows::get(&mut tx, "orga", "staging-attack")
             .await
             .expect("get")
             .is_none()
     );
     assert!(
-        workflow_runs::get(&mut *tx, "01J9Z8GYB2M3N4P5Q6R7S8T9V0")
+        workflow_runs::get(&mut tx, "01J9Z8GYB2M3N4P5Q6R7S8T9V0")
             .await
             .expect("get")
             .is_none()
     );
     assert!(
-        human_tasks::get(&mut *tx, "01J9Z8GYB2M3N4P5Q6R7S8T9V1")
+        human_tasks::get(&mut tx, "01J9Z8GYB2M3N4P5Q6R7S8T9V1")
             .await
             .expect("get")
             .is_none()
     );
     assert!(
-        timers::list_due(&mut *tx, Utc::now() + ChronoDuration::hours(1))
+        timers::list_due(&mut tx, Utc::now() + ChronoDuration::hours(1))
             .await
             .expect("timers")
             .is_empty()
     );
 
-    let denied =
-        workflows::upsert(&mut *tx, "orga", "siege", "staging-attack", &json!({}), 1).await;
+    let denied = workflows::upsert(&mut tx, "orga", "siege", "staging-attack", &json!({}), 1).await;
     assert!(denied.is_err(), "cross-org insert must be denied by RLS");
     tx.rollback().await.expect("rollback");
 }

@@ -71,8 +71,12 @@ async fn migrated_store() -> Store {
 /// An org name unique to this test, so its streams never collide.
 fn unique_org() -> OrgName {
     let suffix = RunId::generate().to_string().to_lowercase();
-    // Org names are 2-32 chars matching ^[a-z][a-z0-9-]{1,30}$.
-    OrgName::new(format!("o{}", &suffix[..8])).expect("org")
+    // Org names are 2-32 chars matching ^[a-z][a-z0-9-]{1,30}$. The ULID's
+    // head encodes a timestamp, so slicing `[..8]` gave every test started
+    // within the same ~256ms window the same org — and the same NATS stream,
+    // which `ensure_streams` leaves as-is. Parallel tests then counted each
+    // other's messages. The tail is randomness, so slice there instead.
+    OrgName::new(format!("o{}", &suffix[10..18])).expect("org")
 }
 
 fn nats_config() -> NatsConfig {

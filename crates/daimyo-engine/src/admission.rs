@@ -5,6 +5,10 @@
 //! authorize against the resource's own org, never against the caller's, so a
 //! cross-org request is `policy-denied` rather than an empty answer.
 
+// `Problem` is the shared admission error type; boxing it would churn every
+// admission signature for no runtime gain.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

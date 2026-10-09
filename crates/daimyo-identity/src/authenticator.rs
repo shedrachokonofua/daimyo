@@ -14,6 +14,7 @@ use url::Url;
 use crate::error::AuthError;
 use crate::jwk::Jwks;
 use crate::jwt;
+use crate::jwt::issuer_eq;
 
 /// Minimum time between JWKS refreshes for one issuer (§7.1).
 pub const MIN_JWKS_REFRESH: Duration = Duration::from_secs(30);
@@ -92,7 +93,9 @@ impl Authenticator {
     /// Authenticates `bearer` for `org` against `issuers`, or as a run token.
     ///
     /// `issuers` is the org's configured list (`Org.spec.issuers`); this method
-    /// does not read the database itself.
+    /// does not read the database itself. Issuer URLs compare equal ignoring a
+    /// trailing slash (see [`issuer_eq`]): some providers (e.g. GitLab) emit
+    /// an `iss` without one while [`Url`] parsing renders one.
     pub async fn authenticate(
         &self,
         org: &OrgName,
@@ -104,12 +107,12 @@ impl Authenticator {
             .get("iss")
             .and_then(Value::as_str)
             .ok_or(AuthError::InvalidClaims)?;
-        if iss == self.run_issuer.issuer_url(org).as_str() {
+        if issuer_eq(iss, self.run_issuer.issuer_url(org).as_str()) {
             return self.verify_run(org, bearer);
         }
         let issuer = issuers
             .iter()
-            .find(|issuer| issuer.issuer.as_str() == iss)
+            .find(|issuer| issuer_eq(issuer.issuer.as_str(), iss))
             .ok_or(AuthError::UntrustedIssuer)?;
         self.verify_external(org, issuer, bearer).await
     }
