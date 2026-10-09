@@ -105,9 +105,10 @@ teardown() {
     log "teardown: deleting CRD $crd (created by this task)"
     "${KUBECTL[@]}" delete crd "$crd" --wait=false >/dev/null 2>&1
   done
-  # ClusterRole/Binding names contain the release: delete by label-free names.
-  "${KUBECTL[@]}" delete clusterrole "${RELEASE}-daimyo-server" >/dev/null 2>&1
-  "${KUBECTL[@]}" delete clusterrolebinding "${RELEASE}-daimyo-server" >/dev/null 2>&1
+  # ClusterRole/Binding are named `<fullname>-server` (the chart's
+  # `daimyo.fullname`); the namespace deletes above miss them.
+  "${KUBECTL[@]}" delete clusterrole "${FULLNAME}-server" >/dev/null 2>&1
+  "${KUBECTL[@]}" delete clusterrolebinding "${FULLNAME}-server" >/dev/null 2>&1
   if [ -n "${TOKEN_ID:-}" ]; then
     log "teardown: deleting deploy token $TOKEN_ID"
     GITLAB_HOST=gitlab.home.shdr.ch glab api -X DELETE \
@@ -117,8 +118,19 @@ teardown() {
   if [ "$code" -ne 0 ]; then
     printf '\nE2E FAILED (teardown complete).\n' >&2
   else
-    log "teardown complete: nothing left"
-    "${KUBECTL[@]}" get ns | grep e2e || echo "(no e2e namespaces)"
+    log "teardown: waiting for the namespaces to finish deleting"
+    for _ in $(seq 1 60); do
+      "${KUBECTL[@]}" get ns "$SYS_NS" "$CFG_NS" "$TASKS_NS" -o name 2>/dev/null | grep -q . || break
+      sleep 5
+    done
+    log "teardown proof (id $ID):"
+    "${KUBECTL[@]}" get ns -o name | grep -E "$ID|$ORG" || echo "namespaces: none left"
+    "${KUBECTL[@]}" get org.daimyo.shdr.ch "$ORG" -o name 2>/dev/null || echo "Org $ORG: gone"
+    "${KUBECTL[@]}" get clusterrole,clusterrolebinding -o name | grep "$FULLNAME" \
+      || echo "ClusterRole/Binding ${FULLNAME}-server: gone"
+    GITLAB_HOST=gitlab.home.shdr.ch glab api "projects/so%2Fdaimyo/deploy_tokens?per_page=100" 2>/dev/null \
+      | python3 -c "import json,sys; ids=[t['id'] for t in json.load(sys.stdin) if not t.get('revoked')]; print('deploy token ${TOKEN_ID:-?}:', 'STILL ACTIVE' if ${TOKEN_ID:-0} in ids else 'gone')"
+    "${KUBECTL[@]}" get crd -o name | grep daimyo.shdr.ch | tr '\n' ' '; echo "(shared CRDs untouched)"
   fi
 }
 CREATED_CRDS=()
