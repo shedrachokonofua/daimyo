@@ -1,0 +1,346 @@
+//! The Kubernetes backend: one Kata pod per run (§8.3).
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secret};
+use kube::api::{Api, DeleteParams, PostParams};
+use kube::{Client, Resource, ResourceExt};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use url::Url;
+
+use crate::backend::{Backend, Handle};
+use crate::error::LaunchError;
+use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
+use crate::spec::{KataConfig, LaunchSpec, agent_url};
+
+/// How long `start` waits for the sidecar and the agent to answer `/readyz`.
+pub const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the pod is read while waiting for readiness.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Launches each run as a Kata pod with a native sidecar (§8.3, §22).
+///
+/// The agent container never mounts the grants Secret and never receives an
+/// environment value from a Secret; credentials stay inside `daimyo-sidecar`.
+pub struct KataPodBackend {
+    client: Client,
+    http: reqwest::Client,
+    cfg: KataConfig,
+    /// How long [`Backend::start`] waits for readiness. Tests shorten it.
+    start_timeout: Duration,
+}
+
+impl KataPodBackend {
+    /// A backend talking to `client`'s cluster with `cfg`.
+    pub fn new(client: Client, cfg: KataConfig) -> Self {
+        Self {
+            client,
+            http: reqwest::Client::new(),
+            cfg,
+            start_timeout: START_TIMEOUT,
+        }
+    }
+
+    /// The runtime class run pods ask for.
+    pub fn runtime_class(&self) -> &str {
+        &self.cfg.runtime_class
+    }
+
+    /// Shortens the readiness wait. Production uses [`START_TIMEOUT`].
+    #[cfg(test)]
+    pub(crate) fn with_start_timeout(mut self, timeout: Duration) -> Self {
+        self.start_timeout = timeout;
+        self
+    }
+}
+
+/// What [`Handle`] carries for this backend: enough to find the pod again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PodHandle {
+    namespace: String,
+    pod: String,
+    secret: String,
+    config_map: String,
+    agent_port: u16,
+    /// When the run must be finished by.
+    deadline: DateTime<Utc>,
+}
+
+impl PodHandle {
+    fn from_handle(handle: &Handle) -> Result<Self, LaunchError> {
+        serde_json::from_value(handle.0.clone())
+            .map_err(|error| LaunchError::Handle(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl Backend for KataPodBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let objects = manifest::run_objects(spec, &self.cfg);
+        let namespace = &spec.namespace;
+        create(
+            &Api::<Secret>::namespaced(self.client.clone(), namespace),
+            &objects.secret,
+        )
+        .await?;
+        create(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
+            &objects.config_map,
+        )
+        .await?;
+        let pod = create(
+            &Api::<Pod>::namespaced(self.client.clone(), namespace),
+            &objects.pod,
+        )
+        .await?;
+
+        let handle = PodHandle {
+            namespace: namespace.clone(),
+            pod: pod.name_any(),
+            secret: objects.secret.name_any(),
+            config_map: objects.config_map.name_any(),
+            agent_port: self.cfg.agent_port,
+            deadline: spec.deadline,
+        };
+        let url = self.wait_ready(&handle).await?;
+        Ok((
+            Handle(serde_json::to_value(&handle).expect("handle serializes")),
+            url,
+        ))
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        let handle = PodHandle::from_handle(handle)?;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
+        match pods
+            .get_opt(&handle.pod)
+            .await
+            .map_err(LaunchError::Kubernetes)?
+        {
+            // Gone, or gone for good: adoption treats both as `lost`.
+            None => Ok(None),
+            Some(pod) if pod_failed(&pod) => Ok(None),
+            Some(pod) => Ok(pod_ip(&pod)
+                .map(|ip| agent_url(ip, handle.agent_port))
+                .transpose()?),
+        }
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        let handle = PodHandle::from_handle(handle)?;
+        let namespace = &handle.namespace;
+        delete(
+            &Api::<Pod>::namespaced(self.client.clone(), namespace),
+            &handle.pod,
+        )
+        .await?;
+        delete(
+            &Api::<Secret>::namespaced(self.client.clone(), namespace),
+            &handle.secret,
+        )
+        .await?;
+        delete(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
+            &handle.config_map,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl KataPodBackend {
+    /// Polls the pod every second until it has an IP and both containers are
+    /// up, then probes the agent's `/readyz` directly (P5).
+    async fn wait_ready(&self, handle: &PodHandle) -> Result<Url, LaunchError> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
+        let deadline = Instant::now() + self.start_timeout;
+        loop {
+            match pods.get(&handle.pod).await {
+                Ok(pod) if pod_failed(&pod) => {
+                    return Err(start_error(
+                        handle,
+                        self.start_timeout,
+                        &failure_detail(&pod),
+                    ));
+                }
+                Ok(pod) => {
+                    if let Some(url) = self.probe_if_running(&pod, handle).await? {
+                        return Ok(url);
+                    }
+                }
+                // Created a moment ago; the apiserver may not list it yet.
+                Err(kube::Error::Api(status)) if status.is_not_found() => {}
+                Err(error) => return Err(LaunchError::Kubernetes(error)),
+            }
+            if Instant::now() >= deadline {
+                return Err(start_error(
+                    handle,
+                    self.start_timeout,
+                    "timed out waiting for /readyz",
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Probes `/readyz` once the pod is running with an IP; `Ok(None)` means
+    /// "not yet, poll again".
+    async fn probe_if_running(
+        &self,
+        pod: &Pod,
+        handle: &PodHandle,
+    ) -> Result<Option<Url>, LaunchError> {
+        let Some(ip) = pod_ip(pod) else {
+            return Ok(None);
+        };
+        if !containers_started(pod) {
+            return Ok(None);
+        }
+        let url = agent_url(ip, handle.agent_port)
+            .map_err(|detail| start_error(handle, self.start_timeout, detail.as_str()))?;
+        if self.ready(&url).await? {
+            Ok(Some(url))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `GET {base}/readyz`, true only on a 2xx answer.
+    async fn ready(&self, base: &Url) -> Result<bool, LaunchError> {
+        let url = base.join("readyz").expect("readyz is a valid path");
+        match self.http.get(url).send().await {
+            Ok(response) => Ok(response.status().is_success()),
+            // The pod IP is allocated before the process listens.
+            Err(error) if error.is_connect() || error.is_timeout() => Ok(false),
+            Err(error) => Err(LaunchError::Probe(error)),
+        }
+    }
+}
+
+fn start_error(handle: &PodHandle, timeout: Duration, detail: &str) -> LaunchError {
+    LaunchError::Start {
+        run: handle.pod.clone(),
+        timeout,
+        detail: detail.to_owned(),
+    }
+}
+
+/// Creates `object`, treating "already exists" as success so a retried start
+/// converges.
+async fn create<K>(api: &Api<K>, object: &K) -> Result<K, LaunchError>
+where
+    K: Resource + Clone + serde::de::DeserializeOwned + serde::Serialize + std::fmt::Debug,
+{
+    match api.create(&PostParams::default(), object).await {
+        Ok(created) => Ok(created),
+        Err(kube::Error::Api(status)) if status.is_already_exists() => {
+            let name = object.meta().name.clone().unwrap_or_default();
+            api.get(&name).await.map_err(LaunchError::Kubernetes)
+        }
+        Err(error) => Err(LaunchError::Kubernetes(error)),
+    }
+}
+
+/// Deletes `name`, treating "not found" as success.
+async fn delete<K>(api: &Api<K>, name: &str) -> Result<(), LaunchError>
+where
+    K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.is_not_found() => Ok(()),
+        Err(error) => Err(LaunchError::Kubernetes(error)),
+    }
+}
+
+fn pod_ip(pod: &Pod) -> Option<&str> {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.pod_ip.as_deref())
+        .filter(|ip| !ip.is_empty())
+}
+
+/// Both containers have started: the sidecar reports ready and the agent is
+/// running. The agent's own `/readyz` is checked separately.
+fn containers_started(pod: &Pod) -> bool {
+    let statuses = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.container_statuses.as_deref());
+    let Some(statuses) = statuses else {
+        return false;
+    };
+    let agent_running = statuses.iter().any(|status| {
+        status.name == AGENT_CONTAINER
+            && status
+                .state
+                .as_ref()
+                .is_some_and(|state| state.running.is_some())
+    });
+    let sidecar_ready = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.init_container_statuses.as_deref())
+        .is_some_and(|statuses| {
+            statuses
+                .iter()
+                .any(|status| status.name == SIDECAR_CONTAINER && status.ready)
+        });
+    agent_running && sidecar_ready
+}
+
+fn pod_failed(pod: &Pod) -> bool {
+    let phase = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref());
+    if matches!(phase, Some("Failed" | "Succeeded")) {
+        return true;
+    }
+    terminated(pod).is_some_and(|state| state.exit_code != 0)
+}
+
+fn terminated(pod: &Pod) -> Option<&ContainerStateTerminated> {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.container_statuses.as_deref())
+        .and_then(|statuses| {
+            statuses.iter().find_map(|status| {
+                (status.name == AGENT_CONTAINER)
+                    .then(|| {
+                        status
+                            .state
+                            .as_ref()
+                            .and_then(|state| state.terminated.as_ref())
+                    })
+                    .flatten()
+            })
+        })
+}
+
+fn failure_detail(pod: &Pod) -> String {
+    match terminated(pod) {
+        Some(state) => format!(
+            "agent exited {} ({})",
+            state.exit_code,
+            state.reason.as_deref().unwrap_or("no reason")
+        ),
+        None => format!(
+            "pod phase {}",
+            pod.status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                .unwrap_or("unknown")
+        ),
+    }
+}
+
+/// A malformed pod IP is a broken handle, not a start failure.
+impl From<String> for LaunchError {
+    fn from(detail: String) -> Self {
+        LaunchError::Handle(detail)
+    }
+}

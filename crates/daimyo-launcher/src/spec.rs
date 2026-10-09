@@ -1,0 +1,91 @@
+//! What the engine hands a backend to start one run.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use daimyo_types::contract::RunContext;
+use daimyo_types::crd::Resources;
+use daimyo_types::grants::GrantsFile;
+use serde::Serialize;
+use serde_json::Value;
+use url::Url;
+
+/// Everything a backend needs to start one run (§8.3).
+///
+/// `grants` holds secrets, so this type's `Debug` output redacts it.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct LaunchSpec {
+    /// The run context the agent receives.
+    pub run: RunContext,
+    /// The revision image, addressed by digest.
+    pub image: String,
+    /// CPU, memory, and workspace size for the agent container.
+    pub resources: Resources,
+    /// Non-secret environment for the agent container (§13.3).
+    pub env: BTreeMap<String, String>,
+    /// The grants file written into the per-run Secret.
+    pub grants: GrantsFile,
+    /// The resolved config bundle written to `/run/config/bundle.json`.
+    pub config_bundle: Value,
+    /// When the run must be finished by; the pod deadline is this plus 300 s.
+    pub deadline: DateTime<Utc>,
+    /// Image of the `daimyo-sidecar` native sidecar.
+    pub sidecar_image: String,
+    /// The `<org>-runs` namespace the run lands in.
+    pub namespace: String,
+}
+
+impl std::fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("run", &self.run)
+            .field("image", &self.image)
+            .field("resources", &self.resources)
+            .field("env", &self.env)
+            .field("grants", &"***")
+            .field("config_bundle", &self.config_bundle)
+            .field("deadline", &self.deadline)
+            .field("sidecar_image", &self.sidecar_image)
+            .field("namespace", &self.namespace)
+            .finish()
+    }
+}
+
+/// How [`crate::KataPodBackend`] places run pods.
+#[derive(Clone, Debug)]
+pub struct KataConfig {
+    /// `runtimeClassName` for run pods.
+    pub runtime_class: String,
+    /// Default image of the `daimyo-sidecar` native sidecar.
+    pub sidecar_image: String,
+    /// `imagePullPolicy` applied to the sidecar and the agent.
+    pub image_pull_policy: String,
+    /// Port the agent serves `/readyz` and A2A on.
+    pub agent_port: u16,
+}
+
+impl Default for KataConfig {
+    fn default() -> Self {
+        Self {
+            runtime_class: "kata".to_owned(),
+            sidecar_image: String::new(),
+            image_pull_policy: "IfNotPresent".to_owned(),
+            agent_port: daimyo_types::contract::ports::AGENT,
+        }
+    }
+}
+
+impl KataConfig {
+    /// A config with the given sidecar image and the spec defaults.
+    pub fn new(sidecar_image: impl Into<String>) -> Self {
+        Self {
+            sidecar_image: sidecar_image.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The base URL the engine dials for an agent at `ip`.
+pub(crate) fn agent_url(ip: &str, port: u16) -> Result<Url, String> {
+    Url::parse(&format!("http://{ip}:{port}")).map_err(|error| error.to_string())
+}

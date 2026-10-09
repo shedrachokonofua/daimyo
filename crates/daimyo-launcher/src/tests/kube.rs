@@ -1,0 +1,328 @@
+//! `KataPodBackend` against a `tower-test` mock of the kube API.
+//!
+//! `tower_test::mock::pair` starts ready for as many requests as `allow`
+//! grants, and the kube client only makes progress while something answers
+//! those requests, so a spawned task serves them from a script.
+
+use std::time::Duration;
+
+use http::{Request, Response, StatusCode};
+use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
+use kube::client::Body;
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+
+use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
+use crate::{Backend, Handle, KataConfig, KataPodBackend, LaunchError};
+
+use super::{RUN, config, spec};
+
+/// What the scripted apiserver does with one request.
+enum Step {
+    /// Echo the request body back, as a create does.
+    EchoCreated,
+    /// Respond with these bytes.
+    Body(StatusCode, String),
+}
+
+/// A kube client whose requests are answered by `steps`, in order.
+fn scripted(steps: Vec<Step>) -> Client {
+    recording(steps).0
+}
+
+/// A kube client plus every request it made, answered by `steps`.
+///
+/// Calls past the script get a 404, so a test can see them instead of hanging.
+fn recording(steps: Vec<Step>) -> (Client, mpsc::UnboundedReceiver<String>) {
+    let (service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+    handle.allow(1024);
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut steps = steps.into_iter();
+        while let Some((request, send)) = handle.next_request().await {
+            let _ = tx.send(format!("{} {}", request.method(), request.uri()));
+            let (status, bytes) = match steps.next() {
+                Some(Step::EchoCreated) => {
+                    let kind = kind_of(&request);
+                    let body = request.into_body().collect_bytes().await.unwrap();
+                    (StatusCode::CREATED, with_type_meta(kind, &body))
+                }
+                Some(Step::Body(status, body)) => (status, body.into_bytes()),
+                None => (StatusCode::NOT_FOUND, status_body("NotFound", 404)),
+            };
+            send.send_response(
+                Response::builder()
+                    .status(status)
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            );
+        }
+    });
+    (Client::new(service, "default"), rx)
+}
+
+fn status(reason: &str, code: u16) -> String {
+    status_body(reason, code)
+        .into_iter()
+        .map(char::from)
+        .collect()
+}
+
+fn status_body(reason: &str, code: u16) -> Vec<u8> {
+    serde_json::to_vec(&json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": reason, "code": code})).unwrap()
+}
+
+fn not_found() -> Step {
+    Step::Body(StatusCode::NOT_FOUND, status("NotFound", 404))
+}
+
+fn conflict() -> Step {
+    Step::Body(StatusCode::CONFLICT, status("AlreadyExists", 409))
+}
+
+/// The apiserver stamps `apiVersion` and `kind` on what it stores; the client
+/// refuses a pod that comes back without them.
+fn kind_of(request: &Request<Body>) -> &'static str {
+    match request.uri().path().trim_end_matches('/') {
+        path if path.ends_with("/secrets") => "Secret",
+        path if path.ends_with("/configmaps") => "ConfigMap",
+        _ => "Pod",
+    }
+}
+
+fn with_type_meta(kind: &str, body: &[u8]) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.entry("apiVersion").or_insert_with(|| json!("v1"));
+    object.entry("kind").or_insert_with(|| json!(kind));
+    serde_json::to_vec(&value).unwrap()
+}
+
+/// The three creates a start performs, each echoed back.
+fn creates() -> Vec<Step> {
+    vec![Step::EchoCreated, Step::EchoCreated, Step::EchoCreated]
+}
+
+/// A created pod the apiserver has not scheduled yet.
+fn pending_pod() -> Pod {
+    let mut pod = manifest::run_objects(&spec(), &config()).pod;
+    pod.status = Some(k8s_openapi::api::core::v1::PodStatus {
+        phase: Some("Pending".to_owned()),
+        ..Default::default()
+    });
+    pod
+}
+
+/// A pod whose sidecar is ready and whose agent is running at 10.0.0.8.
+fn ready_pod() -> Pod {
+    let mut pod = manifest::run_objects(&spec(), &config()).pod;
+    pod.status = Some(k8s_openapi::api::core::v1::PodStatus {
+        phase: Some("Running".to_owned()),
+        pod_ip: Some("10.0.0.8".to_owned()),
+        init_container_statuses: Some(vec![container_status(SIDECAR_CONTAINER, true)]),
+        container_statuses: Some(vec![container_status(AGENT_CONTAINER, true)]),
+        ..Default::default()
+    });
+    pod
+}
+
+fn container_status(name: &str, ready: bool) -> k8s_openapi::api::core::v1::ContainerStatus {
+    k8s_openapi::api::core::v1::ContainerStatus {
+        name: name.to_owned(),
+        ready,
+        restart_count: 0,
+        image: String::new(),
+        image_id: String::new(),
+        container_id: None,
+        state: Some(k8s_openapi::api::core::v1::ContainerState {
+            running: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+async fn paths(rx: &mut mpsc::UnboundedReceiver<String>, n: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let path = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the backend called the api")
+            .unwrap();
+        out.push(path);
+    }
+    out
+}
+
+#[tokio::test]
+async fn start_creates_the_secret_the_config_map_and_the_pod_then_polls() {
+    let mut steps = creates();
+    // One poll comes back without a status, so the pod never looks ready and
+    // the next poll finds nothing.
+    steps.push(Step::Body(
+        StatusCode::OK,
+        serde_json::to_string(&pending_pod()).unwrap(),
+    ));
+    let (client, mut seen) = recording(steps);
+    let backend = KataPodBackend::new(client, config())
+        .with_start_timeout(std::time::Duration::from_millis(1500));
+    let spec = spec();
+
+    let error = backend.start(&spec).await.unwrap_err();
+    assert!(matches!(error, LaunchError::Start { .. }), "{error}");
+
+    let seen = paths(&mut seen, 4).await;
+    assert!(
+        seen[0].starts_with("POST") && seen[0].contains("/namespaces/seven30-runs/secrets"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].starts_with("POST") && seen[1].contains("/configmaps"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].starts_with("POST") && seen[2].contains("/pods?"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[3].starts_with("GET") && seen[3].contains(&format!("/pods/run-{RUN}")),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_ready_pod_is_located_by_its_ip() {
+    // The probe dials the pod IP directly, so the pod reports this test's own
+    // /readyz listener as its address.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    let pending = serde_json::to_string(&pending_pod()).unwrap();
+    let mut pod = ready_pod();
+    pod.status.as_mut().unwrap().pod_ip = Some("127.0.0.1".to_owned());
+    let ready = serde_json::to_string(&pod).unwrap();
+    let mut steps = creates();
+    // Pending, then running with an IP the probe can reach, then the locate.
+    steps.push(Step::Body(StatusCode::OK, pending));
+    steps.push(Step::Body(StatusCode::OK, ready.clone()));
+    steps.push(Step::Body(StatusCode::OK, ready));
+    let backend = KataPodBackend::new(
+        scripted(steps),
+        KataConfig {
+            agent_port: port,
+            ..KataConfig::new("sidecar")
+        },
+    );
+    let spec = spec();
+
+    let (handle, url) = backend.start(&spec).await.unwrap();
+    assert_eq!(url.port(), Some(port));
+    assert!(url.as_str().starts_with("http://127.0.0.1:"));
+    assert_eq!(
+        backend.locate(&handle).await.unwrap().unwrap().port(),
+        Some(port)
+    );
+}
+
+#[tokio::test]
+async fn creates_are_idempotent_when_the_objects_already_exist() {
+    let objects = manifest::run_objects(&spec(), &config());
+    let steps = vec![
+        conflict(),
+        Step::Body(
+            StatusCode::OK,
+            serde_json::to_string(&objects.secret).unwrap(),
+        ),
+        conflict(),
+        Step::Body(
+            StatusCode::OK,
+            serde_json::to_string(&objects.config_map).unwrap(),
+        ),
+        conflict(),
+        Step::Body(StatusCode::OK, serde_json::to_string(&objects.pod).unwrap()),
+        Step::Body(
+            StatusCode::OK,
+            serde_json::to_string(&pending_pod()).unwrap(),
+        ),
+    ];
+    let (client, mut seen) = recording(steps);
+    let backend = KataPodBackend::new(client, config())
+        .with_start_timeout(std::time::Duration::from_millis(1500));
+    let spec = spec();
+
+    let error = backend.start(&spec).await.unwrap_err();
+    assert!(matches!(error, LaunchError::Start { .. }), "{error}");
+    let seen = paths(&mut seen, 7).await;
+    assert_eq!(
+        seen.iter().filter(|path| path.starts_with("POST")).count(),
+        3,
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.iter().filter(|path| path.starts_with("GET")).count(),
+        4,
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_pod_locates_as_gone() {
+    let backend = KataPodBackend::new(scripted(vec![not_found()]), config());
+    let handle = handle();
+    assert_eq!(backend.locate(&handle).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn finish_deletes_the_pod_the_secret_and_the_config_map() {
+    let (client, mut seen) = recording(vec![
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    backend.finish(&handle()).await.unwrap();
+    let seen = paths(&mut seen, 3).await;
+    assert!(
+        seen[0].starts_with("DELETE") && seen[0].contains("/pods/"),
+        "{seen:?}"
+    );
+    assert!(seen[1].contains("/secrets/"), "{seen:?}");
+    assert!(seen[2].contains("/configmaps/"), "{seen:?}");
+}
+
+#[tokio::test]
+async fn finish_is_idempotent_when_everything_is_already_gone() {
+    let backend = KataPodBackend::new(
+        scripted(vec![not_found(), not_found(), not_found()]),
+        config(),
+    );
+    backend.finish(&handle()).await.unwrap();
+    // A second finish deletes the same three objects again.
+    let backend = KataPodBackend::new(
+        scripted(vec![not_found(), not_found(), not_found()]),
+        config(),
+    );
+    backend.finish(&handle()).await.unwrap();
+}
+
+fn handle() -> Handle {
+    Handle(json!({
+        "namespace": "seven30-runs",
+        "pod": format!("run-{RUN}"),
+        "secret": format!("run-{RUN}-grants"),
+        "config_map": format!("run-{RUN}-config"),
+        "agent_port": 8080,
+        "deadline": "2026-10-06T21:15:00Z",
+    }))
+}

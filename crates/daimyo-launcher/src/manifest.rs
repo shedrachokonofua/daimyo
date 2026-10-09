@@ -1,0 +1,344 @@
+//! The Kubernetes objects one run is made of (§8.3).
+
+use std::collections::BTreeMap;
+
+use k8s_openapi::ByteString;
+use k8s_openapi::api::core::v1::{
+    Capabilities, ConfigMap, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
+    HTTPGetAction, KeyToPath, Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements,
+    SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume, VolumeMount,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
+use crate::spec::{KataConfig, LaunchSpec};
+
+/// Label carrying the org name.
+pub const LABEL_ORG: &str = "daimyo.shdr.ch/org";
+/// Label carrying the project name.
+pub const LABEL_PROJECT: &str = "daimyo.shdr.ch/project";
+/// Label carrying the agent name.
+pub const LABEL_AGENT: &str = "daimyo.shdr.ch/agent";
+/// Label carrying the run id.
+pub const LABEL_RUN: &str = "daimyo.shdr.ch/run";
+
+/// Name of the native sidecar container.
+pub const SIDECAR_CONTAINER: &str = "daimyo-sidecar";
+/// Name of the agent container.
+pub const AGENT_CONTAINER: &str = "agent";
+
+/// Volume and mount of the grants Secret (sidecar only).
+const GRANTS_VOLUME: &str = "grants";
+/// Where the sidecar reads `/grants/grants.json`.
+const GRANTS_MOUNT: &str = "/grants";
+/// Key of the grants file inside the Secret.
+pub(crate) const GRANTS_KEY: &str = "grants.json";
+
+/// Volume and mount of the config bundle (agent only).
+const CONFIG_VOLUME: &str = "config";
+/// Directory holding the agent's `/run/config/bundle.json`.
+const CONFIG_MOUNT: &str = "/run/config";
+/// Key of the bundle inside the ConfigMap.
+pub(crate) const CONFIG_KEY: &str = "bundle.json";
+
+/// The agent's scratch volume.
+const WORKSPACE_VOLUME: &str = "workspace";
+/// Where the agent sees its scratch volume.
+const WORKSPACE_MOUNT: &str = "/workspace";
+
+/// Grace added to the run deadline for `activeDeadlineSeconds` (§8.3).
+const DEADLINE_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(300);
+
+/// uid/gid the containers run as; outside the root range.
+const RUN_AS: i64 = 65534;
+
+/// The three objects a run creates, named `run-<id>`, `run-<id>-grants`,
+/// `run-<id>-config`.
+pub(crate) struct RunObjects {
+    /// The grants Secret.
+    pub secret: Secret,
+    /// The config bundle ConfigMap.
+    pub config_map: ConfigMap,
+    /// The run pod.
+    pub pod: Pod,
+}
+
+/// Builds the Secret, ConfigMap, and Pod for one run (§8.3).
+pub(crate) fn run_objects(spec: &LaunchSpec, cfg: &KataConfig) -> RunObjects {
+    let name = format!("run-{}", spec.run.id);
+    let labels = labels(spec);
+    let meta = |suffix: &str| ObjectMeta {
+        name: Some(format!("{name}{suffix}")),
+        namespace: Some(spec.namespace.clone()),
+        labels: Some(labels.clone()),
+        ..ObjectMeta::default()
+    };
+    RunObjects {
+        secret: secret(&meta("-grants"), spec),
+        config_map: config_map(&meta("-config"), spec),
+        pod: pod(&meta(""), spec, cfg),
+    }
+}
+
+fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (LABEL_ORG.to_owned(), spec.run.org.to_string()),
+        (LABEL_PROJECT.to_owned(), spec.run.project.to_string()),
+        (LABEL_AGENT.to_owned(), spec.run.agent.to_string()),
+        (LABEL_RUN.to_owned(), spec.run.id.to_string()),
+    ])
+}
+
+fn secret(meta: &ObjectMeta, spec: &LaunchSpec) -> Secret {
+    // `data` is base64 on the wire; the apiserver stores exactly these bytes.
+    let grants = serde_json::to_vec(&spec.grants).expect("grants serialize");
+    Secret {
+        metadata: meta.clone(),
+        type_: Some("Opaque".to_owned()),
+        data: Some(BTreeMap::from([(
+            GRANTS_KEY.to_owned(),
+            ByteString(grants),
+        )])),
+        ..Secret::default()
+    }
+}
+
+fn config_map(meta: &ObjectMeta, spec: &LaunchSpec) -> ConfigMap {
+    ConfigMap {
+        metadata: meta.clone(),
+        data: Some(BTreeMap::from([(
+            CONFIG_KEY.to_owned(),
+            spec.config_bundle.to_string(),
+        )])),
+        ..ConfigMap::default()
+    }
+}
+
+fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
+    let sidecar_image = if spec.sidecar_image.is_empty() {
+        cfg.sidecar_image.clone()
+    } else {
+        spec.sidecar_image.clone()
+    };
+    Pod {
+        metadata: meta.clone(),
+        spec: Some(PodSpec {
+            runtime_class_name: Some(cfg.runtime_class.clone()),
+            restart_policy: Some("Never".to_owned()),
+            automount_service_account_token: Some(false),
+            active_deadline_seconds: Some(active_deadline(spec)),
+            // No service account at all: the sandbox tier forbids standing credentials.
+            service_account_name: Some("".to_owned()),
+            security_context: Some(pod_security_context()),
+            init_containers: Some(vec![sidecar(cfg, &sidecar_image)]),
+            containers: vec![agent(spec, cfg)],
+            volumes: Some(vec![
+                grants_volume(spec),
+                config_volume(spec),
+                workspace_volume(spec),
+            ]),
+            ..PodSpec::default()
+        }),
+        ..Pod::default()
+    }
+}
+
+/// Seconds from now until the deadline, plus the 300 s grace, at least 1.
+fn active_deadline(spec: &LaunchSpec) -> i64 {
+    let until = spec.deadline + DEADLINE_GRACE - chrono::Utc::now();
+    until.num_seconds().max(1)
+}
+
+fn pod_security_context() -> PodSecurityContext {
+    PodSecurityContext {
+        run_as_non_root: Some(true),
+        run_as_user: Some(RUN_AS),
+        run_as_group: Some(RUN_AS),
+        fs_group: Some(RUN_AS),
+        seccomp_profile: Some(runtime_default()),
+        ..PodSecurityContext::default()
+    }
+}
+
+fn sidecar(cfg: &KataConfig, image: &str) -> Container {
+    Container {
+        name: SIDECAR_CONTAINER.to_owned(),
+        image: Some(image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        // Native sidecar: an init container that stays up for the pod's life (§22).
+        restart_policy: Some("Always".to_owned()),
+        ports: Some(vec![container_port(
+            daimyo_types::contract::ports::READINESS,
+        )]),
+        readiness_probe: Some(http_probe(
+            "/readyz",
+            daimyo_types::contract::ports::READINESS,
+        )),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(vec![VolumeMount {
+            name: GRANTS_VOLUME.to_owned(),
+            mount_path: GRANTS_MOUNT.to_owned(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        }]),
+        resources: Some(small_resources()),
+        ..Container::default()
+    }
+}
+
+fn agent(spec: &LaunchSpec, cfg: &KataConfig) -> Container {
+    let env = spec
+        .env
+        .iter()
+        .map(|(name, value)| EnvVar {
+            name: name.clone(),
+            value: Some(value.clone()),
+            // Literal values only: a `valueFrom` could smuggle the grants Secret in.
+            value_from: None,
+        })
+        .collect();
+    Container {
+        name: AGENT_CONTAINER.to_owned(),
+        image: Some(spec.image.clone()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        env: Some(env),
+        ports: Some(vec![container_port(cfg.agent_port)]),
+        readiness_probe: Some(http_probe("/readyz", cfg.agent_port)),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: CONFIG_VOLUME.to_owned(),
+                mount_path: CONFIG_MOUNT.to_owned(),
+                read_only: Some(true),
+                ..VolumeMount::default()
+            },
+            VolumeMount {
+                name: WORKSPACE_VOLUME.to_owned(),
+                mount_path: WORKSPACE_MOUNT.to_owned(),
+                ..VolumeMount::default()
+            },
+        ]),
+        resources: Some(ResourceRequirements {
+            requests: Some(quantities(&spec.resources.cpu, &spec.resources.memory)),
+            limits: Some(quantities(&spec.resources.cpu, &spec.resources.memory)),
+            ..ResourceRequirements::default()
+        }),
+        ..Container::default()
+    }
+}
+
+fn container_port(port: u16) -> k8s_openapi::api::core::v1::ContainerPort {
+    k8s_openapi::api::core::v1::ContainerPort {
+        container_port: i32::from(port),
+        protocol: Some("TCP".to_owned()),
+        ..Default::default()
+    }
+}
+
+fn http_probe(path: &str, port: u16) -> Probe {
+    Probe {
+        http_get: Some(HTTPGetAction {
+            path: Some(path.to_owned()),
+            port: IntOrString::Int(i32::from(port)),
+            scheme: Some("HTTP".to_owned()),
+            ..HTTPGetAction::default()
+        }),
+        period_seconds: Some(2),
+        timeout_seconds: Some(1),
+        failure_threshold: Some(3),
+        ..Probe::default()
+    }
+}
+
+/// The restricted profile: no root, no privilege escalation, no capabilities,
+/// read-only root filesystem.
+fn restricted_security_context() -> SecurityContext {
+    SecurityContext {
+        allow_privilege_escalation: Some(false),
+        privileged: Some(false),
+        read_only_root_filesystem: Some(true),
+        run_as_non_root: Some(true),
+        run_as_user: Some(RUN_AS),
+        run_as_group: Some(RUN_AS),
+        capabilities: Some(Capabilities {
+            drop: Some(vec!["ALL".to_owned()]),
+            ..Capabilities::default()
+        }),
+        seccomp_profile: Some(runtime_default()),
+        ..SecurityContext::default()
+    }
+}
+
+fn runtime_default() -> SeccompProfile {
+    SeccompProfile {
+        type_: "RuntimeDefault".to_owned(),
+        ..SeccompProfile::default()
+    }
+}
+
+fn small_resources() -> ResourceRequirements {
+    let cpu = Quantity("50m".to_owned());
+    let memory = Quantity("64Mi".to_owned());
+    ResourceRequirements {
+        requests: Some(BTreeMap::from([
+            ("cpu".to_owned(), cpu.clone()),
+            ("memory".to_owned(), memory.clone()),
+        ])),
+        limits: Some(BTreeMap::from([
+            ("cpu".to_owned(), cpu),
+            ("memory".to_owned(), memory),
+        ])),
+        ..ResourceRequirements::default()
+    }
+}
+
+fn quantities(cpu: &str, memory: &str) -> BTreeMap<String, Quantity> {
+    BTreeMap::from([
+        ("cpu".to_owned(), Quantity(cpu.to_owned())),
+        ("memory".to_owned(), Quantity(memory.to_owned())),
+    ])
+}
+
+fn grants_volume(spec: &LaunchSpec) -> Volume {
+    Volume {
+        name: GRANTS_VOLUME.to_owned(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(format!("run-{}-grants", spec.run.id)),
+            items: Some(vec![KeyToPath {
+                key: GRANTS_KEY.to_owned(),
+                path: GRANTS_KEY.to_owned(),
+                ..KeyToPath::default()
+            }]),
+            ..SecretVolumeSource::default()
+        }),
+        ..Volume::default()
+    }
+}
+
+fn config_volume(spec: &LaunchSpec) -> Volume {
+    Volume {
+        name: CONFIG_VOLUME.to_owned(),
+        config_map: Some(ConfigMapVolumeSource {
+            name: format!("run-{}-config", spec.run.id),
+            items: Some(vec![KeyToPath {
+                key: CONFIG_KEY.to_owned(),
+                path: CONFIG_KEY.to_owned(),
+                ..KeyToPath::default()
+            }]),
+            ..ConfigMapVolumeSource::default()
+        }),
+        ..Volume::default()
+    }
+}
+
+fn workspace_volume(spec: &LaunchSpec) -> Volume {
+    Volume {
+        name: WORKSPACE_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity(spec.resources.workspace.clone())),
+            ..EmptyDirVolumeSource::default()
+        }),
+        ..Volume::default()
+    }
+}
