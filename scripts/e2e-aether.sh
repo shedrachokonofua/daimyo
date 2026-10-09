@@ -120,9 +120,14 @@ for r in json.load(sys.stdin):
   if [ -z "$out" ]; then
     # Image jobs are path-filtered: a pipeline only tags images it rebuilt.
     # Fall back to this repo's newest non-main tag and say so.
-    out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+    # The tag LIST has no digest field: pick the newest tag name, then GET it.
+    local latest
+    latest=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
       "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags?per_page=100" 2>/dev/null \
-      | python3 -c "import json,sys; ts=[t for t in json.load(sys.stdin) if t['name'] != 'main']; print(ts[0]['digest'] if ts else '')")
+      | python3 -c "import json,sys; ts=[t['name'] for t in json.load(sys.stdin) if t['name'] != 'main']; print(ts[0] if ts else '')")
+    [ -n "$latest" ] && out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+      "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags/${latest}" 2>/dev/null \
+      | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
     log "WARN: $repo has no tag $tag; using its newest tag instead"
   fi
   [ -n "$out" ] || { echo "no digest for $repo" >&2; return 1; }
