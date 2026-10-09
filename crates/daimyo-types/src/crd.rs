@@ -385,15 +385,22 @@ impl schemars::JsonSchema for SchemaRef {
         std::borrow::Cow::Borrowed("SchemaRef")
     }
 
-    /// Structural-schema-safe shape: either a `{$ref}` object or any JSON
-    /// object. The derived `anyOf` placed
-    /// `x-kubernetes-preserve-unknown-fields` on the variant itself, which
-    /// the apiserver forbids; the permissive variant is just `type: object`
-    /// (inline schemas are validated by the controller, not the apiserver).
+    /// Structural-schema-safe shape: an object with an optional `$ref`
+    /// string plus arbitrary inline-schema members. The derived `anyOf`
+    /// placed `x-kubernetes-preserve-unknown-fields` on the variant itself,
+    /// which the apiserver forbids, and `type: object` alone prunes unknown
+    /// members; the controller owns inline-schema validation (P3, §6.2).
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "object",
             "description": "A JSON Schema reference: `{\"$ref\": \"configmap://<name>/<key>\"}` or an inline schema object.",
+            "properties": {
+                "$ref": {
+                    "type": "string",
+                    "description": "The reference string.",
+                },
+            },
+            "x-kubernetes-preserve-unknown-fields": true,
         })
     }
 }

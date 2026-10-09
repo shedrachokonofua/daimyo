@@ -1,9 +1,10 @@
 # Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
 # (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) via
 # `CustomResourceExt::crd` — the same call the `daimyo-server crds` subcommand
-# (bins/daimyo-server/src/wiring.rs: `crds_yaml`) makes. Re-running
-# `cargo run -p daimyo-server -- crds` must reproduce these files. Do not edit
-# by hand. Installed by Helm 3 (crds/ directory, not templated).
+# (bins/daimyo-server/src/wiring.rs: `crds_yaml`) makes, also available as
+# `cargo run -p daimyo-types --example crds`. Re-running either must reproduce
+# these files. Do not edit by hand. Installed by Helm 3 (crds/ directory, not
+# templated).
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
