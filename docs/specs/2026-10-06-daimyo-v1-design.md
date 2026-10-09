@@ -377,6 +377,7 @@ The engine relays each A2A event into `run_events` and the outbox. On the termin
 | `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = run deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, run}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
 | `git` | The org's GitLab bot token from OpenBao `orgs/<org>/gitlab` | Reverse proxy `http://localhost:15002/` → GitLab over HTTPS, adding the token; **only paths under the granted repository** (`/<repo>.git/…`) are forwarded; `access: read` additionally rejects `git-receive-pack` |
 | `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
+| `mcp` | Per server: a secret from OpenBao (`secret: {path, key}` + header), or a run token with the server as `aud` (`auth: runToken`) for MCP servers that trust Daimyo's org issuer (§7.2) | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url`, adding the credential and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
 | Daimyo API (implicit) | The run token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <run token>` |
 
 Example `http` grant (Siege filing issues):
@@ -572,22 +573,11 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 
 - **SSH/SCP**: `daimyoctl machine ssh <name>` and `scp` via `ProxyCommand daimyoctl machine tunnel <name> 22`. The tunnel is a WebSocket on the Daimyo API that authenticates the caller (Cedar `machine::connect`) and forwards bytes to the pod's sshd through the Kubernetes port-forward API. The owner's SSH public keys are injected at create time and on `machine keys add`.
 - **Port URLs**: `machine expose <name> <port> [--public]` serves `https://<name>-<port>.m.daimyo.home.shdr.ch` through one wildcard route to the Daimyo API, which reverse-proxies (HTTP + WebSocket) to the pod. Private by default (OIDC session cookie or bearer token with `machine::connect`); `--public` needs an org policy permit.
-- **Desktop and browser**: provided by Deskplane through a grant (§11b.3), for runs, sessions, and machines alike.
-- **Agents inside, steered from outside**: `machine prompt <name> --agent claude-code|codex|omp "<task>"` runs the harness inside the machine through the TypeScript SDK adapters (§13.7) as a Daimyo run whose backend is the machine (no new pod); events, cancellation, and sessions (§11a) work unchanged. Model access goes through the machine's sidecar model grant; no key ever enters the VM.
+- **Desktop, browser, and other tools**: through `mcp` grants (§9.1). Any MCP server works; e.g. Deskplane's MCP server (`deskplane-mcp`) gives agents desktops, CDP browsers, and web tools without Daimyo building any of that.
 
-### 11b.3 Deskplane: the agents' desktop and browser
+### 11b.3 Interfaces, authorization, limits
 
-Deskplane is how an agent gets a desktop or a browser; Daimyo builds no desktop or browser runtime of its own. A new grant kind `deskplane` (§9) gives a run, session, or machine scoped access to the Deskplane API through its sidecar (`DAIMYO_DESKPLANE_URL` = `http://127.0.0.1:15005`), with a short-lived Deskplane token minted per run (Deskplane trusts Daimyo's per-org OIDC issuer, §7.2, so the run token's `sub` is the Deskplane owner). Through it the agent can:
-
-- start, use, and stop Deskplane sessions from the catalog (`chrome`, `chrome-cdp`, `headless-chromium`, full desktops) and drive them over CDP (`/api/sessions/{name}/cdp`) or screenshots;
-- call Deskplane's web engine (`/api/web/*`: scrape, crawl, map, search, extract, interact) and its MCP tools;
-- hand a live view (`/s/{session}`) to a person, e.g. in a human task (§11.4) for login or CAPTCHA help.
-
-Sessions an agent starts are owned by the run's principal and stopped when the run, session, or machine ends (the sweeper also stops them). The grant declares limits: allowed catalog images, max concurrent Deskplane sessions, and whether web-engine jobs are allowed.
-
-### 11b.4 Interfaces, authorization, limits
-
-REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-runs`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, egress from `<org>-runs` sidecars to Deskplane, and Deskplane trusting Daimyo's org issuers.
+REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-runs`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, and `<org>-runs` egress to each MCP server an org grants.
 
 ## 12. Triggers and events
 
@@ -670,6 +660,7 @@ No variable contains a secret.
 | `DAIMYO_GIT_BASE_URL` | `http://127.0.0.1:15002` |
 | `DAIMYO_API_URL` | `http://127.0.0.1:15003` |
 | `DAIMYO_HTTP_<GRANT>_URL` | `http://127.0.0.1:15004/<grant>` per `http` grant |
+| `DAIMYO_MCP_SERVERS` | JSON `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]` for `mcp` grants (absent when none) |
 | `DAIMYO_WORKSPACE` | `/workspace` |
 | `DAIMYO_CONFIG` | `/run/config/bundle.json` |
 | `TRACEPARENT` | W3C trace context of the run's root span |
@@ -914,7 +905,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
-| **M7 — Machines and Deskplane** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; `deskplane` grant giving agents Deskplane desktops, browsers (CDP), and web tools | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with a `deskplane` grant opens a `chrome-cdp` session, navigates a page over CDP, scrapes it through the web engine, and the session is stopped when the run ends |
+| **M7 — Machines and MCP grants** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; generic `mcp` grants (§9.1) with tool allowlists, wired into the SDKs and the TS adapters (Claude Code/Codex receive the granted servers as their MCP config) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with an `mcp` grant for Deskplane's MCP server opens a browser session and scrapes a page through it, and a tool outside the grant's allowlist is refused |
 
 **v1 is done** when M1–M7 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
 
