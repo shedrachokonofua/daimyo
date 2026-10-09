@@ -69,6 +69,13 @@ spec:
             requests:
               cpu: 100m
               memory: 256Mi
+      volumes:
+        - name: initdb
+          configMap:
+            name: {{ include "daimyo.fullname" . }}-dev-postgres-initdb
+        - name: data
+          emptyDir:
+            sizeLimit: {{ .Values.devPostgres.storageSize | quote }}
 ---
 # deploy/dev/initdb.sql: the RLS roles, with the dev password baked in.
 # Dev-only: kind clusters are throwaway, and values-dev.yaml documents that

@@ -238,8 +238,8 @@ log "rendering chart (release $RELEASE)"
   --set config.nats.default.url="nats://${NATS_SVC}:4222" \
   > "$WORK/chart.yaml"
 
-log "applying chart"
-"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml" >/dev/null
+log "applying chart (objects carry their own namespaces: chart release ns + per-org runs ns)"
+"${KUBECTL[@]}" apply -f "$WORK/chart.yaml" >/dev/null
 log "waiting for postgres + nats + server"
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-daimyo-dev-postgres" --timeout=300s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-nats" --timeout=300s >/dev/null
