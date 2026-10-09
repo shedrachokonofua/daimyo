@@ -6,9 +6,11 @@
 
 use std::sync::Arc;
 
+use base64::Engine;
 use daimyo_api::{ApiState, BaselineAuthz, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
-use daimyo_engine::{Engine, EngineConfig, EngineDeps};
+use daimyo_engine::Engine as EngineLoop;
+use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
 use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
 use daimyo_launcher::FakeBackend;
@@ -117,7 +119,6 @@ impl TestIssuer {
 
     /// Mints a token for `user`.
     fn token(&self, user: &str) -> String {
-        use base64::Engine;
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": "test"})).unwrap(),
         );
@@ -162,7 +163,6 @@ async fn discovery(
 async fn jwks(
     axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
 ) -> axum::Json<Value> {
-    use base64::Engine;
     let point = state.key.verifying_key().to_sec1_point(false);
     axum::Json(json!({
         "keys": [{
@@ -267,7 +267,7 @@ impl Fixture {
             axum::serve(listener, app).await.expect("the api serves");
         });
         let shutdown = CancellationToken::new();
-        tokio::spawn(Engine::new(deps).run(shutdown));
+        tokio::spawn(EngineLoop::new(deps).run(shutdown));
         Self { base, issuer }
     }
 
@@ -405,7 +405,7 @@ async fn mcp_client(
         http::HeaderValue::from_static(ORG),
     );
     let config = StreamableHttpClientTransportConfig::with_uri(fixture.mcp())
-        .auth_header(format!("Bearer {token}"))
+        .auth_header(token.to_owned())
         .custom_headers(headers);
     let transport = StreamableHttpClientTransport::from_config(config);
     rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
@@ -441,12 +441,16 @@ async fn tools_list_matches_the_spec_list_exactly() {
     let token = fixture.token("alice");
     let client = mcp_client(&fixture, &token).await;
     let tools = client.list_tools(None).await.expect("tools list");
-    let names: Vec<_> = tools
+    // The router serves tools alphabetically; the assertion is set equality.
+    let mut names: Vec<_> = tools
         .tools
         .iter()
         .map(|tool| tool.name.to_string())
         .collect();
-    assert_eq!(names, EXPECTED_TOOLS);
+    names.sort();
+    let mut expected: Vec<_> = EXPECTED_TOOLS.iter().map(|name| name.to_string()).collect();
+    expected.sort();
+    assert_eq!(names, expected);
     client.cancel().await.expect("the client closes");
 }
 

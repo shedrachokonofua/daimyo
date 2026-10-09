@@ -33,7 +33,7 @@ use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::{ToolCallContext, parse_json_object};
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Tool};
 use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager as McpSessions;
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
@@ -74,7 +74,7 @@ pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: S
         return unauthorized(&state);
     };
     let service = DaimyoMcp::with_principal(state.clone(), principal);
-    let session_manager = Arc::new(LocalSessionManager::default());
+    let session_manager = state.mcp_sessions().clone();
     let mut http_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
         move || Ok(service.clone()),
         session_manager,
@@ -94,7 +94,7 @@ pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: S
 async fn service_call(
     service: &mut rmcp::transport::streamable_http_server::StreamableHttpService<
         DaimyoMcp,
-        LocalSessionManager,
+        McpSessions,
     >,
     request: http::Request<axum::body::Body>,
 ) -> Result<

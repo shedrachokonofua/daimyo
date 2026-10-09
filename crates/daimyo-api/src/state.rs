@@ -50,6 +50,11 @@ pub struct ApiState {
     workflow: Option<Arc<daimyo_workflow::WorkflowAdmission>>,
     /// The human-task service M4 wires in (§11.4).
     humans: Option<Arc<daimyo_workflow::HumanTasks>>,
+    /// The MCP session manager, shared across requests (§14.3).
+    ///
+    /// Streamable HTTP sessions span many POSTs (initialize, then one per
+    /// tool call), so the manager must outlive any single request.
+    mcp_sessions: Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
 }
 
 /// One issuer's cached `jwks_uri`.
@@ -96,6 +101,10 @@ impl ApiState {
             discovery: Mutex::new(HashMap::new()),
             workflow: None,
             humans: None,
+            mcp_sessions: Arc::new(
+                rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(
+                ),
+            ),
         })
     }
 
@@ -128,6 +137,13 @@ impl ApiState {
         self.workflow = Some(workflow);
         self.humans = Some(humans);
         self
+    }
+
+    /// The shared MCP session manager (§14.3).
+    pub fn mcp_sessions(
+        &self,
+    ) -> &Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager> {
+        &self.mcp_sessions
     }
 
     /// The store behind the engine.

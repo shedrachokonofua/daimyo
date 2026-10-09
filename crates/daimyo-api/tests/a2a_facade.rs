@@ -12,18 +12,19 @@
 use std::sync::Arc;
 
 use axum::http::{StatusCode, header};
+use base64::Engine;
 use daimyo_a2a::A2aClient;
 use daimyo_api::{ApiState, BaselineAuthz, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
-use daimyo_engine::{Engine, EngineConfig, EngineDeps};
+use daimyo_engine::Engine as EngineLoop;
+use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
 use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
 use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::ids::{OrgName, ProjectName};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -255,7 +256,7 @@ impl Fixture {
         });
         // The engine supervises runs: without it the echo run never starts.
         let shutdown = CancellationToken::new();
-        tokio::spawn(Engine::new(deps).run(shutdown));
+        tokio::spawn(EngineLoop::new(deps).run(shutdown));
         Self { base, issuer }
     }
 
@@ -444,42 +445,59 @@ async fn the_card_lists_the_stable_operations_with_streaming() {
 async fn message_stream_drives_the_echo_run_to_a_result() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
-    let client = a2a_client(&fixture, &token);
-    let message = daimyo_types::contract::RunMessage {
-        operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
-        input: json!({"text": "hi"}),
-        run: run_context(),
-    };
-    // The facade creates the run from {operation, input}: use message/send
-    // semantics through raw RPC so the messageId is controlled.
     let http = reqwest::Client::new();
-    let response = rpc(
-        &http,
-        &fixture.facade(),
-        &token,
-        "message/stream",
-        json!({"message": {
-            "kind": "message", "role": "user",
-            "parts": [{"kind": "data", "data": {"operation": OPERATION, "input": {"text": "hi"}}}],
-            "messageId": "msg-stream-1",
-        }}),
-        "1",
-    )
-    .await;
+    // message/stream answers SSE, not a JSON envelope: read the stream and
+    // decode each frame's data as a JSON-RPC response.
+    let response = http
+        .post(fixture.facade())
+        .bearer_auth(&token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": "1", "method": "message/stream",
+            "params": {"message": {
+                "kind": "message", "role": "user",
+                "parts": [{"kind": "data", "data": {"operation": OPERATION, "input": {"text": "hi"}}}],
+                "messageId": "msg-stream-1",
+            }},
+        }))
+        .send()
+        .await
+        .expect("the facade answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.bytes().await.expect("the stream reads");
+    let text = String::from_utf8_lossy(&body);
+    let mut saw_task = false;
+    let mut saw_update = false;
+    let mut saw_final = false;
+    for frame in text.split("\n\n") {
+        let Some(data) = frame.strip_prefix("data: ") else {
+            continue;
+        };
+        let envelope: Value = serde_json::from_str(data.trim()).expect("a JSON-RPC frame");
+        let result = envelope.get("result").expect("a result frame");
+        match result.get("kind").and_then(Value::as_str) {
+            Some("task") => {
+                saw_task = true;
+                assert!(
+                    result.get("id").and_then(Value::as_str).is_some(),
+                    "{envelope}"
+                );
+            }
+            Some("status-update") => {
+                saw_update = true;
+                saw_final |= result
+                    .get("final")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            other => panic!("unexpected frame kind {other:?}: {envelope}"),
+        }
+    }
+    assert!(saw_task, "the stream opens with the task: {text}");
+    assert!(saw_update, "the stream replays status updates: {text}");
+    assert!(saw_final, "the stream ends with the final event: {text}");
     assert!(
-        response.get("result").is_some(),
-        "message/stream opens: {response}"
-    );
-    // Drive the run through the client stream instead: resubscribe to the run.
-    let _ = (client, message);
-    let task_id = response
-        .get("result")
-        .and_then(|result| result.get("taskId").or_else(|| result.get("id")))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    assert!(
-        task_id.is_some() || response.get("result").is_some(),
-        "{response}"
+        text.contains("echo"),
+        "the terminal status carries the result: {text}"
     );
 }
 
@@ -556,20 +574,23 @@ async fn tasks_get_and_cancel_map_to_the_run() {
     let token = fixture.token("alice");
     let http = reqwest::Client::new();
     // A slow run the cancel can catch: the echo agent sleeps on sleepMs.
-    let opened = rpc(
-        &http,
-        &fixture.facade(),
-        &token,
-        "message/stream",
-        json!({"message": {
-            "kind": "message", "role": "user",
-            "parts": [{"kind": "data", "data": {"operation": OPERATION, "input": {"text": "slow", "sleepMs": 30_000}}}],
-            "messageId": "msg-cancel-1",
-        }}),
-        "1",
-    )
-    .await;
-    assert!(opened.get("result").is_some(), "{opened}");
+    // message/stream answers SSE, so read one chunk and drop: the run keeps
+    // going on the engine while the stream is gone.
+    let opened = http
+        .post(fixture.facade())
+        .bearer_auth(&token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": "1", "method": "message/stream",
+            "params": {"message": {
+                "kind": "message", "role": "user",
+                "parts": [{"kind": "data", "data": {"operation": OPERATION, "input": {"text": "slow", "sleepMs": 30_000}}}],
+                "messageId": "msg-cancel-1",
+            }},
+        }))
+        .send()
+        .await
+        .expect("the facade answers");
+    assert_eq!(opened.status(), StatusCode::OK);
     // Find the run id through the REST list (task id = run id).
     let runs: Value = http
         .get(format!(
@@ -617,15 +638,36 @@ async fn tasks_get_and_cancel_map_to_the_run() {
     )
     .await;
     assert!(canceled.get("result").is_some(), "{canceled}");
-    assert_eq!(
-        canceled
+    // Cancel is asynchronous: the engine performs the A2A tasks/cancel and
+    // the transition after admission records the request. Poll tasks/get
+    // until the run reaches canceled.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let got = rpc(
+            &http,
+            &fixture.facade(),
+            &token,
+            "tasks/get",
+            json!({"id": run_id}),
+            "3-poll",
+        )
+        .await;
+        let state = got
             .get("result")
             .and_then(|task| task.get("status"))
             .and_then(|status| status.get("state"))
-            .and_then(Value::as_str),
-        Some("canceled"),
-        "{canceled}"
-    );
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        if state == "canceled" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run cancels within 60s, last state {state}: {got}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     // tasks/resubscribe replays the event stream as SSE.
     let resub = http
         .post(fixture.facade())
@@ -681,18 +723,4 @@ async fn a_message_without_operation_is_invalid_params() {
         Some(-32602),
         "{response}"
     );
-}
-
-/// Keeps the run context type referenced for readers of the fixture.
-fn run_context() -> daimyo_types::contract::RunContext {
-    daimyo_types::contract::RunContext {
-        id: RunId::generate(),
-        org: OrgName::new(ORG).unwrap(),
-        project: ProjectName::new(PROJECT).unwrap(),
-        agent: AgentName::new(AGENT).unwrap(),
-        revision: RevisionId::from_number(1).unwrap(),
-        config_version: 1,
-        deadline: chrono::Utc::now(),
-        trigger: TriggerInfo::new(TriggerKind::A2a, "user:alice"),
-    }
 }
