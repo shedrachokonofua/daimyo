@@ -19,7 +19,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 ENV BUN_INSTALL=/opt/bun
 RUN bun add --global "@oh-my-pi/pi-coding-agent@${OMP_VERSION}" \
-    && ln -s /opt/bun/bin/omp /usr/local/bin/omp \
+    && ln -sf /opt/bun/bin/omp /usr/local/bin/omp \
     && HOME=/tmp omp --version
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
