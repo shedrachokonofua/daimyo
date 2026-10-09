@@ -51,7 +51,7 @@ SYS_NS="daimyo-e2e-${ID}"
 CFG_NS="org-${ORG}"
 RUNS_NS="${ORG}-runs"
 RELEASE="daimyo-e2e-${ID}"
-API_SVC="${RELEASE}-daimyo-api.${SYS_NS}.svc"
+if [[ "$RELEASE" == *daimyo* ]]; then FULLNAME="$RELEASE"; else FULLNAME="$RELEASE-daimyo"; fi
 
 KUBECTL=(kubectl --context "$CTX")
 HELM=(helm)
@@ -218,9 +218,14 @@ log "creating litellm + postgres secrets"
   --from-literal=password=daimyo >/dev/null
 
 # --- 5. chart ----------------------------------------------------------------
-PG_SVC="${RELEASE}-daimyo-dev-postgres"
+# `daimyo.fullname` is the release itself when it contains "daimyo" (ours
+# does: `daimyo-e2e-<id>`), else `<release>-daimyo`. Derive it the same way
+# so Service/StatefulSet names below match the render.
+PG_SVC="${FULLNAME}-dev-postgres"
 NATS_SVC="${RELEASE}-nats"
-log "rendering chart (release $RELEASE)"
+API_SVC_NAME="${FULLNAME}-api"
+API_SVC="${API_SVC_NAME}.${SYS_NS}.svc"
+log "rendering chart (release $RELEASE, fullname $FULLNAME)"
 "${HELM[@]}" template "$RELEASE" "$ROOT/deploy/helm/daimyo" \
   -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
   --namespace "$SYS_NS" \
@@ -230,7 +235,7 @@ log "rendering chart (release $RELEASE)"
   --set image.pullPolicy=IfNotPresent \
   --set sidecarImage.repository="${REGISTRY}/daimyo-sidecar" \
   --set "sidecarImage.tag=${SIDECAR_DIGEST}" \
-  --set config.apiUpstream="http://${RELEASE}-daimyo-api.${SYS_NS}.svc:80" \
+  --set config.apiUpstream="http://${API_SVC_NAME}.${SYS_NS}.svc:80" \
   --set config.litellm.upstream="http://fake-litellm.${SYS_NS}.svc:4000" \
   --set config.database.ownerUrl="postgres://daimyo:__DB_PASSWORD_owner__@${PG_SVC}:5432/daimyo" \
   --set config.database.apiUrl="postgres://daimyo_api:__DB_PASSWORD_api__@${PG_SVC}:5432/daimyo" \
@@ -256,15 +261,15 @@ EOF
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml.sys" >/dev/null
 "${KUBECTL[@]}" -n "$RUNS_NS" apply -f "$WORK/chart.yaml.runs" >/dev/null
 log "waiting for postgres + nats + server"
-"${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-daimyo-dev-postgres" --timeout=300s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${FULLNAME}-dev-postgres" --timeout=300s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-nats" --timeout=300s >/dev/null
 # Migrations: the chart's migrate hook is disabled for e2e (helm hooks need
 # real helm); run them through a one-shot Job from the server image instead.
-"${KUBECTL[@]}" -n "$SYS_NS" create job --from="deploy/${RELEASE}-daimyo-server" \
+"${KUBECTL[@]}" -n "$SYS_NS" create job --from="deploy/${FULLNAME}-server" \
   "${RELEASE}-migrate" -- \
   --config /etc/daimyo/daimyo.toml serve --roles none --migrate >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete "job/${RELEASE}-migrate" --timeout=300s >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${RELEASE}-daimyo-server" --timeout=300s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
 
 # --- 6. network policies -------------------------------------------------------
 log "applying NetworkPolicies in $RUNS_NS"
@@ -339,7 +344,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - --server
-            - http://${RELEASE}-daimyo-api:80
+            - http://${API_SVC_NAME}:80
             - --token
             - $CLI_TOKEN
             - run
@@ -444,7 +449,7 @@ ctl_job_yaml e2e-ctl-run2 "e2e-slow-${ID}"
 sleep 10
 log "deleting server pod mid-run"
 "${KUBECTL[@]}" -n "$SYS_NS" delete pod -l "app.kubernetes.io/name=daimyo,app.kubernetes.io/component=server" >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${RELEASE}-daimyo-server" --timeout=300s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
 log "server back; waiting for run 2 to complete"
 "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run2 --timeout=600s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run2 | tee "$WORK/run2.log"
