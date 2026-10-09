@@ -65,6 +65,7 @@ name = "daimyo-agent-sdk"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "pydantic" },
     { name = "starlette" },
@@ -78,8 +79,8 @@ dev = [
     { name = "pytest-asyncio" },
 ]
 
-[package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = "==0.28.1" },
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "pydantic", specifier = "==2.14.0" },
     { name = "starlette", specifier = "==1.7.0" },

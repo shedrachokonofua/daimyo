@@ -1,0 +1,325 @@
+"""Clients for the sidecar Daimyo API (``DAIMYO_API_URL``).
+
+:class:`SandboxClient` covers sandboxes (spec §10.1): create, exec, single-file
+and archive transfer, delete. :class:`AgentClient` calls another agent's
+operation (spec §14.1) and optionally follows the child run to its terminal
+state. Both are synchronous ``httpx`` clients; call them from
+:func:`asyncio.to_thread` inside async handlers.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Iterator, Sequence
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from daimyo_agent_sdk.env import api_url
+
+#: Run states after which no further transition is legal (spec §8.1).
+TERMINAL_STATES = frozenset(
+    {
+        "succeeded",
+        "needs_review",
+        "failed",
+        "canceled",
+        "timed_out",
+        "lost",
+        "rejected",
+    }
+)
+
+_RUN_STATE_EVENT = "daimyo.run.state.v1"
+
+
+def _base_url(explicit: str | None) -> str:
+    base = explicit if explicit is not None else api_url()
+    if not base:
+        raise RuntimeError("DAIMYO_API_URL is not set and no base_url was given")
+    return base.rstrip("/")
+
+
+def _quote(value: str) -> str:
+    return quote(value, safe="")
+
+
+def _quote_path(path: str) -> str:
+    return "/".join(quote(part, safe="") for part in path.split("/"))
+
+
+def _parse_agent(agent: str) -> tuple[str, str, str]:
+    parts = agent.split("/")
+    if len(parts) != 3 or not all(parts):
+        raise ValueError(f"agent must look like 'org/project/name', got {agent!r}")
+    return parts[0], parts[1], parts[2]
+
+
+class AgentCallError(RuntimeError):
+    """A waited-for agent call ended in a non-success terminal state.
+
+    :attr:`state` is the terminal run state; :attr:`run` is the terminal run
+    document, which carries ``blocked`` for ``needs_review`` runs.
+    """
+
+    def __init__(self, state: str, run: dict[str, Any]) -> None:
+        super().__init__(f"agent call ended in state {state!r}")
+        self.state = state
+        self.run = run
+
+
+class SandboxClient:
+    """Sandboxes over the sidecar Daimyo API (spec §10.1).
+
+    ``org`` names the organization that owns created sandboxes; ``create``
+    raises when it is missing.
+    """
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        org: str | None = None,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        self._base = _base_url(base_url)
+        self._org = org or ""
+        self._client = httpx.Client(base_url=self._base, transport=transport, timeout=timeout)
+
+    def close(self) -> None:
+        """Releases the underlying connection pool."""
+        self._client.close()
+
+    def __enter__(self) -> SandboxClient:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def create(
+        self,
+        class_: str,
+        ttl: str | None = None,
+        labels: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/orgs/{org}/sandboxes``; idempotent on ``Idempotency-Key``.
+
+        A key is generated when ``idempotency_key`` is absent because the API
+        requires the header.
+        """
+        if not self._org:
+            raise RuntimeError("SandboxClient needs org=... to create sandboxes")
+        body: dict[str, Any] = {"class": class_}
+        if ttl is not None:
+            body["ttl"] = ttl
+        if labels is not None:
+            body["labels"] = labels
+        headers = {"Idempotency-Key": idempotency_key or str(uuid.uuid4())}
+        response = self._client.post(
+            f"/v1/orgs/{_quote(self._org)}/sandboxes", json=body, headers=headers
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def get(self, id: str) -> dict[str, Any]:
+        """``GET /v1/sandboxes/{id}`` — state, class, owner, expiry."""
+        response = self._client.get(f"/v1/sandboxes/{_quote(id)}")
+        response.raise_for_status()
+        return response.json()
+
+    def exec(
+        self,
+        id: str,
+        command: Sequence[str],
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_seconds: int | None = None,
+        stdin: bool | bytes | str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """``POST /v1/sandboxes/{id}/exec`` — yields one dict per SSE event.
+
+        ``stdin`` is presence-only (the JSON exec body carries ``stdin: bool``,
+        not bytes): anything other than ``None``/``False`` attaches stdin to
+        the command. Stream input bytes through :meth:`write_file` instead.
+        """
+        body: dict[str, Any] = {
+            "command": list(command),
+            "stdin": stdin is not None and stdin is not False,
+        }
+        if cwd is not None:
+            body["cwd"] = cwd
+        if env is not None:
+            body["env"] = dict(env)
+        if timeout_seconds is not None:
+            body["timeoutSeconds"] = timeout_seconds
+        with self._client.stream("POST", f"/v1/sandboxes/{_quote(id)}/exec", json=body) as response:
+            response.raise_for_status()
+            data_lines: list[str] = []
+            for line in response.iter_lines():
+                if line:
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].strip())
+                    continue
+                if not data_lines:
+                    continue
+                payload = json.loads("\n".join(data_lines))
+                data_lines = []
+                if isinstance(payload, dict):
+                    yield payload
+
+    def read_file(self, id: str, path: str) -> bytes:
+        """``GET /v1/sandboxes/{id}/files/{path}`` — paths relative to ``/workspace``."""
+        response = self._client.get(f"/v1/sandboxes/{_quote(id)}/files/{_quote_path(path)}")
+        response.raise_for_status()
+        return response.content
+
+    def write_file(self, id: str, path: str, data: bytes | str) -> None:
+        """``PUT /v1/sandboxes/{id}/files/{path}``."""
+        response = self._client.put(
+            f"/v1/sandboxes/{_quote(id)}/files/{_quote_path(path)}", content=data
+        )
+        response.raise_for_status()
+
+    def put_archive(self, id: str, data: bytes, path: str | None = None) -> None:
+        """``PUT /v1/sandboxes/{id}/archive?path=`` — uploads a tar stream."""
+        params = {"path": path} if path is not None else None
+        response = self._client.put(
+            f"/v1/sandboxes/{_quote(id)}/archive",
+            params=params,
+            content=data,
+            headers={"content-type": "application/octet-stream"},
+        )
+        response.raise_for_status()
+
+    def get_archive(self, id: str, path: str | None = None) -> bytes:
+        """``GET /v1/sandboxes/{id}/archive?path=`` — downloads a tar stream."""
+        params = {"path": path} if path is not None else None
+        response = self._client.get(f"/v1/sandboxes/{_quote(id)}/archive", params=params)
+        response.raise_for_status()
+        return response.content
+
+    def delete(self, id: str) -> None:
+        """``DELETE /v1/sandboxes/{id}``."""
+        response = self._client.delete(f"/v1/sandboxes/{_quote(id)}")
+        response.raise_for_status()
+
+
+class AgentClient:
+    """Calls another agent's operation through the Daimyo API (spec §14.1)."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        self._base = _base_url(base_url)
+        self._client = httpx.Client(base_url=self._base, transport=transport, timeout=timeout)
+
+    def close(self) -> None:
+        """Releases the underlying connection pool."""
+        self._client.close()
+
+    def __enter__(self) -> AgentClient:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def start_run(
+        self,
+        agent: str,
+        operation: str,
+        input: dict[str, Any],
+        *,
+        endpoint: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST .../operations/{op}/runs``; ``agent`` is ``org/project/name``.
+
+        A key is generated when ``idempotency_key`` is absent because the API
+        requires the header.
+        """
+        org, project, name = _parse_agent(agent)
+        body: dict[str, Any] = {"input": input}
+        if endpoint is not None:
+            body["endpoint"] = endpoint
+        headers = {"Idempotency-Key": idempotency_key or str(uuid.uuid4())}
+        response = self._client.post(
+            f"/v1/orgs/{_quote(org)}/projects/{_quote(project)}"
+            f"/agents/{_quote(name)}/operations/{_quote(operation)}/runs",
+            json=body,
+            headers=headers,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def get_run(self, id: str) -> dict[str, Any]:
+        """``GET /v1/runs/{id}``."""
+        response = self._client.get(f"/v1/runs/{_quote(id)}")
+        response.raise_for_status()
+        return response.json()
+
+    def cancel_run(self, id: str) -> dict[str, Any]:
+        """``POST /v1/runs/{id}:cancel`` — returns the run document."""
+        response = self._client.post(f"/v1/runs/{_quote(id)}:cancel")
+        response.raise_for_status()
+        return response.json()
+
+    def call(
+        self,
+        agent: str,
+        operation: str,
+        input: dict[str, Any],
+        wait: bool = True,
+        *,
+        endpoint: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        """Starts a child run; with ``wait`` follows its events to a terminal state.
+
+        Returns the run document when ``wait`` is false, else the terminal
+        run's ``result``. Raises :class:`AgentCallError` when the terminal
+        state is anything but ``succeeded``.
+        """
+        run = self.start_run(
+            agent, operation, input, endpoint=endpoint, idempotency_key=idempotency_key
+        )
+        if not wait:
+            return run
+        if run.get("state") not in TERMINAL_STATES:
+            run = self._follow_to_terminal(run["id"])
+        if run.get("state") == "succeeded":
+            return run.get("result")
+        raise AgentCallError(run.get("state", "unknown"), run)
+
+    def _follow_to_terminal(self, run_id: str) -> dict[str, Any]:
+        with self._client.stream("GET", f"/v1/runs/{_quote(run_id)}/events") as response:
+            response.raise_for_status()
+            event_type = ""
+            data_lines: list[str] = []
+            for line in response.iter_lines():
+                if not line:
+                    if event_type == _RUN_STATE_EVENT and data_lines:
+                        payload = json.loads("\n".join(data_lines))
+                        data = payload.get("data") if isinstance(payload, dict) else None
+                        state = data.get("state") if isinstance(data, dict) else None
+                        if state in TERMINAL_STATES:
+                            break
+                    event_type = ""
+                    data_lines = []
+                elif line.startswith("event:"):
+                    event_type = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].strip())
+        run = self.get_run(run_id)
+        if run.get("state") not in TERMINAL_STATES:
+            raise RuntimeError(
+                f"event stream for run {run_id} ended in state {run.get('state')!r}"
+            )
+        return run

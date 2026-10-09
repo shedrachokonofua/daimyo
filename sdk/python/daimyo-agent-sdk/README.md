@@ -33,3 +33,22 @@ A2A state is `completed`, `canceled`, or `failed`.
 
 The Strands hook provider is M2+. `ctx.emit` accepts a vocabulary model or a
 dict with a `type` field so that provider can forward events unchanged.
+
+`SandboxClient` and `AgentClient` (in `daimyo_agent_sdk.client`) talk to the
+sidecar Daimyo API (`DAIMYO_API_URL`): sandboxes (spec §10.1) and agent-call
+runs (spec §14.1).
+
+```python
+from daimyo_agent_sdk import AgentClient, SandboxClient
+
+with SandboxClient(org="seven30") as sandboxes:
+    sandbox = sandboxes.create("shell", ttl="30m")
+    for event in sandboxes.exec(sandbox["id"], ["echo", "hi"]):
+        print(event)  # {"type": "stdout"|"stderr"|"exit", ...}
+    sandboxes.delete(sandbox["id"])
+
+result = AgentClient().call("seven30/marrow/echo", "say", {"text": "hi"})
+```
+
+Both clients are synchronous `httpx` clients; call them from
+`asyncio.to_thread` inside async handlers.

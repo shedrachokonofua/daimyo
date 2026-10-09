@@ -36,7 +36,8 @@ export type ExecSpec = {
   cwd?: string;
   env?: Record<string, string>;
   timeoutSeconds?: number;
-  stdin?: string;
+  /** Attaches stdin to the command. The JSON exec body carries `stdin: bool`, not bytes. */
+  stdin?: boolean;
 };
 
 export type ExecEvent = {
@@ -44,6 +45,25 @@ export type ExecEvent = {
   data?: string;
   exitCode?: number;
   timedOut?: boolean;
+};
+
+export type RunDoc = {
+  id: string;
+  state: string;
+  result?: unknown;
+  blocked?: unknown;
+  [key: string]: unknown;
+};
+
+/** Run states after which no further transition is legal (spec §8.1). */
+export const TERMINAL_STATES: Record<string, true> = {
+  succeeded: true,
+  needs_review: true,
+  failed: true,
+  canceled: true,
+  timed_out: true,
+  lost: true,
+  rejected: true,
 };
 
 /** Sandboxes: create, exec, read/write files, delete (spec §10.1). */
@@ -58,12 +78,19 @@ export class SandboxClient {
 
   /** `POST /v1/orgs/{org}/sandboxes` — idempotent on `Idempotency-Key`. */
   async create(spec: SandboxSpec): Promise<SandboxInfo> {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (spec.idempotencyKey) headers["Idempotency-Key"] = spec.idempotencyKey;
+    if (!this.org) throw new Error("SandboxClient needs org to create sandboxes");
+    // The API requires the header, so generate one when the caller omits it.
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "Idempotency-Key": spec.idempotencyKey ?? crypto.randomUUID(),
+    };
+    const body: Record<string, unknown> = { class: spec.class };
+    if (spec.ttl !== undefined) body["ttl"] = spec.ttl;
+    if (spec.labels !== undefined) body["labels"] = spec.labels;
     const res = await fetch(`${this.base}/v1/orgs/${encodeURIComponent(this.org)}/sandboxes`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ class: spec.class, ttl: spec.ttl, labels: spec.labels ?? {} }),
+      body: JSON.stringify(body),
     });
     await raiseForStatus(res, "sandbox create");
     return (await res.json()) as SandboxInfo;
@@ -82,16 +109,17 @@ export class SandboxClient {
    * `timedOut`).
    */
   async *exec(id: string, spec: ExecSpec): AsyncGenerator<ExecEvent> {
+    const body: Record<string, unknown> = {
+      command: spec.command,
+      env: spec.env ?? {},
+      stdin: spec.stdin === true,
+    };
+    if (spec.cwd !== undefined) body["cwd"] = spec.cwd;
+    if (spec.timeoutSeconds !== undefined) body["timeoutSeconds"] = spec.timeoutSeconds;
     const res = await fetch(`${this.base}/v1/sandboxes/${encodeURIComponent(id)}/exec`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        command: spec.command,
-        cwd: spec.cwd,
-        env: spec.env ?? {},
-        timeoutSeconds: spec.timeoutSeconds,
-        stdin: spec.stdin !== undefined,
-      }),
+      body: JSON.stringify(body),
     });
     await raiseForStatus(res, "sandbox exec");
     if (!res.body) return;
@@ -129,6 +157,25 @@ export class SandboxClient {
     await raiseForStatus(res, "sandbox write file");
   }
 
+  /** `PUT /v1/sandboxes/{id}/archive?path=` — uploads a tar stream. */
+  async putArchive(id: string, data: Uint8Array, path?: string): Promise<void> {
+    const query = path !== undefined ? `?path=${encodeURIComponent(path)}` : "";
+    const res = await fetch(`${this.base}/v1/sandboxes/${encodeURIComponent(id)}/archive${query}`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: data,
+    });
+    await raiseForStatus(res, "sandbox put archive");
+  }
+
+  /** `GET /v1/sandboxes/{id}/archive?path=` — downloads a tar stream. */
+  async getArchive(id: string, path?: string): Promise<Uint8Array> {
+    const query = path !== undefined ? `?path=${encodeURIComponent(path)}` : "";
+    const res = await fetch(`${this.base}/v1/sandboxes/${encodeURIComponent(id)}/archive${query}`);
+    await raiseForStatus(res, "sandbox get archive");
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
   /** `DELETE /v1/sandboxes/{id}`. */
   async delete(id: string): Promise<void> {
     const res = await fetch(`${this.base}/v1/sandboxes/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -141,16 +188,15 @@ function parseSsePayloads(chunk: string): ExecEvent[] {
   for (const block of chunk.split("\n\n")) {
     for (const line of block.split("\n")) {
       if (!line.startsWith("data:")) continue;
-      const payload = JSON.parse(line.slice("data:".length).trim()) as Record<string, unknown>;
-      const kind = payload["kind"] ?? payload["type"];
+      const raw: unknown = JSON.parse(line.slice("data:".length).trim());
+      if (!raw || typeof raw !== "object") continue;
+      const kind = "kind" in raw ? raw.kind : "type" in raw ? raw.type : undefined;
+      const data = "data" in raw && typeof raw.data === "string" ? raw.data : "";
       if (kind === "stdout" || kind === "stderr") {
-        events.push({ kind, data: typeof payload["data"] === "string" ? (payload["data"] as string) : "" });
+        events.push({ kind, data });
       } else if (kind === "exit") {
-        events.push({
-          kind: "exit",
-          exitCode: typeof payload["exitCode"] === "number" ? (payload["exitCode"] as number) : undefined,
-          timedOut: payload["timedOut"] === true,
-        });
+        const exitCode = "exitCode" in raw && typeof raw.exitCode === "number" ? raw.exitCode : undefined;
+        events.push({ kind: "exit", exitCode, timedOut: "timedOut" in raw && raw.timedOut === true });
       }
     }
   }
@@ -203,7 +249,10 @@ export class AgentClient {
     this.base = baseUrl(opts.baseUrl);
   }
 
-  /** `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs`. */
+  /**
+   * `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs`.
+   * The API requires `Idempotency-Key`; one is generated when omitted.
+   */
   async startRun(opts: {
     org: string;
     project: string;
@@ -211,29 +260,132 @@ export class AgentClient {
     operation: string;
     input: unknown;
     endpoint?: string;
-  }): Promise<{ id: string; [key: string]: unknown }> {
+    idempotencyKey?: string;
+  }): Promise<RunDoc> {
     const path =
       `/v1/orgs/${encodeURIComponent(opts.org)}/projects/${encodeURIComponent(opts.project)}` +
       `/agents/${encodeURIComponent(opts.agent)}/operations/${encodeURIComponent(opts.operation)}/runs`;
     const res = await fetch(`${this.base}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "Idempotency-Key": opts.idempotencyKey ?? crypto.randomUUID(),
+      },
       body: JSON.stringify({ input: opts.input, endpoint: opts.endpoint }),
     });
     await raiseForStatus(res, "agent run create");
-    return (await res.json()) as { id: string; [key: string]: unknown };
+    return (await res.json()) as RunDoc;
+  }
+
+  /**
+   * Starts a child run for `agent` (`"org/project/name"`) and, with `wait`,
+   * follows `GET /v1/runs/{id}/events` to a terminal state, returning the
+   * terminal run's `result`. Rejects with an `AgentCallError` when the
+   * terminal state is anything but `succeeded`.
+   */
+  async call(
+    agent: string,
+    operation: string,
+    input: unknown,
+    wait = true,
+    opts: { endpoint?: string; idempotencyKey?: string } = {},
+  ): Promise<unknown> {
+    const parts = agent.split("/");
+    const [org, project, name] = parts;
+    if (parts.length !== 3 || !org || !project || !name) {
+      throw new Error(`agent must look like 'org/project/name', got ${JSON.stringify(agent)}`);
+    }
+    let run = await this.startRun({ org, project, agent: name, operation, input, ...opts });
+    if (!wait) return run;
+    if (TERMINAL_STATES[run.state] === undefined) run = await this.followToTerminal(run.id);
+    if (run.state === "succeeded") return run.result;
+    throw new AgentCallError(run.state, run);
+  }
+
+  /** Follows `GET /v1/runs/{id}/events` SSE to a terminal state, then re-reads the run. */
+  async followToTerminal(id: string): Promise<RunDoc> {
+    const res = await fetch(`${this.base}/v1/runs/${encodeURIComponent(id)}/events`, {
+      headers: { accept: "text/event-stream" },
+    });
+    await raiseForStatus(res, "agent run events");
+    const finish = async (): Promise<RunDoc> => {
+      const run = await this.getRun(id);
+      if (TERMINAL_STATES[run.state] === undefined) {
+        throw new Error(`event stream for run ${id} ended in state ${JSON.stringify(run.state)}`);
+      }
+      return run;
+    };
+    if (res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let eventType = "";
+      let data = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (value) buffer += decoder.decode(value, { stream: true });
+        if (done) buffer += decoder.decode();
+        for (;;) {
+          const end = buffer.indexOf("\n");
+          if (end < 0) break;
+          const line = buffer.slice(0, end).replace(/\r$/, "");
+          buffer = buffer.slice(end + 1);
+          if (line) {
+            if (line.startsWith("event:")) eventType = line.slice("event:".length).trim();
+            else if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice("data:".length).trimStart();
+            continue;
+          }
+          let state: string | undefined;
+          if (eventType === "daimyo.run.state.v1" && data) {
+            try {
+              const payload: unknown = JSON.parse(data);
+              if (payload && typeof payload === "object" && "data" in payload) {
+                const inner = payload.data;
+                if (inner && typeof inner === "object" && "state" in inner && typeof inner.state === "string") {
+                  state = inner.state;
+                }
+              }
+            } catch {
+              state = undefined;
+            }
+          }
+          eventType = "";
+          data = "";
+          if (state !== undefined && TERMINAL_STATES[state] !== undefined) {
+            await reader.cancel().catch(() => undefined);
+            return finish();
+          }
+        }
+        if (done) break;
+      }
+    }
+    return finish();
   }
 
   /** `GET /v1/runs/{id}`. */
-  async getRun(id: string): Promise<Record<string, unknown>> {
+  async getRun(id: string): Promise<RunDoc> {
     const res = await fetch(`${this.base}/v1/runs/${encodeURIComponent(id)}`);
     await raiseForStatus(res, "agent run get");
-    return (await res.json()) as Record<string, unknown>;
+    return (await res.json()) as RunDoc;
   }
 
-  /** `POST /v1/runs/{id}:cancel`. */
-  async cancelRun(id: string): Promise<void> {
+  /** `POST /v1/runs/{id}:cancel` — returns the run document. */
+  async cancelRun(id: string): Promise<RunDoc> {
     const res = await fetch(`${this.base}/v1/runs/${encodeURIComponent(id)}:cancel`, { method: "POST" });
     await raiseForStatus(res, "agent run cancel");
+    return (await res.json()) as RunDoc;
+  }
+}
+
+/** A waited-for agent call that ended in a non-success terminal state. */
+export class AgentCallError extends Error {
+  readonly state: string;
+  readonly run: RunDoc;
+
+  constructor(state: string, run: RunDoc) {
+    super(`agent call ended in state ${JSON.stringify(state)}`);
+    this.name = "AgentCallError";
+    this.state = state;
+    this.run = run;
   }
 }

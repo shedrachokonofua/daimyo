@@ -17,8 +17,8 @@ export {
   CODE_TASK_NOT_FOUND,
   CODE_TASK_NOT_CANCELABLE,
 } from "./a2a.ts";
-export { AgentClient, ArtifactClient, SandboxClient } from "./clients.ts";
-export type { ExecEvent, ExecSpec, SandboxInfo, SandboxSpec } from "./clients.ts";
+export { AgentCallError, AgentClient, ArtifactClient, SandboxClient, TERMINAL_STATES } from "./clients.ts";
+export type { ExecEvent, ExecSpec, RunDoc, SandboxInfo, SandboxSpec } from "./clients.ts";
 export { RunContext, parseRunScope } from "./context.ts";
 export type { RunScope } from "./context.ts";
 export { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp } from "./adapters.ts";

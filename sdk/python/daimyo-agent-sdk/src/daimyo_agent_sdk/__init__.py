@@ -6,6 +6,7 @@ return a result, or raise :class:`Blocked`.
 """
 
 from daimyo_agent_sdk.agent import Agent, Operation
+from daimyo_agent_sdk.client import TERMINAL_STATES, AgentCallError, AgentClient, SandboxClient
 from daimyo_agent_sdk.context import RunContext, RunScope
 from daimyo_agent_sdk.env import (
     API_URL,
@@ -47,7 +48,8 @@ __all__ = [
     "RUN_ID",
     "TRACEPARENT",
     "WORKSPACE",
-    "Agent",
+    "AgentCallError",
+    "AgentClient",
     "AgentEvent",
     "Artifact",
     "Blocked",
@@ -59,6 +61,8 @@ __all__ = [
     "Reasoning",
     "RunContext",
     "RunScope",
+    "SandboxClient",
+    "TERMINAL_STATES",
     "Text",
     "ToolCall",
     "ToolResult",
