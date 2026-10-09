@@ -672,7 +672,45 @@ print(urllib.request.urlopen(req, timeout=10).read().decode())
     "${KUBECTL[@]}" -n "$SYS_NS" logs "job/$1" | tee "$5"
   }
 
-  # --- 12a. browser-probe.probe ---
+  # --- 12a. caller.relay -> echo.say (task 4) ---
+  echo '{"text":"hello m3"}' > "$WORK/relay.json"
+  log "=== TASK 4 (M3 caller.relay -> echo.say): daimyoctl output follows ==="
+  run_ctl e2e-ctl-task4 "e2e-relay-${ID}" caller.relay "$WORK/relay.json" "$WORK/task4.log" \
+    || fail "task 4 (caller) daimyoctl job failed"
+  grep -q "ended succeeded" "$WORK/task4.log" || fail "task 4 (caller) did not end succeeded"
+  CALLER_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task4.log" | head -n 1 | cut -d' ' -f2 || true)
+  [ -n "$CALLER_ID" ] || fail "could not parse task 4 id from daimyoctl output"
+  log "=== CALLER RESULT (GET /v1/tasks/$CALLER_ID) ==="
+  api_get "/v1/tasks/${CALLER_ID}" > "$WORK/caller-task.json" || fail "GET /v1/tasks/$CALLER_ID failed"
+  python3 - "$WORK/caller-task.json" <<'EOF'
+import json, sys
+task = json.load(open(sys.argv[1]))
+print("state:", task["state"], "result:", json.dumps(task.get("result")))
+assert task["state"] == "succeeded"
+assert task["result"]["echo"]["text"] == "hello m3", task["result"]
+EOF
+  log "=== DELEGATION EVIDENCE (store rows of tasks started by the caller task) ==="
+  psql_q "SELECT id, agent, operation, state, principal, trigger::text, act::text FROM tasks
+          WHERE id <> '${CALLER_ID}' AND (principal LIKE '%${CALLER_ID}%'
+            OR trigger::text LIKE '%${CALLER_ID}%' OR act::text LIKE '%${CALLER_ID}%')
+          ORDER BY created_at" \
+    | tee "$WORK/delegation.log"
+  [ "$(grep -c . "$WORK/delegation.log")" -eq 1 ] || fail "expected exactly one child task of $CALLER_ID"
+  IFS='|' read -r CHILD_ID CHILD_AGENT CHILD_OP CHILD_STATE _ < "$WORK/delegation.log"
+  [ "$CHILD_AGENT" = "echo" ] && [ "$CHILD_OP" = "say" ] && [ "$CHILD_STATE" = "succeeded" ] \
+    || fail "child task is not a succeeded echo.say: $(cat "$WORK/delegation.log")"
+  cut -d'|' -f5 "$WORK/delegation.log" | grep -q "caller/${CALLER_ID}" \
+    || fail "child task's principal is not the caller task: $(cat "$WORK/delegation.log")"
+  log "child task (GET /v1/tasks/$CHILD_ID):"
+  api_get "/v1/tasks/${CHILD_ID}" | tee "$WORK/child-task.json"
+  python3 -c "
+import json
+t = json.load(open('$WORK/child-task.json'))
+assert t['state'] == 'succeeded' and t['agent'] == 'echo' and t['result'] == {'echo': {'text': 'hello m3'}}, t
+print('child', t['id'], 'echo.say succeeded with', json.dumps(t['result']))"
+  log "child echo task $CHILD_ID: started by task ${CALLER_ID} (caller), succeeded"
+
+  # --- 12b. browser-probe.probe (task 3) ---
   WEB_URL="http://e2e-web.${SYS_NS}.svc:8080/"
   printf '{"url":"%s"}\n' "$WEB_URL" > "$WORK/probe.json"
   # Sandbox pods and the task pod are swept seconds after the task ends, so a
@@ -856,44 +894,6 @@ EOF
   grep -q "|task|${PROBE_ID}|deleted|" "$WORK/sandbox-row.log" \
     || fail "sandbox row is not task-owned by $PROBE_ID and deleted"
   log "sandbox $SANDBOX_ID: owner task $PROBE_ID, state deleted"
-
-  # --- 12b. caller.relay -> echo.say ---
-  echo '{"text":"hello m3"}' > "$WORK/relay.json"
-  log "=== TASK 4 (M3 caller.relay -> echo.say): daimyoctl output follows ==="
-  run_ctl e2e-ctl-task4 "e2e-relay-${ID}" caller.relay "$WORK/relay.json" "$WORK/task4.log" \
-    || fail "task 4 (caller) daimyoctl job failed"
-  grep -q "ended succeeded" "$WORK/task4.log" || fail "task 4 (caller) did not end succeeded"
-  CALLER_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task4.log" | head -n 1 | cut -d' ' -f2 || true)
-  [ -n "$CALLER_ID" ] || fail "could not parse task 4 id from daimyoctl output"
-  log "=== CALLER RESULT (GET /v1/tasks/$CALLER_ID) ==="
-  api_get "/v1/tasks/${CALLER_ID}" > "$WORK/caller-task.json" || fail "GET /v1/tasks/$CALLER_ID failed"
-  python3 - "$WORK/caller-task.json" <<'EOF'
-import json, sys
-task = json.load(open(sys.argv[1]))
-print("state:", task["state"], "result:", json.dumps(task.get("result")))
-assert task["state"] == "succeeded"
-assert task["result"]["echo"]["text"] == "hello m3", task["result"]
-EOF
-  log "=== DELEGATION EVIDENCE (store rows of tasks started by the caller task) ==="
-  psql_q "SELECT id, agent, operation, state, principal, trigger::text, act::text FROM tasks
-          WHERE id <> '${CALLER_ID}' AND (principal LIKE '%${CALLER_ID}%'
-            OR trigger::text LIKE '%${CALLER_ID}%' OR act::text LIKE '%${CALLER_ID}%')
-          ORDER BY created_at" \
-    | tee "$WORK/delegation.log"
-  [ "$(grep -c . "$WORK/delegation.log")" -eq 1 ] || fail "expected exactly one child task of $CALLER_ID"
-  IFS='|' read -r CHILD_ID CHILD_AGENT CHILD_OP CHILD_STATE _ < "$WORK/delegation.log"
-  [ "$CHILD_AGENT" = "echo" ] && [ "$CHILD_OP" = "say" ] && [ "$CHILD_STATE" = "succeeded" ] \
-    || fail "child task is not a succeeded echo.say: $(cat "$WORK/delegation.log")"
-  cut -d'|' -f5 "$WORK/delegation.log" | grep -q "caller/${CALLER_ID}" \
-    || fail "child task's principal is not the caller task: $(cat "$WORK/delegation.log")"
-  log "child task (GET /v1/tasks/$CHILD_ID):"
-  api_get "/v1/tasks/${CHILD_ID}" | tee "$WORK/child-task.json"
-  python3 -c "
-import json
-t = json.load(open('$WORK/child-task.json'))
-assert t['state'] == 'succeeded' and t['agent'] == 'echo' and t['result'] == {'echo': {'text': 'hello m3'}}, t
-print('child', t['id'], 'echo.say succeeded with', json.dumps(t['result']))"
-  log "child echo task $CHILD_ID: started by task ${CALLER_ID} (caller), succeeded"
 fi
 
 log ""
