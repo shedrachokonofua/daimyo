@@ -1,0 +1,432 @@
+//! Acceptance tests for inbound authentication and run-token issuing.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{TimeDelta, Utc};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::principal::{Actor, Principal};
+use daimyo_types::run::{TriggerInfo, TriggerKind};
+use p256::ecdsa::SigningKey;
+use p256::ecdsa::signature::Signer as _;
+use p256::elliptic_curve::Generate;
+use p256::elliptic_curve::pkcs8::{EncodePrivateKey, EncodePublicKey};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use url::Url;
+use wiremock::matchers::{body_json, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::authenticator::{Authenticator, IssuerConfig, RunTokenVerifier};
+use crate::error::AuthError;
+use crate::issuer::{RunClaims, RunTokenIssuer};
+use crate::jwk::{Es256PublicJwk, Jwks};
+use crate::jwt;
+use crate::signer::{LocalSigner, Signer, TransitSigner};
+
+fn org() -> OrgName {
+    OrgName::new("seven30").unwrap()
+}
+
+struct Minted {
+    key: SigningKey,
+    jwk: Es256PublicJwk,
+}
+
+fn mint_key(kid: &str) -> Minted {
+    let key = SigningKey::generate();
+    let jwk = Es256PublicJwk::from_verifying_key(kid, key.verifying_key());
+    Minted { key, jwk }
+}
+
+fn compact(key: &SigningKey, kid: &str, claims: &Value) -> String {
+    jwt::sign_es256(kid, key, claims).unwrap()
+}
+
+fn user_claims(issuer: &str, exp: i64, nbf: Option<i64>) -> Value {
+    let mut claims = json!({
+        "iss": issuer,
+        "aud": "daimyo",
+        "exp": exp,
+        "preferred_username": "shdrch",
+        "groups": ["platform", "oncall"],
+    });
+    if let Some(nbf) = nbf {
+        claims["nbf"] = json!(nbf);
+    }
+    claims
+}
+
+fn user_issuer(server: &MockServer) -> IssuerConfig {
+    IssuerConfig {
+        issuer: Url::parse(&server.uri()).unwrap(),
+        jwks_uri: Url::parse(&format!("{}/jwks.json", server.uri())).unwrap(),
+        audiences: vec!["daimyo".to_owned()],
+        principal_claim: "preferred_username".to_owned(),
+        principal_prefix: "user:".to_owned(),
+        groups_claim: Some("groups".to_owned()),
+    }
+}
+
+fn service_issuer(server: &MockServer) -> IssuerConfig {
+    IssuerConfig {
+        issuer: Url::parse(&format!("{}/gitlab", server.uri())).unwrap(),
+        jwks_uri: Url::parse(&format!("{}/gitlab/keys", server.uri())).unwrap(),
+        audiences: vec!["daimyo".to_owned()],
+        principal_claim: "project_path".to_owned(),
+        principal_prefix: "ci:".to_owned(),
+        groups_claim: None,
+    }
+}
+
+async fn mount_jwks(server: &MockServer, route: &str, keys: &Jwks) {
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(keys.to_value()))
+        .mount(server)
+        .await;
+}
+
+fn authenticator(keys: Jwks) -> Authenticator {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let verifier = RunTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
+    Authenticator::new(http, verifier)
+}
+
+#[tokio::test]
+async fn user_token_maps_to_user_principal_with_groups() {
+    let minted = mint_key("user-key");
+    let server = MockServer::start().await;
+    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![minted.jwk.clone()] }).await;
+    let issuer = user_issuer(&server);
+    let token = compact(
+        &minted.key,
+        "user-key",
+        &user_claims(issuer.issuer.as_str(), Utc::now().timestamp() + 600, None),
+    );
+
+    let principal = authenticator(Jwks::empty())
+        .authenticate(&org(), &[issuer], &token)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        principal,
+        Principal::User {
+            org: org(),
+            id: "shdrch".into(),
+            groups: vec!["platform".into(), "oncall".into()],
+        }
+    );
+    assert_eq!(principal.sub(), "user:shdrch");
+}
+
+#[tokio::test]
+async fn service_prefix_maps_to_service_principal() {
+    let minted = mint_key("ci-key");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/gitlab/keys",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = service_issuer(&server);
+    let token = compact(
+        &minted.key,
+        "ci-key",
+        &json!({
+            "iss": issuer.issuer.as_str(),
+            "aud": ["daimyo"],
+            "exp": Utc::now().timestamp() + 600,
+            "project_path": "seven30/marrow",
+        }),
+    );
+
+    let principal = authenticator(Jwks::empty())
+        .authenticate(&org(), &[issuer], &token)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        principal,
+        Principal::Service {
+            org: org(),
+            id: "ci:seven30/marrow".into(),
+        }
+    );
+    assert_eq!(principal.sub(), "ci:seven30/marrow");
+}
+
+#[tokio::test]
+async fn rejects_wrong_audience_untrusted_issuer_expired_nbf_and_bad_signature() {
+    let minted = mint_key("user-key");
+    let other = mint_key("other");
+    let server = MockServer::start().await;
+    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![minted.jwk.clone()] }).await;
+    let issuer = user_issuer(&server);
+    let auth = authenticator(Jwks::empty());
+    let now = Utc::now().timestamp();
+
+    let wrong_aud = compact(
+        &minted.key,
+        "user-key",
+        &json!({
+            "iss": issuer.issuer.as_str(),
+            "aud": "someone-else",
+            "exp": now + 600,
+            "preferred_username": "shdrch",
+        }),
+    );
+    let untrusted = compact(
+        &minted.key,
+        "user-key",
+        &user_claims("https://evil.example", now + 600, None),
+    );
+    let expired = compact(
+        &minted.key,
+        "user-key",
+        &user_claims(issuer.issuer.as_str(), now - 120, None),
+    );
+    let early = compact(
+        &minted.key,
+        "user-key",
+        &user_claims(issuer.issuer.as_str(), now + 600, Some(now + 600)),
+    );
+    let forged = compact(
+        &other.key,
+        "user-key",
+        &user_claims(issuer.issuer.as_str(), now + 600, None),
+    );
+
+    let issuers = [issuer];
+    assert!(matches!(
+        auth.authenticate(&org(), &issuers, &wrong_aud).await,
+        Err(AuthError::InvalidAudience)
+    ));
+    assert!(matches!(
+        auth.authenticate(&org(), &issuers, &untrusted).await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+    assert!(matches!(
+        auth.authenticate(&org(), &issuers, &expired).await,
+        Err(AuthError::Expired)
+    ));
+    assert!(matches!(
+        auth.authenticate(&org(), &issuers, &early).await,
+        Err(AuthError::NotYetValid)
+    ));
+    assert!(matches!(
+        auth.authenticate(&org(), &issuers, &forged).await,
+        Err(AuthError::BadSignature)
+    ));
+}
+
+#[tokio::test]
+async fn unknown_kid_refreshes_jwks_once_inside_the_minimum_interval() {
+    let first = mint_key("first");
+    let second = mint_key("second");
+    let server = MockServer::start().await;
+    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![first.jwk.clone()] }).await;
+    let issuer = user_issuer(&server);
+    let auth = authenticator(Jwks::empty());
+    let now = Utc::now().timestamp();
+    let old = compact(
+        &first.key,
+        "first",
+        &user_claims(issuer.issuer.as_str(), now + 600, None),
+    );
+    auth.authenticate(&org(), std::slice::from_ref(&issuer), &old)
+        .await
+        .unwrap();
+
+    // A second document is published, but the cache is still inside 30 seconds.
+    server.reset().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![second.jwk.clone()],
+        },
+    )
+    .await;
+    let rotated = compact(
+        &second.key,
+        "second",
+        &user_claims(issuer.issuer.as_str(), now + 600, None),
+    );
+    assert!(matches!(
+        auth.authenticate(&org(), &[issuer], &rotated).await,
+        Err(AuthError::UnknownKey)
+    ));
+    // The unknown kid caused exactly one refresh attempt, which was suppressed.
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_kid_fetches_jwks_when_the_cache_is_cold() {
+    let minted = mint_key("rotated");
+    let server = MockServer::start().await;
+    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![minted.jwk] }).await;
+    let issuer = user_issuer(&server);
+    let token = compact(
+        &minted.key,
+        "rotated",
+        &user_claims(issuer.issuer.as_str(), Utc::now().timestamp() + 600, None),
+    );
+
+    authenticator(Jwks::empty())
+        .authenticate(&org(), &[issuer], &token)
+        .await
+        .unwrap();
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn issued_run_token_verifies_as_run_principal_with_deadline_grace() {
+    let signer = Arc::new(LocalSigner::generate([org()]));
+    let issuer = RunTokenIssuer::new(Url::parse("https://daimyo.example").unwrap(), signer.clone());
+    let deadline = Utc::now() + TimeDelta::minutes(30);
+    let exp = deadline + TimeDelta::minutes(5);
+    let run = RunId::generate();
+    let act = Actor::new("user:shdrch", None);
+    let token = issuer
+        .issue(RunClaims {
+            org: org(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            run: run.clone(),
+            revision: RevisionId::new("r-1").unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            aud: "daimyo".into(),
+            exp,
+            act: Some(act.clone()),
+        })
+        .await
+        .unwrap();
+
+    let keys = Jwks::from_value(&signer.jwks(&org()).await.unwrap()).unwrap();
+    let verifier = RunTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
+    let principal = Authenticator::new(reqwest::Client::new(), verifier)
+        .authenticate(&org(), &[], &token)
+        .await
+        .unwrap();
+
+    match &principal {
+        Principal::Run {
+            org: got_org,
+            project,
+            agent,
+            run: got_run,
+            revision,
+            act: got_act,
+        } => {
+            assert_eq!(got_org, &org());
+            assert_eq!(project.as_str(), "marrow");
+            assert_eq!(agent.as_str(), "marrow");
+            assert_eq!(got_run, &run);
+            assert_eq!(revision.as_str(), "r-1");
+            assert_eq!(got_act, &Some(act));
+        }
+        other => panic!("expected a run principal, got {other:?}"),
+    }
+    assert_eq!(
+        principal.sub(),
+        format!("run:seven30/marrow/marrow/{run}")
+    );
+
+    let claims = jwt::unverified_claims(&token).unwrap();
+    assert_eq!(claims["exp"].as_i64().unwrap(), exp.timestamp());
+    assert_eq!(claims["iss"], issuer.issuer_url(&org()).as_str());
+    assert_eq!(claims["aud"], "daimyo");
+
+    let discovery = issuer.discovery(&org()).await;
+    assert_eq!(discovery["issuer"], issuer.issuer_url(&org()).as_str());
+    assert_eq!(
+        discovery["jwks_uri"],
+        format!("{}/jwks.json", issuer.issuer_url(&org()))
+    );
+    assert_eq!(discovery["id_token_signing_alg_values_supported"][0], "ES256");
+}
+
+#[tokio::test]
+async fn transit_signer_posts_jws_marshaling_and_reads_live_keys() {
+    let key = SigningKey::generate();
+    let public_pem = key
+        .verifying_key()
+        .to_public_key_pem(p256::elliptic_curve::pkcs8::LineEnding::LF)
+        .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/transit/keys/daimyo-seven30"))
+        .and(header("X-Vault-Token", "test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "type": "ecdsa-p256",
+                "keys": {
+                    "1": { "public_key": public_pem, "expired": true },
+                    "2": { "public_key": public_pem, "expired": false }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = TransitSigner::new(
+        reqwest::Client::new(),
+        Url::parse(&server.uri()).unwrap(),
+        SecretString::from("test-token"),
+    );
+    let jwks = signer.jwks(&org()).await.unwrap();
+    let keys = jwks["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["kid"], "2");
+    assert_eq!(keys[0]["crv"], "P-256");
+    assert_eq!(signer.kid(&org()).await.unwrap(), "2");
+
+    let signing_input = b"header.payload";
+    let signature: p256::ecdsa::Signature = key.sign(signing_input);
+    let encoded = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    Mock::given(method("POST"))
+        .and(path("/v1/transit/sign/daimyo-seven30"))
+        .and(header("X-Vault-Token", "test-token"))
+        .and(body_json(json!({
+            "input": URL_SAFE_NO_PAD.encode(signing_input),
+            "marshaling_algorithm": "jws",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "signature": format!("vault:v2:{encoded}") }
+        })))
+        .mount(&server)
+        .await;
+
+    let (kid, raw) = signer.sign_es256(&org(), signing_input).await.unwrap();
+    assert_eq!(kid, "2");
+    assert_eq!(raw, signature.to_bytes().to_vec());
+}
+
+#[tokio::test]
+async fn local_signer_loads_pem_files_by_org_name() {
+    let key = SigningKey::generate();
+    let pem = key
+        .to_pkcs8_pem(p256::elliptic_curve::pkcs8::LineEnding::LF)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("daimyo-identity-{}", RunId::generate()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("seven30.pem"), pem.as_str()).unwrap();
+
+    let signer = LocalSigner::from_pem_dir(&dir).unwrap();
+    let (kid, raw) = signer.sign_es256(&org(), b"header.payload").await.unwrap();
+    assert_eq!(kid, "seven30");
+    assert_eq!(raw.len(), 64);
+    let _ = std::fs::remove_dir_all(&dir);
+}
