@@ -143,9 +143,12 @@ mod tests {
         let timeout = clamp_exec_timeout(None, now, now + TimeDelta::seconds(30)).expect("timeout");
         assert_eq!(timeout, std::time::Duration::from_secs(30));
 
-        let timeout =
-            clamp_exec_timeout(Some(std::time::Duration::from_secs(5)), now, now + TimeDelta::seconds(30))
-                .expect("timeout");
+        let timeout = clamp_exec_timeout(
+            Some(std::time::Duration::from_secs(5)),
+            now,
+            now + TimeDelta::seconds(30),
+        )
+        .expect("timeout");
         assert_eq!(timeout, std::time::Duration::from_secs(5));
 
         assert!(clamp_exec_timeout(None, now, now - TimeDelta::seconds(1)).is_none());

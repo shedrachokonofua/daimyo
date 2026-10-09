@@ -125,10 +125,10 @@ pub async fn append(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditR
 /// The body of [`append`], running inside an open transaction.
 async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
     // Serialize appends of this org until this transaction commits.
-    sqlx::query!("SELECT pg_advisory_xact_lock(hashtext($1))", format!(
-        "audit:{}",
-        rec.org
-    ))
+    sqlx::query!(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        format!("audit:{}", rec.org)
+    )
     .execute(&mut *conn)
     .await?;
 

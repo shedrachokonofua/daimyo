@@ -1,0 +1,210 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,\n               attempt, input, output, error, run_id, human_task_id, timer_id,\n               started_at, ended_at, updated_at\n        FROM workflow_steps\n        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workflow_run_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "workflow_run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "step_path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "step_path"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "step_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "step_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "step_type"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "input",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "output",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "output"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "run_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "human_task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "human_task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "timer_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "timer_id"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "0423812d700532453effa599242dfa088e78589419463703b73bafcd0b3f7a28"
+}

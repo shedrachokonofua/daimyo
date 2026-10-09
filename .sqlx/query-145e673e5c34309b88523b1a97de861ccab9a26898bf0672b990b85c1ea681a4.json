@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE human_tasks\n        SET state = 'resolved', decision = $2::text, values = $3::jsonb,\n            resolved_by = $4::text, resolved_at = now(), updated_at = now()\n        WHERE id = $1 AND state = 'open'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "145e673e5c34309b88523b1a97de861ccab9a26898bf0672b990b85c1ea681a4"
+}

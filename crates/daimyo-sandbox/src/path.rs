@@ -68,8 +68,15 @@ mod tests {
 
     #[test]
     fn escapes_are_rejected() {
-        for path in ["../secret", "dir/../../etc/passwd", "/etc/passwd", "\\windows", "", ".", ".."]
-        {
+        for path in [
+            "../secret",
+            "dir/../../etc/passwd",
+            "/etc/passwd",
+            "\\windows",
+            "",
+            ".",
+            "..",
+        ] {
             assert!(normalize(path).is_err(), "{path} must be rejected");
         }
     }

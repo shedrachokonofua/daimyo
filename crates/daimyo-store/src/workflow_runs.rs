@@ -1,0 +1,335 @@
+//! Queries over the `workflow_runs` table (§11, W2–W3).
+//!
+//! A workflow run pins the `Workflow` generation it started with. The
+//! `needs_advance` flag drives the W3 advance loop: step completions set it
+//! and the loop claims flagged runs with `FOR UPDATE SKIP LOCKED`.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// The lifecycle of a workflow run (§11.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkflowRunState {
+    /// Admitted but not yet advancing.
+    Pending,
+    /// Advancing through its steps.
+    Running,
+    /// All steps completed.
+    Succeeded,
+    /// A step failed after retries with no `onFailure`.
+    Failed,
+    /// Cancelled through the API.
+    Canceled,
+    /// The workflow `timeout` expired.
+    TimedOut,
+}
+
+impl WorkflowRunState {
+    /// The text stored in the `state` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    /// Whether the run will never advance again.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Canceled | Self::TimedOut
+        )
+    }
+}
+
+impl std::fmt::Display for WorkflowRunState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WorkflowRunState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "canceled" => Ok(Self::Canceled),
+            "timed_out" => Ok(Self::TimedOut),
+            other => Err(format!("unknown workflow run state {other:?}")),
+        }
+    }
+}
+
+/// The non-terminal workflow run states.
+pub const ACTIVE_STATES: [WorkflowRunState; 2] =
+    [WorkflowRunState::Pending, WorkflowRunState::Running];
+
+/// A workflow run row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowRunRow {
+    /// Run id, a 26-character ULID.
+    pub id: String,
+    /// Owning org.
+    pub org_id: String,
+    /// Project the workflow belongs to.
+    pub project: String,
+    /// Workflow that was started.
+    pub workflow: String,
+    /// The `Workflow` generation the run pinned at start (§11).
+    pub generation: i64,
+    /// The validated workflow input.
+    pub input: Value,
+    /// Current state.
+    pub state: WorkflowRunState,
+    /// Why the run failed, when it did.
+    pub failure: Option<String>,
+    /// The workflow output, once succeeded.
+    pub output: Option<Value>,
+    /// When the run must be finished by.
+    pub deadline: Option<DateTime<Utc>>,
+    /// How the run was started.
+    pub trigger: Value,
+    /// `sub` of the principal that started the run.
+    pub principal: String,
+    /// Delegation chain, when the caller acted for someone else.
+    pub act: Option<Value>,
+    /// Whether the advance loop must re-evaluate the run (W3).
+    pub needs_advance: bool,
+    /// Replica currently advancing the run.
+    pub lease_owner: Option<String>,
+    /// When the current lease expires.
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    /// When the run was created.
+    pub created_at: DateTime<Utc>,
+    /// When the run row was last written.
+    pub updated_at: DateTime<Utc>,
+    /// When the run reached a terminal state.
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Maps a `workflow_runs` row returned by any query below.
+macro_rules! workflow_run_row {
+    ($row:expr) => {{
+        let row = $row;
+        Ok::<_, crate::error::StoreError>(WorkflowRunRow {
+            id: row.id,
+            org_id: row.org_id,
+            project: row.project,
+            workflow: row.workflow,
+            generation: row.generation,
+            input: row.input,
+            state: crate::store::parse_enum("workflow run state", &row.state)?,
+            failure: row.failure,
+            output: row.output,
+            deadline: row.deadline,
+            trigger: row.trigger,
+            principal: row.principal,
+            act: row.act,
+            needs_advance: row.needs_advance,
+            lease_owner: row.lease_owner,
+            lease_expires_at: row.lease_expires_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            ended_at: row.ended_at,
+        })
+    }};
+}
+
+/// The values of a workflow run that are written on insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewWorkflowRun {
+    /// Run id.
+    pub id: String,
+    /// Owning org.
+    pub org: String,
+    /// Project the workflow belongs to.
+    pub project: String,
+    /// Workflow that was started.
+    pub workflow: String,
+    /// The `Workflow` generation the run pins.
+    pub generation: i64,
+    /// The validated workflow input.
+    pub input: Value,
+    /// When the run must be finished by, if the workflow sets a timeout.
+    pub deadline: Option<DateTime<Utc>>,
+    /// How the run was started.
+    pub trigger: Value,
+    /// `sub` of the principal that started the run.
+    pub principal: String,
+    /// Delegation chain, when the caller acted for someone else.
+    pub act: Option<Value>,
+}
+
+/// Inserts a workflow run row in the `pending` state, flagged for advance.
+pub async fn insert(conn: &mut PgConnection, run: &NewWorkflowRun) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO workflow_runs (
+            id, org_id, project, workflow, generation, input, state,
+            deadline, trigger, principal, act, needs_advance
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, true)
+        "#,
+        run.id,
+        run.org,
+        run.project,
+        run.workflow,
+        run.generation,
+        run.input,
+        run.deadline,
+        run.trigger,
+        run.principal,
+        run.act
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one workflow run row.
+pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRunRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, workflow, generation, input, state, failure,
+               output, deadline, trigger, principal, act, needs_advance,
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at
+        FROM workflow_runs
+        WHERE id = $1
+        "#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| workflow_run_row!(row)).transpose()
+}
+
+/// Marks a run as needing advance (W3).
+///
+/// Step completion sources — run terminal transitions, human task
+/// resolution, timer firing, event-wait matches — set this in the same
+/// transaction that records the completion.
+pub async fn flag_for_advance(conn: &mut PgConnection, id: &str) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE workflow_runs
+        SET needs_advance = true, updated_at = now()
+        WHERE id = $1
+        "#,
+        id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Claims up to `limit` runs flagged for advance, taking the lease for
+/// `owner` until `expires_at` (`FOR UPDATE SKIP LOCKED`, so two replicas
+/// never advance the same run).
+pub async fn claim_for_advance(
+    conn: &mut PgConnection,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<WorkflowRunRow>> {
+    let rows = sqlx::query!(
+        r#"
+        UPDATE workflow_runs
+        SET lease_owner = $1, lease_expires_at = $2, needs_advance = false,
+            updated_at = now()
+        WHERE id IN (
+            SELECT id
+            FROM workflow_runs
+            WHERE needs_advance AND state IN ('pending', 'running')
+              AND (lease_expires_at IS NULL OR lease_expires_at < now())
+            ORDER BY id
+            FOR UPDATE SKIP LOCKED
+            LIMIT $3
+        )
+        RETURNING id, org_id, project, workflow, generation, input, state, failure,
+                  output, deadline, trigger, principal, act, needs_advance,
+                  lease_owner, lease_expires_at, created_at, updated_at, ended_at
+        "#,
+        owner,
+        expires_at,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| workflow_run_row!(row)).collect()
+}
+
+/// Moves a workflow run from `from` to `to`, optionally recording its output.
+///
+/// Returns `false` when the run is not in `from`, so a racing replica cannot
+/// double-apply a transition.
+#[allow(clippy::too_many_arguments)]
+pub async fn transition(
+    conn: &mut PgConnection,
+    id: &str,
+    from: WorkflowRunState,
+    to: WorkflowRunState,
+    failure: Option<&str>,
+    output: Option<&Value>,
+    ended: bool,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE workflow_runs
+        SET state = $3::text,
+            failure = COALESCE($4::text, failure),
+            output = COALESCE($5::jsonb, output),
+            updated_at = now(),
+            ended_at = CASE WHEN $6::boolean THEN now() ELSE ended_at END
+        WHERE id = $1 AND state = $2::text
+        "#,
+        id,
+        from.as_str(),
+        to.as_str(),
+        failure,
+        output,
+        ended
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Lists a workflow's runs newest first, paginated by keyset on the run id.
+pub async fn list_by_workflow(
+    conn: &mut PgConnection,
+    org_id: &str,
+    workflow: &str,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<WorkflowRunRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, workflow, generation, input, state, failure,
+               output, deadline, trigger, principal, act, needs_advance,
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at
+        FROM workflow_runs
+        WHERE org_id = $1 AND workflow = $2
+          AND ($3::text IS NULL OR id < $3::text)
+        ORDER BY id DESC
+        LIMIT $4
+        "#,
+        org_id,
+        workflow,
+        cursor,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| workflow_run_row!(row)).collect()
+}

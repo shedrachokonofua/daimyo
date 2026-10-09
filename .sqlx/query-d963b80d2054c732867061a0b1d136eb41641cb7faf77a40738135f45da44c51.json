@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE workflow_runs\n        SET state = $3::text,\n            failure = COALESCE($4::text, failure),\n            output = COALESCE($5::jsonb, output),\n            updated_at = now(),\n            ended_at = CASE WHEN $6::boolean THEN now() ELSE ended_at END\n        WHERE id = $1 AND state = $2::text\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d963b80d2054c732867061a0b1d136eb41641cb7faf77a40738135f45da44c51"
+}

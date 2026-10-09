@@ -1,0 +1,211 @@
+//! CEL validation for `Agent` triggers, `Workflow` graphs and `Policy` text (§11, W1).
+//!
+//! Every CEL expression in an `Agent` or `Workflow` spec is compiled here at
+//! controller time; a compile error becomes a `Ready=False` condition with
+//! reason [`CEL_INVALID_REASON`]. [`validate_policy`] parses Cedar text with
+//! the shared authorizer so an invalid policy is reported the same way.
+
+use daimyo_expr::{CEL_INVALID_REASON, Expr};
+use daimyo_types::crd::{AgentSpec, Condition, PolicySpec, WorkflowSpec};
+
+pub use daimyo_expr::CEL_INVALID_REASON as CEL_INVALID;
+
+/// Compiles every CEL expression in an `Agent` spec: each trigger's `filter`
+/// and `input` (§6.1).
+///
+/// Returns the `Ready=False` conditions, one per expression that does not
+/// compile; an empty vector means every expression compiled.
+pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
+    let mut conditions = Vec::new();
+    for (index, trigger) in agent.triggers.iter().enumerate() {
+        if let Some(filter) = &trigger.filter
+            && let Err(err) = Expr::compile(filter)
+        {
+            conditions.push(cel_invalid(format!(
+                "trigger {index} filter is invalid: {err}"
+            )));
+        }
+        if let Some(input) = &trigger.input
+            && let Err(err) = Expr::compile(input)
+        {
+            conditions.push(cel_invalid(format!(
+                "trigger {index} input is invalid: {err}"
+            )));
+        }
+    }
+    conditions
+}
+
+/// Compiles every CEL expression in a `Workflow` spec and validates its
+/// shape: triggers, every step's expressions recursively, and sibling step
+/// ids (§11).
+///
+/// Returns the `Ready=False` conditions; an empty vector means the spec is
+/// ready. Shape errors use reason `WorkflowInvalid`.
+pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<Condition> {
+    let mut conditions = Vec::new();
+    if let Err(err) = spec.validate() {
+        conditions.push(Condition::new(
+            "Ready",
+            "False",
+            "WorkflowInvalid",
+            format!("workflow shape is invalid: {err}"),
+        ));
+    }
+    if let Err(err) = input_schema_compiles(&spec.input.schema) {
+        conditions.push(Condition::new(
+            "Ready",
+            "False",
+            "SchemaInvalid",
+            format!("workflow input schema is invalid: {err}"),
+        ));
+    }
+    for (role, expr) in spec.cel_expressions() {
+        if let Err(err) = Expr::compile(expr) {
+            conditions.push(cel_invalid(format!("{role} expression is invalid: {err}")));
+        }
+    }
+    conditions
+}
+
+/// A `Ready=False` condition with reason [`CEL_INVALID_REASON`].
+pub fn cel_invalid(message: String) -> Condition {
+    Condition::new("Ready", "False", CEL_INVALID_REASON, message)
+}
+
+/// Parses `Policy` Cedar text with the shared authorizer.
+///
+/// Returns `None` when the text loads; otherwise the `Ready=False`
+/// condition (`PolicyInvalid`) explaining why.
+pub fn validate_policy(spec: &PolicySpec) -> Option<Condition> {
+    let id = "policy".to_owned();
+    match daimyo_authz::Authorizer::new(&[(id, spec.text.clone())]) {
+        Ok(_) => None,
+        Err(err) => Some(Condition::new(
+            "Ready",
+            "False",
+            "PolicyInvalid",
+            format!("policy text is invalid: {err}"),
+        )),
+    }
+}
+
+/// Checks that the workflow input schema compiles as a JSON Schema.
+fn input_schema_compiles(schema: &serde_json::Value) -> Result<(), String> {
+    jsonschema::validator_for(schema).map(|_| ()).map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn valid_agent_triggers_compile_clean() {
+        let agent: AgentSpec = serde_json::from_value(json!({
+            "project": "marrow",
+            "contract": "v1",
+            "image": "registry.example/marrow@sha256:abcd",
+            "resources": {"cpu": "1", "memory": "2Gi", "workspace": "4Gi"},
+            "operations": [],
+            "config": {"bundle": "marrow", "version": 1},
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.gitlab",
+                "filter": "event.data.object_kind == \"push\"",
+                "operation": "revise",
+                "input": "{\"commit\": event.data.after}"
+            }]
+        }))
+        .unwrap();
+        assert!(validate_agent_cel(&agent).is_empty());
+    }
+
+    #[test]
+    fn invalid_agent_trigger_is_cel_invalid() {
+        let agent: AgentSpec = serde_json::from_value(json!({
+            "project": "marrow",
+            "contract": "v1",
+            "image": "registry.example/marrow@sha256:abcd",
+            "resources": {"cpu": "1", "memory": "2Gi", "workspace": "4Gi"},
+            "operations": [],
+            "config": {"bundle": "marrow", "version": 1},
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.gitlab",
+                "filter": "event.data.",
+                "operation": "revise"
+            }]
+        }))
+        .unwrap();
+        let conditions = validate_agent_cel(&agent);
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0].r#type, "Ready");
+        assert_eq!(conditions[0].status, "False");
+        assert_eq!(conditions[0].reason, CEL_INVALID_REASON);
+    }
+
+    #[test]
+    fn section_11_2_workflow_compiles_clean() {
+        let workflow: daimyo_types::crd::Workflow = serde_yaml::from_str(
+            r#"
+spec:
+  project: siege
+  input:
+    schema: { type: object }
+  triggers:
+    - subject: daimyo.seven30.ext.ci
+      filter: 'event.data.status == "smoke_passed"'
+      input: '{"product": event.data.product}'
+  timeout: 6h
+  steps:
+    - id: attack
+      agent: { agent: siege, operation: attack, input: '{"sha": input.sha}' }
+    - id: triage
+      map:
+        items: 'steps.attack.output.findings'
+        maxConcurrency: 5
+        steps:
+          - id: review
+            humanTask:
+              title: '"Siege finding: " + item.title'
+              decisions: [accept, reject]
+          - id: file
+            condition: 'steps.review.output.decision == "accept"'
+            then:
+              - id: issue
+                agent: { agent: siege, operation: file-issue, input: '{"finding": item}' }
+"#,
+        )
+        .unwrap();
+        assert!(validate_workflow(&workflow.spec).is_empty());
+    }
+
+    #[test]
+    fn invalid_workflow_cel_is_cel_invalid() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{"id": "wait", "waitEvent": {"subject": "s", "filter": "event."}}]
+        }))
+        .unwrap();
+        let conditions = validate_workflow(&spec);
+        assert!(
+            conditions.iter().any(|c| c.reason == CEL_INVALID_REASON),
+            "{conditions:?}"
+        );
+    }
+
+    #[test]
+    fn workflow_shape_errors_are_reported() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": []
+        }))
+        .unwrap();
+        let conditions = validate_workflow(&spec);
+        assert!(
+            conditions.iter().any(|c| c.reason == "WorkflowInvalid"),
+            "{conditions:?}"
+        );
+    }
+}

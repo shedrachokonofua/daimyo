@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use daimyo_types::crd::{Resources, SandboxClassSpec};
 use daimyo_types::ids::OrgName;
 
+use crate::error::SandboxError;
 use crate::manifest::{self, CONTAINER, LABEL_ORG, LABEL_OWNER_RUN, LABEL_SANDBOX, PodRequest};
 use crate::service::{ExecEvent, ExecRequest, SandboxConfig, SandboxView};
-use crate::error::SandboxError;
 
 const IMAGE: &str = "registry.example/daimyo/shell@sha256:abc123";
 const SANDBOX: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
@@ -160,7 +160,10 @@ fn exec_events_serialize_as_the_sse_shapes() {
         timed_out: false,
     })
     .unwrap();
-    assert_eq!(exit, json!({"type": "exit", "exitCode": 2, "timedOut": false}));
+    assert_eq!(
+        exit,
+        json!({"type": "exit", "exitCode": 2, "timedOut": false})
+    );
 
     let killed: Value = serde_json::to_value(&ExecEvent::Exit {
         exit_code: None,
@@ -183,7 +186,7 @@ fn an_exec_request_round_trips_through_json() {
     };
     let json = serde_json::to_value(&request).unwrap();
     assert_eq!(json["command"][0], "bash");
-        assert_eq!(json["timeoutSeconds"], 30);
+    assert_eq!(json["timeoutSeconds"], 30);
     let back: ExecRequest = serde_json::from_value(json).unwrap();
     assert_eq!(back, request);
 }
@@ -212,7 +215,10 @@ fn problems_carry_the_status_and_extra_fields_of_the_spec() {
     };
     let problem = denied.problem();
     assert_eq!(problem.status(), 403);
-    assert_eq!(problem.extra["policies"], json!(["baseline-run-sandbox-owner"]));
+    assert_eq!(
+        problem.extra["policies"],
+        json!(["baseline-run-sandbox-owner"])
+    );
 
     let quota = SandboxError::Quota { retry_after: 30 };
     let problem = quota.problem();
@@ -225,7 +231,10 @@ fn problems_carry_the_status_and_extra_fields_of_the_spec() {
     };
     let problem = invalid.problem();
     assert_eq!(problem.status(), 422);
-    assert_eq!(problem.type_uri(), "https://daimyo.home.shdr.ch/errors/invalid-input");
+    assert_eq!(
+        problem.type_uri(),
+        "https://daimyo.home.shdr.ch/errors/invalid-input"
+    );
 
     let conflict = SandboxError::Conflict {
         id: SANDBOX.to_owned(),

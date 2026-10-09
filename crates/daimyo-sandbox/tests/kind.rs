@@ -30,8 +30,8 @@ use chrono::{TimeDelta, Utc};
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::{Namespace, Pod};
 use k8s_openapi::api::node::v1::RuntimeClass;
-use kube::api::{Api, ObjectMeta, PostParams};
 use kube::Client;
+use kube::api::{Api, ObjectMeta, PostParams};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -39,8 +39,8 @@ use daimyo_sandbox::{
     BoxStream, CreateSandbox, ExecEvent, ExecRequest, PodRequest, SandboxConfig, SandboxError,
     SandboxService, SandboxView, StaticPolicies, pod_name, sandbox_pod,
 };
-use daimyo_store::sandboxes::{self, NewSandbox, OwnerKind, SandboxState};
 use daimyo_store::Store;
+use daimyo_store::sandboxes::{self, NewSandbox, OwnerKind, SandboxState};
 use daimyo_types::crd::{Resources, SandboxClassSpec};
 use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
@@ -151,7 +151,11 @@ async fn store() -> Store {
         .await
         .expect("a test database");
     Store::migrate(&owner).await.expect("migrate");
-    let database = owner.rsplit('/').next().expect("a database name").to_owned();
+    let database = owner
+        .rsplit('/')
+        .next()
+        .expect("a database name")
+        .to_owned();
     let (scheme, rest) = base.split_once("://").expect("a url with scheme");
     let (creds, tail) = rest.split_once('@').expect("a url with credentials");
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
@@ -172,8 +176,8 @@ async fn seed(store: &Store) {
         .expect("org");
     let spec = serde_json::to_value(class()).unwrap();
     sandboxes::upsert_class(&mut tx, ORG, "shell", &spec, 1, true)
-    .await
-    .expect("class");
+        .await
+        .expect("class");
     tx.commit().await.expect("commit");
 }
 
@@ -214,7 +218,9 @@ async fn harness() -> (Store, SandboxService) {
 }
 
 /// Drains an event stream into the events it carried.
-async fn collect(mut stream: BoxStream<std::result::Result<ExecEvent, SandboxError>>) -> Vec<ExecEvent> {
+async fn collect(
+    mut stream: BoxStream<std::result::Result<ExecEvent, SandboxError>>,
+) -> Vec<ExecEvent> {
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
         events.push(event.expect("exec event"));
@@ -232,9 +238,7 @@ async fn drain(mut stream: BoxStream<std::result::Result<Bytes, SandboxError>>) 
 }
 
 /// A byte stream over `chunks`.
-fn bytes_of(
-    chunks: Vec<Vec<u8>>,
-) -> BoxStream<std::result::Result<Bytes, SandboxError>> {
+fn bytes_of(chunks: Vec<Vec<u8>>) -> BoxStream<std::result::Result<Bytes, SandboxError>> {
     Box::pin(futures::stream::iter(
         chunks
             .into_iter()

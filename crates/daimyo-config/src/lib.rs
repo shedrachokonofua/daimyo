@@ -11,7 +11,6 @@
 mod compile;
 mod controller;
 mod resolve;
-
 pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,
     SchemaResolver, compile_revision, content_hash, reason,

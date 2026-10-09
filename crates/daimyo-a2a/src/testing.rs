@@ -8,31 +8,32 @@
 //! for the life of the process, which is what makes `tasks/resubscribe` work.
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use daimyo_types::contract::RunMessage;
-use futures::stream::{self, Stream};
 use futures::StreamExt;
+use futures::stream::{self, Stream};
 use serde::Serialize;
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, RwLock};
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, broadcast};
 use url::Url;
 
 use crate::protocol::{
-    AgentCapabilities, AgentCard, AgentSkill, JsonRpcError, JsonRpcRequest, JsonRpcResponse, Message, MessageSendParams,
-    Part, Role, StreamResult, Task, TaskIdParams, TaskQueryParams, TaskState, TaskStatus, TaskStatusUpdateEvent,
-    CODE_INVALID_PARAMS, CODE_INVALID_REQUEST, CODE_METHOD_NOT_FOUND, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND,
-    KIND_MESSAGE, KIND_STATUS_UPDATE, KIND_TASK, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET,
-    METHOD_TASKS_RESUBSCRIBE,
+    AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
+    CODE_METHOD_NOT_FOUND, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse, KIND_MESSAGE, KIND_STATUS_UPDATE, KIND_TASK,
+    METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE,
+    Message, MessageSendParams, Part, Role, StreamResult, Task, TaskIdParams, TaskQueryParams,
+    TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 
 const OPERATION: &str = "say";
@@ -61,7 +62,9 @@ pub struct EchoAgent {
 
 impl std::fmt::Debug for EchoAgent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EchoAgent").field("base", &self.base.as_str()).finish()
+        f.debug_struct("EchoAgent")
+            .field("base", &self.base.as_str())
+            .finish()
     }
 }
 
@@ -77,7 +80,11 @@ impl EchoAgent {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let base: Url = format!("http://127.0.0.1:{port}").parse()?;
-        let app = Arc::new(App { base: base.clone(), tasks: RwLock::new(Vec::new()), ids: AtomicU64::new(1) });
+        let app = Arc::new(App {
+            base: base.clone(),
+            tasks: RwLock::new(Vec::new()),
+            ids: AtomicU64::new(1),
+        });
         let router = router(Arc::clone(&app));
         tokio::spawn(async move {
             axum::serve(listener, router).await.ok();
@@ -101,7 +108,12 @@ fn router(app: Arc<App>) -> Router {
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
-    let busy = app.tasks.read().await.iter().any(|task| !task.task.status.state.is_terminal());
+    let busy = app
+        .tasks
+        .read()
+        .await
+        .iter()
+        .any(|task| !task.task.status.state.is_terminal());
     Json(json!({"state": if busy { "busy" } else { "idle" }}))
 }
 
@@ -113,7 +125,11 @@ async fn card(State(app): State<Arc<App>>) -> Json<AgentCard> {
         url: app.base.to_string(),
         preferred_transport: Some("JSONRPC".to_owned()),
         version: "0.1.0".to_owned(),
-        capabilities: AgentCapabilities { streaming: Some(true), push_notifications: None, state_transition_history: None },
+        capabilities: AgentCapabilities {
+            streaming: Some(true),
+            push_notifications: None,
+            state_transition_history: None,
+        },
         default_input_modes: vec!["application/json".to_owned()],
         default_output_modes: vec!["application/json".to_owned()],
         skills: vec![AgentSkill {
@@ -130,18 +146,38 @@ async fn card(State(app): State<Arc<App>>) -> Json<AgentCard> {
 }
 
 async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> Response {
-    if !headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("").starts_with("application/json") {
-        return json_rpc(JsonRpcResponse::<Value>::failure(Value::Null, JsonRpcError::new(CODE_INVALID_REQUEST, "content type must be application/json")));
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .starts_with("application/json")
+    {
+        return json_rpc(JsonRpcResponse::<Value>::failure(
+            Value::Null,
+            JsonRpcError::new(
+                CODE_INVALID_REQUEST,
+                "content type must be application/json",
+            ),
+        ));
     }
     let request = match serde_json::from_str::<JsonRpcRequest<Value>>(&body) {
         Ok(request) if request.jsonrpc == "2.0" && !request.method.is_empty() => request,
-        _ => return json_rpc(JsonRpcResponse::<Value>::failure(Value::Null, JsonRpcError::new(CODE_INVALID_REQUEST, "invalid request"))),
+        _ => {
+            return json_rpc(JsonRpcResponse::<Value>::failure(
+                Value::Null,
+                JsonRpcError::new(CODE_INVALID_REQUEST, "invalid request"),
+            ));
+        }
     };
     let id = request.id.clone();
     let result = match request.method.as_str() {
         METHOD_MESSAGE_STREAM => message_stream(app, &request).await,
-        METHOD_TASKS_GET => tasks_get(&app, &request).await.map(|task| RpcReply::Json(Box::new(task))),
-        METHOD_TASKS_CANCEL => tasks_cancel(&app, &request).await.map(|task| RpcReply::Json(Box::new(task))),
+        METHOD_TASKS_GET => tasks_get(&app, &request)
+            .await
+            .map(|task| RpcReply::Json(Box::new(task))),
+        METHOD_TASKS_CANCEL => tasks_cancel(&app, &request)
+            .await
+            .map(|task| RpcReply::Json(Box::new(task))),
         METHOD_TASKS_RESUBSCRIBE => resubscribe(&app, &request).await,
         _ => Err(JsonRpcError::new(CODE_METHOD_NOT_FOUND, "method not found")),
     };
@@ -157,18 +193,35 @@ enum RpcReply {
     Stream(stream::BoxStream<'static, StreamResult>),
 }
 
-async fn message_stream(app: Arc<App>, request: &JsonRpcRequest<Value>) -> Result<RpcReply, JsonRpcError> {
+async fn message_stream(
+    app: Arc<App>,
+    request: &JsonRpcRequest<Value>,
+) -> Result<RpcReply, JsonRpcError> {
     let params: MessageSendParams = decode_params(request.params.as_ref())?;
-    let data = params.message.parts.iter().find_map(Part::data_value).cloned().ok_or_else(|| JsonRpcError::new(CODE_INVALID_PARAMS, "message needs one data part"))?;
-    let run_message: RunMessage = serde_json::from_value(Value::Object(data)).map_err(|error| JsonRpcError::new(CODE_INVALID_PARAMS, error.to_string()))?;
+    let data = params
+        .message
+        .parts
+        .iter()
+        .find_map(Part::data_value)
+        .cloned()
+        .ok_or_else(|| JsonRpcError::new(CODE_INVALID_PARAMS, "message needs one data part"))?;
+    let run_message: RunMessage = serde_json::from_value(Value::Object(data))
+        .map_err(|error| JsonRpcError::new(CODE_INVALID_PARAMS, error.to_string()))?;
     if run_message.operation.as_str() != OPERATION {
-        return Err(JsonRpcError::new(CODE_INVALID_PARAMS, format!("unknown operation {}", run_message.operation)));
+        return Err(JsonRpcError::new(
+            CODE_INVALID_PARAMS,
+            format!("unknown operation {}", run_message.operation),
+        ));
     }
 
     let n = app.ids.fetch_add(1, Ordering::Relaxed);
     let task_id = format!("task-{n}");
     let context_id = format!("ctx-{n}");
-    let sleep_ms = run_message.input.get("sleepMs").and_then(Value::as_u64).unwrap_or(0);
+    let sleep_ms = run_message
+        .input
+        .get("sleepMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let (live, _) = broadcast::channel(64);
     let subscription = live.subscribe();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -182,7 +235,12 @@ async fn message_stream(app: Arc<App>, request: &JsonRpcRequest<Value>) -> Resul
         metadata: None,
     };
     let opening = StreamResult::Task(task.clone());
-    app.tasks.write().await.push(TaskRecord { task, events: vec![opening.clone()], live: live.clone(), cancel: cancel_tx });
+    app.tasks.write().await.push(TaskRecord {
+        task,
+        events: vec![opening.clone()],
+        live: live.clone(),
+        cancel: cancel_tx,
+    });
 
     tokio::spawn(run_say(Say {
         app: Arc::clone(&app),
@@ -219,12 +277,26 @@ async fn run_say(mut say: Say) {
         }
     };
     emit(say.opening).await;
-    emit(status_event(&say.task_id, &say.context_id, TaskState::Working, Some(json!({"type": "text", "text": "echo"})), false)).await;
+    emit(status_event(
+        &say.task_id,
+        &say.context_id,
+        TaskState::Working,
+        Some(json!({"type": "text", "text": "echo"})),
+        false,
+    ))
+    .await;
 
     let mut left = Duration::from_millis(say.sleep_ms);
     loop {
         if *say.cancel.borrow() {
-            emit(status_event(&say.task_id, &say.context_id, TaskState::Canceled, None, true)).await;
+            emit(status_event(
+                &say.task_id,
+                &say.context_id,
+                TaskState::Canceled,
+                None,
+                true,
+            ))
+            .await;
             return;
         }
         if left.is_zero() {
@@ -237,7 +309,14 @@ async fn run_say(mut say: Say) {
         }
     }
     let result = json!({"result": {"echo": say.input}});
-    emit(status_event(&say.task_id, &say.context_id, TaskState::Completed, Some(result), true)).await;
+    emit(status_event(
+        &say.task_id,
+        &say.context_id,
+        TaskState::Completed,
+        Some(result),
+        true,
+    ))
+    .await;
 }
 
 async fn record(app: &App, task_id: &str, result: StreamResult) {
@@ -254,15 +333,25 @@ async fn record(app: &App, task_id: &str, result: StreamResult) {
 async fn tasks_get(app: &App, request: &JsonRpcRequest<Value>) -> Result<Task, JsonRpcError> {
     let params: TaskQueryParams = decode_params(request.params.as_ref())?;
     let tasks = app.tasks.read().await;
-    tasks.iter().find(|record| record.task.id == params.id).map(|record| record.task.clone()).ok_or_else(|| JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))
+    tasks
+        .iter()
+        .find(|record| record.task.id == params.id)
+        .map(|record| record.task.clone())
+        .ok_or_else(|| JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))
 }
 
 async fn tasks_cancel(app: &App, request: &JsonRpcRequest<Value>) -> Result<Task, JsonRpcError> {
     let params: TaskIdParams = decode_params(request.params.as_ref())?;
     let tasks = app.tasks.read().await;
-    let record = tasks.iter().find(|record| record.task.id == params.id).ok_or_else(|| JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))?;
+    let record = tasks
+        .iter()
+        .find(|record| record.task.id == params.id)
+        .ok_or_else(|| JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))?;
     if record.task.status.state.is_terminal() {
-        return Err(JsonRpcError::new(CODE_TASK_NOT_CANCELABLE, "task cannot be canceled"));
+        return Err(JsonRpcError::new(
+            CODE_TASK_NOT_CANCELABLE,
+            "task cannot be canceled",
+        ));
     }
     record.cancel.send(true).ok();
     Ok(record.task.clone())
@@ -271,7 +360,10 @@ async fn tasks_cancel(app: &App, request: &JsonRpcRequest<Value>) -> Result<Task
 async fn resubscribe(app: &App, request: &JsonRpcRequest<Value>) -> Result<RpcReply, JsonRpcError> {
     let params: TaskIdParams = decode_params(request.params.as_ref())?;
     let tasks = app.tasks.read().await;
-    let record = tasks.iter().find(|record| record.task.id == params.id).ok_or_else(|| JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))?;
+    let record = tasks
+        .iter()
+        .find(|record| record.task.id == params.id)
+        .ok_or_else(|| JsonRpcError::new(CODE_TASK_NOT_FOUND, "task not found"))?;
     // The receiver only observes sends made after `subscribe`, and `record`
     // needs the write lock this read lock excludes, so `replay` and the live
     // tail are disjoint and gapless.
@@ -279,11 +371,17 @@ async fn resubscribe(app: &App, request: &JsonRpcRequest<Value>) -> Result<RpcRe
     let replay = record.events.clone();
     let done = record.task.status.state.is_terminal();
     drop(tasks);
-    let tail = if done { stream::empty().boxed() } else { live_stream(receiver) };
+    let tail = if done {
+        stream::empty().boxed()
+    } else {
+        live_stream(receiver)
+    };
     Ok(RpcReply::Stream(stream::iter(replay).chain(tail).boxed()))
 }
 
-fn live_stream(receiver: broadcast::Receiver<StreamResult>) -> stream::BoxStream<'static, StreamResult> {
+fn live_stream(
+    receiver: broadcast::Receiver<StreamResult>,
+) -> stream::BoxStream<'static, StreamResult> {
     stream::unfold((receiver, false), |(mut receiver, done)| async move {
         if done {
             return None;
@@ -307,7 +405,8 @@ fn decode_params<T: serde::de::DeserializeOwned>(value: Option<&Value>) -> Resul
     let Some(value) = value else {
         return Err(JsonRpcError::new(CODE_INVALID_PARAMS, "missing params"));
     };
-    serde_json::from_value(value.clone()).map_err(|error| JsonRpcError::new(CODE_INVALID_PARAMS, error.to_string()))
+    serde_json::from_value(value.clone())
+        .map_err(|error| JsonRpcError::new(CODE_INVALID_PARAMS, error.to_string()))
 }
 
 fn status_of(state: TaskState, data: Option<Value>) -> TaskStatus {
@@ -322,10 +421,20 @@ fn status_of(state: TaskState, data: Option<Value>) -> TaskStatus {
         extensions: Vec::new(),
         reference_task_ids: Vec::new(),
     });
-    TaskStatus { state, message, timestamp: Some(Utc::now().to_rfc3339()) }
+    TaskStatus {
+        state,
+        message,
+        timestamp: Some(Utc::now().to_rfc3339()),
+    }
 }
 
-fn status_event(task_id: &str, context_id: &str, state: TaskState, data: Option<Value>, is_final: bool) -> StreamResult {
+fn status_event(
+    task_id: &str,
+    context_id: &str,
+    state: TaskState,
+    data: Option<Value>,
+    is_final: bool,
+) -> StreamResult {
     StreamResult::StatusUpdate(TaskStatusUpdateEvent {
         kind: KIND_STATUS_UPDATE.to_owned(),
         task_id: task_id.to_owned(),
@@ -342,12 +451,22 @@ where
 {
     let frames = events.map(move |result| {
         let response = JsonRpcResponse::success(id.clone(), result);
-        Ok::<_, Infallible>(Event::default().json_data(response).unwrap_or_else(|_| Event::default().comment("unserializable")))
+        Ok::<_, Infallible>(
+            Event::default()
+                .json_data(response)
+                .unwrap_or_else(|_| Event::default().comment("unserializable")),
+        )
     });
-    Sse::new(frames).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response()
+    Sse::new(frames)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 fn json_rpc<T: Serialize>(response: JsonRpcResponse<T>) -> Response {
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], Json(response)).into_response()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Json(response),
+    )
+        .into_response()
 }
-

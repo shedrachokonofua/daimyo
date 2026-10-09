@@ -1,0 +1,116 @@
+//! Queries over the `policies` table: Cedar text mirrored from `Policy` CRs.
+//!
+//! The controller mirrors every `Policy` CR's text; the engine's
+//! `AuthzSource` loads the org's rows to build its [`Authorizer`]. Rows
+//! carry the optional project scope from `Policy.spec.project`.
+
+use chrono::{DateTime, Utc};
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// A mirrored `Policy` row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyRow {
+    /// Policy name (the CR name), stable across generations.
+    pub name: String,
+    /// Project the policy applies to; `None` means the whole org.
+    pub project: Option<String>,
+    /// Cedar policy text.
+    pub text: String,
+    /// Generation of the spec this row reflects.
+    pub generation: i64,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Inserts or updates the mirrored policy row.
+pub async fn upsert(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    project: Option<&str>,
+    text: &str,
+    generation: i64,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO policies (org_id, name, project, text, generation, updated_at)
+        VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (org_id, name) DO UPDATE
+            SET project = EXCLUDED.project,
+                text = EXCLUDED.text,
+                generation = EXCLUDED.generation,
+                updated_at = now()
+        "#,
+        org_id,
+        name,
+        project,
+        text,
+        generation
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one policy row.
+pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<PolicyRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT name, project, text, generation, updated_at
+        FROM policies
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| PolicyRow {
+        name: row.name,
+        project: row.project,
+        text: row.text,
+        generation: row.generation,
+        updated_at: row.updated_at,
+    }))
+}
+
+/// Lists every policy of an org, ordered by name.
+///
+/// The engine builds one [`Authorizer`] per org from these rows.
+pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<PolicyRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT name, project, text, generation, updated_at
+        FROM policies
+        WHERE org_id = $1
+        ORDER BY name
+        "#,
+        org_id
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| PolicyRow {
+            name: row.name,
+            project: row.project,
+            text: row.text,
+            generation: row.generation,
+            updated_at: row.updated_at,
+        })
+        .collect())
+}
+
+/// Deletes a mirrored policy row, e.g. when its CR is deleted.
+pub async fn delete(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM policies WHERE org_id = $1 AND name = $2",
+        org_id,
+        name
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}

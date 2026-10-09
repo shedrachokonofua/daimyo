@@ -14,9 +14,9 @@ mod exec;
 mod manifest;
 mod path;
 mod service;
-mod ttl;
 #[cfg(test)]
 mod tests;
+mod ttl;
 
 pub use error::{Result, SandboxError};
 pub use exec::BoxStream;

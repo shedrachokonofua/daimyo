@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE event_waits\n        SET matched_at = now()\n        WHERE id = $1 AND matched_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8588ce6789100474daa30c2c91765b4af6bfa602eafff4a83e9b2f86c19aa440"
+}

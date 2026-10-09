@@ -1,0 +1,309 @@
+//! Queries over the `workflow_steps` table (§11, W2).
+//!
+//! Steps are keyed by `(workflow_run_id, step_path, attempt)`: the step path
+//! (e.g. `triage[3].review`) locates the step in the graph, and the attempt
+//! counts retries of that step (W4).
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// The lifecycle of one step attempt (§11.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkflowStepState {
+    /// Admitted but not yet started.
+    Pending,
+    /// Started and awaiting completion.
+    Running,
+    /// Completed; `output` holds the step's output.
+    Succeeded,
+    /// Failed; `error` says why.
+    Failed,
+    /// Skipped by a `condition` branch or a cancelled run.
+    Skipped,
+}
+
+impl WorkflowStepState {
+    /// The text stored in the `state` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Whether the attempt will never change state again.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Skipped)
+    }
+}
+
+impl std::fmt::Display for WorkflowStepState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WorkflowStepState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "skipped" => Ok(Self::Skipped),
+            other => Err(format!("unknown workflow step state {other:?}")),
+        }
+    }
+}
+
+/// One step attempt row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowStepRow {
+    /// The workflow run this step belongs to.
+    pub workflow_run_id: String,
+    /// Owning org.
+    pub org_id: String,
+    /// Dotted path locating the step, e.g. `triage[3].review` (W2).
+    pub step_path: String,
+    /// The step id within its siblings.
+    pub step_id: String,
+    /// Step type name (§11.1 table).
+    pub step_type: String,
+    /// Current state.
+    pub state: WorkflowStepState,
+    /// Attempt number, starting at 1 (W4).
+    pub attempt: i32,
+    /// The evaluated step input.
+    pub input: Option<Value>,
+    /// The step output, once succeeded.
+    pub output: Option<Value>,
+    /// Why the step failed, when it did.
+    pub error: Option<String>,
+    /// The agent run created by an `agent` step, if any.
+    pub run_id: Option<String>,
+    /// The human task created by a `humanTask` step, if any.
+    pub human_task_id: Option<String>,
+    /// The timer created by a `timer` step, if any.
+    pub timer_id: Option<String>,
+    /// When the attempt started.
+    pub started_at: DateTime<Utc>,
+    /// When the attempt reached a terminal state.
+    pub ended_at: Option<DateTime<Utc>>,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Maps a `workflow_steps` row returned by any query below.
+macro_rules! workflow_step_row {
+    ($row:expr) => {{
+        let row = $row;
+        Ok::<_, crate::error::StoreError>(WorkflowStepRow {
+            workflow_run_id: row.workflow_run_id,
+            org_id: row.org_id,
+            step_path: row.step_path,
+            step_id: row.step_id,
+            step_type: row.step_type,
+            state: crate::store::parse_enum("workflow step state", &row.state)?,
+            attempt: row.attempt,
+            input: row.input,
+            output: row.output,
+            error: row.error,
+            run_id: row.run_id,
+            human_task_id: row.human_task_id,
+            timer_id: row.timer_id,
+            started_at: row.started_at,
+            ended_at: row.ended_at,
+            updated_at: row.updated_at,
+        })
+    }};
+}
+
+/// The values of a step attempt that are written on insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewWorkflowStep {
+    /// The workflow run this step belongs to.
+    pub workflow_run_id: String,
+    /// Owning org.
+    pub org: String,
+    /// Dotted path locating the step (W2).
+    pub step_path: String,
+    /// The step id within its siblings.
+    pub step_id: String,
+    /// Step type name (§11.1 table).
+    pub step_type: String,
+    /// The evaluated step input.
+    pub input: Option<Value>,
+    /// The agent run created by an `agent` step, if any.
+    pub run_id: Option<String>,
+    /// The human task created by a `humanTask` step, if any.
+    pub human_task_id: Option<String>,
+    /// The timer created by a `timer` step, if any.
+    pub timer_id: Option<String>,
+}
+
+/// Inserts a step attempt in the `running` state.
+///
+/// Attempt numbers start at 1: pass the next attempt for a retry of the same
+/// step path.
+pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i32) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO workflow_steps (
+            workflow_run_id, org_id, step_path, step_id, step_type, state,
+            attempt, input, run_id, human_task_id, timer_id
+        )
+        VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10)
+        "#,
+        step.workflow_run_id,
+        step.org,
+        step.step_path,
+        step.step_id,
+        step.step_type,
+        attempt,
+        step.input,
+        step.run_id,
+        step.human_task_id,
+        step.timer_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one step attempt.
+pub async fn get(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+) -> Result<Option<WorkflowStepRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, run_id, human_task_id, timer_id,
+               started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
+        "#,
+        workflow_run_id,
+        step_path,
+        attempt
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| workflow_step_row!(row)).transpose()
+}
+
+/// Lists every attempt of a run's steps, ordered by path and attempt.
+pub async fn list_by_run(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+) -> Result<Vec<WorkflowStepRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, run_id, human_task_id, timer_id,
+               started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE workflow_run_id = $1
+        ORDER BY step_path, attempt
+        "#,
+        workflow_run_id
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| workflow_step_row!(row))
+        .collect()
+}
+
+/// Completes a running attempt, recording its output.
+///
+/// Returns `false` when the attempt is not `running`, so a racing
+/// completion cannot double-apply.
+pub async fn complete(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    output: &Value,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE workflow_steps
+        SET state = 'succeeded', output = $4::jsonb, ended_at = now(),
+            updated_at = now()
+        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
+          AND state = 'running'
+        "#,
+        workflow_run_id,
+        step_path,
+        attempt,
+        output
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Fails a running attempt, recording why.
+///
+/// Returns `false` when the attempt is not `running`.
+pub async fn fail(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    error: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE workflow_steps
+        SET state = 'failed', error = $4::text, ended_at = now(),
+            updated_at = now()
+        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
+          AND state = 'running'
+        "#,
+        workflow_run_id,
+        step_path,
+        attempt,
+        error
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Records the agent run an `agent` step attempt created, for crash resume
+/// (§11.3): a reconciled step reattaches to this run instead of starting
+/// another.
+pub async fn set_run(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    run_id: &str,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE workflow_steps
+        SET run_id = $4::text, updated_at = now()
+        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
+        "#,
+        workflow_run_id,
+        step_path,
+        attempt,
+        run_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}

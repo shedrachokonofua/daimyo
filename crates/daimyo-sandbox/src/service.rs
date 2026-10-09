@@ -64,7 +64,12 @@ impl StaticPolicies {
     }
 
     /// Adds one policy to an org.
-    pub fn with(mut self, org: impl Into<String>, id: impl Into<String>, text: impl Into<String>) -> Self {
+    pub fn with(
+        mut self,
+        org: impl Into<String>,
+        id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
         self.by_org
             .entry(org.into())
             .or_default()
@@ -250,8 +255,7 @@ impl SandboxService {
         id: &str,
         req: ExecRequest,
         stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
-    ) -> std::result::Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>, Problem>
-    {
+    ) -> std::result::Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>, Problem> {
         self.exec_stream(principal, id, req, stdin)
             .await
             .map_err(Into::into)
@@ -396,7 +400,8 @@ impl SandboxService {
         let mut tx = self.store.org_tx(org).await?;
         if let Some(key) = &req.idempotency_key
             && let Some(existing) =
-                daimyo_store::idempotency::get(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key).await?
+                daimyo_store::idempotency::get(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key)
+                    .await?
         {
             let row = sandboxes::get(&mut tx, &existing)
                 .await?
@@ -455,12 +460,7 @@ impl SandboxService {
     }
 
     /// Authorizes `action` against the sandbox and requires it to be usable.
-    async fn usable(
-        &self,
-        principal: &Principal,
-        id: &str,
-        action: Action,
-    ) -> Result<SandboxRow> {
+    async fn usable(&self, principal: &Principal, id: &str, action: Action) -> Result<SandboxRow> {
         let mut tx = self.store.org_tx(principal.org()).await?;
         let row = sandboxes::get(&mut tx, id)
             .await?
@@ -617,18 +617,20 @@ impl SandboxService {
 
     /// The `calls` and `sandboxes` a run principal's revision permits (§7.4).
     async fn run_context(&self, principal: &Principal) -> Result<AuthzContext> {
-        let Principal::Run { org, agent, revision, .. } = principal else {
+        let Principal::Run {
+            org,
+            agent,
+            revision,
+            ..
+        } = principal
+        else {
             return Ok(AuthzContext::default());
         };
         let mut tx = self.store.org_tx(org).await?;
-        let compiled = daimyo_store::revisions::get(
-            &mut tx,
-            org.as_str(),
-            agent.as_str(),
-            revision.as_str(),
-        )
-        .await?
-        .map(|row| row.compiled);
+        let compiled =
+            daimyo_store::revisions::get(&mut tx, org.as_str(), agent.as_str(), revision.as_str())
+                .await?
+                .map(|row| row.compiled);
         let permits: RevisionPermits = compiled
             .and_then(|compiled| serde_json::from_value(compiled).ok())
             .unwrap_or_default();
@@ -688,7 +690,9 @@ impl SandboxService {
             Principal::Run { run, .. } => Some(
                 daimyo_store::runs::get(conn, run)
                     .await?
-                    .ok_or_else(|| SandboxError::NotFound { id: run.to_string() })?
+                    .ok_or_else(|| SandboxError::NotFound {
+                        id: run.to_string(),
+                    })?
                     .deadline,
             ),
             _ => None,
@@ -856,21 +860,13 @@ impl SandboxService {
             0,
             json!({ "id": id, "state": state.as_str(), "class": class }),
         );
-        daimyo_store::outbox::insert(
-            conn,
-            org.as_str(),
-            &sandbox_subject(org, id),
-            &json!(event),
-        )
-        .await?;
+        daimyo_store::outbox::insert(conn, org.as_str(), &sandbox_subject(org, id), &json!(event))
+            .await?;
         Ok(())
     }
 
     fn pods(&self, org: &OrgName) -> Api<Pod> {
-        Api::namespaced(
-            self.kube.clone(),
-            &daimyo_types::crd::runs_namespace(org),
-        )
+        Api::namespaced(self.kube.clone(), &daimyo_types::crd::runs_namespace(org))
     }
 }
 
@@ -902,7 +898,9 @@ fn pod_running(pod: &Pod) -> bool {
 
 fn pod_failed(pod: &Pod) -> bool {
     matches!(
-        pod.status.as_ref().and_then(|status| status.phase.as_deref()),
+        pod.status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref()),
         Some("Failed" | "Succeeded")
     )
 }

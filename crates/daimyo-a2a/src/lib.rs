@@ -16,7 +16,8 @@ pub mod testing;
 pub use client::{A2aClient, A2aStream, StreamItem, Terminal};
 pub use error::A2aError;
 pub use protocol::{
-    AgentCapabilities, AgentCard, AgentSkill, Artifact, FileContent, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    Message, MessageSendConfiguration, MessageSendParams, Part, Role, StreamResult, Task, TaskArtifactUpdateEvent,
-    TaskIdParams, TaskQueryParams, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    AgentCapabilities, AgentCard, AgentSkill, Artifact, FileContent, JsonRpcError, JsonRpcRequest,
+    JsonRpcResponse, Message, MessageSendConfiguration, MessageSendParams, Part, Role,
+    StreamResult, Task, TaskArtifactUpdateEvent, TaskIdParams, TaskQueryParams, TaskState,
+    TaskStatus, TaskStatusUpdateEvent,
 };

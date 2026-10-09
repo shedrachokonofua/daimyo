@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use daimyo_sandbox::{
     CreateSandbox, PolicySource, SandboxConfig, SandboxError, SandboxService, StaticPolicies,
 };
-use daimyo_store::sandboxes::{self, SandboxState};
 use daimyo_store::Store;
+use daimyo_store::sandboxes::{self, SandboxState};
 use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
 use daimyo_types::events::SANDBOX_V1;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
@@ -83,7 +83,11 @@ async fn store() -> Store {
         .await
         .expect("a test database");
     Store::migrate(&owner).await.expect("migrate");
-    let database = owner.rsplit('/').next().expect("a database name").to_owned();
+    let database = owner
+        .rsplit('/')
+        .next()
+        .expect("a database name")
+        .to_owned();
     let (scheme, rest) = base.split_once("://").expect("a url with scheme");
     let (creds, tail) = rest.split_once('@').expect("a url with credentials");
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
@@ -182,10 +186,8 @@ fn permitting_service(store: Store) -> SandboxService {
 
 /// A client that never reaches a cluster: these tests stop before any pod work.
 fn fake_client() -> kube::Client {
-    kube::Client::try_from(kube::Config::new(
-        "http://127.0.0.1:1".parse().unwrap(),
-    ))
-    .expect("a client that is never used")
+    kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+        .expect("a client that is never used")
 }
 
 fn request(key: Option<&str>) -> CreateSandbox {
@@ -348,9 +350,15 @@ async fn a_run_principal_may_not_use_another_runs_sandbox() {
     )
     .await
     .expect("insert");
-    sandboxes::transition(&mut tx, RUN, SandboxState::Creating, SandboxState::Ready, None)
-        .await
-        .expect("transition");
+    sandboxes::transition(
+        &mut tx,
+        RUN,
+        SandboxState::Creating,
+        SandboxState::Ready,
+        None,
+    )
+    .await
+    .expect("transition");
     tx.commit().await.expect("commit");
 
     let problem = service
@@ -430,8 +438,9 @@ async fn state_changes_are_emitted_to_the_outbox() {
 
     let events = events(&store, &row.id).await;
     assert!(
-        events.iter().any(|event| event["type"] == SANDBOX_V1
-            && event["data"]["state"] == "creating"),
+        events
+            .iter()
+            .any(|event| event["type"] == SANDBOX_V1 && event["data"]["state"] == "creating"),
         "creating must be published: {events:?}"
     );
     assert!(
@@ -489,7 +498,9 @@ async fn a_run_ending_deletes_its_sandboxes() {
         .expect("the run's sandboxes are gone");
 
     let mut tx = store.engine_tx().await.expect("tx");
-    let mine = sandboxes::list_owned_by_run(&mut tx, RUN).await.expect("list");
+    let mine = sandboxes::list_owned_by_run(&mut tx, RUN)
+        .await
+        .expect("list");
     let theirs = sandboxes::list_owned_by_run(&mut tx, OTHER_RUN)
         .await
         .expect("list");

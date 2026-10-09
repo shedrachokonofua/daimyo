@@ -61,8 +61,9 @@ impl SandboxError {
     /// The problem a caller sees for this failure (§16).
     pub fn problem(&self) -> Problem {
         match self {
-            SandboxError::Denied { policies } => Problem::new(ProblemKind::PolicyDenied)
-                .with_extra("policies", json!(policies)),
+            SandboxError::Denied { policies } => {
+                Problem::new(ProblemKind::PolicyDenied).with_extra("policies", json!(policies))
+            }
             SandboxError::NotFound { .. } => Problem::new(ProblemKind::NotFound),
             SandboxError::ClassNotReady { class } => Problem::new(ProblemKind::NotFound)
                 .with_detail(format!("sandbox class {class} is not ready")),
@@ -72,8 +73,9 @@ impl SandboxError {
             SandboxError::Quota { retry_after } => Problem::new(ProblemKind::QuotaExceeded)
                 .with_extra("limit", json!("sandboxes"))
                 .with_extra("retry_after", json!(retry_after)),
-            SandboxError::Conflict { id, state } => Problem::new(ProblemKind::Conflict)
-                .with_detail(format!("sandbox {id} is {state}")),
+            SandboxError::Conflict { id, state } => {
+                Problem::new(ProblemKind::Conflict).with_detail(format!("sandbox {id} is {state}"))
+            }
             SandboxError::Store(_) | SandboxError::Kube(_) | SandboxError::Exec(_) => {
                 Problem::new(ProblemKind::Unavailable)
                     .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER))

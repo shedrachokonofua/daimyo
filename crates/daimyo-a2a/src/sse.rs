@@ -4,11 +4,11 @@
 //! field. Events are separated by a blank line; a line break inside `data` is
 //! written as consecutive `data:` lines, which this decoder rejoins with `\n`.
 
-use tokio_util::bytes::Bytes;
 use futures::Stream;
 use serde::de::DeserializeOwned;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use tokio_util::bytes::Bytes;
 
 use crate::error::A2aError;
 use crate::protocol::{JsonRpcResponse, StreamResult};
@@ -38,7 +38,11 @@ pub struct SseDecoder<S> {
 impl<S> SseDecoder<S> {
     /// Wraps `inner`.
     pub fn new(inner: S) -> Self {
-        Self { inner, buf: Vec::new(), finished: false }
+        Self {
+            inner,
+            buf: Vec::new(),
+            finished: false,
+        }
     }
 }
 
@@ -96,7 +100,11 @@ fn event_boundary(buf: &[u8]) -> Option<Boundary> {
         if buf[i] == b'\n' && buf[i + 1] == b'\n' {
             return Some(Boundary { at: i, skip: 2 });
         }
-        if buf[i] == b'\r' && buf[i + 1] == b'\n' && i + 3 < buf.len() && buf[i + 2] == b'\r' && buf[i + 3] == b'\n'
+        if buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && i + 3 < buf.len()
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
         {
             return Some(Boundary { at: i, skip: 4 });
         }
@@ -107,7 +115,8 @@ fn event_boundary(buf: &[u8]) -> Option<Boundary> {
 
 /// Parses one event block. `Ok(None)` is a comment-only or empty block.
 fn parse_event(raw: &[u8]) -> Result<Option<SseEvent>, A2aError> {
-    let text = std::str::from_utf8(raw).map_err(|_| A2aError::Malformed("event is not utf-8".to_owned()))?;
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| A2aError::Malformed("event is not utf-8".to_owned()))?;
     let mut event = None;
     let mut id = None;
     let mut data: Vec<&str> = Vec::new();
@@ -128,7 +137,11 @@ fn parse_event(raw: &[u8]) -> Result<Option<SseEvent>, A2aError> {
     if data.is_empty() && event.is_none() {
         return Ok(None);
     }
-    Ok(Some(SseEvent { event, data: data.join("\n"), id }))
+    Ok(Some(SseEvent {
+        event,
+        data: data.join("\n"),
+        id,
+    }))
 }
 
 /// Decodes a `message/stream` or `tasks/resubscribe` body into JSON-RPC responses.
@@ -178,7 +191,8 @@ mod tests {
     #[tokio::test]
     async fn accepts_crlf_and_ignores_comments() {
         let raw = ": keep-alive\r\ndata: {\"ok\":true}\r\n\r\n";
-        let mut decoded = SseDecoder::new(futures::stream::iter([Ok::<_, String>(Bytes::from(raw))]));
+        let mut decoded =
+            SseDecoder::new(futures::stream::iter([Ok::<_, String>(Bytes::from(raw))]));
         let event = decoded.next().await.unwrap().unwrap();
         assert_eq!(event.data, "{\"ok\":true}");
     }

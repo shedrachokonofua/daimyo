@@ -10,16 +10,16 @@ use std::pin::Pin;
 use daimyo_types::contract::{AgentEvent, Blocked, RunMessage};
 use futures::{Stream, StreamExt};
 use reqwest::Client;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use url::Url;
 
 use crate::error::A2aError;
 use crate::protocol::{
-    AgentCard, JsonRpcRequest, JsonRpcResponse, Message, MessageSendParams, Part, Role, StreamResult, Task,
-    TaskIdParams, TaskQueryParams, TaskState, TaskStatusUpdateEvent, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL,
-    METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE,
+    AgentCard, JsonRpcRequest, JsonRpcResponse, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL,
+    METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE, Message, MessageSendParams, Part, Role,
+    StreamResult, Task, TaskIdParams, TaskQueryParams, TaskState, TaskStatusUpdateEvent,
 };
 use crate::sse;
 
@@ -77,12 +77,25 @@ impl A2aClient {
 
     /// Fetches `/.well-known/agent-card.json`.
     pub async fn card(&self) -> Result<AgentCard, A2aError> {
-        Ok(self.http.get(self.url(&[".well-known", "agent-card.json"])?).send().await?.error_for_status()?.json().await?)
+        Ok(self
+            .http
+            .get(self.url(&[".well-known", "agent-card.json"])?)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// Whether `GET /readyz` returns 200.
     pub async fn ready(&self) -> Result<bool, A2aError> {
-        Ok(self.http.get(self.url(&["readyz"])?).send().await?.status().is_success())
+        Ok(self
+            .http
+            .get(self.url(&["readyz"])?)
+            .send()
+            .await?
+            .status()
+            .is_success())
     }
 
     /// Opens `message/stream` for one run (§13.2).
@@ -90,27 +103,60 @@ impl A2aClient {
     /// The message carries a single data part: the [`RunMessage`].
     pub async fn message_stream(&self, msg: &RunMessage) -> Result<A2aStream, A2aError> {
         let message = Message::user_data(self.request_id(), msg)?;
-        self.stream(METHOD_MESSAGE_STREAM, &MessageSendParams { message, configuration: None, metadata: None })
-            .await
+        self.stream(
+            METHOD_MESSAGE_STREAM,
+            &MessageSendParams {
+                message,
+                configuration: None,
+                metadata: None,
+            },
+        )
+        .await
     }
 
     /// Resumes the event stream of a task after a disconnect (§8.5).
     pub async fn resubscribe(&self, task_id: &str) -> Result<A2aStream, A2aError> {
-        self.stream(METHOD_TASKS_RESUBSCRIBE, &TaskIdParams { id: task_id.to_owned(), metadata: None }).await
+        self.stream(
+            METHOD_TASKS_RESUBSCRIBE,
+            &TaskIdParams {
+                id: task_id.to_owned(),
+                metadata: None,
+            },
+        )
+        .await
     }
 
     /// Requests cancellation of a task (`tasks/cancel`).
     pub async fn cancel(&self, task_id: &str) -> Result<(), A2aError> {
-        let _: Task = self.rpc(METHOD_TASKS_CANCEL, &TaskIdParams { id: task_id.to_owned(), metadata: None }).await?;
+        let _: Task = self
+            .rpc(
+                METHOD_TASKS_CANCEL,
+                &TaskIdParams {
+                    id: task_id.to_owned(),
+                    metadata: None,
+                },
+            )
+            .await?;
         Ok(())
     }
 
     /// Fetches the current task (`tasks/get`).
     pub async fn get(&self, task_id: &str) -> Result<Task, A2aError> {
-        self.rpc(METHOD_TASKS_GET, &TaskQueryParams { id: task_id.to_owned(), history_length: None }).await
+        self.rpc(
+            METHOD_TASKS_GET,
+            &TaskQueryParams {
+                id: task_id.to_owned(),
+                history_length: None,
+            },
+        )
+        .await
     }
 
-    async fn rpc<P: Serialize, T: DeserializeOwned>(&self, method: &str, params: &P) -> Result<T, A2aError> {
+    async fn rpc<P: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<T, A2aError> {
         let request = JsonRpcRequest::new(self.request_id(), method, params);
         let response = self
             .http
@@ -124,35 +170,53 @@ impl A2aClient {
         match (response.result, response.error) {
             (Some(result), None) => Ok(result),
             (_, Some(error)) => Err(A2aError::rpc(&error)),
-            (None, None) => Err(A2aError::Malformed("response has neither result nor error".to_owned())),
+            (None, None) => Err(A2aError::Malformed(
+                "response has neither result nor error".to_owned(),
+            )),
         }
     }
 
     async fn stream<P: Serialize>(&self, method: &str, params: &P) -> Result<A2aStream, A2aError> {
         let request = JsonRpcRequest::new(self.request_id(), method, params);
-        let response = self.http.post(self.base.clone()).json(&request).send().await?;
+        let response = self
+            .http
+            .post(self.base.clone())
+            .json(&request)
+            .send()
+            .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             let body = body.chars().take(512).collect();
             return Err(A2aError::Status { status, body });
         }
-        let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
         if !content_type.starts_with("text/event-stream") {
-            return Err(A2aError::Malformed(format!("expected text/event-stream, got {content_type:?}")));
+            return Err(A2aError::Malformed(format!(
+                "expected text/event-stream, got {content_type:?}"
+            )));
         }
         let body = response.bytes_stream();
         Ok(Box::pin(map_stream(Box::pin(sse::decode_responses(body)))))
     }
 
     fn request_id(&self) -> String {
-        self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string()
+        self.next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string()
     }
 
     fn url(&self, segments: &[&str]) -> Result<Url, A2aError> {
         let mut url = self.base.clone();
         {
-            let mut path = url.path_segments_mut().map_err(|_| A2aError::Malformed("base url is not a base".to_owned()))?;
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| A2aError::Malformed("base url is not a base".to_owned()))?;
             for segment in segments {
                 path.push(segment);
             }
@@ -175,51 +239,67 @@ where
 {
     let started = false;
     let finished = false;
-    futures::stream::unfold((responses, started, finished), |(mut responses, mut started, mut finished)| async move {
-        if finished {
-            return None;
-        }
-        loop {
-            let response = match responses.next().await {
-                None if started => return Some((Err(A2aError::Truncated), (responses, started, true))),
-                None => return None,
-                Some(result) => result,
-            };
-            let response = match response {
-                Ok(response) => response,
-                Err(error) => return Some((Err(error), (responses, started, true))),
-            };
-            if let Some(error) = &response.error {
-                return Some((Err(A2aError::rpc(error)), (responses, started, true)));
+    futures::stream::unfold(
+        (responses, started, finished),
+        |(mut responses, mut started, mut finished)| async move {
+            if finished {
+                return None;
             }
-            let Some(result) = response.result else {
-                return Some((
-                    Err(A2aError::Malformed("response has neither result nor error".to_owned())),
-                    (responses, started, true),
-                ));
-            };
-            match result {
-                StreamResult::Task(task) if !started => {
-                    started = true;
-                    return Some((Ok(StreamItem::Started { task_id: task.id }), (responses, started, finished)));
-                }
-                StreamResult::Task(_) => {}
-                StreamResult::Message(_) => {}
-                StreamResult::ArtifactUpdate(_) => {}
-                StreamResult::StatusUpdate(event) => match map_status(&event) {
-                    Ok(MapOutcome::Event(item)) => {
-                        return Some((Ok(StreamItem::Event(item)), (responses, started, finished)));
+            loop {
+                let response = match responses.next().await {
+                    None if started => {
+                        return Some((Err(A2aError::Truncated), (responses, started, true)));
                     }
-                    Ok(MapOutcome::Terminal(terminal)) => {
-                        finished = true;
-                        return Some((Ok(StreamItem::Terminal(terminal)), (responses, started, finished)));
-                    }
-                    Ok(MapOutcome::Ignore) => {}
+                    None => return None,
+                    Some(result) => result,
+                };
+                let response = match response {
+                    Ok(response) => response,
                     Err(error) => return Some((Err(error), (responses, started, true))),
-                },
+                };
+                if let Some(error) = &response.error {
+                    return Some((Err(A2aError::rpc(error)), (responses, started, true)));
+                }
+                let Some(result) = response.result else {
+                    return Some((
+                        Err(A2aError::Malformed(
+                            "response has neither result nor error".to_owned(),
+                        )),
+                        (responses, started, true),
+                    ));
+                };
+                match result {
+                    StreamResult::Task(task) if !started => {
+                        started = true;
+                        return Some((
+                            Ok(StreamItem::Started { task_id: task.id }),
+                            (responses, started, finished),
+                        ));
+                    }
+                    StreamResult::Task(_) => {}
+                    StreamResult::Message(_) => {}
+                    StreamResult::ArtifactUpdate(_) => {}
+                    StreamResult::StatusUpdate(event) => match map_status(&event) {
+                        Ok(MapOutcome::Event(item)) => {
+                            return Some((
+                                Ok(StreamItem::Event(item)),
+                                (responses, started, finished),
+                            ));
+                        }
+                        Ok(MapOutcome::Terminal(terminal)) => {
+                            finished = true;
+                            return Some((
+                                Ok(StreamItem::Terminal(terminal)),
+                                (responses, started, finished),
+                            ));
+                        }
+                        Ok(MapOutcome::Ignore) => {}
+                        Err(error) => return Some((Err(error), (responses, started, true))),
+                    },
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 enum MapOutcome {
@@ -240,11 +320,14 @@ fn map_status(event: &TaskStatusUpdateEvent) -> Result<MapOutcome, A2aError> {
             return Ok(MapOutcome::Ignore);
         };
         if data.contains_key("result") || data.contains_key("blocked") {
-            return Err(A2aError::Contract("result payload arrived before the final event".to_owned()));
+            return Err(A2aError::Contract(
+                "result payload arrived before the final event".to_owned(),
+            ));
         }
         let value = Value::Object(data.clone());
-        let agent_event: AgentEvent = serde_json::from_value(value.clone())
-            .map_err(|error| A2aError::Malformed(format!("status data is not an agent event: {error}")))?;
+        let agent_event: AgentEvent = serde_json::from_value(value.clone()).map_err(|error| {
+            A2aError::Malformed(format!("status data is not an agent event: {error}"))
+        })?;
         if matches!(agent_event, AgentEvent::Done { .. }) {
             return Err(A2aError::Contract("`done` event was not final".to_owned()));
         }
@@ -252,10 +335,14 @@ fn map_status(event: &TaskStatusUpdateEvent) -> Result<MapOutcome, A2aError> {
     }
     let terminal = match event.status.state {
         TaskState::Canceled => Terminal::Canceled,
-        TaskState::Failed | TaskState::Rejected => Terminal::Failed { message: failure_message(event, data) },
+        TaskState::Failed | TaskState::Rejected => Terminal::Failed {
+            message: failure_message(event, data),
+        },
         TaskState::Completed => completed_terminal(data)?,
         other => {
-            return Err(A2aError::Contract(format!("final event has non-terminal state {other:?}")));
+            return Err(A2aError::Contract(format!(
+                "final event has non-terminal state {other:?}"
+            )));
         }
     };
     Ok(MapOutcome::Terminal(terminal))
@@ -271,7 +358,9 @@ fn status_data(event: &TaskStatusUpdateEvent) -> Option<&Map<String, Value>> {
 
 fn completed_terminal(data: Option<&Map<String, Value>>) -> Result<Terminal, A2aError> {
     let Some(data) = data else {
-        return Err(A2aError::Contract("completed task has no data part".to_owned()));
+        return Err(A2aError::Contract(
+            "completed task has no data part".to_owned(),
+        ));
     };
     if let Some(blocked) = data.get("blocked") {
         let blocked: Blocked = serde_json::from_value(blocked.clone())
@@ -280,12 +369,17 @@ fn completed_terminal(data: Option<&Map<String, Value>>) -> Result<Terminal, A2a
     }
     match data.get("result") {
         Some(result) => Ok(Terminal::Result(result.clone())),
-        None => Err(A2aError::Contract("completed task has neither result nor blocked".to_owned())),
+        None => Err(A2aError::Contract(
+            "completed task has neither result nor blocked".to_owned(),
+        )),
     }
 }
 
 fn failure_message(event: &TaskStatusUpdateEvent, data: Option<&Map<String, Value>>) -> String {
-    if let Some(text) = data.and_then(|data| data.get("message")).and_then(Value::as_str) {
+    if let Some(text) = data
+        .and_then(|data| data.get("message"))
+        .and_then(Value::as_str)
+    {
         return text.to_owned();
     }
     event

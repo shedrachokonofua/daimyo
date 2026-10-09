@@ -423,14 +423,9 @@ fn apply_agent_owned(store: Store, client: kube::Client, agent: Agent) -> WatchF
     Box::pin(async move { apply_agent(&store, client, &agent).await })
 }
 
-fn apply_sandbox_class_owned(
-    store: Store,
-    client: kube::Client,
-    class: SandboxClass,
-) -> WatchFut {
+fn apply_sandbox_class_owned(store: Store, client: kube::Client, class: SandboxClass) -> WatchFut {
     Box::pin(async move { apply_sandbox_class(&store, client, &class).await })
 }
-
 
 async fn watch_orgs(
     client: kube::Client,
@@ -671,7 +666,10 @@ pub async fn apply_sandbox_class(
                 "Ready",
                 "False",
                 compile::reason::IMAGE_NOT_DIGEST,
-                format!("image {:?} is not pinned to a sha256 digest", class.spec.image),
+                format!(
+                    "image {:?} is not pinned to a sha256 digest",
+                    class.spec.image
+                ),
             )],
         }
     };
@@ -679,7 +677,6 @@ pub async fn apply_sandbox_class(
     patch_status(&api, &name, &status).await?;
     Ok(())
 }
-
 
 fn ready_status(message: &str) -> Status {
     Status {

@@ -1,0 +1,135 @@
+//! Queries over the `workflows` table: the mirrored `Workflow` CRs (§6.1, §11).
+//!
+//! Like [`crate::agents`], the controller mirrors the CR's spec and
+//! generation; the workflow engine reads the pinned generation from the
+//! workflow run instead.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// A mirrored `Workflow` row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowRow {
+    /// The project the workflow belongs to.
+    pub project: String,
+    /// The workflow's name.
+    pub name: String,
+    /// The `Workflow` spec as applied.
+    pub spec: Value,
+    /// Generation of the spec this row reflects.
+    pub generation: i64,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Inserts or updates the mirrored workflow row.
+pub async fn upsert(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    name: &str,
+    spec: &Value,
+    generation: i64,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at)
+        VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (org_id, name) DO UPDATE
+            SET project = EXCLUDED.project,
+                spec = EXCLUDED.spec,
+                generation = EXCLUDED.generation,
+                updated_at = now()
+        "#,
+        org_id,
+        project,
+        name,
+        spec,
+        generation
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one workflow row.
+pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<WorkflowRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT project, name, spec, generation, updated_at
+        FROM workflows
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| WorkflowRow {
+        project: row.project,
+        name: row.name,
+        spec: row.spec,
+        generation: row.generation,
+        updated_at: row.updated_at,
+    }))
+}
+
+/// Lists every workflow of an org's project, ordered by name.
+pub async fn list_by_project(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+) -> Result<Vec<WorkflowRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT project, name, spec, generation, updated_at
+        FROM workflows
+        WHERE org_id = $1 AND project = $2
+        ORDER BY name
+        "#,
+        org_id,
+        project
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| WorkflowRow {
+            project: row.project,
+            name: row.name,
+            spec: row.spec,
+            generation: row.generation,
+            updated_at: row.updated_at,
+        })
+        .collect())
+}
+
+/// Lists every workflow of an org, ordered by name.
+///
+/// The trigger consumer scans these to evaluate workflow triggers.
+pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<WorkflowRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT project, name, spec, generation, updated_at
+        FROM workflows
+        WHERE org_id = $1
+        ORDER BY name
+        "#,
+        org_id
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| WorkflowRow {
+            project: row.project,
+            name: row.name,
+            spec: row.spec,
+            generation: row.generation,
+            updated_at: row.updated_at,
+        })
+        .collect())
+}

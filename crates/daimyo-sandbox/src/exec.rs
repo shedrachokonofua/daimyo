@@ -115,7 +115,15 @@ pub async fn put_archive(
     let attached = pods
         .exec(
             pod,
-            ["sh", "-c", &format!("mkdir -p -- {} && tar -x -C {}", shell_quote(&dir), shell_quote(&dir))],
+            [
+                "sh",
+                "-c",
+                &format!(
+                    "mkdir -p -- {} && tar -x -C {}",
+                    shell_quote(&dir),
+                    shell_quote(&dir)
+                ),
+            ],
             &attach_params(true),
         )
         .await?;

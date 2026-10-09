@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE workflow_runs\n        SET needs_advance = true, updated_at = now()\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "430545a3a8bcc658b0d212b67022574295e952bd93ebf5a5af5d4f2609a3cdff"
+}

@@ -82,8 +82,13 @@ impl Part {
     /// A data part carrying `data`, which must serialize as a JSON object.
     pub fn data(data: impl Serialize) -> Result<Self, serde_json::Error> {
         match serde_json::to_value(data)? {
-            Value::Object(data) => Ok(Self::Data { data, metadata: None }),
-            other => Err(serde::de::Error::custom(format!("data part must be an object, got {other}"))),
+            Value::Object(data) => Ok(Self::Data {
+                data,
+                metadata: None,
+            }),
+            other => Err(serde::de::Error::custom(format!(
+                "data part must be an object, got {other}"
+            ))),
         }
     }
 
@@ -144,7 +149,10 @@ pub struct Message {
 
 impl Message {
     /// A user message whose single data part is `data`.
-    pub fn user_data(message_id: impl Into<String>, data: impl Serialize) -> Result<Self, serde_json::Error> {
+    pub fn user_data(
+        message_id: impl Into<String>,
+        data: impl Serialize,
+    ) -> Result<Self, serde_json::Error> {
         Ok(Self {
             kind: KIND_MESSAGE.to_owned(),
             role: Role::User,
@@ -326,11 +334,21 @@ impl<'de> Deserialize<'de> for StreamResult {
         let value = Value::deserialize(deserializer)?;
         let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
         match kind {
-            KIND_MESSAGE => Ok(Self::Message(serde_json::from_value(value).map_err(serde::de::Error::custom)?)),
-            KIND_TASK => Ok(Self::Task(serde_json::from_value(value).map_err(serde::de::Error::custom)?)),
-            KIND_STATUS_UPDATE => Ok(Self::StatusUpdate(serde_json::from_value(value).map_err(serde::de::Error::custom)?)),
-            KIND_ARTIFACT_UPDATE => Ok(Self::ArtifactUpdate(serde_json::from_value(value).map_err(serde::de::Error::custom)?)),
-            other => Err(serde::de::Error::custom(format!("unknown stream result kind {other:?}"))),
+            KIND_MESSAGE => Ok(Self::Message(
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?,
+            )),
+            KIND_TASK => Ok(Self::Task(
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?,
+            )),
+            KIND_STATUS_UPDATE => Ok(Self::StatusUpdate(
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?,
+            )),
+            KIND_ARTIFACT_UPDATE => Ok(Self::ArtifactUpdate(
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?,
+            )),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown stream result kind {other:?}"
+            ))),
         }
     }
 }
@@ -425,7 +443,11 @@ pub struct JsonRpcError {
 impl JsonRpcError {
     /// An error without extra data.
     pub fn new(code: i64, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), data: None }
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
     }
 }
 
@@ -448,12 +470,22 @@ pub struct JsonRpcResponse<T> {
 impl<T> JsonRpcResponse<T> {
     /// A success response.
     pub fn success(id: Value, result: T) -> Self {
-        Self { jsonrpc: "2.0".to_owned(), id, result: Some(result), error: None }
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id,
+            result: Some(result),
+            error: None,
+        }
     }
 
     /// A failure response.
     pub fn failure(id: Value, error: JsonRpcError) -> Self {
-        Self { jsonrpc: "2.0".to_owned(), id, result: None, error: Some(error) }
+        Self {
+            jsonrpc: "2.0".to_owned(),
+            id,
+            result: None,
+            error: Some(error),
+        }
     }
 }
 
@@ -563,8 +595,14 @@ mod tests {
 
     #[test]
     fn task_states_serialize_kebab_case() {
-        assert_eq!(serde_json::to_value(TaskState::InputRequired).unwrap(), "input-required");
-        assert_eq!(serde_json::to_value(TaskState::AuthRequired).unwrap(), "auth-required");
+        assert_eq!(
+            serde_json::to_value(TaskState::InputRequired).unwrap(),
+            "input-required"
+        );
+        assert_eq!(
+            serde_json::to_value(TaskState::AuthRequired).unwrap(),
+            "auth-required"
+        );
         assert!(TaskState::Completed.is_terminal());
         assert!(!TaskState::Working.is_terminal());
     }

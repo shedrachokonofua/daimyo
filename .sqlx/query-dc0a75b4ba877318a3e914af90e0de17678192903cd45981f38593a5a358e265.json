@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO human_tasks (\n            id, org_id, project, workflow_run_id, step_path, title,\n            description, assignees, form, decisions, state, expires_at\n        )\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'open', $11)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dc0a75b4ba877318a3e914af90e0de17678192903cd45981f38593a5a358e265"
+}

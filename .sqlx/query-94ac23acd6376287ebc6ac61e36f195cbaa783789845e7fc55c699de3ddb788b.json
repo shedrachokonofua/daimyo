@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO workflow_steps (\n            workflow_run_id, org_id, step_path, step_id, step_type, state,\n            attempt, input, run_id, human_task_id, timer_id\n        )\n        VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "94ac23acd6376287ebc6ac61e36f195cbaa783789845e7fc55c699de3ddb788b"
+}
