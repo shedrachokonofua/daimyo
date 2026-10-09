@@ -559,7 +559,7 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 | `id`, org, project, owner | as for sessions; `name` unique per org |
 | `class` | a `MachineClass` (`ubuntu`, `desktop`, …): image by digest, resources, disk size, capabilities (`docker`, `desktop`, `cdp`) |
 | `state` | `provisioning` → `running` ⇄ `stopped` → `deleted`; `failed` on unrecoverable errors |
-| `disk` | a Ceph RBD PVC `machine-<id>-disk` (StorageClass `ceph-rbd`) mounted at `/` overlay targets `/home`, `/var/lib/docker`, `/etc` overrides and `/srv`; the image provides the rest |
+| `disk` | a Ceph RBD PVC `machine-<id>-disk` (StorageClass `ceph-rbd`) holding the upper layer of an overlay root: the machine entrypoint (privileged inside the Kata guest) mounts `overlay(lower = class image root, upper = PVC)` and `pivot_root`s into it before exec'ing systemd, so everything written anywhere — packages, `/etc`, `/home`, Docker images — persists across stop/resume and is captured by snapshots |
 | `snapshots` | named `VolumeSnapshot`s (class `ceph-rbd`) |
 | `auto_stop` | idle minutes (no SSH/desktop/proxy traffic, no running agent) before stop; default 60, 0 = never |
 
