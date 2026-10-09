@@ -1,0 +1,256 @@
+//! Unit tests for the sandbox service: the pod manifest, the wire shapes and
+//! the problem mapping. Tests that need PostgreSQL live in `tests/`.
+
+use chrono::TimeDelta;
+use serde_json::{Value, json};
+
+use daimyo_types::crd::{Resources, SandboxClassSpec};
+use daimyo_types::ids::OrgName;
+
+use crate::manifest::{self, CONTAINER, LABEL_ORG, LABEL_OWNER_RUN, LABEL_SANDBOX, PodRequest};
+use crate::service::{ExecEvent, ExecRequest, SandboxConfig, SandboxView};
+use crate::error::SandboxError;
+
+const IMAGE: &str = "registry.example/daimyo/shell@sha256:abc123";
+const SANDBOX: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+const RUN: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn class() -> SandboxClassSpec {
+    SandboxClassSpec {
+        image: IMAGE.to_owned(),
+        resources: Resources {
+            cpu: "500m".to_owned(),
+            memory: "1Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+        },
+        default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
+        max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
+    }
+}
+
+/// Renders the pod a run-owned sandbox gets, with the §10.1 defaults.
+fn run_pod() -> Value {
+    let class = class();
+    serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            image: &class.image,
+            resources: &class.resources,
+            ttl_seconds: 3600,
+            owner_run: Some(RUN),
+        },
+        &SandboxConfig::default(),
+    ))
+    .unwrap()
+}
+
+/// Renders the pod a principal-owned sandbox gets, with a custom runtime class.
+fn principal_pod() -> Value {
+    let class = class();
+    serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            image: &class.image,
+            resources: &class.resources,
+            ttl_seconds: 1800,
+            owner_run: None,
+        },
+        &SandboxConfig {
+            runtime_class: "runc".to_owned(),
+            image_pull_policy: "Always".to_owned(),
+        },
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_run_pod_matches_the_spec() {
+    insta::assert_yaml_snapshot!("run-pod", run_pod());
+}
+
+#[test]
+fn the_principal_pod_uses_the_configured_runtime_class() {
+    insta::assert_yaml_snapshot!("principal-pod", principal_pod());
+}
+
+#[test]
+fn the_pod_carries_the_spec_invariants() {
+    let pod = run_pod();
+    let spec = &pod["spec"];
+    assert_eq!(spec["runtimeClassName"], "kata");
+    assert_eq!(spec["restartPolicy"], "Never");
+    assert_eq!(spec["automountServiceAccountToken"], false);
+    // TTL seconds, exactly.
+    assert_eq!(spec["activeDeadlineSeconds"], 3600);
+    // No service account, so no token is mounted.
+    assert_eq!(spec["serviceAccountName"], "");
+    assert_eq!(spec["volumes"].as_array().unwrap().len(), 1);
+
+    let container = &spec["containers"][0];
+    assert_eq!(container["name"], CONTAINER);
+    assert_eq!(container["image"], IMAGE);
+    assert_eq!(container["command"], json!(["sleep", "infinity"]));
+    assert_eq!(container["volumeMounts"][0]["mountPath"], "/workspace");
+    assert!(container["env"].is_null(), "a sandbox has no environment");
+    // No credential could ride in: there is no secret volume anywhere.
+    assert!(!pod.to_string().contains("secretKeyRef"));
+    assert!(!pod.to_string().contains("valueFrom"));
+}
+
+#[test]
+fn the_labels_identify_the_org_sandbox_and_owning_run() {
+    let labels = run_pod()["metadata"]["labels"].clone();
+    assert_eq!(labels["daimyo.shdr.ch/org"], "seven30");
+    assert_eq!(labels["daimyo.shdr.ch/sandbox"], SANDBOX);
+    assert_eq!(labels["daimyo.shdr.ch/owner-run"], RUN);
+    assert!(
+        principal_pod()["metadata"]["labels"]
+            .get("daimyo.shdr.ch/owner-run")
+            .is_none(),
+        "a principal-owned sandbox carries no owner-run label"
+    );
+    let _ = (LABEL_ORG, LABEL_SANDBOX, LABEL_OWNER_RUN);
+}
+
+#[test]
+fn a_zero_ttl_still_produces_a_live_pod() {
+    let class = class();
+    let pod = manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            image: &class.image,
+            resources: &class.resources,
+            ttl_seconds: 0,
+            owner_run: None,
+        },
+        &SandboxConfig::default(),
+    );
+    // Kubernetes rejects a pod with no deadline at all.
+    assert_eq!(
+        pod.spec.unwrap().active_deadline_seconds,
+        Some(1),
+        "a zero TTL must still be a live pod"
+    );
+}
+
+#[test]
+fn exec_events_serialize_as_the_sse_shapes() {
+    let text: Value = serde_json::to_value(&ExecEvent::Stdout {
+        data: "hello\n".to_owned(),
+        encoding: None,
+    })
+    .unwrap();
+    assert_eq!(text, json!({"type": "stdout", "data": "hello\n"}));
+
+    let binary: Value = serde_json::to_value(&ExecEvent::Stderr {
+        data: "//4=".to_owned(),
+        encoding: Some("base64".to_owned()),
+    })
+    .unwrap();
+    assert_eq!(
+        binary,
+        json!({"type": "stderr", "data": "//4=", "encoding": "base64"})
+    );
+
+    let exit: Value = serde_json::to_value(&ExecEvent::Exit {
+        exit_code: Some(2),
+        timed_out: false,
+    })
+    .unwrap();
+    assert_eq!(exit, json!({"type": "exit", "exitCode": 2, "timedOut": false}));
+
+    let killed: Value = serde_json::to_value(&ExecEvent::Exit {
+        exit_code: None,
+        timed_out: true,
+    })
+    .unwrap();
+    assert_eq!(
+        killed,
+        json!({"type": "exit", "exitCode": null, "timedOut": true})
+    );
+}
+
+#[test]
+fn an_exec_request_round_trips_through_json() {
+    let request = ExecRequest {
+        command: vec!["bash".to_owned(), "-lc".to_owned(), "ls".to_owned()],
+        cwd: Some("dir".to_owned()),
+        env: vec![("A".to_owned(), "1".to_owned())],
+        timeout_seconds: Some(30),
+    };
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["command"][0], "bash");
+        assert_eq!(json["timeoutSeconds"], 30);
+    let back: ExecRequest = serde_json::from_value(json).unwrap();
+    assert_eq!(back, request);
+}
+
+#[test]
+fn a_view_round_trips_through_json() {
+    let view = SandboxView {
+        id: SANDBOX.to_owned(),
+        state: "ready".to_owned(),
+        class: "shell".to_owned(),
+        owner: "user:shdrch".to_owned(),
+        expires_at: "2026-10-08T12:00:00Z".parse().unwrap(),
+        labels: json!({"purpose": "repro"}),
+    };
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["state"], "ready");
+    assert_eq!(json["expiresAt"], "2026-10-08T12:00:00Z");
+    let back: SandboxView = serde_json::from_value(json).unwrap();
+    assert_eq!(back, view);
+}
+
+#[test]
+fn problems_carry_the_status_and_extra_fields_of_the_spec() {
+    let denied = SandboxError::Denied {
+        policies: vec!["baseline-run-sandbox-owner".to_owned()],
+    };
+    let problem = denied.problem();
+    assert_eq!(problem.status(), 403);
+    assert_eq!(problem.extra["policies"], json!(["baseline-run-sandbox-owner"]));
+
+    let quota = SandboxError::Quota { retry_after: 30 };
+    let problem = quota.problem();
+    assert_eq!(problem.status(), 429);
+    assert_eq!(problem.extra["limit"], "sandboxes");
+    assert_eq!(problem.extra["retry_after"], 30);
+
+    let invalid = SandboxError::Invalid {
+        detail: "path must not contain '..'".to_owned(),
+    };
+    let problem = invalid.problem();
+    assert_eq!(problem.status(), 422);
+    assert_eq!(problem.type_uri(), "https://daimyo.home.shdr.ch/errors/invalid-input");
+
+    let conflict = SandboxError::Conflict {
+        id: SANDBOX.to_owned(),
+        state: "creating".to_owned(),
+    };
+    assert_eq!(conflict.problem().status(), 409);
+}
+
+#[test]
+fn the_ttl_is_clamped_to_the_class_bounds() {
+    let class = class();
+    let principal = daimyo_types::principal::Principal::User {
+        org: OrgName::new("seven30").unwrap(),
+        id: "shdrch".to_owned(),
+        groups: vec![],
+    };
+    let ttl = crate::clamp_ttl(None, &class, &principal, chrono::Utc::now(), None).unwrap();
+    assert_eq!(ttl, TimeDelta::hours(1));
+    let ttl = crate::clamp_ttl(
+        Some(TimeDelta::hours(100)),
+        &class,
+        &principal,
+        chrono::Utc::now(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ttl, TimeDelta::hours(24));
+}

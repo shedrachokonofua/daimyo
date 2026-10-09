@@ -13,7 +13,6 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 use serde_json::{Value, json};
-use sqlx::Connection as _;
 
 use daimyo_archive::{
     ArchiveError, ArchivedGrant, ArchivedRevision, ArtifactRef, AuditExporter, Cost, ExportReport,
@@ -29,6 +28,16 @@ use daimyo_types::run::RunState;
 
 /// The bucket the dev stack exposes.
 const BUCKET: &str = "daimyo-dev";
+
+/// The maintenance database URL; each test creates its own database inside it.
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
 
 /// The storage configuration of the dev stack.
 fn storage() -> StorageConfig {
@@ -388,29 +397,21 @@ async fn a_missing_artifact_is_a_store_error() {
 
 /// Creates a migrated database and returns a store over it.
 async fn store() -> Store {
-    let base = std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
-        panic!(
-            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
-             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
-        )
-    });
-    let name = format!("daimyo_test_{}", RunId::generate().as_str().to_lowercase());
-    let mut conn = sqlx::postgres::PgConnection::connect(&base)
+    let base = base_url();
+    let owner = daimyo_store::create_test_database(&base)
         .await
-        .expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
-        .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let (scheme, rest) = base.split_once("://").expect("url with scheme");
-    let (creds, tail) = rest.split_once('@').expect("url with credentials");
-    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
-    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
-    let owner = format!("{scheme}://daimyo:{password}@{hostport}/{name}");
-    let engine = format!("{scheme}://daimyo_engine:{password}@{hostport}/{name}");
+        .expect("test database");
+    let engine = url_for_role(&owner, "daimyo_engine");
     Store::migrate(&owner).await.expect("migrate");
     Store::connect(&owner, &engine).await.expect("connect")
+}
+
+/// Rewrites a `postgres://user:pass@host:port/db` URL for another role.
+fn url_for_role(url: &str, role: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    format!("{scheme}://{role}:{password}@{tail}")
 }
 
 /// Appends `count` audit records for `org`.

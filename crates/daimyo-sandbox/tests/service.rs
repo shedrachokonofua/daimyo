@@ -1,0 +1,526 @@
+//! Service tests that need PostgreSQL but no cluster: idempotency, the quota,
+//! Cedar denial, run-owned deletion and the outbox events.
+//!
+//! These need the dev stack: `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
+//!  cargo test -p daimyo-sandbox --test service`.
+
+use std::sync::Arc;
+
+use chrono::{TimeDelta, Utc};
+use serde_json::{Value, json};
+
+use daimyo_sandbox::{
+    CreateSandbox, PolicySource, SandboxConfig, SandboxError, SandboxService, StaticPolicies,
+};
+use daimyo_store::sandboxes::{self, SandboxState};
+use daimyo_store::Store;
+use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
+use daimyo_types::events::SANDBOX_V1;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::ProblemKind;
+
+/// The org the tests run in.
+const ORG: &str = "seven30";
+/// A run the run-principal tests own.
+const RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+/// A run the run-principal tests do not own.
+const OTHER_RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V1";
+/// The class every test creates from.
+const CLASS: &str = "shell";
+
+/// Permits every sandbox action for the org's principals, standing in for the
+/// org `Policy` resources the baseline denies sandboxes without (§7.4).
+///
+/// One Cedar statement per policy, which is what a [`daimyo_sandbox::PolicySource`]
+/// hands the authorizer: each pair is parsed as a single policy.
+const SANDBOX_POLICIES: [(&str, &str); 2] = [
+    (
+        "test-sandbox-create",
+        r#"permit (principal, action == Action::"sandbox::create", resource is SandboxClass);"#,
+    ),
+    (
+        "test-sandbox-use",
+        r#"permit (principal, action in [Action::"sandbox::use", Action::"sandbox::delete"], resource is Sandbox);"#,
+    ),
+];
+
+/// A policy source that permits every sandbox action in the org.
+fn permitting() -> StaticPolicies {
+    SANDBOX_POLICIES
+        .iter()
+        .fold(StaticPolicies::empty(), |policies, (id, text)| {
+            policies.with(ORG, *id, *text)
+        })
+}
+
+fn user() -> Principal {
+    Principal::User {
+        org: OrgName::new(ORG).unwrap(),
+        id: "shdrch".to_owned(),
+        groups: vec![],
+    }
+}
+
+fn run_principal(run: &str) -> Principal {
+    Principal::Run {
+        org: OrgName::new(ORG).unwrap(),
+        project: ProjectName::new("siege").unwrap(),
+        agent: AgentName::new("siege").unwrap(),
+        run: RunId::new(run).unwrap(),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: None,
+    }
+}
+
+/// A store on a fresh database with the migrations applied.
+async fn store() -> Store {
+    let base = std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!("DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with `task dev:up`")
+    });
+    let owner = daimyo_store::create_test_database(&base)
+        .await
+        .expect("a test database");
+    Store::migrate(&owner).await.expect("migrate");
+    let database = owner.rsplit('/').next().expect("a database name").to_owned();
+    let (scheme, rest) = base.split_once("://").expect("a url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("a url with credentials");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    Store::connect(
+        &format!("{scheme}://daimyo_api:{password}@{hostport}/{database}"),
+        &owner,
+    )
+    .await
+    .expect("connect")
+}
+
+/// A class the service can create from; `ready` is flipped by the tests that
+/// need an unusable one.
+async fn seed(store: &Store, ready: bool) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::orgs::upsert(&mut tx, ORG, &json!({ "quotas": {} }), 1)
+        .await
+        .expect("org");
+    sandboxes::upsert_class(
+        &mut tx,
+        ORG,
+        CLASS,
+        &serde_json::to_value(&SandboxClassSpec {
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "512Mi".to_owned(),
+                workspace: "1Gi".to_owned(),
+            },
+            default_ttl: CrdDuration::parse("1h").unwrap(),
+            max_ttl: CrdDuration::parse("24h").unwrap(),
+        })
+        .unwrap(),
+        1,
+        ready,
+    )
+    .await
+    .expect("class");
+    tx.commit().await.expect("commit");
+}
+
+/// The run a run principal owns, with a deadline one hour out.
+async fn seed_run(store: &Store, run: &str) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::revisions::insert(
+        &mut tx,
+        ORG,
+        "siege",
+        "r-1",
+        "hash",
+        &json!({
+            "sandboxes": [CLASS],
+            "calls": [],
+        }),
+    )
+    .await
+    .expect("revision");
+    daimyo_store::runs::insert(
+        &mut tx,
+        &daimyo_store::runs::NewRun {
+            id: RunId::new(run).unwrap(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new("siege").unwrap(),
+            agent: AgentName::new("siege").unwrap(),
+            operation: daimyo_types::ids::OperationName::new("attack").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            state: daimyo_types::run::RunState::Running,
+            input: json!({}),
+            trigger: json!({"kind": "api", "by": "user:shdrch"}),
+            principal: "user:shdrch".to_owned(),
+            act: None,
+            deadline: Utc::now() + TimeDelta::hours(1),
+            session_id: None,
+        },
+    )
+    .await
+    .expect("run");
+    tx.commit().await.expect("commit");
+}
+
+/// A service with no org policies: the Cedar baseline alone.
+fn service(store: Store) -> SandboxService {
+    SandboxService::new(fake_client(), store, SandboxConfig::default())
+}
+
+/// A service whose org permits every sandbox action.
+fn permitting_service(store: Store) -> SandboxService {
+    SandboxService::with_policies(
+        fake_client(),
+        store,
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    )
+}
+
+/// A client that never reaches a cluster: these tests stop before any pod work.
+fn fake_client() -> kube::Client {
+    kube::Client::try_from(kube::Config::new(
+        "http://127.0.0.1:1".parse().unwrap(),
+    ))
+    .expect("a client that is never used")
+}
+
+fn request(key: Option<&str>) -> CreateSandbox {
+    CreateSandbox {
+        class: CLASS.to_owned(),
+        ttl: Some(TimeDelta::minutes(30)),
+        labels: json!({}),
+        idempotency_key: key.map(str::to_owned),
+    }
+}
+
+/// Counts the outbox events a sandbox has emitted.
+async fn events(store: &Store, sandbox: &str) -> Vec<Value> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows: Vec<(Value,)> = sqlx::query_as("SELECT event FROM outbox WHERE org_id = $1")
+        .bind(ORG)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("outbox");
+    drop(tx);
+    rows.into_iter()
+        .map(|(event,)| event)
+        .filter(|event| event["subject"] == format!("sandboxes/{sandbox}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_repeated_idempotency_key_returns_the_same_sandbox() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let first = service
+        .create(&user(), request(Some("key-1")))
+        .await
+        .expect_err("no cluster: the pod never starts");
+    assert_eq!(
+        first.kind,
+        ProblemKind::Unavailable,
+        "without a cluster the launch fails, but the row exists: {first:?}"
+    );
+
+    // The failed create is still recorded, so the key maps to it.
+    let again = service.create(&user(), request(Some("key-1"))).await;
+    let problem = again.expect_err("the same key must resolve to the same sandbox");
+    assert_eq!(problem.kind, ProblemKind::Unavailable);
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = sandboxes::list_expired(&mut tx, Utc::now() + TimeDelta::days(1))
+        .await
+        .expect("list");
+    drop(tx);
+    assert_eq!(rows.len(), 1, "one sandbox row for one idempotency key");
+    assert_eq!(rows[0].state, SandboxState::Failed);
+    assert_eq!(rows[0].labels, json!({}));
+}
+
+#[tokio::test]
+async fn the_quota_refuses_the_eleventh_sandbox() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    for index in 0..10 {
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}"),
+                org: OrgName::new(ORG).unwrap(),
+                class: CLASS.to_owned(),
+                owner_kind: sandboxes::OwnerKind::Principal,
+                owner: "user:shdrch".to_owned(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+                labels: json!({}),
+            },
+        )
+        .await
+        .expect("insert");
+    }
+    tx.commit().await.expect("commit");
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("the org is at its quota");
+    assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
+    assert_eq!(problem.extra["limit"], "sandboxes");
+    assert!(problem.extra["retry_after"].is_number());
+    assert_eq!(problem.status(), 429);
+}
+
+#[tokio::test]
+async fn a_deleted_sandbox_stops_counting_against_the_quota() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    for index in 0..10 {
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}"),
+                org: OrgName::new(ORG).unwrap(),
+                class: CLASS.to_owned(),
+                owner_kind: sandboxes::OwnerKind::Principal,
+                owner: "user:shdrch".to_owned(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+                labels: json!({}),
+            },
+        )
+        .await
+        .expect("insert");
+        sandboxes::transition(
+            &mut tx,
+            &format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}"),
+            SandboxState::Creating,
+            SandboxState::Deleted,
+            None,
+        )
+        .await
+        .expect("transition");
+    }
+    tx.commit().await.expect("commit");
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("still no cluster to launch in");
+    assert_eq!(
+        problem.kind,
+        ProblemKind::Unavailable,
+        "deleted sandboxes free the quota, so admission passes"
+    );
+}
+
+#[tokio::test]
+async fn a_run_principal_may_not_use_another_runs_sandbox() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_run(&store, RUN).await;
+    let service = permitting_service(store.share());
+
+    // The sandbox exists and belongs to another run.
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::insert(
+        &mut tx,
+        &sandboxes::NewSandbox {
+            id: RUN.to_owned(),
+            org: OrgName::new(ORG).unwrap(),
+            class: CLASS.to_owned(),
+            owner_kind: sandboxes::OwnerKind::Run,
+            owner: OTHER_RUN.to_owned(),
+            expires_at: Utc::now() + TimeDelta::hours(1),
+            labels: json!({}),
+        },
+    )
+    .await
+    .expect("insert");
+    sandboxes::transition(&mut tx, RUN, SandboxState::Creating, SandboxState::Ready, None)
+        .await
+        .expect("transition");
+    tx.commit().await.expect("commit");
+
+    let problem = service
+        .get(&run_principal(RUN), RUN)
+        .await
+        .expect_err("another run's sandbox must be refused");
+    assert_eq!(problem.kind, ProblemKind::PolicyDenied);
+    assert!(
+        problem.extra["policies"]
+            .as_array()
+            .is_some_and(|policies| policies
+                .iter()
+                .any(|policy| policy == "baseline-run-sandbox-owner")),
+        "the determining policy must be named: {:?}",
+        problem.extra
+    );
+}
+
+#[tokio::test]
+async fn a_run_principal_may_only_create_classes_its_revision_lists() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_run(&store, RUN).await;
+    let service = permitting_service(store.share());
+
+    // The revision lists `shell`, so `browser` is refused before anything else.
+    let problem = service
+        .create(
+            &run_principal(RUN),
+            CreateSandbox {
+                class: "browser".to_owned(),
+                ttl: Some(TimeDelta::minutes(30)),
+                labels: json!({}),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect_err("an unlisted class must be refused");
+    assert_eq!(problem.kind, ProblemKind::PolicyDenied);
+    assert!(
+        problem.extra["policies"]
+            .as_array()
+            .is_some_and(|policies| policies
+                .iter()
+                .any(|policy| policy == "baseline-run-sandboxes")),
+        "the determining policy must be named: {:?}",
+        problem.extra
+    );
+}
+
+#[tokio::test]
+async fn a_class_that_is_not_ready_is_refused() {
+    let store = store().await;
+    seed(&store, false).await;
+    let service = permitting_service(store.share());
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("a class with no digest image is not usable");
+    assert_eq!(problem.kind, ProblemKind::NotFound);
+}
+
+#[tokio::test]
+async fn state_changes_are_emitted_to_the_outbox() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let _ = service.create(&user(), request(None)).await;
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = sandboxes::list_expired(&mut tx, Utc::now() + TimeDelta::days(1))
+        .await
+        .expect("list");
+    drop(tx);
+    let row = rows.first().expect("the sandbox row");
+
+    let events = events(&store, &row.id).await;
+    assert!(
+        events.iter().any(|event| event["type"] == SANDBOX_V1
+            && event["data"]["state"] == "creating"),
+        "creating must be published: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == SANDBOX_V1 && event["data"]["state"] == "failed"),
+        "the failed launch must be published: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event["subject"] == format!("sandboxes/{}", row.id)),
+        "every event names its sandbox"
+    );
+}
+
+#[tokio::test]
+async fn a_run_ending_deletes_its_sandboxes() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_run(&store, RUN).await;
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    for (index, owner) in [RUN, OTHER_RUN].iter().enumerate() {
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{index}"),
+                org: OrgName::new(ORG).unwrap(),
+                class: CLASS.to_owned(),
+                owner_kind: sandboxes::OwnerKind::Run,
+                owner: (*owner).to_owned(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+                labels: json!({}),
+            },
+        )
+        .await
+        .expect("insert");
+        sandboxes::transition(
+            &mut tx,
+            &format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{index}"),
+            SandboxState::Creating,
+            SandboxState::Ready,
+            Some("sandbox-missing"),
+        )
+        .await
+        .expect("transition");
+    }
+    tx.commit().await.expect("commit");
+
+    // The pod does not exist, so deleting it is a no-op the reaper tolerates.
+    service(store.share())
+        .delete_owned_by_run(&RunId::new(RUN).unwrap())
+        .await
+        .expect("the run's sandboxes are gone");
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    let mine = sandboxes::list_owned_by_run(&mut tx, RUN).await.expect("list");
+    let theirs = sandboxes::list_owned_by_run(&mut tx, OTHER_RUN)
+        .await
+        .expect("list");
+    drop(tx);
+    assert!(mine.is_empty(), "the run's own sandboxes are deleted");
+    assert_eq!(theirs.len(), 1, "another run's sandbox is untouched");
+}
+
+#[tokio::test]
+async fn a_policy_source_failure_surfaces_as_a_problem() {
+    /// A source that always fails.
+    struct Broken;
+
+    #[async_trait::async_trait]
+    impl PolicySource for Broken {
+        async fn policies(&self, _org: &OrgName) -> daimyo_sandbox::Result<Vec<(String, String)>> {
+            Err(SandboxError::Invalid {
+                detail: "policy store is down".to_owned(),
+            })
+        }
+    }
+
+    let store = store().await;
+    seed(&store, true).await;
+    let service = SandboxService::with_policies(
+        fake_client(),
+        store,
+        SandboxConfig::default(),
+        Arc::new(Broken),
+    );
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("a broken policy source fails the request");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+}

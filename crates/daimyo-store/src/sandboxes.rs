@@ -1,0 +1,355 @@
+//! Queries over the `sandboxes` table (§10, S2).
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use daimyo_types::ids::OrgName;
+
+use crate::error::{Result, StoreError};
+use crate::store::parse_enum;
+
+/// Who owns a sandbox: the run that created it, or an external principal (§10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OwnerKind {
+    /// Deleted when the owning run ends; TTL is clamped to the run's deadline.
+    Run,
+    /// Its own TTL; survives the owner's restarts and is reattached by id.
+    Principal,
+}
+
+impl OwnerKind {
+    /// The text stored in `sandboxes.owner_kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnerKind::Run => "run",
+            OwnerKind::Principal => "principal",
+        }
+    }
+}
+
+impl std::fmt::Display for OwnerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for OwnerKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "run" => Ok(OwnerKind::Run),
+            "principal" => Ok(OwnerKind::Principal),
+            other => Err(format!("unknown owner kind {other:?}")),
+        }
+    }
+}
+
+/// The lifecycle of a sandbox (§10, S2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SandboxState {
+    /// The row exists; the pod is being created.
+    Creating,
+    /// The pod is running and accepts exec and file transfer.
+    Ready,
+    /// Deletion was requested; the pod is being removed.
+    Deleting,
+    /// The pod is gone and the row is kept for observation.
+    Deleted,
+    /// The pod could not be created or never became ready.
+    Failed,
+}
+
+impl SandboxState {
+    /// The text stored in `sandboxes.state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxState::Creating => "creating",
+            SandboxState::Ready => "ready",
+            SandboxState::Deleting => "deleting",
+            SandboxState::Deleted => "deleted",
+            SandboxState::Failed => "failed",
+        }
+    }
+
+    /// Whether the sandbox still occupies a pod and counts against the quota.
+    ///
+    /// Only `deleted` is excluded (S6): a failed sandbox keeps its pod until it
+    /// is deleted, so it still consumes the org's concurrency.
+    pub fn counts_against_quota(self) -> bool {
+        self != SandboxState::Deleted
+    }
+}
+
+impl std::fmt::Display for SandboxState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SandboxState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "creating" => Ok(SandboxState::Creating),
+            "ready" => Ok(SandboxState::Ready),
+            "deleting" => Ok(SandboxState::Deleting),
+            "deleted" => Ok(SandboxState::Deleted),
+            "failed" => Ok(SandboxState::Failed),
+            other => Err(format!("unknown sandbox state {other:?}")),
+        }
+    }
+}
+
+/// A sandbox row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxRow {
+    /// Sandbox id, a 26-character ULID.
+    pub id: String,
+    /// Owning org.
+    pub org_id: String,
+    /// The `SandboxClass` the sandbox was created from.
+    pub class: String,
+    /// Whether `owner` is a run id or a principal sub.
+    pub owner_kind: OwnerKind,
+    /// The owning run id, or the owning principal's `sub`.
+    pub owner: String,
+    /// Current state.
+    pub state: SandboxState,
+    /// The pod name, once one was created.
+    pub pod: Option<String>,
+    /// When the sandbox must be reaped.
+    pub expires_at: DateTime<Utc>,
+    /// Caller-supplied labels.
+    pub labels: Value,
+    /// When the row was created.
+    pub created_at: DateTime<Utc>,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Maps a `sandboxes` row returned by any query below into a [`SandboxRow`].
+macro_rules! sandbox_row {
+    ($row:expr) => {{
+        let row = $row;
+        Ok::<_, StoreError>(SandboxRow {
+            id: row.id,
+            org_id: row.org_id,
+            class: row.class,
+            owner_kind: parse_enum("sandbox owner kind", &row.owner_kind)?,
+            owner: row.owner,
+            state: parse_enum("sandbox state", &row.state)?,
+            pod: row.pod,
+            expires_at: row.expires_at,
+            labels: row.labels,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }};
+}
+
+/// The values of a sandbox that are written on insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewSandbox {
+    /// Sandbox id.
+    pub id: String,
+    /// Owning org.
+    pub org: OrgName,
+    /// The sandbox class.
+    pub class: String,
+    /// Whether `owner` is a run id or a principal sub.
+    pub owner_kind: OwnerKind,
+    /// The owning run id, or the owning principal's `sub`.
+    pub owner: String,
+    /// When the sandbox must be reaped.
+    pub expires_at: DateTime<Utc>,
+    /// Caller-supplied labels.
+    pub labels: Value,
+}
+
+/// Inserts a sandbox row in the `creating` state.
+pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, expires_at, labels)
+        VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7)
+        "#,
+        sandbox.id,
+        sandbox.org.as_str(),
+        sandbox.class,
+        sandbox.owner_kind.as_str(),
+        sandbox.owner,
+        sandbox.expires_at,
+        sandbox.labels
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one sandbox row.
+pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<SandboxRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
+               created_at, updated_at
+        FROM sandboxes
+        WHERE id = $1
+        "#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| sandbox_row!(row)).transpose()
+}
+
+/// Moves a sandbox from `from` to `to`, optionally recording its pod name.
+///
+/// Returns `false` when the sandbox is not in `from`, so a racing replica
+/// cannot double-apply a transition.
+pub async fn transition(
+    conn: &mut PgConnection,
+    id: &str,
+    from: SandboxState,
+    to: SandboxState,
+    pod: Option<&str>,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE sandboxes
+        SET state = $3::text,
+            pod = COALESCE($4::text, pod),
+            updated_at = now()
+        WHERE id = $1 AND state = $2::text
+        "#,
+        id,
+        from.as_str(),
+        to.as_str(),
+        pod
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Counts an org's sandboxes that are not `deleted` (S6).
+pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!"
+        FROM sandboxes
+        WHERE org_id = $1 AND state <> 'deleted'
+        "#,
+        org.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// Lists a run's sandboxes that still have a pod to delete.
+pub async fn list_owned_by_run(conn: &mut PgConnection, run: &str) -> Result<Vec<SandboxRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
+               created_at, updated_at
+        FROM sandboxes
+        WHERE owner_kind = 'run' AND owner = $1 AND state <> 'deleted'
+        "#,
+        run
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| sandbox_row!(row)).collect()
+}
+
+/// Lists sandboxes whose TTL passed before `now` and that are not yet being
+/// deleted, oldest expiry first.
+pub async fn list_expired(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SandboxRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
+               created_at, updated_at
+        FROM sandboxes
+        WHERE expires_at <= $1 AND state <> 'deleted' AND state <> 'deleting'
+        ORDER BY expires_at
+        "#,
+        now
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| sandbox_row!(row)).collect()
+}
+
+/// A mirrored `SandboxClass` row (S1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxClassRow {
+    /// The class name.
+    pub name: String,
+    /// The `SandboxClass` spec as applied.
+    pub spec: Value,
+    /// Generation of the spec this row reflects.
+    pub generation: i64,
+    /// Whether the class's image is pinned to a digest.
+    pub ready: bool,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Inserts or updates the mirrored sandbox class row.
+pub async fn upsert_class(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    spec: &Value,
+    generation: i64,
+    ready: bool,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO sandbox_classes (org_id, name, spec, generation, ready, updated_at)
+        VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (org_id, name) DO UPDATE
+            SET spec = EXCLUDED.spec,
+                generation = EXCLUDED.generation,
+                ready = EXCLUDED.ready,
+                updated_at = now()
+        "#,
+        org_id,
+        name,
+        spec,
+        generation,
+        ready
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one mirrored sandbox class.
+pub async fn get_class(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+) -> Result<Option<SandboxClassRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT name, spec, generation, ready, updated_at
+        FROM sandbox_classes
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| SandboxClassRow {
+        name: row.name,
+        spec: row.spec,
+        generation: row.generation,
+        ready: row.ready,
+        updated_at: row.updated_at,
+    }))
+}

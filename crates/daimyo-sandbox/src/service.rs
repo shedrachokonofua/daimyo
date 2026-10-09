@@ -1,0 +1,904 @@
+//! The sandbox service: create, exec, transfer, delete and reap (§10).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::{DateTime, TimeDelta, Utc};
+use k8s_openapi::api::core::v1::Pod;
+use kube::Api;
+use kube::api::{DeleteParams, PostParams};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Decision, Resource};
+use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
+use daimyo_store::{LockKey, Store};
+use daimyo_types::crd::{Quotas, SandboxClassSpec};
+use daimyo_types::events::{CloudEvent, SANDBOX_V1, sandbox_subject};
+use daimyo_types::ids::OrgName;
+use daimyo_types::ids::RunId;
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::Problem;
+
+use crate::error::{Result, SandboxError};
+use crate::exec::BoxStream;
+use crate::manifest::{self, PodRequest};
+
+/// How long an exec runs unless the caller asks for less (S3).
+pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How often the reaper looks for expired sandboxes.
+pub const REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long `create` waits for the pod to start running.
+const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How often the pod is read while waiting for it to run.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Fallback `retry_after` when nothing more specific is known (§16).
+pub const DEFAULT_RETRY_AFTER: u64 = 30;
+/// The idempotency scope sandbox creates share (§10.1).
+const IDEMPOTENCY_SCOPE: &str = "sandbox";
+
+/// The Cedar policies of one org, as `(policy id, cedar text)` pairs (§7.4).
+///
+/// Injected so the service does not depend on how policies are stored; the
+/// baseline policies of `daimyo-authz` are always applied as well.
+#[async_trait]
+pub trait PolicySource: Send + Sync {
+    /// The org's policies, or empty when it has none.
+    async fn policies(&self, org: &OrgName) -> Result<Vec<(String, String)>>;
+}
+
+/// A [`PolicySource`] with a fixed set of policies per org, for tests and dev.
+#[derive(Debug, Default, Clone)]
+pub struct StaticPolicies {
+    /// The policies, keyed by org name.
+    by_org: std::collections::BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl StaticPolicies {
+    /// A source with no policies at all, which leaves only the baseline.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Adds one policy to an org.
+    pub fn with(mut self, org: impl Into<String>, id: impl Into<String>, text: impl Into<String>) -> Self {
+        self.by_org
+            .entry(org.into())
+            .or_default()
+            .push((id.into(), text.into()));
+        self
+    }
+}
+
+#[async_trait]
+impl PolicySource for StaticPolicies {
+    async fn policies(&self, org: &OrgName) -> Result<Vec<(String, String)>> {
+        Ok(self.by_org.get(org.as_str()).cloned().unwrap_or_default())
+    }
+}
+
+/// How sandbox pods are placed.
+#[derive(Clone, Debug)]
+pub struct SandboxConfig {
+    /// `runtimeClassName` for sandbox pods; `kata` in production (§10.1).
+    pub runtime_class: String,
+    /// `imagePullPolicy` applied to the class image.
+    pub image_pull_policy: String,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            runtime_class: "kata".to_owned(),
+            image_pull_policy: "IfNotPresent".to_owned(),
+        }
+    }
+}
+
+/// A request to create a sandbox (§10.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateSandbox {
+    /// The sandbox class.
+    pub class: String,
+    /// Requested TTL; the class default applies when absent.
+    pub ttl: Option<TimeDelta>,
+    /// Caller-supplied labels, stored and returned as-is.
+    pub labels: Value,
+    /// The `Idempotency-Key`; a repeat returns the existing sandbox.
+    pub idempotency_key: Option<String>,
+}
+
+/// What `GET` and `POST` return (§10.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxView {
+    /// Sandbox id.
+    pub id: String,
+    /// Current state.
+    pub state: String,
+    /// The class the sandbox was created from.
+    pub class: String,
+    /// The owner: the run id for a run-owned sandbox, else the principal `sub`.
+    pub owner: String,
+    /// When the sandbox expires.
+    pub expires_at: DateTime<Utc>,
+    /// Caller-supplied labels.
+    pub labels: Value,
+}
+
+/// A request to run a command (S3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecRequest {
+    /// The command and its arguments, run without a shell.
+    pub command: Vec<String>,
+    /// Working directory relative to `/workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Environment variables added for the command.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// How long the command may run, in seconds; clamped to the remaining TTL (S3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// One event of an exec stream (S3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ExecEvent {
+    /// Bytes from stdout; `encoding` is `base64` when `data` is not UTF-8.
+    Stdout {
+        /// The chunk, text or base64.
+        data: String,
+        /// `base64` when `data` is encoded, otherwise absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+    },
+    /// Bytes from stderr; `encoding` is `base64` when `data` is not UTF-8.
+    Stderr {
+        /// The chunk, text or base64.
+        data: String,
+        /// `base64` when `data` is encoded, otherwise absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+    },
+    /// The command finished.
+    Exit {
+        /// The process exit code, absent when the command was killed.
+        #[serde(rename = "exitCode")]
+        exit_code: Option<i32>,
+        /// Whether the command was killed for exceeding its timeout.
+        #[serde(rename = "timedOut")]
+        timed_out: bool,
+    },
+}
+
+/// The `calls` and `sandboxes` a compiled revision permits (§7.4 rule 2).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevisionPermits {
+    /// Operations of other agents the run may invoke.
+    #[serde(default)]
+    calls: Vec<String>,
+    /// Sandbox classes the run may create.
+    #[serde(default)]
+    sandboxes: Vec<String>,
+}
+
+/// Creates, uses and deletes sandbox pods (§10).
+pub struct SandboxService {
+    kube: kube::Client,
+    store: Store,
+    cfg: SandboxConfig,
+    policies: Arc<dyn PolicySource>,
+}
+
+impl SandboxService {
+    /// Builds a service with no org policies: only the Cedar baseline applies.
+    pub fn new(kube: kube::Client, store: Store, cfg: SandboxConfig) -> Self {
+        Self::with_policies(kube, store, cfg, Arc::new(StaticPolicies::empty()))
+    }
+
+    /// Builds a service whose authorization consults `policies` (§7.4).
+    pub fn with_policies(
+        kube: kube::Client,
+        store: Store,
+        cfg: SandboxConfig,
+        policies: Arc<dyn PolicySource>,
+    ) -> Self {
+        Self {
+            kube,
+            store,
+            cfg,
+            policies,
+        }
+    }
+
+    /// Creates a sandbox, idempotently on `req.idempotency_key` (§10.1).
+    ///
+    /// Authorizes `sandbox::create` against the class, clamps the TTL (S2),
+    /// refuses with `quota-exceeded` past the org's concurrency (S6), then
+    /// creates the pod and waits for it to run.
+    pub async fn create(
+        &self,
+        principal: &Principal,
+        req: CreateSandbox,
+    ) -> std::result::Result<SandboxView, Problem> {
+        self.create_inner(principal, req).await.map_err(Into::into)
+    }
+
+    /// Reads one sandbox after authorizing `sandbox::use`.
+    pub async fn get(
+        &self,
+        principal: &Principal,
+        id: &str,
+    ) -> std::result::Result<SandboxView, Problem> {
+        self.usable(principal, id, Action::SandboxUse)
+            .await
+            .map(|row| view(&row))
+            .map_err(Into::into)
+    }
+
+    /// Runs a command and streams its output (S3).
+    pub async fn exec(
+        &self,
+        principal: &Principal,
+        id: &str,
+        req: ExecRequest,
+        stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
+    ) -> std::result::Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>, Problem>
+    {
+        self.exec_stream(principal, id, req, stdin)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Reads one file relative to `/workspace` (S4).
+    pub async fn read_file(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: &str,
+    ) -> std::result::Result<BoxStream<std::result::Result<Bytes, SandboxError>>, Problem> {
+        self.read_file_stream(principal, id, path)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Writes one file relative to `/workspace` (S4).
+    pub async fn write_file(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: &str,
+        contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    ) -> std::result::Result<(), Problem> {
+        self.write_file_once(principal, id, path, contents)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Downloads a tar archive of a workspace directory (S4).
+    pub async fn get_archive(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: Option<&str>,
+    ) -> std::result::Result<BoxStream<std::result::Result<Bytes, SandboxError>>, Problem> {
+        self.archive_out_stream(principal, id, path)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Extracts a tar archive into a workspace directory (S4).
+    pub async fn put_archive(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: Option<&str>,
+        archive: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    ) -> std::result::Result<(), Problem> {
+        self.archive_in_once(principal, id, path, archive)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Deletes a sandbox after authorizing `sandbox::delete`.
+    pub async fn delete(
+        &self,
+        principal: &Principal,
+        id: &str,
+    ) -> std::result::Result<(), Problem> {
+        let row = self
+            .usable(principal, id, Action::SandboxDelete)
+            .await
+            .map_err(Problem::from)?;
+        self.destroy(&row).await.map_err(Into::into)
+    }
+
+    /// Deletes every sandbox a run owns.
+    ///
+    /// The engine calls this on every terminal transition, so it authorizes
+    /// nothing: the run ending is the authority (§10).
+    pub async fn delete_owned_by_run(&self, run: &RunId) -> Result<()> {
+        let mut tx = self.store.engine_tx().await?;
+        let owned = sandboxes::list_owned_by_run(&mut tx, run.as_str()).await?;
+        drop(tx);
+        for row in owned {
+            self.destroy(&row).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes every sandbox whose TTL has passed and returns how many.
+    ///
+    /// [`SandboxService::run_reaper`] is this in a loop under the sweeps lock;
+    /// it is public so a caller (or a test) can run one pass directly.
+    pub async fn reap_expired(&self) -> Result<usize> {
+        let mut tx = self.store.engine_tx().await?;
+        let expired = sandboxes::list_expired(&mut tx, Utc::now()).await?;
+        drop(tx);
+        let reaped = expired.len();
+        for row in &expired {
+            if let Err(err) = self.destroy(row).await {
+                tracing::warn!(sandbox = %row.id, error = %err, "reaping sandbox failed");
+            }
+        }
+        Ok(reaped)
+    }
+
+    /// Deletes sandboxes whose TTL has passed, forever, under `LockKey::Sweeps`.
+    ///
+    /// A replica that cannot take the lock waits and retries until `shutdown`
+    /// (D17); expiry is re-checked on every pass, so a sandbox is reaped at most
+    /// a [`REAPER_INTERVAL`] late.
+    pub async fn run_reaper(self: Arc<Self>, shutdown: CancellationToken) {
+        loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            match self.store.try_advisory_lock(LockKey::Sweeps).await {
+                Ok(Some(_guard)) => {
+                    tracing::info!("sandbox reaper holds the sweeps lock");
+                    self.reap_loop(&shutdown).await;
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "sandbox reaper could not take its lock");
+                }
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(REAPER_INTERVAL) => {}
+            }
+        }
+    }
+}
+
+impl SandboxService {
+    async fn create_inner(&self, principal: &Principal, req: CreateSandbox) -> Result<SandboxView> {
+        let org = principal.org();
+        self.authorize(
+            principal,
+            Action::SandboxCreate,
+            Resource::SandboxClass {
+                org: org.clone(),
+                class: req.class.clone(),
+            },
+        )
+        .await?;
+
+        let mut tx = self.store.org_tx(org).await?;
+        if let Some(key) = &req.idempotency_key
+            && let Some(existing) =
+                daimyo_store::idempotency::get(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key).await?
+        {
+            let row = sandboxes::get(&mut tx, &existing)
+                .await?
+                .ok_or(SandboxError::NotFound { id: existing })?;
+            return Ok(view(&row));
+        }
+
+        let class = self.class_of(&mut tx, org, &req.class).await?;
+        let ttl = self.clamp_ttl(principal, req.ttl, &class, &mut tx).await?;
+        self.enforce_quota(&mut tx, org).await?;
+
+        let id = ulid::Ulid::generate().to_string();
+        let expires_at = Utc::now() + ttl;
+        let (owner_kind, owner) = owner_of(principal);
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: id.clone(),
+                org: org.clone(),
+                class: req.class.clone(),
+                owner_kind,
+                owner,
+                expires_at,
+                labels: req.labels.clone(),
+            },
+        )
+        .await?;
+        if let Some(key) = &req.idempotency_key {
+            daimyo_store::idempotency::insert(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
+                .await?;
+        }
+        self.emit(&mut tx, org, &id, SandboxState::Creating, &req.class)
+            .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+
+        let pod = manifest::sandbox_pod(
+            &PodRequest {
+                org,
+                id: &id,
+                image: &class.image,
+                resources: &class.resources,
+                ttl_seconds: ttl.num_seconds(),
+                owner_run: principal.run_id().map(|run| run.as_str()),
+            },
+            &self.cfg,
+        );
+        if let Err(err) = self.launch(&id, org, pod).await {
+            self.fail(&id, org, &req.class).await;
+            return Err(err);
+        }
+        let mut tx = self.store.org_tx(org).await?;
+        let row = sandboxes::get(&mut tx, &id)
+            .await?
+            .ok_or(SandboxError::NotFound { id: id.clone() })?;
+        Ok(view(&row))
+    }
+
+    /// Authorizes `action` against the sandbox and requires it to be usable.
+    async fn usable(
+        &self,
+        principal: &Principal,
+        id: &str,
+        action: Action,
+    ) -> Result<SandboxRow> {
+        let mut tx = self.store.org_tx(principal.org()).await?;
+        let row = sandboxes::get(&mut tx, id)
+            .await?
+            .ok_or_else(|| SandboxError::NotFound { id: id.to_owned() })?;
+        self.authorize(
+            principal,
+            action,
+            Resource::Sandbox {
+                org: principal.org().clone(),
+                id: row.id.clone(),
+                owner: row.owner.clone(),
+                class: row.class.clone(),
+            },
+        )
+        .await?;
+        if row.state != SandboxState::Ready {
+            return Err(SandboxError::Conflict {
+                id: row.id.clone(),
+                state: row.state.to_string(),
+            });
+        }
+        Ok(row)
+    }
+
+    /// The `exec` body: authorize, clamp, then attach.
+    async fn exec_stream(
+        &self,
+        principal: &Principal,
+        id: &str,
+        mut req: ExecRequest,
+        stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
+    ) -> Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>> {
+        let row = self.usable(principal, id, Action::SandboxUse).await?;
+        if let Some(cwd) = &req.cwd {
+            crate::path::normalize(cwd)?;
+        }
+        let timeout = crate::ttl::clamp_exec_timeout(
+            req.timeout_seconds.map(std::time::Duration::from_secs),
+            Utc::now(),
+            row.expires_at,
+        )
+        .ok_or_else(|| SandboxError::Conflict {
+            id: row.id.clone(),
+            state: "expired".to_owned(),
+        })?;
+        req.timeout_seconds = Some(timeout.as_secs());
+        crate::exec::exec(
+            &self.pods(principal.org()),
+            row.pod.as_deref().unwrap_or(""),
+            &req,
+            stdin,
+            timeout,
+        )
+        .await
+    }
+
+    /// The `read_file` body: authorize, then `cat` the path.
+    async fn read_file_stream(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: &str,
+    ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
+        let row = self.usable(principal, id, Action::SandboxUse).await?;
+        let relative = crate::path::normalize(path)?;
+        crate::exec::read_file(
+            &self.pods(principal.org()),
+            row.pod.as_deref().unwrap_or(""),
+            &relative,
+        )
+        .await
+    }
+
+    /// The `write_file` body: authorize, then `tee` the path.
+    async fn write_file_once(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: &str,
+        contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    ) -> Result<()> {
+        let row = self.usable(principal, id, Action::SandboxUse).await?;
+        let relative = crate::path::normalize(path)?;
+        crate::exec::write_file(
+            &self.pods(principal.org()),
+            row.pod.as_deref().unwrap_or(""),
+            &relative,
+            contents,
+        )
+        .await
+    }
+
+    /// The `get_archive` body: authorize, then `tar -c` the directory.
+    async fn archive_out_stream(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: Option<&str>,
+    ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
+        let row = self.usable(principal, id, Action::SandboxUse).await?;
+        let relative = path.map(crate::path::normalize).transpose()?;
+        crate::exec::get_archive(
+            &self.pods(principal.org()),
+            row.pod.as_deref().unwrap_or(""),
+            relative.as_deref(),
+        )
+        .await
+    }
+
+    /// The `put_archive` body: authorize, then `tar -x` into the directory.
+    async fn archive_in_once(
+        &self,
+        principal: &Principal,
+        id: &str,
+        path: Option<&str>,
+        archive: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    ) -> Result<()> {
+        let row = self.usable(principal, id, Action::SandboxUse).await?;
+        let relative = path.map(crate::path::normalize).transpose()?;
+        crate::exec::put_archive(
+            &self.pods(principal.org()),
+            row.pod.as_deref().unwrap_or(""),
+            relative.as_deref(),
+            archive,
+        )
+        .await
+    }
+
+    /// Evaluates `action` through Cedar and refuses with the determining policies.
+    async fn authorize(
+        &self,
+        principal: &Principal,
+        action: Action,
+        resource: Resource,
+    ) -> Result<Decision> {
+        let policies = self.policies.policies(principal.org()).await?;
+        let authorizer = Authorizer::new(&policies).map_err(|err| SandboxError::Invalid {
+            detail: format!("org policy failed to parse: {err}"),
+        })?;
+        let decision = authorizer.authorize(&AuthzRequest {
+            principal: principal.clone(),
+            action,
+            resource,
+            context: self.run_context(principal).await?,
+        });
+        if decision.allowed {
+            Ok(decision)
+        } else {
+            Err(SandboxError::Denied {
+                policies: decision.policy_ids,
+            })
+        }
+    }
+
+    /// The `calls` and `sandboxes` a run principal's revision permits (§7.4).
+    async fn run_context(&self, principal: &Principal) -> Result<AuthzContext> {
+        let Principal::Run { org, agent, revision, .. } = principal else {
+            return Ok(AuthzContext::default());
+        };
+        let mut tx = self.store.org_tx(org).await?;
+        let compiled = daimyo_store::revisions::get(
+            &mut tx,
+            org.as_str(),
+            agent.as_str(),
+            revision.as_str(),
+        )
+        .await?
+        .map(|row| row.compiled);
+        let permits: RevisionPermits = compiled
+            .and_then(|compiled| serde_json::from_value(compiled).ok())
+            .unwrap_or_default();
+        Ok(AuthzContext {
+            calls: permits.calls,
+            sandboxes: permits.sandboxes,
+        })
+    }
+
+    /// The class spec, refusing one that is missing or not ready.
+    async fn class_of(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        name: &str,
+    ) -> Result<SandboxClassSpec> {
+        let row = sandboxes::get_class(conn, org.as_str(), name)
+            .await?
+            .filter(|row| row.ready)
+            .ok_or_else(|| SandboxError::ClassNotReady {
+                class: name.to_owned(),
+            })?;
+        serde_json::from_value(row.spec).map_err(|err| SandboxError::Invalid {
+            detail: format!("sandbox class {name} has an unreadable spec: {err}"),
+        })
+    }
+
+    /// Refuses once the org's non-deleted sandboxes reach its quota (S6).
+    async fn enforce_quota(&self, conn: &mut sqlx::PgConnection, org: &OrgName) -> Result<()> {
+        let count = sandboxes::count_active_by_org(conn, org).await?;
+        let quotas: Quotas = daimyo_store::orgs::get(conn, org.as_str())
+            .await?
+            .and_then(|row| {
+                row.spec
+                    .get("quotas")
+                    .and_then(|quotas| serde_json::from_value(quotas.clone()).ok())
+            })
+            .unwrap_or_default();
+        let limit = i64::from(quotas.concurrent_sandboxes());
+        if count >= limit {
+            return Err(SandboxError::Quota {
+                retry_after: DEFAULT_RETRY_AFTER,
+            });
+        }
+        Ok(())
+    }
+
+    /// The TTL actually granted (S2).
+    async fn clamp_ttl(
+        &self,
+        principal: &Principal,
+        requested: Option<TimeDelta>,
+        class: &SandboxClassSpec,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<TimeDelta> {
+        let deadline = match principal {
+            Principal::Run { run, .. } => Some(
+                daimyo_store::runs::get(conn, run)
+                    .await?
+                    .ok_or_else(|| SandboxError::NotFound { id: run.to_string() })?
+                    .deadline,
+            ),
+            _ => None,
+        };
+        crate::ttl::clamp_ttl(requested, class, principal, Utc::now(), deadline).ok_or_else(|| {
+            SandboxError::Invalid {
+                detail: "the owning run has no time left".to_owned(),
+            }
+        })
+    }
+
+    /// Creates the pod and waits for it to run, recording `ready`.
+    async fn launch(&self, id: &str, org: &OrgName, pod: Pod) -> Result<()> {
+        let pods = self.pods(org);
+        let name = manifest::pod_name(id);
+        match pods.create(&PostParams::default(), &pod).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.code == 409 => {}
+            Err(err) => return Err(err.into()),
+        }
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(SandboxError::Exec(format!("pod {name} did not start")));
+            }
+            match pods.get(&name).await {
+                Ok(pod) if pod_running(&pod) => break,
+                Ok(pod) if pod_failed(&pod) => {
+                    return Err(SandboxError::Exec(format!("pod {name} failed to start")));
+                }
+                Ok(_) => {}
+                Err(err) => return Err(err.into()),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        let mut tx = self.store.org_tx(org).await?;
+        let changed = sandboxes::transition(
+            &mut tx,
+            id,
+            SandboxState::Creating,
+            SandboxState::Ready,
+            Some(&name),
+        )
+        .await?;
+        if changed {
+            self.emit(&mut tx, org, id, SandboxState::Ready, "").await?;
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        Ok(())
+    }
+
+    /// Records `failed` when a pod could not be started.
+    async fn fail(&self, id: &str, org: &OrgName, class: &str) {
+        let Ok(mut tx) = self.store.org_tx(org).await else {
+            return;
+        };
+        let changed = sandboxes::transition(
+            &mut tx,
+            id,
+            SandboxState::Creating,
+            SandboxState::Failed,
+            None,
+        )
+        .await
+        .unwrap_or(false);
+        if changed
+            && let Err(err) = self
+                .emit(&mut tx, org, id, SandboxState::Failed, class)
+                .await
+        {
+            tracing::warn!(sandbox = %id, error = %err, "could not record the failure event");
+            return;
+        }
+        if let Err(err) = tx.commit().await {
+            tracing::warn!(sandbox = %id, error = %err, "could not record the failure state");
+        }
+    }
+
+    /// Deletes the pod and records `deleted`, emitting both state changes.
+    async fn destroy(&self, row: &SandboxRow) -> Result<()> {
+        let org = OrgName::new(&row.org_id).map_err(|source| {
+            daimyo_store::StoreError::invalid_id("org", row.org_id.clone(), source)
+        })?;
+        let mut tx = self.store.org_tx(&org).await?;
+        let changed =
+            sandboxes::transition(&mut tx, &row.id, row.state, SandboxState::Deleting, None).await?;
+        if changed {
+            self.emit(&mut tx, &org, &row.id, SandboxState::Deleting, &row.class)
+                .await?;
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+
+        if let Some(pod) = &row.pod {
+            let pods = self.pods(&org);
+            match pods.delete(pod, &DeleteParams::background()).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(status)) if status.code == 404 => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let mut tx = self.store.org_tx(&org).await?;
+        let changed = sandboxes::transition(
+            &mut tx,
+            &row.id,
+            SandboxState::Deleting,
+            SandboxState::Deleted,
+            None,
+        )
+        .await?;
+        if changed {
+            self.emit(&mut tx, &org, &row.id, SandboxState::Deleted, &row.class)
+                .await?;
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        Ok(())
+    }
+
+    /// One pass of expiry deletion, repeating until `shutdown`.
+    async fn reap_loop(&self, shutdown: &CancellationToken) {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(REAPER_INTERVAL) => {}
+            }
+            if let Err(err) = self.reap_once().await {
+                tracing::warn!(error = %err, "sandbox reap pass failed");
+            }
+        }
+    }
+
+    /// Deletes every sandbox whose TTL has passed.
+    async fn reap_once(&self) -> Result<()> {
+        let mut tx = self.store.engine_tx().await?;
+        let expired = sandboxes::list_expired(&mut tx, Utc::now()).await?;
+        drop(tx);
+        for row in expired {
+            if let Err(err) = self.destroy(&row).await {
+                tracing::warn!(sandbox = %row.id, error = %err, "reaping sandbox failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends a `daimyo.sandbox.v1` event to the outbox (§12.1).
+    ///
+    /// Sandboxes have no per-resource event log (§12.2 defines no sandbox
+    /// stream), so the CloudEvent `sequence` stays 0 and the outbox row id is
+    /// the publication order.
+    async fn emit(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        id: &str,
+        state: SandboxState,
+        class: &str,
+    ) -> Result<()> {
+        let event = CloudEvent::new(
+            format!("/orgs/{org}"),
+            format!("sandboxes/{id}"),
+            SANDBOX_V1,
+            0,
+            json!({ "id": id, "state": state.as_str(), "class": class }),
+        );
+        daimyo_store::outbox::insert(
+            conn,
+            org.as_str(),
+            &sandbox_subject(org, id),
+            &json!(event),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn pods(&self, org: &OrgName) -> Api<Pod> {
+        Api::namespaced(
+            self.kube.clone(),
+            &daimyo_types::crd::runs_namespace(org),
+        )
+    }
+}
+
+/// The row's owner: a run owns as itself, anyone else as their `sub`.
+fn owner_of(principal: &Principal) -> (OwnerKind, String) {
+    match principal {
+        Principal::Run { run, .. } => (OwnerKind::Run, run.to_string()),
+        other => (OwnerKind::Principal, other.sub()),
+    }
+}
+
+fn view(row: &SandboxRow) -> SandboxView {
+    SandboxView {
+        id: row.id.clone(),
+        state: row.state.to_string(),
+        class: row.class.clone(),
+        owner: row.owner.clone(),
+        expires_at: row.expires_at,
+        labels: row.labels.clone(),
+    }
+}
+
+fn pod_running(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Running")
+}
+
+fn pod_failed(pod: &Pod) -> bool {
+    matches!(
+        pod.status.as_ref().and_then(|status| status.phase.as_deref()),
+        Some("Failed" | "Succeeded")
+    )
+}

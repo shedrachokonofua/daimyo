@@ -583,6 +583,38 @@ pub struct ConfigBundleSpec {
     pub versions: Vec<BundleVersion>,
 }
 
+/// `SandboxClass` spec (S1): the image, resources and TTLs of one sandbox class.
+#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[kube(
+    group = "daimyo.shdr.ch",
+    version = "v1alpha1",
+    kind = "SandboxClass",
+    namespaced = true,
+    status = "Status",
+    shortname = "dsbox"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxClassSpec {
+    /// Container image, pinned to a digest (`name@sha256:<hex>`).
+    pub image: String,
+    /// CPU, memory and `/workspace` size for the sandbox pod.
+    pub resources: Resources,
+    /// TTL applied when a caller omits one.
+    pub default_ttl: Duration,
+    /// The longest TTL a caller may request.
+    pub max_ttl: Duration,
+}
+
+impl SandboxClassSpec {
+    /// Whether `image` is pinned to a sha256 digest, the readiness rule for a class.
+    pub fn image_is_digest(&self) -> bool {
+        let Some((_, digest)) = self.image.rsplit_once("@sha256:") else {
+            return false;
+        };
+        !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
 /// Returns the `org-<org>` namespace an org's configuration lives in (§6.1).
 pub fn config_namespace(org: &OrgName) -> String {
     format!("org-{org}")
@@ -778,5 +810,26 @@ mod tests {
         assert_eq!(status.get("Ready").unwrap().status, "True");
         let json = serde_json::to_value(&status).unwrap();
         assert!(json["conditions"][0]["lastTransitionTime"].is_string());
+    }
+
+    #[test]
+    fn sandbox_class_parses_and_requires_a_digest() {
+        let spec: SandboxClassSpec = serde_json::from_value(json!({
+            "image": "registry.example/daimyo/shell@sha256:abcd",
+            "resources": { "cpu": "500m", "memory": "1Gi", "workspace": "2Gi" },
+            "defaultTtl": "1h",
+            "maxTtl": "24h"
+        }))
+        .unwrap();
+        assert!(spec.image_is_digest());
+        assert_eq!(spec.default_ttl.as_secs(), 3600);
+        assert_eq!(spec.max_ttl.as_secs(), 86_400);
+        assert!(
+            !SandboxClassSpec {
+                image: "registry.example/daimyo/shell:latest".to_owned(),
+                ..spec
+            }
+            .image_is_digest()
+        );
     }
 }

@@ -1,22 +1,39 @@
 [package]
 name = "daimyo-sandbox"
-description = "Sandbox service over pods/exec: create, exec, transfer files, delete."
+description = "Sandbox service over pods/exec: create, execute in, transfer files to and delete sandbox pods."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Tests that drive a real kind cluster (kind-daimyo-m3, RuntimeClass kata → runc).
+kind-tests = []
+
 [dependencies]
-daimyo-types.workspace = true
+daimyo-authz.workspace = true
 daimyo-store.workspace = true
+daimyo-types.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+futures-util.workspace = true
+async-stream.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+bytes.workspace = true
+base64.workspace = true
+ulid.workspace = true
+sqlx.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tar.workspace = true

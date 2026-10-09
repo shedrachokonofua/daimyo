@@ -1,2 +1,29 @@
-//! Sandbox service over pods/exec: create, exec, transfer files, delete.
+//! The sandbox service: create, execute in, transfer files to and delete
+//! sandbox pods (§10).
+//!
+//! [`SandboxService`] owns the whole lifecycle. Creation is idempotent on an
+//! `Idempotency-Key` and enforces the org's concurrent-sandbox quota (S6);
+//! every other operation authorizes through Cedar (`daimyo-authz`), which is
+//! what keeps a run inside its own sandboxes (§7.4 rule 2). The run TTL is
+//! clamped to the owning run's deadline (S2) and the reaper deletes expired
+//! sandboxes under `LockKey::Sweeps`.
 #![warn(missing_docs)]
+
+mod error;
+mod exec;
+mod manifest;
+mod path;
+mod service;
+mod ttl;
+#[cfg(test)]
+mod tests;
+
+pub use error::{Result, SandboxError};
+pub use exec::BoxStream;
+pub use manifest::{PodRequest, sandbox_pod};
+pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
+pub use service::{
+    CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEvent, ExecRequest, PolicySource, SandboxConfig,
+    SandboxService, SandboxView, StaticPolicies,
+};
+pub use ttl::clamp_ttl;

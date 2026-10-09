@@ -1,0 +1,153 @@
+//! TTL clamping (S2): the granted TTL is the smallest bound that applies.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use daimyo_types::principal::Principal;
+
+/// Clamps `requested` for a principal creating a sandbox of `class`.
+///
+/// The class default fills in an absent request; the class maximum and — for a
+/// run owner — the time left until the run's deadline cap it. `None` means the
+/// run has no time left, so no sandbox can be created for it.
+pub fn clamp_ttl(
+    requested: Option<chrono::TimeDelta>,
+    class: &daimyo_types::crd::SandboxClassSpec,
+    principal: &Principal,
+    now: DateTime<Utc>,
+    run_deadline: Option<DateTime<Utc>>,
+) -> Option<TimeDelta> {
+    let wanted = requested.unwrap_or_else(|| class.default_ttl.to_time_delta());
+    let mut ttl = wanted.min(class.max_ttl.to_time_delta());
+    if let Principal::Run { .. } = principal {
+        let deadline = run_deadline?;
+        let remaining = deadline - now;
+        if remaining <= TimeDelta::zero() {
+            return None;
+        }
+        ttl = ttl.min(remaining);
+    }
+    Some(ttl)
+}
+
+/// Clamps a requested exec timeout against the default and the sandbox's
+/// remaining TTL (S3).
+pub fn clamp_exec_timeout(
+    requested: Option<std::time::Duration>,
+    now: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> Option<std::time::Duration> {
+    let remaining = expires_at - now;
+    if remaining <= TimeDelta::zero() {
+        return None;
+    }
+    let cap = chrono::TimeDelta::from_std(std::time::Duration::from_secs(
+        remaining.num_seconds().max(0) as u64,
+    ))
+    .unwrap_or(TimeDelta::MAX);
+    Some(
+        requested
+            .unwrap_or(crate::DEFAULT_EXEC_TIMEOUT)
+            .min(crate::DEFAULT_EXEC_TIMEOUT)
+            .min(cap.to_std().unwrap_or(crate::DEFAULT_EXEC_TIMEOUT)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
+    use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+
+    fn class() -> SandboxClassSpec {
+        SandboxClassSpec {
+            image: "registry.example/shell@sha256:abc".to_owned(),
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "1Gi".to_owned(),
+                workspace: "2Gi".to_owned(),
+            },
+            default_ttl: CrdDuration::parse("1h").unwrap(),
+            max_ttl: CrdDuration::parse("24h").unwrap(),
+        }
+    }
+
+    fn run_principal() -> Principal {
+        Principal::Run {
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("siege").unwrap(),
+            agent: AgentName::new("siege").unwrap(),
+            run: RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            act: None,
+        }
+    }
+
+    fn user() -> Principal {
+        Principal::User {
+            org: OrgName::new("seven30").unwrap(),
+            id: "shdrch".to_owned(),
+            groups: vec![],
+        }
+    }
+
+    #[test]
+    fn an_absent_request_uses_the_class_default() {
+        let ttl = clamp_ttl(None, &class(), &user(), Utc::now(), None).expect("ttl");
+        assert_eq!(ttl, TimeDelta::hours(1));
+    }
+
+    #[test]
+    fn a_long_request_is_capped_by_the_class_maximum() {
+        let ttl = clamp_ttl(
+            Some(TimeDelta::hours(48)),
+            &class(),
+            &user(),
+            Utc::now(),
+            None,
+        )
+        .expect("ttl");
+        assert_eq!(ttl, TimeDelta::hours(24));
+    }
+
+    #[test]
+    fn a_run_owner_is_capped_by_its_deadline() {
+        let now = Utc::now();
+        let ttl = clamp_ttl(
+            Some(TimeDelta::hours(48)),
+            &class(),
+            &run_principal(),
+            now,
+            Some(now + TimeDelta::minutes(30)),
+        )
+        .expect("ttl");
+        assert_eq!(ttl, TimeDelta::minutes(30));
+    }
+
+    #[test]
+    fn a_run_owner_with_no_time_left_gets_nothing() {
+        let now = Utc::now();
+        assert!(
+            clamp_ttl(
+                Some(TimeDelta::hours(1)),
+                &class(),
+                &run_principal(),
+                now,
+                Some(now - TimeDelta::seconds(1))
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn exec_timeout_is_capped_by_the_remaining_ttl() {
+        let now = Utc::now();
+        let timeout = clamp_exec_timeout(None, now, now + TimeDelta::seconds(30)).expect("timeout");
+        assert_eq!(timeout, std::time::Duration::from_secs(30));
+
+        let timeout =
+            clamp_exec_timeout(Some(std::time::Duration::from_secs(5)), now, now + TimeDelta::seconds(30))
+                .expect("timeout");
+        assert_eq!(timeout, std::time::Duration::from_secs(5));
+
+        assert!(clamp_exec_timeout(None, now, now - TimeDelta::seconds(1)).is_none());
+    }
+}

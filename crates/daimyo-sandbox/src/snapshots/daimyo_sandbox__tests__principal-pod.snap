@@ -1,0 +1,56 @@
+---
+source: crates/daimyo-sandbox/src/tests.rs
+expression: principal_pod()
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    daimyo.shdr.ch/org: seven30
+    daimyo.shdr.ch/sandbox: 01J9Z8GYB2M3N4P5Q6R7S8T9V0
+  name: sandbox-01J9Z8GYB2M3N4P5Q6R7S8T9V0
+  namespace: seven30-runs
+spec:
+  activeDeadlineSeconds: 1800
+  automountServiceAccountToken: false
+  containers:
+    - command:
+        - sleep
+        - "infinity"
+      image: "registry.example/daimyo/shell@sha256:abc123"
+      imagePullPolicy: Always
+      name: sandbox
+      resources:
+        limits:
+          cpu: 500m
+          memory: 1Gi
+        requests:
+          cpu: 500m
+          memory: 1Gi
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - mountPath: /workspace
+          name: workspace
+  restartPolicy: Never
+  runtimeClassName: runc
+  securityContext:
+    fsGroup: 10001
+    runAsGroup: 10001
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  serviceAccountName: ""
+  volumes:
+    - emptyDir:
+        sizeLimit: 4Gi
+      name: workspace

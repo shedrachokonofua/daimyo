@@ -20,7 +20,7 @@ use sqlx::PgConnection;
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{
     Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Project,
-    Status, config_namespace,
+    SandboxClass, Status, config_namespace,
 };
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
@@ -311,7 +311,8 @@ async fn upsert_endpoints(
     Ok(())
 }
 
-/// Watches Org, Project, Agent and ConfigBundle and mirrors them into the store.
+/// Watches Org, Project, Agent, ConfigBundle and SandboxClass and mirrors them
+/// into the store.
 pub struct Controller {
     client: kube::Client,
     store: Store,
@@ -330,8 +331,9 @@ impl Controller {
     ///
     /// Holds [`LockKey::Controller`] for the whole loop (D17). A replica that
     /// cannot take the lock waits and retries until shutdown. `Org` is
-    /// cluster-scoped; `Project`, `Agent` and `ConfigBundle` are watched in
-    /// namespaces matching `org-*`, and namespace `org-<org>` is the org.
+    /// cluster-scoped; `Project`, `Agent`, `ConfigBundle` and `SandboxClass`
+    /// are watched in namespaces matching `org-*`, and namespace `org-<org>`
+    /// is the org.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
         let guard = loop {
             if shutdown.is_cancelled() {
@@ -370,6 +372,12 @@ impl Controller {
             self.store.share(),
             shutdown.clone(),
             apply_agent_owned,
+        ));
+        tasks.spawn(watch_namespaced(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+            apply_sandbox_class_owned,
         ));
 
         let mut first_error = None;
@@ -414,6 +422,15 @@ fn apply_bundle_owned(store: Store, client: kube::Client, bundle: ConfigBundle) 
 fn apply_agent_owned(store: Store, client: kube::Client, agent: Agent) -> WatchFut {
     Box::pin(async move { apply_agent(&store, client, &agent).await })
 }
+
+fn apply_sandbox_class_owned(
+    store: Store,
+    client: kube::Client,
+    class: SandboxClass,
+) -> WatchFut {
+    Box::pin(async move { apply_sandbox_class(&store, client, &class).await })
+}
+
 
 async fn watch_orgs(
     client: kube::Client,
@@ -619,6 +636,50 @@ pub async fn apply_agent(
     patch_status(&api, &name, &status_from(&conditions)).await?;
     Ok(())
 }
+
+/// Mirrors one sandbox class into the store (S1).
+///
+/// A class whose image is not pinned to a digest is stored but reported
+/// `Ready=False` with reason `ImageNotDigest`, so the sandbox service refuses
+/// to create pods from it.
+pub async fn apply_sandbox_class(
+    store: &Store,
+    client: kube::Client,
+    class: &SandboxClass,
+) -> Result<(), ControllerError> {
+    let namespace = class.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = class.name_any();
+    let generation = class.metadata.generation.unwrap_or(1);
+    let digest = class.spec.image_is_digest();
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::sandboxes::upsert_class(
+        &mut tx,
+        org.as_str(),
+        &name,
+        &serde_json::to_value(&class.spec).expect("sandbox class spec is JSON"),
+        generation,
+        digest,
+    )
+    .await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    let status = if digest {
+        ready_status("sandbox class mirrored")
+    } else {
+        Status {
+            conditions: vec![Condition::new(
+                "Ready",
+                "False",
+                compile::reason::IMAGE_NOT_DIGEST,
+                format!("image {:?} is not pinned to a sha256 digest", class.spec.image),
+            )],
+        }
+    };
+    let api: Api<SandboxClass> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, &status).await?;
+    Ok(())
+}
+
 
 fn ready_status(message: &str) -> Status {
     Status {
