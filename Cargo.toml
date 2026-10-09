@@ -121,7 +121,9 @@ cel-interpreter = "0.10.0"
 jsonschema = "0.58.6"
 
 # --- identity --------------------------------------------------------------
-jsonwebtoken = "11.1.0"
+# `aws_lc_rs`: verification of external issuers' RS*/PS*/ES*/EdDSA tokens,
+# on the same crypto library as rustls (see the TLS note above).
+jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
 ecdsa = "0.17.0"
 

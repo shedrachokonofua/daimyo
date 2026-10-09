@@ -7,6 +7,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
 use daimyo_types::principal::{Actor, Principal};
+use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
@@ -76,8 +77,10 @@ pub struct Authenticator {
     now: fn() -> DateTime<Utc>,
 }
 
+/// An external issuer's signing keys, parsed by `jsonwebtoken` so any
+/// asymmetric key type (RSA, EC, OKP) verifies.
 struct CachedJwks {
-    keys: Jwks,
+    keys: JwkSet,
     fetched_at: DateTime<Utc>,
 }
 
@@ -146,7 +149,7 @@ impl Authenticator {
         let keys = self.keys_for(issuer, &kid).await?;
         let key = keys.find(&kid).ok_or(AuthError::UnknownKey)?;
         let claims: Value =
-            jwt::verify_es256(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))?;
+            jwt::verify_jwk(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))?;
         check_required_claims(&claims, &issuer.required_claims)?;
         map_external(org, issuer, &claims)
     }
@@ -169,7 +172,7 @@ impl Authenticator {
         map_run(org, claims)
     }
 
-    async fn keys_for(&self, issuer: &IssuerConfig, kid: &str) -> Result<Jwks, AuthError> {
+    async fn keys_for(&self, issuer: &IssuerConfig, kid: &str) -> Result<JwkSet, AuthError> {
         let now = (self.now)();
         if let Some(cached) = self.cached(&issuer.jwks_uri)
             && (cached.keys.find(kid).is_some()
@@ -350,7 +353,10 @@ fn issuer_url(base: &Url, org: &OrgName) -> Url {
         .expect("org name is a valid URL path segment")
 }
 
-async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &Url) -> Result<Jwks, AuthError> {
+/// Fetches an issuer's JWKS, keeping signing keys only. Keys this library
+/// cannot parse (e.g. Keycloak's `RSA-OAEP` encryption key with an unknown
+/// `alg`) are skipped rather than failing the whole set.
+async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &Url) -> Result<JwkSet, AuthError> {
     let response = http
         .get(jwks_uri.clone())
         .send()
@@ -367,7 +373,17 @@ async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &Url) -> Result<Jwks, Auth
         .json()
         .await
         .map_err(|err| AuthError::JwksUnavailable(err.to_string()))?;
-    Jwks::from_value(&body).map_err(|err| AuthError::JwksUnavailable(err.to_string()))
+    let Some(keys) = body.get("keys").and_then(Value::as_array) else {
+        return Err(AuthError::JwksUnavailable(format!(
+            "jwks {jwks_uri} has no `keys` array"
+        )));
+    };
+    let keys = keys
+        .iter()
+        .filter_map(|key| serde_json::from_value::<Jwk>(key.clone()).ok())
+        .filter(|key| !matches!(key.common.public_key_use, Some(PublicKeyUse::Encryption)))
+        .collect();
+    Ok(JwkSet { keys })
 }
 
 impl Clone for CachedJwks {

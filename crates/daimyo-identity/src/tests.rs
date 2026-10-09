@@ -135,6 +135,54 @@ async fn user_token_maps_to_user_principal_with_groups() {
     assert_eq!(principal.sub(), "user:shdrch");
 }
 
+/// Keycloak signs RS256 and publishes an `RSA-OAEP` encryption key in the
+/// same JWKS; the signing key must verify and the encryption key be ignored.
+#[tokio::test]
+async fn keycloak_rs256_token_verifies_and_hs256_confusion_is_rejected() {
+    let pem = include_str!("testdata/rsa-test-key.pem");
+    let n = include_str!("testdata/rsa-test-key.n").trim();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/jwks.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys": [
+            {"kid": "kc-enc", "kty": "RSA", "alg": "RSA-OAEP", "use": "enc", "n": n, "e": "AQAB"},
+            {"kid": "kc-sig", "kty": "RSA", "alg": "RS256", "use": "sig", "n": n, "e": "AQAB"},
+        ]})))
+        .mount(&server)
+        .await;
+    let issuer = user_issuer(&server);
+    let claims = user_claims(issuer.issuer.as_str(), Utc::now().timestamp() + 600, None);
+
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("kc-sig".to_owned());
+    let token = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let auth = authenticator(Jwks::empty());
+    let principal = auth
+        .authenticate(&org(), std::slice::from_ref(&issuer), &token)
+        .await
+        .unwrap();
+    assert_eq!(principal.sub(), "user:shdrch");
+
+    // HS256 keyed with public material must never verify against an RSA key.
+    let mut forged_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    forged_header.kid = Some("kc-sig".to_owned());
+    let forged = jsonwebtoken::encode(
+        &forged_header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(n.as_bytes()),
+    )
+    .unwrap();
+    assert!(matches!(
+        auth.authenticate(&org(), &[issuer], &forged).await,
+        Err(AuthError::BadSignature)
+    ));
+}
+
 #[tokio::test]
 async fn service_prefix_maps_to_service_principal() {
     let minted = mint_key("ci-key");

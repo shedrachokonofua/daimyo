@@ -1,11 +1,13 @@
-//! Compact ES256 JWS encoding and verification.
+//! Compact JWS verification: ES256 for Daimyo's own run tokens, and any
+//! asymmetric JWK algorithm for external issuers (Keycloak signs RS256).
 
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use jsonwebtoken::{Algorithm, decode_header};
+use jsonwebtoken::jwk::{Jwk, KeyAlgorithm};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use p256::ecdsa::Signature;
 #[cfg(test)]
 use p256::ecdsa::signature::Signer as _;
@@ -66,6 +68,9 @@ pub fn verify_es256(
     audiences: &[String],
     issuer: Option<&str>,
 ) -> Result<Value, AuthError> {
+    if decode_header(token).map_err(|_| AuthError::Malformed)?.alg != Algorithm::ES256 {
+        return Err(AuthError::BadSignature);
+    }
     let (signing_input, signature) = split(token)?;
     let kid = unverified_kid(token)?;
     if kid.as_deref() != Some(key.kid.as_str()) {
@@ -81,12 +86,57 @@ pub fn verify_es256(
     Ok(claims)
 }
 
+/// Signature algorithms accepted from external issuers: asymmetric only, so a
+/// token can never be verified with a shared secret or `none`.
+const EXTERNAL_ALGORITHMS: [Algorithm; 9] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+    Algorithm::EdDSA,
+];
+
+/// Verifies a compact JWT from an external issuer against its JWK.
+///
+/// The header `alg` must be asymmetric and, when the JWK pins an `alg`, equal
+/// to it (no algorithm confusion). Claims are checked as in [`verify_es256`].
+pub fn verify_jwk(
+    token: &str,
+    key: &Jwk,
+    audiences: &[String],
+    issuer: Option<&str>,
+) -> Result<Value, AuthError> {
+    let alg = decode_header(token).map_err(|_| AuthError::Malformed)?.alg;
+    if !EXTERNAL_ALGORITHMS.contains(&alg) {
+        return Err(AuthError::BadSignature);
+    }
+    if let Some(pinned) = key.common.key_algorithm
+        && pinned != KeyAlgorithm::from(alg)
+    {
+        return Err(AuthError::BadSignature);
+    }
+    let decoding = DecodingKey::from_jwk(key).map_err(|_| AuthError::BadSignature)?;
+    // Signature only: `check_claims` owns iss/aud/exp/nbf so both verifiers
+    // apply the same rules and leeway.
+    let mut validation = Validation::new(alg);
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.validate_aud = false;
+    validation.required_spec_claims.clear();
+    let claims = decode::<Value>(token, &decoding, &validation)
+        .map_err(|_| AuthError::BadSignature)?
+        .claims;
+    check_claims(&claims, audiences, issuer)?;
+    Ok(claims)
+}
+
 /// Reads the unverified `kid` header; a missing header is `Ok(None)`.
 pub fn unverified_kid(token: &str) -> Result<Option<String>, AuthError> {
     let header = decode_header(token).map_err(|_| AuthError::Malformed)?;
-    if header.alg != Algorithm::ES256 {
-        return Err(AuthError::BadSignature);
-    }
     Ok(header.kid)
 }
 
