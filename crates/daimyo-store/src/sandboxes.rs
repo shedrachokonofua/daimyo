@@ -265,15 +265,17 @@ pub async fn list_owned_by_run(conn: &mut PgConnection, run: &str) -> Result<Vec
     rows.into_iter().map(|row| sandbox_row!(row)).collect()
 }
 
-/// Lists sandboxes whose TTL passed before `now` and that are not yet being
-/// deleted, oldest expiry first.
+/// Lists sandboxes whose TTL passed before `now`, oldest expiry first.
+///
+/// A sandbox stuck in `deleting` is listed too: its delete is retried, and
+/// [`transition`] makes repeating one a no-op.
 pub async fn list_expired(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
                created_at, updated_at
         FROM sandboxes
-        WHERE expires_at <= $1 AND state <> 'deleted' AND state <> 'deleting'
+        WHERE expires_at <= $1 AND state <> 'deleted'
         ORDER BY expires_at
         "#,
         now

@@ -20,7 +20,7 @@ mod tests;
 
 pub use error::{Result, SandboxError};
 pub use exec::BoxStream;
-pub use manifest::{PodRequest, sandbox_pod};
+pub use manifest::{PodRequest, pod_name, sandbox_pod};
 pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use service::{
     CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEvent, ExecRequest, PolicySource, SandboxConfig,

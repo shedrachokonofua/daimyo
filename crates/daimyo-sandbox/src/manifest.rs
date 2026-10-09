@@ -32,9 +32,12 @@ const WORKSPACE_VOLUME: &str = "workspace";
 /// uid/gid the container runs as; matches the image's non-root user.
 const RUN_AS: i64 = 10001;
 
-/// The pod name for a sandbox: `sandbox-<id>`, which fits a DNS label.
+/// The pod name for a sandbox: `sandbox-<id>`, lowercased to fit a DNS label.
+///
+/// Sandbox ids are ULIDs, whose canonical rendering is upper-case Crockford
+/// base32; Kubernetes pod names are lower-case RFC 1123 subdomains.
 pub fn pod_name(id: &str) -> String {
-    format!("sandbox-{id}")
+    format!("sandbox-{}", id.to_lowercase())
 }
 
 /// Everything the manifest needs beyond the service config.

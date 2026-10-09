@@ -17,6 +17,7 @@ RUN apt-get update \
         nodejs \
         npm \
         python3 \
+        unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Bun: the official installer honours BUN_INSTALL, so the binary lands outside

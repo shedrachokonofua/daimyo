@@ -60,17 +60,21 @@ pub async fn read_file(
 
 /// Writes one file into the sandbox through `tee` (S4).
 ///
-/// `tee`'s own stdout is discarded: the stream we hand it is stdin only, and a
-/// guest echoing the contents back would fill the pipe and deadlock.
+/// Missing parent directories are created, so a caller may write
+/// `notes/hello.txt` into a fresh workspace. `tee`'s own stdout is discarded:
+/// the stream we hand it is stdin only, and a guest echoing the contents back
+/// would fill the pipe and deadlock.
 pub async fn write_file(
     pods: &Api<Pod>,
     pod: &str,
     relative: &str,
     contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
 ) -> Result<()> {
+    let guest = path::guest_path(relative);
     let script = format!(
-        "tee -- {} >/dev/null",
-        shell_quote(&path::guest_path(relative))
+        "mkdir -p -- {} && tee -- {} >/dev/null",
+        shell_quote(&path::parent(&guest)),
+        shell_quote(&guest)
     );
     let attached = pods
         .exec(pod, ["sh", "-c", &script], &attach_params(true))
@@ -79,18 +83,20 @@ pub async fn write_file(
 }
 
 /// Streams a tar archive of `relative` (or the whole workspace) out (S4).
+///
+/// Members are relative to that directory, so what `put_archive` wrote comes
+/// back in the same shape it went in.
 pub async fn get_archive(
     pods: &Api<Pod>,
     pod: &str,
     relative: Option<&str>,
 ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
-    let (cwd, member) = archive_target(relative);
+    let dir = match relative {
+        Some(relative) => path::guest_path(relative),
+        None => WORKSPACE.to_owned(),
+    };
     let attached = pods
-        .exec(
-            pod,
-            ["tar", "-c", "-C", &cwd, "--", &member],
-            &attach_params(false),
-        )
+        .exec(pod, ["tar", "-c", "-C", &dir, "."], &attach_params(false))
         .await?;
     Ok(Box::pin(collect_stdout(attached)))
 }
@@ -107,7 +113,11 @@ pub async fn put_archive(
         None => WORKSPACE.to_owned(),
     };
     let attached = pods
-        .exec(pod, ["tar", "-x", "-C", &dir], &attach_params(true))
+        .exec(
+            pod,
+            ["sh", "-c", &format!("mkdir -p -- {} && tar -x -C {}", shell_quote(&dir), shell_quote(&dir))],
+            &attach_params(true),
+        )
         .await?;
     pipe_stdin(attached, archive).await
 }
@@ -353,20 +363,6 @@ fn exit_code_of(
         })
 }
 
-/// The `(cwd, member)` pair `tar -c` is invoked with.
-fn archive_target(relative: Option<&str>) -> (String, String) {
-    match relative {
-        Some(relative) => {
-            let relative = relative.trim_end_matches('/');
-            match relative.rsplit_once('/') {
-                Some((dir, name)) => (path::guest_path(dir), name.to_owned()),
-                None => (WORKSPACE.to_owned(), relative.to_owned()),
-            }
-        }
-        None => (WORKSPACE.to_owned(), ".".to_owned()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,19 +403,11 @@ mod tests {
     }
 
     #[test]
-    fn archive_targets_stay_inside_the_workspace() {
-        assert_eq!(
-            archive_target(Some("dir/sub")),
-            ("/workspace/dir".to_owned(), "sub".to_owned())
-        );
-        assert_eq!(
-            archive_target(Some("file")),
-            ("/workspace".to_owned(), "file".to_owned())
-        );
-        assert_eq!(
-            archive_target(None),
-            ("/workspace".to_owned(), ".".to_owned())
-        );
+    fn archive_directories_stay_inside_the_workspace() {
+        assert_eq!(path::guest_path("dir/sub"), "/workspace/dir/sub");
+        assert_eq!(path::guest_path("dir"), "/workspace/dir");
+        assert_eq!(path::parent("/workspace/a/b.txt"), "/workspace/a");
+        assert_eq!(path::parent("/workspace"), "/");
     }
 
     #[test]

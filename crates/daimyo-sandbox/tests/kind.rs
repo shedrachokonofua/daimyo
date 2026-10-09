@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use daimyo_sandbox::{
     BoxStream, CreateSandbox, ExecEvent, ExecRequest, PodRequest, SandboxConfig, SandboxError,
-    SandboxService, SandboxView, StaticPolicies, sandbox_pod,
+    SandboxService, SandboxView, StaticPolicies, pod_name, sandbox_pod,
 };
 use daimyo_store::sandboxes::{self, NewSandbox, OwnerKind, SandboxState};
 use daimyo_store::Store;
@@ -398,7 +398,12 @@ async fn archives_round_trip_as_tar_streams() {
     let mut found = BTreeMap::new();
     for entry in unpacked.entries().expect("entries") {
         let mut entry = entry.expect("entry");
-        let path = entry.path().expect("path").to_string_lossy().into_owned();
+        let path = entry
+            .path()
+            .expect("path")
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_owned();
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut contents).expect("read entry");
         found.insert(path, contents);
@@ -440,7 +445,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
         SANDBOX,
         SandboxState::Creating,
         SandboxState::Ready,
-        Some("sandbox-01J9Z8GYB2M3N4P5Q6R7S8T9V0"),
+        Some(&pod_name(SANDBOX)),
     )
     .await
     .expect("transition");
@@ -474,12 +479,16 @@ async fn the_reaper_deletes_an_expired_sandbox() {
         .expect("row");
     assert_eq!(row.state, SandboxState::Deleted);
     drop(tx);
-    assert!(
-        pods.get("sandbox-01J9Z8GYB2M3N4P5Q6R7S8T9V0")
-            .await
-            .is_err(),
-        "the reaper must delete the pod"
-    );
+    // Deletion is asynchronous: the pod disappears once the kubelet confirms.
+    let mut gone = false;
+    for _ in 0..60 {
+        if pods.get(&pod_name(SANDBOX)).await.is_err() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(gone, "the reaper must delete the pod");
 }
 
 #[tokio::test]

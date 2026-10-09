@@ -228,16 +228,19 @@ async fn a_repeated_idempotency_key_returns_the_same_sandbox() {
         "without a cluster the launch fails, but the row exists: {first:?}"
     );
 
-    // The failed create is still recorded, so the key maps to it.
-    let again = service.create(&user(), request(Some("key-1"))).await;
-    let problem = again.expect_err("the same key must resolve to the same sandbox");
-    assert_eq!(problem.kind, ProblemKind::Unavailable);
+    // The failed create is still recorded, so the key resolves to it.
+    let again = service
+        .create(&user(), request(Some("key-1")))
+        .await
+        .expect("the same key must resolve to the same sandbox");
+    assert_eq!(again.state, "failed", "the recorded state is returned");
     let mut tx = store.engine_tx().await.expect("tx");
     let rows = sandboxes::list_expired(&mut tx, Utc::now() + TimeDelta::days(1))
         .await
         .expect("list");
     drop(tx);
     assert_eq!(rows.len(), 1, "one sandbox row for one idempotency key");
+    assert_eq!(rows[0].id, again.id);
     assert_eq!(rows[0].state, SandboxState::Failed);
     assert_eq!(rows[0].labels, json!({}));
 }
@@ -472,7 +475,7 @@ async fn a_run_ending_deletes_its_sandboxes() {
             &format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{index}"),
             SandboxState::Creating,
             SandboxState::Ready,
-            Some("sandbox-missing"),
+            None,
         )
         .await
         .expect("transition");

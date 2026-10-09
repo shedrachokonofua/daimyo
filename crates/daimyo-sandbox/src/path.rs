@@ -39,6 +39,14 @@ pub fn guest_path(relative: &str) -> String {
     format!("{WORKSPACE}/{relative}")
 }
 
+/// The directory holding an absolute guest path.
+pub fn parent(guest: &str) -> String {
+    match guest.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_owned(),
+        _ => "/".to_owned(),
+    }
+}
+
 fn invalid(detail: &str) -> SandboxError {
     SandboxError::Invalid {
         detail: detail.to_owned(),

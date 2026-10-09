@@ -773,8 +773,12 @@ impl SandboxService {
             daimyo_store::StoreError::invalid_id("org", row.org_id.clone(), source)
         })?;
         let mut tx = self.store.org_tx(&org).await?;
-        let changed =
-            sandboxes::transition(&mut tx, &row.id, row.state, SandboxState::Deleting, None).await?;
+        // A retry after a failed pod delete is already in `deleting`.
+        let changed = if row.state == SandboxState::Deleting {
+            false
+        } else {
+            sandboxes::transition(&mut tx, &row.id, row.state, SandboxState::Deleting, None).await?
+        };
         if changed {
             self.emit(&mut tx, &org, &row.id, SandboxState::Deleting, &row.class)
                 .await?;
@@ -783,7 +787,7 @@ impl SandboxService {
 
         if let Some(pod) = &row.pod {
             let pods = self.pods(&org);
-            match pods.delete(pod, &DeleteParams::background()).await {
+            match pods.delete(pod, &DeleteParams::default()).await {
                 Ok(_) => {}
                 Err(kube::Error::Api(status)) if status.code == 404 => {}
                 Err(err) => return Err(err.into()),
