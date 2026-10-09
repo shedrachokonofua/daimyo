@@ -324,7 +324,7 @@ impl Harness {
             Arc::new(StaticSecrets::new()),
         ));
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
-        let deps = Arc::new(daimyo_engine::EngineDeps {
+        Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),
             backend,
             broker,
@@ -339,8 +339,7 @@ impl Harness {
                 adoption_interval: Duration::from_millis(20),
                 ..EngineConfig::default()
             },
-        });
-        deps
+        })
     }
 
     /// Admission over the harness's engine dependencies.
@@ -448,7 +447,7 @@ async fn seed_agent(
     output_schema: Value,
 ) {
     let compiled = daimyo_config::CompiledRevision {
-        image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".repeat(1),
+        image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new("say").unwrap(),
