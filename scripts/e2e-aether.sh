@@ -278,6 +278,8 @@ deploy = next(d for d in docs
               and d["metadata"]["name"].endswith("-server"))
 pod = deploy["spec"]["template"]
 pod["metadata"]["labels"]["app.kubernetes.io/component"] = "migrate"
+# Deployments omit restartPolicy (always Always); Jobs require Never.
+pod["spec"]["restartPolicy"] = "Never"
 containers = pod["spec"]["containers"]
 assert len(containers) == 1 and containers[0]["name"] == "server"
 containers[0]["name"] = "migrate"
