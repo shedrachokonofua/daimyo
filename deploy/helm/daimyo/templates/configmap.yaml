@@ -13,7 +13,7 @@ data:
     publicBaseUrl = {{ .Values.config.publicBaseUrl | quote }}
     listen = {{ .Values.config.listen | quote }}
     apiUpstream = {{ .Values.config.apiUpstream | quote }}
-
+    metricsListen = {{ .Values.config.metricsListen | quote }}
     [database]
     ownerUrl = {{ .Values.config.database.ownerUrl | quote }}
     apiUrl = {{ .Values.config.database.apiUrl | quote }}
@@ -75,7 +75,6 @@ data:
 
     [git]
     defaultBaseUrl = {{ .Values.config.git.defaultBaseUrl | quote }}
-    metricsListen = {{ .Values.config.metricsListen | quote }}
 
     [storage]
     endpoint = {{ .Values.config.storage.endpoint | quote }}
