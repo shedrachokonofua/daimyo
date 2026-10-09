@@ -3,7 +3,10 @@
 #
 # Creates a disposable install in namespaces `daimyo-e2e-<id>` (system),
 # `org-<org>` (config), `<org>-runs` (runs), runs the acceptance probes, and
-# tears everything down — including CRDs and the registry deploy token.
+# tears everything down, including the registry deploy token. The daimyo
+# CRDs are cluster-wide and shared with the production install: the gate
+# creates only the ones that are missing and deletes only those it created
+# (deleting a CRD deletes every Org/Agent/... in the cluster).
 #
 #   scripts/e2e-aether.sh [--keep] [--id <id>]
 #
@@ -76,9 +79,10 @@ teardown() {
   set +e
   log "teardown: deleting namespaces $SYS_NS $CFG_NS $RUNS_NS"
   "${KUBECTL[@]}" delete ns "$SYS_NS" "$CFG_NS" "$RUNS_NS" --wait=false >/dev/null 2>&1
-  log "teardown: deleting CRDs"
-  for crd in orgs.daimyo.shdr.ch projects.daimyo.shdr.ch agents.daimyo.shdr.ch \
-             configbundles.daimyo.shdr.ch sandboxclasses.daimyo.shdr.ch; do
+  # The Org is cluster-scoped, so the namespace deletes above miss it.
+  "${KUBECTL[@]}" delete org.daimyo.shdr.ch "$ORG" --wait=false >/dev/null 2>&1
+  for crd in "${CREATED_CRDS[@]}"; do
+    log "teardown: deleting CRD $crd (created by this run)"
     "${KUBECTL[@]}" delete crd "$crd" --wait=false >/dev/null 2>&1
   done
   # ClusterRole/Binding names contain the release: delete by label-free names.
@@ -95,9 +99,9 @@ teardown() {
   else
     log "teardown complete: nothing left"
     "${KUBECTL[@]}" get ns | grep e2e || echo "(no e2e namespaces)"
-    "${KUBECTL[@]}" get crd | grep daimyo || echo "(no daimyo CRDs)"
   fi
 }
+CREATED_CRDS=()
 trap teardown EXIT
 
 # --- 0. digests -------------------------------------------------------------
@@ -185,12 +189,18 @@ for ns in "$SYS_NS" "$CFG_NS" "$RUNS_NS"; do
 done
 
 # --- 3. CRDs -----------------------------------------------------------------
-log "installing CRDs"
-"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-orgs.yaml" >/dev/null
-"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-projects.yaml" >/dev/null
-"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-agents.yaml" >/dev/null
-"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-configbundles.yaml" >/dev/null
-"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-sandboxclasses.yaml" >/dev/null
+# Shared with production: never replace an existing CRD (its schema belongs
+# to the deployed release) and remember the ones created here for teardown.
+for kind in orgs projects agents configbundles sandboxclasses; do
+  crd="${kind}.daimyo.shdr.ch"
+  if "${KUBECTL[@]}" get crd "$crd" >/dev/null 2>&1; then
+    log "CRD $crd exists (shared); leaving it as is"
+  else
+    log "installing CRD $crd"
+    "${KUBECTL[@]}" create -f "$ROOT/deploy/helm/daimyo/crds/daimyo-${kind}.yaml" >/dev/null
+    CREATED_CRDS+=("$crd")
+  fi
+done
 
 # --- 4. support services ------------------------------------------------------
 mirror_configmap() { # <manifest> <cm-name> <dir-with-files>
