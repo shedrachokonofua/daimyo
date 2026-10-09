@@ -81,7 +81,7 @@ teardown() {
   "${KUBECTL[@]}" delete ns "$SYS_NS" "$CFG_NS" "$RUNS_NS" --wait=false >/dev/null 2>&1
   # The Org is cluster-scoped, so the namespace deletes above miss it.
   "${KUBECTL[@]}" delete org.daimyo.shdr.ch "$ORG" --wait=false >/dev/null 2>&1
-  for crd in "${CREATED_CRDS[@]}"; do
+  for crd in ${CREATED_CRDS[@]+"${CREATED_CRDS[@]}"}; do
     log "teardown: deleting CRD $crd (created by this run)"
     "${KUBECTL[@]}" delete crd "$crd" --wait=false >/dev/null 2>&1
   done
@@ -366,18 +366,22 @@ fi
 log "minting CLI token from test issuer"
 ISSUER_POD=$("${KUBECTL[@]}" -n "$SYS_NS" get pod -l app.kubernetes.io/component=test-issuer \
   -o jsonpath='{.items[0].metadata.name}')
-"${KUBECTL[@]}" -n "$SYS_NS" port-forward "pod/${ISSUER_POD}" 18081:8080 >/dev/null 2>&1 &
-ISSUER_PF=$!
+# Minted inside the issuer pod: a Mac-side port-forward raced the issuer's
+# boot-time pip install and stale forwards on the fixed local port. The
+# issuer can take minutes to install its requirements, so allow 5 minutes.
 CLI_TOKEN=""
-for _ in $(seq 1 30); do
-  CLI_TOKEN=$(curl -fsS -X POST http://127.0.0.1:18081/token \
-    -H 'content-type: application/json' -d '{"sub":"e2e","aud":"daimyo"}' 2>/dev/null \
-    | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])" 2>/dev/null || true)
+for _ in $(seq 1 60); do
+  CLI_TOKEN=$("${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+import json, urllib.request
+request = urllib.request.Request("http://127.0.0.1:8080/token", method="POST",
+    data=json.dumps({"sub": "e2e", "aud": "daimyo"}).encode(),
+    headers={"content-type": "application/json"})
+print(json.load(urllib.request.urlopen(request, timeout=5))["token"])
+' 2>/dev/null || true)
   [ -n "$CLI_TOKEN" ] && break
-  sleep 2
+  sleep 5
 done
-kill "$ISSUER_PF" 2>/dev/null || true
-[ -n "$CLI_TOKEN" ] || fail "empty CLI token after 60s of port-forward"
+[ -n "$CLI_TOKEN" ] || fail "no CLI token from the test issuer after 5 minutes"
 
 # --- 9. daimyoctl run ------------------------------------------------------------
 # `daimyoctl` runs from its image as a Job in the system ns (per the task
