@@ -33,10 +33,28 @@ variables:
 workflow:
   auto_cancel:
     on_new_commit: interruptible
+  # Docs-only commits (specs, plans) run no pipeline: every pipeline builds
+  # the full image set, which is wasted work when nothing buildable changed.
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
+    - changes:
+        paths:
+          - Cargo.toml
+          - Cargo.lock
+          - rust-toolchain.toml
+          - .sqlx/**/*
+          - crates/**/*
+          - bins/**/*
+          - sdk/**/*
+          - examples/**/*
+          - deploy/**/*
+          - Dockerfile
+          - .dockerignore
+          - .gitlab-ci.yml
+          - flake.nix
+          - flake.lock
+          - scripts/**/*
+      if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # Check/test jobs run in the CI image (deploy/ci) that carries the Rust
 # toolchain, the postgres client, curl, uv and the pinned bun. The image
