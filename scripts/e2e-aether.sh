@@ -238,8 +238,23 @@ log "rendering chart (release $RELEASE)"
   --set config.nats.default.url="nats://${NATS_SVC}:4222" \
   > "$WORK/chart.yaml"
 
-log "applying chart (objects carry their own namespaces: chart release ns + per-org runs ns)"
-"${KUBECTL[@]}" apply -f "$WORK/chart.yaml" >/dev/null
+log "applying chart (release-ns objects to $SYS_NS, runs-ns RBAC to $RUNS_NS)"
+python3 - "$WORK/chart.yaml" "$SYS_NS" "$RUNS_NS" <<'EOF'
+import sys
+import yaml
+path, sys_ns, runs_ns = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path) as fh:
+    docs = [d for d in yaml.safe_load_all(fh) if d]
+sys_docs = [d for d in docs if d.get("metadata", {}).get("namespace", sys_ns) != runs_ns]
+runs_docs = [d for d in docs if d.get("metadata", {}).get("namespace") == runs_ns]
+with open(path + ".sys", "w") as fh:
+    yaml.safe_dump_all(sys_docs, fh, default_flow_style=False)
+with open(path + ".runs", "w") as fh:
+    yaml.safe_dump_all(runs_docs, fh, default_flow_style=False)
+print(f"sys={len(sys_docs)} runs={len(runs_docs)}")
+EOF
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml.sys" >/dev/null
+"${KUBECTL[@]}" -n "$RUNS_NS" apply -f "$WORK/chart.yaml.runs" >/dev/null
 log "waiting for postgres + nats + server"
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-daimyo-dev-postgres" --timeout=300s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-nats" --timeout=300s >/dev/null
