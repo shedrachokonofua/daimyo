@@ -6,7 +6,10 @@
 # pulls and the python-slim `pip install` at pod start — broad 80/443 egress;
 # ingress to task pods on 8080 comes only from the daimyo-server pods. The
 # system namespace needs no policies (the cluster baseline only restricts
-# what it explicitly selects).
+# what it explicitly selects). Sandbox pods (label `daimyo.shdr.ch/sandbox`)
+# are excluded from that policy and get their own: no ingress at all, egress
+# only to DNS and the M3 test page (`test-web.yaml`) — the server reaches them
+# through the kube API (exec), never over the pod network.
 #
 # Rendered per run with `E2E_SYSTEM_NS` substituted by the e2e script (the
 # object namespaces are set with `kubectl -n` at apply time).
@@ -17,7 +20,10 @@ metadata:
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
 spec:
-  podSelector: {}
+  podSelector:
+    matchExpressions:
+      - key: daimyo.shdr.ch/sandbox
+        operator: DoesNotExist
   policyTypes: [Ingress, Egress]
   # Ingress: only the engine reaching agent pods by pod IP on 8080 (P5).
   ingress:
@@ -89,4 +95,41 @@ spec:
         - port: 443
           protocol: TCP
         - port: 80
+          protocol: TCP
+---
+# Sandbox pods: no ingress; egress only to DNS and the e2e test page.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: daimyo-e2e-sandboxes
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  podSelector:
+    matchExpressions:
+      - key: daimyo.shdr.ch/sandbox
+        operator: Exists
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: E2E_SYSTEM_NS
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: e2e-web
+      ports:
+        - port: 8080
           protocol: TCP

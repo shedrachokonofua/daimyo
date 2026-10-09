@@ -8,10 +8,12 @@
 # creates only the ones that are missing and deletes only those it created
 # (deleting a CRD deletes every Org/Agent/... in the cluster).
 #
-#   scripts/e2e-aether.sh [--keep] [--id <id>]
+#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3]
 #
 #   --keep   skip teardown for debugging (namespaces, CRDs, token all stay).
 #   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
+#   --tag    image tag (commit SHA or `main`) to resolve every digest from.
+#   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
 #
 # Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
 # python3 (+PyYAML for ConfigMap mirroring), and `glab` authenticated to
@@ -27,11 +29,26 @@
 #      (lease adoption by the replacement replica... here: the single
 #      replica restarts and readopts; with 1 replica the Deployment
 #      recreates the pod and the engine reattaches).
+#
+# With --m3 (spec §10 + §21 M3 row), additionally:
+#   5. SandboxClasses `shell`/`browser` and Agents `browser-probe` (sandbox
+#      grant `browser`) and `caller` (`calls: [echo.say]`) become Ready.
+#   6. `browser-probe.probe` against an in-cluster nginx page ends `succeeded`
+#      with schema-valid findings naming the page's real title and status.
+#   7. While it runs, a sandbox pod owned by the task exists in the tasks
+#      namespace with `runtimeClassName: kata`, no credentials (no Secret
+#      volume, no valueFrom env, no SA token); the agent container holds no
+#      grant token. After the task the sandbox pod is gone, the sandbox row
+#      is `deleted`, and no Secret of the task or sandbox remains.
+#   8. `caller.relay` ends `succeeded` with echo's result, and the child
+#      `echo.say` task is recorded with the caller task as its principal
+#      (`task:<org>/marrow/caller/<id>`) and delegation actor chain.
 set -euo pipefail
 
 CTX="admin@aether-k8s"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEEP=0
+M3=0
 ID=""
 TAG="main"
 REGISTRY="registry.gitlab.home.shdr.ch/so/daimyo"
@@ -41,7 +58,8 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1; shift ;;
     --id) ID="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
-    *) echo "unknown flag: $1 (want --keep, --id <id>, --tag <tag>)" >&2; exit 2 ;;
+    --m3) M3=1; shift ;;
+    *) echo "unknown flag: $1 (want --keep, --id <id>, --tag <tag>, --m3)" >&2; exit 2 ;;
   esac
 done
 
@@ -149,6 +167,16 @@ log "server:    $SERVER_IMAGE"
 log "sidecar:   $SIDECAR_IMAGE"
 log "daimyoctl: $CTL_IMAGE"
 log "echo:      $ECHO_IMAGE"
+if [ "$M3" -eq 1 ]; then
+  SHELL_IMAGE="${REGISTRY}/sandbox-shell@$(digest sandbox-shell "$TAG")"
+  BROWSER_IMAGE="${REGISTRY}/sandbox-browser@$(digest sandbox-browser "$TAG")"
+  PROBE_IMAGE="${REGISTRY}/browser-probe@$(digest browser-probe "$TAG")"
+  CALLER_IMAGE="${REGISTRY}/caller@$(digest caller "$TAG")"
+  log "sandbox-shell:   $SHELL_IMAGE"
+  log "sandbox-browser: $BROWSER_IMAGE"
+  log "browser-probe:   $PROBE_IMAGE"
+  log "caller:          $CALLER_IMAGE"
+fi
 
 # --- 1. deploy token + pull secret ------------------------------------------
 # NOTE: scopes go in the query string: `-f scopes[]=` yields `scopes is
@@ -346,20 +374,38 @@ sed -e "s/E2E_ORG/${ORG}/g" -e "s|E2E_ISSUER|${ISSUER_URL}|g" \
   "$ROOT/deploy/e2e/org-agent.yaml" > "$WORK/org-agent.yaml"
 "${KUBECTL[@]}" apply -f "$WORK/org-agent.yaml" >/dev/null
 
-log "waiting for Agent echo/stable to become Ready"
-READY=""
-for _ in $(seq 1 90); do
-  READY=$("${KUBECTL[@]}" -n "$CFG_NS" get agent echo \
-    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
-  [ "$READY" = "True" ] && break
-  sleep 5
-done
-if [ "$READY" != "True" ]; then
-  log "agent status:"
-  "${KUBECTL[@]}" -n "$CFG_NS" get agent echo -o yaml 2>/dev/null | sed -n '/status:/,$p'
+wait_ready() { # <kind> <name>
+  local kind="$1" name="$2" ready=""
+  log "waiting for $kind $name to become Ready"
+  for _ in $(seq 1 90); do
+    ready=$("${KUBECTL[@]}" -n "$CFG_NS" get "${kind}.daimyo.shdr.ch" "$name" \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+    [ "$ready" = "True" ] && return 0
+    sleep 5
+  done
+  log "$kind $name status:"
+  "${KUBECTL[@]}" -n "$CFG_NS" get "${kind}.daimyo.shdr.ch" "$name" -o yaml 2>/dev/null | sed -n '/status:/,$p'
   log "server log tail:"
   "${KUBECTL[@]}" -n "$SYS_NS" logs "deploy/${FULLNAME}-server" --tail=50 2>&1 | tail -n 50
-  fail "agent echo never became Ready"
+  fail "$kind $name never became Ready"
+}
+wait_ready agent echo
+
+if [ "$M3" -eq 1 ]; then
+  log "M3: deploying the e2e test page (nginx) in $SYS_NS"
+  sed "s/E2E_TASKS_NS/${TASKS_NS}/g" "$ROOT/deploy/e2e/test-web.yaml" > "$WORK/test-web.yaml"
+  "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/test-web.yaml" >/dev/null
+  "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/e2e-web --timeout=240s >/dev/null
+  log "M3: applying SandboxClasses shell/browser and Agents browser-probe/caller"
+  sed -e "s/E2E_ORG/${ORG}/g" \
+    -e "s|E2E_SHELL_IMAGE|${SHELL_IMAGE}|g" -e "s|E2E_BROWSER_IMAGE|${BROWSER_IMAGE}|g" \
+    -e "s|E2E_PROBE_IMAGE|${PROBE_IMAGE}|g" -e "s|E2E_CALLER_IMAGE|${CALLER_IMAGE}|g" \
+    "$ROOT/deploy/e2e/m3-agents.yaml" > "$WORK/m3-agents.yaml"
+  "${KUBECTL[@]}" apply -f "$WORK/m3-agents.yaml" >/dev/null
+  wait_ready sandboxclass shell
+  wait_ready sandboxclass browser
+  wait_ready agent browser-probe
+  wait_ready agent caller
 fi
 
 # --- 8. CLI token ---------------------------------------------------------------
@@ -387,7 +433,7 @@ done
 # `daimyoctl` runs from its image as a Job in the system ns (per the task
 # brief). The Job YAML carries the input ConfigMap mount directly, so no
 # `kubectl create job` + patch dance: one file per task, applied and waited on.
-ctl_job_yaml() { # <job-name> <cm-name>
+ctl_job_yaml() { # <job-name> <cm-name> [<agent.operation>, default echo.say]
   cat > "$WORK/$1.yaml" <<EOF
 apiVersion: batch/v1
 kind: Job
@@ -421,7 +467,7 @@ spec:
             - --token
             - $CLI_TOKEN
             - run
-            - ${ORG}/marrow/echo.say
+            - ${ORG}/marrow/${3:-echo.say}
             - -f
             - /in/in.json
             - --follow
@@ -602,6 +648,257 @@ grep -E "${TASK2_ID:-}" "$WORK/server-task2.log" | tail -n 40 | tee "$WORK/task2
 grep -q "succeeded" "$WORK/task2.log" || fail "task 2 (adoption) did not end succeeded"
 log "task 2 ended succeeded after server kill (adoption)"
 
+# --- 12. M3: sandboxes + calls delegation ----------------------------------------
+if [ "$M3" -eq 1 ]; then
+  # The API as the CLI user, from inside the issuer pod (no Mac port-forward).
+  api_get() { # <path>
+    "${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1] + sys.argv[2],
+    headers={"authorization": "Bearer " + sys.argv[3]})
+print(urllib.request.urlopen(req, timeout=10).read().decode())
+' "http://${API_SVC}:80" "$1" "$CLI_TOKEN"
+  }
+  # The store, as the dev Postgres superuser (the e2e install's own database).
+  psql_q() { # <sql>
+    "${KUBECTL[@]}" -n "$SYS_NS" exec "${PG_SVC}-0" -- psql -U daimyo -d daimyo -At -c "$1"
+  }
+  run_ctl() { # <job> <cm> <agent.operation> <input-file> <log>
+    "${KUBECTL[@]}" -n "$SYS_NS" create configmap "$2" --from-file=in.json="$4" >/dev/null
+    ctl_job_yaml "$1" "$2" "$3"
+    "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/$1.yaml" >/dev/null
+    "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete "job/$1" --timeout=600s >/dev/null \
+      || { "${KUBECTL[@]}" -n "$SYS_NS" logs "job/$1" >&2 || true; return 1; }
+    "${KUBECTL[@]}" -n "$SYS_NS" logs "job/$1" | tee "$5"
+  }
+
+  # --- 12a. browser-probe.probe ---
+  WEB_URL="http://e2e-web.${SYS_NS}.svc:8080/"
+  printf '{"url":"%s"}\n' "$WEB_URL" > "$WORK/probe.json"
+  # Sandbox pods and the task pod are swept seconds after the task ends, so a
+  # watcher snapshots them while live: the sandbox pod JSON, the Secrets in the
+  # tasks namespace, the probe task pod + its grants Secret, and — once, while
+  # the sandbox runs — the guest kernel (Kata evidence), the agent container's
+  # live env and a tar of its writable mounts (no-credential evidence).
+  (
+    for _ in $(seq 1 400); do
+      sb=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/sandbox -o json 2>/dev/null || true)
+      sbname=$(echo "$sb" | python3 -c \
+        "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
+      if [ -n "$sbname" ]; then
+        echo "$sb" > "$WORK/sandboxpod.json"
+        "${KUBECTL[@]}" -n "$TASKS_NS" get secrets -o json > "$WORK/secrets-during.json" 2>/dev/null || true
+      fi
+      tp=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/agent=browser-probe -o json 2>/dev/null || true)
+      tpname=$(echo "$tp" | python3 -c \
+        "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
+      if [ -n "$tpname" ]; then
+        echo "$tp" > "$WORK/probepod.json"
+        echo "$tpname" > "$WORK/probepod.name"
+        if g=$("${KUBECTL[@]}" -n "$TASKS_NS" get secret "${tpname}-grants" -o json 2>/dev/null); then
+          printf '%s' "$g" > "$WORK/probegrants.json"
+        fi
+      fi
+      if [ -n "$sbname" ] && [ -n "$tpname" ] && [ -f "$WORK/probegrants.json" ] \
+        && [ ! -f "$WORK/live.done" ]; then
+        if "${KUBECTL[@]}" -n "$TASKS_NS" exec "$sbname" -- uname -r > "$WORK/sandbox-kernel.txt" 2>/dev/null \
+          && "${KUBECTL[@]}" -n "$TASKS_NS" exec "$tpname" -c agent -- env > "$WORK/probe-env-live.log" 2>/dev/null; then
+          mounts=$(python3 -c "
+import json
+pod = json.load(open('$WORK/probepod.json'))['items'][0]
+agent = [c for c in pod['spec']['containers'] if c['name'] == 'agent'][0]
+print(' '.join(m['mountPath'] for m in agent.get('volumeMounts', [])))")
+          # shellcheck disable=SC2086
+          "${KUBECTL[@]}" -n "$TASKS_NS" exec "$tpname" -c agent -- tar -cf - $mounts \
+            > "$WORK/probe-mounts.tar" 2>/dev/null || true
+          echo "$mounts" > "$WORK/probe-mounts.list"
+          touch "$WORK/live.done"
+        fi
+      fi
+      sleep 2
+    done
+  ) &
+  M3_WATCHER=$!
+  log "=== TASK 3 (M3 browser-probe.probe $WEB_URL): daimyoctl output follows ==="
+  run_ctl e2e-ctl-task3 "e2e-probe-${ID}" browser-probe.probe "$WORK/probe.json" "$WORK/task3.log" \
+    || { kill "$M3_WATCHER" 2>/dev/null; fail "task 3 (browser-probe) daimyoctl job failed"; }
+  sleep 5
+  kill "$M3_WATCHER" 2>/dev/null || true
+  wait "$M3_WATCHER" 2>/dev/null || true
+  grep -q "ended succeeded" "$WORK/task3.log" || fail "task 3 (browser-probe) did not end succeeded"
+  PROBE_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task3.log" | head -n 1 | cut -d' ' -f2 || true)
+  [ -n "$PROBE_ID" ] || fail "could not parse task 3 id from daimyoctl output"
+
+  log "=== BROWSER-PROBE OUTPUT (GET /v1/tasks/$PROBE_ID) ==="
+  api_get "/v1/tasks/${PROBE_ID}" > "$WORK/probe-task.json" || fail "GET /v1/tasks/$PROBE_ID failed"
+  python3 - "$WORK/probe-task.json" "$WEB_URL" <<'EOF' | tee "$WORK/probe-output.log"
+import json, sys
+task = json.load(open(sys.argv[1]))
+url = sys.argv[2]
+print("state:", task["state"])
+print("result:", json.dumps(task.get("result"), indent=2))
+assert task["state"] == "succeeded", task["state"]
+findings = task["result"]["findings"]
+# The operation's outputSchema, checked by hand (no jsonschema dependency).
+assert isinstance(findings, list) and findings, "findings must be a non-empty array"
+for f in findings:
+    assert isinstance(f, dict), f
+    assert isinstance(f["title"], str) and isinstance(f["url"], str), f
+    assert isinstance(f["status"], int) and not isinstance(f["status"], bool), f
+assert any(f["title"] == "Daimyo E2E Test Page" and f["status"] == 200
+           and f["url"].startswith(url) for f in findings), \
+    "no finding names the test page's real title/status/url"
+print("findings are schema-valid and name the page title 'Daimyo E2E Test Page' (HTTP 200)")
+EOF
+
+  log "=== SANDBOX KATA EVIDENCE ==="
+  [ -f "$WORK/sandboxpod.json" ] || fail "watcher never saw a sandbox pod in $TASKS_NS"
+  python3 - "$WORK/sandboxpod.json" "$PROBE_ID" <<'EOF' | tee "$WORK/sandbox-kata.log"
+import json, sys
+pods = json.load(open(sys.argv[1]))["items"]
+owned = [p for p in pods if p["metadata"]["labels"].get("daimyo.shdr.ch/owner-task") == sys.argv[2]]
+assert owned, f"no sandbox pod owned by task {sys.argv[2]}: {[p['metadata']['labels'] for p in pods]}"
+pod = owned[0]
+spec = pod["spec"]
+print("sandbox pod:", pod["metadata"]["name"], "ns:", pod["metadata"]["namespace"])
+print("labels:", json.dumps(pod["metadata"]["labels"], sort_keys=True))
+print("runtimeClassName:", spec.get("runtimeClassName"))
+print("node:", spec.get("nodeName"))
+print("image:", [c["image"] for c in spec["containers"]])
+print("automountServiceAccountToken:", spec.get("automountServiceAccountToken"))
+assert spec.get("runtimeClassName") == "kata"
+# No credentials: no Secret / projected volume, no valueFrom env, no SA token.
+for v in spec.get("volumes", []):
+    assert "secret" not in v and "projected" not in v, f"credential volume: {v}"
+for c in spec["containers"] + spec.get("initContainers", []):
+    for e in c.get("env", []):
+        assert "valueFrom" not in e, f"valueFrom env: {e['name']}"
+    assert not c.get("envFrom"), f"envFrom on {c['name']}"
+assert spec.get("automountServiceAccountToken") is False
+print("volumes:", [list(v.keys()) for v in spec.get("volumes", [])], "(no secret/projected)")
+with open(sys.argv[1] + ".sandbox", "w") as fh:
+    fh.write(pod["metadata"]["labels"]["daimyo.shdr.ch/sandbox"] + " " + pod["metadata"]["name"]
+             + " " + spec.get("nodeName", ""))
+EOF
+  read -r SANDBOX_ID SANDBOX_POD SANDBOX_NODE < "$WORK/sandboxpod.json.sandbox"
+  [ -s "$WORK/sandbox-kernel.txt" ] || fail "could not exec into sandbox pod $SANDBOX_POD while it ran"
+  NODE_KERNEL=$("${KUBECTL[@]}" get node "$SANDBOX_NODE" -o jsonpath='{.status.nodeInfo.kernelVersion}')
+  SANDBOX_KERNEL=$(tr -d '\r\n' < "$WORK/sandbox-kernel.txt")
+  log "sandbox guest kernel: $SANDBOX_KERNEL — node $SANDBOX_NODE host kernel: $NODE_KERNEL"
+  [ "$SANDBOX_KERNEL" != "$NODE_KERNEL" ] || fail "sandbox shares the host kernel: not a Kata VM"
+  log "sandbox ran in its own (Kata guest) kernel"
+
+  log "=== NO-CREDENTIAL CHECK (browser-probe agent container) ==="
+  [ -f "$WORK/probegrants.json" ] || fail "watcher never snapshotted the probe task's grants Secret"
+  [ -f "$WORK/live.done" ] || fail "watcher never captured the probe agent's live env/mounts"
+  python3 - "$WORK/probepod.json" "$WORK/probegrants.json" "$WORK/probe-env-live.log" \
+    "$WORK/probe-mounts.tar" "$WORK/secrets-during.json" <<'EOF' | tee "$WORK/probe-nosecret.log"
+import base64, json, sys
+pod = json.load(open(sys.argv[1]))["items"][0]
+grants = json.loads(base64.b64decode(json.load(open(sys.argv[2]))["data"]["grants.json"]))
+tokens = []
+def walk(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "token" and isinstance(value, str) and value:
+                tokens.append(value)
+            walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            walk(value)
+walk(grants)
+assert tokens, "grants Secret holds no tokens"
+agent = [c for c in pod["spec"]["containers"] if c["name"] == "agent"][0]
+mounts = [m["name"] for m in agent.get("volumeMounts", [])]
+assert "grants" not in mounts, f"agent mounts grants: {mounts}"
+for var in agent.get("env", []):
+    assert "valueFrom" not in var, f"agent env uses valueFrom: {var['name']}"
+assert not agent.get("envFrom"), "agent uses envFrom"
+env = open(sys.argv[3], errors="replace").read()
+files = open(sys.argv[4], "rb").read()
+for token in tokens:
+    assert token not in env, "a grant token is in the agent's live env"
+    assert token.encode() not in files, "a grant token is in the agent's writable mounts"
+# No Secret in the tasks namespace belongs to a sandbox: only task grants.
+secrets = json.load(open(sys.argv[5]))["items"]
+names = sorted(s["metadata"]["name"] for s in secrets)
+assert not [n for n in names if n.startswith("sandbox-")], f"sandbox Secrets: {names}"
+print(f"{len(tokens)} grant token(s) snapshotted; none in agent env ({len(env.splitlines())} vars) "
+      f"or writable mounts ({len(files)} tar bytes)")
+print("agent mounts:", mounts)
+print("Secrets in tasks ns while the sandbox ran:", names)
+EOF
+
+  log "=== SANDBOX CLEANUP (task-owned) ==="
+  PROBE_POD=$(cat "$WORK/probepod.name")
+  for _ in $(seq 1 60); do
+    left=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l "daimyo.shdr.ch/sandbox=${SANDBOX_ID}" -o name 2>/dev/null || true)
+    [ -z "$left" ] && break
+    sleep 5
+  done
+  [ -z "$left" ] || fail "sandbox pod still exists: $left"
+  log "sandbox pod $SANDBOX_POD deleted"
+  for _ in $(seq 1 60); do
+    "${KUBECTL[@]}" -n "$TASKS_NS" get pod "$PROBE_POD" >/dev/null 2>&1 \
+      || "${KUBECTL[@]}" -n "$TASKS_NS" get secret "${PROBE_POD}-grants" >/dev/null 2>&1 || break
+    sleep 5
+  done
+  "${KUBECTL[@]}" -n "$TASKS_NS" get pod "$PROBE_POD" >/dev/null 2>&1 \
+    && fail "probe task pod $PROBE_POD still exists" || true
+  "${KUBECTL[@]}" -n "$TASKS_NS" get secret "${PROBE_POD}-grants" >/dev/null 2>&1 \
+    && fail "probe grants Secret ${PROBE_POD}-grants still exists" || true
+  log "probe task pod $PROBE_POD and its grants Secret deleted"
+  "${KUBECTL[@]}" -n "$TASKS_NS" get pods,secrets -o name | tee "$WORK/tasks-ns-after.log"
+  grep -iE "sandbox|${PROBE_POD}" "$WORK/tasks-ns-after.log" \
+    && fail "sandbox or probe objects left in $TASKS_NS" || log "no sandbox/probe pods or Secrets left in $TASKS_NS"
+  psql_q "SELECT id, class, owner_kind, owner, state, pod FROM sandboxes WHERE id = '${SANDBOX_ID}'" \
+    | tee "$WORK/sandbox-row.log"
+  grep -q "|task|${PROBE_ID}|deleted|" "$WORK/sandbox-row.log" \
+    || fail "sandbox row is not task-owned by $PROBE_ID and deleted"
+  log "sandbox $SANDBOX_ID: owner task $PROBE_ID, state deleted"
+
+  # --- 12b. caller.relay -> echo.say ---
+  echo '{"text":"hello m3"}' > "$WORK/relay.json"
+  log "=== TASK 4 (M3 caller.relay -> echo.say): daimyoctl output follows ==="
+  run_ctl e2e-ctl-task4 "e2e-relay-${ID}" caller.relay "$WORK/relay.json" "$WORK/task4.log" \
+    || fail "task 4 (caller) daimyoctl job failed"
+  grep -q "ended succeeded" "$WORK/task4.log" || fail "task 4 (caller) did not end succeeded"
+  CALLER_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task4.log" | head -n 1 | cut -d' ' -f2 || true)
+  [ -n "$CALLER_ID" ] || fail "could not parse task 4 id from daimyoctl output"
+  log "=== CALLER RESULT (GET /v1/tasks/$CALLER_ID) ==="
+  api_get "/v1/tasks/${CALLER_ID}" > "$WORK/caller-task.json" || fail "GET /v1/tasks/$CALLER_ID failed"
+  python3 - "$WORK/caller-task.json" <<'EOF'
+import json, sys
+task = json.load(open(sys.argv[1]))
+print("state:", task["state"], "result:", json.dumps(task.get("result")))
+assert task["state"] == "succeeded"
+assert task["result"]["echo"]["text"] == "hello m3", task["result"]
+EOF
+  log "=== DELEGATION EVIDENCE (store rows of tasks started by the caller task) ==="
+  psql_q "SELECT id, agent, operation, state, principal, trigger::text, act::text FROM tasks
+          WHERE id <> '${CALLER_ID}' AND (principal LIKE '%${CALLER_ID}%'
+            OR trigger::text LIKE '%${CALLER_ID}%' OR act::text LIKE '%${CALLER_ID}%')
+          ORDER BY created_at" \
+    | tee "$WORK/delegation.log"
+  [ "$(grep -c . "$WORK/delegation.log")" -eq 1 ] || fail "expected exactly one child task of $CALLER_ID"
+  IFS='|' read -r CHILD_ID CHILD_AGENT CHILD_OP CHILD_STATE _ < "$WORK/delegation.log"
+  [ "$CHILD_AGENT" = "echo" ] && [ "$CHILD_OP" = "say" ] && [ "$CHILD_STATE" = "succeeded" ] \
+    || fail "child task is not a succeeded echo.say: $(cat "$WORK/delegation.log")"
+  cut -d'|' -f5 "$WORK/delegation.log" | grep -q "caller/${CALLER_ID}" \
+    || fail "child task's principal is not the caller task: $(cat "$WORK/delegation.log")"
+  log "child task (GET /v1/tasks/$CHILD_ID):"
+  api_get "/v1/tasks/${CHILD_ID}" | tee "$WORK/child-task.json"
+  python3 -c "
+import json
+t = json.load(open('$WORK/child-task.json'))
+assert t['state'] == 'succeeded' and t['agent'] == 'echo' and t['result'] == {'echo': {'text': 'hello m3'}}, t
+print('child', t['id'], 'echo.say succeeded with', json.dumps(t['result']))"
+  log "child echo task $CHILD_ID: started by task ${CALLER_ID} (caller), succeeded"
+fi
 
 log ""
-log "E2E GREEN: task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded."
+if [ "$M3" -eq 1 ]; then
+  log "E2E GREEN (M1+M3): task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded; browser-probe findings valid, sandbox kata + cleaned up, caller delegated to echo."
+else
+  log "E2E GREEN: task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded."
+fi

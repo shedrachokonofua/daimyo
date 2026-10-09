@@ -1,0 +1,103 @@
+# M3 additions for the e2e gate (`scripts/e2e-aether.sh --m3`): the `shell`
+# and `browser` SandboxClasses and the `browser-probe` and `caller` example
+# agents, applied next to `org-agent.yaml` (which supplies the Org, the
+# `marrow` Project, the `echo` ConfigBundle and the `echo` Agent).
+#
+# Rendered per run with `E2E_ORG`, `E2E_SHELL_IMAGE`, `E2E_BROWSER_IMAGE`,
+# `E2E_PROBE_IMAGE` and `E2E_CALLER_IMAGE` (all by digest) substituted by the
+# e2e script.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: SandboxClass
+metadata:
+  name: shell
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  image: E2E_SHELL_IMAGE
+  resources: {cpu: "500m", memory: 1Gi, workspace: 1Gi}
+  defaultTtl: 15m
+  maxTtl: 1h
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: SandboxClass
+metadata:
+  name: browser
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  image: E2E_BROWSER_IMAGE
+  resources: {cpu: "1", memory: 2Gi, workspace: 1Gi}
+  defaultTtl: 15m
+  maxTtl: 1h
+---
+# Loads a URL in a `browser` sandbox with Playwright and reports
+# `{findings: [{title, url, status}]}` (examples/browser-probe).
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: browser-probe
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  project: marrow
+  description: Probes a URL in a browser sandbox and reports findings.
+  contract: v1
+  image: E2E_PROBE_IMAGE
+  resources: {cpu: "250m", memory: 256Mi, workspace: 512Mi}
+  operations:
+    - name: probe
+      inputSchema:
+        type: object
+        required: [url]
+        properties: {url: {type: string}}
+      outputSchema:
+        type: object
+        required: [findings]
+        properties:
+          findings:
+            type: array
+            minItems: 1
+            items:
+              type: object
+              required: [title, url, status]
+              properties:
+                title: {type: string}
+                url: {type: string}
+                status: {type: integer}
+  config: {bundle: echo, version: 1}
+  sandboxes: [browser]
+  endpoints:
+    stable: {revision: latest}
+---
+# Relays its input through `echo.say` (examples/caller): `calls` admits the
+# delegation (§7.4 rule 2).
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: caller
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  project: marrow
+  description: Relays its input through echo.say.
+  contract: v1
+  image: E2E_CALLER_IMAGE
+  resources: {cpu: "250m", memory: 256Mi, workspace: 512Mi}
+  operations:
+    - name: relay
+      inputSchema:
+        type: object
+        required: [text]
+        properties: {text: {type: string}}
+      outputSchema:
+        type: object
+        required: [echo]
+        properties: {echo: {type: object}}
+  config: {bundle: echo, version: 1}
+  calls: [echo.say]
+  endpoints:
+    stable: {revision: latest}

@@ -1,0 +1,131 @@
+# Static test page for the M3 gate's browser probe (`scripts/e2e-aether.sh
+# --m3`). One unprivileged nginx replica on 8080 in the e2e system namespace
+# serving `index.html` (title `Daimyo E2E Test Page`); the browser-probe agent
+# loads `http://e2e-web.<system-ns>.svc:8080/` from a `browser` sandbox and must
+# report that title.
+#
+# Rendered per run with `E2E_TASKS_NS` substituted by the e2e script. The
+# NetworkPolicy admits ingress only from sandbox pods in the tasks namespace;
+# the sandbox side (egress to this page and DNS only) lives in
+# `networkpolicies.yaml`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-web
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: daimyo-e2e
+      app.kubernetes.io/component: e2e-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: daimyo-e2e
+        app.kubernetes.io/component: e2e-web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: docker.io/nginxinc/nginx-unprivileged:1.27-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 101
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: html
+              mountPath: /usr/share/nginx/html
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: html
+          configMap:
+            name: e2e-web-html
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-web
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-web
+spec:
+  selector:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: e2e-web-html
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-web
+data:
+  index.html: |
+    <!doctype html>
+    <html>
+      <head><title>Daimyo E2E Test Page</title></head>
+      <body><h1>Daimyo E2E Test Page</h1><p>Served to the M3 browser probe.</p></body>
+    </html>
+---
+# Only sandbox pods in the tasks namespace may reach the page (task pods,
+# the server and everything else are refused).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-web
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: e2e-web
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: E2E_TASKS_NS
+          podSelector:
+            matchExpressions:
+              - key: daimyo.shdr.ch/sandbox
+                operator: Exists
+      ports:
+        - port: 8080
+          protocol: TCP
