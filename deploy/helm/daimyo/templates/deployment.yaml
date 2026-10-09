@@ -67,11 +67,6 @@ spec:
             - name: config
               mountPath: /etc/daimyo
               readOnly: true
-            {{- if eq .Values.config.signer.kind "transit" }}
-            - name: openbao-token
-              mountPath: /etc/daimyo/secrets
-              readOnly: true
-            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
