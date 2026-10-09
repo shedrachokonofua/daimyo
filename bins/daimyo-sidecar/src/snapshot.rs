@@ -1,22 +1,20 @@
-//! `POST /snapshot` and `daimyo-sidecar restore` (§11a.2).
+//! `daimyo-sidecar snapshot` and `daimyo-sidecar restore` (§11a.2).
 //!
-//! The snapshot packs `/workspace` into a tar.zst on the sidecar's own spool
-//! (an emptyDir, never the workspace itself), then PUTs that file to the
-//! presigned URL with a known `Content-Length`. Crossing the 5 GiB cap deletes
-//! the spool and never starts the upload, so no object is left behind.
+//! The engine cannot reach the sidecar's loopback, so snapshot is a
+//! subcommand the engine runs through `pods/exec` into the sidecar container.
+//! It packs `/workspace` into a tar.zst on the sidecar's own spool (an
+//! emptyDir, never the workspace itself) and PUTs that file to the presigned
+//! URL with a known `Content-Length`. Crossing the 5 GiB cap never starts the
+//! upload. Restore is the session init container: it downloads a presigned
+//! GET and extracts it into `/workspace`.
 
 use std::path::{Path, PathBuf};
 
-use bytes::Bytes;
 use daimyo_archive::MAX_WORKSPACE_BYTES;
-use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
-
 use url::Url;
 
-use crate::archive::{self, Packed};
+use crate::archive;
 use crate::error::Error;
 
 /// Default workspace the snapshot reads and restore writes.
@@ -33,7 +31,7 @@ pub const WORKSPACE_ENV: &str = "DAIMYO_SIDECAR_WORKSPACE";
 /// Environment variable overriding [`DEFAULT_SPOOL`].
 pub const SPOOL_ENV: &str = "DAIMYO_SIDECAR_SPOOL";
 
-/// What `POST /snapshot` returns once the object is stored.
+/// What a snapshot reports once the object is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotResult {
     /// Size of the uploaded archive, in bytes.
@@ -42,40 +40,41 @@ pub struct SnapshotResult {
     pub sha256: String,
 }
 
-/// Body of `POST /snapshot`.
-#[derive(Debug, Deserialize)]
-struct SnapshotRequest {
-    /// Presigned PUT URL the archive is written to.
-    url: String,
+/// Runs `snapshot --url <presigned PUT> [--dir <path>]`.
+///
+/// Packs `dir` (default [`DEFAULT_WORKSPACE`]) and PUTs it. On success prints
+/// `{bytes, sha256}` as one JSON line on stdout.
+pub async fn snapshot_command(args: &[String]) -> Result<(), Error> {
+    let (url, dir) = parse_url_dir(args, "snapshot")?;
+    let packed = archive::pack(&dir, &spool_dir())?;
+    if packed.bytes > MAX_WORKSPACE_BYTES {
+        packed.remove();
+        return Err(Error::TooLarge);
+    }
+    let result = SnapshotResult {
+        bytes: packed.bytes,
+        sha256: packed.sha256.clone(),
+    };
+    let uploaded = upload(&url, &packed).await;
+    packed.remove();
+    uploaded?;
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(|error| Error::Io {
+            context: "encoding the snapshot result".to_owned(),
+            source: std::io::Error::other(error),
+        })?
+    );
+
+    Ok(())
 }
-/// Runs `restore --url <presigned GET> --dir <path>`.
+
+/// Runs `restore --url <presigned GET> [--dir <path>]`.
 ///
 /// `--dir` defaults to [`DEFAULT_WORKSPACE`]. The download is spooled under
 /// [`spool_dir`] before it is extracted.
 pub async fn restore_command(args: &[String]) -> Result<(), Error> {
-    let mut url = None;
-    let mut dir = None;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--url" => url = rest.next().cloned(),
-            "--dir" => dir = rest.next().cloned(),
-            other => {
-                return Err(Error::SnapshotRequest(format!(
-                    "unknown restore argument {other}"
-                )));
-            }
-        }
-    }
-    let Some(url) = url else {
-        return Err(Error::SnapshotRequest(
-            "restore requires --url <presigned GET>".to_owned(),
-        ));
-    };
-    let url: Url = url
-        .parse()
-        .map_err(|error: url::ParseError| Error::SnapshotRequest(error.to_string()))?;
-    let dir = dir.map(PathBuf::from).unwrap_or_else(workspace_dir);
+    let (url, dir) = parse_url_dir(args, "restore")?;
     let result = restore(&url, &dir, &spool_dir()).await?;
     tracing::info!(
         bytes = result.bytes,
@@ -86,76 +85,37 @@ pub async fn restore_command(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Handles `POST /snapshot` on the readiness listener, or `None` for other paths.
-///
-/// `workspace` is the directory to archive. `spool_dir` is the sidecar's own
-/// writable emptyDir; the packed archive is removed before this returns.
-pub async fn handle(
-    workspace: &Path,
-    spool_dir: &Path,
-    request: Request<Incoming>,
-) -> Result<Option<Response<Full<Bytes>>>, Error> {
-    if request.method() != http::Method::POST || request.uri().path() != "/snapshot" {
-        return Ok(None);
+/// `--url` is required; `--dir` defaults to [`workspace_dir`].
+fn parse_url_dir(args: &[String], command: &str) -> Result<(Url, PathBuf), Error> {
+    let mut url = None;
+    let mut dir = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--url" => url = rest.next().cloned(),
+            "--dir" => dir = rest.next().cloned(),
+            other => {
+                return Err(Error::SnapshotRequest(format!(
+                    "unknown {command} argument {other}"
+                )));
+            }
+        }
     }
-    let body = request
-        .into_body()
-        .collect()
-        .await
-        .map_err(|source| Error::Io {
-            context: "reading the snapshot request".to_owned(),
-            source: std::io::Error::other(source),
-        })?
-        .to_bytes();
-    let parsed: SnapshotRequest = serde_json::from_slice(&body)
-        .map_err(|source| Error::SnapshotRequest(source.to_string()))?;
-    let url: Url = parsed
-        .url
+    let Some(url) = url else {
+        return Err(Error::SnapshotRequest(format!(
+            "{command} requires --url <presigned URL>"
+        )));
+    };
+    let url: Url = url
         .parse()
         .map_err(|error: url::ParseError| Error::SnapshotRequest(error.to_string()))?;
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Ok(Some(json_error(
-            StatusCode::BAD_REQUEST,
-            "snapshot url must be http(s)",
+        return Err(Error::SnapshotRequest(format!(
+            "{command} url must be http(s)"
         )));
     }
-
-    let packed = match archive::pack(workspace, spool_dir) {
-        Ok(packed) => packed,
-        Err(Error::TooLarge) => {
-            return Ok(Some(json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "workspace archive exceeds 5 GiB",
-            )));
-        }
-        Err(error) => return Err(error),
-    };
-    if packed.bytes > MAX_WORKSPACE_BYTES {
-        packed.remove();
-        return Ok(Some(json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "workspace archive exceeds 5 GiB",
-        )));
-    }
-
-    let result = upload(&url, &packed).await;
-    packed.remove();
-    match result {
-        Ok(()) => {
-            let body = SnapshotResult {
-                bytes: packed.bytes,
-                sha256: packed.sha256,
-            };
-            Ok(Some(json_ok(&body)?))
-        }
-        Err(error) => {
-            tracing::warn!(%error, "snapshot upload failed");
-            Ok(Some(json_error(
-                StatusCode::BAD_GATEWAY,
-                "snapshot upload failed",
-            )))
-        }
-    }
+    let dir = dir.map(PathBuf::from).unwrap_or_else(workspace_dir);
+    Ok((url, dir))
 }
 
 /// PUTs `packed` to `url` with a known `Content-Length`.
@@ -165,7 +125,7 @@ pub async fn handle(
 /// (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) the signature did not name. The
 /// spool already bounds the body at 5 GiB, so holding it once is the cost of
 /// a length the signature can stand behind.
-async fn upload(url: &Url, packed: &Packed) -> Result<(), Error> {
+async fn upload(url: &Url, packed: &archive::Packed) -> Result<(), Error> {
     let bytes = tokio::fs::read(&packed.path)
         .await
         .map_err(|source| Error::Io {
@@ -283,25 +243,4 @@ pub fn spool_dir() -> PathBuf {
     std::env::var_os(SPOOL_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SPOOL))
-}
-
-fn json_ok(body: &SnapshotResult) -> Result<Response<Full<Bytes>>, Error> {
-    let bytes = serde_json::to_vec(body).map_err(|error| Error::Io {
-        context: "encoding the snapshot response".to_owned(),
-        source: std::io::Error::other(error),
-    })?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .expect("static response is valid"))
-}
-
-fn json_error(status: StatusCode, message: &'static str) -> Response<Full<Bytes>> {
-    let body = serde_json::json!({ "error": message });
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .expect("static response is valid")
 }

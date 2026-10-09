@@ -101,19 +101,30 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Loads grants and either restores a workspace or serves until SIGTERM.
+/// Dispatches a subcommand, or serves the proxy until SIGTERM.
 ///
-/// `daimyo-sidecar restore --url <presigned GET> --dir <path>` is the init
-/// container: it downloads the archive and extracts it, then exits. With no
+/// `snapshot` and `restore` are one-shot: the engine runs `snapshot` through
+/// `pods/exec`, and `restore` is the session init container. With no
 /// subcommand the process is the native sidecar.
 async fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("restore") {
-        init_tracing();
-        return snapshot::restore_command(&args[1..]).await;
+    match args.first().map(String::as_str) {
+        Some("snapshot") => {
+            init_tracing();
+            snapshot::snapshot_command(&args[1..]).await
+        }
+        Some("restore") => {
+            init_tracing();
+            snapshot::restore_command(&args[1..]).await
+        }
+        _ => serve(&args).await,
     }
+}
+
+/// Loads grants and serves until SIGTERM.
+async fn serve(args: &[String]) -> Result<(), Error> {
     init_tracing();
-    let grants_path = grants_arg();
+    let grants_path = grants_arg(args);
     let config = SidecarConfig::load(grants_path.as_deref())?;
     tracing::info!(
         run = %config.grants.run,
@@ -141,12 +152,11 @@ async fn run() -> Result<(), Error> {
 }
 
 /// The grants file path: `--grants <path>`, else `DAIMYO_GRANTS_FILE`, else the default.
-fn grants_arg() -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+fn grants_arg(args: &[String]) -> Option<PathBuf> {
+    let mut args = args.iter();
+    match args.next().map(String::as_str) {
         Some("--grants") => args.next().map(PathBuf::from),
-        Some(_) => None,
-        None => None,
+        _ => None,
     }
 }
 

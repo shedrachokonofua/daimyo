@@ -7,21 +7,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use daimyo_archive::{SessionWorkspace, session_workspace_key};
-use daimyo_types::contract::ports;
-use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, StatusCode};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use sha2::{Digest, Sha256};
 
 use crate::archive::{self, MAX_ARCHIVE_BYTES};
-use crate::config::SidecarConfig;
-use crate::server;
-use crate::snapshot::{self, SnapshotResult};
-use crate::test_support::SERVER;
+
+use crate::snapshot;
 
 const BUCKET: &str = "daimyo-dev";
 
@@ -72,24 +62,8 @@ fn seed(root: &Path) {
     std::fs::write(root.join("blob.bin"), &big).unwrap();
 }
 
-fn grants() -> GrantsFile {
-    GrantsFile::new(
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
-        vec![IssuedGrant::Model {
-            name: "primary".to_owned(),
-            upstream: "http://127.0.0.1:9".parse().unwrap(),
-            token: SecretString::new("unused"),
-        }],
-    )
-}
-
-fn client() -> Client<HttpConnector, Full<bytes::Bytes>> {
-    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
-}
-
 #[tokio::test]
 async fn snapshot_then_restore_round_trips_modes_symlink_and_a_large_file() {
-    let _guard = SERVER.lock().await;
     let src = TempDir::new("src");
     let spool = TempDir::new("spool");
     let restored = TempDir::new("restored");
@@ -102,51 +76,19 @@ async fn snapshot_then_restore_round_trips_modes_symlink_and_a_large_file() {
         .await
         .unwrap();
 
-    // SAFETY: the test process is the only writer of these vars, and the
-    // server lock keeps other sidecar tests from running alongside.
     unsafe {
-        std::env::set_var(snapshot::WORKSPACE_ENV, src.path());
         std::env::set_var(snapshot::SPOOL_ENV, spool.path());
     }
-    let config = SidecarConfig::from_grants(grants()).unwrap();
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let server_shutdown = shutdown.clone();
-    let thread = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(server::serve(config, server_shutdown))
-    });
-    let ready = format!("http://127.0.0.1:{}/readyz", ports::READINESS);
-    for _ in 0..100 {
-        if client()
-            .get(ready.parse::<http::Uri>().unwrap())
-            .await
-            .ok()
-            .is_some_and(|response| response.status() == StatusCode::OK)
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
-    let request = Request::builder()
-        .method("POST")
-        .uri(format!("http://127.0.0.1:{}/snapshot", ports::READINESS))
-        .body(Full::new(bytes::Bytes::from(
-            serde_json::json!({ "url": put.as_str() }).to_string(),
-        )))
-        .unwrap();
-    let response = client().request(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let result: SnapshotResult = serde_json::from_slice(&body).unwrap();
-    assert!(result.bytes > 0);
-    assert_eq!(result.sha256.len(), 64);
-
-    shutdown.cancel();
-    thread.join().unwrap().unwrap();
+    // The engine runs `daimyo-sidecar snapshot` through `pods/exec`. The test
+    // binary is the harness, so it calls the same command in-process.
+    snapshot::snapshot_command(&[
+        "--url".to_owned(),
+        put.to_string(),
+        "--dir".to_owned(),
+        src.path().to_str().unwrap().to_owned(),
+    ])
+    .await
+    .unwrap();
 
     let get = workspace()
         .presign_get(BUCKET, &key, daimyo_archive::DEFAULT_PRESIGN_TTL)
