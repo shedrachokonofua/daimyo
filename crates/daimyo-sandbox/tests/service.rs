@@ -378,6 +378,46 @@ async fn a_task_principal_may_not_use_another_tasks_sandbox() {
 }
 
 #[tokio::test]
+async fn a_task_principal_may_use_its_own_sandbox() {
+    let store = store().await;
+    seed(&store, true).await;
+    seed_task(&store, TASK).await;
+    let service = permitting_service(store.share());
+    // Exactly what `create` records for a task owner: the bare task id.
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::insert(
+        &mut tx,
+        &sandboxes::NewSandbox {
+            id: OTHER_TASK.to_owned(),
+            org: OrgName::new(ORG).unwrap(),
+            class: CLASS.to_owned(),
+            owner_kind: sandboxes::OwnerKind::Task,
+            owner: TASK.to_owned(),
+            expires_at: Utc::now() + TimeDelta::hours(1),
+            labels: json!({}),
+        },
+    )
+    .await
+    .expect("insert");
+    sandboxes::transition(
+        &mut tx,
+        OTHER_TASK,
+        SandboxState::Creating,
+        SandboxState::Ready,
+        None,
+    )
+    .await
+    .expect("transition");
+    tx.commit().await.expect("commit");
+
+    let view = service
+        .get(&task_principal(TASK), OTHER_TASK)
+        .await
+        .expect("a task may use the sandbox it owns");
+    assert_eq!(view.owner, TASK);
+}
+
+#[tokio::test]
 async fn a_task_principal_may_only_create_classes_its_revision_lists() {
     let store = store().await;
     seed(&store, true).await;

@@ -378,18 +378,25 @@ fn task_principal_sandbox_rules() {
         owner: owner.to_owned(),
         class: "siege".to_owned(),
     };
+    // A task-owned sandbox records the bare task id as its owner.
     let own = authz.authorize(&request(
         task_principal("seven30"),
         Action::SandboxUse,
-        sandbox("task:seven30/marrow/marrow/01J00000000000000000000000"),
+        sandbox("01J00000000000000000000000"),
     ));
     assert!(own.allowed, "a task may use its own sandbox, got {own:?}");
-    let foreign = authz.authorize(&request(
-        task_principal("seven30"),
-        Action::SandboxUse,
-        sandbox("user:shdrch"),
-    ));
-    assert!(!foreign.allowed);
+    for owner in [
+        "01J00000000000000000000009",
+        "task:seven30/marrow/marrow/01J00000000000000000000000",
+        "user:shdrch",
+    ] {
+        let foreign = authz.authorize(&request(
+            task_principal("seven30"),
+            Action::SandboxUse,
+            sandbox(owner),
+        ));
+        assert!(!foreign.allowed, "owner {owner} must be refused");
+    }
 }
 
 #[test]

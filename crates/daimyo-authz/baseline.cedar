@@ -40,7 +40,10 @@ unless {
   context.sandboxes.contains(resource.name)
 };
 
-// Rule 2: a Task principal may use and delete only sandboxes it owns.
+// Rule 2: a Task principal may use and delete only sandboxes it owns. A
+// task-owned sandbox records the task id as its owner (the `sandboxes.owner`
+// column, which task cleanup also keys on), and the task id is the Task
+// principal's `name`; any other owner is a principal `sub`, never a bare id.
 @id("baseline-task-sandbox-owner")
 forbid (
   principal is Task,
@@ -48,7 +51,7 @@ forbid (
   resource is Sandbox
 )
 unless {
-  resource.owner == principal.sub
+  resource.owner == principal.name
 };
 
 // Rule 2: a Task principal may write artifacts only for itself.
