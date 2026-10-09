@@ -53,7 +53,9 @@ impl Store {
     /// Starts a transaction on the API pool with `app.org_id` set for RLS.
     pub async fn org_tx(&self, org: &OrgName) -> Result<Transaction<'_, Postgres>> {
         let mut tx = self.api.begin().await?;
-        sqlx::query("SET LOCAL app.org_id = $1")
+        // `set_config` rather than `SET LOCAL … = $1`: PostgreSQL rejects
+        // parameters in a `SET` statement sent over the extended protocol.
+        sqlx::query("SELECT set_config('app.org_id', $1, true)")
             .bind(org.as_str())
             .execute(&mut *tx)
             .await?;
