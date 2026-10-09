@@ -206,3 +206,146 @@ pub struct ListRunsQuery {
     #[serde(default)]
     pub cursor: Option<String>,
 }
+
+/// One workflow run as the API returns it (§14.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunDoc {
+    /// Workflow run id.
+    pub id: String,
+    /// Owning organization.
+    pub org: String,
+    /// Project the workflow belongs to.
+    pub project: String,
+    /// Workflow that was started.
+    pub workflow: String,
+    /// The `Workflow` generation the run pinned.
+    pub generation: i64,
+    /// Current state (`pending`, `running`, `succeeded`, `failed`, `canceled`, `timed_out`).
+    pub state: String,
+    /// Why the run failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub failure: Option<String>,
+    /// The workflow output, once succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub output: Option<Value>,
+    /// The validated input.
+    #[schema(value_type = Object)]
+    pub input: Value,
+    /// When the run was created.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+    /// When the run row was last written.
+    #[schema(value_type = String, format = DateTime)]
+    pub updated_at: DateTime<Utc>,
+    /// When the run reached a terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// The body of `POST …/workflows/{workflow}/runs`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartWorkflowRunRequest {
+    /// The workflow input, validated against the workflow's input schema.
+    #[serde(default = "empty_object")]
+    #[schema(value_type = Object)]
+    pub input: Value,
+}
+
+/// An empty JSON object, the default workflow input.
+fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
+/// One human task as the API returns it (§11.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanTaskDoc {
+    /// Task id.
+    pub id: String,
+    /// Owning organization.
+    pub org: String,
+    /// Project the workflow belongs to.
+    pub project: String,
+    /// The workflow run waiting on this task.
+    pub workflow_run_id: String,
+    /// Dotted path of the `humanTask` step.
+    pub step_path: String,
+    /// The evaluated title.
+    pub title: String,
+    /// The evaluated description, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Users and groups that may resolve the task.
+    pub assignees: Vec<String>,
+    /// Allowed decision strings.
+    pub decisions: Vec<String>,
+    /// Current state (`open`, `resolved`, `expired`, `canceled`).
+    pub state: String,
+    /// The decision, once resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    /// The resolution values, once resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub values: Option<Value>,
+    /// `sub` of the principal that resolved the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// When the task expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// When the task was created.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+}
+
+/// Query parameters of `GET /v1/human-tasks`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ListHumanTasksQuery {
+    /// The organization to list tasks in (required for bearer auth).
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    #[schema(value_type = Option<String>)]
+    pub org: Option<OrgName>,
+    /// Restrict to tasks assigned to this `sub` or group; `me` is the caller.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// Only `open` is listed (§11.4).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Maximum number of rows.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// The body of `POST /v1/human-tasks/{id}:resolve`.
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveTaskRequest {
+    /// One of the task's allowed decisions.
+    pub decision: String,
+    /// Form values, validated against the task's JSON Schema.
+    #[serde(default = "empty_object")]
+    #[schema(value_type = Object)]
+    pub values: Value,
+}
+
+/// The receipt of an accepted webhook (`POST …/webhooks/{name}`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookAccepted {
+    /// Whether the body verified and was published.
+    pub accepted: bool,
+    /// The CloudEvent id published to `daimyo.<org>.ext.<name>`.
+    pub event_id: String,
+}

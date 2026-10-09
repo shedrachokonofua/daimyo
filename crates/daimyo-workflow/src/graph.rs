@@ -176,8 +176,32 @@ fn scope_for(
     }
     let parent = parent_path(path);
     let own_id = split_segment(segments.last().copied().unwrap_or("")).0;
-    let siblings = sibling_map(parent.as_deref().unwrap_or(""), own_id, steps);
-    scope = scope.with_steps(Value::Object(siblings));
+    // `steps` maps every completed step visible from `path`: the direct
+    // siblings plus the siblings of each ancestor container, innermost
+    // first so the closest definition wins on id collision. A step nested
+    // in a `then`/`else` branch or an `onFailure` compensation therefore
+    // sees the outputs its container's siblings produced (e.g. the §11.2
+    // `file-issue` input reads `steps.review.output` from inside the
+    // `file` branch).
+    let mut levels = vec![(parent.clone().unwrap_or_default(), own_id.to_owned())];
+    if let Some(parent) = parent.as_deref() {
+        for container in ancestor_containers(parent) {
+            if container == "steps" {
+                continue;
+            }
+            if let Some(grandparent) = parent_path(&container) {
+                let id = split_segment(container.rsplit('.').next().unwrap_or("")).0;
+                levels.push((grandparent, id.to_owned()));
+            }
+        }
+    }
+    let mut merged = serde_json::Map::new();
+    for (level, skip) in &levels {
+        for (id, value) in sibling_map(level, skip, steps) {
+            merged.entry(id).or_insert(value);
+        }
+    }
+    scope = scope.with_steps(Value::Object(merged));
     if let Some(parent) = parent.as_deref() {
         // Frames of every ancestor container, outermost first, so the
         // innermost `item` wins.
@@ -190,6 +214,7 @@ fn scope_for(
     Ok(scope)
 }
 
+/// Whether a path segment names structure rather than a step.
 fn is_structural(segment: &str) -> bool {
     matches!(
         segment,

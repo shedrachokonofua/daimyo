@@ -24,7 +24,7 @@ use daimyo_types::crd::{
 };
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
-use crate::compile::{self, SchemaResolver, compile_revision};
+use crate::compile::{self, KubeConfigMapSchemas, SchemaResolver, compile_revision};
 
 /// What [`reconcile_agent`] did with one agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -721,18 +721,23 @@ pub async fn apply_workflow(
     let org = org_from_namespace(&namespace)?;
     let name = workflow.name_any();
     let generation = workflow.metadata.generation.unwrap_or(1);
+    // Human-task forms may reference ConfigMaps (P3); the stored row carries
+    // the resolved schemas because the workflow engine has no kube access.
+    let schemas = KubeConfigMapSchemas::new(client.clone(), &namespace);
+    let (stored, mut failures) =
+        crate::forms::resolve_workflow_forms(&workflow.spec, &schemas).await;
     let mut tx = store.engine_tx().await?;
     daimyo_store::workflows::upsert(
         &mut tx,
         org.as_str(),
         workflow.spec.project.as_str(),
         &name,
-        &serde_json::to_value(&workflow.spec).expect("workflow spec is JSON"),
+        &serde_json::to_value(&stored).expect("workflow spec is JSON"),
         generation,
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-    let failures = crate::cel::validate_workflow(&workflow.spec);
+    failures.extend(crate::cel::validate_workflow(&workflow.spec));
     let status = if failures.is_empty() {
         ready_status("workflow mirrored")
     } else {

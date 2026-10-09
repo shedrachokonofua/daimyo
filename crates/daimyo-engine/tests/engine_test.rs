@@ -413,6 +413,7 @@ impl Harness {
                 ..EngineConfig::default()
             },
             sandbox: None,
+            workflow: None,
         })
     }
 
@@ -434,6 +435,7 @@ impl Harness {
             authz: Arc::new(BaselineAuthz(authorizer)),
             cfg: plain.cfg.clone(),
             sandbox: Some(sandbox),
+            workflow: None,
         })
     }
 
@@ -477,6 +479,7 @@ impl Harness {
             authz,
             cfg: plain.cfg.clone(),
             sandbox: None,
+            workflow: None,
         })
     }
 
@@ -1713,4 +1716,94 @@ impl Backend for FailingBackend {
 /// Borrows a connection as the mutable reference the store functions take.
 fn conn_as_mut(conn: &mut PgConnection) -> &mut PgConnection {
     conn
+}
+
+/// Records the run ids the engine reports as terminal.
+struct RecordingHook {
+    calls: Mutex<Vec<String>>,
+}
+
+impl RecordingHook {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl daimyo_engine::RunTerminal for RecordingHook {
+    async fn on_run_terminal(&self, run_id: &str) {
+        self.calls.lock().expect("lock").push(run_id.to_owned());
+    }
+}
+
+/// Engine dependencies with the recording workflow hook attached.
+fn deps_with_hook(harness: &Harness, hook: Arc<RecordingHook>) -> Arc<daimyo_engine::EngineDeps> {
+    let plain = harness.deps(Duration::from_secs(30));
+    Arc::new(daimyo_engine::EngineDeps {
+        store: plain.store.share(),
+        backend: plain.backend.clone(),
+        broker: plain.broker.clone(),
+        archive: plain.archive.clone(),
+        metrics: daimyo_engine::Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: plain.authz.clone(),
+        cfg: plain.cfg.clone(),
+        sandbox: None,
+        workflow: Some(hook),
+    })
+}
+
+#[tokio::test]
+async fn terminal_runs_of_workflow_steps_call_the_workflow_hook() {
+    let harness = Harness::new(None).await;
+    let hook = RecordingHook::new();
+    let deps = deps_with_hook(&harness, hook.clone());
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.trigger = TriggerInfo::new(TriggerKind::Workflow, "user:shdrch");
+    let created = admission
+        .create_run(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(
+        hook.calls(),
+        vec![created.id.to_string()],
+        "the workflow step's run wakes its workflow once"
+    );
+}
+
+#[tokio::test]
+async fn terminal_runs_of_api_calls_do_not_call_the_workflow_hook() {
+    let harness = Harness::new(None).await;
+    let hook = RecordingHook::new();
+    let deps = deps_with_hook(&harness, hook.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Succeeded);
+    assert!(hook.calls().is_empty(), "api runs never wake a workflow");
 }

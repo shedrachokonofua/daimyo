@@ -119,7 +119,10 @@ impl LocalSigner {
 
 impl std::fmt::Debug for LocalSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let keys = self.keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         f.debug_struct("LocalSigner")
             .field("orgs", &keys.keys().collect::<Vec<_>>())
             .finish()

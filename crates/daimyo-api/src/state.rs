@@ -10,10 +10,11 @@ use daimyo_engine::{AuthzSource, EngineDeps};
 use daimyo_events::NatsRouter;
 use daimyo_identity::{Authenticator, IssuerConfig, RunTokenIssuer, Signer};
 use daimyo_sandbox::PolicySource;
-use daimyo_store::{Store, StoreError, endpoints, orgs, revisions};
+use daimyo_store::{Store, StoreError, endpoints, human_tasks, orgs, revisions, workflow_runs};
 use daimyo_types::crd::OrgSpec;
 use daimyo_types::ids::{OrgName, RevisionId};
 use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_workflow::{HumanTasks, WorkflowAdmission, WorkflowDeps};
 use serde_json::Value;
 use url::Url;
 
@@ -34,6 +35,12 @@ pub struct ApiState {
     pub public_base_url: Url,
     /// The sandbox service the sandbox routes call (§10).
     pub sandbox: Arc<daimyo_sandbox::SandboxService>,
+    /// Starts, reads and cancels workflow runs (§14.1).
+    pub workflows: WorkflowAdmission,
+    /// Lists and resolves human tasks (§11.4).
+    pub tasks: HumanTasks,
+    /// Reads webhook verification secrets (§12.4).
+    pub secrets: Arc<dyn daimyo_broker::SecretStore>,
     /// The engine's admission service.
     admission: daimyo_engine::Admission,
     /// Bearer authentication and run-token verification.
@@ -44,8 +51,8 @@ pub struct ApiState {
     discovery: Mutex<HashMap<String, DiscoveredIssuer>>,
     /// The workflow admission M4 wires in (§11, §14.1).
     ///
-    /// `None` until the workflow routes land: the MCP workflow and
-    /// human-task tools call through these same traits when present and
+    /// Always `Some` once M4's [`WorkflowSetup`] builds the services: the MCP
+    /// workflow and human-task tools call through these same traits, and
     /// answer `unavailable` when absent.
     workflow: Option<Arc<daimyo_workflow::WorkflowAdmission>>,
     /// The human-task service M4 wires in (§11.4).
@@ -55,6 +62,20 @@ pub struct ApiState {
     /// Streamable HTTP sessions span many POSTs (initialize, then one per
     /// tool call), so the manager must outlive any single request.
     mcp_sessions: Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+}
+
+/// The workflow services the HTTP layer needs (M4 Task C).
+///
+/// Bundled so [`ApiState::new`] stays under the argument limit: the workflow
+/// dependencies, the authorizer workflow admission and human tasks share, and
+/// the secret store webhook verification reads.
+pub struct WorkflowSetup {
+    /// The workflow engine's dependencies (store + run launcher).
+    pub deps: Arc<WorkflowDeps>,
+    /// Authorizes workflow starts, reads, cancels and task resolution.
+    pub authz: Arc<dyn daimyo_workflow::AuthzSource>,
+    /// Reads webhook verification secrets (§12.4).
+    pub secrets: Arc<dyn daimyo_broker::SecretStore>,
 }
 
 /// One issuer's cached `jwks_uri`.
@@ -78,6 +99,7 @@ impl ApiState {
         nats: NatsRouter,
         public_base_url: Url,
         sandbox: Arc<daimyo_sandbox::SandboxService>,
+        workflow: WorkflowSetup,
     ) -> Result<Self, Problem> {
         let verifier = run_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
         let authenticator = Authenticator::new(
@@ -89,18 +111,30 @@ impl ApiState {
         );
         let issuer = Arc::new(RunTokenIssuer::new(public_base_url.clone(), signer.clone()));
         let admission = daimyo_engine::Admission::new(engine.clone());
+        // The services are built twice over the same shared dependencies:
+        // once owned for the REST routes, once behind `Arc` for the MCP
+        // tools' optional hooks. Both constructions are trivial (two `Arc`
+        // clones each).
+        let workflows = WorkflowAdmission::new(workflow.deps.clone(), workflow.authz.clone());
+        let tasks = HumanTasks::new(workflow.deps.clone(), workflow.authz.clone());
         Ok(Self {
             admission,
             engine,
             signer,
             nats,
             sandbox,
+            workflows,
+            tasks,
+            secrets: workflow.secrets,
             authenticator,
             issuer,
             public_base_url,
             discovery: Mutex::new(HashMap::new()),
-            workflow: None,
-            humans: None,
+            workflow: Some(Arc::new(WorkflowAdmission::new(
+                workflow.deps.clone(),
+                workflow.authz.clone(),
+            ))),
+            humans: Some(Arc::new(HumanTasks::new(workflow.deps, workflow.authz))),
             mcp_sessions: Arc::new(
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(
                 ),
@@ -201,25 +235,42 @@ impl ApiState {
     /// The org a run belongs to, read from the run row.
     ///
     /// `/v1/runs/{id}` carries no org in its path, so the org comes from the
-    /// run itself; the engine then authorizes against that org. A sandbox id
-    /// is ULID-shaped too, so the auth middleware routes `/v1/sandboxes/{id}`
-    /// here as well: when no run row matches, the sandbox row is consulted
-    /// and its org returned (§10.1).
-    pub async fn run_org(&self, run: &daimyo_types::ids::RunId) -> Result<OrgName, Problem> {
+    /// run itself; the engine then authorizes against that org. Sandbox,
+    /// workflow run and human task ids are ULID-shaped too, so the auth
+    /// middleware routes `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}` and
+    /// `/v1/human-tasks/{id}` here as well: the first matching row's org is
+    /// returned (§10.1, §11.4, §14.1).
+    pub async fn run_org(&self, id: &str) -> Result<OrgName, Problem> {
         let mut tx = self.store().engine_tx().await.map_err(unavailable_store)?;
-        if let Some(row) = daimyo_store::runs::get(&mut tx, run)
+        if let Ok(run) = id.parse::<daimyo_types::ids::RunId>()
+            && let Some(row) = daimyo_store::runs::get(&mut tx, &run)
+                .await
+                .map_err(unavailable_store)?
+        {
+            return row.org().map_err(|_| not_found("run", id));
+        }
+        if let Some(row) = workflow_runs::get(&mut tx, id)
             .await
             .map_err(unavailable_store)?
         {
-            return row.org().map_err(|_| not_found("run", run));
+            return row
+                .org_id
+                .parse()
+                .map_err(|_| not_found("workflow run", id));
         }
-        let sandbox = daimyo_store::sandboxes::get(&mut tx, run.as_str())
+        if let Some(row) = human_tasks::get(&mut tx, id)
+            .await
+            .map_err(unavailable_store)?
+        {
+            return row.org_id.parse().map_err(|_| not_found("human task", id));
+        }
+        let sandbox = daimyo_store::sandboxes::get(&mut tx, id)
             .await
             .map_err(unavailable_store)?;
         let Some(sandbox) = sandbox else {
-            return Err(not_found("run", run));
+            return Err(not_found("resource", id));
         };
-        OrgName::new(sandbox.org_id).map_err(|_| not_found("run", run))
+        OrgName::new(sandbox.org_id).map_err(|_| not_found("resource", id))
     }
 
     /// The org's issuer document, for `/.well-known/openid-configuration`.
@@ -321,6 +372,58 @@ impl AuthzSource for BaselineAuthz {
         Authorizer::new(&[])
             .map(Arc::new)
             .map_err(|err| unavailable(format!("baseline policies failed to load: {err}")))
+    }
+}
+
+#[async_trait]
+impl daimyo_workflow::AuthzSource for BaselineAuthz {
+    async fn authorizer(
+        &self,
+        org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+        AuthzSource::authorizer(self, org).await
+    }
+}
+
+/// The authorizer built from an org's mirrored `Policy` rows plus the baseline.
+///
+/// The same source serves the engine's [`AuthzSource`] and the workflow's
+/// [`daimyo_workflow::AuthzSource`] (M4 Task C): the server passes one
+/// `StoreAuthz` for both, so workflow admission, human tasks and the trigger
+/// consumer authorize against the same policies the API uses.
+pub struct StoreAuthz {
+    store: Store,
+}
+
+impl StoreAuthz {
+    /// Reads org policies from `store`.
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl AuthzSource for StoreAuthz {
+    async fn authorizer(&self, org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        let mut tx = self.store.org_tx(org).await.map_err(unavailable_store)?;
+        let rows = daimyo_store::policies::list_by_org(&mut tx, org.as_str())
+            .await
+            .map_err(unavailable_store)?;
+        let policies: Vec<(String, String)> =
+            rows.into_iter().map(|row| (row.name, row.text)).collect();
+        Authorizer::new(&policies)
+            .map(Arc::new)
+            .map_err(|err| unavailable(format!("org policies failed to load: {err}")))
+    }
+}
+
+#[async_trait]
+impl daimyo_workflow::AuthzSource for StoreAuthz {
+    async fn authorizer(
+        &self,
+        org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+        AuthzSource::authorizer(self, org).await
     }
 }
 

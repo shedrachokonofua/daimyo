@@ -69,6 +69,43 @@ fn engine_url(database: &str) -> String {
     database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
 }
 
+/// A launcher that refuses every run: the API tests never drive workflows.
+struct RefusingLauncher;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::RunLauncher for RefusingLauncher {
+    async fn start_run(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _req: daimyo_workflow::CreateRunRequest,
+    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn run_state(
+        &self,
+        _run: &daimyo_types::ids::RunId,
+    ) -> Result<
+        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        daimyo_types::problem::Problem,
+    > {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+}
+
+/// Workflow dependencies over `store` with the refusing launcher.
+fn workflow_deps(store: &Store) -> Arc<daimyo_workflow::WorkflowDeps> {
+    Arc::new(daimyo_workflow::WorkflowDeps {
+        store: store.share(),
+        runs: Arc::new(RefusingLauncher),
+        replica_id: "api-test".to_owned(),
+    })
+}
+
 /// An in-process OIDC issuer that signs ES256 user tokens.
 struct TestIssuer {
     /// The issuer's base URL.
@@ -264,6 +301,7 @@ impl Fixture {
             authz: Arc::new(BaselineAuthz),
             cfg: EngineConfig::default(),
             sandbox: None,
+            workflow: None,
         });
         let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
             .expect("a client that is never used for pod work");
@@ -279,6 +317,11 @@ impl Fixture {
             nats,
             Url::parse(BASE_URL).unwrap(),
             sandbox,
+            daimyo_api::WorkflowSetup {
+                deps: workflow_deps(&store),
+                authz: Arc::new(BaselineAuthz),
+                secrets: Arc::new(StaticSecrets::new()),
+            },
         )
         .await
         .expect("the api state builds");

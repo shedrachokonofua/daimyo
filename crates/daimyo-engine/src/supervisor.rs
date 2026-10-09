@@ -516,6 +516,16 @@ impl Supervisor {
             // now so a scan that already read the row sees it as expired.
             self.clear_lease().await;
             self.finish_terminal().await;
+            // A run a workflow step created must wake its workflow: the
+            // workflow engine reconciles the agent step and advances the run.
+            // The hook is best-effort and ignores failures; the workflow's
+            // periodic reconciliation covers a crash that lost it (§11.3).
+            if trigger_is_workflow(&self.row.trigger)
+                && let Some(hook) = &self.deps.workflow
+            {
+                let id = self.row.id.clone();
+                hook.on_run_terminal(&id).await;
+            }
         }
         Ok(())
     }
@@ -778,6 +788,17 @@ where
     T::Err: std::fmt::Display,
 {
     T::from_str(value).map_err(|err: T::Err| err.to_string())
+}
+
+/// Whether the stored trigger marks the run as created by a workflow step.
+///
+/// A malformed trigger reads as not-a-workflow child, so the hook never
+/// fires for a row whose provenance cannot be established.
+fn trigger_is_workflow(trigger: &Value) -> bool {
+    trigger
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind == "workflow")
 }
 
 /// The non-secret environment the agent container receives (§13.3).

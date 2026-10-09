@@ -64,10 +64,16 @@ impl WorkflowEngine {
         Self { deps }
     }
 
-    /// Runs the advance loop and the timer loop until `shutdown` is cancelled.
+    /// Runs the advance, timer and reconciliation loops until `shutdown`.
+    ///
+    /// The reconciliation loop periodically flags workflow runs whose agent
+    /// step already finished (a crash between the run's terminal commit and
+    /// the hook still advances the workflow), so `run` also owns that timer.
     pub async fn run(self, shutdown: CancellationToken) {
         let deps = self.deps.clone();
         let timers = tokio::spawn(timer_loop(deps, shutdown.clone()));
+        let reconcile = self.deps.clone();
+        let reconciler = tokio::spawn(reconcile_loop(reconcile, shutdown.clone()));
         loop {
             if shutdown.is_cancelled() {
                 break;
@@ -78,6 +84,7 @@ impl WorkflowEngine {
             }
         }
         timers.abort();
+        reconciler.abort();
         info!(replica = %self.deps.replica_id, "workflow engine stopped");
     }
 
@@ -212,6 +219,58 @@ async fn timer_round(deps: &WorkflowDeps) {
         }
     }
     let _ = tx.commit().await;
+}
+
+/// How often the reconciliation loop scans for steps the hook missed.
+const RECONCILE_EVERY: Duration = Duration::from_secs(10);
+
+async fn reconcile_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(RECONCILE_EVERY) => {}
+        }
+        if shutdown.is_cancelled() {
+            break;
+        }
+        if let Err(err) = reconcile_terminal_runs(&deps).await {
+            warn!(error = %err.detail.unwrap_or(err.title), "workflow reconcile failed");
+        }
+    }
+}
+
+/// Flags workflow runs whose `agent` steps already finished (M4 Task C).
+///
+/// A crash between the run engine's terminal commit and the `on_run_terminal`
+/// hook would leave such a step running forever; this scan wakes the advance
+/// loop instead. Returns how many workflow runs were flagged. Flagging is
+/// idempotent and read-only otherwise, so replicas may run it concurrently.
+pub async fn reconcile_terminal_runs(deps: &WorkflowDeps) -> Result<usize, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
+    let rows = workflow_steps::list_running_with_runs(&mut tx)
+        .await
+        .map_err(into_problem)?;
+    let mut flagged = std::collections::BTreeSet::new();
+    for row in &rows {
+        let Some(run) = &row.run_id else {
+            continue;
+        };
+        let id = run.parse().map_err(into_problem)?;
+        let (state, _) = deps.runs.run_state(&id).await?;
+        if state.is_terminal() {
+            flagged.insert(row.workflow_run_id.clone());
+        }
+    }
+    for id in &flagged {
+        workflow_runs::flag_for_advance(&mut tx, id)
+            .await
+            .map_err(into_problem)?;
+    }
+    tx.commit().await.map_err(into_problem)?;
+    Ok(flagged.len())
 }
 
 /// Advances one workflow run to its next durable state.

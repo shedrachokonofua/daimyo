@@ -11,6 +11,7 @@
 mod cel;
 mod compile;
 mod controller;
+mod forms;
 mod resolve;
 pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 pub use compile::{
@@ -18,6 +19,7 @@ pub use compile::{
     SchemaResolver, compile_revision, content_hash, reason,
 };
 pub use controller::{Controller, ControllerError, ReconcileOutcome, reconcile_agent};
+pub use forms::resolve_workflow_forms;
 pub use resolve::{ResolveError, resolve_endpoint};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

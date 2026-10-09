@@ -348,3 +348,26 @@ pub async fn find_child_workflow(
     .await?;
     row.map(|row| workflow_step_row!(row)).transpose()
 }
+
+/// Lists every running `agent` step attempt that already created its run.
+///
+/// The periodic reconciliation scans these rows: a step whose run already
+/// reached a terminal state flags its workflow run for advance (§11.3).
+/// Cross-org by nature (a singleton loop drains every org), so callers pass
+/// an engine-pool connection.
+pub async fn list_running_with_runs(conn: &mut PgConnection) -> Result<Vec<WorkflowStepRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
+               attempt, input, output, error, run_id, human_task_id, timer_id,
+               started_at, ended_at, updated_at
+        FROM workflow_steps
+        WHERE step_type = 'agent' AND state = 'running' AND run_id IS NOT NULL
+        "#
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| workflow_step_row!(row))
+        .collect()
+}

@@ -229,7 +229,7 @@ pub async fn run_events(
     if let Err(problem) = state.admission().get(&principal, &run).await {
         return crate::problem_response(problem);
     }
-    let org = match state.run_org(&run).await {
+    let org = match state.run_org(run.as_str()).await {
         Ok(org) => org,
         Err(problem) => return crate::problem_response(problem),
     };

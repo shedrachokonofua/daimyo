@@ -26,7 +26,7 @@ pub use artifacts::{ArtifactWritten, read_artifact, write_artifact};
 pub use audit::{AuditRecord, Decision, append_in};
 pub use completion::{cleanup_run_sandboxes, reconcile_provisional, settle_terminal};
 pub use config::{Caps, EngineConfig};
-pub use deps::{AuthzSource, EngineDeps, SandboxCleaner};
+pub use deps::{AuthzSource, EngineDeps, RunTerminal, SandboxCleaner};
 pub use engine::Engine;
 pub use machine::{Illegal, RunInput, next_state};
 pub use metrics::{Metrics, TerminalObservation};

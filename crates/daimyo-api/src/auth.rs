@@ -37,7 +37,7 @@ pub async fn authenticate(
 
     let org = match org_source(&state, &request, &token) {
         OrgSource::Known(org) => org,
-        OrgSource::FromRun(run) => match state.run_org(&run).await {
+        OrgSource::FromResource(id) => match state.run_org(&id).await {
             Ok(org) => org,
             Err(problem) => return crate::problem_response(problem),
         },
@@ -83,8 +83,9 @@ fn query_org(request: &Request) -> Option<OrgName> {
 enum OrgSource {
     /// The org is already known.
     Known(OrgName),
-    /// The org must be read from the run row.
-    FromRun(daimyo_types::ids::RunId),
+    /// The org must be read from the resource row (run, sandbox, workflow
+    /// run or human task).
+    FromResource(String),
     /// No org could be determined.
     Unknown,
 }
@@ -124,8 +125,8 @@ fn org_source(state: &ApiState, request: &Request, token: &str) -> OrgSource {
     if let Some(org) = query_org(request) {
         return OrgSource::Known(org);
     }
-    match path_run(request) {
-        Some(run) => OrgSource::FromRun(run),
+    match path_resource(request) {
+        Some(id) => OrgSource::FromResource(id),
         None => OrgSource::Unknown,
     }
 }
@@ -165,42 +166,42 @@ fn path_org(request: &Request) -> Option<OrgName> {
     }
 }
 
-/// The run id of a `/v1/runs/{id}` route, when the request addresses one.
-fn path_run(request: &Request) -> Option<daimyo_types::ids::RunId> {
-    path_sandbox(request)
-        .and_then(|id| daimyo_types::ids::RunId::new(&id).ok())
-        .or_else(|| {
-            let path = request.uri().path();
-            let mut segments = path.trim_start_matches('/').split('/');
-            if segments.next()? != "v1" || segments.next()? != "runs" {
-                return None;
-            }
-            run_id_from_segment(segments.next()?)
-        })
-}
-
-/// The sandbox id of a `/v1/sandboxes/{id}` route, for org resolution.
+/// The resource id of a route that addresses one without its org.
 ///
-/// These routes carry no org in the path, so the org comes from the sandbox
-/// row the same way `/v1/runs/{id}` reads the run row. This is synchronous
-/// middleware, so the row cannot be read here: the id is returned as a
-/// would-be run id and [`ApiState::run_org`] falls back to the sandbox row
-/// when no run row matches (§10.1).
-fn path_sandbox(request: &Request) -> Option<String> {
+/// `/v1/runs/{id}`, `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}` and
+/// `/v1/human-tasks/{id}` carry no org in the path; an action suffix like
+/// `:cancel` or `:resolve` is stripped. This middleware is synchronous, so
+/// the row cannot be read here: the id string is returned and
+/// [`ApiState::run_org`] reads the first matching run, workflow run, human
+/// task or sandbox row.
+fn path_resource(request: &Request) -> Option<String> {
     let path = request.uri().path();
     let mut segments = path.trim_start_matches('/').split('/');
-    if segments.next()? != "v1" || segments.next()? != "sandboxes" {
+    if segments.next()? != "v1" {
         return None;
     }
-    segments.next().map(str::to_owned)
+    let kind = segments.next()?;
+    if !matches!(kind, "runs" | "sandboxes" | "workflow-runs" | "human-tasks") {
+        return None;
+    }
+    let segment = segments.next()?;
+    Some(action_suffix(segment).to_owned())
 }
 
-/// The run id in a path segment, with an optional `:cancel` suffix removed.
-fn run_id_from_segment(segment: &str) -> Option<daimyo_types::ids::RunId> {
-    let id = segment.strip_suffix(":cancel").unwrap_or(segment);
-    daimyo_types::ids::RunId::new(id).ok()
+/// The id in a path segment, with an action suffix removed (`:cancel`, `:resolve`).
+fn action_suffix(segment: &str) -> &str {
+    segment.split_once(':').map(|(id, _)| id).unwrap_or(segment)
 }
 
+/// The run id on a resource route, when the segment parses as one.
+///
+/// Run tokens name their own org directly, so this only serves bearer
+/// tokens on resource routes; the org then comes from the row.
+#[allow(dead_code)]
+fn path_run(request: &Request) -> Option<daimyo_types::ids::RunId> {
+    let id = path_resource(request)?;
+    daimyo_types::ids::RunId::new(&id).ok()
+}
 /// Decodes a JWT payload without verifying it.
 fn unverified_claims(token: &str) -> Option<serde_json::Value> {
     use base64::Engine;

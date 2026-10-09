@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use daimyo_authz::{Action, AuthzRequest, Resource};
-use daimyo_store::human_tasks::{self, HumanTaskState};
+use daimyo_store::human_tasks::{self, HumanTaskRow, HumanTaskState};
 use daimyo_store::workflow_runs;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -34,8 +34,10 @@ impl HumanTasks {
 
     /// Lists open tasks visible to `principal`.
     ///
-    /// `assignee = me` (or an absent assignee) restricts the page to the
-    /// principal's own `sub`. Listing still requires `humantask::read`.
+    /// `assignee = me` (or an absent assignee) lists the tasks assigned to
+    /// the principal's own `sub` and, for users, to each of their groups
+    /// (§11.4: assignees are users or groups). An explicit assignee lists
+    /// only that `sub` or group. Listing still requires `humantask::read`.
     pub async fn list(
         &self,
         principal: &Principal,
@@ -53,26 +55,48 @@ impl HumanTasks {
             },
         )
         .await?;
-        let assignee = match query.assignee.as_deref() {
-            None | Some("me") => Some(principal.sub()),
-            Some(other) => Some(other.to_owned()),
+        let assignees: Vec<String> = match query.assignee.as_deref() {
+            None | Some("me") => {
+                let mut all = vec![principal.sub()];
+                if let Principal::User { groups, .. } = principal {
+                    all.extend(groups.iter().cloned());
+                }
+                all
+            }
+            Some(other) => vec![other.to_owned()],
         };
         let limit = i64::from(query.limit.clamp(1, 100));
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let rows = human_tasks::list_open(
-            &mut tx,
-            org.as_str(),
-            assignee.as_deref(),
-            query.cursor.as_deref(),
-            limit + 1,
-        )
-        .await
-        .map_err(into_problem)?;
+        // One query per assignee (the store filters a single assignee);
+        // merged by task id, newest first. The shared keyset cursor works
+        // across assignees because task ids are global ULIDs.
+        let mut merged: std::collections::BTreeMap<String, HumanTaskRow> =
+            std::collections::BTreeMap::new();
+        let mut overflow = false;
+        for assignee in &assignees {
+            let rows = human_tasks::list_open(
+                &mut tx,
+                org.as_str(),
+                Some(assignee),
+                query.cursor.as_deref(),
+                limit + 1,
+            )
+            .await
+            .map_err(into_problem)?;
+            overflow = overflow || rows.len() as i64 > limit;
+            for row in rows.into_iter().take(limit as usize) {
+                merged.entry(row.id.clone()).or_insert(row);
+            }
+        }
+        let mut rows: Vec<HumanTaskRow> = merged.into_values().collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.created_at));
         let mut items = Vec::new();
         for row in rows.iter().take(limit as usize) {
             items.push(HumanTaskView::from_row(row)?);
         }
-        let next_cursor = (rows.len() as i64 > limit).then(|| rows[limit as usize - 1].id.clone());
+        let next_cursor = (overflow || rows.len() as i64 > limit)
+            .then(|| items.last().map(|item| item.id.clone()))
+            .flatten();
         Ok(Page { items, next_cursor })
     }
 

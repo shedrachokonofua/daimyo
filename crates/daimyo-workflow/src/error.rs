@@ -31,3 +31,15 @@ pub fn denied(policy_ids: &[String]) -> Problem {
         .with_detail("the request is not permitted")
         .with_extra("policies", serde_json::json!(policy_ids))
 }
+
+/// Why the trigger consumer could not serve a request (§12.3).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TriggerError {
+    /// The store rejected a query.
+    #[error("database error: {0}")]
+    Store(String),
+    /// JetStream was unreachable or the consumer could not be created.
+    #[error("messaging error: {0}")]
+    Messaging(String),
+}

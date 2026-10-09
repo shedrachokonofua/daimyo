@@ -21,7 +21,7 @@ use daimyo_types::crd::{OrgSpec, ProjectSpec};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{FailureReason, RunState};
+use daimyo_types::run::{FailureReason, RunState, TriggerKind};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::{Value, json};
@@ -193,6 +193,11 @@ impl Admission {
             )
             .await?;
             tx.commit().await.map_err(unavailable)?;
+            if req.trigger.kind == TriggerKind::Workflow
+                && let Some(hook) = &self.deps.workflow
+            {
+                hook.on_run_terminal(run.as_str()).await;
+            }
             return Err(Problem::new(ProblemKind::QuotaExceeded)
                 .with_detail(format!(
                     "{active} {scope} runs are active, the limit is {limit}"
@@ -238,6 +243,11 @@ impl Admission {
             )
             .await?;
             tx.commit().await.map_err(unavailable)?;
+            if req.trigger.kind == TriggerKind::Workflow
+                && let Some(hook) = &self.deps.workflow
+            {
+                hook.on_run_terminal(run.as_str()).await;
+            }
             return Err(Problem::new(ProblemKind::BudgetExceeded)
                 .with_detail(format!(
                     "the {scope} budget remainder is {remaining_usd} USD"

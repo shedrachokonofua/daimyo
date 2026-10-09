@@ -14,10 +14,13 @@ mod events;
 mod graph;
 mod human;
 mod launcher;
+mod triggers;
 mod view;
 
 pub use admission::{AuthzSource, WorkflowAdmission};
-pub use engine::{WorkflowDeps, WorkflowEngine, advance_until_idle};
+pub use engine::{WorkflowDeps, WorkflowEngine, advance_until_idle, reconcile_terminal_runs};
+pub use error::TriggerError;
 pub use human::HumanTasks;
 pub use launcher::{CreateRunRequest, RunLauncher, RunRef};
+pub use triggers::TriggerConsumer;
 pub use view::{HumanTaskQuery, HumanTaskView, Page, Resolution, StartWorkflow, WorkflowRunView};

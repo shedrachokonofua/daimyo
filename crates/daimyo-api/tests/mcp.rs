@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use daimyo_api::{ApiState, BaselineAuthz, router};
+use daimyo_api::{ApiState, BaselineAuthz, WorkflowSetup, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::Engine as EngineLoop;
 use daimyo_engine::{EngineConfig, EngineDeps};
@@ -178,6 +178,34 @@ async fn jwks(
 }
 
 /// A test fixture: a live HTTP server plus a token minter.
+/// A launcher that refuses every run: these tests never drive workflows.
+struct RefusingLauncher;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::RunLauncher for RefusingLauncher {
+    async fn start_run(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _req: daimyo_workflow::CreateRunRequest,
+    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn run_state(
+        &self,
+        _run: &daimyo_types::ids::RunId,
+    ) -> Result<
+        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        daimyo_types::problem::Problem,
+    > {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+}
+
 struct Fixture {
     /// The server's base URL.
     base: Url,
@@ -242,6 +270,7 @@ impl Fixture {
                 ..EngineConfig::default()
             },
             sandbox: None,
+            workflow: None,
         });
         let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
             .expect("a client that is never used for pod work");
@@ -259,9 +288,25 @@ impl Fixture {
             listener.local_addr().unwrap().port()
         ))
         .unwrap();
-        let state = ApiState::new(deps.clone(), signer.clone(), nats, base.clone(), sandbox)
-            .await
-            .expect("the api state builds");
+        let workflow_deps = Arc::new(daimyo_workflow::WorkflowDeps {
+            store: store.share(),
+            runs: Arc::new(RefusingLauncher),
+            replica_id: "test".to_owned(),
+        });
+        let state = ApiState::new(
+            deps.clone(),
+            signer.clone(),
+            nats,
+            base.clone(),
+            sandbox,
+            WorkflowSetup {
+                deps: workflow_deps,
+                authz: Arc::new(BaselineAuthz),
+                secrets: Arc::new(StaticSecrets::new()),
+            },
+        )
+        .await
+        .expect("the api state builds");
         let app = router(state);
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("the api serves");

@@ -1,0 +1,809 @@
+//! Server-level workflow tests: webhooks, triggers, human tasks (§11, §12, §14.1).
+//!
+//! The fixture serves the same in-process OIDC issuer as `api.rs`, wires the
+//! workflow services with a scripted run launcher, and drives the trigger
+//! consumer in-process: `POST` a signed CI webhook → the staging-attack
+//! workflow runs → two human tasks → resolve one `accept` and one `reject`
+//! through the API → the workflow is `succeeded` with exactly one `file-issue`
+//! run.
+//!
+//! These need the dev stack: `DAIMYO_TEST_DATABASE_URL`,
+//! `DAIMYO_TEST_NATS_URL` and `DAIMYO_TEST_S3_URL`. Each test migrates its own
+//! database and consumes its own org.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::{Router, routing::get};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use daimyo_api::{ApiState, StoreAuthz, WorkflowSetup, router};
+use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
+use daimyo_engine::{EngineConfig, EngineDeps};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter, ensure_streams};
+use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_launcher::FakeBackend;
+use daimyo_store::Store;
+use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::run::RunState;
+use http_body_util::BodyExt;
+use p256::ecdsa::SigningKey;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use url::Url;
+
+/// The project the workflow and agents belong to.
+const PROJECT: &str = "siege";
+/// The workflow under test.
+const WORKFLOW: &str = "staging-attack";
+/// The webhook the CI posts to.
+const WEBHOOK: &str = "ci";
+/// The HMAC secret the fixture signs with.
+const WEBHOOK_SECRET: &str = "ci-shared-secret";
+/// The public base URL the API believes it serves.
+const BASE_URL: &str = "http://127.0.0.1:8080";
+
+/// The admin URL of the dev PostgreSQL.
+fn database_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://daimyo:daimyo@localhost:5432/daimyo".to_owned())
+}
+
+/// The NATS URL of the dev stack.
+fn nats_url() -> String {
+    std::env::var("DAIMYO_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned())
+}
+
+/// The api-role URL for `database`.
+fn api_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_api:daimyo@")
+}
+
+/// The engine-role URL for `database`.
+fn engine_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
+}
+
+/// An in-process OIDC issuer that signs ES256 user tokens.
+struct TestIssuer {
+    base: Url,
+    key: SigningKey,
+}
+
+impl TestIssuer {
+    async fn spawn() -> Self {
+        use p256::elliptic_curve::Generate;
+
+        let key = p256::ecdsa::SigningKey::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the issuer binds");
+        let base = Url::parse(&format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let state = Arc::new(IssuerState {
+            key: key.clone(),
+            issuer: base.clone(),
+        });
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks.json", get(jwks))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("the issuer serves");
+        });
+        Self { base, key }
+    }
+
+    fn url(&self) -> &Url {
+        &self.base
+    }
+
+    /// Mints a token for `user` with `groups`.
+    fn token(&self, user: &str, groups: &[&str]) -> String {
+        let header = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": "test"})).unwrap(),
+        );
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": self.base.as_str(),
+                "aud": "daimyo",
+                "sub": format!("user:{user}"),
+                "preferred_username": user,
+                "exp": chrono::Utc::now().timestamp() + 600,
+                "groups": groups,
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&self.key, signing_input.as_bytes());
+        format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        )
+    }
+}
+
+struct IssuerState {
+    key: SigningKey,
+    issuer: Url,
+}
+
+async fn discovery(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let issuer = state.issuer.as_str().trim_end_matches('/');
+    axum::Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks.json") }))
+}
+
+async fn jwks(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let point = state.key.verifying_key().to_sec1_point(false);
+    axum::Json(json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "test",
+            "alg": "ES256",
+            "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+            "y": URL_SAFE_NO_PAD.encode(point.y().unwrap()),
+        }]
+    }))
+}
+
+/// A scripted launcher: `start_run` is idempotent on the key and completes
+/// the run with the operation's scripted output immediately.
+struct ScriptedLauncher {
+    inner: Mutex<ScriptedInner>,
+}
+
+struct ScriptedInner {
+    outputs: HashMap<String, Value>,
+    runs: HashMap<String, (RunState, Value)>,
+    by_key: HashMap<String, String>,
+    starts: Vec<String>,
+}
+
+impl ScriptedLauncher {
+    fn new(outputs: &[(&str, Value)]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ScriptedInner {
+                outputs: outputs
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+                runs: HashMap::new(),
+                by_key: HashMap::new(),
+                starts: Vec::new(),
+            }),
+        })
+    }
+
+    fn starts(self: &Arc<Self>) -> Vec<String> {
+        self.inner.lock().expect("lock").starts.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl daimyo_workflow::RunLauncher for ScriptedLauncher {
+    async fn start_run(
+        &self,
+        _principal: &Principal,
+        req: daimyo_workflow::CreateRunRequest,
+    ) -> Result<daimyo_workflow::RunRef, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
+            return Ok(daimyo_workflow::RunRef {
+                id: existing.parse().expect("run id"),
+            });
+        }
+        let id = RunId::generate();
+        let key = format!("{}/{}", req.agent, req.operation);
+        let output = inner.outputs.get(&key).cloned().unwrap_or(Value::Null);
+        inner
+            .runs
+            .insert(id.to_string(), (RunState::Succeeded, output));
+        inner
+            .by_key
+            .insert(req.idempotency_key.clone(), id.to_string());
+        inner
+            .starts
+            .push(format!("{} {}", req.operation, req.idempotency_key));
+        Ok(daimyo_workflow::RunRef { id })
+    }
+
+    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+        let inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .runs
+            .get(run.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        Ok((existing.0, Some(existing.1.clone())))
+    }
+}
+
+/// An org name unique to this test, so its streams never collide.
+fn unique_org() -> OrgName {
+    let suffix = ulid::Ulid::generate()
+        .to_string()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        .take(20)
+        .collect::<String>();
+    OrgName::new(format!("t{suffix}")).expect("org parses")
+}
+
+/// A test fixture: a router, a store, a token minter, a launcher and a consumer.
+struct Fixture {
+    app: Router,
+    store: Store,
+    issuer: TestIssuer,
+    org: OrgName,
+    launcher: Arc<ScriptedLauncher>,
+    deps: Arc<daimyo_workflow::WorkflowDeps>,
+    nats: NatsRouter,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let admin = database_url();
+        let database = daimyo_store::create_test_database(&admin)
+            .await
+            .expect("a test database is created");
+        Store::migrate(&database).await.expect("migrations apply");
+        let store = Store::connect(&api_url(&database), &engine_url(&database))
+            .await
+            .expect("the store connects");
+
+        let issuer = TestIssuer::spawn().await;
+        let org = unique_org();
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
+        let run_issuer = Arc::new(RunTokenIssuer::new(
+            Url::parse(BASE_URL).unwrap(),
+            signer.clone(),
+        ));
+        seed(&store, issuer.url(), &org).await;
+
+        let nats = NatsRouter::connect(&NatsConfig {
+            default: NatsConn {
+                url: nats_url(),
+                creds_file: None,
+            },
+            orgs: Default::default(),
+        })
+        .await
+        .expect("nats connects");
+        ensure_streams(nats.for_org(&org), &org)
+            .await
+            .expect("streams exist");
+        let launcher = ScriptedLauncher::new(&[
+            (
+                "siege/attack",
+                json!({"findings": [{"title": "xss"}, {"title": "sqli"}]}),
+            ),
+            ("siege/file-issue", json!({"issue": "#7"})),
+        ]);
+        let deps = Arc::new(daimyo_workflow::WorkflowDeps {
+            store: store.share(),
+            runs: launcher.clone(),
+            replica_id: "test".to_owned(),
+        });
+
+        let broker = Arc::new(Broker::new(
+            Arc::new(LiteLlm::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                daimyo_types::grants::SecretString::new("sk-dev-placeholder-not-used"),
+            )),
+            run_issuer.clone(),
+            BrokerConfig::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                Url::parse(BASE_URL).unwrap(),
+                Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+            ),
+            Arc::new(StaticSecrets::new()),
+        ));
+        let engine_deps = Arc::new(EngineDeps {
+            store: store.share(),
+            backend: Arc::new(FakeBackend::new()),
+            broker,
+            archive: Some(Arc::new(daimyo_archive::RunArchive::new(
+                daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+            ))),
+            metrics: daimyo_engine::Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(daimyo_api::BaselineAuthz),
+            cfg: EngineConfig::default(),
+            sandbox: None,
+            workflow: None,
+        });
+        let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+            .expect("a client that is never used for pod work");
+        let sandbox = Arc::new(daimyo_sandbox::SandboxService::with_policies(
+            kube,
+            store.share(),
+            daimyo_sandbox::SandboxConfig::default(),
+            Arc::new(daimyo_sandbox::StaticPolicies::empty()),
+        ));
+        let secrets = Arc::new(StaticSecrets::new().insert(
+            format!("orgs/{org}/webhooks/{WEBHOOK}"),
+            "token",
+            WEBHOOK_SECRET,
+        ));
+        let state = ApiState::new(
+            engine_deps,
+            signer.clone(),
+            nats.clone(),
+            Url::parse(BASE_URL).unwrap(),
+            sandbox,
+            WorkflowSetup {
+                deps: deps.clone(),
+                authz: Arc::new(StoreAuthz::new(store.share())),
+                secrets,
+            },
+        )
+        .await
+        .expect("the api state builds");
+        Self {
+            app: router(state),
+            store,
+            issuer,
+            org,
+            launcher,
+            deps,
+            nats,
+        }
+    }
+
+    async fn call(&self, request: Request<Body>) -> axum::response::Response {
+        self.app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers")
+    }
+
+    fn token(&self, user: &str, groups: &[&str]) -> String {
+        self.issuer.token(user, groups)
+    }
+
+    fn consumer(&self) -> daimyo_workflow::TriggerConsumer {
+        daimyo_workflow::TriggerConsumer::new(
+            self.deps.clone(),
+            Arc::new(StoreAuthz::new(self.store.share())),
+            self.nats.clone(),
+        )
+    }
+
+    /// Polls the trigger consumer until `want` messages are fetched in total.
+    async fn drain_triggers(&self, consumer: &daimyo_workflow::TriggerConsumer, want: usize) {
+        let org = self.org.clone();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut fetched = 0;
+            while fetched < want {
+                fetched += consumer.poll_org(&org).await.expect("poll");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("messages arrive");
+    }
+
+    /// Advances the workflow run to the state its inputs determine, without
+    /// waiting for terminality (human tasks may still be open).
+    async fn advance(&self, id: &str) {
+        daimyo_workflow::advance_until_idle(&self.deps, id)
+            .await
+            .expect("advance");
+    }
+
+    async fn settle(&self, id: &str) -> String {
+        for _ in 0..16 {
+            daimyo_workflow::advance_until_idle(&self.deps, id)
+                .await
+                .expect("advance");
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let row = daimyo_store::workflow_runs::get(&mut tx, id)
+                .await
+                .expect("get")
+                .expect("row");
+            if row.state.is_terminal() {
+                return row.state.as_str().to_owned();
+            }
+        }
+        panic!("workflow run {id} did not settle");
+    }
+}
+
+/// Seeds the org (with a `ci` HMAC webhook), the workflow permits, and the
+/// staging-attack workflow with its form inlined.
+async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
+    let mut tx = store.org_tx(org).await.expect("an org transaction");
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        org.as_str(),
+        &json!({
+            "issuers": [{
+                "issuer": issuer.as_str(),
+                "audiences": ["daimyo"],
+                "principal": { "claim": "preferred_username", "prefix": "user:" },
+                "groups": { "claim": "groups" },
+            }],
+            "namespaces": { "config": format!("org-{org}"), "runs": format!("{org}-runs") },
+            "quotas": { "concurrentRuns": 10 },
+            "storage": { "bucket": "daimyo-dev" },
+            "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
+            "webhooks": [{
+                "name": WEBHOOK,
+                "verify": { "hmacSha256": { "secret": format!("orgs/{org}/webhooks/{WEBHOOK}") } },
+            }],
+        }),
+        1,
+    )
+    .await
+    .expect("the org is written");
+    // One row per permit: a policy text holds a single Cedar policy, the way
+    // the controller mirrors one `Policy` resource per row (§7.4).
+    for (name, text) in [
+        (
+            "workflow-start",
+            r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+        ),
+        (
+            "workflow-read",
+            r#"permit(principal, action == Action::"workflow::read", resource is WorkflowRun);"#,
+        ),
+        (
+            "workflow-cancel",
+            r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
+        ),
+        (
+            "humantask-read",
+            r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+        ),
+        (
+            "humantask-resolve",
+            r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+        ),
+    ] {
+        daimyo_store::policies::upsert(&mut tx, org.as_str(), name, None, text, 1)
+            .await
+            .expect("the policy is written");
+    }
+    tx.commit().await.expect("the org transaction commits");
+
+    // The §11.2 staging-attack workflow, with the triage form inlined (the
+    // controller inlines `configmap://` forms at mirror time).
+    let mut tx = store.engine_tx().await.expect("a workflow transaction");
+    daimyo_store::workflows::upsert(
+        &mut tx,
+        org.as_str(),
+        PROJECT,
+        WORKFLOW,
+        &json!({
+            "project": PROJECT,
+            "input": {"schema": {"type": "object", "required": ["product", "stagingUrl", "sha"],
+                "properties": {"product": {"type": "string"}, "stagingUrl": {"type": "string"}, "sha": {"type": "string"}}}},
+            "triggers": [{
+                "subject": format!("daimyo.{org}.ext.{WEBHOOK}"),
+                "filter": "event.data.status == \"smoke_passed\"",
+                "input": "{\"product\": event.data.product, \"stagingUrl\": event.data.url, \"sha\": event.data.sha}"
+            }],
+            "timeout": "6h",
+            "steps": [
+                {"id": "attack", "timeout": "2h",
+                 "agent": {"agent": "siege", "operation": "attack",
+                           "input": "{\"stagingUrl\": input.stagingUrl, \"repo\": \"seven30/\" + input.product, \"sha\": input.sha}"}},
+                {"id": "triage",
+                 "map": {"items": "steps.attack.output.findings", "maxConcurrency": 5,
+                         "steps": [
+                             {"id": "review", "timeout": "72h",
+                              "humanTask": {"title": "\"Siege finding: \" + item.title",
+                                            "assignees": ["group:seven30-developer"],
+                                            "form": {"type": "object", "required": ["notes"],
+                                                     "properties": {"notes": {"type": "string"}}},
+                                            "decisions": ["accept", "reject"]}},
+                             {"id": "file", "condition": "steps.review.output.decision == \"accept\"",
+                              "then": [
+                                  {"id": "issue",
+                                   "agent": {"agent": "siege", "operation": "file-issue",
+                                             "input": "{\"finding\": item, \"notes\": steps.review.output.values.notes}"}}
+                              ]}
+                         ]}}
+            ],
+        }),
+        1,
+    )
+    .await
+    .expect("the workflow is written");
+    tx.commit().await.expect("the workflow transaction commits");
+}
+
+/// Reads a response as JSON.
+async fn json_body(response: axum::response::Response) -> Value {
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a body is read")
+        .to_bytes();
+    assert!(
+        status.is_success(),
+        "the response is successful, got {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    serde_json::from_slice(&body).expect("the body is JSON")
+}
+
+/// Builds a JSON request with an optional bearer token and body.
+fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let body = body.map(|body| Body::from(serde_json::to_vec(&body).unwrap()));
+    builder
+        .header("content-type", "application/json")
+        .body(body.unwrap_or_else(Body::empty))
+        .expect("a request builds")
+}
+
+/// HMAC-SHA256 of `body` under `key`, hex-encoded.
+fn signature(key: &[u8], body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let mut inner = Sha256::new();
+    inner.update(block.map(|byte| byte ^ 0x36));
+    inner.update(body);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(block.map(|byte| byte ^ 0x5c));
+    outer.update(inner);
+    hex::encode(outer.finalize())
+}
+
+/// Builds a raw webhook request with the given signature header value.
+fn webhook_request(org: &OrgName, body: &[u8], signature: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/orgs/{org}/webhooks/{WEBHOOK}"))
+        .header("content-type", "application/json");
+    if let Some(signature) = signature {
+        builder = builder.header("x-daimyo-signature", signature);
+    }
+    builder
+        .body(Body::from(body.to_vec()))
+        .expect("a request builds")
+}
+
+/// The workflow runs of the fixture's workflow, newest first.
+async fn workflow_runs(
+    store: &Store,
+    org: &OrgName,
+) -> Vec<daimyo_store::workflow_runs::WorkflowRunRow> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::workflow_runs::list_by_workflow(&mut tx, org.as_str(), WORKFLOW, None, 10)
+        .await
+        .expect("list")
+}
+
+#[tokio::test]
+async fn webhook_with_a_bad_signature_is_rejected() {
+    let fixture = Fixture::new().await;
+    let body =
+        br#"{"status":"smoke_passed","product":"marrow","url":"https://staging","sha":"abc"}"#;
+    let bad = format!("sha256={}", signature(b"another-key", body));
+    let response = fixture
+        .call(webhook_request(&fixture.org, body, Some(&bad)))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let missing = fixture
+        .call(webhook_request(&fixture.org, body, None))
+        .await;
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        workflow_runs(&fixture.store, &fixture.org).await.is_empty(),
+        "rejected webhooks start nothing"
+    );
+}
+
+#[tokio::test]
+async fn ci_webhook_runs_the_staging_attack_workflow() {
+    let fixture = Fixture::new().await;
+    let body =
+        br#"{"status":"smoke_passed","product":"marrow","url":"https://staging","sha":"abc"}"#;
+    let good = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), body));
+    let accepted = json_body(
+        fixture
+            .call(webhook_request(&fixture.org, body, Some(&good)))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        accepted.get("accepted").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // The trigger consumer picks the event up and starts the workflow run.
+    let consumer = fixture.consumer();
+    fixture.drain_triggers(&consumer, 1).await;
+    let runs = workflow_runs(&fixture.store, &fixture.org).await;
+    assert_eq!(runs.len(), 1, "the webhook starts one workflow run");
+    assert_eq!(
+        runs[0].input,
+        json!({"product": "marrow", "stagingUrl": "https://staging", "sha": "abc"}),
+        "the trigger input is evaluated"
+    );
+    let id = runs[0].id.clone();
+
+    // The attack runs, then two human tasks open.
+    fixture.advance(&id).await;
+    let token = fixture.token("shdrch", &["group:seven30-developer"]);
+    let page = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/human-tasks?org={}&assignee=me&state=open", fixture.org),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    let items = page.get("items").and_then(Value::as_array).expect("items");
+    assert_eq!(items.len(), 2, "two triage tasks are open: {page}");
+    let first = items[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let second = items[1]
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    // Resolve one `accept` and one `reject` through the API.
+    let resolve = |id: &str, decision: &str| {
+        request(
+            "POST",
+            &format!("/v1/human-tasks/{id}:resolve"),
+            Some(&token),
+            Some(json!({"decision": decision, "values": {"notes": "looked"}})),
+        )
+    };
+    let accepted_task = json_body(fixture.call(resolve(&first, "accept")).await).await;
+    assert_eq!(
+        accepted_task.get("state").and_then(Value::as_str),
+        Some("resolved")
+    );
+    let rejected_task = json_body(fixture.call(resolve(&second, "reject")).await).await;
+    assert_eq!(
+        rejected_task.get("state").and_then(Value::as_str),
+        Some("resolved")
+    );
+
+    // The workflow finishes `succeeded` with exactly one `file-issue` run.
+    let state = fixture.settle(&id).await;
+    assert_eq!(state, "succeeded", "the workflow succeeds");
+    let filed = fixture
+        .launcher
+        .starts()
+        .into_iter()
+        .filter(|key| key.starts_with("file-issue "))
+        .count();
+    assert_eq!(filed, 1, "exactly one file-issue run");
+    let run = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/workflow-runs/{id}"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(run.get("state").and_then(Value::as_str), Some("succeeded"));
+}
+
+#[tokio::test]
+async fn webhook_without_a_bearer_token_verifies_by_secret() {
+    // A request with no bearer token at all reaches verification: an unknown
+    // webhook name is 404, not 401 (the route is unauthenticated).
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/orgs/{}/webhooks/nope", fixture.org))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("a request builds"),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_openapi_document_lists_the_workflow_paths() {
+    let fixture = Fixture::new().await;
+    let document = json_body(
+        fixture
+            .call(request("GET", "/v1/openapi.json", None, None))
+            .await,
+    )
+    .await;
+    let paths = document
+        .get("paths")
+        .and_then(Value::as_object)
+        .expect("paths");
+    for path in [
+        "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
+        "/v1/workflow-runs/{id}",
+        "/v1/workflow-runs/{id}/events",
+        "/v1/human-tasks",
+        "/v1/orgs/{org}/webhooks/{name}",
+    ] {
+        assert!(paths.contains_key(path), "the document lists {path}");
+    }
+}
+
+/// A good token verifies but a bad one does not, for `gitlabToken` webhooks.
+#[tokio::test]
+async fn gitlab_token_webhooks_verify_by_header() {
+    let fixture = Fixture::new().await;
+    // Rewrite the org's webhook declaration to the token form.
+    let org = fixture.org.clone();
+    let mut tx = fixture.store.org_tx(&org).await.expect("tx");
+    let row = daimyo_store::orgs::get(&mut tx, org.as_str())
+        .await
+        .expect("get")
+        .expect("org");
+    let mut spec = row.spec;
+    spec["webhooks"] = json!([{
+        "name": WEBHOOK,
+        "verify": {"gitlabToken": {"secret": format!("orgs/{}/webhooks/{WEBHOOK}", fixture.org)}},
+    }]);
+    daimyo_store::orgs::upsert(&mut tx, org.as_str(), &spec, 2)
+        .await
+        .expect("upsert");
+    tx.commit().await.expect("commit");
+
+    let body = br#"{"object_kind":"push"}"#;
+    let good = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/orgs/{}/webhooks/{WEBHOOK}", fixture.org))
+        .header("content-type", "application/json")
+        .header("x-gitlab-token", WEBHOOK_SECRET)
+        .body(Body::from(body.to_vec()))
+        .expect("a request builds");
+    let status = fixture.call(good).await.status();
+    assert_eq!(status, StatusCode::OK, "a good token verifies");
+
+    let bad = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/orgs/{}/webhooks/{WEBHOOK}", fixture.org))
+        .header("content-type", "application/json")
+        .header("x-gitlab-token", "wrong")
+        .body(Body::from(body.to_vec()))
+        .expect("a request builds");
+    assert_eq!(
+        fixture.call(bad).await.status(),
+        StatusCode::UNAUTHORIZED,
+        "a bad token is rejected"
+    );
+}

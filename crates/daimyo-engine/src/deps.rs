@@ -22,6 +22,20 @@ pub trait AuthzSource: Send + Sync {
     async fn authorizer(&self, org: &OrgName) -> Result<Arc<Authorizer>, Problem>;
 }
 
+/// Notified when a run reaches a terminal state (§11.3).
+///
+/// The server implements this by flagging the workflow run that owns the
+/// agent step which created the run (`WorkflowEngine::on_run_terminal`),
+/// so a workflow step completes instead of waiting forever. The hook is
+/// best-effort — a periodic reconciliation in the workflow engine covers a
+/// crash between the terminal commit and this call — so implementations
+/// log failures instead of returning them.
+#[async_trait]
+pub trait RunTerminal: Send + Sync {
+    /// Flags the workflow that owns `run_id`; safe to call repeatedly.
+    async fn on_run_terminal(&self, run_id: &str);
+}
+
 /// Deletes the sandboxes a run owns when the run ends (§10).
 ///
 /// This is the port the engine settles through: [`daimyo_sandbox::SandboxService`]
@@ -64,4 +78,12 @@ pub struct EngineDeps {
     /// `None` disables cleanup (no cluster); the server wires `Some` when the
     /// sandbox service is built. Failures are logged inside the port, never returned.
     pub sandbox: Option<Arc<dyn SandboxCleaner>>,
+    /// Flags the workflow that owns a finished run (§11.3, M4 Task C).
+    ///
+    /// Every terminal transition of a run created by a workflow step
+    /// (`trigger.kind == "workflow"`) calls this hook in the same replica.
+    /// `None` disables the hook (no workflows served); the server wires
+    /// `Some` when the workflow engine is built. Failures are logged inside
+    /// the port, never returned.
+    pub workflow: Option<Arc<dyn RunTerminal>>,
 }

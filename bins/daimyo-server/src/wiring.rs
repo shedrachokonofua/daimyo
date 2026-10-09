@@ -3,10 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use daimyo_api::{ApiState, BaselineAuthz, StorePolicies};
+use async_trait::async_trait;
+use daimyo_api::{ApiState, StorePolicies};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, OpenBaoKv, SecretStore, StaticSecrets};
 use daimyo_config::Controller;
-use daimyo_engine::{AuthzSource, Engine, EngineConfig, EngineDeps};
+use daimyo_engine::{Engine, EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_streams};
 use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer, TransitSigner};
 use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
@@ -85,9 +86,33 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             .map_err(|err| {
                 Error::Messaging(format!("the http client could not be built: {err}"))
             })?,
-        authz: authz_source(),
-        cfg: engine_cfg,
+        authz: authz_source(store.share()),
+        cfg: engine_cfg.clone(),
         sandbox: Some(sandbox.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),
+        // The workflow hook is wired below, once the workflow services exist.
+        workflow: None,
+    });
+    // Workflow services (§11): agent steps start runs through the run engine's
+    // admission (the `RunLauncher` port), and every terminal run transition of
+    // a workflow step's run flags its workflow for advance (M4 Task C).
+    let launcher = Arc::new(AdmissionLauncher::new(deps.clone()));
+    let workflow_deps = Arc::new(daimyo_workflow::WorkflowDeps {
+        store: store.share(),
+        runs: launcher,
+        replica_id: engine_cfg.replica_id.clone(),
+    });
+    let workflow_hook = Arc::new(WorkflowAdvanceHook::new(workflow_deps.clone()));
+    let deps = Arc::new(EngineDeps {
+        store: deps.store.share(),
+        backend: deps.backend.clone(),
+        broker: deps.broker.clone(),
+        archive: deps.archive.clone(),
+        metrics: deps.metrics.clone(),
+        a2a_http: deps.a2a_http.clone(),
+        authz: deps.authz.clone(),
+        cfg: engine_cfg,
+        sandbox: deps.sandbox.clone(),
+        workflow: Some(workflow_hook as Arc<dyn daimyo_engine::RunTerminal>),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -99,6 +124,11 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             nats.clone(),
             config.public_base_url.clone(),
             sandbox.clone(),
+            daimyo_api::WorkflowSetup {
+                deps: workflow_deps.clone(),
+                authz: authz_source(store.share()),
+                secrets: secrets(&config)?,
+            },
         )
         .await
         .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?;
@@ -128,6 +158,11 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             nats.clone(),
             config.public_base_url.clone(),
             sandbox.clone(),
+            daimyo_api::WorkflowSetup {
+                deps: workflow_deps.clone(),
+                authz: authz_source(store.share()),
+                secrets: secrets(&config)?,
+            },
         )
         .await
         .map_err(|err| {
@@ -168,6 +203,25 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let engine_shutdown = shutdown.clone();
         tasks.spawn(async move {
             engine.run(engine_shutdown).await;
+            Ok(())
+        });
+        // The workflow engine (§11.3): advance, timer and reconciliation loops.
+        let workflow_engine = daimyo_workflow::WorkflowEngine::new(workflow_deps.clone());
+        let workflow_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            workflow_engine.run(workflow_shutdown).await;
+            Ok(())
+        });
+        // The trigger consumer (§12.3, W6): durable per-org consumers over the
+        // trigger and state streams, starting runs idempotently.
+        let triggers = daimyo_workflow::TriggerConsumer::new(
+            workflow_deps.clone(),
+            authz_source(store.share()),
+            nats.clone(),
+        );
+        let triggers_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            triggers.run(triggers_shutdown).await;
             Ok(())
         });
 
@@ -394,9 +448,13 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
     ))
 }
 
-/// The baseline-only authorizer; M1 stores no `Policy` resources.
-fn authz_source() -> Arc<dyn AuthzSource> {
-    Arc::new(BaselineAuthz)
+/// The authorizer built from each org's mirrored `Policy` rows plus the baseline.
+///
+/// The same source serves the run engine and the workflow services (§7.4),
+/// so workflow admission, human tasks and the trigger consumer authorize
+/// against the same policies the API uses (M4 Task C).
+fn authz_source(store: Store) -> Arc<daimyo_api::StoreAuthz> {
+    Arc::new(daimyo_api::StoreAuthz::new(store))
 }
 
 /// The secret store the broker mints git and http grants from (§9.1).
@@ -451,6 +509,112 @@ async fn ensure_streams_for_known_orgs(store: &Store, nats: &NatsRouter) {
 }
 
 /// Reads a secret file, trimming the trailing newline.
+/// Starts agent runs for workflow `agent` steps through run admission (§8.2, W4).
+///
+/// The `RunLauncher` port lets workflow steps create runs without the
+/// workflow crate depending on the run engine: every step attempt starts (or
+/// reattaches to, by idempotency key) exactly one run (D14).
+struct AdmissionLauncher {
+    admission: daimyo_engine::Admission,
+    deps: Arc<EngineDeps>,
+}
+
+impl AdmissionLauncher {
+    /// A launcher over the run engine's admission service.
+    fn new(deps: Arc<EngineDeps>) -> Self {
+        Self {
+            admission: daimyo_engine::Admission::new(deps.clone()),
+            deps,
+        }
+    }
+}
+
+#[async_trait]
+impl daimyo_workflow::RunLauncher for AdmissionLauncher {
+    async fn start_run(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        req: daimyo_workflow::CreateRunRequest,
+    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        let view = self
+            .admission
+            .create_run(
+                principal,
+                &daimyo_engine::CreateRun {
+                    org: req.org,
+                    project: req.project,
+                    agent: req.agent,
+                    operation: req.operation,
+                    input: req.input,
+                    endpoint: None,
+                    idempotency_key: req.idempotency_key,
+                    trigger: req.trigger,
+                    deadline: None,
+                    request_id: None,
+                },
+            )
+            .await?;
+        Ok(daimyo_workflow::RunRef { id: view.id })
+    }
+
+    async fn run_state(
+        &self,
+        run: &daimyo_types::ids::RunId,
+    ) -> Result<
+        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        daimyo_types::problem::Problem,
+    > {
+        use daimyo_types::problem::{Problem, ProblemKind};
+        let mut tx = self.deps.store.engine_tx().await.map_err(|err| {
+            Problem::new(ProblemKind::Unavailable)
+                .with_detail(format!("the run could not be read: {err}"))
+        })?;
+        let row = daimyo_store::runs::get(&mut tx, run)
+            .await
+            .map_err(|err| {
+                Problem::new(ProblemKind::Unavailable)
+                    .with_detail(format!("the run could not be read: {err}"))
+            })?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("run {run} does not exist"))
+            })?;
+        // `Succeeded` carries the result, `NeedsReview` the blocked payload;
+        // failure states carry no value (§11.1).
+        let value = match row.state {
+            daimyo_types::run::RunState::Succeeded => row.result.clone(),
+            daimyo_types::run::RunState::NeedsReview => row.blocked.clone(),
+            _ => None,
+        };
+        Ok((row.state, value))
+    }
+}
+
+/// Flags the workflow that owns a finished run (the engine's `RunTerminal` port).
+///
+/// The single shared [`daimyo_workflow::WorkflowEngine`] call is the in-process
+/// half of the wake-up; the workflow engine's periodic reconciliation covers
+/// a crash between the run's terminal commit and this hook (§11.3).
+struct WorkflowAdvanceHook {
+    engine: daimyo_workflow::WorkflowEngine,
+}
+
+impl WorkflowAdvanceHook {
+    /// A hook flagging through `deps`.
+    fn new(deps: Arc<daimyo_workflow::WorkflowDeps>) -> Self {
+        Self {
+            engine: daimyo_workflow::WorkflowEngine::new(deps),
+        }
+    }
+}
+
+#[async_trait]
+impl daimyo_engine::RunTerminal for WorkflowAdvanceHook {
+    async fn on_run_terminal(&self, run_id: &str) {
+        if let Err(err) = self.engine.on_run_terminal(run_id).await {
+            tracing::warn!(run = %run_id, title = %err.title, "workflow advance flag failed");
+        }
+    }
+}
 fn read_secret(path: &std::path::Path) -> Result<String, Error> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Listen {
         addr: path.display().to_string(),

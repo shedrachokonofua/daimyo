@@ -18,4 +18,4 @@ pub use nats::{
     ensure_streams,
 };
 pub use outbox::{OutboxPublisher, publish_batch};
-pub use stream::run_event_stream;
+pub use stream::{run_event_stream, workflow_event_stream};

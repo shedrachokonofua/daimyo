@@ -22,6 +22,10 @@ pub const WORKFLOW_STEP_V1: &str = "daimyo.workflow.step.v1";
 pub const HUMANTASK_V1: &str = "daimyo.humantask.v1";
 /// CloudEvent type: a sandbox changed state (§12.1).
 pub const SANDBOX_V1: &str = "daimyo.sandbox.v1";
+/// CloudEvent type: a verified webhook body, published to `daimyo.<org>.ext.<name>` (§12.4).
+///
+/// External events have no fixed payload; triggers filter on `data`.
+pub const EXT_EVENT_V1: &str = "daimyo.ext.v1";
 /// CloudEvent type: an audit record was written (§12.1).
 pub const AUDIT_V1: &str = "daimyo.audit.v1";
 

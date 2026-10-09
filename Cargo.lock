@@ -919,11 +919,14 @@ dependencies = [
 name = "daimyo-api"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
+ "async-stream",
  "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "daimyo-a2a",
  "daimyo-archive",
  "daimyo-authz",
  "daimyo-broker",
@@ -935,7 +938,10 @@ dependencies = [
  "daimyo-sandbox",
  "daimyo-store",
  "daimyo-types",
+ "daimyo-workflow",
  "futures",
+ "hex",
+ "http",
  "http-body-util",
  "insta",
  "kube",
@@ -947,12 +953,14 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tower",
+ "tower-service",
  "tower-test",
  "tracing",
  "tracing-opentelemetry",
@@ -1042,6 +1050,33 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "daimyo-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "daimyo-a2a",
+ "daimyo-types",
+ "futures",
+ "hex",
+ "insta",
+ "jsonschema",
+ "k8s-openapi",
+ "kube",
+ "rand 0.10.3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "ulid 3.0.0",
+ "url",
 ]
 
 [[package]]
@@ -1202,6 +1237,7 @@ name = "daimyo-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "clap",
@@ -1307,6 +1343,7 @@ dependencies = [
 name = "daimyo-workflow"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "async-trait",
  "chrono",
  "daimyo-authz",
@@ -4210,6 +4247,7 @@ dependencies = [
  "pastey",
  "pin-project-lite",
  "rand 0.10.3",
+ "reqwest",
  "rmcp-macros",
  "schemars 1.2.2",
  "serde",

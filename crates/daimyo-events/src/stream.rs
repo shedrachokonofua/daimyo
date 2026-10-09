@@ -200,3 +200,100 @@ fn is_terminal_state(event: &CloudEvent) -> bool {
     };
     state.parse::<RunState>().is_ok_and(RunState::is_terminal)
 }
+
+/// The `WORKFLOW_RUN_V1` terminal states.
+const WORKFLOW_TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
+
+/// Tails a workflow run's events from JetStream (§12.5, M4 Task C).
+///
+/// Workflow events live only on the `WORKFLOWS-<org>` stream (30 days), not
+/// in a per-run table, so this replays the subject range
+/// `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` from `after` (the
+/// JetStream stream sequence, i.e. the previous SSE id) and then tails live
+/// events. Items carry the stream sequence first, because workflow
+/// CloudEvents carry no per-run sequence. The stream ends after yielding the
+/// terminal `daimyo.workflow.run.v1` state event.
+pub fn workflow_event_stream(
+    nats: NatsRouter,
+    org: OrgName,
+    project: ProjectName,
+    workflow: String,
+    run: String,
+    after: Option<u64>,
+) -> impl futures::Stream<Item = Result<(u64, CloudEvent)>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        if let Err(err) = drive_workflow(nats, org, project, workflow, run, after, tx.clone()).await
+        {
+            let _ = tx.send(Err(err)).await;
+        }
+    });
+    ReceiverStream::new(rx)
+}
+
+async fn drive_workflow(
+    nats: NatsRouter,
+    org: OrgName,
+    project: ProjectName,
+    workflow: String,
+    run: String,
+    after: Option<u64>,
+    tx: tokio::sync::mpsc::Sender<Result<(u64, CloudEvent)>>,
+) -> Result<()> {
+    let js = nats.for_org(&org);
+    ensure_streams(js, &org).await?;
+    let stream = js
+        .get_stream(stream_name(&org, "WORKFLOWS"))
+        .await
+        .map_err(|err| Error::Nats(Box::new(err)))?;
+    let deliver = match after {
+        Some(sequence) => DeliverPolicy::ByStartSequence {
+            start_sequence: sequence.saturating_add(1),
+        },
+        None => DeliverPolicy::All,
+    };
+    let consumer = stream
+        .create_consumer(PullConfig {
+            name: Some(format!("sse-wf-{run}")),
+            durable_name: None,
+            filter_subject: format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.>"),
+            deliver_policy: deliver,
+            ack_policy: AckPolicy::None,
+            inactive_threshold: Duration::from_secs(60),
+            ..Default::default()
+        })
+        .await?;
+    let mut messages = consumer.messages().await?;
+    loop {
+        let next = timeout(TAIL_WAIT, messages.next()).await;
+        match next {
+            Ok(Some(Ok(message))) => {
+                let sequence = message.info().map(|info| info.stream_sequence).unwrap_or(0);
+                let event: CloudEvent = serde_json::from_slice(&message.payload)?;
+                let terminal = is_terminal_workflow_event(&event);
+                if tx.send(Ok((sequence, event))).await.is_err() {
+                    return Ok(());
+                }
+                if terminal {
+                    return Ok(());
+                }
+            }
+            Ok(Some(Err(err))) => return Err(Error::Nats(Box::new(err))),
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                // No live event yet; the run may still be advancing.
+            }
+        }
+    }
+}
+
+fn is_terminal_workflow_event(event: &CloudEvent) -> bool {
+    if event.r#type != daimyo_types::events::WORKFLOW_RUN_V1 {
+        return false;
+    }
+    event
+        .data
+        .get("state")
+        .and_then(|value| value.as_str())
+        .is_some_and(|state| WORKFLOW_TERMINAL.contains(&state))
+}

@@ -9,7 +9,9 @@ pub mod metrics;
 pub mod openapi;
 pub mod runs;
 pub mod sandboxes;
-
+pub mod tasks;
+pub mod webhooks;
+pub mod workflows;
 use std::sync::Arc;
 
 use axum::Router;
@@ -39,6 +41,22 @@ pub fn router(state: ApiState) -> Router {
         // and the handler strips it.
         .route("/v1/runs/{id}", get(runs::get_run).post(runs::cancel_run))
         .route("/v1/runs/{id}/events", get(runs::run_events))
+        .route(
+            "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
+            post(workflows::start_workflow_run),
+        )
+        // The `:cancel` and `:resolve` suffixes arrive inside the `{id}`
+        // segment; the handlers strip them (same as `/v1/runs/{id}:cancel`).
+        .route(
+            "/v1/workflow-runs/{id}",
+            get(workflows::get_workflow_run).post(workflows::cancel_workflow_run),
+        )
+        .route(
+            "/v1/workflow-runs/{id}/events",
+            get(workflows::workflow_run_events),
+        )
+        .route("/v1/human-tasks", get(tasks::list_human_tasks))
+        .route("/v1/human-tasks/{id}", post(tasks::resolve_human_task))
         .route(
             "/v1/runs/{id}/artifacts/{name}",
             get(artifacts::get_artifact).put(artifacts::put_artifact),
@@ -77,6 +95,12 @@ pub fn router(state: ApiState) -> Router {
         .merge(api)
         .merge(mcp)
         .route("/v1/openapi.json", get(openapi::openapi))
+        // Webhooks authenticate by shared secret (W5), never by bearer token,
+        // so this route stays outside the authentication layer.
+        .route(
+            "/v1/orgs/{org}/webhooks/{name}",
+            post(webhooks::receive_webhook),
+        )
         .route(
             "/orgs/{org}/.well-known/openid-configuration",
             get(meta::openid_configuration),
