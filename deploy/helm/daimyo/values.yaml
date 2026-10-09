@@ -95,11 +95,11 @@ config:
   database:
     # -- Schema owner URL. `__DB_PASSWORD_owner__` is substituted from the
     # `secrets.postgres` Secret at pod start; never commit a real password here.
-    ownerUrl: postgres://daimyo:__DB_PASSWORD_owner__@daimyo-pg:5432/daimyo
+    ownerUrl: postgres://daimyo:__DB_PASSWORD_owner__@daimyo-pg-rw:5432/daimyo
     # -- RLS-enforced role for request handlers (password from `secrets.postgresApi`).
-    apiUrl: postgres://daimyo_api:__DB_PASSWORD_api__@daimyo-pg:5432/daimyo
+    apiUrl: postgres://daimyo_api:__DB_PASSWORD_api__@daimyo-pg-rw:5432/daimyo
     # -- BYPASSRLS role for cross-org loops (password from `secrets.postgresEngine`).
-    engineUrl: postgres://daimyo_engine:__DB_PASSWORD_engine__@daimyo-pg:5432/daimyo
+    engineUrl: postgres://daimyo_engine:__DB_PASSWORD_engine__@daimyo-pg-rw:5432/daimyo
   nats:
     default:
       # -- NATS server URL. Points at the subchart by default.
