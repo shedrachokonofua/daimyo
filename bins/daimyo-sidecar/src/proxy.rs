@@ -7,13 +7,13 @@
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::{HeaderValue, Request, Response, StatusCode, header};
+use http::{Request, Response, StatusCode, header};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 
-use crate::config::ProxyRoute;
+use crate::config::{Listener, ProxyRoute};
 
 /// Shared upstream client. Cheap to clone; the connection pool is reused.
 pub type ProxyClient = Client<HttpConnector, Incoming>;
@@ -23,28 +23,46 @@ pub fn client() -> ProxyClient {
     Client::builder(TokioExecutor::new()).build(HttpConnector::new())
 }
 
-/// Forwards `request` to `route`'s upstream, injecting the grant credential.
+/// Forwards `request` through the first route of `listener` whose rule accepts it.
+///
+/// A request no rule accepts, or that a rule rejects, gets a bare 403; the body
+/// carries no grant material (§9.2).
+pub async fn dispatch(
+    listener: &Listener,
+    client: &ProxyClient,
+    request: Request<Incoming>,
+) -> Response<ProxyBody> {
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    for route in &listener.routes {
+        if let Some(target) = route.rule.target(&path) {
+            return forward(route, &target, client, request).await;
+        }
+    }
+    problem(StatusCode::FORBIDDEN, "forbidden")
+}
+
+/// Forwards `request` to `route`'s upstream at `target`, injecting the credential.
 ///
 /// The inbound `Authorization` header is removed before the grant's is set, so a
 /// client can never override or observe the credential. Request and response
 /// bodies are streamed as frames and never buffered.
 pub async fn forward(
     route: &ProxyRoute,
+    target: &str,
     client: &ProxyClient,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
-    let path = request
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_owned());
     let started = Instant::now();
 
-    let upstream_uri = match join_upstream(&route.upstream, &path) {
+    let upstream_uri = match join_upstream(&route.upstream, target) {
         Ok(uri) => uri,
         Err(error) => {
-            record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
+            record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
             tracing::debug!(error = %error, "rejecting request with an unjoinable target");
             return problem(StatusCode::BAD_GATEWAY, "bad gateway");
         }
@@ -53,17 +71,7 @@ pub async fn forward(
     let (mut parts, body) = request.into_parts();
     parts.headers.remove(header::AUTHORIZATION);
     parts.headers.remove(header::HOST);
-    match HeaderValue::try_from(route.credential.authorization_value()) {
-        Ok(value) => {
-            parts.headers.insert(header::AUTHORIZATION, value);
-        }
-        Err(_) => {
-            // A token that is not a valid header value is a broken grant, not a client error.
-            record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
-            tracing::error!("grant credential is not a valid header value");
-            return problem(StatusCode::BAD_GATEWAY, "bad gateway");
-        }
-    }
+    route.credential.apply(&mut parts.headers);
     let mut upstream = Request::from_parts(parts, body);
     *upstream.uri_mut() = upstream_uri;
 
@@ -71,11 +79,11 @@ pub async fn forward(
         Ok(response) => {
             let status = response.status();
             let bytes = response.body().size_hint().lower();
-            record(&method, &path, status, bytes, started);
+            record(&method, target, status, bytes, started);
             response.map(ProxyBody::upstream)
         }
         Err(error) => {
-            record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
+            record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
             tracing::debug!(error = %error, "upstream request failed");
             problem(StatusCode::BAD_GATEWAY, "bad gateway")
         }

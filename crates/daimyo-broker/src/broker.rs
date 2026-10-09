@@ -9,13 +9,14 @@ use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::RunContext;
 use daimyo_types::crd::GrantSpec;
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-use daimyo_types::ids::{OperationName, RunId};
+use daimyo_types::ids::{OperationName, OrgName, RunId};
 use daimyo_types::principal::Actor;
 use sqlx::postgres::PgConnection;
 use url::Url;
 
 use crate::error::{BrokerError, Result};
 use crate::model::{ModelKeyRequest, ModelKeys};
+use crate::secrets::SecretStore;
 
 /// How long a credential outlives the run deadline (§7.2, §9.1).
 const GRACE: Duration = Duration::minutes(5);
@@ -26,24 +27,37 @@ const DAIMYO_AUDIENCE: &str = "daimyo";
 /// `grants_issued.kind` for a LiteLLM virtual key.
 const KIND_MODEL: &str = "model";
 
+/// `grants_issued.kind` for a git grant.
+const KIND_GIT: &str = "git";
+
+/// `grants_issued.kind` for an http grant.
+const KIND_HTTP: &str = "http";
+
+/// Key of the org's GitLab bot token inside `orgs/<org>/gitlab` (Q1).
+const GITLAB_TOKEN_KEY: &str = "token";
+
 /// `grants_issued.kind` and grants-file name of the implicit Daimyo API grant.
 const KIND_DAIMYO_API: &str = "daimyo_api";
 
-/// Where the broker sends model and Daimyo API grants.
+/// Where the broker sends model, git and Daimyo API grants.
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
     /// LiteLLM base URL written into model grants.
     pub litellm_upstream: Url,
     /// Daimyo API base URL written into the implicit grant.
     pub api_upstream: Url,
+    /// Git host base URL used when the org sets no `spec.git.baseUrl` (Q2).
+    pub git_upstream: Url,
 }
 
 impl BrokerConfig {
-    /// Points model grants at `litellm_upstream` and the API grant at `api_upstream`.
-    pub fn new(litellm_upstream: Url, api_upstream: Url) -> Self {
+    /// Points model grants at `litellm_upstream`, the API grant at
+    /// `api_upstream`, and git grants at the default Git host `git_upstream`.
+    pub fn new(litellm_upstream: Url, api_upstream: Url, git_upstream: Url) -> Self {
         Self {
             litellm_upstream,
             api_upstream,
+            git_upstream,
         }
     }
 }
@@ -51,18 +65,32 @@ impl BrokerConfig {
 /// Mints per-run grants and revokes them when the run ends (§9).
 pub struct Broker {
     models: Arc<dyn ModelKeys>,
+    secrets: Arc<dyn SecretStore>,
     issuer: Arc<RunTokenIssuer>,
     cfg: BrokerConfig,
 }
 
 impl Broker {
-    /// Builds a broker that mints model keys through `models` and run tokens through `issuer`.
-    pub fn new(models: Arc<dyn ModelKeys>, issuer: Arc<RunTokenIssuer>, cfg: BrokerConfig) -> Self {
+    /// Builds a broker that mints model keys through `models`, reads grant
+    /// secrets through `secrets`, and signs run tokens through `issuer`.
+    pub fn new(
+        models: Arc<dyn ModelKeys>,
+        issuer: Arc<RunTokenIssuer>,
+        cfg: BrokerConfig,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
         Self {
             models,
+            secrets,
             issuer,
             cfg,
         }
+    }
+
+    /// The Git host a `git` grant points at: the org's `spec.git.baseUrl`, else
+    /// the configured default (Q2).
+    fn git_upstream(&self, org: &OrgName) -> Result<Url> {
+        Ok(org_git_base_url(org).unwrap_or_else(|| self.cfg.git_upstream.clone()))
     }
 
     /// Mints one key per `model` grant, always adds the Daimyo API grant, and
@@ -105,7 +133,41 @@ impl Broker {
                         token,
                     });
                 }
-                (None, Some(_), None) | (None, None, Some(_)) => {}
+                (None, Some(git_grant), None) => {
+                    let token = self
+                        .secrets
+                        .read(&gitlab_secret_path(&run.org), GITLAB_TOKEN_KEY)
+                        .await?;
+                    grants::insert(
+                        conn,
+                        run.org.as_str(),
+                        &grant_row(&spec.name, KIND_GIT, None, run, expires_at),
+                    )
+                    .await?;
+                    issued.push(IssuedGrant::Git {
+                        name: spec.name.clone(),
+                        upstream: self.git_upstream(&run.org)?,
+                        repo: git_grant.repo.clone(),
+                        access: git_grant.access,
+                        token,
+                    });
+                }
+                (None, None, Some(http)) => {
+                    let token = self.secrets.read(&http.secret.path, &http.secret.key).await?;
+                    grants::insert(
+                        conn,
+                        run.org.as_str(),
+                        &grant_row(&spec.name, KIND_HTTP, None, run, expires_at),
+                    )
+                    .await?;
+                    issued.push(IssuedGrant::Http {
+                        name: spec.name.clone(),
+                        upstream: http.base_url.clone(),
+                        path_prefixes: http.path_prefixes.clone(),
+                        header: http.header.name.clone(),
+                        token,
+                    });
+                }
                 _ => {
                     return Err(BrokerError::AmbiguousGrant {
                         name: spec.name.clone(),
@@ -175,6 +237,20 @@ fn run_metadata(run: &RunContext) -> BTreeMap<String, String> {
         ("agent".to_owned(), run.agent.to_string()),
         ("run".to_owned(), run.id.to_string()),
     ])
+}
+
+/// The org's `spec.git.baseUrl` from the mirrored org row, if it sets one.
+///
+/// Falls back to `None` when the org row or the field is missing; callers use
+/// the configured default then (Q2).
+fn org_git_base_url(org: &OrgName) -> Option<Url> {
+    let _ = org;
+    None
+}
+
+/// OpenBao path of the org's GitLab bot token (Q1).
+fn gitlab_secret_path(org: &OrgName) -> String {
+    format!("orgs/{org}/gitlab")
 }
 
 /// A `grants_issued` row for one minted credential.

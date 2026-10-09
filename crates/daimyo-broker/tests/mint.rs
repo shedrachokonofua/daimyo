@@ -26,6 +26,19 @@ use daimyo_broker::{Broker, BrokerConfig};
 /// Signs nothing: the tests only check the claims the broker asks to sign.
 struct RecordingSigner;
 
+/// Test double standing in for the shared `SecretStore` (P4, Q1): git grants
+/// read the org bot token from here.
+#[derive(Clone, Default)]
+struct StaticSecrets;
+
+#[async_trait::async_trait]
+impl daimyo_broker::SecretStore for StaticSecrets {
+    async fn read(&self, path: &str, key: &str) -> daimyo_broker::Result<daimyo_broker::SecretString> {
+        assert_eq!((path, key), ("orgs/seven30/gitlab", "token"));
+        Ok(daimyo_broker::SecretString::new("glpat-test"))
+    }
+}
+
 #[async_trait]
 impl Signer for RecordingSigner {
     async fn kid(&self, _org: &OrgName) -> Result<String, SignerError> {
@@ -217,7 +230,9 @@ async fn fixture() -> Fixture {
         BrokerConfig::new(
             Url::parse("https://litellm.home.shdr.ch").unwrap(),
             Url::parse("https://daimyo.home.shdr.ch").unwrap(),
+            Url::parse("https://gitlab.default.shdr.ch").unwrap(),
         ),
+        Arc::new(StaticSecrets),
     );
     Fixture { broker, litellm }
 }
@@ -275,7 +290,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         "duration {sent}s drifted from {expected_seconds}s"
     );
 
-    assert_eq!(file.grants.len(), 2, "git grants are not minted in M1");
+    assert_eq!(file.grants.len(), 3);
     match &file.grants[0] {
         IssuedGrant::Model {
             name,
@@ -289,6 +304,22 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         other => panic!("first grant is the model key, got {other:?}"),
     }
     match &file.grants[1] {
+        IssuedGrant::Git {
+            name,
+            upstream,
+            repo,
+            access,
+            token,
+        } => {
+            assert_eq!(name, "plan-artifacts");
+            assert_eq!(upstream.as_str(), "https://gitlab.default.shdr.ch/");
+            assert_eq!(repo, "seven30/plan-artifacts");
+            assert_eq!(*access, GitAccess::Write);
+            assert_eq!(token.expose(), "glpat-test");
+        }
+        other => panic!("second grant is the git credential, got {other:?}"),
+    }
+    match &file.grants[2] {
         IssuedGrant::DaimyoApi {
             name,
             upstream,
@@ -304,7 +335,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
                 json!((run.deadline + Duration::minutes(5)).timestamp())
             );
         }
-        other => panic!("second grant is the daimyo api token, got {other:?}"),
+        other => panic!("third grant is the daimyo api token, got {other:?}"),
     }
 
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
@@ -318,11 +349,8 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         rows,
         vec![
             ("daimyo_api".into(), "daimyo_api".into(), None),
-            (
-                "models".into(),
-                "model".into(),
-                Some("hashed-key-id".into())
-            ),
+            ("models".into(), "model".into(), Some("hashed-key-id".into())),
+            ("plan-artifacts".into(), "git".into(), None),
         ]
     );
 }

@@ -9,7 +9,12 @@
 mod broker;
 mod error;
 mod model;
+mod secrets;
+mod sweep;
 
 pub use broker::{Broker, BrokerConfig};
 pub use error::{BrokerError, Result};
 pub use model::{LiteLlm, ModelKeyRequest, ModelKeys};
+pub use daimyo_types::grants::SecretString;
+pub use secrets::{OpenBaoKv, SecretStore, StaticSecrets};
+pub use sweep::{FinishRuns, SweepReport, DEFAULT_SWEEP_INTERVAL};

@@ -3,8 +3,11 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
 use daimyo_types::contract::ports;
+use daimyo_types::crd::GitAccess;
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use http::{HeaderMap, HeaderName};
 
 use crate::error::Error;
 
@@ -17,24 +20,54 @@ pub const GRANTS_FILE_ENV: &str = "DAIMYO_GRANTS_FILE";
 /// Loopback address every sidecar listener binds.
 pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-/// A credential the proxy injects as `Authorization: Bearer`.
+/// A credential a proxy injects after stripping what the client sent.
+///
+/// Carries the header name and the secret value; [`Credential::Debug`] prints
+/// `***` so the value never reaches logs.
 #[derive(Clone)]
 pub struct Credential {
-    /// The secret value; never log it.
-    token: SecretString,
+    name: HeaderName,
+    value: SecretString,
 }
 
 impl Credential {
-    /// Builds a bearer credential from a grant token.
+    /// Builds an `Authorization: Bearer` credential from a grant token.
     pub fn bearer(token: SecretString) -> Self {
-        Self { token }
+        Self::header(
+            "authorization",
+            SecretString::new(format!("Bearer {}", token.expose())),
+        )
+        .expect("authorization is a valid header name")
     }
 
-    /// The `Authorization` header value, `Bearer <token>`.
+    /// Builds an `Authorization: Basic` credential for `user` and `password` (§9.1).
+    pub fn basic(user: &str, password: &SecretString) -> Self {
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(format!("{user}:{}", password.expose()));
+        Self::header(
+            "authorization",
+            SecretString::new(format!("Basic {encoded}")),
+        )
+        .expect("authorization is a valid header name")
+    }
+
+    /// Builds a credential sent in the header an http grant declares (§9.1).
+    pub fn header(name: &str, value: SecretString) -> Result<Self, Error> {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| Error::HeaderName { name: name.to_owned() })?;
+        http::HeaderValue::try_from(value.expose())
+            .map_err(|_| Error::HeaderValue { name: name.to_string() })?;
+        Ok(Self { name, value })
+    }
+
+    /// Writes the credential into `headers`, replacing anything the client sent.
     ///
-    /// Callers must never log or persist the returned string.
-    pub fn authorization_value(&self) -> String {
-        format!("Bearer {}", self.token.expose())
+    /// Callers must never log or persist header values.
+    pub fn apply(&self, headers: &mut HeaderMap) {
+        headers.remove(&self.name);
+        if let Ok(value) = http::HeaderValue::try_from(self.value.expose()) {
+            headers.insert(self.name.clone(), value);
+        }
     }
 }
 
@@ -44,15 +77,90 @@ impl std::fmt::Debug for Credential {
     }
 }
 
+/// Which requests one grant forwards (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathRule {
+    /// Every path (the model and Daimyo API grants).
+    Any,
+    /// Only `/<repo>.git/{info/refs,git-upload-pack,git-receive-pack}`.
+    Git {
+        /// `<group>/<project>` repository the grant may reach.
+        repo: String,
+        /// Whether the grant may push.
+        access: GitAccess,
+    },
+    /// Only `/<grant-name>/<prefix>…`, forwarded with the `/<grant-name>` stripped.
+    Http {
+        /// Grant name the requests are namespaced under.
+        name: String,
+        /// Allowed path prefixes, percent-encoded.
+        prefixes: Vec<String>,
+    },
+}
+
+impl PathRule {
+    /// The upstream path and query for `path_and_query`, or `None` when the
+    /// rule rejects the request.
+    pub fn target(&self, path_and_query: &str) -> Option<String> {
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (path_and_query, None),
+        };
+        let target = match self {
+            PathRule::Any => path.to_owned(),
+            PathRule::Git { repo, access } => {
+                let prefix = format!("/{repo}.git");
+                let rest = path.strip_prefix(&prefix)?;
+                let service = rest.trim_start_matches('/');
+                if service != "info/refs"
+                    && service != "git-upload-pack"
+                    && service != "git-receive-pack"
+                {
+                    return None;
+                }
+                if matches!(access, GitAccess::Read)
+                    && (service == "git-receive-pack" || query == Some("service=git-receive-pack"))
+                {
+                    return None;
+                }
+                path.to_owned()
+            }
+            PathRule::Http { name, prefixes } => {
+                let rest = path.strip_prefix(&format!("/{name}"))?;
+                let rest = if rest.is_empty() { "/" } else { rest };
+                prefixes
+                    .iter()
+                    .any(|allowed| rest.starts_with(allowed.as_str()))
+                    .then(|| rest.to_owned())?
+            }
+        };
+        Some(match query {
+            Some(query) => format!("{target}?{query}"),
+            None => target,
+        })
+    }
+}
+
 /// One reverse proxy: a loopback port, its upstream, and the injected credential.
 #[derive(Clone, Debug)]
 pub struct ProxyRoute {
     /// Loopback address this route listens on.
     pub bind: SocketAddr,
-    /// Absolute `http` upstream base the route forwards to.
+    /// Absolute upstream base the route forwards to.
     pub upstream: http::Uri,
     /// Credential injected after the client's `Authorization` is stripped.
     pub credential: Credential,
+    /// Which request paths the route forwards.
+    pub rule: PathRule,
+}
+
+/// One loopback listener and the grants it serves.
+#[derive(Clone, Debug)]
+pub struct Listener {
+    /// Loopback address this listener binds.
+    pub bind: SocketAddr,
+    /// The grants served on this port; the first matching rule wins.
+    pub routes: Vec<ProxyRoute>,
 }
 
 /// The listeners a grants file implies: readiness plus one proxy per grant kind.
@@ -62,8 +170,12 @@ pub struct SidecarConfig {
     pub grants: GrantsFile,
     /// Model grant proxy, when the file contains one.
     pub model: Option<ProxyRoute>,
+    /// Git grant proxy, when the file contains one.
+    pub git: Option<ProxyRoute>,
     /// Daimyo API grant proxy, when the file contains one.
     pub daimyo_api: Option<ProxyRoute>,
+    /// Http grant proxy, when the file contains one.
+    pub http: Option<ProxyRoute>,
 }
 
 impl SidecarConfig {
@@ -82,7 +194,9 @@ impl SidecarConfig {
     /// Builds the listener plan from an already-parsed grants file.
     pub fn from_grants(grants: GrantsFile) -> Result<Self, Error> {
         let mut model = None;
+        let mut git = None;
         let mut daimyo_api = None;
+        let mut http = None;
         for grant in &grants.grants {
             match grant {
                 IssuedGrant::Model {
@@ -90,21 +204,71 @@ impl SidecarConfig {
                     upstream,
                     token,
                 } => {
-                    model = Some(route(ports::MODEL, name, upstream, token)?);
+                    model = Some(route(
+                        ports::MODEL,
+                        name,
+                        upstream,
+                        Credential::bearer(token.clone()),
+                        PathRule::Any,
+                    )?);
                 }
                 IssuedGrant::DaimyoApi {
                     name,
                     upstream,
                     token,
                 } => {
-                    daimyo_api = Some(route(ports::API, name, upstream, token)?);
+                    daimyo_api = Some(route(
+                        ports::API,
+                        name,
+                        upstream,
+                        Credential::bearer(token.clone()),
+                        PathRule::Any,
+                    )?);
+                }
+                IssuedGrant::Git {
+                    name,
+                    upstream,
+                    repo,
+                    access,
+                    token,
+                } => {
+                    git = Some(route(
+                        ports::GIT,
+                        name,
+                        upstream,
+                        Credential::basic("oauth2", token),
+                        PathRule::Git {
+                            repo: repo.clone(),
+                            access: *access,
+                        },
+                    )?);
+                }
+                IssuedGrant::Http {
+                    name,
+                    upstream,
+                    path_prefixes,
+                    header,
+                    token,
+                } => {
+                    http = Some(route(
+                        ports::HTTP,
+                        name,
+                        upstream,
+                        Credential::header(header, token.clone())?,
+                        PathRule::Http {
+                            name: name.clone(),
+                            prefixes: path_prefixes.clone(),
+                        },
+                    )?);
                 }
             }
         }
         Ok(Self {
             grants,
             model,
+            git,
             daimyo_api,
+            http,
         })
     }
 
@@ -113,7 +277,19 @@ impl SidecarConfig {
         self.model
             .as_ref()
             .into_iter()
+            .chain(self.git.as_ref())
             .chain(self.daimyo_api.as_ref())
+            .chain(self.http.as_ref())
+    }
+
+    /// The loopback listeners this configuration serves, one per grant kind.
+    pub fn listeners(&self) -> Vec<Listener> {
+        self.routes()
+            .map(|route| Listener {
+                bind: route.bind,
+                routes: vec![route.clone()],
+            })
+            .collect()
     }
 }
 
@@ -127,14 +303,17 @@ fn grants_path(explicit: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Builds one loopback route, rejecting a non-absolute or non-`http` upstream.
+/// Builds one loopback route, rejecting a non-absolute or non-`http(s)` upstream.
 fn route(
     port: u16,
     name: &str,
     upstream: &url::Url,
-    token: &SecretString,
+    credential: Credential,
+    rule: PathRule,
 ) -> Result<ProxyRoute, Error> {
-    if upstream.scheme() != "http" || upstream.host_str().is_none() {
+    if (upstream.scheme() != "http" && upstream.scheme() != "https")
+        || upstream.host_str().is_none()
+    {
         return Err(Error::Upstream {
             name: name.to_owned(),
             upstream: upstream.to_string(),
@@ -148,7 +327,8 @@ fn route(
     Ok(ProxyRoute {
         bind: SocketAddr::new(LOOPBACK, port),
         upstream,
-        credential: Credential::bearer(token.clone()),
+        credential,
+        rule,
     })
 }
 
@@ -186,7 +366,10 @@ mod tests {
         assert_eq!(route.bind, SocketAddr::from(([127, 0, 0, 1], ports::MODEL)));
         assert_eq!(route.upstream, "http://litellm.internal:4000/v1");
         assert!(config.daimyo_api.is_none());
-        assert_eq!(route.credential.authorization_value(), "Bearer sekrit");
+        assert_eq!(route.rule, PathRule::Any);
+        let mut headers = http::HeaderMap::new();
+        route.credential.apply(&mut headers);
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer sekrit");
     }
 
     #[test]
@@ -211,10 +394,161 @@ mod tests {
     }
 
     #[test]
-    fn https_upstream_is_rejected() {
-        let error = SidecarConfig::from_grants(grant_file("model", "https://litellm.internal"))
+    fn https_upstream_is_accepted() {
+        let config =
+            SidecarConfig::from_grants(grant_file("model", "https://litellm.internal/v1"))
+                .unwrap();
+        assert_eq!(
+            config.model.as_ref().unwrap().upstream,
+            "https://litellm.internal/v1"
+        );
+    }
+
+    #[test]
+    fn non_http_scheme_upstream_is_rejected() {
+        let error = SidecarConfig::from_grants(grant_file("model", "ftp://litellm.internal"))
             .unwrap_err();
         assert!(matches!(error, Error::Upstream { .. }));
+    }
+
+    #[test]
+    fn git_rule_forwards_only_the_three_git_services() {
+        let rule = PathRule::Git {
+            repo: "seven30/plan-artifacts".into(),
+            access: GitAccess::Write,
+        };
+        assert_eq!(
+            rule.target("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack"),
+            Some("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack".into())
+        );
+        assert_eq!(
+            rule.target("/seven30/plan-artifacts.git/git-upload-pack"),
+            Some("/seven30/plan-artifacts.git/git-upload-pack".into())
+        );
+        assert_eq!(
+            rule.target("/seven30/plan-artifacts.git/git-receive-pack"),
+            Some("/seven30/plan-artifacts.git/git-receive-pack".into())
+        );
+        assert_eq!(rule.target("/seven30/plan-artifacts.git/HEAD"), None);
+        assert_eq!(rule.target("/seven30/other.git/info/refs"), None);
+        assert_eq!(rule.target("/seven30/plan-artifacts.git/../evil"), None);
+    }
+
+    #[test]
+    fn git_read_access_rejects_receive_pack() {
+        let rule = PathRule::Git {
+            repo: "seven30/plan-artifacts".into(),
+            access: GitAccess::Read,
+        };
+        assert_eq!(
+            rule.target("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack"),
+            Some("/seven30/plan-artifacts.git/info/refs?service=git-upload-pack".into())
+        );
+        assert_eq!(rule.target("/seven30/plan-artifacts.git/git-receive-pack"), None);
+        assert_eq!(
+            rule.target("/seven30/plan-artifacts.git/info/refs?service=git-receive-pack"),
+            None
+        );
+    }
+
+    #[test]
+    fn http_rule_strips_the_grant_name_and_matches_prefixes() {
+        let rule = PathRule::Http {
+            name: "gitlab-issues".into(),
+            prefixes: vec!["/projects/seven30%2Fbrink/issues".into()],
+        };
+        assert_eq!(
+            rule.target("/gitlab-issues/projects/seven30%2Fbrink/issues?state=opened"),
+            Some("/projects/seven30%2Fbrink/issues?state=opened".into())
+        );
+        assert_eq!(
+            rule.target("/gitlab-issues/projects/seven30%2Fbrink/issues/1/notes"),
+            Some("/projects/seven30%2Fbrink/issues/1/notes".into())
+        );
+        assert_eq!(
+            rule.target("/gitlab-issues/projects/seven30%2Fbrink/merge_requests"),
+            None
+        );
+        assert_eq!(rule.target("/other/projects/seven30%2Fbrink/issues"), None);
+        assert_eq!(rule.target("/projects/seven30%2Fbrink/issues"), None);
+    }
+
+    #[test]
+    fn git_grant_injects_basic_oauth2_and_keeps_the_token_out_of_debug() {
+        let listed = serde_json::json!([{
+            "kind": "git",
+            "name": "plan-artifacts",
+            "upstream": "https://gitlab.home.shdr.ch",
+            "repo": "seven30/plan-artifacts",
+            "access": "write",
+            "token": "glpat-secret"
+        }]);
+        let file: GrantsFile = serde_json::from_value(serde_json::json!({
+            "run": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grants": listed,
+        }))
+        .unwrap();
+        let config = SidecarConfig::from_grants(file).unwrap();
+        let route = config.git.as_ref().unwrap();
+        assert_eq!(route.bind.port(), ports::GIT);
+        let mut headers = http::HeaderMap::new();
+        route.credential.apply(&mut headers);
+        // base64("oauth2:glpat-secret")
+        assert_eq!(
+            headers.get("authorization").unwrap(),
+            "Basic b2F1dGgyOmdscGF0LXNlY3JldA=="
+        );
+        let debug = format!("{:?}", route.credential);
+        assert!(!debug.contains("glpat-secret"), "{debug}");
+    }
+
+    #[test]
+    fn http_grant_injects_its_declared_header() {
+        let listed = serde_json::json!([{
+            "kind": "http",
+            "name": "gitlab-issues",
+            "upstream": "https://gitlab.home.shdr.ch/api/v4",
+            "path_prefixes": ["/projects/seven30%2Fbrink/issues"],
+            "header": "PRIVATE-TOKEN",
+            "token": "issues-token"
+        }]);
+        let file: GrantsFile = serde_json::from_value(serde_json::json!({
+            "run": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grants": listed,
+        }))
+        .unwrap();
+        let config = SidecarConfig::from_grants(file).unwrap();
+        let route = config.http.as_ref().unwrap();
+        assert_eq!(route.bind.port(), ports::HTTP);
+        assert_eq!(
+            route.rule,
+            PathRule::Http {
+                name: "gitlab-issues".into(),
+                prefixes: vec!["/projects/seven30%2Fbrink/issues".into()]
+            }
+        );
+        let mut headers = http::HeaderMap::new();
+        route.credential.apply(&mut headers);
+        assert_eq!(headers.get("private-token").unwrap(), "issues-token");
+    }
+
+    #[test]
+    fn a_bad_header_name_fails_startup() {
+        let listed = serde_json::json!([{
+            "kind": "http",
+            "name": "gitlab-issues",
+            "upstream": "https://gitlab.home.shdr.ch/api/v4",
+            "path_prefixes": ["/projects"],
+            "header": "not a header",
+            "token": "issues-token"
+        }]);
+        let file: GrantsFile = serde_json::from_value(serde_json::json!({
+            "run": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grants": listed,
+        }))
+        .unwrap();
+        let error = SidecarConfig::from_grants(file).unwrap_err();
+        assert!(matches!(error, Error::HeaderName { .. }));
     }
 
     #[test]

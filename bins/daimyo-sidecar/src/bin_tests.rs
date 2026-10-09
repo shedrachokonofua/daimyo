@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::{SidecarConfig, ensure_loopback};
+use crate::test_support::SERVER;
 use crate::error::Error;
 use crate::server;
 use bytes::Bytes;
@@ -117,7 +118,14 @@ async fn handle(
 }
 
 /// Starts a sidecar for `grants` and waits until `/readyz` answers 200.
-async fn start(grants: GrantsFile) -> (CancellationToken, ServerHandle) {
+async fn start(
+    grants: GrantsFile,
+) -> (
+    CancellationToken,
+    ServerHandle,
+    tokio::sync::MutexGuard<'static, ()>,
+) {
+    let server = SERVER.lock().await;
     let config = SidecarConfig::from_grants(grants).unwrap();
     let shutdown = CancellationToken::new();
     let handle = spawn_server(config, shutdown.clone());
@@ -126,7 +134,7 @@ async fn start(grants: GrantsFile) -> (CancellationToken, ServerHandle) {
         if let Ok(response) = client().get(ready.parse::<http::Uri>().unwrap()).await
             && response.status() == StatusCode::OK
         {
-            return (shutdown, handle);
+            return (shutdown, handle, server);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -185,7 +193,7 @@ fn model_grants(upstream: &str) -> GrantsFile {
 async fn proxied_request_carries_the_grant_and_drops_the_client_header() {
     let upstream = Arc::new(Upstream::plain(b"pong"));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
-    let (shutdown, handle) = start(model_grants(&base)).await;
+    let (shutdown, handle, _server) = start(model_grants(&base)).await;
 
     let request = Request::builder()
         .method(http::Method::POST)
@@ -222,7 +230,7 @@ async fn sse_frames_are_forwarded_individually() {
     let frames: [&[u8]; 3] = [b"data: one\n\n", b"data: two\n\n", b"data: three\n\n"];
     let upstream = Arc::new(Upstream::sse(&frames));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
-    let (shutdown, handle) = start(model_grants(&base)).await;
+    let (shutdown, handle, _server) = start(model_grants(&base)).await;
 
     let request = Request::builder()
         .uri(format!(
@@ -260,7 +268,7 @@ async fn request_logs_contain_no_token() {
 
     let upstream = Arc::new(Upstream::plain(b"ok"));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
-    let (shutdown, handle) = start(model_grants(&base)).await;
+    let (shutdown, handle, _server) = start(model_grants(&base)).await;
 
     let request = Request::builder()
         .uri(format!("http://127.0.0.1:{}/v1/models", ports::MODEL))
@@ -330,8 +338,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
     }
 }
 
-#[test]
-fn non_loopback_address_is_refused_before_any_bind() {
+#[tokio::test]
+async fn non_loopback_address_is_refused_before_any_bind() {
+    let _server = SERVER.lock().await;
     let addr = "0.0.0.0:15001".parse().unwrap();
     assert!(matches!(
         ensure_loopback(addr),
@@ -341,8 +350,9 @@ fn non_loopback_address_is_refused_before_any_bind() {
     assert!(StdListener::bind(addr).is_ok());
 }
 
-#[test]
-fn readiness_stays_down_until_every_listener_binds() {
+#[tokio::test]
+async fn readiness_stays_down_until_every_listener_binds() {
+    let _server = SERVER.lock().await;
     // Hold the model port so the sidecar cannot finish binding.
     let _held = StdListener::bind(("127.0.0.1", ports::MODEL)).unwrap();
     let config = SidecarConfig::from_grants(model_grants("http://127.0.0.1:9")).unwrap();
@@ -382,7 +392,7 @@ fn connect_when_listening(port: u16) -> BufReader<std::net::TcpStream> {
 async fn shutdown_releases_the_ports() {
     let upstream = Arc::new(Upstream::plain(b"ok"));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
-    let (shutdown, handle) = start(model_grants(&base)).await;
+    let (shutdown, handle, _server) = start(model_grants(&base)).await;
 
     shutdown.cancel();
     handle.join().unwrap();

@@ -923,16 +923,19 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "daimyo-authz",
+ "daimyo-broker",
  "daimyo-config",
  "daimyo-engine",
  "daimyo-events",
  "daimyo-identity",
+ "daimyo-launcher",
  "daimyo-store",
  "daimyo-types",
  "futures",
  "http-body-util",
  "insta",
  "p256",
+ "rand 0.10.3",
  "reqwest",
  "rmcp",
  "serde",
@@ -1010,6 +1013,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "daimyo-authz",
+ "daimyo-expr",
  "daimyo-store",
  "daimyo-types",
  "futures",
@@ -1022,6 +1027,7 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.11.0",
  "sqlx",
  "thiserror 2.0.21",
@@ -1064,6 +1070,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "ulid 3.0.0",
  "url",
 ]
@@ -1179,6 +1186,7 @@ name = "daimyo-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "chrono",
  "clap",
  "daimyo-a2a",
@@ -1196,13 +1204,17 @@ dependencies = [
  "daimyo-store",
  "daimyo-types",
  "daimyo-workflow",
+ "k8s-openapi",
+ "kube",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1217,6 +1229,7 @@ dependencies = [
 name = "daimyo-sidecar"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.23.1",
  "bytes",
  "daimyo-types",
@@ -1224,7 +1237,6 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
- "hyper-rustls",
  "hyper-util",
  "serde",
  "serde_json",
@@ -2246,7 +2258,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -4082,6 +4093,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

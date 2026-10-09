@@ -6,7 +6,8 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,7 +22,8 @@ use tokio::sync::watch;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ProxyRoute, SidecarConfig, ensure_loopback, readiness_addr};
+
+use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
 use crate::error::Error;
 use crate::proxy::{self, ProxyBody, ProxyClient};
 
@@ -40,9 +42,9 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     // during startup sees 503 rather than a refused connection, and a later
     // bind failure never reports ready.
     let readiness = bind(readiness_addr()).await?;
-    let ready = Rc::new(std::cell::Cell::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
     let local = LocalSet::new();
-    let readiness_flag = Rc::clone(&ready);
+    let readiness_flag = Arc::clone(&ready);
     let drain = drain_rx.clone();
     let readiness_shutdown = shutdown.clone();
     let (serving_tx, serving) = watch::channel(false);
@@ -54,11 +56,11 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             readiness_shutdown,
             Some(serving_tx),
             move |stream| {
-                let ready = Rc::clone(&readiness_flag);
+                let ready = Arc::clone(&readiness_flag);
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
-                        service_fn(move |request| readiness_response(Rc::clone(&ready), request)),
+                        service_fn(move |request| readiness_response(Arc::clone(&ready), request)),
                     )
                     .into_owned()
             },
@@ -84,13 +86,13 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     }
     // Binding runs alongside the local set: a bind that blocks or fails must
     // not freeze the readiness listener that is already serving.
-    let routes: Vec<_> = config.routes().cloned().collect();
+    let planned: Vec<Listener> = config.listeners();
     let bind_all = async {
-        let mut listeners = Vec::with_capacity(routes.len());
-        for route in &routes {
-            listeners.push(bind(route.bind).await?);
+        let mut bound = Vec::with_capacity(planned.len());
+        for listener in &planned {
+            bound.push((listener.clone(), bind(listener.bind).await?));
         }
-        Ok::<_, Error>(listeners)
+        Ok::<_, Error>(bound)
     };
     let bound = tokio::select! {
         biased;
@@ -99,8 +101,8 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     };
     // A bind failure must not drop the readiness listener: it keeps answering
     // 503 until shutdown, which is the only signal that startup did not finish.
-    let listeners = match bound {
-        Ok(listeners) => listeners,
+    let bound = match bound {
+        Ok(bound) => bound,
         Err(error) => {
             tracing::error!(%error, "bind failed; readiness stays not-ready until shutdown");
             tokio::select! {
@@ -110,22 +112,23 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             return Err(error);
         }
     };
-    ready.set(true);
+    ready.store(true, Ordering::Release);
 
-    for (route, listener) in routes.into_iter().zip(listeners) {
+    for (listener, socket) in bound {
         let client = client.clone();
         let drain = drain_rx.clone();
         let shutdown = shutdown.clone();
+        let listener = Arc::new(listener);
         local.spawn_local(async move {
             let builder = Builder::new(TokioExecutor::new());
-            accept(listener, drain, shutdown, None, move |stream| {
-                let route = route.clone();
+            accept(socket, drain, shutdown, None, move |stream| {
+                let listener = listener.clone();
                 let client = client.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |request| {
-                            proxy_request(route.clone(), client.clone(), request)
+                            proxy_request(listener.clone(), client.clone(), request)
                         }),
                     )
                     .into_owned()
@@ -140,7 +143,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         _ = drained.as_mut() => return Ok(()),
     }
     tracing::info!("shutdown requested; draining connections");
-    ready.set(false);
+    ready.store(false, Ordering::Release);
     let _ = drain_tx.send(true);
     tokio::select! {
         _ = drained.as_mut() => tracing::info!("connections drained"),
@@ -169,9 +172,10 @@ async fn accept<S, Svc, B>(
 ) where
     S: Fn(tokio::net::TcpStream) -> Connection<Svc> + 'static,
     Svc: hyper::service::Service<Request<Incoming>, Response = Response<B>> + 'static,
-    Svc::Future: 'static,
+    Svc::Future: Send + 'static,
     Svc::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    B: hyper::body::Body + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut inflight = Vec::new();
@@ -220,9 +224,10 @@ async fn drive<Svc, B>(
     peer: SocketAddr,
 ) where
     Svc: hyper::service::Service<Request<Incoming>, Response = Response<B>> + 'static,
-    Svc::Future: 'static,
+    Svc::Future: Send + 'static,
     Svc::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    B: hyper::body::Body + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut connection = std::pin::pin!(connection);
@@ -240,22 +245,22 @@ async fn drive<Svc, B>(
         }
     }
 }
-/// Forwards one request through the route's upstream.
+/// Forwards one request through the listener's first matching route.
 async fn proxy_request(
-    route: ProxyRoute,
+    listener: Arc<Listener>,
     client: ProxyClient,
     request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    Ok(proxy::forward(&route, &client, request).await)
+    Ok(proxy::dispatch(&listener, &client, request).await)
 }
 
 /// Answers one readiness probe: 200 on `/readyz` once bound, 503 before, 404 otherwise.
 async fn readiness_response(
-    ready: Rc<std::cell::Cell<bool>>,
+    ready: Arc<AtomicBool>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let response = if request.uri().path() == "/readyz" {
-        if ready.get() {
+        if ready.load(Ordering::Acquire) {
             Response::new(Full::new(Bytes::from_static(b"ok")))
         } else {
             text(StatusCode::SERVICE_UNAVAILABLE, "not ready")

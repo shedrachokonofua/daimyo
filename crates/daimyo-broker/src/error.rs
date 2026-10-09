@@ -24,6 +24,17 @@ pub enum BrokerError {
         /// The grant's name.
         name: String,
     },
+
+    /// A secret the grant needs could not be read.
+    #[error("reading secret {path} key {key}: {reason}")]
+    Secret {
+        /// The secret path.
+        path: String,
+        /// The key inside the secret.
+        key: String,
+        /// Why the read failed; never a secret value.
+        reason: String,
+    },
 }
 
 /// The broker's result alias.

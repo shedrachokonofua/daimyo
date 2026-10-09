@@ -21,6 +21,10 @@ async-trait.workspace = true
 thiserror.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
 wiremock.workspace = true

@@ -22,6 +22,13 @@ use error::Error;
 #[path = "bin_tests.rs"]
 mod bin_tests;
 
+#[cfg(test)]
+#[path = "git_tests.rs"]
+mod git_tests;
+
+#[cfg(test)]
+mod test_support;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {

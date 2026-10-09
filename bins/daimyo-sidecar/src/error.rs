@@ -29,6 +29,18 @@ pub enum Error {
         /// The rejected upstream URL.
         upstream: String,
     },
+    /// A grant declares a header name HTTP does not allow.
+    #[error("grant header {name} is not a valid header name")]
+    HeaderName {
+        /// The rejected header name.
+        name: String,
+    },
+    /// A grant's credential is not a valid header value.
+    #[error("grant header {name} value is not a valid header value")]
+    HeaderValue {
+        /// The header the credential would have been sent in.
+        name: String,
+    },
     /// A listener address is not a loopback address.
     #[error("refusing to bind {addr}: sidecar listeners are loopback-only")]
     NonLoopback {
