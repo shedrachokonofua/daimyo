@@ -17,6 +17,7 @@ stages:
   - check
   - test
   - images
+  - publish
   - verify
 
 variables:
@@ -76,6 +77,24 @@ default:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
+
+# Image inputs. Each image job rebuilds only when its own inputs change on
+# main (always on tags); `tag-unchanged` gives the rest this commit's SHA tag,
+# so every main commit still resolves a complete image set by SHA.
+.rust-image-rules:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        paths:
+          - Cargo.toml
+          - Cargo.lock
+          - rust-toolchain.toml
+          - .sqlx/**/*
+          - crates/**/*
+          - bins/**/*
+          - Dockerfile
+          - .dockerignore
 
 # Job pods discard their local layer store at exit. Registry-backed caches
 # retain stable layers across pods/nodes; the 24h TTL refreshes apt metadata
@@ -247,6 +266,9 @@ conformance:echo-agent:
     - job: build:ci
       optional: true
     - job: build:echo-agent
+      optional: true
+    - job: tag-unchanged
+      optional: true
   services:
     - name: $CI_REGISTRY_IMAGE/echo-agent:$CI_COMMIT_SHA
       alias: echo-agent
@@ -281,7 +303,7 @@ ts-test:
     - bunx tsc --noEmit
 
 build:daimyo-server:
-  extends: .buildah-image
+  extends: [.buildah-image, .rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-server
     DOCKERFILE: Dockerfile
@@ -289,7 +311,7 @@ build:daimyo-server:
     BUILD_ARGS: --target server
 
 build:daimyo-sidecar:
-  extends: .buildah-image
+  extends: [.buildah-image, .rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-sidecar
     DOCKERFILE: Dockerfile
@@ -297,40 +319,68 @@ build:daimyo-sidecar:
     BUILD_ARGS: --target sidecar
 
 build:daimyoctl:
-  extends: .buildah-image
+  extends: [.buildah-image, .rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
     DOCKERFILE: Dockerfile
     CONTEXT: .
     BUILD_ARGS: --target ctl
 
-build:echo-agent:
+# Python example agents: the SDK plus the example's own directory.
+.python-agent:
   extends: .buildah-image
   variables:
-    IMAGE: $CI_REGISTRY_IMAGE/echo-agent
-    DOCKERFILE: examples/echo-agent/Dockerfile
+    DOCKERFILE: examples/$AGENT/Dockerfile
+    IMAGE: $CI_REGISTRY_IMAGE/$AGENT
     CONTEXT: .
+
+build:echo-agent:
+  extends: .python-agent
+  variables: { AGENT: echo-agent }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/echo-agent/**/*] }
 
 build:fake-siege:
-  extends: .buildah-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/fake-siege
-    DOCKERFILE: examples/fake-siege/Dockerfile
-    CONTEXT: .
+  extends: .python-agent
+  variables: { AGENT: fake-siege }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/fake-siege/**/*] }
 
 build:dataset-reader:
-  extends: .buildah-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/dataset-reader
-    DOCKERFILE: examples/dataset-reader/Dockerfile
-    CONTEXT: .
+  extends: .python-agent
+  variables: { AGENT: dataset-reader }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/dataset-reader/**/*] }
 
 build:score-evaluator:
-  extends: .buildah-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/score-evaluator
-    DOCKERFILE: examples/score-evaluator/Dockerfile
-    CONTEXT: .
+  extends: .python-agent
+  variables: { AGENT: score-evaluator }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/score-evaluator/**/*] }
+
+build:browser-probe:
+  extends: .python-agent
+  variables: { AGENT: browser-probe }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/browser-probe/**/*] }
+
+build:caller:
+  extends: .python-agent
+  variables: { AGENT: caller }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/caller/**/*] }
 
 build:echo-agent-ts:
   extends: .buildah-image
@@ -338,32 +388,28 @@ build:echo-agent-ts:
     IMAGE: $CI_REGISTRY_IMAGE/echo-agent-ts
     DOCKERFILE: examples/echo-agent-ts/Dockerfile
     CONTEXT: .
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/typescript/**/*, examples/echo-agent-ts/**/*] }
 
-build:browser-probe:
-  extends: .buildah-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/browser-probe
-    DOCKERFILE: examples/browser-probe/Dockerfile
-    CONTEXT: .
-
-build:caller:
-  extends: .buildah-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/caller
-    DOCKERFILE: examples/caller/Dockerfile
-    CONTEXT: .
+# Shell and browser always rebuild together: the browser builds FROM the
+# shell image this same pipeline pushes.
+.sandbox-image-rules:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
 
 build:sandbox-shell:
-  extends: .buildah-image
+  extends: [.buildah-image, .sandbox-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/sandbox-shell
     DOCKERFILE: deploy/images/shell/Dockerfile
     CONTEXT: deploy/images/shell
 
-# The browser image builds FROM the shell image this same pipeline just
-# pushed, so the pair always rolls forward together.
 build:sandbox-browser:
-  extends: .buildah-image
+  extends: [.buildah-image, .sandbox-image-rules]
   needs:
     - build:sandbox-shell
   variables:
@@ -371,3 +417,29 @@ build:sandbox-browser:
     DOCKERFILE: deploy/images/browser/Dockerfile
     CONTEXT: deploy/images/browser
     BUILD_ARGS: --build-arg SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA
+
+# Every image not rebuilt in this pipeline gets this commit's SHA tag,
+# pointing at its current :main (registry-side, no pull/push of layers).
+# Runs only when every image build in the pipeline succeeded.
+tag-unchanged:
+  stage: publish
+  image:
+    name: gcr.io/go-containerregistry/crane:debug
+    entrypoint: [""]
+  interruptible: false
+  cache: []
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - |
+      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller echo-agent-ts sandbox-shell sandbox-browser; do
+        ref="$CI_REGISTRY_IMAGE/$n"
+        if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
+          echo "$n: built in this pipeline"
+        elif crane digest "$ref:main" >/dev/null 2>&1; then
+          crane tag "$ref:main" "$CI_COMMIT_SHA" && echo "$n: tagged :main as $CI_COMMIT_SHA"
+        else
+          echo "$n: no :main yet, skipped"
+        fi
+      done
