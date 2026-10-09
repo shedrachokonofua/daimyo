@@ -5,24 +5,28 @@
 //! [`CompiledRevision`] or the conditions that keep it from becoming `Ready`
 //! (§6.2). [`reconcile_agent`] is the same decision against the store, so the
 //! controller loop is testable without a cluster; [`Controller`] is only the
-//! kube watch plumbing around it.
+//! kube watch plumbing around it. Declarative harness agents (§6.3) compile
+//! onto the server's [`HarnessImages`] with their rendered harness config as
+//! the revision's bundle.
 #![warn(missing_docs)]
 
 mod cel;
 mod compile;
 mod controller;
 mod forms;
+mod harness;
 mod resolve;
 pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,
-    SchemaResolver, compile_revision, content_hash, reason,
+    SchemaResolveError, SchemaResolver, compile_revision, content_hash, reason,
 };
 pub use controller::{
     Controller, ControllerConfig, ControllerError, ReconcileOutcome, image_digest,
     recheck_all_attestations, recheck_attestations, reconcile_agent,
 };
 pub use forms::resolve_workflow_forms;
+pub use harness::{BUNDLE_FILES_KEY, HarnessImages};
 pub use resolve::{ResolveError, resolve_endpoint};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

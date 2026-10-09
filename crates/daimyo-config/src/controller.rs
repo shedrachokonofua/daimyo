@@ -25,6 +25,7 @@ use daimyo_types::crd::{
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
 use crate::compile::{self, KubeConfigMapSchemas, SchemaResolver, compile_revision};
+use crate::harness::HarnessImages;
 
 /// What [`reconcile_agent`] did with one agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,25 +44,30 @@ pub enum ReconcileOutcome {
     },
 }
 
-/// The controller's gating behavior (M5, F3).
+/// The controller's gating behavior (M5, F3) and built-in harness images (§6.3).
 #[derive(Clone, Debug)]
 pub struct ControllerConfig {
     /// When true (the default), a revision is `Ready` only if a passing
     /// attestation exists for its image digest and contract; otherwise it
-    /// carries `Ready=False` with reason `AttestationMissing`.
+    /// carries `Ready=False` with reason `AttestationMissing`. Harness
+    /// revisions run the server's own harness images and are not gated.
     pub require_attestations: bool,
     /// How often the controller re-evaluates revisions against newly arrived
     /// attestations, so revisions compiled before their attestation landed
     /// still become `Ready` without a spec change.
     pub attestation_recheck_interval: std::time::Duration,
+    /// The harness image per kind, pinned to a digest, that harness agents
+    /// compile onto (§6.3).
+    pub harness_images: HarnessImages,
 }
 
 impl Default for ControllerConfig {
-    /// Attestations required; recheck every five minutes.
+    /// Attestations required; recheck every five minutes; no harness images.
     fn default() -> Self {
         Self {
             require_attestations: true,
             attestation_recheck_interval: std::time::Duration::from_secs(300),
+            harness_images: HarnessImages::new(),
         }
     }
 }
@@ -115,12 +121,13 @@ pub async fn reconcile_agent(
     )
     .await?;
 
-    if let Some(bundle) = bundle {
-        mirror_versions(&mut tx, org.as_str(), &agent.config.bundle, bundle).await?;
+    if let (Some(bundle), Some(config_ref)) = (bundle, &agent.config) {
+        mirror_versions(&mut tx, org.as_str(), &config_ref.bundle, bundle).await?;
     }
     let contents = bundle_contents(&mut tx, org.as_str(), agent, bundle).await?;
 
-    let compiled = compile_revision(agent, contents.as_ref(), schemas).await;
+    let compiled =
+        compile_revision(agent, contents.as_ref(), schemas, &config.harness_images).await;
     let cel_failures = crate::cel::validate_agent_cel(agent);
     let compiled = match compiled {
         Ok(revision) if cel_failures.is_empty() => Ok(revision),
@@ -136,20 +143,22 @@ pub async fn reconcile_agent(
             // the revision out of `Ready` until a passing attestation for its
             // image digest and contract arrives. The stored document is the
             // full compiled revision, so a later attestation flips the row
-            // ready without recompiling.
+            // ready without recompiling. A harness revision runs the
+            // server's own harness image (§6.3), which no org attests.
             let digest = image_digest(&revision.image);
-            let attested = match digest.as_deref() {
-                Some(digest) => {
-                    daimyo_store::attestations::has_passing(
-                        &mut tx,
-                        org.as_str(),
-                        digest,
-                        &revision.contract,
-                    )
-                    .await?
-                }
-                None => false,
-            };
+            let attested = revision.harness.is_some()
+                || match digest.as_deref() {
+                    Some(digest) => {
+                        daimyo_store::attestations::has_passing(
+                            &mut tx,
+                            org.as_str(),
+                            digest,
+                            &revision.contract,
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
             if config.require_attestations && !attested {
                 (
                     false,
@@ -195,7 +204,7 @@ pub async fn reconcile_agent(
             }
         }
         Err(failed) => {
-            let bare = serde_json::json!({
+            let mut bare = serde_json::json!({
                 "image": agent.image,
                 "contract": agent.contract,
                 "operations": agent.operations,
@@ -203,6 +212,9 @@ pub async fn reconcile_agent(
                 "contents": contents,
                 "reasons": failed.iter().map(|condition| &condition.reason).collect::<Vec<_>>(),
             });
+            if let Some(harness) = &agent.harness {
+                bare["harness"] = serde_json::to_value(harness).expect("harness spec is JSON");
+            }
             let hash = compile::content_hash(&bare);
             let mut document = bare;
             if let Value::Object(map) = &mut document {
@@ -323,13 +335,15 @@ pub async fn recheck_attestations(
         let Some(digest) = image_digest(&compiled.image) else {
             continue;
         };
-        let attested = daimyo_store::attestations::has_passing(
-            &mut tx,
-            org.as_str(),
-            &digest,
-            &compiled.contract,
-        )
-        .await?;
+        // Harness revisions are never gated (§6.3): the server pins its own image.
+        let attested = compiled.harness.is_some()
+            || daimyo_store::attestations::has_passing(
+                &mut tx,
+                org.as_str(),
+                &digest,
+                &compiled.contract,
+            )
+            .await?;
         let ready = !require || attested;
         if ready == row.ready {
             continue;
@@ -440,18 +454,22 @@ async fn mirror_versions(
     Ok(())
 }
 
-/// The contents of the version the agent pins, from the passed bundle or the store.
+/// The contents of the version the agent pins, from the passed bundle or the
+/// store; `None` when it does not exist or the agent pins no bundle.
 async fn bundle_contents(
     conn: &mut PgConnection,
     org: &str,
     agent: &AgentSpec,
     bundle: Option<&ConfigBundleSpec>,
 ) -> Result<Option<Value>, daimyo_store::StoreError> {
+    let Some(config_ref) = &agent.config else {
+        return Ok(None);
+    };
     if let Some(contents) = bundle.and_then(|bundle| {
         bundle
             .versions
             .iter()
-            .find(|version| version.version == agent.config.version)
+            .find(|version| version.version == config_ref.version)
             .map(|version| version.contents.clone())
     }) {
         return Ok(Some(contents.into()));
@@ -459,8 +477,8 @@ async fn bundle_contents(
     Ok(daimyo_store::config_bundles::get(
         conn,
         org,
-        &agent.config.bundle,
-        i32::try_from(agent.config.version).unwrap_or(i32::MAX),
+        &config_ref.bundle,
+        i32::try_from(config_ref.version).unwrap_or(i32::MAX),
     )
     .await?
     .map(|row| row.contents))
@@ -908,7 +926,11 @@ pub async fn apply_bundle(
                 continue;
             }
         };
-        if spec.config.bundle != name {
+        if spec
+            .config
+            .as_ref()
+            .is_none_or(|config_ref| config_ref.bundle != name)
+        {
             continue;
         }
         let Ok(agent_name) = AgentName::new(&row.name) else {

@@ -10,9 +10,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use daimyo_types::crd::{
-    AgentSpec, Condition, ConfigRef, Duration, GrantSpec, OperationSpec, Resources, SchemaRef,
+    AgentSpec, Condition, ConfigRef, Duration, GrantSpec, HarnessKind, OperationSpec, Resources,
+    SchemaRef,
 };
 use daimyo_types::ids::OperationName;
+
+use crate::harness::{self, HarnessImages};
 
 /// Machine-readable reasons a revision is not `Ready` (§6.2).
 pub mod reason {
@@ -28,6 +31,22 @@ pub mod reason {
     pub const SCHEMA_REF_MISSING: &str = "SchemaRefMissing";
     /// No passing attestation exists for the revision's image digest and contract.
     pub const ATTESTATION_MISSING: &str = "AttestationMissing";
+    /// An image agent's operation declares no input or output schema.
+    pub const SCHEMA_MISSING: &str = "SchemaMissing";
+    /// The agent sets both `image` and `harness` (§6.3).
+    pub const HARNESS_AND_IMAGE: &str = "HarnessAndImage";
+    /// The agent sets neither `image` nor `harness`.
+    pub const IMAGE_MISSING: &str = "ImageMissing";
+    /// The server has no image configured for the harness kind (§6.3).
+    pub const HARNESS_IMAGE_MISSING: &str = "HarnessImageMissing";
+    /// The harness model alias is in no model grant (§6.3).
+    pub const HARNESS_MODEL_NOT_GRANTED: &str = "HarnessModelNotGranted";
+    /// The harness system prompt ConfigMap key could not be resolved.
+    pub const PROMPT_REF_MISSING: &str = "PromptRefMissing";
+    /// A harness skill is missing from the bundle or has an invalid path.
+    pub const SKILL_INVALID: &str = "SkillInvalid";
+    /// An image agent's operation sets `promptTemplate`, which only harness agents use.
+    pub const PROMPT_TEMPLATE_WITHOUT_HARNESS: &str = "PromptTemplateWithoutHarness";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -47,6 +66,22 @@ pub enum ConditionReason {
     SchemaRefMissing,
     /// No passing attestation exists for the revision's image digest and contract.
     AttestationMissing,
+    /// An image agent's operation has no input or output schema.
+    SchemaMissing,
+    /// Both `image` and `harness` are set.
+    HarnessAndImage,
+    /// Neither `image` nor `harness` is set.
+    ImageMissing,
+    /// No server-configured image exists for the harness kind.
+    HarnessImageMissing,
+    /// The harness model is in no model grant.
+    HarnessModelNotGranted,
+    /// The system prompt ConfigMap key resolved to nothing.
+    PromptRefMissing,
+    /// A skill is missing from the bundle or has an invalid path.
+    SkillInvalid,
+    /// `promptTemplate` on an image agent.
+    PromptTemplateWithoutHarness,
 }
 
 impl ConditionReason {
@@ -59,20 +94,49 @@ impl ConditionReason {
             Self::DuplicateOperation => reason::DUPLICATE_OPERATION,
             Self::SchemaRefMissing => reason::SCHEMA_REF_MISSING,
             Self::AttestationMissing => reason::ATTESTATION_MISSING,
+            Self::SchemaMissing => reason::SCHEMA_MISSING,
+            Self::HarnessAndImage => reason::HARNESS_AND_IMAGE,
+            Self::ImageMissing => reason::IMAGE_MISSING,
+            Self::HarnessImageMissing => reason::HARNESS_IMAGE_MISSING,
+            Self::HarnessModelNotGranted => reason::HARNESS_MODEL_NOT_GRANTED,
+            Self::PromptRefMissing => reason::PROMPT_REF_MISSING,
+            Self::SkillInvalid => reason::SKILL_INVALID,
+            Self::PromptTemplateWithoutHarness => reason::PROMPT_TEMPLATE_WITHOUT_HARNESS,
         }
     }
 }
 
-/// Resolves `configmap://<name>/<key>` schema references (P3).
+/// Resolves ConfigMap keys in the agent's namespace: `configmap://<name>/<key>`
+/// schema references (P3) and harness system prompts (§6.3).
 ///
-/// Implementations look the reference up in one namespace; the compiler does
-/// not know whether that namespace is a cluster or a test map.
+/// Implementations look the key up in one namespace; the compiler does not
+/// know whether that namespace is a cluster or a test map.
 #[async_trait]
 pub trait SchemaResolver: Send + Sync {
+    /// Returns the text stored under `key` in ConfigMap `name`.
+    ///
+    /// `Ok(None)` means the ConfigMap or key does not exist.
+    async fn resolve_text(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, SchemaResolveError>;
+
     /// Returns the JSON Schema stored at `configmap://<name>/<key>`.
     ///
     /// `Ok(None)` means the ConfigMap or key does not exist.
-    async fn resolve(&self, name: &str, key: &str) -> Result<Option<Value>, SchemaResolveError>;
+    async fn resolve(&self, name: &str, key: &str) -> Result<Option<Value>, SchemaResolveError> {
+        let Some(raw) = self.resolve_text(name, key).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|source| SchemaResolveError::NotJson {
+                name: name.to_owned(),
+                key: key.to_owned(),
+                source,
+            })
+    }
 }
 
 /// A failure talking to the schema source, distinct from a missing reference.
@@ -118,7 +182,11 @@ impl KubeConfigMapSchemas {
 
 #[async_trait]
 impl SchemaResolver for KubeConfigMapSchemas {
-    async fn resolve(&self, name: &str, key: &str) -> Result<Option<Value>, SchemaResolveError> {
+    async fn resolve_text(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, SchemaResolveError> {
         let map = match self.api.get(name).await {
             Ok(map) => map,
             Err(kube::Error::Api(err)) if err.code == 404 => return Ok(None),
@@ -130,24 +198,14 @@ impl SchemaResolver for KubeConfigMapSchemas {
                 });
             }
         };
-        let Some(raw) = map.data.as_ref().and_then(|data| data.get(key)) else {
-            return Ok(None);
-        };
-        match serde_json::from_str(raw) {
-            Ok(value) => Ok(Some(value)),
-            Err(source) => Err(SchemaResolveError::NotJson {
-                name: name.to_owned(),
-                key: key.to_owned(),
-                source,
-            }),
-        }
+        Ok(map.data.and_then(|mut data| data.remove(key)))
     }
 }
 
-/// An in-memory schema source for tests and for callers that already hold the maps.
+/// An in-memory ConfigMap source for tests and for callers that already hold the maps.
 #[derive(Clone, Debug, Default)]
 pub struct InMemorySchemas {
-    maps: BTreeMap<(String, String), Value>,
+    maps: BTreeMap<(String, String), String>,
 }
 
 impl InMemorySchemas {
@@ -158,13 +216,27 @@ impl InMemorySchemas {
 
     /// Stores the schema at `configmap://<name>/<key>`.
     pub fn insert(&mut self, name: impl Into<String>, key: impl Into<String>, schema: Value) {
-        self.maps.insert((name.into(), key.into()), schema);
+        self.insert_text(name, key, schema.to_string());
+    }
+
+    /// Stores raw text (e.g. a system prompt) under `key` in ConfigMap `name`.
+    pub fn insert_text(
+        &mut self,
+        name: impl Into<String>,
+        key: impl Into<String>,
+        text: impl Into<String>,
+    ) {
+        self.maps.insert((name.into(), key.into()), text.into());
     }
 }
 
 #[async_trait]
 impl SchemaResolver for InMemorySchemas {
-    async fn resolve(&self, name: &str, key: &str) -> Result<Option<Value>, SchemaResolveError> {
+    async fn resolve_text(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, SchemaResolveError> {
         Ok(self.maps.get(&(name.to_owned(), key.to_owned())).cloned())
     }
 }
@@ -191,8 +263,12 @@ pub struct CompiledOperation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledRevision {
-    /// Image reference, a digest once the revision is ready.
+    /// Image reference, a digest once the revision is ready. For a harness
+    /// agent, the server's built-in image for its kind (§6.3).
     pub image: String,
+    /// The harness kind of a declarative agent (§6.3); `None` for image agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessKind>,
     /// Contract version, e.g. `v1`.
     pub contract: String,
     /// Operations with their schemas resolved.
@@ -205,68 +281,145 @@ pub struct CompiledRevision {
     pub sandboxes: Vec<String>,
     /// Operations of other agents this agent may call.
     pub calls: Vec<String>,
-    /// The bundle version this revision was compiled from.
-    pub config: ConfigRef,
-    /// The resolved bundle contents.
+    /// The bundle version this revision was compiled from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ConfigRef>,
+    /// The resolved bundle contents; for a harness agent, the rendered
+    /// harness config (`{"harness": {...}}`, §6.3).
     pub config_contents: Value,
     /// SHA-256 hex of the canonical JSON of the fields above.
     pub content_hash: String,
 }
 
-/// Compiles `agent` against `bundle_contents` (§6.2).
+impl CompiledRevision {
+    /// The pinned bundle version sent as `task.configVersion`; `0` without a bundle.
+    pub fn config_version(&self) -> u32 {
+        self.config.as_ref().map_or(0, |config| config.version)
+    }
+}
+
+/// Compiles `agent` against `bundle_contents` (§6.2, §6.3).
 ///
-/// Pure aside from schema lookups. `Ok` is a ready revision; `Err` is the
-/// `Compiled`/`Ready` conditions that explain why it is not, one per failure.
-/// A resolver error is reported as `SchemaRefMissing` rather than panicking.
+/// Pure aside from ConfigMap lookups. `bundle_contents` is the pinned bundle
+/// version, `None` when it does not exist; an agent without a `config` ref
+/// compiles against an empty bundle. `harness_images` maps each harness kind
+/// to the server's built-in image. `Ok` is a ready revision; `Err` is the
+/// `Compiled`/`Ready` conditions that explain why it is not, one per
+/// failure. A resolver error is reported as a missing reference rather than
+/// panicking.
 pub async fn compile_revision(
     agent: &AgentSpec,
     bundle_contents: Option<&Value>,
     schemas: &dyn SchemaResolver,
+    harness_images: &HarnessImages,
 ) -> Result<CompiledRevision, Vec<Condition>> {
     let mut conditions = Vec::new();
 
-    if !is_digest_image(&agent.image) {
+    let image = match (&agent.image, &agent.harness) {
+        (Some(_), Some(_)) => {
+            conditions.push(not_ready(
+                ConditionReason::HarnessAndImage,
+                "image and harness are mutually exclusive".to_owned(),
+            ));
+            None
+        }
+        (None, None) => {
+            conditions.push(not_ready(
+                ConditionReason::ImageMissing,
+                "set either image or harness".to_owned(),
+            ));
+            None
+        }
+        (Some(image), None) => Some(image.clone()),
+        (None, Some(harness)) => match harness_images.get(&harness.kind) {
+            Some(image) => Some(image.clone()),
+            None => {
+                conditions.push(not_ready(
+                    ConditionReason::HarnessImageMissing,
+                    format!(
+                        "this server has no image configured for harness {}",
+                        harness.kind
+                    ),
+                ));
+                None
+            }
+        },
+    };
+    if let Some(image) = &image
+        && !is_digest_image(image)
+    {
         conditions.push(not_ready(
             ConditionReason::ImageNotDigest,
-            format!("image {:?} is not pinned to a sha256 digest", agent.image),
+            format!("image {image:?} is not pinned to a sha256 digest"),
         ));
     }
 
-    let Some(contents) = bundle_contents else {
-        conditions.push(not_ready(
-            ConditionReason::BundleVersionMissing,
-            format!(
-                "config bundle {} version {} does not exist",
-                agent.config.bundle, agent.config.version
-            ),
-        ));
-        return Err(conditions);
+    let contents = match (&agent.config, bundle_contents) {
+        (None, _) => Value::Object(serde_json::Map::new()),
+        (Some(_), Some(contents)) => contents.clone(),
+        (Some(config), None) => {
+            conditions.push(not_ready(
+                ConditionReason::BundleVersionMissing,
+                format!(
+                    "config bundle {} version {} does not exist",
+                    config.bundle, config.version
+                ),
+            ));
+            return Err(conditions);
+        }
     };
 
+    let served = agent.served_operations();
     let mut seen = BTreeSet::new();
-    for operation in &agent.operations {
+    for operation in &served {
         if !seen.insert(operation.name.as_str().to_owned()) {
             conditions.push(not_ready(
                 ConditionReason::DuplicateOperation,
                 format!("operation {} is declared more than once", operation.name),
             ));
         }
+        if agent.harness.is_none() && operation.prompt_template.is_some() {
+            conditions.push(not_ready(
+                ConditionReason::PromptTemplateWithoutHarness,
+                format!(
+                    "operation {} sets promptTemplate, which only harness agents use",
+                    operation.name
+                ),
+            ));
+        }
     }
 
-    let mut operations = Vec::with_capacity(agent.operations.len());
-    for operation in &agent.operations {
+    let mut operations = Vec::with_capacity(served.len());
+    for operation in &served {
         match compile_operation(operation, schemas).await {
             Ok(compiled) => operations.push(compiled),
             Err(failed) => conditions.extend(failed),
         }
     }
 
+    let config_contents = match &agent.harness {
+        None => contents,
+        Some(harness) => {
+            match harness::render(agent, harness, &operations, &contents, schemas).await {
+                Ok(rendered) => rendered,
+                Err(failed) => {
+                    conditions.extend(failed);
+                    Value::Null
+                }
+            }
+        }
+    };
+
+    let Some(image) = image else {
+        return Err(conditions);
+    };
     if !conditions.is_empty() {
         return Err(conditions);
     }
 
     Ok(seal(CompiledRevision {
-        image: agent.image.clone(),
+        image,
+        harness: agent.harness.as_ref().map(|harness| harness.kind),
         contract: agent.contract.clone(),
         operations,
         resources: agent.resources.clone(),
@@ -274,7 +427,7 @@ pub async fn compile_revision(
         sandboxes: agent.sandboxes.clone(),
         calls: agent.calls.clone(),
         config: agent.config.clone(),
-        config_contents: contents.clone(),
+        config_contents,
         content_hash: String::new(),
     }))
 }
@@ -354,32 +507,40 @@ async fn compile_operation(
     operation: &OperationSpec,
     schemas: &dyn SchemaResolver,
 ) -> Result<CompiledOperation, Vec<Condition>> {
-    let mut conditions = Vec::new();
     let input =
-        match resolve_schema(&operation.name, "input", &operation.input_schema, schemas).await {
-            Ok(schema) => Some(schema),
-            Err(condition) => {
-                conditions.push(condition);
-                None
-            }
-        };
-    let output =
-        match resolve_schema(&operation.name, "output", &operation.output_schema, schemas).await {
-            Ok(schema) => Some(schema),
-            Err(condition) => {
-                conditions.push(condition);
-                None
-            }
-        };
-    if !conditions.is_empty() {
-        return Err(conditions);
+        operation_schema(operation, "input", operation.input_schema.as_ref(), schemas).await;
+    let output = operation_schema(
+        operation,
+        "output",
+        operation.output_schema.as_ref(),
+        schemas,
+    )
+    .await;
+    match (input, output) {
+        (Ok(input_schema), Ok(output_schema)) => Ok(CompiledOperation {
+            name: operation.name.clone(),
+            input_schema,
+            output_schema,
+            deadline: operation.deadline,
+        }),
+        (input, output) => Err([input.err(), output.err()].into_iter().flatten().collect()),
     }
-    Ok(CompiledOperation {
-        name: operation.name.clone(),
-        input_schema: input.expect("both schemas resolved"),
-        output_schema: output.expect("both schemas resolved"),
-        deadline: operation.deadline,
-    })
+}
+
+/// Resolves one of an operation's schemas; an absent one is `SchemaMissing`.
+async fn operation_schema(
+    operation: &OperationSpec,
+    which: &str,
+    schema: Option<&SchemaRef>,
+    schemas: &dyn SchemaResolver,
+) -> Result<Value, Condition> {
+    let Some(schema) = schema else {
+        return Err(not_ready(
+            ConditionReason::SchemaMissing,
+            format!("operation {} declares no {which} schema", operation.name),
+        ));
+    };
+    resolve_schema(&operation.name, which, schema, schemas).await
 }
 
 /// Resolves one schema ref and checks that it compiles as a JSON Schema.
@@ -426,14 +587,17 @@ async fn resolve_schema(
     }
 }
 
-fn not_ready(reason: ConditionReason, message: String) -> Condition {
+/// A `Ready=False` condition with `reason`.
+pub(crate) fn not_ready(reason: ConditionReason, message: String) -> Condition {
     Condition::new("Ready", "False", reason.as_str(), message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use daimyo_types::crd::{ConfigRef, Resources};
+    use daimyo_types::crd::{
+        ConfigMapKey, ConfigRef, HarnessSpec, HarnessTools, ModelGrant, PromptSource, Resources,
+    };
     use daimyo_types::ids::{OperationName, ProjectName};
     use serde_json::json;
 
@@ -443,12 +607,24 @@ mod tests {
         json!({"type": "object"})
     }
 
+    fn no_harness_images() -> HarnessImages {
+        HarnessImages::new()
+    }
+
+    fn harness_images() -> HarnessImages {
+        HarnessImages::from([(
+            HarnessKind::ClaudeCode,
+            format!("registry.example/daimyo-harness-claude-code@{DIGEST}"),
+        )])
+    }
+
     fn agent(image: &str) -> AgentSpec {
         AgentSpec {
             project: ProjectName::new("marrow").unwrap(),
             description: None,
             contract: "v1".to_owned(),
-            image: image.to_owned(),
+            image: Some(image.to_owned()),
+            harness: None,
             resources: Resources {
                 cpu: "1".to_owned(),
                 memory: "2Gi".to_owned(),
@@ -456,14 +632,15 @@ mod tests {
             },
             operations: vec![OperationSpec {
                 name: OperationName::new("say").unwrap(),
-                input_schema: SchemaRef::Inline(schema().into()),
-                output_schema: SchemaRef::Inline(schema().into()),
+                input_schema: Some(SchemaRef::Inline(schema().into())),
+                output_schema: Some(SchemaRef::Inline(schema().into())),
                 deadline: Some(Duration::parse("45m").unwrap()),
+                prompt_template: None,
             }],
-            config: ConfigRef {
+            config: Some(ConfigRef {
                 bundle: "marrow".to_owned(),
                 version: 1,
-            },
+            }),
             grants: Vec::new(),
             sandboxes: Vec::new(),
             calls: Vec::new(),
@@ -473,19 +650,67 @@ mod tests {
         }
     }
 
+    /// The §6.3 researcher: claude-code, no declared operations, one model grant.
+    fn harness_agent() -> AgentSpec {
+        let mut spec = agent("unused");
+        spec.image = None;
+        spec.operations.clear();
+        spec.config = None;
+        spec.harness = Some(HarnessSpec {
+            kind: HarnessKind::ClaudeCode,
+            model: "moira/strong".to_owned(),
+            system_prompt: Some(PromptSource::Inline(
+                "You research topics and write cited reports.".to_owned(),
+            )),
+            skills: Vec::new(),
+            tools: HarnessTools {
+                bash: true,
+                files: true,
+                web: true,
+            },
+            max_turns: Some(200),
+        });
+        spec.grants = vec![GrantSpec {
+            name: "models".to_owned(),
+            model: Some(ModelGrant {
+                models: vec!["moira/strong".to_owned()],
+                budget_usd: Some(5.0),
+            }),
+            git: None,
+            http: None,
+            mcp: None,
+        }];
+        spec
+    }
+
+    async fn compile(agent: &AgentSpec) -> Result<CompiledRevision, Vec<Condition>> {
+        compile_revision(
+            agent,
+            Some(&json!({})),
+            &InMemorySchemas::new(),
+            &harness_images(),
+        )
+        .await
+    }
+
+    fn has_reason(failure: &[Condition], reason: &str) -> bool {
+        failure
+            .iter()
+            .any(|condition| condition.reason == reason && condition.status == "False")
+    }
+
     #[tokio::test]
     async fn tag_only_image_is_not_ready() {
         let failure = compile_revision(
             &agent("registry.example/marrow:latest"),
             Some(&json!({"prompt": "hi"})),
             &InMemorySchemas::new(),
+            &no_harness_images(),
         )
         .await
         .expect_err("tag image");
         assert!(
-            failure
-                .iter()
-                .any(|c| c.reason == reason::IMAGE_NOT_DIGEST && c.status == "False"),
+            has_reason(&failure, reason::IMAGE_NOT_DIGEST),
             "{failure:?}"
         );
     }
@@ -493,24 +718,28 @@ mod tests {
     #[tokio::test]
     async fn bad_schema_is_schema_invalid() {
         let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
-        agent.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}).into());
-        let failure = compile_revision(&agent, Some(&json!({})), &InMemorySchemas::new())
-            .await
-            .expect_err("bad schema");
-        assert!(
-            failure.iter().any(|c| c.reason == reason::SCHEMA_INVALID),
-            "{failure:?}"
-        );
+        agent.operations[0].input_schema = Some(SchemaRef::Inline(json!({"type": "nope"}).into()));
+        let failure = compile(&agent).await.expect_err("bad schema");
+        assert!(has_reason(&failure, reason::SCHEMA_INVALID), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn image_agent_without_schemas_is_schema_missing() {
+        let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
+        agent.operations[0].output_schema = None;
+        let failure = compile(&agent).await.expect_err("missing schema");
+        assert!(has_reason(&failure, reason::SCHEMA_MISSING), "{failure:?}");
     }
 
     #[tokio::test]
     async fn same_inputs_hash_the_same() {
         let agent = agent(&format!("registry.example/marrow@{DIGEST}"));
         let contents = json!({"prompt": "hi", "n": 1});
-        let first = compile_revision(&agent, Some(&contents), &InMemorySchemas::new())
+        let images = no_harness_images();
+        let first = compile_revision(&agent, Some(&contents), &InMemorySchemas::new(), &images)
             .await
             .unwrap();
-        let second = compile_revision(&agent, Some(&contents), &InMemorySchemas::new())
+        let second = compile_revision(&agent, Some(&contents), &InMemorySchemas::new(), &images)
             .await
             .unwrap();
         assert_eq!(first.content_hash, second.content_hash);
@@ -518,12 +747,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_revision_document_keeps_its_pre_harness_shape() {
+        // Image agents' revision documents must hash as before harness
+        // agents existed, or every stored revision would recompile.
+        let compiled = compile(&agent(&format!("registry.example/marrow@{DIGEST}")))
+            .await
+            .unwrap();
+        let document = serde_json::to_value(&compiled).unwrap();
+        assert!(document.get("harness").is_none());
+        assert_eq!(
+            document["config"],
+            json!({"bundle": "marrow", "version": 1})
+        );
+        assert_eq!(compiled.config_version(), 1);
+    }
+
+    #[tokio::test]
     async fn key_order_does_not_change_the_hash() {
         let agent = agent(&format!("registry.example/marrow@{DIGEST}"));
+        let images = no_harness_images();
         let first = compile_revision(
             &agent,
             Some(&json!({"b": 1, "a": {"d": 1, "c": 2}})),
             &InMemorySchemas::new(),
+            &images,
         )
         .await
         .unwrap();
@@ -531,6 +778,7 @@ mod tests {
             &agent,
             Some(&json!({"a": {"c": 2, "d": 1}, "b": 1})),
             &InMemorySchemas::new(),
+            &images,
         )
         .await
         .unwrap();
@@ -543,13 +791,12 @@ mod tests {
             &agent(&format!("registry.example/marrow@{DIGEST}")),
             None,
             &InMemorySchemas::new(),
+            &no_harness_images(),
         )
         .await
         .expect_err("missing bundle");
         assert!(
-            failure
-                .iter()
-                .any(|c| c.reason == reason::BUNDLE_VERSION_MISSING),
+            has_reason(&failure, reason::BUNDLE_VERSION_MISSING),
             "{failure:?}"
         );
     }
@@ -558,13 +805,9 @@ mod tests {
     async fn duplicate_operation_is_reported() {
         let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
         agent.operations.push(agent.operations[0].clone());
-        let failure = compile_revision(&agent, Some(&json!({})), &InMemorySchemas::new())
-            .await
-            .expect_err("duplicate");
+        let failure = compile(&agent).await.expect_err("duplicate");
         assert!(
-            failure
-                .iter()
-                .any(|c| c.reason == reason::DUPLICATE_OPERATION),
+            has_reason(&failure, reason::DUPLICATE_OPERATION),
             "{failure:?}"
         );
     }
@@ -572,16 +815,12 @@ mod tests {
     #[tokio::test]
     async fn missing_configmap_ref_is_schema_ref_missing() {
         let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
-        agent.operations[0].input_schema = SchemaRef::Ref {
+        agent.operations[0].input_schema = Some(SchemaRef::Ref {
             r#ref: "configmap://schemas/say.input.json".to_owned(),
-        };
-        let failure = compile_revision(&agent, Some(&json!({})), &InMemorySchemas::new())
-            .await
-            .expect_err("missing ref");
+        });
+        let failure = compile(&agent).await.expect_err("missing ref");
         assert!(
-            failure
-                .iter()
-                .any(|c| c.reason == reason::SCHEMA_REF_MISSING),
+            has_reason(&failure, reason::SCHEMA_REF_MISSING),
             "{failure:?}"
         );
     }
@@ -589,14 +828,252 @@ mod tests {
     #[tokio::test]
     async fn configmap_ref_is_resolved_inline() {
         let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
-        agent.operations[0].input_schema = SchemaRef::Ref {
+        agent.operations[0].input_schema = Some(SchemaRef::Ref {
             r#ref: "configmap://schemas/say.input.json".to_owned(),
-        };
+        });
         let mut schemas = InMemorySchemas::new();
         schemas.insert("schemas", "say.input.json", schema());
-        let compiled = compile_revision(&agent, Some(&json!({})), &schemas)
+        let compiled = compile_revision(&agent, Some(&json!({})), &schemas, &no_harness_images())
             .await
             .unwrap();
         assert_eq!(compiled.operations[0].input_schema, schema());
+    }
+
+    #[tokio::test]
+    async fn harness_agent_compiles_onto_the_pinned_harness_image() {
+        let compiled = compile(&harness_agent()).await.expect("harness compiles");
+        assert_eq!(
+            compiled.image,
+            format!("registry.example/daimyo-harness-claude-code@{DIGEST}")
+        );
+        assert_eq!(compiled.harness, Some(HarnessKind::ClaudeCode));
+        assert_eq!(compiled.config, None);
+        assert_eq!(compiled.config_version(), 0);
+        assert_eq!(compiled.operations.len(), 1, "the default ask operation");
+        assert_eq!(compiled.operations[0].name.as_str(), "ask");
+        assert_eq!(
+            compiled.operations[0].input_schema,
+            HarnessSpec::ask_input_schema()
+        );
+        assert_eq!(
+            compiled.operations[0].output_schema,
+            HarnessSpec::text_output_schema()
+        );
+        let harness = &compiled.config_contents["harness"];
+        assert_eq!(harness["kind"], "claude-code");
+        assert_eq!(harness["model"], "moira/strong");
+        assert_eq!(
+            harness["systemPrompt"],
+            "You research topics and write cited reports."
+        );
+        assert_eq!(
+            harness["tools"],
+            json!({"bash": true, "files": true, "web": true})
+        );
+        assert_eq!(harness["maxTurns"], 200);
+        assert_eq!(harness["operations"][0]["name"], "ask");
+        assert_eq!(harness["operations"][0]["structured"], false);
+    }
+
+    #[tokio::test]
+    async fn changing_the_system_prompt_changes_the_hash() {
+        let first = compile(&harness_agent()).await.unwrap();
+        let mut changed = harness_agent();
+        changed.harness.as_mut().unwrap().system_prompt =
+            Some(PromptSource::Inline("You write haiku.".to_owned()));
+        let second = compile(&changed).await.unwrap();
+        assert_ne!(first.content_hash, second.content_hash);
+        assert_eq!(first.image, second.image);
+    }
+
+    #[tokio::test]
+    async fn changing_the_harness_image_changes_the_hash() {
+        let first = compile(&harness_agent()).await.unwrap();
+        let other = HarnessImages::from([(
+            HarnessKind::ClaudeCode,
+            format!(
+                "registry.example/daimyo-harness-claude-code@sha256:{}",
+                "f".repeat(64)
+            ),
+        )]);
+        let second = compile_revision(
+            &harness_agent(),
+            Some(&json!({})),
+            &InMemorySchemas::new(),
+            &other,
+        )
+        .await
+        .unwrap();
+        assert_ne!(first.content_hash, second.content_hash);
+    }
+
+    #[tokio::test]
+    async fn image_and_harness_is_harness_and_image() {
+        let mut spec = harness_agent();
+        spec.image = Some(format!("registry.example/marrow@{DIGEST}"));
+        let failure = compile(&spec).await.expect_err("both set");
+        assert!(
+            has_reason(&failure, reason::HARNESS_AND_IMAGE),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn neither_image_nor_harness_is_image_missing() {
+        let mut spec = harness_agent();
+        spec.harness = None;
+        let failure = compile(&spec).await.expect_err("neither set");
+        assert!(has_reason(&failure, reason::IMAGE_MISSING), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn unconfigured_harness_kind_is_harness_image_missing() {
+        let mut spec = harness_agent();
+        spec.harness.as_mut().unwrap().kind = HarnessKind::Codex;
+        let failure = compile(&spec).await.expect_err("no codex image");
+        assert!(
+            has_reason(&failure, reason::HARNESS_IMAGE_MISSING),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ungranted_harness_model_is_reported() {
+        let mut spec = harness_agent();
+        spec.harness.as_mut().unwrap().model = "opus".to_owned();
+        let failure = compile(&spec).await.expect_err("model not granted");
+        assert!(
+            has_reason(&failure, reason::HARNESS_MODEL_NOT_GRANTED),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_prompt_resolves_from_a_configmap() {
+        let mut spec = harness_agent();
+        spec.harness.as_mut().unwrap().system_prompt =
+            Some(PromptSource::ConfigMap(ConfigMapKey {
+                config_map: "researcher".to_owned(),
+                key: "prompt.md".to_owned(),
+            }));
+        let failure = compile(&spec).await.expect_err("configmap missing");
+        assert!(
+            has_reason(&failure, reason::PROMPT_REF_MISSING),
+            "{failure:?}"
+        );
+
+        let mut maps = InMemorySchemas::new();
+        maps.insert_text("researcher", "prompt.md", "Cite every claim.");
+        let compiled = compile_revision(&spec, Some(&json!({})), &maps, &harness_images())
+            .await
+            .unwrap();
+        assert_eq!(
+            compiled.config_contents["harness"]["systemPrompt"],
+            "Cite every claim."
+        );
+    }
+
+    #[tokio::test]
+    async fn skills_come_from_the_pinned_bundle() {
+        let mut spec = harness_agent();
+        spec.config = Some(ConfigRef {
+            bundle: "researcher".to_owned(),
+            version: 2,
+        });
+        spec.harness.as_mut().unwrap().skills = vec!["deep-research".to_owned()];
+        let bundle = json!({"files": {
+            "skills/deep-research/SKILL.md": "---\nname: deep-research\n---\nSearch widely.",
+        }});
+        let compiled = compile_revision(
+            &spec,
+            Some(&bundle),
+            &InMemorySchemas::new(),
+            &harness_images(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            compiled.config_contents["harness"]["skills"]["deep-research"]["SKILL.md"],
+            "---\nname: deep-research\n---\nSearch widely."
+        );
+        assert_eq!(compiled.config_version(), 2);
+
+        let failure = compile_revision(
+            &spec,
+            Some(&json!({})),
+            &InMemorySchemas::new(),
+            &harness_images(),
+        )
+        .await
+        .expect_err("skill missing");
+        assert!(has_reason(&failure, reason::SKILL_INVALID), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn declared_harness_operations_carry_templates_and_schemas() {
+        let mut spec = harness_agent();
+        spec.operations = serde_json::from_value(json!([
+            { "name": "ask" },
+            {
+                "name": "triage",
+                "promptTemplate": "'Triage issue ' + input.url",
+                "outputSchema": {
+                    "type": "object",
+                    "required": ["severity"],
+                    "properties": { "severity": { "type": "string" } }
+                },
+                "deadline": "10m"
+            }
+        ]))
+        .unwrap();
+        let compiled = compile(&spec).await.unwrap();
+        let triage = &compiled.operations[1];
+        assert_eq!(triage.input_schema, json!({"type": "object"}));
+        assert_eq!(triage.output_schema["required"], json!(["severity"]));
+        let rendered = &compiled.config_contents["harness"]["operations"][1];
+        assert_eq!(rendered["promptTemplate"], "'Triage issue ' + input.url");
+        assert_eq!(rendered["structured"], true);
+        assert_eq!(
+            compiled.config_contents["harness"]["operations"][0]["structured"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_template_on_an_image_agent_is_rejected() {
+        let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
+        agent.operations[0].prompt_template = Some("input.text".to_owned());
+        let failure = compile(&agent).await.expect_err("template on image agent");
+        assert!(
+            has_reason(&failure, reason::PROMPT_TEMPLATE_WITHOUT_HARNESS),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn researcher_example_compiles_onto_the_claude_code_image() {
+        let manifest: Value =
+            serde_yaml::from_str(include_str!("../../../deploy/examples/researcher.yaml")).unwrap();
+        let example: daimyo_types::crd::Agent = serde_json::from_value(manifest).unwrap();
+        let compiled = compile(&example.spec).await.expect("the example compiles");
+        assert_eq!(compiled.harness, Some(HarnessKind::ClaudeCode));
+        assert_eq!(compiled.operations[0].name.as_str(), "ask");
+        assert_eq!(compiled.operations[0].deadline.unwrap().as_secs(), 7200);
+        let harness = &compiled.config_contents["harness"];
+        assert_eq!(harness["model"], "moira/strong");
+        assert_eq!(
+            harness["tools"],
+            json!({"bash": true, "files": true, "web": false})
+        );
+        let mcp = compiled
+            .grants
+            .iter()
+            .find_map(|grant| grant.mcp.as_ref())
+            .expect("the deskplane grant");
+        assert_eq!(
+            mcp.tools.as_deref(),
+            Some(&["scrape".to_owned(), "search_web".to_owned()][..])
+        );
+        assert!(crate::cel::validate_agent_cel(&example.spec).is_empty());
     }
 }

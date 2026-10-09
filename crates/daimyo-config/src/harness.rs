@@ -1,0 +1,212 @@
+//! Declarative harness agents: the harness config a revision pins (§6.3).
+//!
+//! A harness agent compiles onto the server's built-in harness image for its
+//! kind. Everything the harness runner needs — model alias, system prompt,
+//! skills, enabled built-in tools, turn limit and the operations with their
+//! prompt templates and schemas — is rendered here into one JSON document.
+//! The document is the revision's `configContents`, so it is mounted at
+//! `DAIMYO_CONFIG` like any bundle and is part of the content hash: changing
+//! the system prompt or a skill file creates a new revision.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use daimyo_types::crd::{AgentSpec, Condition, HarnessKind, HarnessSpec, PromptSource};
+
+use crate::compile::{CompiledOperation, ConditionReason, SchemaResolver, not_ready};
+
+/// Built-in harness images by kind, each pinned to a digest (§6.3, Y5).
+///
+/// Comes from the server config (`[harness.images]`); a kind without an
+/// entry cannot be compiled (`HarnessImageMissing`).
+pub type HarnessImages = BTreeMap<HarnessKind, String>;
+
+/// The bundle key holding config files, `path -> text` (§6.3).
+///
+/// Skill `<name>` is every file under `skills/<name>/`, which must include
+/// `skills/<name>/SKILL.md`.
+pub const BUNDLE_FILES_KEY: &str = "files";
+
+/// Renders the harness config document for `agent` (§6.3).
+///
+/// `operations` are the compiled served operations; `bundle` the pinned
+/// bundle contents (an empty object without a `config` ref). Returns the
+/// conditions that keep it from rendering, one per failure.
+pub(crate) async fn render(
+    agent: &AgentSpec,
+    harness: &HarnessSpec,
+    operations: &[CompiledOperation],
+    bundle: &Value,
+    schemas: &dyn SchemaResolver,
+) -> Result<Value, Vec<Condition>> {
+    let mut conditions = Vec::new();
+
+    let granted = agent
+        .grants
+        .iter()
+        .filter_map(|grant| grant.model.as_ref())
+        .any(|model| model.models.iter().any(|alias| alias == &harness.model));
+    if !granted {
+        conditions.push(not_ready(
+            ConditionReason::HarnessModelNotGranted,
+            format!(
+                "harness model {:?} is not in any model grant's models",
+                harness.model
+            ),
+        ));
+    }
+
+    let system_prompt = match &harness.system_prompt {
+        None => None,
+        Some(PromptSource::Inline(text)) => Some(text.clone()),
+        Some(PromptSource::ConfigMap(source)) => {
+            match schemas.resolve_text(&source.config_map, &source.key).await {
+                Ok(Some(text)) => Some(text),
+                Ok(None) => {
+                    conditions.push(not_ready(
+                        ConditionReason::PromptRefMissing,
+                        format!(
+                            "system prompt configmap {}/{} was not found",
+                            source.config_map, source.key
+                        ),
+                    ));
+                    None
+                }
+                Err(err) => {
+                    conditions.push(not_ready(
+                        ConditionReason::PromptRefMissing,
+                        format!("system prompt: {err}"),
+                    ));
+                    None
+                }
+            }
+        }
+    };
+
+    let mut skills = Map::new();
+    for name in &harness.skills {
+        match skill_files(bundle, name) {
+            Ok(files) => {
+                skills.insert(name.clone(), Value::Object(files));
+            }
+            Err(message) => conditions.push(not_ready(ConditionReason::SkillInvalid, message)),
+        }
+    }
+
+    if !conditions.is_empty() {
+        return Err(conditions);
+    }
+
+    let rendered_operations: Vec<Value> = operations
+        .iter()
+        .map(|compiled| {
+            let declared = agent
+                .operations
+                .iter()
+                .find(|operation| operation.name == compiled.name);
+            let mut operation = json!({
+                "name": compiled.name,
+                "inputSchema": compiled.input_schema,
+                "outputSchema": compiled.output_schema,
+                // A declared output schema makes the harness answer in JSON;
+                // otherwise the result is `{text}`.
+                "structured": declared.is_some_and(|operation| operation.output_schema.is_some()),
+            });
+            if let Some(template) =
+                declared.and_then(|operation| operation.prompt_template.as_ref())
+            {
+                operation["promptTemplate"] = Value::String(template.clone());
+            }
+            operation
+        })
+        .collect();
+
+    let mut document = json!({
+        "kind": harness.kind,
+        "model": harness.model,
+        "tools": harness.tools,
+        "operations": rendered_operations,
+    });
+    if let Some(prompt) = system_prompt {
+        document["systemPrompt"] = Value::String(prompt);
+    }
+    if !skills.is_empty() {
+        document["skills"] = Value::Object(skills);
+    }
+    if let Some(max_turns) = harness.max_turns {
+        document["maxTurns"] = json!(max_turns);
+    }
+    Ok(json!({ "harness": document }))
+}
+
+/// The files of skill `name`: `relative path -> text` under `skills/<name>/`.
+fn skill_files(bundle: &Value, name: &str) -> Result<Map<String, Value>, String> {
+    if !is_path_segment(name) {
+        return Err(format!("skill name {name:?} is not a single path segment"));
+    }
+    let prefix = format!("skills/{name}/");
+    let mut files = Map::new();
+    if let Some(entries) = bundle.get(BUNDLE_FILES_KEY).and_then(Value::as_object) {
+        for (path, content) in entries {
+            let Some(relative) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !relative.split('/').all(is_path_segment) {
+                return Err(format!(
+                    "skill {name}: file path {path:?} is not a relative path"
+                ));
+            }
+            let Some(text) = content.as_str() else {
+                return Err(format!("skill {name}: file {path:?} is not a string"));
+            };
+            files.insert(relative.to_owned(), Value::String(text.to_owned()));
+        }
+    }
+    if !files.contains_key("SKILL.md") {
+        return Err(format!(
+            "skill {name}: the config bundle has no {BUNDLE_FILES_KEY}.\"skills/{name}/SKILL.md\""
+        ));
+    }
+    Ok(files)
+}
+
+/// A non-empty path segment that is neither `.` nor `..`.
+fn is_path_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(['/', '\\'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_files_collects_the_skill_directory() {
+        let bundle = json!({
+            "files": {
+                "skills/deep-research/SKILL.md": "# Deep research",
+                "skills/deep-research/refs/sources.md": "- arxiv",
+                "skills/other/SKILL.md": "# Other",
+                "prompt.md": "unrelated"
+            }
+        });
+        let files = skill_files(&bundle, "deep-research").unwrap();
+        assert_eq!(
+            Value::Object(files),
+            json!({"SKILL.md": "# Deep research", "refs/sources.md": "- arxiv"})
+        );
+    }
+
+    #[test]
+    fn skill_without_skill_md_or_escaping_paths_is_rejected() {
+        let missing = json!({"files": {"skills/x/notes.md": "n"}});
+        assert!(skill_files(&missing, "x").unwrap_err().contains("SKILL.md"));
+        let escaping = json!({"files": {"skills/x/SKILL.md": "s", "skills/x/../../etc": "e"}});
+        assert!(
+            skill_files(&escaping, "x")
+                .unwrap_err()
+                .contains("not a relative path")
+        );
+        assert!(skill_files(&missing, "..").is_err());
+    }
+}

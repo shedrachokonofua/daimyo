@@ -96,16 +96,26 @@ impl ConformanceSpec {
 /// Builds a spec from an Agent CR document (YAML), e.g. `kind: Agent`.
 ///
 /// Schemas must be inline: `configmap://` references cannot be resolved by an
-/// offline kit, so they are an error.
+/// offline kit, so they are an error. A harness agent's operations carry the
+/// harness defaults (§6.3), so its CR checks the harness image directly.
 pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
     let agent: Agent = serde_yaml::from_str(yaml)
         .map_err(|error| Error::Spec(format!("not an Agent CR: {error}")))?;
-    let mut operations = Vec::with_capacity(agent.spec.operations.len());
-    for operation in &agent.spec.operations {
+    let served = agent.spec.served_operations();
+    let mut operations = Vec::with_capacity(served.len());
+    for operation in &served {
         operations.push(ExpectedOperation {
             name: operation.name.clone(),
-            input_schema: inline(&operation.input_schema, &operation.name, "inputSchema")?,
-            output_schema: inline(&operation.output_schema, &operation.name, "outputSchema")?,
+            input_schema: inline(
+                operation.input_schema.as_ref(),
+                &operation.name,
+                "inputSchema",
+            )?,
+            output_schema: inline(
+                operation.output_schema.as_ref(),
+                &operation.name,
+                "outputSchema",
+            )?,
             sample_input: Value::Null,
             cancel_input: None,
         });
@@ -116,8 +126,11 @@ pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
     })
 }
 
-/// Resolves one schema: inline only, references are an error.
-fn inline(schema: &SchemaRef, name: &OperationName, field: &str) -> Result<Value> {
+/// Resolves one schema: inline only, references and absent schemas are an error.
+fn inline(schema: Option<&SchemaRef>, name: &OperationName, field: &str) -> Result<Value> {
+    let Some(schema) = schema else {
+        return Err(Error::Spec(format!("operation {name} declares no {field}")));
+    };
     schema.inline().cloned().ok_or_else(|| {
         Error::Spec(format!(
             "operation {name} uses a configmap schema for {field}; inline the schema for conformance"

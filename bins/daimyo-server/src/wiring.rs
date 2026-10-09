@@ -270,6 +270,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     store.share(),
                     daimyo_config::ControllerConfig {
                         require_attestations: config.require_attestations,
+                        harness_images: config.harness.images.clone(),
                         ..daimyo_config::ControllerConfig::default()
                     },
                 );

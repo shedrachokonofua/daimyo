@@ -599,7 +599,7 @@ impl Guard {
             project: self.project()?,
             agent: self.agent()?,
             revision: self.revision()?,
-            config_version: self.compiled.config.version,
+            config_version: self.compiled.config_version(),
             deadline: turn.deadline,
             trigger: serde_json::from_value(turn.trigger.clone()).unwrap_or_else(|_| {
                 daimyo_types::task::TriggerInfo::new(
@@ -962,7 +962,7 @@ impl Guard {
             project: self.project()?,
             agent: self.agent()?,
             revision: self.revision()?,
-            config_version: self.compiled.config.version,
+            config_version: self.compiled.config_version(),
             deadline,
             trigger: daimyo_types::task::TriggerInfo::new(
                 daimyo_types::task::TriggerKind::Api,

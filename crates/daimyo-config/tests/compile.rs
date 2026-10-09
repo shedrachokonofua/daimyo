@@ -12,15 +12,15 @@ use serde_json::{Value, json};
 
 use daimyo_store::Store;
 use daimyo_types::crd::{
-    BundleVersion, ConfigBundleSpec, ConfigRef, Duration, EndpointSpec, OperationSpec, Resources,
-    RevisionRef, SchemaRef,
+    BundleVersion, ConfigBundleSpec, ConfigRef, Duration, EndpointSpec, HarnessKind, OperationSpec,
+    PromptSource, Resources, RevisionRef, SchemaRef,
 };
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
 
 use daimyo_config::reason;
 use daimyo_config::{
-    ControllerConfig, InMemorySchemas, ReconcileOutcome, compile_revision, reconcile_agent,
-    resolve_endpoint,
+    ControllerConfig, HarnessImages, InMemorySchemas, ReconcileOutcome, compile_revision,
+    reconcile_agent, resolve_endpoint,
 };
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -51,7 +51,8 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
         project: ProjectName::new("marrow").unwrap(),
         description: None,
         contract: "v1".to_owned(),
-        image: image.to_owned(),
+        image: Some(image.to_owned()),
+        harness: None,
         resources: Resources {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
@@ -59,14 +60,15 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
         },
         operations: vec![OperationSpec {
             name: OperationName::new("say").unwrap(),
-            input_schema: SchemaRef::Inline(schema().into()),
-            output_schema: SchemaRef::Inline(schema().into()),
+            input_schema: Some(SchemaRef::Inline(schema().into())),
+            output_schema: Some(SchemaRef::Inline(schema().into())),
             deadline: Some(Duration::parse("45m").unwrap()),
+            prompt_template: None,
         }],
-        config: ConfigRef {
+        config: Some(ConfigRef {
             bundle: "marrow".to_owned(),
             version,
-        },
+        }),
         grants: Vec::new(),
         sandboxes: Vec::new(),
         calls: Vec::new(),
@@ -116,6 +118,7 @@ async fn tag_only_image_is_not_ready_with_image_not_digest() {
         &agent("registry.example/echo:latest", 1),
         Some(&json!({"prompt": "hi"})),
         &InMemorySchemas::new(),
+        &HarnessImages::new(),
     )
     .await
     .expect_err("a tag is not a digest");
@@ -132,10 +135,15 @@ async fn tag_only_image_is_not_ready_with_image_not_digest() {
 #[tokio::test]
 async fn bad_schema_is_schema_invalid() {
     let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
-    spec.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}).into());
-    let failure = compile_revision(&spec, Some(&json!({})), &InMemorySchemas::new())
-        .await
-        .expect_err("schema does not compile");
+    spec.operations[0].input_schema = Some(SchemaRef::Inline(json!({"type": "nope"}).into()));
+    let failure = compile_revision(
+        &spec,
+        Some(&json!({})),
+        &InMemorySchemas::new(),
+        &HarnessImages::new(),
+    )
+    .await
+    .expect_err("schema does not compile");
     assert!(
         failure
             .iter()
@@ -487,5 +495,116 @@ async fn attestation_flips_the_revision_ready() {
         conditions
             .iter()
             .any(|condition| { condition.r#type == "Ready" && condition.status == "True" })
+    );
+}
+
+/// The §6.3 researcher on the claude-code harness, `moira/strong` granted.
+fn researcher(system_prompt: &str) -> daimyo_types::crd::AgentSpec {
+    serde_json::from_value(json!({
+        "project": "personal",
+        "harness": {
+            "kind": "claude-code",
+            "model": "moira/strong",
+            "systemPrompt": system_prompt,
+            "tools": {"bash": true, "files": true, "web": true},
+            "maxTurns": 200
+        },
+        "grants": [
+            {"name": "models", "model": {"models": ["moira/strong"], "budgetUsd": 5}}
+        ],
+        "sessions": {"enabled": true},
+        "endpoints": {"stable": {"revision": "latest"}}
+    }))
+    .expect("the researcher spec parses")
+}
+
+/// Attestations required (the cluster default) plus a claude-code harness image.
+fn harness_config() -> ControllerConfig {
+    ControllerConfig {
+        harness_images: HarnessImages::from([(
+            HarnessKind::ClaudeCode,
+            format!("registry.example/daimyo-harness-claude-code@{DIGEST}"),
+        )]),
+        ..ControllerConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn harness_agent_is_ready_pinned_to_the_harness_digest() {
+    let store = fresh_store().await;
+    let name = AgentName::new("researcher").unwrap();
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &name,
+        1,
+        &researcher("You research topics and write cited reports."),
+        None,
+        &harness_config(),
+    )
+    .await
+    .expect("reconcile");
+    let ReconcileOutcome::Compiled { revision, ready } = outcome else {
+        panic!("must compile, got {outcome:?}");
+    };
+    assert!(
+        ready,
+        "the server's harness image needs no org attestation: {conditions:?}"
+    );
+
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::revisions::get(&mut tx, "seven30", "researcher", revision.as_str())
+        .await
+        .unwrap()
+        .expect("revision stored");
+    assert!(row.ready);
+    let compiled: daimyo_config::CompiledRevision = serde_json::from_value(row.compiled).unwrap();
+    assert_eq!(
+        compiled.image,
+        format!("registry.example/daimyo-harness-claude-code@{DIGEST}")
+    );
+    assert_eq!(compiled.harness, Some(HarnessKind::ClaudeCode));
+    assert_eq!(compiled.operations[0].name.as_str(), "ask");
+    assert_eq!(compiled.config_contents["harness"]["model"], "moira/strong");
+    let stable = daimyo_store::endpoints::get(&mut tx, "seven30", "researcher", "stable")
+        .await
+        .unwrap()
+        .expect("stable endpoint");
+    assert_eq!(stable.revision, revision.as_str());
+    tx.commit().await.unwrap();
+
+    // The attestation recheck leaves the harness revision ready.
+    let changed = daimyo_config::recheck_attestations(&store, &org(), &name, true)
+        .await
+        .expect("recheck");
+    assert_eq!(changed, 0);
+
+    // A new system prompt is a new revision; the old one is untouched.
+    let mut changed = researcher("You write haiku.");
+    if let Some(harness) = changed.harness.as_mut() {
+        assert!(matches!(
+            harness.system_prompt,
+            Some(PromptSource::Inline(_))
+        ));
+    }
+    let (outcome, _) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &name,
+        2,
+        &changed,
+        None,
+        &harness_config(),
+    )
+    .await
+    .expect("second reconcile");
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Compiled {
+            revision: RevisionId::new("r-2").unwrap(),
+            ready: true,
+        }
     );
 }

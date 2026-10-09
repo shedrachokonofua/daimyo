@@ -374,6 +374,17 @@ pub struct Resources {
     pub workspace: String,
 }
 
+impl Default for Resources {
+    /// One CPU, 2Gi of memory and the §17 default 2Gi workspace.
+    fn default() -> Self {
+        Self {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "2Gi".to_owned(),
+        }
+    }
+}
+
 /// A JSON Schema reference: a ConfigMap ref (P3) or an inline schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -439,13 +450,20 @@ impl SchemaRef {
 pub struct OperationSpec {
     /// Operation name.
     pub name: OperationName,
-    /// Input JSON Schema.
-    pub input_schema: SchemaRef,
-    /// Output JSON Schema.
-    pub output_schema: SchemaRef,
+    /// Input JSON Schema; required for image agents, defaulted for harness
+    /// agents (§6.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<SchemaRef>,
+    /// Output JSON Schema; required for image agents. On a harness agent it
+    /// makes the harness finish with a JSON object matching it (§6.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<SchemaRef>,
     /// Operation deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<Duration>,
+    /// Harness agents only: CEL over `input` producing the prompt (§6.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
 }
 
 /// Which config bundle version an agent runs.
@@ -651,6 +669,210 @@ impl SessionsSpec {
     }
 }
 
+/// The coding-agent CLI a declarative agent runs on (§6.3).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessKind {
+    /// Claude Code, `claude -p --output-format stream-json`.
+    ClaudeCode,
+    /// Codex, `codex exec --json`.
+    Codex,
+    /// omp, `omp -p --mode json`.
+    Omp,
+}
+
+impl HarnessKind {
+    /// Every harness kind, in declaration order.
+    pub const ALL: [HarnessKind; 3] = [Self::ClaudeCode, Self::Codex, Self::Omp];
+
+    /// The wire name: `claude-code`, `codex` or `omp`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Omp => "omp",
+        }
+    }
+}
+
+impl fmt::Display for HarnessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A key of a ConfigMap in the agent's `org-<org>` namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigMapKey {
+    /// ConfigMap name.
+    pub config_map: String,
+    /// Key inside the ConfigMap.
+    pub key: String,
+}
+
+/// Where a harness system prompt comes from: inline text or a ConfigMap key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PromptSource {
+    /// The prompt text itself.
+    Inline(String),
+    /// `{configMap, key}` in the agent's namespace.
+    ConfigMap(ConfigMapKey),
+}
+
+impl schemars::JsonSchema for PromptSource {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PromptSource")
+    }
+
+    /// A string or an object: structural only through
+    /// `x-kubernetes-preserve-unknown-fields` without a `type`; the
+    /// controller validates the shape when it compiles the revision.
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "The system prompt: inline text, or `{configMap, key}` naming a ConfigMap key in the agent's namespace.",
+            "x-kubernetes-preserve-unknown-fields": true,
+        })
+    }
+}
+
+/// Harness built-in tool groups to enable (§6.3); every group is off unless set.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct HarnessTools {
+    /// Shell commands.
+    #[serde(default)]
+    pub bash: bool,
+    /// Reading, searching and editing files.
+    #[serde(default)]
+    pub files: bool,
+    /// Web fetch and web search.
+    #[serde(default)]
+    pub web: bool,
+}
+
+/// A declarative agent: a built-in harness image running a coding-agent CLI (§6.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSpec {
+    /// The CLI to run.
+    pub kind: HarnessKind,
+    /// Model alias resolved by the agent's model grant (LiteLLM).
+    pub model: String,
+    /// System prompt appended to the harness's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<PromptSource>,
+    /// Skills: directories under `skills/` in the pinned ConfigBundle version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Built-in tool groups to enable.
+    #[serde(default)]
+    pub tools: HarnessTools,
+    /// Maximum agent turns per task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+}
+
+impl HarnessSpec {
+    /// The operation a harness agent serves when it declares none (§6.3).
+    pub const DEFAULT_OPERATION: &'static str = "ask";
+
+    /// The `ask` input schema: `{prompt, files?}`.
+    ///
+    /// `files` are workspace paths (strings or `{path}` objects) the prompt
+    /// refers to.
+    pub fn ask_input_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["prompt"],
+            "properties": {
+                "prompt": { "type": "string", "minLength": 1 },
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "required": ["path"],
+                                "properties": { "path": { "type": "string" } }
+                            }
+                        ]
+                    }
+                }
+            }
+        })
+    }
+
+    /// The default output schema: `{text, artifacts?}`.
+    pub fn text_output_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string" },
+                "artifacts": { "type": "array" }
+            }
+        })
+    }
+}
+
+impl AgentSpec {
+    /// The operations the agent serves, with the harness defaults applied (§6.3).
+    ///
+    /// Image agents' operations are returned as declared. A harness agent
+    /// that declares none serves `ask`; a harness operation without an
+    /// `inputSchema` takes the `ask` input (or any object when it has a
+    /// `promptTemplate`), and one without an `outputSchema` returns `{text}`.
+    pub fn served_operations(&self) -> Vec<OperationSpec> {
+        if self.harness.is_none() {
+            return self.operations.clone();
+        }
+        if self.operations.is_empty() {
+            return vec![OperationSpec {
+                name: OperationName::new(HarnessSpec::DEFAULT_OPERATION)
+                    .expect("`ask` is a valid operation name"),
+                input_schema: Some(SchemaRef::Inline(HarnessSpec::ask_input_schema().into())),
+                output_schema: Some(SchemaRef::Inline(HarnessSpec::text_output_schema().into())),
+                deadline: None,
+                prompt_template: None,
+            }];
+        }
+        self.operations
+            .iter()
+            .map(|operation| {
+                let mut served = operation.clone();
+                served.input_schema.get_or_insert_with(|| {
+                    let schema = if operation.prompt_template.is_some() {
+                        serde_json::json!({ "type": "object" })
+                    } else {
+                        HarnessSpec::ask_input_schema()
+                    };
+                    SchemaRef::Inline(schema.into())
+                });
+                served.output_schema.get_or_insert_with(|| {
+                    SchemaRef::Inline(HarnessSpec::text_output_schema().into())
+                });
+                served
+            })
+            .collect()
+    }
+}
+
 /// `Agent` spec (§6.1).
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[kube(
@@ -668,16 +890,25 @@ pub struct AgentSpec {
     /// What the agent does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Contract version, e.g. `v1`.
+    /// Contract version, e.g. `v1`; defaults to `v1`.
+    #[serde(default = "default_contract")]
     pub contract: String,
-    /// Container image, by digest once ready (§6.2).
-    pub image: String,
-    /// Container resources.
+    /// Container image, by digest once ready (§6.2). Exactly one of `image`
+    /// and `harness` is set (condition `HarnessAndImage`, §6.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A declarative agent compiled onto a built-in harness image (§6.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessSpec>,
+    /// Container resources; defaults to 1 CPU, 2Gi memory, 2Gi workspace.
+    #[serde(default)]
     pub resources: Resources,
-    /// Operations the agent serves.
+    /// Operations the agent serves; a harness agent without any serves `ask`.
+    #[serde(default)]
     pub operations: Vec<OperationSpec>,
-    /// Config bundle to run.
-    pub config: ConfigRef,
+    /// Config bundle to run; absent means an empty bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ConfigRef>,
     /// Grants the agent may request.
     #[serde(default)]
     pub grants: Vec<GrantSpec>,
@@ -696,6 +927,11 @@ pub struct AgentSpec {
     /// Session support (§11a.1); absent means one-shot tasks only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<SessionsSpec>,
+}
+
+/// The contract version an `Agent` without `contract` runs (§13).
+fn default_contract() -> String {
+    "v1".to_owned()
 }
 
 /// One version of a config bundle (P2).
@@ -897,10 +1133,14 @@ mod tests {
         assert_eq!(spec.operations[0].name.as_str(), "shape");
         assert_eq!(spec.operations[0].deadline.unwrap().as_secs(), 2700);
         assert_eq!(
-            spec.operations[0].input_schema.config_map(),
+            spec.operations[0]
+                .input_schema
+                .as_ref()
+                .unwrap()
+                .config_map(),
             Some(("marrow-schemas", "shape.input.json"))
         );
-        assert_eq!(spec.config.version, 7);
+        assert_eq!(spec.config.as_ref().unwrap().version, 7);
         assert_eq!(spec.grants[0].model.as_ref().unwrap().budget_usd, Some(5.0));
         assert_eq!(
             spec.grants[1].git.as_ref().unwrap().access,
@@ -1092,6 +1332,163 @@ mod tests {
         assert_eq!(quotas.concurrent_sessions(), 2);
         let rendered = serde_json::to_value(&quotas).unwrap();
         assert_eq!(rendered["concurrentSessions"], 2);
+    }
+
+    /// The §6.3 example, verbatim. `schedules` (M8) is not modeled yet and is
+    /// ignored. kubectl and the apiserver speak JSON, so the YAML is read
+    /// into a JSON value first, as `kubectl apply` would send it (serde_yaml
+    /// expects YAML tags for externally tagged enums such as `auth`).
+    const RESEARCHER: &str = r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata: { name: researcher, namespace: org-personal }
+spec:
+  project: personal
+  harness:
+    kind: claude-code          # claude-code | codex | omp
+    model: opus                # model alias resolved by the model grant (LiteLLM)
+    systemPrompt: |            # or { configMap: name, key: prompt.md }
+      You research topics and write cited reports.
+    skills: [deep-research]    # files under skills/ in the referenced ConfigBundle version
+    tools: { bash: true, files: true, web: true }   # harness built-ins to enable
+    maxTurns: 200
+  operations:
+    - name: ask                # input {prompt, files?}; output {text, artifacts?}
+      deadline: 2h
+  grants:
+    - name: models
+      model: { models: [opus], budgetUsd: 5 }
+    - name: deskplane
+      mcp: { url: http://deskplane-mcp.deskplane.svc:8100/mcp, auth: { secret: { secret: { path: orgs/personal/deskplane, key: token }, header: { name: Authorization }, prefix: Bearer } }, tools: [scrape, search_web] }
+  sessions: { enabled: true }
+  schedules: []
+"#;
+
+    /// Parses an `Agent` manifest the way `kubectl apply` submits it.
+    fn agent_from_yaml(yaml: &str) -> Agent {
+        let value: Value = serde_yaml::from_str(yaml).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn harness_agent_round_trips_the_6_3_example() {
+        let agent = agent_from_yaml(RESEARCHER);
+        assert_eq!(agent.metadata.name.as_deref(), Some("researcher"));
+        assert_eq!(agent.metadata.namespace.as_deref(), Some("org-personal"));
+        let spec = &agent.spec;
+        let harness = spec.harness.as_ref().expect("harness is set");
+        assert_eq!(harness.kind, HarnessKind::ClaudeCode);
+        assert_eq!(harness.model, "opus");
+        assert_eq!(
+            harness.system_prompt,
+            Some(PromptSource::Inline(
+                "You research topics and write cited reports.\n".to_owned()
+            ))
+        );
+        assert_eq!(harness.skills, ["deep-research"]);
+        assert_eq!(
+            harness.tools,
+            HarnessTools {
+                bash: true,
+                files: true,
+                web: true
+            }
+        );
+        assert_eq!(harness.max_turns, Some(200));
+        assert_eq!(spec.image, None);
+        assert_eq!(spec.contract, "v1", "contract defaults to v1");
+        assert_eq!(spec.resources, Resources::default());
+        assert_eq!(spec.config, None);
+        assert_eq!(spec.operations[0].deadline.unwrap().as_secs(), 7200);
+        assert_eq!(
+            spec.grants[1].mcp.as_ref().unwrap().tools.as_deref(),
+            Some(&["scrape".to_owned(), "search_web".to_owned()][..])
+        );
+
+        let rendered = serde_yaml::to_string(&serde_json::to_value(&agent).unwrap()).unwrap();
+        let reparsed = agent_from_yaml(&rendered);
+        assert_eq!(reparsed.spec, agent.spec, "the CR round-trips");
+        let json = serde_json::to_value(&agent.spec).unwrap();
+        assert!(json.get("image").is_none(), "an absent image stays absent");
+        assert_eq!(json["harness"]["kind"], "claude-code");
+        assert_eq!(json["harness"]["maxTurns"], 200);
+    }
+
+    #[test]
+    fn harness_system_prompt_accepts_a_configmap_ref() {
+        let harness: HarnessSpec = serde_json::from_value(json!({
+            "kind": "codex",
+            "model": "moira/strong",
+            "systemPrompt": { "configMap": "researcher", "key": "prompt.md" }
+        }))
+        .unwrap();
+        assert_eq!(
+            harness.system_prompt,
+            Some(PromptSource::ConfigMap(ConfigMapKey {
+                config_map: "researcher".to_owned(),
+                key: "prompt.md".to_owned(),
+            }))
+        );
+        assert_eq!(harness.tools, HarnessTools::default(), "tools default off");
+    }
+
+    #[test]
+    fn agent_crd_admits_harness_agents() {
+        use kube::CustomResourceExt;
+        let crd = serde_json::to_value(Agent::crd()).unwrap();
+        let spec = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        let required: Vec<&str> = spec["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(required, ["project"], "only project is required");
+        let harness = &spec["properties"]["harness"];
+        assert_eq!(
+            harness["properties"]["kind"]["enum"],
+            json!(["claude-code", "codex", "omp"])
+        );
+        assert_eq!(
+            harness["properties"]["systemPrompt"]["x-kubernetes-preserve-unknown-fields"],
+            true
+        );
+    }
+
+    #[test]
+    fn served_operations_apply_the_harness_defaults() {
+        let agent = agent_from_yaml(RESEARCHER);
+        let mut spec = agent.spec;
+        spec.operations.clear();
+        let served = spec.served_operations();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].name.as_str(), "ask");
+        assert_eq!(
+            served[0].input_schema.as_ref().unwrap().inline(),
+            Some(&HarnessSpec::ask_input_schema())
+        );
+        assert_eq!(
+            served[0].output_schema.as_ref().unwrap().inline(),
+            Some(&HarnessSpec::text_output_schema())
+        );
+
+        spec.operations = serde_json::from_value(json!([
+            { "name": "summarize", "promptTemplate": "'Summarize ' + input.url" }
+        ]))
+        .unwrap();
+        let served = spec.served_operations();
+        assert_eq!(
+            served[0].input_schema.as_ref().unwrap().inline(),
+            Some(&json!({ "type": "object" })),
+            "a templated operation takes any object"
+        );
+
+        spec.harness = None;
+        assert_eq!(
+            spec.served_operations(),
+            spec.operations,
+            "image agents serve their operations as declared"
+        );
     }
 }
 

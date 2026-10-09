@@ -124,7 +124,7 @@ impl Supervisor {
             ));
         }
         let compiled = load_compiled(&mut tx, &row).await?;
-        let context = task_context(&row, compiled.config.version)?;
+        let context = task_context(&row, compiled.config_version())?;
         let org = row.org().map_err(|err| err.to_string())?;
         let events = TaskEvents::new(&org, &context.project, &context.agent, task);
         Ok(Self {

@@ -251,6 +251,7 @@ async fn seed(
 ) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/marrow@sha256:4f".to_owned(),
+        harness: None,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new("say").unwrap(),
@@ -275,10 +276,10 @@ async fn seed(
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),
-        config: ConfigRef {
+        config: Some(ConfigRef {
             bundle: "marrow".into(),
             version: 7,
-        },
+        }),
         config_contents: json!({}),
         content_hash: "hash".into(),
     };
@@ -291,7 +292,8 @@ async fn seed(
             project: project.clone(),
             description: None,
             contract: "v1".into(),
-            image: compiled.image.clone(),
+            image: Some(compiled.image.clone()),
+            harness: None,
             resources: compiled.resources.clone(),
             operations: Vec::new(),
             config: compiled.config.clone(),

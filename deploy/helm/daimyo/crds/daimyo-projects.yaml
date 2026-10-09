@@ -45,12 +45,6 @@ spec:
                 description: Project quotas, overriding the org's.
                 nullable: true
                 properties:
-                  concurrentTasks:
-                    description: Concurrent tasks allowed; defaults to 10 (§17).
-                    format: uint32
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
                   concurrentSandboxes:
                     description: Concurrent sandboxes allowed; defaults to 10 (§17).
                     format: uint32
@@ -59,6 +53,12 @@ spec:
                     type: integer
                   concurrentSessions:
                     description: Concurrent hot sessions allowed; defaults to 5 (§17).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  concurrentTasks:
+                    description: Concurrent tasks allowed; defaults to 10 (§17).
                     format: uint32
                     minimum: 0.0
                     nullable: true

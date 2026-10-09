@@ -11,7 +11,8 @@ use daimyo_types::crd::{AgentSpec, Condition, PolicySpec, WorkflowSpec};
 pub use daimyo_expr::CEL_INVALID_REASON as CEL_INVALID;
 
 /// Compiles every CEL expression in an `Agent` spec: each trigger's `filter`
-/// and `input` (§6.1).
+/// and `input` (§6.1), and each harness operation's `promptTemplate`
+/// (§6.3).
 ///
 /// Returns the `Ready=False` conditions, one per expression that does not
 /// compile; an empty vector means every expression compiled.
@@ -30,6 +31,16 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
         {
             conditions.push(cel_invalid(format!(
                 "triggers[{index}].input expression is invalid: {err}"
+            )));
+        }
+    }
+    for operation in &agent.operations {
+        if let Some(template) = &operation.prompt_template
+            && let Err(err) = Expr::compile(template)
+        {
+            conditions.push(cel_invalid(format!(
+                "operations[{}].promptTemplate expression is invalid: {err}",
+                operation.name
             )));
         }
     }
@@ -145,6 +156,29 @@ mod tests {
         assert_eq!(conditions[0].reason, CEL_INVALID_REASON);
         assert!(
             conditions[0].message.contains("triggers[0].filter"),
+            "{}",
+            conditions[0].message
+        );
+    }
+
+    #[test]
+    fn invalid_prompt_template_is_cel_invalid() {
+        let agent: AgentSpec = serde_json::from_value(json!({
+            "project": "personal",
+            "harness": {"kind": "claude-code", "model": "opus"},
+            "operations": [
+                {"name": "ask"},
+                {"name": "triage", "promptTemplate": "'Triage ' + input."}
+            ]
+        }))
+        .unwrap();
+        let conditions = validate_agent_cel(&agent);
+        assert_eq!(conditions.len(), 1, "{conditions:?}");
+        assert_eq!(conditions[0].reason, CEL_INVALID_REASON);
+        assert!(
+            conditions[0]
+                .message
+                .contains("operations[triage].promptTemplate"),
             "{}",
             conditions[0].message
         );

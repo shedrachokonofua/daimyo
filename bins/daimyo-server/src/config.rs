@@ -1,7 +1,9 @@
 //! The server's configuration file (`daimyo.toml`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use daimyo_types::crd::HarnessKind;
 use serde::Deserialize;
 use url::Url;
 
@@ -49,6 +51,9 @@ pub struct Config {
     /// The dev and e2e configs set this false.
     #[serde(default = "default_true")]
     pub require_attestations: bool,
+    /// Built-in harness images declarative agents compile onto (§6.3).
+    #[serde(default)]
+    pub harness: HarnessSection,
 }
 /// PostgreSQL connection URLs.
 #[derive(Clone, Debug, Deserialize)]
@@ -275,6 +280,19 @@ pub struct SandboxSection {
     pub image_pull_secrets: Option<Vec<String>>,
 }
 
+/// Built-in harness images (§6.3, M7 Y5).
+///
+/// `[harness.images]` maps each kind (`claude-code`, `codex`, `omp`) to its
+/// image pinned to a digest; a harness agent whose kind has no entry does
+/// not compile (`HarnessImageMissing`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HarnessSection {
+    /// Image per harness kind, `name@sha256:<hex>`.
+    #[serde(default)]
+    pub images: BTreeMap<HarnessKind, String>,
+}
+
 /// Which launcher the config selects.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -402,5 +420,44 @@ impl Roles {
             }
         }
         Ok(roles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dev config plus the `[launcher]` section `scripts/dev-native.sh` supplies.
+    fn dev(extra: &str) -> Result<Config, toml::de::Error> {
+        let dev = include_str!("../../../deploy/dev/daimyo.toml");
+        toml::from_str(&format!(
+            "{dev}\n[launcher]\nkind = \"fake\"\nsidecarImage = \"sidecar\"\n{extra}"
+        ))
+    }
+
+    #[test]
+    fn harness_images_default_to_none() {
+        let config = dev("").unwrap();
+        assert!(config.harness.images.is_empty());
+    }
+
+    #[test]
+    fn harness_images_are_keyed_by_kind() {
+        let config = dev(&format!(
+            "[harness.images]\nclaude-code = \"registry.example/daimyo-harness-claude-code@sha256:{}\"\n",
+            "a".repeat(64)
+        ))
+        .unwrap();
+        assert_eq!(
+            config.harness.images[&HarnessKind::ClaudeCode],
+            format!(
+                "registry.example/daimyo-harness-claude-code@sha256:{}",
+                "a".repeat(64)
+            )
+        );
+        assert!(
+            dev("[harness.images]\ncursor = \"x\"\n").is_err(),
+            "unknown kinds are rejected"
+        );
     }
 }

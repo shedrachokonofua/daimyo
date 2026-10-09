@@ -163,6 +163,17 @@ config:
     sidecarImage: ""
     # -- `imagePullSecrets` set on every task pod (private registries).
     imagePullSecrets: []
+  harness:
+    # -- Built-in harness images declarative agents compile onto (spec §6.3),
+    # keyed by kind (`claude-code`, `codex`, `omp`), each pinned to a digest.
+    # CI publishes `daimyo-harness-<kind>` from `harness/<kind>/Dockerfile`;
+    # set the digest of the build to deploy, e.g.
+    # `claude-code: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-harness-claude-code@sha256:<hex>`.
+    # A harness agent whose kind is absent stays `Ready=False`
+    # (`HarnessImageMissing`). Harness images are platform images: their
+    # revisions are not gated on org attestations. Pull credentials come from
+    # `launcher.imagePullSecrets`.
+    images: {}
   # -- `roles.*` is intentionally not set here: roles come from `--roles`
   # (`.Values.roles`), so CLI and config cannot disagree.
 

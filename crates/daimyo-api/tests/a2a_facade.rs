@@ -397,7 +397,8 @@ fn agent_spec() -> AgentSpec {
         project: ProjectName::new(PROJECT).unwrap(),
         description: Some("An echo agent.".to_owned()),
         contract: "v1".to_owned(),
-        image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
+        image: Some("registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned()),
+        harness: None,
         resources: Resources {
             cpu: "1".to_owned(),
             memory: "2Gi".to_owned(),
@@ -405,21 +406,22 @@ fn agent_spec() -> AgentSpec {
         },
         operations: vec![OperationSpec {
             name: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
-            input_schema: SchemaRef::Inline(
+            input_schema: Some(SchemaRef::Inline(
                 json!({
                     "type": "object",
                     "properties": { "text": { "type": "string" } },
                     "required": ["text"],
                 })
                 .into(),
-            ),
-            output_schema: SchemaRef::Inline(json!({ "type": "object" }).into()),
+            )),
+            output_schema: Some(SchemaRef::Inline(json!({ "type": "object" }).into())),
             deadline: None,
+            prompt_template: None,
         }],
-        config: ConfigRef {
+        config: Some(ConfigRef {
             bundle: "marrow".to_owned(),
             version: 1,
-        },
+        }),
         grants: Vec::new(),
         sandboxes: Vec::new(),
         calls: Vec::new(),

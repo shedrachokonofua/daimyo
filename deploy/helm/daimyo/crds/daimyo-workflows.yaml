@@ -48,14 +48,14 @@ spec:
                   properties:
                     agent:
                       type: object
+                    approval:
+                      type: object
                     condition:
                       type: string
                     else:
                       items:
                         type: object
                       type: array
-                    approval:
-                      type: object
                     id:
                       type: string
                     loop:

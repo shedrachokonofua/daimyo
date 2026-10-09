@@ -1,0 +1,60 @@
+# A declarative harness agent (spec §6.3, M7): Claude Code headless on the
+# built-in `daimyo-harness-claude-code` image, with no image of its own.
+#
+# Applied to the org's configuration namespace:
+#   kubectl --context <host> apply -n org-personal -f deploy/examples/researcher.yaml
+#
+# The controller compiles it onto the server's claude-code harness image
+# (Helm `config.harness.images.claude-code`, pinned by digest) and renders
+# the harness config (system prompt, enabled tools, model alias, maxTurns,
+# operations) into the revision, so a prompt change is a new revision.
+# Without `operations` the agent serves `ask`: input {prompt, files?},
+# output {text}.
+#
+# At runtime Claude Code calls `moira/strong` through the sidecar's model
+# grant (ANTHROPIC_BASE_URL = the sidecar's LiteLLM proxy, LiteLLM's
+# Anthropic `/v1/messages`); the VM never holds a key. The Deskplane grant
+# becomes `DAIMYO_MCP_SERVERS`, which the runner writes into Claude Code's
+# `--mcp-config`; only `scrape` and `search_web` pass the sidecar's
+# allowlist. Claude Code's own WebSearch is an Anthropic server tool that a
+# LiteLLM alias on another provider cannot serve, so `web` stays off and
+# Deskplane does the browsing.
+#
+#   daimyoctl task create personal/researcher ask \
+#     --input '{"prompt": "What changed in CEL 0.24? Cite sources."}'
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: researcher
+  namespace: org-personal
+spec:
+  project: personal
+  description: Researches topics on the web and writes cited reports.
+  harness:
+    kind: claude-code
+    model: moira/strong
+    systemPrompt: |
+      You research topics and write cited reports. Use the Deskplane tools
+      (search_web, then scrape) to find and read primary sources, and cite
+      every claim with its URL. Finish with the report as your answer.
+    tools: {bash: true, files: true, web: false}
+    maxTurns: 200
+  resources: {cpu: "1", memory: 2Gi, workspace: 2Gi}
+  operations:
+    - name: ask
+      deadline: 2h
+  grants:
+    - name: models
+      model: {models: [moira/strong], budgetUsd: 5}
+    - name: deskplane
+      mcp:
+        url: http://deskplane-mcp.deskplane.svc:8100/mcp
+        auth:
+          secret:
+            secret: {path: orgs/personal/deskplane, key: token}
+            header: {name: Authorization}
+            prefix: Bearer
+        tools: [scrape, search_web]
+  sessions: {enabled: true}
+  endpoints:
+    stable: {revision: latest}

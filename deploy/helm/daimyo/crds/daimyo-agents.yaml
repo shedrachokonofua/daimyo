@@ -34,7 +34,8 @@ spec:
                   type: string
                 type: array
               config:
-                description: Config bundle to run.
+                description: Config bundle to run; absent means an empty bundle.
+                nullable: true
                 properties:
                   bundle:
                     description: Bundle name.
@@ -49,7 +50,8 @@ spec:
                 - version
                 type: object
               contract:
-                description: Contract version, e.g. `v1`.
+                default: v1
+                description: Contract version, e.g. `v1`; defaults to `v1`.
                 type: string
               description:
                 description: What the agent does.
@@ -151,17 +153,6 @@ spec:
                           - required:
                             - taskToken
                           properties:
-                            taskToken:
-                              description: |-
-                                A task token with the configured `aud`, for MCP servers that trust
-                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
-                              properties:
-                                audience:
-                                  description: Audience the task token is minted for.
-                                  type: string
-                              required:
-                              - audience
-                              type: object
                             secret:
                               description: A secret from OpenBao, sent in the configured header.
                               properties:
@@ -194,6 +185,17 @@ spec:
                               required:
                               - header
                               - secret
+                              type: object
+                            taskToken:
+                              description: |-
+                                A task token with the configured `aud`, for MCP servers that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the task token is minted for.
+                                  type: string
+                              required:
+                              - audience
                               type: object
                           type: object
                         tools:
@@ -234,11 +236,67 @@ spec:
                   - name
                   type: object
                 type: array
+              harness:
+                description: A declarative agent compiled onto a built-in harness image (§6.3).
+                nullable: true
+                properties:
+                  kind:
+                    description: The CLI to run.
+                    enum:
+                    - claude-code
+                    - codex
+                    - omp
+                    type: string
+                  maxTurns:
+                    description: Maximum agent turns per task.
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  model:
+                    description: Model alias resolved by the agent's model grant (LiteLLM).
+                    type: string
+                  skills:
+                    description: 'Skills: directories under `skills/` in the pinned ConfigBundle version.'
+                    items:
+                      type: string
+                    type: array
+                  systemPrompt:
+                    description: System prompt appended to the harness's own.
+                    x-kubernetes-preserve-unknown-fields: true
+                  tools:
+                    default:
+                      bash: false
+                      files: false
+                      web: false
+                    description: Built-in tool groups to enable.
+                    properties:
+                      bash:
+                        default: false
+                        description: Shell commands.
+                        type: boolean
+                      files:
+                        default: false
+                        description: Reading, searching and editing files.
+                        type: boolean
+                      web:
+                        default: false
+                        description: Web fetch and web search.
+                        type: boolean
+                    type: object
+                required:
+                - kind
+                - model
+                type: object
               image:
-                description: Container image, by digest once ready (§6.2).
+                description: |-
+                  Container image, by digest once ready (§6.2). Exactly one of `image`
+                  and `harness` is set (condition `HarnessAndImage`, §6.3).
+                nullable: true
                 type: string
               operations:
-                description: Operations the agent serves.
+                default: []
+                description: Operations the agent serves; a harness agent without any serves `ask`.
                 items:
                   description: One operation an agent serves (§6.1).
                   properties:
@@ -248,7 +306,10 @@ spec:
                       pattern: ^[0-9]+(s|m|h|d)$
                       type: string
                     inputSchema:
-                      description: Input JSON Schema.
+                      description: |-
+                        Input JSON Schema; required for image agents, defaulted for harness
+                        agents (§6.3).
+                      nullable: true
                       properties:
                         $ref:
                           description: The reference string.
@@ -260,17 +321,22 @@ spec:
                       pattern: ^[a-z][a-z0-9-]{0,62}$
                       type: string
                     outputSchema:
-                      description: Output JSON Schema.
+                      description: |-
+                        Output JSON Schema; required for image agents. On a harness agent it
+                        makes the harness finish with a JSON object matching it (§6.3).
+                      nullable: true
                       properties:
                         $ref:
                           description: The reference string.
                           type: string
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
+                    promptTemplate:
+                      description: 'Harness agents only: CEL over `input` producing the prompt (§6.3).'
+                      nullable: true
+                      type: string
                   required:
-                  - inputSchema
                   - name
-                  - outputSchema
                   type: object
                 type: array
               project:
@@ -278,7 +344,11 @@ spec:
                 pattern: ^[a-z][a-z0-9-]{1,30}$
                 type: string
               resources:
-                description: Container resources.
+                default:
+                  cpu: '1'
+                  memory: 2Gi
+                  workspace: 2Gi
+                description: Container resources; defaults to 1 CPU, 2Gi memory, 2Gi workspace.
                 properties:
                   cpu:
                     description: CPU request/limit, e.g. `1`.
@@ -347,12 +417,7 @@ spec:
                   type: object
                 type: array
             required:
-            - config
-            - contract
-            - image
-            - operations
             - project
-            - resources
             type: object
           status:
             description: The status subresource every Daimyo resource carries.
