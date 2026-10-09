@@ -41,6 +41,14 @@ migrate:
 
 secrets:
   postgres: daimyo-e2e-postgres
+  postgresApi: daimyo-e2e-postgres
+  postgresEngine: daimyo-e2e-postgres
+
+secretFiles:
+  litellmAdminKey:
+    secretName: daimyo-e2e-litellm
+    key: admin-key
+    mountPath: /etc/daimyo/secrets/litellm-admin-key
 config:
   publicBaseUrl: http://127.0.0.1:8080
   listen: 0.0.0.0:8080
