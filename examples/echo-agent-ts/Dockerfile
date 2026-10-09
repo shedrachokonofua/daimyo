@@ -1,6 +1,6 @@
 # Build from the repository root:
 #   docker build -f examples/echo-agent-ts/Dockerfile .
-FROM oven/bun:1.3.14-slim AS build
+FROM docker.io/oven/bun:1.3.14-slim AS build
 
 WORKDIR /repo
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock* ./sdk/typescript/daimyo-agent-sdk/
@@ -13,7 +13,7 @@ WORKDIR /repo/examples/echo-agent-ts
 COPY examples/echo-agent-ts/package.json examples/echo-agent-ts/tsconfig.json examples/echo-agent-ts/agent.ts ./
 RUN bun install && bunx tsc --noEmit
 
-FROM oven/bun:1.3.14-slim
+FROM docker.io/oven/bun:1.3.14-slim
 
 RUN useradd --create-home --uid 10001 daimyo \
     && mkdir -p /repo/sdk/typescript /repo/examples/echo-agent-ts \

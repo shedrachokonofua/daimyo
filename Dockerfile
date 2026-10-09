@@ -26,7 +26,7 @@
 # ---------------------------------------------------------------------------
 # Planner: dependency recipe for the chef layer.
 # ---------------------------------------------------------------------------
-FROM rust:1.97-bookworm AS planner
+FROM docker.io/library/rust:1.97-bookworm AS planner
 WORKDIR /src
 RUN cargo install --locked --version 0.1.71 cargo-chef
 COPY Cargo.toml Cargo.lock ./
@@ -37,7 +37,7 @@ RUN cargo chef prepare --recipe-path /tmp/recipe.json
 # ---------------------------------------------------------------------------
 # Cacher: third-party deps compiled once, reused across source edits.
 # ---------------------------------------------------------------------------
-FROM rust:1.97-bookworm AS cacher
+FROM docker.io/library/rust:1.97-bookworm AS cacher
 WORKDIR /src
 ENV SQLX_OFFLINE=true \
     CARGO_TERM_COLOR=never

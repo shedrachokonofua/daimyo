@@ -13,7 +13,7 @@
 # Rebuilt by the `build:ci` job when this directory changes; check/test jobs
 # run on the image that change produced (via `needs`, optional when skipped).
 
-FROM rust:1.97-bookworm
+FROM docker.io/library/rust:1.97-bookworm
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

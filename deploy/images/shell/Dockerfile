@@ -6,16 +6,21 @@
 #
 #   docker build -t daimyo/sandbox-shell:dev deploy/images/shell
 
-FROM debian:bookworm-slim
+FROM docker.io/library/debian:bookworm-slim
 
+# Playwright (installed in the browser image built FROM this one) needs
+# Node >= 20; bookworm ships Node 18, so take the active LTS from nodesource
+# (whose `nodejs` package already bundles npm).
 RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
         curl \
         git \
         nodejs \
-        npm \
         python3 \
         unzip \
     && rm -rf /var/lib/apt/lists/*

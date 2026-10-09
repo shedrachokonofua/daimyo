@@ -1,6 +1,6 @@
 # Build from the repository root:
 #   docker build -f examples/echo-agent/Dockerfile .
-FROM python:3.12-slim
+FROM docker.io/library/python:3.12-slim
 
 RUN useradd --create-home --uid 10001 daimyo \
     && mkdir -p /sdk/python /app \
