@@ -265,16 +265,14 @@ pub async fn run(
     let path = format!("/v1/runs/{}/events", run.id);
     let mut final_state = run.state.clone();
     client
-        .events(&path, |_sequence, event_type, data| {
+        .follow(&path, None, |_sequence, event_type, data| {
             print_event(event_type, data, format);
-            if event_type == "daimyo.run.state.v1"
-                && let Some(state) = data
-                    .get("data")
-                    .and_then(|d| d.get("state"))
-                    .and_then(Value::as_str)
+            if event_type == daimyo_types::events::RUN_STATE_V1
+                && let Some(state) = client::frame_state(data)
             {
                 final_state = state.to_owned();
             }
+            client::run_frame_is_terminal(event_type, data)
         })
         .await?;
 
@@ -330,15 +328,15 @@ pub async fn runs(
             print_json(&run, format);
         }
         RunsAction::Events { id, after } => {
-            let path = match after {
-                Some(after) => format!("/v1/runs/{id}/events?after={after}"),
-                None => format!("/v1/runs/{id}/events"),
-            };
             client
-                .events(&path, |sequence, event_type, data| {
-                    let _ = sequence;
-                    print_event(event_type, data, format);
-                })
+                .follow(
+                    &format!("/v1/runs/{id}/events"),
+                    after,
+                    |_sequence, event_type, data| {
+                        print_event(event_type, data, format);
+                        client::run_frame_is_terminal(event_type, data)
+                    },
+                )
                 .await?;
         }
         RunsAction::Cancel { id } => {
@@ -473,15 +471,17 @@ pub async fn workflows(
             print_json(&run, format);
         }
         WorkflowsAction::Events { id, after } => {
-            let path = match after {
-                Some(after) => format!("/v1/workflow-runs/{id}/events?after={after}"),
-                None => format!("/v1/workflow-runs/{id}/events"),
-            };
+            // JetStream sequences fit i64 for any realistic stream.
+            let after = after.map(|after| i64::try_from(after).unwrap_or(i64::MAX));
             client
-                .events(&path, |sequence, event_type, data| {
-                    let _ = sequence;
-                    print_event(event_type, data, format);
-                })
+                .follow(
+                    &format!("/v1/workflow-runs/{id}/events"),
+                    after,
+                    |_sequence, event_type, data| {
+                        print_event(event_type, data, format);
+                        client::workflow_frame_is_terminal(event_type, data)
+                    },
+                )
                 .await?;
         }
         WorkflowsAction::Cancel { id } => {

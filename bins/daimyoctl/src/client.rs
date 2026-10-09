@@ -1,11 +1,17 @@
 //! HTTP client for the Daimyo API used by `daimyoctl`.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+/// How long [`Client::follow`] keeps reconnecting without a new frame.
+const FOLLOW_STALL: Duration = Duration::from_secs(300);
+/// First and largest delay between [`Client::follow`] reconnects.
+const FOLLOW_BACKOFF_MIN: Duration = Duration::from_millis(500);
+const FOLLOW_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 /// Where the CLI finds the server and its token.
 #[derive(Clone, Debug)]
@@ -114,16 +120,64 @@ impl Client {
         Self::sse_loop(response, |_id, event, data| on_event(event, data)).await
     }
 
-    /// Streams the SSE body of `path`, invoking `on_event` for every frame.
+    /// Streams an `/events` endpoint (from `after`, when set) until
+    /// `on_event` reports a terminal frame.
     ///
-    /// Returns when the server closes the stream, which happens after the
-    /// run's terminal event.
-    pub async fn events<F>(&self, path: &str, on_event: F) -> Result<()>
+    /// A server restart (rolling update, a killed replica) severs the SSE
+    /// stream while the run carries on under another replica (§8.4), so a
+    /// stream that ends or fails before the terminal frame is resumed with
+    /// `?after=<last id>`: no event is lost or printed twice. Connection
+    /// failures and 5xx responses are retried; any other status fails at
+    /// once. Gives up after [`FOLLOW_STALL`] without a new frame.
+    pub async fn follow<F>(&self, path: &str, after: Option<i64>, mut on_event: F) -> Result<()>
     where
-        F: FnMut(i64, &str, &Value),
+        F: FnMut(i64, &str, &Value) -> bool,
     {
-        let response = self.request(self.http.get(self.url(path))).await?;
-        Self::sse_loop(response, on_event).await
+        let mut after = after;
+        let mut done = false;
+        let mut last_progress = Instant::now();
+        let mut backoff = FOLLOW_BACKOFF_MIN;
+        loop {
+            let url = match after {
+                Some(after) => format!("{path}?after={after}"),
+                None => path.to_owned(),
+            };
+            let mut progressed = false;
+            let error = match self.send_retryable(self.http.get(self.url(&url))).await? {
+                Ok(response) => Self::sse_loop(response, |id, event, data| {
+                    if done {
+                        return;
+                    }
+                    if id > 0 {
+                        after = Some(id);
+                    }
+                    progressed = true;
+                    done = on_event(id, event, data);
+                })
+                .await
+                .err(),
+                Err(error) => Some(error),
+            };
+            if done {
+                return Ok(());
+            }
+            if progressed {
+                last_progress = Instant::now();
+                backoff = FOLLOW_BACKOFF_MIN;
+            }
+            if last_progress.elapsed() >= FOLLOW_STALL {
+                let reason = error.map_or_else(
+                    || "the server kept closing the stream".to_owned(),
+                    |error| format!("{error:#}"),
+                );
+                bail!(
+                    "the event stream {path} made no progress for {}s: {reason}",
+                    FOLLOW_STALL.as_secs()
+                );
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(FOLLOW_BACKOFF_MAX);
+        }
     }
 
     /// Parses the SSE body of `response`, invoking `on_event` per frame.
@@ -170,23 +224,65 @@ impl Client {
 
     /// Sends a request, attaching the bearer token.
     async fn request(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        match self.send_retryable(request).await? {
+            Ok(response) => Ok(response),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Sends `request` with the bearer token. `Ok(Err(_))` is a retryable
+    /// failure (no connection, or a 5xx while a replica restarts); `Err(_)`
+    /// is final (any other non-success status).
+    async fn send_retryable(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Result<reqwest::Response>> {
         let request = match &self.token {
             Some(token) => request.bearer_auth(token),
             None => request,
         };
-        let response = request.send().await.context("the request failed")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            bail!("the api returned {status}: {body}");
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => return Ok(Err(anyhow::Error::new(error).context("the request failed"))),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Ok(response));
         }
-        Ok(response)
+        let body = response.text().await.unwrap_or_default();
+        let error = anyhow::anyhow!("the api returned {status}: {body}");
+        if status.is_server_error() {
+            Ok(Err(error))
+        } else {
+            Err(error)
+        }
     }
 
     /// The absolute URL for `path`.
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.server, path)
     }
+}
+
+/// Whether a run event frame is the run's terminal state (§8.1).
+pub fn run_frame_is_terminal(event_type: &str, data: &Value) -> bool {
+    event_type == daimyo_types::events::RUN_STATE_V1
+        && frame_state(data)
+            .and_then(|state| state.parse::<daimyo_types::run::RunState>().ok())
+            .is_some_and(daimyo_types::run::RunState::is_terminal)
+}
+
+/// Whether a workflow event frame is the workflow run's terminal state (§11.4).
+pub fn workflow_frame_is_terminal(event_type: &str, data: &Value) -> bool {
+    // The server ends the stream on these states too (daimyo-events stream.rs).
+    const TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
+    event_type == daimyo_types::events::WORKFLOW_RUN_V1
+        && frame_state(data).is_some_and(|state| TERMINAL.contains(&state))
+}
+
+/// The `state` of a state-event frame (`data.state` of the CloudEvent).
+pub fn frame_state(data: &Value) -> Option<&str> {
+    data.get("data")?.get("state")?.as_str()
 }
 
 /// Decodes a JSON body into `T`.

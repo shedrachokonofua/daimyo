@@ -38,3 +38,4 @@ rustls = { workspace = true, features = ["aws-lc-rs"] }
 [dev-dependencies]
 daimyo-a2a.workspace = true
 axum.workspace = true
+parking_lot.workspace = true

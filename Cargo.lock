@@ -1390,6 +1390,7 @@ dependencies = [
  "daimyo-types",
  "futures",
  "kube",
+ "parking_lot",
  "reqwest",
  "rustls",
  "serde",
