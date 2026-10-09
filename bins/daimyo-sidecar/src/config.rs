@@ -22,15 +22,20 @@ pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// A credential a proxy injects after stripping what the client sent.
 ///
-/// Carries the header name and the secret value; [`Credential::Debug`] prints
-/// `***` so the value never reaches logs.
+/// Carries the header name and the secret value, or nothing for an `mcp`
+/// grant whose server takes no client auth ([`Credential::none`]);
+/// [`Credential::Debug`] prints `***` so the value never reaches logs.
 #[derive(Clone)]
 pub struct Credential {
-    name: HeaderName,
-    value: SecretString,
+    header: Option<(HeaderName, SecretString)>,
 }
 
 impl Credential {
+    /// No credential: the client's are still stripped, nothing is injected.
+    pub fn none() -> Self {
+        Self { header: None }
+    }
+
     /// Builds an `Authorization: Bearer` credential from a grant token.
     pub fn bearer(token: SecretString) -> Self {
         Self::header(
@@ -59,23 +64,32 @@ impl Credential {
         http::HeaderValue::try_from(value.expose()).map_err(|_| Error::HeaderValue {
             name: name.to_string(),
         })?;
-        Ok(Self { name, value })
+        Ok(Self {
+            header: Some((name, value)),
+        })
     }
 
-    /// Writes the credential into `headers`, replacing anything the client sent.
+    /// Writes the credential into `headers`, replacing anything the client
+    /// sent; a [`Credential::none`] writes nothing.
     ///
     /// Callers must never log or persist header values.
     pub fn apply(&self, headers: &mut HeaderMap) {
-        headers.remove(&self.name);
-        if let Ok(value) = http::HeaderValue::try_from(self.value.expose()) {
-            headers.insert(self.name.clone(), value);
+        let Some((name, value)) = &self.header else {
+            return;
+        };
+        headers.remove(name);
+        if let Ok(value) = http::HeaderValue::try_from(value.expose()) {
+            headers.insert(name.clone(), value);
         }
     }
 }
 
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Credential(***)")
+        match self.header {
+            Some(_) => f.write_str("Credential(***)"),
+            None => f.write_str("Credential(none)"),
+        }
     }
 }
 
@@ -302,15 +316,19 @@ impl SidecarConfig {
                 IssuedGrant::Mcp {
                     name,
                     upstream,
-                    header,
-                    token,
+                    credential,
                     tools,
                 } => {
                     mcp = Some(route(
                         ports::MCP,
                         name,
                         upstream,
-                        Credential::header(header, token.clone())?,
+                        match credential {
+                            Some(credential) => {
+                                Credential::header(&credential.header, credential.token.clone())?
+                            }
+                            None => Credential::none(),
+                        },
                         PathRule::Mcp { name: name.clone() },
                         tools.clone(),
                     )?);

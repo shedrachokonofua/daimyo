@@ -1,0 +1,50 @@
+# An image agent using an MCP server through an `mcp` grant (§9.1). Any
+# Streamable HTTP MCP server works; the URL and tool names below are
+# placeholders for the one you run.
+#
+# Applied to the org's configuration namespace:
+#   kubectl --context <host> apply -n org-seven30 -f deploy/examples/mcp-grant.yaml
+#
+# The sidecar serves the grant at `http://127.0.0.1:15006/web/mcp` and the
+# agent's environment gets
+# `DAIMYO_MCP_SERVERS=[{"name":"web","url":"http://127.0.0.1:15006/web/mcp"}]`.
+# The `tools` allowlist means the agent only ever sees the tools it needs;
+# `tools/list` responses are filtered and any other `tools/call` is refused
+# without contacting the server.
+#
+# `auth` is optional: omit it for a server without client auth (reachable
+# only through network policy), and the sidecar strips whatever the agent
+# sends and adds no credential. For a server that needs one, add either
+#   auth: {secret: {secret: {path: orgs/seven30/web-mcp, key: token}, header: {name: Authorization}, prefix: Bearer}}
+# or, for a server that trusts Daimyo's org issuer (§7.2),
+#   auth: {taskToken: {audience: web-mcp}}
+
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: scout
+  namespace: org-seven30
+spec:
+  project: marrow
+  description: Fetches pages through an MCP server.
+  contract: v1
+  image: IMAGE
+  resources: {cpu: "250m", memory: 256Mi, workspace: 512Mi}
+  operations:
+    - name: fetch
+      inputSchema:
+        type: object
+        required: [url]
+        properties: {url: {type: string}}
+      outputSchema:
+        type: object
+        required: [text]
+        properties: {text: {type: string}}
+  config: {bundle: scout, version: 1}
+  grants:
+    - name: web
+      mcp:
+        url: http://web-mcp.example.svc:8000/mcp
+        tools: [search, fetch]
+  endpoints:
+    stable: {revision: latest}

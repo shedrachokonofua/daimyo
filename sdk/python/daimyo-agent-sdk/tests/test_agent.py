@@ -300,13 +300,13 @@ def test_environment_accessors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMYO_HTTP_PLAN_ARTIFACTS_URL", "http://127.0.0.1:15004/plan-artifacts")
     monkeypatch.setenv(
         "DAIMYO_MCP_SERVERS",
-        '[{"name": "deskplane", "url": "http://127.0.0.1:15006/deskplane/mcp"}]',
+        '[{"name": "web", "url": "http://127.0.0.1:15006/web/mcp"}]',
     )
     assert task_id() == "01J"
     assert model_base_url() == "http://127.0.0.1:15001/v1"
     assert http_grant_url("plan-artifacts") == "http://127.0.0.1:15004/plan-artifacts"
     assert mcp_servers() == [
-        {"name": "deskplane", "url": "http://127.0.0.1:15006/deskplane/mcp"}
+        {"name": "web", "url": "http://127.0.0.1:15006/web/mcp"}
     ]
 
 
@@ -319,7 +319,7 @@ def test_mcp_servers_invalid_json_raises(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("DAIMYO_MCP_SERVERS", "not json")
     with pytest.raises(ValueError, match="DAIMYO_MCP_SERVERS"):
         mcp_servers()
-    monkeypatch.setenv("DAIMYO_MCP_SERVERS", '[{"name": "deskplane"}]')
+    monkeypatch.setenv("DAIMYO_MCP_SERVERS", '[{"name": "web"}]')
     with pytest.raises(ValueError, match="DAIMYO_MCP_SERVERS"):
         mcp_servers()
 

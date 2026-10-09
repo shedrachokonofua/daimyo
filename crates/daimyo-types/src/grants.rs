@@ -82,13 +82,23 @@ pub enum IssuedGrant {
         name: String,
         /// Upstream Streamable HTTP URL of the MCP server.
         upstream: url::Url,
-        /// Name of the header the credential is sent in.
-        header: String,
-        /// The credential value, with the configured prefix applied.
-        token: SecretString,
+        /// The header the sidecar injects; `None` for a server without
+        /// client auth. Flattened, so the file keeps `header`/`token` at
+        /// the grant level.
+        #[serde(flatten)]
+        credential: Option<McpCredential>,
         /// The tool allowlist; `None` forwards every tool.
         tools: Option<Vec<String>>,
     },
+}
+
+/// The header an `mcp` grant's sidecar route sends to its server (§9.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCredential {
+    /// Name of the header the credential is sent in.
+    pub header: String,
+    /// The credential value, with the configured prefix applied.
+    pub token: SecretString,
 }
 
 /// A secret string that never appears in logs or `Debug` output.
@@ -225,10 +235,12 @@ mod tests {
         let file = GrantsFile::new(
             TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             vec![IssuedGrant::Mcp {
-                name: "deskplane".into(),
-                upstream: url::Url::parse("http://deskplane-mcp.deskplane.svc:8100/mcp").unwrap(),
-                header: "Authorization".into(),
-                token: SecretString::new("Bearer deskplane-secret"),
+                name: "web".into(),
+                upstream: url::Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
+                credential: Some(McpCredential {
+                    header: "Authorization".into(),
+                    token: SecretString::new("Bearer web-mcp-secret"),
+                }),
                 tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
             }],
         );
@@ -236,28 +248,30 @@ mod tests {
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
         assert!(
-            json.contains("deskplane-secret"),
+            json.contains("web-mcp-secret"),
             "the file must carry the raw secret"
         );
         let debug = format!("{file:?}");
         assert!(
-            !debug.contains("deskplane-secret"),
+            !debug.contains("web-mcp-secret"),
             "Debug must mask: {debug}"
         );
         match &back.grants[0] {
             IssuedGrant::Mcp {
                 name,
                 upstream,
-                header,
+                credential,
                 tools,
                 ..
             } => {
-                assert_eq!(name, "deskplane");
+                assert_eq!(name, "web");
+                assert_eq!(upstream.as_str(), "http://web-mcp.example.svc:8000/mcp");
                 assert_eq!(
-                    upstream.as_str(),
-                    "http://deskplane-mcp.deskplane.svc:8100/mcp"
+                    credential
+                        .as_ref()
+                        .map(|credential| credential.header.as_str()),
+                    Some("Authorization")
                 );
-                assert_eq!(header, "Authorization");
                 assert_eq!(
                     tools.as_deref(),
                     Some(["browser_open".to_owned(), "browser_scrape".to_owned()].as_slice())
@@ -265,5 +279,34 @@ mod tests {
             }
             other => panic!("expected an mcp grant, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_grant_without_auth_carries_no_credential() {
+        let file = GrantsFile::new(
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            vec![IssuedGrant::Mcp {
+                name: "web".into(),
+                upstream: url::Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
+                credential: None,
+                tools: Some(vec!["scrape".into(), "search_web".into()]),
+            }],
+        );
+        let json = serde_json::to_value(&file).unwrap();
+        let grant = &json["grants"][0];
+        assert!(
+            grant.get("header").is_none() && grant.get("token").is_none(),
+            "{grant}"
+        );
+        let back: GrantsFile = serde_json::from_value(json).unwrap();
+        assert_eq!(back, file);
+
+        // A file written before auth became optional still parses with its credential.
+        let legacy = r#"{"task":"01J9Z8GYB2M3N4P5Q6R7S8T9V0","grants":[{"kind":"mcp","name":"d","upstream":"http://d/mcp","header":"Authorization","token":"Bearer t","tools":null}]}"#;
+        let legacy: GrantsFile = serde_json::from_str(legacy).unwrap();
+        let IssuedGrant::Mcp { credential, .. } = &legacy.grants[0] else {
+            panic!("expected an mcp grant");
+        };
+        assert_eq!(credential.as_ref().unwrap().token.expose(), "Bearer t");
     }
 }

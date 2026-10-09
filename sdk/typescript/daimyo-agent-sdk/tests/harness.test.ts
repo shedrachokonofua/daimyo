@@ -18,7 +18,7 @@ import { resultOf, statusDataOf, statusOf, type Frame } from "./frames.ts";
 
 const FIXTURES = `${import.meta.dir}/../fixtures`;
 const MODEL_BASE_URL = "http://127.0.0.1:15001/v1";
-const MCP_SERVERS = [{ name: "deskplane", url: "http://127.0.0.1:15006/deskplane/mcp" }];
+const MCP_SERVERS = [{ name: "web", url: "http://127.0.0.1:15006/web/mcp" }];
 const ASK_INPUT = {
   type: "object",
   required: ["prompt"],
@@ -230,7 +230,7 @@ describe("claude-code runner", () => {
     expect(flag(call.argv, "--tools")).toBe(
       "TodoWrite,Skill,Bash,TaskOutput,TaskStop,Read,Write,Edit,Glob,Grep,NotebookEdit,WebFetch,WebSearch",
     );
-    expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__deskplane");
+    expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__web");
     expect(flag(call.argv, "--append-system-prompt")).toBe("You research topics and write cited reports.");
     expect(flag(call.argv, "--max-turns")).toBe("200");
     expect(call.argv).toContain("--strict-mcp-config");
@@ -262,7 +262,7 @@ describe("claude-code runner", () => {
     expect(path).toBe(join(dir, "workspace", ".daimyo", "harness", "claude-mcp.json"));
     expect(readFileSync(path ?? "", "utf-8")).toBe(claudeMcpConfig(MCP_SERVERS));
     expect(JSON.parse(readFileSync(path ?? "", "utf-8"))).toEqual({
-      mcpServers: { deskplane: { type: "http", url: "http://127.0.0.1:15006/deskplane/mcp" } },
+      mcpServers: { web: { type: "http", url: "http://127.0.0.1:15006/web/mcp" } },
     });
   });
 
@@ -385,7 +385,7 @@ describe("codex and omp runners", () => {
     const toml = readFileSync(join(home, "config.toml"), "utf-8");
     expect(toml).toContain('model = "moira/strong"');
     expect(toml).toContain('base_url = "http://127.0.0.1:15001/v1"');
-    expect(toml).toContain('[mcp_servers.deskplane]\nurl = "http://127.0.0.1:15006/deskplane/mcp"');
+    expect(toml).toContain('[mcp_servers.web]\nurl = "http://127.0.0.1:15006/web/mcp"');
     expect(readFileSync(join(home, "AGENTS.md"), "utf-8")).toBe("You research topics and write cited reports.");
     expect(existsSync(join(home, "skills", "deep-research", "SKILL.md"))).toBe(true);
   });
@@ -411,7 +411,7 @@ describe("codex and omp runners", () => {
     expect(call?.env["PI_CODING_AGENT_DIR"]).toBe(agentDir);
     expect(readFileSync(join(agentDir, "models.yml"), "utf-8")).toContain('baseUrl: "http://127.0.0.1:15001/v1"');
     expect(JSON.parse(readFileSync(join(agentDir, "mcp.json"), "utf-8"))).toEqual({
-      mcpServers: { deskplane: { type: "http", url: "http://127.0.0.1:15006/deskplane/mcp" } },
+      mcpServers: { web: { type: "http", url: "http://127.0.0.1:15006/web/mcp" } },
     });
   });
 

@@ -464,14 +464,14 @@ mod tests {
     #[test]
     fn mcp_servers_json_matches_the_spec_shape() {
         assert_eq!(env::mcp_servers_json(&[] as &[&str]), None);
-        let json = env::mcp_servers_json(&["deskplane", "second-one"]).unwrap();
+        let json = env::mcp_servers_json(&["web", "second-one"]).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             parsed,
             serde_json::json!([
                 {
-                    "name": "deskplane",
-                    "url": "http://127.0.0.1:15006/deskplane/mcp"
+                    "name": "web",
+                    "url": "http://127.0.0.1:15006/web/mcp"
                 },
                 {
                     "name": "second-one",

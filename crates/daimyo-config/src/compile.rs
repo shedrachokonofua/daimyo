@@ -1069,10 +1069,14 @@ mod tests {
             .grants
             .iter()
             .find_map(|grant| grant.mcp.as_ref())
-            .expect("the deskplane grant");
+            .expect("the web mcp grant");
         assert_eq!(
             mcp.tools.as_deref(),
-            Some(&["scrape".to_owned(), "search_web".to_owned()][..])
+            Some(&["search".to_owned(), "fetch".to_owned()][..])
+        );
+        assert_eq!(
+            mcp.auth, None,
+            "the example's MCP server takes no client auth"
         );
         assert!(crate::cel::validate_agent_cel(&example.spec).is_empty());
     }

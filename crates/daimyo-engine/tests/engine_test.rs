@@ -2084,17 +2084,15 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                 mcp: None,
             },
             GrantSpec {
-                name: "deskplane".to_owned(),
+                name: "web".to_owned(),
                 model: None,
                 git: None,
                 http: None,
                 mcp: Some(McpGrant {
-                    url: "http://deskplane-mcp.deskplane.svc:8100/mcp"
-                        .parse()
-                        .unwrap(),
-                    auth: McpAuth::TaskToken {
-                        audience: "deskplane".to_owned(),
-                    },
+                    url: "http://web-mcp.example.svc:8000/mcp".parse().unwrap(),
+                    auth: Some(McpAuth::TaskToken {
+                        audience: "web".to_owned(),
+                    }),
                     tools: Some(vec!["browser_open".to_owned()]),
                 }),
             },
@@ -2140,7 +2138,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let env = captor.env.lock().expect("lock").clone();
     assert_eq!(
         env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
-        Some(r#"[{"name":"deskplane","url":"http://127.0.0.1:15006/deskplane/mcp"}]"#),
+        Some(r#"[{"name":"web","url":"http://127.0.0.1:15006/web/mcp"}]"#),
         "the launch env names the granted MCP server"
     );
     assert!(
@@ -2149,7 +2147,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
             .lock()
             .expect("lock")
             .iter()
-            .any(|grant| matches!(grant, IssuedGrant::Mcp { name, .. } if name == "deskplane")),
+            .any(|grant| matches!(grant, IssuedGrant::Mcp { name, .. } if name == "web")),
         "the mcp grant was minted"
     );
 }

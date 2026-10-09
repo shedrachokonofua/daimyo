@@ -29,8 +29,8 @@ const GITLAB_TOKEN: &str = "glpat-bot-token";
 /// The http grant's secret the tests plant in the secret store.
 const HTTP_TOKEN: &str = "issues-token";
 
-/// Deskplane's MCP secret the tests plant in the secret store.
-const DESKPLANE_TOKEN: &str = "deskplane-mcp-secret";
+/// The MCP secret the tests plant in the secret store.
+const MCP_SECRET: &str = "web-mcp-secret";
 
 struct StubSigner;
 
@@ -184,25 +184,25 @@ fn http_grant() -> GrantSpec {
     }
 }
 
-/// Deskplane's MCP server with a prefixed Authorization credential.
+/// An MCP server with a prefixed Authorization credential.
 fn mcp_secret_grant() -> GrantSpec {
     GrantSpec {
-        name: "deskplane".into(),
+        name: "web".into(),
         model: None,
         git: None,
         http: None,
         mcp: Some(McpGrant {
-            url: Url::parse("http://deskplane-mcp.deskplane.svc:8100/mcp").unwrap(),
-            auth: McpAuth::Secret {
+            url: Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
+            auth: Some(McpAuth::Secret {
                 secret: SecretRef {
-                    path: "orgs/seven30/deskplane".into(),
+                    path: "orgs/seven30/web-mcp".into(),
                     key: "token".into(),
                 },
                 header: HeaderRef {
                     name: "Authorization".into(),
                 },
                 prefix: Some("Bearer".into()),
-            },
+            }),
             tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
         }),
     }
@@ -217,10 +217,25 @@ fn mcp_task_token_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             url: Url::parse("http://marrow-mcp.marrow.svc:8100/mcp").unwrap(),
-            auth: McpAuth::TaskToken {
+            auth: Some(McpAuth::TaskToken {
                 audience: "marrow-mcp".into(),
-            },
+            }),
             tools: None,
+        }),
+    }
+}
+
+/// An MCP server without client auth (reachable through network policy only).
+fn mcp_unauthenticated_grant() -> GrantSpec {
+    GrantSpec {
+        name: "web".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: Some(McpGrant {
+            url: Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
+            auth: None,
+            tools: Some(vec!["scrape".into(), "search_web".into()]),
         }),
     }
 }
@@ -270,7 +285,7 @@ fn secrets() -> StaticSecrets {
     StaticSecrets::new()
         .insert("orgs/seven30/gitlab", "token", GITLAB_TOKEN)
         .insert("orgs/seven30/gitlab", "issues", HTTP_TOKEN)
-        .insert("orgs/seven30/deskplane", "token", DESKPLANE_TOKEN)
+        .insert("orgs/seven30/web-mcp", "token", MCP_SECRET)
 }
 
 fn broker() -> Broker {
@@ -488,27 +503,28 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
             IssuedGrant::Mcp {
                 name,
                 upstream,
-                header,
-                token,
+                credential,
                 tools,
-            } => Some((name, upstream, header, token, tools)),
+            } => Some((
+                name,
+                upstream,
+                credential.as_ref().expect("a credential"),
+                tools,
+            )),
             _ => None,
         })
         .expect("an mcp grant");
-    assert_eq!(mcp.0, "deskplane");
+    assert_eq!(mcp.0, "web");
+    assert_eq!(mcp.1.as_str(), "http://web-mcp.example.svc:8000/mcp");
+    assert_eq!(mcp.2.header, "Authorization");
+    assert_eq!(mcp.2.token.expose(), format!("Bearer {MCP_SECRET}"));
     assert_eq!(
-        mcp.1.as_str(),
-        "http://deskplane-mcp.deskplane.svc:8100/mcp"
-    );
-    assert_eq!(mcp.2, "Authorization");
-    assert_eq!(mcp.3.expose(), format!("Bearer {DESKPLANE_TOKEN}"));
-    assert_eq!(
-        mcp.4.as_deref(),
+        mcp.3.as_deref(),
         Some(["browser_open".to_owned(), "browser_scrape".to_owned()].as_slice())
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'deskplane'",
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
     )
     .bind(task.id.as_str())
     .fetch_one(&mut conn)
@@ -535,28 +551,74 @@ async fn mcp_task_token_grant_mints_for_the_configured_audience() {
         .await
         .expect("mint");
 
-    let (name, header, token, tools) = file
+    let (name, credential, tools) = file
         .grants
         .iter()
         .find_map(|grant| match grant {
             IssuedGrant::Mcp {
                 name,
-                header,
-                token,
+                credential,
                 tools,
                 ..
-            } => Some((name, header, token, tools)),
+            } => Some((name, credential.as_ref().expect("a credential"), tools)),
             _ => None,
         })
         .expect("an mcp grant");
     assert_eq!(name, "marrow-mcp");
-    assert_eq!(header, "Authorization");
+    assert_eq!(credential.header, "Authorization");
     assert!(tools.is_none());
-    let value = token.expose();
+    let value = credential.token.expose();
     let jwt = value.strip_prefix("Bearer ").expect("bearer task token");
     let claims = token_claims(jwt);
     assert_eq!(claims["aud"], json!("marrow-mcp"));
     assert_eq!(claims["operation"], json!("shape"));
+}
+
+#[tokio::test]
+async fn mcp_grant_without_auth_mints_no_credential() {
+    // A broker with no secrets at all: an unauthenticated mcp grant must not
+    // read OpenBao (any read would fail here).
+    let broker = broker_with(Arc::new(StaticSecrets::default()));
+    let task = context();
+    let db = TestDb::new().await;
+    let mut conn = db.connect().await;
+    let file = broker
+        .mint(
+            &mut conn,
+            &task,
+            &[mcp_unauthenticated_grant()],
+            &parse("ask"),
+            None,
+        )
+        .await
+        .expect("mint");
+    let (credential, tools) = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Mcp {
+                credential, tools, ..
+            } => Some((credential, tools)),
+            _ => None,
+        })
+        .expect("an mcp grant");
+    assert!(credential.is_none(), "no auth means no credential");
+    assert_eq!(
+        tools.as_deref(),
+        Some(["scrape".to_owned(), "search_web".to_owned()].as_slice())
+    );
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("row");
+    assert_eq!(
+        row,
+        ("mcp".into(), None),
+        "the grant is still recorded for revocation"
+    );
 }
 
 #[tokio::test]
@@ -575,5 +637,5 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
         .mint(&mut conn, &task, &[grant], &parse("shape"), None)
         .await
         .expect_err("ambiguous grant");
-    assert!(err.to_string().contains("deskplane"), "{err}");
+    assert!(err.to_string().contains("web"), "{err}");
 }

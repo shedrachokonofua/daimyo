@@ -240,8 +240,8 @@ spec:
   grants:
     - name: models
       model: { models: [opus], budgetUsd: 5 }
-    - name: deskplane
-      mcp: { url: http://deskplane-mcp.deskplane.svc:8100/mcp, auth: { secret: { secret: { path: orgs/personal/deskplane, key: token }, header: { name: Authorization }, prefix: Bearer } }, tools: [scrape, search_web] }
+    - name: web
+      mcp: { url: http://web-mcp.example.svc:8000/mcp, tools: [search, fetch] }   # any MCP server; no auth: network policy protects it
   sessions: { enabled: true }
   schedules: []
 ```
@@ -418,7 +418,7 @@ The engine relays each A2A event into `task_events` and the outbox. On the termi
 | `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = task deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, task}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
 | `git` | The org's GitLab bot token from OpenBao `orgs/<org>/gitlab` | Reverse proxy `http://localhost:15002/` → GitLab over HTTPS, adding the token; **only paths under the granted repository** (`/<repo>.git/…`) are forwarded; `access: read` additionally rejects `git-receive-pack` |
 | `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
-| `mcp` | Per server: a secret from OpenBao (`secret: {path, key}` + header), or a task token with the server as `aud` (`auth: taskToken`) for MCP servers that trust Daimyo's org issuer (§7.2) | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url`, adding the credential and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
+| `mcp` | Per server: a secret from OpenBao (`auth: {secret: {secret: {path, key}, header, prefix?}}`), a task token with the server as `aud` (`auth: {taskToken: {audience}}`) for MCP servers that trust Daimyo's org issuer (§7.2), or nothing when `auth` is omitted, for servers without client auth that only network policy lets the task namespaces reach; the `grants_issued` row is recorded either way | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url`, stripping the client's `Authorization`/`x-api-key`, adding the credential (if any) and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
 | `s3` | The org bucket's server-held S3 credential (never in the VM) | S3-compatible endpoint `http://localhost:15007` (agent env `AWS_ENDPOINT_URL`, dummy keys, `AWS_REGION`); the sidecar validates each request's bucket/key against the grant's `prefixes` (`read` or `write` per prefix, placeholders `self` = this agent/session/task, `owner` = the caller), re-signs with SigV4, and streams bodies; anything outside → 403 S3 `AccessDenied` |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
 

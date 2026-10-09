@@ -536,7 +536,8 @@ pub struct HttpGrant {
 }
 
 /// How an mcp grant authenticates to its server (§9.1): a static secret
-/// from OpenBao, or a task token with the server as `aud`.
+/// from OpenBao, or a task token with the server as `aud`. A grant without
+/// `auth` reaches a server that takes no client auth with no credential.
 ///
 /// Externally tagged (`auth: {secret: {...}}` or `auth: {taskToken: {...}}`)
 /// so the CRD schema stays structural.
@@ -567,8 +568,11 @@ pub enum McpAuth {
 pub struct McpGrant {
     /// Upstream Streamable HTTP URL of the MCP server.
     pub url: Url,
-    /// How the sidecar authenticates to the server.
-    pub auth: McpAuth,
+    /// How the sidecar authenticates to the server; absent for a server
+    /// without client auth (reachable only through network policy), which
+    /// the sidecar reaches with no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<McpAuth>,
     /// Tool allowlist; `None` forwards every tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
@@ -1358,8 +1362,8 @@ spec:
   grants:
     - name: models
       model: { models: [opus], budgetUsd: 5 }
-    - name: deskplane
-      mcp: { url: http://deskplane-mcp.deskplane.svc:8100/mcp, auth: { secret: { secret: { path: orgs/personal/deskplane, key: token }, header: { name: Authorization }, prefix: Bearer } }, tools: [scrape, search_web] }
+    - name: web
+      mcp: { url: http://web-mcp.example.svc:8000/mcp, tools: [search, fetch] }   # any MCP server; no auth: network policy protects it
   sessions: { enabled: true }
   schedules: []
 "#;
@@ -1402,7 +1406,12 @@ spec:
         assert_eq!(spec.operations[0].deadline.unwrap().as_secs(), 7200);
         assert_eq!(
             spec.grants[1].mcp.as_ref().unwrap().tools.as_deref(),
-            Some(&["scrape".to_owned(), "search_web".to_owned()][..])
+            Some(&["search".to_owned(), "fetch".to_owned()][..])
+        );
+        assert_eq!(
+            spec.grants[1].mcp.as_ref().unwrap().auth,
+            None,
+            "the example's MCP server takes no client auth"
         );
 
         let rendered = serde_yaml::to_string(&serde_json::to_value(&agent).unwrap()).unwrap();

@@ -13,15 +13,20 @@
 #
 # At runtime Claude Code calls `moira/strong` through the sidecar's model
 # grant (ANTHROPIC_BASE_URL = the sidecar's LiteLLM proxy, LiteLLM's
-# Anthropic `/v1/messages`); the VM never holds a key. The Deskplane grant
-# becomes `DAIMYO_MCP_SERVERS`, which the runner writes into Claude Code's
-# `--mcp-config`; only `scrape` and `search_web` pass the sidecar's
-# allowlist. Claude Code's own WebSearch is an Anthropic server tool that a
-# LiteLLM alias on another provider cannot serve, so `web` stays off and
-# Deskplane does the browsing.
+# Anthropic `/v1/messages`); the VM never holds a key.
 #
-#   daimyoctl task create personal/researcher ask \
-#     --input '{"prompt": "What changed in CEL 0.24? Cite sources."}'
+# The `web` grant gives it an MCP server's tools. Any Streamable HTTP MCP
+# server works: the URL and tool names here are placeholders for the one you
+# run. The grant becomes `DAIMYO_MCP_SERVERS`, which the runner writes into
+# Claude Code's `--mcp-config`; only the listed tools pass the sidecar's
+# allowlist. `auth` is omitted for a server without client auth (reachable
+# only through network policy); see mcp-grant.yaml for the authenticated
+# forms. Claude Code's own WebSearch is an Anthropic server tool that a
+# LiteLLM alias on another provider cannot serve, so the `web` built-ins
+# stay off and the MCP server does the browsing.
+#
+#   echo '{"prompt": "What changed in CEL 0.24? Cite sources."}' > ask.json
+#   daimyoctl run personal/personal/researcher.ask -f ask.json --follow
 apiVersion: daimyo.shdr.ch/v1alpha1
 kind: Agent
 metadata:
@@ -34,9 +39,9 @@ spec:
     kind: claude-code
     model: moira/strong
     systemPrompt: |
-      You research topics and write cited reports. Use the Deskplane tools
-      (search_web, then scrape) to find and read primary sources, and cite
-      every claim with its URL. Finish with the report as your answer.
+      You research topics and write cited reports. Use the web tools to find
+      and read primary sources, and cite every claim with its URL. Finish
+      with the report as your answer.
     tools: {bash: true, files: true, web: false}
     maxTurns: 200
   resources: {cpu: "1", memory: 2Gi, workspace: 2Gi}
@@ -46,15 +51,10 @@ spec:
   grants:
     - name: models
       model: {models: [moira/strong], budgetUsd: 5}
-    - name: deskplane
+    - name: web
       mcp:
-        url: http://deskplane-mcp.deskplane.svc:8100/mcp
-        auth:
-          secret:
-            secret: {path: orgs/personal/deskplane, key: token}
-            header: {name: Authorization}
-            prefix: Bearer
-        tools: [scrape, search_web]
+        url: http://web-mcp.example.svc:8000/mcp
+        tools: [search, fetch]
   sessions: {enabled: true}
   endpoints:
     stable: {revision: latest}

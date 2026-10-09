@@ -1,7 +1,8 @@
 //! The MCP proxy against an in-test JSON-RPC/SSE server (§9.1, §9.2).
 //!
 //! These tests drive the sidecar's port 15006 through the full HTTP stack:
-//! the credential is injected, the client's `Authorization` is stripped,
+//! the credential is injected (or none, for a server without client auth),
+//! the client's `Authorization` and `x-api-key` are stripped,
 //! `Mcp-Session-Id` passes through, SSE responses stream frame by frame, and
 //! a set tool allowlist filters `tools/list` and refuses denied `tools/call`
 //! without any upstream contact. The sidecar binds fixed ports, so every
@@ -10,7 +11,7 @@
 use axum::extract::State;
 use bytes::Bytes;
 use daimyo_types::contract::ports;
-use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::grants::{GrantsFile, IssuedGrant, McpCredential, SecretString};
 use http_body_util::{BodyExt, Either, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::{Request, StatusCode};
@@ -25,7 +26,7 @@ use crate::config::SidecarConfig;
 use crate::test_support::SERVER;
 
 /// The MCP credential the sidecar must inject.
-const MCP_TOKEN: &str = "deskplane-secret-do-not-log";
+const MCP_TOKEN: &str = "mcp-secret-do-not-log";
 
 /// What the client would try to sneak in.
 const CLIENT_TOKEN: &str = "client-sneaky-token";
@@ -38,6 +39,8 @@ const SESSION_ID: &str = "sess-1865520a";
 struct McpUpstream {
     /// Authorization header the upstream saw.
     authorization: tokio::sync::Mutex<Option<String>>,
+    /// `x-api-key` header the upstream saw.
+    x_api_key: tokio::sync::Mutex<Option<String>>,
     /// `Mcp-Session-Id` the upstream saw.
     session_id: tokio::sync::Mutex<Option<String>>,
     /// Bodies received, one per request.
@@ -110,6 +113,10 @@ async fn answer(
 ) -> axum::response::Response {
     *upstream.authorization.lock().await = headers
         .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    *upstream.x_api_key.lock().await = headers
+        .get("x-api-key")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     *upstream.session_id.lock().await = headers
@@ -194,10 +201,26 @@ fn mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> GrantsFile {
     GrantsFile::new(
         "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
         vec![IssuedGrant::Mcp {
-            name: "deskplane".into(),
+            name: "web".into(),
             upstream: upstream.parse().unwrap(),
-            header: "Authorization".into(),
-            token: SecretString::new(format!("Bearer {MCP_TOKEN}")),
+            credential: Some(McpCredential {
+                header: "Authorization".into(),
+                token: SecretString::new(format!("Bearer {MCP_TOKEN}")),
+            }),
+            tools,
+        }],
+    )
+}
+
+/// One mcp grants file for a server without client auth (reachable only
+/// through network policy).
+fn unauthenticated_mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> GrantsFile {
+    GrantsFile::new(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        vec![IssuedGrant::Mcp {
+            name: "web".into(),
+            upstream: upstream.parse().unwrap(),
+            credential: None,
             tools,
         }],
     )
@@ -207,13 +230,14 @@ fn mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> GrantsFile {
 async fn rpc(body: serde_json::Value) -> (StatusCode, serde_json::Value, Vec<Bytes>) {
     let request = Request::builder()
         .method(hyper::http::Method::POST)
-        .uri(format!("http://127.0.0.1:{}/deskplane/mcp", ports::MCP))
+        .uri(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
         .header(http::header::CONTENT_TYPE, "application/json")
         .header("mcp-session-id", SESSION_ID)
         .header(
             http::header::AUTHORIZATION,
             format!("Bearer {CLIENT_TOKEN}"),
         )
+        .header("x-api-key", CLIENT_TOKEN)
         .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
         .unwrap();
     let response = client().request(request).await.unwrap();
@@ -347,6 +371,75 @@ async fn allowed_tools_call_is_forwarded_with_the_credential() {
         upstream.authorization.lock().await.as_deref(),
         Some(format!("Bearer {MCP_TOKEN}").as_str())
     );
+    assert_eq!(
+        upstream.x_api_key.lock().await.as_deref(),
+        None,
+        "the allowlist path strips the client's x-api-key too"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn unauthenticated_grant_forwards_with_no_credential() {
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(unauthenticated_mcp_grants(&base, None)).await;
+
+    let (status, _json, _) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(upstream.request_count().await, 1);
+    assert_eq!(
+        upstream.authorization.lock().await.as_deref(),
+        None,
+        "no credential is injected and the client's Authorization is stripped"
+    );
+    assert_eq!(upstream.x_api_key.lock().await.as_deref(), None);
+    assert_eq!(
+        upstream.session_id.lock().await.as_deref(),
+        Some(SESSION_ID)
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn unauthenticated_grant_still_enforces_the_allowlist() {
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let tools = Some(vec!["browser_open".into()]);
+    let (shutdown, handle, _server) = start(unauthenticated_mcp_grants(&base, tools)).await;
+
+    let (status, json, _) = rpc(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "desktop_delete"}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["error"]["code"], serde_json::json!(-32001));
+    assert_eq!(
+        upstream.request_count().await,
+        0,
+        "denied without upstream contact"
+    );
+
+    let (status, _json, _) = rpc(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "browser_open", "arguments": {"url": "https://example.com"}}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        1,
+        "the allowed call reached upstream"
+    );
+    assert_eq!(upstream.authorization.lock().await.as_deref(), None);
+    assert_eq!(upstream.x_api_key.lock().await.as_deref(), None);
 
     shutdown.cancel();
     handle.join().unwrap();

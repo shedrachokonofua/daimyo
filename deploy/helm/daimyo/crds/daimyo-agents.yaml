@@ -146,7 +146,11 @@ spec:
                       nullable: true
                       properties:
                         auth:
-                          description: How the sidecar authenticates to the server.
+                          description: |-
+                            How the sidecar authenticates to the server; absent for a server
+                            without client auth (reachable only through network policy), which
+                            the sidecar reaches with no credential.
+                          nullable: true
                           oneOf:
                           - required:
                             - secret
@@ -209,7 +213,6 @@ spec:
                           format: uri
                           type: string
                       required:
-                      - auth
                       - url
                       type: object
                     model:

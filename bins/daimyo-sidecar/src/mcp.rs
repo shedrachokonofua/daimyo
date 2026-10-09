@@ -232,6 +232,7 @@ pub async fn forward_filtered(
         return denied_response(errors);
     }
     parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(crate::proxy::X_API_KEY);
     parts.headers.remove(header::HOST);
     route.credential.apply(&mut parts.headers);
     // `Mcp-Session-Id` and `Accept` pass through with every other header.

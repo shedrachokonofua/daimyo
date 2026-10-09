@@ -132,7 +132,7 @@ fn the_mcp_servers_env_reaches_the_agent_container() {
     let mut spec = spec();
     spec.env.insert(
         env::MCP_SERVERS.to_owned(),
-        env::mcp_servers_json(&["deskplane"]).unwrap(),
+        env::mcp_servers_json(&["web"]).unwrap(),
     );
     let objects = manifest::task_objects(&spec, &config());
     let rendered = serde_json::to_value(&objects.pod).unwrap();
@@ -147,7 +147,7 @@ fn the_mcp_servers_env_reaches_the_agent_container() {
     let parsed: serde_json::Value = serde_json::from_str(value).unwrap();
     assert_eq!(
         parsed,
-        serde_json::json!([{"name": "deskplane", "url": "http://127.0.0.1:15006/deskplane/mcp"}])
+        serde_json::json!([{"name": "web", "url": "http://127.0.0.1:15006/web/mcp"}])
     );
 }
 

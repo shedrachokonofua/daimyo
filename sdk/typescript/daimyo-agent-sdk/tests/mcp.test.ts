@@ -6,7 +6,7 @@ import { taskId } from "../src/env.ts";
 import { claudeMcpConfig, codexMcpToml, mcpServersFromEnv, piOmpMcpJson } from "../src/mcp.ts";
 
 const SERVERS = [
-  { name: "deskplane", url: "http://127.0.0.1:15006/deskplane/mcp" },
+  { name: "web", url: "http://127.0.0.1:15006/web/mcp" },
   { name: "second-one", url: "http://127.0.0.1:15006/second-one/mcp" },
 ];
 
@@ -28,7 +28,7 @@ describe("claudeMcpConfig", () => {
     const config = JSON.parse(claudeMcpConfig(SERVERS));
     expect(config).toEqual({
       mcpServers: {
-        deskplane: { type: "http", url: "http://127.0.0.1:15006/deskplane/mcp" },
+        web: { type: "http", url: "http://127.0.0.1:15006/web/mcp" },
         "second-one": { type: "http", url: "http://127.0.0.1:15006/second-one/mcp" },
       },
     });
@@ -39,8 +39,8 @@ describe("codexMcpToml", () => {
   test("writes [mcp_servers.<name>] url entries", () => {
     expect(codexMcpToml(SERVERS)).toBe(
       [
-        "[mcp_servers.deskplane]",
-        'url = "http://127.0.0.1:15006/deskplane/mcp"',
+        "[mcp_servers.web]",
+        'url = "http://127.0.0.1:15006/web/mcp"',
         "",
         "[mcp_servers.second-one]",
         'url = "http://127.0.0.1:15006/second-one/mcp"',
@@ -61,7 +61,7 @@ describe("piOmpMcpJson", () => {
     const config = JSON.parse(piOmpMcpJson(SERVERS.slice(0, 1)));
     expect(config).toEqual({
       mcpServers: {
-        deskplane: { type: "http", url: "http://127.0.0.1:15006/deskplane/mcp" },
+        web: { type: "http", url: "http://127.0.0.1:15006/web/mcp" },
       },
     });
   });

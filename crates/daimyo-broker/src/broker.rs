@@ -8,7 +8,7 @@ use daimyo_identity::{TaskClaims, TaskTokenIssuer};
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
-use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::grants::{GrantsFile, IssuedGrant, McpCredential, SecretString};
 use daimyo_types::ids::{OperationName, OrgName, TaskId};
 use daimyo_types::principal::Actor;
 use sqlx::postgres::PgConnection;
@@ -183,7 +183,7 @@ impl Broker {
                     });
                 }
                 (None, None, None, Some(mcp)) => {
-                    let (header, token) = self
+                    let credential = self
                         .mcp_credential(task, mcp, operation, act.clone())
                         .await?;
                     grants::insert(
@@ -195,8 +195,7 @@ impl Broker {
                     issued.push(IssuedGrant::Mcp {
                         name: spec.name.clone(),
                         upstream: mcp.url.clone(),
-                        header,
-                        token,
+                        credential,
                         tools: mcp.tools.clone(),
                     });
                 }
@@ -254,19 +253,24 @@ impl Broker {
         Ok(())
     }
 
-    /// The header name and value an `mcp` grant's sidecar route injects (§9.1).
+    /// The header an `mcp` grant's sidecar route injects (§9.1), or `None`
+    /// for a server without client auth.
     ///
     /// `secret` auth reads the OpenBao secret and applies the optional
     /// prefix (`Bearer`); `taskToken` auth mints a task token whose `aud` is
-    /// the configured audience, sent as `Authorization: Bearer <token>`.
+    /// the configured audience, sent as `Authorization: Bearer <token>`;
+    /// no `auth` reads and mints nothing.
     async fn mcp_credential(
         &self,
         task: &TaskContext,
         grant: &McpGrant,
         operation: &OperationName,
         act: Option<Actor>,
-    ) -> Result<(String, SecretString)> {
-        match &grant.auth {
+    ) -> Result<Option<McpCredential>> {
+        let Some(auth) = &grant.auth else {
+            return Ok(None);
+        };
+        match auth {
             McpAuth::Secret {
                 secret,
                 header,
@@ -277,7 +281,10 @@ impl Broker {
                     Some(prefix) => SecretString::new(format!("{prefix} {}", value.expose())),
                     None => value,
                 };
-                Ok((header.name.clone(), value))
+                Ok(Some(McpCredential {
+                    header: header.name.clone(),
+                    token: value,
+                }))
             }
             McpAuth::TaskToken { audience } => {
                 let token = self
@@ -295,10 +302,10 @@ impl Broker {
                         act,
                     })
                     .await?;
-                Ok((
-                    "Authorization".to_owned(),
-                    SecretString::new(format!("Bearer {token}")),
-                ))
+                Ok(Some(McpCredential {
+                    header: "Authorization".to_owned(),
+                    token: SecretString::new(format!("Bearer {token}")),
+                }))
             }
         }
     }
