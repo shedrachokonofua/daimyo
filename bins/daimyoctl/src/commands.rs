@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
-use crate::{AgentsAction, RunsAction, SandboxAction};
+use crate::{AgentsAction, RunsAction, SandboxAction, TasksAction, WorkflowsAction};
 
 /// An agent as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -357,6 +357,240 @@ fn print_event(event_type: &str, event: &Value) {
         None => String::new(),
     };
     println!("{sequence:>4}  {event_type:<24} {summary}");
+}
+
+/// A workflow run as the API returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct WorkflowRunDoc {
+    /// Workflow run id.
+    id: String,
+    /// Owning organization.
+    #[serde(default)]
+    org: String,
+    /// Project the workflow belongs to.
+    #[serde(default)]
+    project: String,
+    /// Workflow the run executes.
+    #[serde(default)]
+    workflow: String,
+    /// Definition generation the run pins.
+    #[serde(default)]
+    generation: Option<i64>,
+    /// Current state.
+    #[serde(default)]
+    state: String,
+    /// Why the run failed, once it has.
+    #[serde(default)]
+    failure: Option<Value>,
+    /// The workflow's result, once succeeded.
+    #[serde(default)]
+    output: Option<Value>,
+    /// The workflow's input.
+    #[serde(default)]
+    input: Option<Value>,
+    /// When the run was created.
+    #[serde(default, rename = "createdAt")]
+    created_at: Option<String>,
+    /// When the run was last updated.
+    #[serde(default, rename = "updatedAt")]
+    updated_at: Option<String>,
+    /// When the run ended, once it has.
+    #[serde(default, rename = "endedAt")]
+    ended_at: Option<String>,
+}
+
+/// Starts, reads, streams or cancels workflow runs.
+pub async fn workflows(
+    client: &Client,
+    action: WorkflowsAction,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        WorkflowsAction::Start {
+            target,
+            file,
+            idempotency_key,
+        } => {
+            let (org, project, workflow) = parse_workflow_target(&target)?;
+            let input: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| {
+                    format!("the input file {} could not be read", file.display())
+                })?)
+                .context("the input file is not valid JSON")?;
+            let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            let run: WorkflowRunDoc = client
+                .post_with_key(
+                    &format!("/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs"),
+                    Some(&json!({ "input": input })),
+                    &key,
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&run, format);
+            } else {
+                print(
+                    &Page::from_items(vec![run]),
+                    &[
+                        ("ID", |r: &WorkflowRunDoc| r.id.clone()),
+                        ("WORKFLOW", |r: &WorkflowRunDoc| r.workflow.clone()),
+                        ("STATE", |r: &WorkflowRunDoc| r.state.clone()),
+                    ],
+                    format,
+                );
+            }
+        }
+        WorkflowsAction::Get { id } => {
+            let run: WorkflowRunDoc = client.get(&format!("/v1/workflow-runs/{id}")).await?;
+            print_json(&run, format);
+        }
+        WorkflowsAction::Events { id, after } => {
+            let path = match after {
+                Some(after) => format!("/v1/workflow-runs/{id}/events?after={after}"),
+                None => format!("/v1/workflow-runs/{id}/events"),
+            };
+            client
+                .events(&path, |sequence, event_type, data| {
+                    let _ = sequence;
+                    print_event(event_type, data);
+                })
+                .await?;
+        }
+        WorkflowsAction::Cancel { id } => {
+            let run: WorkflowRunDoc = client
+                .post(&format!("/v1/workflow-runs/{id}:cancel"), None)
+                .await?;
+            if format == Format::Json {
+                print_json(&run, format);
+            } else {
+                println!("workflow run {} is {}", run.id, run.state);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Parses `<org>/<project>/<workflow>`.
+fn parse_workflow_target(target: &str) -> Result<(String, String, String)> {
+    let mut parts = target.split('/');
+    let org = parts.next().context("the target has no organization")?;
+    let project = parts.next().context("the target has no project")?;
+    let workflow = parts.next().context("the target has no workflow")?;
+    if parts.next().is_some() {
+        bail!("the target has too many path segments");
+    }
+    Ok((org.to_owned(), project.to_owned(), workflow.to_owned()))
+}
+
+/// A human task as the API returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct HumanTaskDoc {
+    /// Human task id.
+    id: String,
+    /// Owning organization.
+    #[serde(default)]
+    org: String,
+    /// Project the task belongs to.
+    #[serde(default)]
+    project: String,
+    /// The workflow run waiting on this task.
+    #[serde(default, rename = "workflowRunId")]
+    workflow_run_id: Option<String>,
+    /// The step waiting on this task.
+    #[serde(default, rename = "stepPath")]
+    step_path: Option<String>,
+    /// What the task asks of a human.
+    #[serde(default)]
+    title: String,
+    /// Longer instructions, when any.
+    #[serde(default)]
+    description: Option<String>,
+    /// Who may resolve the task.
+    #[serde(default)]
+    assignees: Vec<String>,
+    /// The decisions the task accepts.
+    #[serde(default)]
+    decisions: Vec<String>,
+    /// Current state.
+    #[serde(default)]
+    state: String,
+    /// The decision, once resolved.
+    #[serde(default)]
+    decision: Option<String>,
+    /// The submitted values, once resolved.
+    #[serde(default)]
+    values: Option<Value>,
+    /// Who resolved the task, once resolved.
+    #[serde(default, rename = "resolvedBy")]
+    resolved_by: Option<String>,
+    /// When the task expires, when it does.
+    #[serde(default, rename = "expiresAt")]
+    expires_at: Option<String>,
+    /// When the task was created.
+    #[serde(default, rename = "createdAt")]
+    created_at: Option<String>,
+}
+
+/// Lists or resolves human tasks.
+pub async fn tasks(client: &Client, action: TasksAction, format: Format) -> Result<ExitCode> {
+    match action {
+        TasksAction::Ls {
+            org,
+            assignee,
+            state,
+            limit,
+        } => {
+            let mut query = format!("/v1/human-tasks?org={org}&limit={limit}");
+            if let Some(assignee) = assignee {
+                query.push_str(&format!("&assignee={assignee}"));
+            }
+            if let Some(state) = state {
+                query.push_str(&format!("&state={state}"));
+            }
+            let page: Page<HumanTaskDoc> = client.get(&query).await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("ID", |t: &HumanTaskDoc| t.id.clone()),
+                    ("TITLE", |t: &HumanTaskDoc| t.title.clone()),
+                    ("STATE", |t: &HumanTaskDoc| t.state.clone()),
+                ],
+                format,
+            );
+        }
+        TasksAction::Resolve {
+            id,
+            decision,
+            values,
+        } => {
+            let values = read_values(&values)?;
+            let task: HumanTaskDoc = client
+                .post(
+                    &format!("/v1/human-tasks/{id}:resolve"),
+                    Some(&json!({ "decision": decision, "values": values })),
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&task, format);
+            } else {
+                println!("task {} is {}", task.id, task.state);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Reads `--values` as `@path.json` (a file) or inline JSON.
+fn read_values(spec: &str) -> Result<Value> {
+    if let Some(path) = spec.strip_prefix('@') {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("the values file {path} could not be read"))?;
+        return serde_json::from_str(&text).context("the values file is not valid JSON");
+    }
+    let trimmed = spec.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return serde_json::from_str(spec).context("the values are not valid JSON");
+    }
+    bail!("the values must be @path.json or inline JSON");
 }
 
 /// A sandbox as the API returns it.

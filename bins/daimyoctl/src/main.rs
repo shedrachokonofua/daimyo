@@ -88,6 +88,18 @@ enum Command {
         #[command(subcommand)]
         action: SandboxAction,
     },
+    /// Start, read, follow or cancel workflows.
+    Workflows {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: WorkflowsAction,
+    },
+    /// List or resolve human tasks.
+    Tasks {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: TasksAction,
+    },
 }
 
 /// The `agents` subcommands.
@@ -205,6 +217,71 @@ pub enum SandboxAction {
     },
 }
 
+/// The `workflows` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum WorkflowsAction {
+    /// Start a workflow run.
+    Start {
+        /// `<org>/<project>/<workflow>`.
+        target: String,
+        /// File holding the workflow input as JSON.
+        #[arg(short, long)]
+        file: PathBuf,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Read one workflow run.
+    Get {
+        /// The workflow run id.
+        id: String,
+    },
+    /// Stream a workflow run's events.
+    Events {
+        /// The workflow run id.
+        id: String,
+        /// Resume after this sequence.
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Cancel a workflow run.
+    Cancel {
+        /// The workflow run id.
+        id: String,
+    },
+}
+
+/// The `tasks` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum TasksAction {
+    /// List human tasks.
+    Ls {
+        /// The organization.
+        #[arg(long)]
+        org: String,
+        /// Restrict to an assignee.
+        #[arg(long)]
+        assignee: Option<String>,
+        /// Restrict to a state.
+        #[arg(long)]
+        state: Option<String>,
+        /// Maximum number of rows.
+        #[arg(long, default_value = "50")]
+        limit: u32,
+    },
+    /// Resolve a human task.
+    Resolve {
+        /// The human task id.
+        id: String,
+        /// The decision.
+        #[arg(long)]
+        decision: String,
+        /// The values: `@path.json` or inline JSON.
+        #[arg(long)]
+        values: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     install_crypto_provider();
@@ -261,6 +338,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         } => commands::run(&client, &target, &file, follow, idempotency_key, format).await,
         Command::Runs { action } => commands::runs(&client, action, format).await,
         Command::Sandbox { action } => commands::sandbox(&client, action, format).await,
+        Command::Workflows { action } => commands::workflows(&client, action, format).await,
+        Command::Tasks { action } => commands::tasks(&client, action, format).await,
     }
 }
 
