@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
-use crate::{AgentsAction, RunsAction};
+use crate::{AgentsAction, RunsAction, SandboxAction};
 
 /// An agent as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -357,4 +357,292 @@ fn print_event(event_type: &str, event: &Value) {
         None => String::new(),
     };
     println!("{sequence:>4}  {event_type:<24} {summary}");
+}
+
+/// A sandbox as the API returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct SandboxDoc {
+    /// Sandbox id.
+    id: String,
+    /// Current state.
+    #[serde(default)]
+    state: String,
+    /// The class the sandbox was created from.
+    #[serde(default)]
+    class: String,
+    /// The owner: the run id or the principal `sub`.
+    #[serde(default)]
+    owner: String,
+    /// When the sandbox expires.
+    #[serde(default, rename = "expiresAt")]
+    expires_at: Option<String>,
+}
+
+/// Creates, uses or deletes sandboxes (§14.4).
+pub async fn sandbox(client: &Client, action: SandboxAction, format: Format) -> Result<ExitCode> {
+    match action {
+        SandboxAction::Create {
+            org,
+            class,
+            ttl,
+            label,
+            idempotency_key,
+        } => {
+            let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
+            let labels = label
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .split_once('=')
+                        .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
+                })
+                .collect::<serde_json::Map<String, Value>>();
+            let mut body = serde_json::Map::new();
+            body.insert("class".to_owned(), Value::String(class.clone()));
+            if let Some(ttl) = ttl {
+                body.insert("ttl".to_owned(), Value::String(ttl));
+            }
+            body.insert("labels".to_owned(), Value::Object(labels));
+            let doc: SandboxDoc = client
+                .post_with_key(
+                    &format!("/v1/orgs/{org}/sandboxes"),
+                    Some(&Value::Object(body)),
+                    &key,
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&doc, format);
+            } else {
+                println!("sandbox {} is {}", doc.id, doc.state);
+            }
+        }
+        SandboxAction::Exec {
+            id,
+            cwd,
+            env,
+            timeout,
+            command,
+        } => {
+            let env_map = env
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .split_once('=')
+                        .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
+                })
+                .collect::<serde_json::Map<String, Value>>();
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "command".to_owned(),
+                Value::Array(command.into_iter().map(Value::String).collect()),
+            );
+            if let Some(cwd) = cwd {
+                body.insert("cwd".to_owned(), Value::String(cwd));
+            }
+            body.insert("env".to_owned(), Value::Object(env_map));
+            if let Some(timeout) = timeout {
+                body.insert("timeoutSeconds".to_owned(), Value::Number(timeout.into()));
+            }
+            let mut exit_code = Some(0);
+            let mut timed_out = false;
+            client
+                .post_sse(
+                    &format!("/v1/sandboxes/{id}/exec"),
+                    &Value::Object(body),
+                    |event_type, data| {
+                        let data_text = data.get("data").and_then(Value::as_str).unwrap_or("");
+                        let decoded = match data.get("encoding").and_then(Value::as_str) {
+                            Some("base64") => base64_decode(data_text),
+                            _ => data_text.as_bytes().to_vec(),
+                        };
+                        match event_type {
+                            "stdout" => {
+                                use std::io::Write;
+                                let _ = std::io::stdout().write_all(&decoded);
+                            }
+                            "stderr" => {
+                                use std::io::Write;
+                                let _ = std::io::stderr().write_all(&decoded);
+                            }
+                            "exit" => {
+                                exit_code = data
+                                    .get("exitCode")
+                                    .and_then(Value::as_i64)
+                                    .map(|code| code as i32);
+                                timed_out = data
+                                    .get("timedOut")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            }
+                            _ => {}
+                        }
+                    },
+                )
+                .await?;
+            if timed_out {
+                eprintln!("command timed out");
+                return Err(anyhow::anyhow!("command timed out"));
+            }
+            match exit_code {
+                Some(0) | None => {}
+                Some(code) => return Err(anyhow::anyhow!("command exited {code}")),
+            }
+        }
+        SandboxAction::Cp {
+            recursive,
+            src,
+            dst,
+        } => {
+            let (src_id, src_path) = split_sandbox_path(&src);
+            let (dst_id, dst_path) = split_sandbox_path(&dst);
+            match (src_id, dst_id) {
+                (Some(id), None) => {
+                    // Download: sandbox path to a local path.
+                    let src_path =
+                        src_path.context("a sandbox source needs <id>:/workspace/path")?;
+                    if recursive {
+                        let query = url_encode(&src_path);
+                        let bytes = client
+                            .get_bytes(&format!("/v1/sandboxes/{id}/archive?path={query}"))
+                            .await?;
+                        extract_tar(&bytes, std::path::Path::new(&dst))?;
+                    } else {
+                        let bytes = client
+                            .get_bytes(&format!(
+                                "/v1/sandboxes/{id}/files/{}",
+                                url_encode(&src_path)
+                            ))
+                            .await?;
+                        std::fs::write(&dst, &bytes).with_context(|| {
+                            format!("the local file {dst} could not be written")
+                        })?;
+                    }
+                }
+                (None, Some(id)) => {
+                    // Upload: a local path to a sandbox path.
+                    let dst_path =
+                        dst_path.context("a sandbox target needs <id>:/workspace/path")?;
+                    if recursive {
+                        let bytes = build_tar(std::path::Path::new(&src))?;
+                        let query = url_encode(&dst_path);
+                        client
+                            .put_bytes(&format!("/v1/sandboxes/{id}/archive?path={query}"), bytes)
+                            .await?;
+                    } else {
+                        let bytes = std::fs::read(&src)
+                            .with_context(|| format!("the local file {src} could not be read"))?;
+                        client
+                            .put_bytes(
+                                &format!("/v1/sandboxes/{id}/files/{}", url_encode(&dst_path)),
+                                bytes,
+                            )
+                            .await?;
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    bail!("copying between two sandboxes is not supported");
+                }
+                (None, None) => {
+                    bail!("one side of the copy must be a sandbox path <id>:/workspace/path");
+                }
+            }
+        }
+        SandboxAction::Rm { id } => {
+            client.delete(&format!("/v1/sandboxes/{id}")).await?;
+            if format == Format::Json {
+                print_json(&json!({ "id": id, "deleted": true }), format);
+            } else {
+                println!("sandbox {id} deleted");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Splits `<id>:/workspace/path` into its sandbox id and guest path.
+///
+/// Returns `(None, None)` when `spec` is a local path.
+fn split_sandbox_path(spec: &str) -> (Option<String>, Option<String>) {
+    let (id, path) = match spec.split_once(':') {
+        Some((id, path)) => (id, path),
+        None => return (None, None),
+    };
+    if id.is_empty() || id.contains('/') || path.is_empty() {
+        return (None, None);
+    }
+    (Some(id.to_owned()), Some(path.to_owned()))
+}
+
+/// Percent-encodes a file or archive path for a query string or URL segment.
+fn url_encode(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(*byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Decodes base64 exec output; invalid input becomes an empty chunk.
+fn base64_decode(data: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let mut bits: u32 = 0;
+    let mut width = 0;
+    for byte in data.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        } as u32;
+        bits = (bits << 6) | digit;
+        width += 6;
+        if width >= 8 {
+            width -= 8;
+            out.push(((bits >> width) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// Extracts a tar archive into `dir`, creating it when absent.
+fn extract_tar(bytes: &[u8], dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("the directory {} could not be created", dir.display()))?;
+    let mut archive = tar::Archive::new(bytes);
+    archive
+        .unpack(dir)
+        .with_context(|| format!("the archive could not be unpacked into {}", dir.display()))?;
+    Ok(())
+}
+
+/// Packs `dir` (or a single file) into a tar archive.
+fn build_tar(path: &std::path::Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut archive = tar::Builder::new(&mut bytes);
+    if path.is_dir() {
+        archive
+            .append_dir_all(".", path)
+            .with_context(|| format!("the directory {} could not be packed", path.display()))?;
+    } else {
+        let name = path
+            .file_name()
+            .context("the file has no name")?
+            .to_string_lossy()
+            .into_owned();
+        archive
+            .append_path_with_name(path, name)
+            .with_context(|| format!("the file {} could not be packed", path.display()))?;
+    }
+    archive
+        .into_inner()
+        .context("the archive could not be finished")?;
+    Ok(bytes)
 }

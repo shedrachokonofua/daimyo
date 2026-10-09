@@ -68,6 +68,11 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         sidecar_image: config.launcher.sidecar_image.clone(),
         ..EngineConfig::default()
     };
+    // The sandbox service the API routes call (§10): placement from
+    // `[sandbox]`, falling back to the launcher's values field by field.
+    // Without a cluster the loopback client fails every pod call as 503
+    // `unavailable` through the service's Problems, so the API still serves.
+    let sandbox = sandbox_service(&config, &store).await;
     let deps = Arc::new(EngineDeps {
         store: store.share(),
         backend,
@@ -82,30 +87,12 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             })?,
         authz: authz_source(),
         cfg: engine_cfg,
-        // Slice 4 wires the real sandbox service here; without a cluster there
-        // is nothing to clean up.
-        sandbox: None,
+        sandbox: Some(sandbox.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
 
     if roles.api {
-        // Minimal compiling wiring for the sandbox routes (§10): kube when a
-        // cluster is reachable, else a loopback client whose calls fail as
-        // 503 `unavailable` through the service's Problems. Slice 4 extends
-        // this (config `[sandbox]` + reaper) on landing.
-        let kube = kube::Client::try_default().await.unwrap_or_else(|_| {
-            kube::Client::try_from(kube::Config::new(
-                "http://127.0.0.1:1".parse().expect("loopback url parses"),
-            ))
-            .expect("a loopback kube client builds")
-        });
-        let sandbox = Arc::new(daimyo_sandbox::SandboxService::with_policies(
-            kube,
-            store.share(),
-            daimyo_sandbox::SandboxConfig::default(),
-            Arc::new(StorePolicies::new(store.share())),
-        ));
         let api_state = ApiState::new(
             deps.clone(),
             signer.clone(),
@@ -169,6 +156,14 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     }
 
     if roles.engine {
+        // The sandbox reaper deletes TTL-expired sandboxes under the sweeps
+        // lock (S2); a replica without the lock waits and retries.
+        let reaper = sandbox.clone();
+        let reaper_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            reaper.run_reaper(reaper_shutdown).await;
+            Ok(())
+        });
         let engine = Engine::new(deps.clone());
         let engine_shutdown = shutdown.clone();
         tasks.spawn(async move {
@@ -358,6 +353,45 @@ async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
             )))
         }
     }
+}
+
+/// The sandbox service the API routes call (§10).
+///
+/// Placement comes from `[sandbox]`, falling back to the launcher's values
+/// field by field so existing configs keep working. Without a cluster the
+/// loopback client fails every pod call as 503 `unavailable` through the
+/// service's Problems, so the API still serves.
+async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::SandboxService> {
+    let kube = kube::Client::try_default().await.unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "no kubernetes cluster reachable; sandbox pods are unavailable");
+        kube::Client::try_from(kube::Config::new(
+            "http://127.0.0.1:1".parse().expect("loopback url parses"),
+        ))
+        .expect("a loopback kube client builds")
+    });
+    let cfg = daimyo_sandbox::SandboxConfig {
+        runtime_class: config
+            .sandbox
+            .runtime_class
+            .clone()
+            .unwrap_or_else(|| config.launcher.runtime_class.clone()),
+        image_pull_policy: config
+            .sandbox
+            .image_pull_policy
+            .clone()
+            .unwrap_or_else(|| "IfNotPresent".to_owned()),
+        image_pull_secrets: config
+            .sandbox
+            .image_pull_secrets
+            .clone()
+            .unwrap_or_else(|| config.launcher.image_pull_secrets.clone()),
+    };
+    Arc::new(daimyo_sandbox::SandboxService::with_policies(
+        kube,
+        store.share(),
+        cfg,
+        Arc::new(StorePolicies::new(store.share())),
+    ))
 }
 
 /// The baseline-only authorizer; M1 stores no `Policy` resources.

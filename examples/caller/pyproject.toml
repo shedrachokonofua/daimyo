@@ -1,0 +1,9 @@
+[project]
+name = "caller"
+version = "0.1.0"
+description = "Daimyo caller agent: operation relay calls echo.say and returns its result."
+requires-python = ">=3.12"
+dependencies = ["daimyo-agent-sdk==0.1.0"]
+
+[tool.uv.sources]
+daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }

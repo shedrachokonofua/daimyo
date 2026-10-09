@@ -60,6 +60,7 @@ fn principal_pod() -> Value {
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
             image_pull_policy: "Always".to_owned(),
+            image_pull_secrets: vec!["gitlab-registry".to_owned()],
         },
     ))
     .unwrap()
@@ -94,9 +95,21 @@ fn the_pod_carries_the_spec_invariants() {
     assert_eq!(container["command"], json!(["sleep", "infinity"]));
     assert_eq!(container["volumeMounts"][0]["mountPath"], "/workspace");
     assert!(container["env"].is_null(), "a sandbox has no environment");
-    // No credential could ride in: there is no secret volume anywhere.
     assert!(!pod.to_string().contains("secretKeyRef"));
     assert!(!pod.to_string().contains("valueFrom"));
+}
+
+#[test]
+fn pull_secrets_land_on_the_pod() {
+    assert_eq!(
+        principal_pod()["spec"]["imagePullSecrets"],
+        json!([{ "name": "gitlab-registry" }]),
+        "configured pull secrets land on the pod"
+    );
+    assert!(
+        run_pod()["spec"].get("imagePullSecrets").is_none(),
+        "no pull secrets by default"
+    );
 }
 
 #[test]

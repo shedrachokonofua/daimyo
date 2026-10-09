@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use axum::{Router, routing::get};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use daimyo_api::{ApiState, BaselineAuthz, StorePolicies, router};
+use daimyo_api::{ApiState, BaselineAuthz, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
@@ -367,7 +367,7 @@ async fn seed(store: &Store, issuer: &Url) {
         &mut tx,
         ORG,
         SANDBOX_CLASS,
-        &serde_json::to_value(&sandbox_class_spec()).unwrap(),
+        &serde_json::to_value(sandbox_class_spec()).unwrap(),
         1,
         true,
     )

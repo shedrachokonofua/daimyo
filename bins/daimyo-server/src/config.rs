@@ -38,6 +38,9 @@ pub struct Config {
     pub api_upstream: Url,
     /// Where run pods come from.
     pub launcher: LauncherSection,
+    /// How sandbox pods are placed; absent means the launcher defaults.
+    #[serde(default)]
+    pub sandbox: SandboxSection,
     /// Roles this process serves.
     #[serde(default)]
     pub roles: RolesSection,
@@ -247,6 +250,24 @@ pub struct LauncherSection {
     /// `imagePullSecrets` set on every run pod (private registries).
     #[serde(default)]
     pub image_pull_secrets: Vec<String>,
+}
+
+/// How sandbox pods are placed (§10.1).
+///
+/// Every field falls back to the launcher's value when absent, so existing
+/// configs without a `[sandbox]` section keep working unchanged.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SandboxSection {
+    /// `runtimeClassName` for sandbox pods; the launcher's when absent.
+    #[serde(default)]
+    pub runtime_class: Option<String>,
+    /// `imagePullPolicy` for the class image; `IfNotPresent` when absent.
+    #[serde(default)]
+    pub image_pull_policy: Option<String>,
+    /// `imagePullSecrets` for sandbox pods; the launcher's when absent.
+    #[serde(default)]
+    pub image_pull_secrets: Option<Vec<String>>,
 }
 
 /// Which launcher the config selects.

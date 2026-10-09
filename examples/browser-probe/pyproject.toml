@@ -1,0 +1,9 @@
+[project]
+name = "browser-probe"
+version = "0.1.0"
+description = "Daimyo browser-probe agent: operation probe checks a URL in a browser sandbox."
+requires-python = ">=3.12"
+dependencies = ["daimyo-agent-sdk==0.1.0", "playwright==1.57.0"]
+
+[tool.uv.sources]
+daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }

@@ -40,6 +40,8 @@ spec:
       volumeMounts:
         - mountPath: /workspace
           name: workspace
+  imagePullSecrets:
+    - name: gitlab-registry
   restartPolicy: Never
   runtimeClassName: runc
   securityContext:

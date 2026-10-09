@@ -76,15 +76,61 @@ impl Client {
         decode(response).await
     }
 
+    /// `PUT {path}` with raw bytes (files, archives).
+    pub async fn put_bytes(&self, path: &str, body: Vec<u8>) -> Result<()> {
+        let request = self.http.put(self.url(path)).body(body);
+        self.request(request).await?;
+        Ok(())
+    }
+
+    /// `GET {path}` returning the raw bytes (files, archives).
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let response = self.request(self.http.get(self.url(path))).await?;
+        response
+            .bytes()
+            .await
+            .context("the response body could not be read")
+            .map(|bytes| bytes.to_vec())
+    }
+
+    /// `DELETE {path}`, expecting 204 or 200 with an empty body.
+    pub async fn delete(&self, path: &str) -> Result<()> {
+        let response = self.request(self.http.delete(self.url(path))).await?;
+        let _ = response.bytes().await;
+        Ok(())
+    }
+
+    /// Streams the SSE body of an exec request, invoking `on_event` per frame.
+    ///
+    /// `body` is the JSON exec request; the server closes the stream after
+    /// the `exit` event.
+    pub async fn post_sse<F>(&self, path: &str, body: &Value, mut on_event: F) -> Result<()>
+    where
+        F: FnMut(&str, &Value),
+    {
+        let response = self
+            .request(self.http.post(self.url(path)).json(body))
+            .await?;
+        Self::sse_loop(response, |_id, event, data| on_event(event, data)).await
+    }
+
     /// Streams the SSE body of `path`, invoking `on_event` for every frame.
     ///
     /// Returns when the server closes the stream, which happens after the
     /// run's terminal event.
-    pub async fn events<F>(&self, path: &str, mut on_event: F) -> Result<()>
+    pub async fn events<F>(&self, path: &str, on_event: F) -> Result<()>
     where
         F: FnMut(i64, &str, &Value),
     {
         let response = self.request(self.http.get(self.url(path))).await?;
+        Self::sse_loop(response, on_event).await
+    }
+
+    /// Parses the SSE body of `response`, invoking `on_event` per frame.
+    async fn sse_loop<F>(response: reqwest::Response, mut on_event: F) -> Result<()>
+    where
+        F: FnMut(i64, &str, &Value),
+    {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
         let mut id: Option<i64> = None;

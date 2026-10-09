@@ -40,11 +40,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Playwright and its Chromium build, installed system-wide so both node and
-# python agents can drive it. PLAYWRIGHT_BROWSERS_PATH keeps the download
-# outside the image's root-owned layers and inside the writable workspace.
-ENV PLAYWRIGHT_BROWSERS_PATH=/workspace/.playwright
-RUN npm install -g playwright \
-    && playwright install chromium
+# python agents can drive it. PLAYWRIGHT_BROWSERS_PATH is /ms-playwright: the
+# runtime mounts an emptyDir over /workspace, which would shadow a browsers
+# directory kept there.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN mkdir -p /ms-playwright \
+    && npm install -g playwright \
+    && PLAYWRIGHT_BROWSERS_PATH=/ms-playwright playwright install chromium \
+    && chown -R 10001:10001 /ms-playwright \
+    && chmod -R a+rX /ms-playwright
 
 USER 10001
 WORKDIR /workspace

@@ -92,6 +92,11 @@ pub struct SandboxConfig {
     pub runtime_class: String,
     /// `imagePullPolicy` applied to the class image.
     pub image_pull_policy: String,
+    /// `imagePullSecrets` set on the pod so private registries resolve.
+    ///
+    /// Empty means no pull secrets; the server falls back to the launcher's
+    /// secrets when its own `[sandbox]` section names none.
+    pub image_pull_secrets: Vec<String>,
 }
 
 impl Default for SandboxConfig {
@@ -99,6 +104,7 @@ impl Default for SandboxConfig {
         Self {
             runtime_class: "kata".to_owned(),
             image_pull_policy: "IfNotPresent".to_owned(),
+            image_pull_secrets: Vec::new(),
         }
     }
 }

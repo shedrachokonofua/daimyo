@@ -6,7 +6,7 @@
 #   test    — cargo test --workspace against postgres:17 + nats:2.11 (-js) +
 #             rustfs S3 services; pytest for the Python SDK; bun test + tsc
 #             for the TypeScript SDK.
-#   images  — buildah builds of the seven deployable images, on main and tags.
+#   images  — buildah builds of the nine deployable images, on main and tags.
 #
 # The runner tags, the .buildah template, registry login and image naming are
 # copied from the colony repo's .gitlab-ci.yml, which proves them on this
@@ -249,6 +249,20 @@ build:echo-agent-ts:
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/echo-agent-ts
     DOCKERFILE: examples/echo-agent-ts/Dockerfile
+    CONTEXT: .
+
+build:browser-probe:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/browser-probe
+    DOCKERFILE: examples/browser-probe/Dockerfile
+    CONTEXT: .
+
+build:caller:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/caller
+    DOCKERFILE: examples/caller/Dockerfile
     CONTEXT: .
 
 build:sandbox-shell:

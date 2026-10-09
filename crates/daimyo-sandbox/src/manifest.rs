@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, Pod, PodSecurityContext, PodSpec, ResourceRequirements,
-    SeccompProfile, SecurityContext, Volume, VolumeMount,
+    Container, EmptyDirVolumeSource, LocalObjectReference, Pod, PodSecurityContext, PodSpec,
+    ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -60,6 +60,16 @@ pub struct PodRequest<'a> {
 /// service-account token, no credentials, `runtimeClassName` from config and
 /// `activeDeadlineSeconds` equal to the TTL.
 pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
+    let pull_secrets = if cfg.image_pull_secrets.is_empty() {
+        None
+    } else {
+        Some(
+            cfg.image_pull_secrets
+                .iter()
+                .map(|name| LocalObjectReference { name: name.clone() })
+                .collect(),
+        )
+    };
     Pod {
         metadata: ObjectMeta {
             name: Some(pod_name(req.id)),
@@ -74,6 +84,7 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
             active_deadline_seconds: Some(req.ttl_seconds.max(1)),
             // No service account at all: a sandbox never holds credentials (§10.1).
             service_account_name: Some("".to_owned()),
+            image_pull_secrets: pull_secrets,
             security_context: Some(pod_security_context()),
             containers: vec![container(req, cfg)],
             volumes: Some(vec![workspace_volume(req.resources)]),

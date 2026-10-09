@@ -201,6 +201,7 @@ fn service(store: Store) -> SandboxService {
         SandboxConfig {
             runtime_class: "kata".to_owned(),
             image_pull_policy: "IfNotPresent".to_owned(),
+            image_pull_secrets: Vec::new(),
         },
         Arc::new(permitting()),
     )
