@@ -30,6 +30,8 @@ const CLIENT_TOKEN: &str = "client-token-should-be-stripped";
 struct Upstream {
     authorization: Mutex<Option<String>>,
     path: Mutex<Option<String>>,
+    /// Every header of the last request.
+    headers: parking_lot::Mutex<http::HeaderMap>,
     body: Vec<u8>,
     /// SSE frames served one at a time; a buffering proxy would hold them all.
     sse: Vec<Bytes>,
@@ -40,6 +42,7 @@ impl Upstream {
         Self {
             authorization: Mutex::new(None),
             path: Mutex::new(None),
+            headers: parking_lot::Mutex::new(http::HeaderMap::new()),
             body: body.to_vec(),
             sse: Vec::new(),
         }
@@ -49,6 +52,7 @@ impl Upstream {
         Self {
             authorization: Mutex::new(None),
             path: Mutex::new(None),
+            headers: parking_lot::Mutex::new(http::HeaderMap::new()),
             body: Vec::new(),
             sse: frames.iter().copied().map(Bytes::from_static).collect(),
         }
@@ -95,6 +99,7 @@ async fn handle(
         .get(http::header::AUTHORIZATION)
         .map(|value| value.to_str().unwrap().to_owned());
     *upstream.path.lock().unwrap() = Some(request.uri().path_and_query().unwrap().to_string());
+    *upstream.headers.lock() = request.headers().clone();
     let _ = request.into_body().collect().await;
 
     let response = if upstream.sse.is_empty() {
@@ -224,6 +229,54 @@ async fn proxied_request_carries_the_grant_and_drops_the_client_header() {
         upstream.path.lock().unwrap().as_deref(),
         Some("/v1/chat/completions")
     );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// Claude Code on a harness agent (§6.3) calls `POST /v1/messages?beta=true`
+/// on `ANTHROPIC_BASE_URL` = the model port, with a placeholder key in
+/// `x-api-key` (or `Authorization`). LiteLLM serves `/v1/messages` for its
+/// aliases; the proxy must forward the path and Anthropic headers intact
+/// and replace every client credential with the grant's key.
+#[tokio::test]
+async fn anthropic_messages_reach_litellm_with_only_the_grant_key() {
+    let upstream = Arc::new(Upstream::plain(b"{\"type\":\"message\"}"));
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(model_grants(&base)).await;
+
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!(
+            "http://127.0.0.1:{}/v1/messages?beta=true",
+            ports::MODEL
+        ))
+        .header("x-api-key", CLIENT_TOKEN)
+        .header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {CLIENT_TOKEN}"),
+        )
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "claude-code-20250219")
+        .body(Full::new(Bytes::from_static(
+            b"{\"model\":\"moira/strong\",\"max_tokens\":16,\"messages\":[]}",
+        )))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_eq!(
+        upstream.path.lock().unwrap().as_deref(),
+        Some("/v1/messages?beta=true")
+    );
+    let headers = upstream.headers.lock().clone();
+    assert_eq!(headers["authorization"], format!("Bearer {GRANT_TOKEN}"));
+    assert!(
+        !headers.contains_key("x-api-key"),
+        "the client's x-api-key must not reach the upstream: {headers:?}"
+    );
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+    assert_eq!(headers["anthropic-beta"], "claude-code-20250219");
 
     shutdown.cancel();
     handle.join().unwrap();

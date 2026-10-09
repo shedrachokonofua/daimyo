@@ -1,4 +1,10 @@
-//! Reverse proxy: strip the client's `Authorization`, inject the grant's, stream the body.
+//! Reverse proxy: strip the client's credentials, inject the grant's, stream the body.
+//!
+//! Client credentials are both `Authorization` and `x-api-key`: Anthropic
+//! clients such as Claude Code (§6.3) send their placeholder key in
+//! `x-api-key` when pointed at the model grant with `ANTHROPIC_API_KEY`,
+//! and LiteLLM's `/v1/messages` reads that header too, so it must never
+//! reach the upstream next to the grant's `Authorization`.
 //!
 //! M2 adds `git` (port [`ports::GIT`](daimyo_types::contract::ports::GIT), path-restricted) and
 //! `http` (port [`ports::HTTP`](daimyo_types::contract::ports::HTTP), named path prefixes) as new
@@ -15,6 +21,9 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 
 use crate::config::{Listener, ProxyRoute};
+
+/// The Anthropic API key header, a client credential the proxy strips.
+pub(crate) const X_API_KEY: http::HeaderName = http::HeaderName::from_static("x-api-key");
 
 /// Shared upstream client. Cheap to clone; the connection pool is reused.
 pub type ProxyClient = Client<HttpConnector, Incoming>;
@@ -56,9 +65,9 @@ pub async fn dispatch(
 
 /// Forwards `request` to `route`'s upstream at `target`, injecting the credential.
 ///
-/// The inbound `Authorization` header is removed before the grant's is set, so a
-/// client can never override or observe the credential. Request and response
-/// bodies are streamed as frames and never buffered — except on the MCP
+/// The inbound `Authorization` and `x-api-key` headers are removed before the
+/// grant's credential is set, so a client can never override or observe it.
+/// Request and response bodies are streamed as frames and never buffered — except on the MCP
 /// grant, where a set tool allowlist needs the request body to decide, and
 /// the response body to filter `tools/list` (§9.1).
 pub async fn forward(
@@ -126,6 +135,7 @@ async fn forward_plain(
 ) -> Response<ProxyBody> {
     let (mut parts, body) = request.into_parts();
     parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(X_API_KEY);
     parts.headers.remove(header::HOST);
     route.credential.apply(&mut parts.headers);
     let mut upstream = Request::from_parts(parts, body);
