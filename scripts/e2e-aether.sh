@@ -33,7 +33,7 @@
 # With --m3 (spec §10 + §21 M3 row), additionally:
 #   5. SandboxClasses `shell`/`browser` and Agents `browser-probe` (sandbox
 #      grant `browser`) and `caller` (`calls: [echo.say]`), plus the org
-#      Policies permitting task invoke/sandbox actions (tasks have no
+#      Policies permitting task invoke/sandbox/read-own-child actions (no
 #      baseline permits; rule 2 still bounds them), become Ready.
 #   6. `browser-probe.probe` against an in-cluster nginx page ends `succeeded`
 #      with schema-valid findings naming the page's real title and status.
@@ -424,6 +424,7 @@ if [ "$M3" -eq 1 ]; then
   wait_ready policy e2e-task-invoke
   wait_ready policy e2e-task-sandbox-create
   wait_ready policy e2e-task-sandbox-use
+  wait_ready policy e2e-task-read-own
 fi
 
 # --- 8. CLI token ---------------------------------------------------------------

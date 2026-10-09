@@ -145,3 +145,16 @@ metadata:
     daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   text: permit (principal is Task, action in [Action::"sandbox::use", Action::"sandbox::delete"], resource is Sandbox);
+---
+# A delegating task follows its child (`GET /v1/tasks/<child>/events`): it may
+# read the tasks it created, and only those.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Policy
+metadata:
+  name: e2e-task-read-own
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  text: permit (principal is Task, action == Action::"task::read", resource is Task) when { resource.owner == principal.sub };
