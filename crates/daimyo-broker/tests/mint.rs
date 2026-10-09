@@ -1,0 +1,400 @@
+//! Mint and revoke against a wiremock LiteLLM and a fresh database.
+//!
+//! Needs the dev stack: `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-broker`.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{Duration, TimeZone, Utc};
+use daimyo_identity::{IssueError, Signer, SignerError};
+use daimyo_store::Store;
+use daimyo_types::contract::RunContext;
+use daimyo_types::crd::{GitAccess, GitGrant, GrantSpec, ModelGrant};
+use daimyo_types::grants::IssuedGrant;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::run::{TriggerInfo, TriggerKind};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+use url::Url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use daimyo_broker::{Broker, BrokerConfig};
+
+/// Signs nothing: the tests only check the claims the broker asks to sign.
+struct RecordingSigner;
+
+#[async_trait]
+impl Signer for RecordingSigner {
+    async fn kid(&self, _org: &OrgName) -> Result<String, SignerError> {
+        Ok("test-kid".into())
+    }
+
+    async fn sign_es256(
+        &self,
+        _org: &OrgName,
+        signing_input: &[u8],
+    ) -> Result<(String, Vec<u8>), SignerError> {
+        // The payload is the second segment; echo it back so the test can read the claims.
+        let payload = std::str::from_utf8(signing_input)
+            .unwrap_or_default()
+            .split('.')
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        Ok(("test-kid".into(), payload.into_bytes()))
+    }
+
+    async fn jwks(&self, _org: &OrgName) -> Result<Value, SignerError> {
+        Ok(json!({"keys": []}))
+    }
+}
+
+/// The maintenance database URL; each test creates its own database inside it.
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+/// Rewrites a `postgres://user:pass@host:port/db` URL for another role and database.
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+/// Creates an empty migrated database and returns a connection as the owner.
+async fn fresh_connection() -> PgConnection {
+    let base = base_url();
+    let name = format!("daimyo_test_{}", RunId::generate().as_str().to_lowercase());
+    let mut conn = PgConnection::connect(&base).await.expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await
+        .expect("create database");
+    conn.close().await.expect("close");
+    let owner = url_for(&base, "daimyo", &name);
+    Store::migrate(&owner).await.expect("migrate");
+    PgConnection::connect(&owner)
+        .await
+        .expect("connect test db")
+}
+
+fn parse<T: std::str::FromStr>(value: &str) -> T
+where
+    T::Err: std::fmt::Debug,
+{
+    value.parse().expect("valid name")
+}
+
+/// A run whose deadline is a fixed instant, so the key duration is predictable.
+fn context() -> RunContext {
+    RunContext {
+        id: RunId::generate(),
+        org: parse::<OrgName>("seven30"),
+        project: parse::<ProjectName>("marrow"),
+        agent: parse::<AgentName>("marrow"),
+        revision: parse::<RevisionId>("r-1"),
+        config_version: 7,
+        deadline: Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap(),
+        trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+    }
+}
+
+fn operation() -> OperationName {
+    parse("shape")
+}
+
+fn model_grant() -> GrantSpec {
+    GrantSpec {
+        name: "models".into(),
+        model: Some(ModelGrant {
+            models: vec!["marrow-author".into(), "marrow-critic".into()],
+            budget_usd: Some(5.0),
+        }),
+        git: None,
+        http: None,
+    }
+}
+
+fn git_grant() -> GrantSpec {
+    GrantSpec {
+        name: "plan-artifacts".into(),
+        model: None,
+        git: Some(GitGrant {
+            repo: "seven30/plan-artifacts".into(),
+            access: GitAccess::Write,
+        }),
+        http: None,
+    }
+}
+
+fn signed_claims(token: &str) -> Value {
+    let payload = token.split('.').nth(1).expect("payload segment");
+    let bytes = decode_base64url(payload);
+    serde_json::from_slice(&bytes).expect("claims json")
+}
+
+/// Decodes unpadded base64url, which is all a JWT payload uses.
+fn decode_base64url(input: &str) -> Vec<u8> {
+    const TABLE: &[u8; 128] = &{
+        let mut table = [0xffu8; 128];
+        let mut i = 0;
+        while i < 26 {
+            table[b'A' as usize + i] = i as u8;
+            table[b'a' as usize + i] = (26 + i) as u8;
+            i += 1;
+        }
+        i = 0;
+        while i < 10 {
+            table[b'0' as usize + i] = (52 + i) as u8;
+            i += 1;
+        }
+        table[b'-' as usize] = 62;
+        table[b'_' as usize] = 63;
+        table
+    };
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for byte in input.bytes() {
+        let value = TABLE[byte as usize];
+        assert!(value != 0xff, "payload is base64url");
+        buf = (buf << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+struct Fixture {
+    broker: Broker,
+    litellm: MockServer,
+}
+
+async fn fixture() -> Fixture {
+    let litellm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/key/generate"))
+        .and(header("authorization", "Bearer sk-admin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key": "sk-run-secret",
+            "token_id": "hashed-key-id"
+        })))
+        .mount(&litellm)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/key/delete"))
+        .and(header("authorization", "Bearer sk-admin"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"deleted_keys": ["hashed-key-id"]})),
+        )
+        .mount(&litellm)
+        .await;
+
+    let models = Arc::new(daimyo_broker::LiteLlm::new(
+        Url::parse(&litellm.uri()).unwrap(),
+        daimyo_types::grants::SecretString::new("sk-admin"),
+    ));
+    let issuer = Arc::new(daimyo_identity::RunTokenIssuer::new(
+        Url::parse("https://daimyo.home.shdr.ch").unwrap(),
+        Arc::new(RecordingSigner),
+    ));
+    let broker = Broker::new(
+        models,
+        issuer,
+        BrokerConfig::new(
+            Url::parse("https://litellm.home.shdr.ch").unwrap(),
+            Url::parse("https://daimyo.home.shdr.ch").unwrap(),
+        ),
+    );
+    Fixture { broker, litellm }
+}
+
+#[tokio::test]
+async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_grant() {
+    let fix = fixture().await;
+    let run = context();
+    let expected_seconds = (run.deadline + Duration::minutes(5) - Utc::now())
+        .num_seconds()
+        .max(0);
+    let mut conn = fresh_connection().await;
+
+    let file = fix
+        .broker
+        .mint(
+            &mut conn,
+            &run,
+            &[model_grant(), git_grant()],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("mint");
+
+    let requests = fix
+        .litellm
+        .received_requests()
+        .await
+        .expect("recorded requests");
+    let generate = requests
+        .iter()
+        .find(|request| request.url.path() == "/key/generate")
+        .expect("one generate call");
+    let body: Value = generate.body_json().expect("json body");
+    assert_eq!(body["max_budget"], json!(5.0));
+    assert_eq!(body["models"], json!(["marrow-author", "marrow-critic"]));
+    assert_eq!(
+        body["metadata"],
+        json!({
+            "org": "seven30",
+            "project": "marrow",
+            "agent": "marrow",
+            "run": run.id.to_string(),
+        })
+    );
+    let duration = body["duration"].as_str().expect("duration string");
+    let sent: i64 = duration
+        .strip_suffix('s')
+        .expect("seconds suffix")
+        .parse()
+        .expect("seconds");
+    assert!(
+        (sent - expected_seconds).abs() <= 5,
+        "duration {sent}s drifted from {expected_seconds}s"
+    );
+
+    assert_eq!(file.grants.len(), 2, "git grants are not minted in M1");
+    match &file.grants[0] {
+        IssuedGrant::Model {
+            name,
+            upstream,
+            token,
+        } => {
+            assert_eq!(name, "models");
+            assert_eq!(upstream.as_str(), "https://litellm.home.shdr.ch/");
+            assert_eq!(token.expose(), "sk-run-secret");
+        }
+        other => panic!("first grant is the model key, got {other:?}"),
+    }
+    match &file.grants[1] {
+        IssuedGrant::DaimyoApi {
+            name,
+            upstream,
+            token,
+        } => {
+            assert_eq!(name, "daimyo_api");
+            assert_eq!(upstream.as_str(), "https://daimyo.home.shdr.ch/");
+            let claims = signed_claims(token.expose());
+            assert_eq!(claims["aud"], json!("daimyo"));
+            assert_eq!(claims["operation"], json!("shape"));
+            assert_eq!(
+                claims["exp"],
+                json!((run.deadline + Duration::minutes(5)).timestamp())
+            );
+        }
+        other => panic!("second grant is the daimyo api token, got {other:?}"),
+    }
+
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT name, kind, external_ref FROM grants_issued WHERE run_id = $1 ORDER BY name",
+    )
+    .bind(run.id.as_str())
+    .fetch_all(&mut conn)
+    .await
+    .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            ("daimyo_api".into(), "daimyo_api".into(), None),
+            (
+                "models".into(),
+                "model".into(),
+                Some("hashed-key-id".into())
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
+    let fix = fixture().await;
+    let run = context();
+    let mut conn = fresh_connection().await;
+    fix.broker
+        .mint(&mut conn, &run, &[model_grant()], &operation(), None)
+        .await
+        .expect("mint");
+
+    fix.broker.revoke(&mut conn, &run.id).await.expect("revoke");
+
+    let requests = fix.litellm.received_requests().await.expect("requests");
+    let deletes: Vec<&wiremock::Request> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/key/delete")
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        deletes[0].body_json::<Value>().unwrap(),
+        json!({"keys": ["hashed-key-id"]})
+    );
+
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued WHERE run_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(run.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("count");
+    assert_eq!(open, 0);
+
+    fix.broker
+        .revoke(&mut conn, &run.id)
+        .await
+        .expect("second revoke");
+    let after = fix.litellm.received_requests().await.expect("requests");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|request| request.url.path() == "/key/delete")
+            .count(),
+        1,
+        "a second revoke must not call the gateway again"
+    );
+}
+
+#[tokio::test]
+async fn mint_rejects_a_grant_that_sets_two_kinds() {
+    let fix = fixture().await;
+    let run = context();
+    let mut conn = fresh_connection().await;
+    let mut grant = model_grant();
+    grant.git = Some(GitGrant {
+        repo: "seven30/plan-artifacts".into(),
+        access: GitAccess::Read,
+    });
+
+    let err = fix
+        .broker
+        .mint(&mut conn, &run, &[grant], &operation(), None)
+        .await
+        .expect_err("ambiguous grant");
+    assert!(err.to_string().contains("models"), "{err}");
+}
+
+/// Keeps [`IssueError`] in the broker's error conversion so a signature change fails here.
+#[allow(dead_code)]
+fn _issue_error_is_the_broker_error(err: IssueError) -> daimyo_broker::BrokerError {
+    err.into()
+}

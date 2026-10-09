@@ -1,0 +1,30 @@
+//! Failures from minting and revoking per-run grants.
+
+use daimyo_identity::IssueError;
+use daimyo_store::StoreError;
+
+/// Why the broker could not mint or revoke a run's grants.
+#[derive(Debug, thiserror::Error)]
+pub enum BrokerError {
+    /// The model gateway rejected a key create or delete.
+    #[error("model gateway request failed: {0}")]
+    Model(String),
+
+    /// A run token could not be issued.
+    #[error("run token could not be issued: {0}")]
+    Issue(#[from] IssueError),
+
+    /// Recording or reading `grants_issued` failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    /// A grant declaration names more than one kind, or none.
+    #[error("grant {name} must set exactly one of model, git, http")]
+    AmbiguousGrant {
+        /// The grant's name.
+        name: String,
+    },
+}
+
+/// The broker's result alias.
+pub type Result<T, E = BrokerError> = std::result::Result<T, E>;

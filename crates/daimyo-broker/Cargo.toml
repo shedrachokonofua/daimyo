@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 daimyo-types.workspace = true
 daimyo-identity.workspace = true
-daimyo-config.workspace = true
 daimyo-store.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
@@ -20,6 +19,8 @@ serde_json.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true
