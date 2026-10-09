@@ -15,6 +15,10 @@ metadata:
     app.kubernetes.io/component: e2e-s3
 spec:
   replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: daimyo-e2e
+      app.kubernetes.io/component: e2e-s3
   template:
     metadata:
       labels:
