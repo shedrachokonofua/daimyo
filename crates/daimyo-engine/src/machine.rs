@@ -70,8 +70,13 @@ pub fn next_state(
     let edge = match (from, input) {
         (TaskState::Pending, Admit) => (TaskState::Admitted, None),
         (TaskState::Pending, Reject(reason)) => (TaskState::Rejected, Some(reason)),
+        // A task that never launched has no agent to stop.
+        (TaskState::Pending | TaskState::Admitted, Cancel { deadline: false }) => {
+            (TaskState::Canceled, Some(FailureReason::Canceled))
+        }
         (TaskState::Admitted, Launched) => (TaskState::Starting, None),
         (TaskState::Starting, StartFailed) => (TaskState::Failed, Some(FailureReason::Start)),
+        (TaskState::Starting, Cancel { deadline: false }) => (TaskState::Canceling, None),
         (TaskState::Starting, Streamed) => (TaskState::Running, None),
         (TaskState::Running, Result { valid: true }) => (TaskState::Succeeded, None),
         (TaskState::Running, Result { valid: false }) => {
@@ -194,6 +199,24 @@ mod tests {
                 TaskInput::CancelDone { deadline: true },
                 TaskState::TimedOut,
                 Some(FailureReason::Timeout),
+            ),
+            (
+                TaskState::Pending,
+                TaskInput::Cancel { deadline: false },
+                TaskState::Canceled,
+                Some(FailureReason::Canceled),
+            ),
+            (
+                TaskState::Admitted,
+                TaskInput::Cancel { deadline: false },
+                TaskState::Canceled,
+                Some(FailureReason::Canceled),
+            ),
+            (
+                TaskState::Starting,
+                TaskInput::Cancel { deadline: false },
+                TaskState::Canceling,
+                None,
             ),
         ];
         // Admission may reject for any failure reason (§8.2, §8.6).

@@ -14,8 +14,9 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, LaunchSpec};
 use daimyo_store::tasks::{self, TaskPatch};
-use daimyo_store::{revisions, task_events};
+use daimyo_store::{StoreError, revisions, task_events};
 use daimyo_types::contract::{TaskContext, TaskMessage, env, ports};
+use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::TaskId;
 use daimyo_types::task::TaskState;
@@ -87,7 +88,15 @@ struct Supervisor {
     row: tasks::TaskRow,
     compiled: CompiledRevision,
     context: TaskContext,
+    /// Agent events relayed so far, each counted once (the `max_events` cap).
     relayed: u64,
+    /// Replayed agent events still to drop from a resubscribed stream (§8.5).
+    ///
+    /// A resubscribe replays the A2A task's whole event history. The events
+    /// already stored as progress rows are skipped instead of appended again,
+    /// so every agent event lands in `task_events` exactly once, however many
+    /// times the task is adopted or reattached.
+    skip_replayed: u64,
     /// Reattach attempts already spent on this supervision (§8.5).
     ///
     /// The adopter retries a severed resubscribe stream exactly once when the
@@ -125,6 +134,7 @@ impl Supervisor {
             compiled,
             context,
             relayed: 0,
+            skip_replayed: 0,
             reattached: 0,
         })
     }
@@ -132,10 +142,7 @@ impl Supervisor {
     /// Drives the task from whatever active state the row is in.
     async fn run(&mut self, shutdown: &CancellationToken) -> SuperviseOutcome {
         let outcome = match self.row.state {
-            // A task adopted after its deadline never launches: there is no pod
-            // to reattach to and no time left to start one.
-            TaskState::Admitted if self.past_deadline() => self.lost().await,
-            TaskState::Admitted => self.launch(shutdown).await,
+            TaskState::Admitted => self.start(shutdown).await,
             TaskState::Starting | TaskState::Running | TaskState::Canceling => {
                 self.reattach(shutdown).await
             }
@@ -143,11 +150,30 @@ impl Supervisor {
         };
         match outcome {
             Ok(outcome) => outcome,
+            Err(StepError::Superseded(state)) => SuperviseOutcome::Terminal(state),
             Err(StepError::Failed(detail)) => {
                 warn!(task = %self.row.id, error = %detail, "supervision failed");
                 SuperviseOutcome::LostLease
             }
         }
+    }
+
+    /// Starts an admitted task, unless it must never launch.
+    ///
+    /// A cancel requested before launch ends the task in `canceled` without
+    /// minting grants or starting an instance (§8.1). A task adopted after its
+    /// deadline never launches either: there is no pod to reattach to and no
+    /// time left to start one.
+    async fn start(&mut self, shutdown: &CancellationToken) -> Result<SuperviseOutcome, StepError> {
+        if self.cancel_requested().await? {
+            self.transition(TaskInput::Cancel { deadline: false }, TaskPatch::default())
+                .await?;
+            return Ok(SuperviseOutcome::Terminal(self.row.state));
+        }
+        if self.past_deadline() {
+            return self.lost().await;
+        }
+        self.launch(shutdown).await
     }
 
     /// Mints grants, starts the backend and streams the task (§8.3).
@@ -265,6 +291,12 @@ impl Supervisor {
                 .chain(opened),
             );
             opened = replayed;
+            // The replay repeats every event the A2A task produced; the ones
+            // already stored are skipped, and the cap keeps counting each
+            // agent event once (§8.5).
+            let stored = self.stored_progress().await?;
+            self.skip_replayed = stored;
+            self.relayed = stored;
         }
         self.consume_stream(client, opened, shutdown).await
     }
@@ -304,7 +336,7 @@ impl Supervisor {
                 _ = &mut deadline_sleep, if self.row.state == TaskState::Running => {
                     return self.begin_cancel(&client, &mut stream, true).await;
                 }
-                _ = cancel_poll.tick(), if self.row.state == TaskState::Running => {
+                _ = cancel_poll.tick(), if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
                     if self.cancel_requested().await? {
                         return self.begin_cancel(&client, &mut stream, false).await;
                     }
@@ -416,7 +448,14 @@ impl Supervisor {
     }
 
     /// Relays one agent event, failing the task when a cap is exceeded (§8.5).
+    ///
+    /// An event a resubscribe replays that is already stored is dropped: it
+    /// was relayed before the stream was reopened.
     async fn relay(&mut self, event: daimyo_types::contract::AgentEvent) -> Result<(), StepError> {
+        if self.skip_replayed > 0 {
+            self.skip_replayed -= 1;
+            return Ok(());
+        }
         self.relayed += 1;
         let data = serde_json::to_value(&event).expect("agent event serializes");
         let bytes = serde_json::to_vec(&data)
@@ -448,6 +487,24 @@ impl Supervisor {
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         Ok(())
+    }
+
+    /// How many agent events the task already stored as progress rows.
+    async fn stored_progress(&self) -> Result<u64, StepError> {
+        let task = self.task_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let stored = task_events::count_of_type(&mut tx, &task, TASK_EVENT_V1)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        u64::try_from(stored).map_err(|err| StepError::Failed(err.to_string()))
     }
 
     /// Applies the terminal event: schema verdict, blocked, or agent failure.
@@ -604,10 +661,16 @@ impl Supervisor {
             .engine_tx()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
-        let transitioned =
-            tasks::transition(&mut tx, &task, from, to, reason, patch, event, &subject)
-                .await
-                .map_err(|err| StepError::Failed(err.to_string()))?;
+        let applied =
+            tasks::transition(&mut tx, &task, from, to, reason, patch, event, &subject).await;
+        let transitioned = match applied {
+            Ok(transitioned) => transitioned,
+            Err(StoreError::StaleState) => {
+                drop(tx);
+                return Err(self.superseded(&task, input).await);
+            }
+            Err(err) => return Err(StepError::Failed(err.to_string())),
+        };
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -618,28 +681,29 @@ impl Supervisor {
             // abdicates on the cleared owner. The expiry is pushed just past
             // now so a scan that already read the row sees it as expired.
             self.clear_lease().await;
-            self.finish_terminal().await;
-            // A task a workflow step created must wake its workflow: the
-            // workflow engine reconciles the agent step and advances the task.
-            // The hook is best-effort and ignores failures; the workflow's
-            // periodic reconciliation covers a crash that lost it (§11.3).
-            if trigger_is_workflow(&self.row.trigger)
-                && let Some(hook) = &self.deps.workflow
-            {
-                let id = self.row.id.clone();
-                hook.on_task_terminal(&id).await;
-            }
+            crate::completion::finish_task(&self.deps, &self.row).await;
         }
         Ok(())
     }
 
-    /// Settles a terminal task: spend, ledger, revocation, finish, archive (§8.4).
+    /// The row moved under this supervisor while `input` was being applied.
     ///
-    /// Every step is idempotent and the broker sweeper retries what did not
-    /// complete, so this never fails supervision: it logs and returns.
-    async fn finish_terminal(&self) {
-        let Ok(task) = self.task_id() else { return };
-        crate::completion::settle_terminal(&self.deps, &task).await;
+    /// A caller may end a task that has not launched yet straight in
+    /// `canceled` (§8.1) while this supervisor is minting grants or starting
+    /// the instance. Whatever it created since is settled again (settling is
+    /// idempotent), so the grants are revoked and the instance finished, and
+    /// supervision ends on the state the row reached.
+    async fn superseded(&mut self, task: &TaskId, input: TaskInput) -> StepError {
+        let Some(row) = crate::completion::load_row(&self.deps, task).await else {
+            return StepError::Failed(format!("task {task} could not be reread"));
+        };
+        if !row.state.is_terminal() {
+            return StepError::Failed(format!("{input:?} raced a transition to {}", row.state));
+        }
+        warn!(%task, state = %row.state, "the task ended under its supervisor");
+        self.row = row;
+        crate::completion::finish_task(&self.deps, &self.row).await;
+        StepError::Superseded(self.row.state)
     }
 
     /// Mints the task's grants (§9.1).
@@ -896,17 +960,6 @@ where
     T::from_str(value).map_err(|err: T::Err| err.to_string())
 }
 
-/// Whether the stored trigger marks the task as created by a workflow step.
-///
-/// A malformed trigger reads as not-a-workflow child, so the hook never
-/// fires for a row whose provenance cannot be established.
-fn trigger_is_workflow(trigger: &Value) -> bool {
-    trigger
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|kind| kind == "workflow")
-}
-
 /// The non-secret environment the agent container receives (§13.3).
 fn agent_env(context: &TaskContext, grants: &GrantsFile) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
@@ -955,4 +1008,6 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
 enum StepError {
     /// The step failed for the reason given.
     Failed(String),
+    /// Another writer moved the task to the terminal state given (§8.1).
+    Superseded(TaskState),
 }

@@ -106,3 +106,26 @@ pub async fn append_progress(
     .await?;
     Ok(row.sequence)
 }
+
+/// Counts a task's stored events of CloudEvent type `event_type`.
+///
+/// The engine counts the agent events it already relayed, so a resubscribed
+/// stream's replay is not appended a second time (§8.5).
+pub async fn count_of_type(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    event_type: &str,
+) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!"
+        FROM task_events
+        WHERE task_id = $1 AND event->>'type' = $2
+        "#,
+        task.as_str(),
+        event_type
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}

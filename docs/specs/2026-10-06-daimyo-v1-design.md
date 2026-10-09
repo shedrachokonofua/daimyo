@@ -346,9 +346,12 @@ stateDiagram-v2
   [*] --> pending
   pending --> admitted: authz, quota, budget, schema ok
   pending --> rejected: denied
+  pending --> canceled: cancel
+  admitted --> canceled: cancel
   admitted --> starting: grants minted
   starting --> running: agent ready, stream open
   starting --> failed: start error
+  starting --> canceling: cancel
   running --> succeeded: result valid
   running --> needs_review: agent reports blocked
   running --> failed: agent error, schema invalid, budget
@@ -398,8 +401,8 @@ The engine relays each A2A event into `task_events` and the outbox. On the termi
 ### 8.5 Liveness, adoption, cancellation
 
 - The engine replica that started a task holds a lease row (`tasks.lease_owner`, `lease_expires_at`, renewed every 10 s, TTL 30 s).
-- If a lease expires, any replica adopts the task: if the pod still exists it reattaches with A2A `tasks/resubscribe`; if the pod is gone and no terminal event was recorded the task becomes `lost`.
-- Cancellation (API, deadline timer, or workflow): state `canceling`, send A2A `tasks/cancel`, wait 60 s, delete the pod. Deadline-triggered cancellation ends in `timed_out`; others in `canceled`.
+- If a lease expires, any replica adopts the task: if the pod still exists it reattaches with A2A `tasks/resubscribe`; if the pod is gone and no terminal event was recorded the task becomes `lost`. The resubscribe replays the A2A task's event history; the replayed events already stored in `task_events` are skipped, so each agent event is recorded (and counted against the caps) once.
+- Cancellation (API, deadline timer, or workflow): state `canceling`, send A2A `tasks/cancel`, wait 60 s, delete the pod. Deadline-triggered cancellation ends in `timed_out`; others in `canceled`. A task that has not launched (`pending`, `admitted`) moves straight to `canceled`; cancelling a terminal task is `409 conflict`.
 - Output caps: inline result ≤ 1 MiB, events ≤ 64 KiB each, ≤ 50,000 events per task; exceeding a cap fails the task with reason `limits`.
 
 ### 8.6 Failure reasons

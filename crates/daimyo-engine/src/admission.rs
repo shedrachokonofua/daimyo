@@ -16,7 +16,7 @@ use chrono::{DateTime, Datelike, Utc};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
-use daimyo_store::{agents, idempotency, ledger, orgs, projects, revisions};
+use daimyo_store::{StoreError, agents, idempotency, ledger, orgs, projects, revisions};
 use daimyo_types::crd::{OrgSpec, ProjectSpec};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
@@ -308,8 +308,11 @@ impl Admission {
 
     /// Cancels a task (§8.5).
     ///
-    /// The cancel is recorded on the row; the engine replica holding the lease
-    /// performs the A2A `tasks/cancel` and the `canceling` transition. The
+    /// A task that has not launched (`pending` or `admitted`) ends in
+    /// `canceled` right here (§8.1): no agent runs yet, so there is nothing to
+    /// stop. Otherwise the cancel is recorded on the row; the engine replica
+    /// holding the lease performs the A2A `tasks/cancel` and the `canceling`
+    /// transition. A terminal task is a conflict naming its state. The
     /// mutation is audited in the same transaction.
     pub async fn cancel(
         &self,
@@ -330,6 +333,11 @@ impl Admission {
         tasks::request_cancel(&mut tx, task)
             .await
             .map_err(unavailable)?;
+        let ended = if matches!(row.state, TaskState::Pending | TaskState::Admitted) {
+            cancel_unlaunched(&mut tx, task, &row, &view).await?
+        } else {
+            None
+        };
         crate::audit::append_in(
             &mut tx,
             &crate::audit::AuditRecord {
@@ -347,7 +355,11 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        let Some(ended) = ended else {
+            return Ok(view);
+        };
+        crate::completion::finish_task(&self.deps, &ended).await;
+        TaskView::from_row(&ended).map_err(row_unreadable)
     }
 
     /// Reads one task, authorized against the task's own org.
@@ -429,6 +441,40 @@ fn scope_agent(agent: &Option<AgentName>) -> AgentName {
     agent
         .clone()
         .unwrap_or_else(|| AgentName::new("agents").expect("agent name is valid"))
+}
+
+/// Ends a task that never launched in `canceled` (§8.1) and drops its lease.
+///
+/// `None` when a replica moved the task on concurrently: it is starting now,
+/// and its supervisor acts on the recorded cancel request instead.
+async fn cancel_unlaunched(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    row: &tasks::TaskRow,
+    view: &TaskView,
+) -> Result<Option<tasks::TaskRow>, Problem> {
+    let (to, reason) = next_state(row.state, TaskInput::Cancel { deadline: false })
+        .expect("a task that never launched cancels");
+    let events = TaskEvents::new(&view.org, &view.project, &view.agent, task);
+    let patch = TaskPatch {
+        failure_reason: reason,
+        ended: true,
+        ..TaskPatch::default()
+    };
+    let event = events.state(to, reason);
+    let subject = events.state_subject();
+    let ended =
+        match tasks::transition(conn, task, row.state, to, reason, patch, event, &subject).await {
+            Ok(transitioned) => transitioned.task,
+            Err(StoreError::StaleState) => return Ok(None),
+            Err(err) => return Err(unavailable(err)),
+        };
+    if let Some(owner) = &row.lease_owner {
+        tasks::release_lease(conn, task, owner)
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(Some(ended))
 }
 
 /// Authorizes `action` on the task the row describes, against the row's org.

@@ -41,6 +41,34 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
     observe(deps, &row, spend);
 }
 
+/// Finishes a task that just reached a terminal state (§8.4, §11.3).
+///
+/// Settles it, then wakes the workflow that created it: a task a workflow
+/// step created must wake its workflow, which reconciles the agent step and
+/// advances. The hook is best-effort and ignores failures; the workflow's
+/// periodic reconciliation covers a crash that lost it.
+pub(crate) async fn finish_task(deps: &Arc<EngineDeps>, row: &TaskRow) {
+    if let Ok(task) = row.task_id() {
+        settle_terminal(deps, &task).await;
+    }
+    if trigger_is_workflow(&row.trigger)
+        && let Some(hook) = &deps.workflow
+    {
+        hook.on_task_terminal(&row.id).await;
+    }
+}
+
+/// Whether the stored trigger marks the task as created by a workflow step.
+///
+/// A malformed trigger reads as not-a-workflow child, so the hook never
+/// fires for a row whose provenance cannot be established.
+fn trigger_is_workflow(trigger: &serde_json::Value) -> bool {
+    trigger
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind == "workflow")
+}
+
 /// Deletes the task's sandboxes, idempotently (§10).
 ///
 /// Both terminal paths call this: [`settle_terminal`] after the supervisor's
@@ -294,7 +322,7 @@ fn observe(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>) {
 }
 
 /// Loads one task row.
-async fn load_row(deps: &Arc<EngineDeps>, task: &TaskId) -> Option<TaskRow> {
+pub(crate) async fn load_row(deps: &Arc<EngineDeps>, task: &TaskId) -> Option<TaskRow> {
     let mut tx = deps.store.engine_tx().await.ok()?;
     let row = tasks::get(&mut tx, task).await.ok()??;
     let _ = tx.commit().await;

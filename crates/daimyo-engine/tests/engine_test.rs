@@ -631,6 +631,32 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
+
+    /// The agent events the task stored as progress events, oldest first.
+    async fn progress(&self, task: &TaskId) -> Vec<Value> {
+        self.events(task)
+            .await
+            .into_iter()
+            .filter(|event| event.event.r#type == daimyo_types::events::TASK_EVENT_V1)
+            .map(|event| event.event.data)
+            .collect()
+    }
+
+    /// Waits until the task stored at least `count` progress events.
+    async fn wait_for_progress(&self, task: &TaskId, count: usize) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let progress = self.progress(task).await;
+            if progress.len() >= count {
+                return progress;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "task {task} never stored {count} progress events"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }
 
 /// Seeds one agent, its revision and its `stable` endpoint.
@@ -1493,6 +1519,45 @@ async fn killing_the_engine_mid_task_lets_another_replica_finish_it() {
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
 
+/// Regression: the adopter resubscribes and the agent replays its event
+/// history; the events the first replica already stored must not be stored
+/// again (§8.5).
+#[tokio::test]
+async fn an_adopted_task_stores_each_agent_event_once() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(LEASE_TTL);
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 4_000})),
+        )
+        .await
+        .expect("admitted");
+    let (first, _first_shutdown) = start_engine(deps.clone());
+    // The echo agent emits one text event and then sleeps: the replica dies
+    // only once that event is stored, so the adopter's replay repeats it.
+    let emitted = harness.wait_for_progress(&created.id, 1).await;
+    first.abort();
+
+    let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
+    let row = harness.terminal(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(
+        harness.backend.count("start"),
+        1,
+        "the task was adopted, not launched again"
+    );
+    assert_eq!(
+        harness.progress(&created.id).await,
+        emitted,
+        "every agent event is stored exactly once"
+    );
+}
+
 #[tokio::test]
 async fn a_vanished_backend_instance_ends_the_task_in_lost() {
     let harness = Harness::new(None).await;
@@ -1589,6 +1654,84 @@ async fn cancelling_a_running_task_ends_in_canceled() {
 
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+/// Regression: a task that never launched cancels straight to `canceled`.
+///
+/// Before, the cancel was only flagged on the row, and no supervisor reads
+/// the flag before launch, so the task launched anyway or sat in `admitted`.
+#[tokio::test]
+async fn cancelling_an_admitted_task_ends_it_in_canceled_without_launching() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(&harness.principal(), &harness.request(AGENT, json!({})))
+        .await
+        .expect("admitted");
+    assert_eq!(created.state, TaskState::Admitted);
+
+    let canceled = admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect("an admitted task cancels");
+    assert_eq!(canceled.state, TaskState::Canceled);
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert_eq!(row.lease_owner, None);
+
+    // No replica picks the task back up.
+    let (engine, shutdown) = start_engine(deps.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(harness.row(&created.id).await.state, TaskState::Canceled);
+    assert_eq!(harness.backend.count("start"), 0, "the task never launched");
+
+    // Cancelling a terminal task stays a conflict that names the state.
+    let problem = admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect_err("a canceled task cannot be cancelled again");
+    assert_eq!(problem.kind, ProblemKind::Conflict);
+    assert!(
+        problem
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("canceled"),
+        "the conflict names the state: {:?}",
+        problem.detail
+    );
+}
+
+/// A cancel already flagged on an admitted task (as one recorded before the
+/// direct cancel existed) ends it in `canceled` when a replica claims it,
+/// instead of launching it.
+#[tokio::test]
+async fn a_claimed_task_with_a_pending_cancel_is_canceled_not_launched() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(&harness.principal(), &harness.request(AGENT, json!({})))
+        .await
+        .expect("admitted");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    tasks::request_cancel(&mut tx, &created.id)
+        .await
+        .expect("flag the cancel");
+    tx.commit().await.expect("commit");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert_eq!(harness.backend.count("start"), 0, "the task never launched");
 }
 
 #[tokio::test]
