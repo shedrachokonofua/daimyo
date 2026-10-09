@@ -264,8 +264,11 @@ print(f"sys={len(sys_docs)} runs={len(runs_docs)}")
 EOF
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml.sys" >/dev/null
 "${KUBECTL[@]}" -n "$RUNS_NS" apply -f "$WORK/chart.yaml.runs" >/dev/null
-log "waiting for postgres + nats + server"
-"${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${FULLNAME}-dev-postgres" --timeout=300s >/dev/null
+# Guard: every namespaced object must land in a disposable e2e namespace —
+# never `default` (an early revision applied the whole chart without `-n`).
+leaked=$("${KUBECTL[@]}" -n default get pods,sts,deploy,svc,cm,jobs,secrets,configmaps,netpol \
+  -l app.kubernetes.io/part-of=daimyo-e2e -o name 2>/dev/null || true)
+[ -z "$leaked" ] || fail "objects leaked into default namespace: $leaked"
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-nats" --timeout=300s >/dev/null
 # Migrations: the chart's migrate hook is disabled for e2e (helm hooks need
 # real helm). The server needs the rendered daimyo.toml (DB passwords from
