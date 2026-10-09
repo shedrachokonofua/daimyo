@@ -385,7 +385,7 @@ async fn resolve_schema(
     schemas: &dyn SchemaResolver,
 ) -> Result<Value, Condition> {
     let resolved = match schema {
-        SchemaRef::Inline(value) => value.clone(),
+        SchemaRef::Inline(value) => value.clone().into(),
         SchemaRef::Ref { r#ref } => {
             let Some((name, key)) = schema.config_map() else {
                 return Err(not_ready(
@@ -451,8 +451,8 @@ mod tests {
             },
             operations: vec![OperationSpec {
                 name: OperationName::new("say").unwrap(),
-                input_schema: SchemaRef::Inline(schema()),
-                output_schema: SchemaRef::Inline(schema()),
+                input_schema: SchemaRef::Inline(schema().into()),
+                output_schema: SchemaRef::Inline(schema().into()),
                 deadline: Some(Duration::parse("45m").unwrap()),
             }],
             config: ConfigRef {
@@ -487,7 +487,7 @@ mod tests {
     #[tokio::test]
     async fn bad_schema_is_schema_invalid() {
         let mut agent = agent(&format!("registry.example/marrow@{DIGEST}"));
-        agent.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}));
+        agent.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}).into());
         let failure = compile_revision(&agent, Some(&json!({})), &InMemorySchemas::new())
             .await
             .expect_err("bad schema");

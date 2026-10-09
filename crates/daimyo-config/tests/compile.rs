@@ -58,8 +58,8 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
         },
         operations: vec![OperationSpec {
             name: OperationName::new("say").unwrap(),
-            input_schema: SchemaRef::Inline(schema()),
-            output_schema: SchemaRef::Inline(schema()),
+            input_schema: SchemaRef::Inline(schema().into()),
+            output_schema: SchemaRef::Inline(schema().into()),
             deadline: Some(Duration::parse("45m").unwrap()),
         }],
         config: ConfigRef {
@@ -86,7 +86,7 @@ fn bundle(versions: &[(u32, Value)]) -> ConfigBundleSpec {
             .iter()
             .map(|(version, contents)| BundleVersion {
                 version: *version,
-                contents: contents.clone(),
+                contents: contents.clone().into(),
             })
             .collect(),
     }
@@ -122,7 +122,7 @@ async fn tag_only_image_is_not_ready_with_image_not_digest() {
 #[tokio::test]
 async fn bad_schema_is_schema_invalid() {
     let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
-    spec.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}));
+    spec.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}).into());
     let failure = compile_revision(&spec, Some(&json!({})), &InMemorySchemas::new())
         .await
         .expect_err("schema does not compile");

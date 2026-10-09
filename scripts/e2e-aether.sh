@@ -131,10 +131,11 @@ log "daimyoctl: $CTL_IMAGE"
 log "echo:      $ECHO_IMAGE"
 
 # --- 1. deploy token + pull secret ------------------------------------------
+# NOTE: scopes go in the query string: `-f scopes[]=` yields `scopes is
+# missing` (400) on this GitLab version.
 log "creating disposable deploy token (read_registry only)"
 TOKEN_JSON_OUT=$(GITLAB_HOST=gitlab.home.shdr.ch glab api -X POST \
-  "projects/shdrch%2Fdaimyo/deploy_tokens" \
-  -f "name=daimyo-e2e-${ID}" -f "scopes[]=read_registry" 2>/dev/null)
+  "projects/shdrch%2Fdaimyo/deploy_tokens?name=daimyo-e2e-${ID}&scopes%5B%5D=read_registry" 2>/dev/null)
 TOKEN_ID=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
 TOKEN_USER=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['username'])")
 TOKEN_PASS=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
@@ -142,19 +143,21 @@ echo "$TOKEN_JSON_OUT" > "$TOKEN_JSON"
 log "deploy token id: $TOKEN_ID ($TOKEN_USER)"
 
 # --- 2. namespaces -----------------------------------------------------------
+# NOTE: aether's admission stamps every new namespace with default labels
+# (`tier=unclassified`, `owner=unknown`, ...), so our labels need --overwrite.
 log "creating namespaces $SYS_NS (platform) $CFG_NS (guest) $RUNS_NS (sandbox)"
 "${KUBECTL[@]}" create ns "$SYS_NS" >/dev/null
-"${KUBECTL[@]}" label ns "$SYS_NS" \
+"${KUBECTL[@]}" label ns "$SYS_NS" --overwrite \
   aether.shdr.ch/tier=platform aether.shdr.ch/owner=daimyo-e2e \
   aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
   app.kubernetes.io/part-of=daimyo-e2e >/dev/null
 "${KUBECTL[@]}" create ns "$CFG_NS" >/dev/null
-"${KUBECTL[@]}" label ns "$CFG_NS" \
+"${KUBECTL[@]}" label ns "$CFG_NS" --overwrite \
   aether.shdr.ch/tier=guest aether.shdr.ch/owner=daimyo-e2e \
   aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
   app.kubernetes.io/part-of=daimyo-e2e >/dev/null
 "${KUBECTL[@]}" create ns "$RUNS_NS" >/dev/null
-"${KUBECTL[@]}" label ns "$RUNS_NS" \
+"${KUBECTL[@]}" label ns "$RUNS_NS" --overwrite \
   aether.shdr.ch/tier=sandbox aether.shdr.ch/owner=daimyo-e2e \
   aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
   app.kubernetes.io/part-of=daimyo-e2e >/dev/null

@@ -200,7 +200,7 @@ impl WorkflowAdmission {
 }
 
 fn validate_input(spec: &WorkflowSpec, input: &serde_json::Value) -> Result<(), Problem> {
-    let validator = jsonschema::validator_for(&spec.input.schema).map_err(|err| {
+    let validator = jsonschema::validator_for(&spec.input.schema.0).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("workflow input schema failed to compile: {err}"))
     })?;

@@ -429,12 +429,15 @@ fn agent_spec() -> AgentSpec {
         },
         operations: vec![OperationSpec {
             name: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
-            input_schema: SchemaRef::Inline(json!({
-                "type": "object",
-                "properties": { "text": { "type": "string" } },
-                "required": ["text"],
-            })),
-            output_schema: SchemaRef::Inline(json!({ "type": "object" })),
+            input_schema: SchemaRef::Inline(
+                json!({
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"],
+                })
+                .into(),
+            ),
+            output_schema: SchemaRef::Inline(json!({ "type": "object" }).into()),
             deadline: None,
         }],
         config: ConfigRef {

@@ -33,6 +33,8 @@ spec:
                   properties:
                     contents:
                       description: The bundle contents.
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     version:
                       description: Version number, starting at 1.
                       format: uint32

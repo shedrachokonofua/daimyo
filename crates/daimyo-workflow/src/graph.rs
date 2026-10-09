@@ -383,17 +383,10 @@ fn apply_frame_value(scope: &mut Scope, frame: &Value) {
 
 #[allow(dead_code)]
 enum StepStatus {
-    Pending {
-        attempt: i32,
-    },
+    Pending { attempt: i32 },
     Running,
-    Succeeded {
-        output: Value,
-        frame: Option<Value>,
-    },
-    Failed {
-        error: String,
-    },
+    Succeeded { output: Value, frame: Option<Value> },
+    Failed { error: String },
     Descend(Walk),
 }
 
@@ -542,13 +535,7 @@ fn condition_status(
         apply_frame(&mut branch_scope, row);
     }
     branch_scope = branch_scope.with_steps(Value::Object(serde_json::Map::new()));
-    match walk(
-        &format!("{path}.{label}"),
-        branch,
-        branch_scope,
-        steps,
-        now,
-    )? {
+    match walk(&format!("{path}.{label}"), branch, branch_scope, steps, now)? {
         Walk::Done(output) => Ok(StepStatus::Succeeded {
             output: json!({"output": output, "state": "succeeded"}),
             frame: None,

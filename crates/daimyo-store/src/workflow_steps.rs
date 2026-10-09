@@ -309,10 +309,7 @@ pub async fn set_run(
 }
 
 /// Finds the running step attempt that created agent run `run_id`.
-pub async fn find_by_run(
-    conn: &mut PgConnection,
-    run_id: &str,
-) -> Result<Option<WorkflowStepRow>> {
+pub async fn find_by_run(conn: &mut PgConnection, run_id: &str) -> Result<Option<WorkflowStepRow>> {
     let row = sqlx::query!(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,

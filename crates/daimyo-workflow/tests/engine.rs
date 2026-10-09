@@ -885,7 +885,9 @@ async fn staging_attack_files_one_issue() {
         .await
         .expect("tasks");
     let mut tx = world.store.engine_tx().await.expect("tx");
-    let rows = workflow_steps::list_by_run(&mut tx, &id).await.expect("steps");
+    let rows = workflow_steps::list_by_run(&mut tx, &id)
+        .await
+        .expect("steps");
     let summary: Vec<_> = rows
         .iter()
         .map(|row| format!("{} {:?}", row.step_path, row.input))
@@ -920,10 +922,17 @@ async fn staging_attack_files_one_issue() {
     let state = world.drain(&id, 12).await;
     if state != WorkflowRunState::Succeeded {
         let mut tx = world.store.engine_tx().await.expect("tx");
-        let rows = workflow_steps::list_by_run(&mut tx, &id).await.expect("steps");
+        let rows = workflow_steps::list_by_run(&mut tx, &id)
+            .await
+            .expect("steps");
         let summary: Vec<_> = rows
             .iter()
-            .map(|row| format!("{} {:?} task={:?}", row.step_path, row.state, row.human_task_id))
+            .map(|row| {
+                format!(
+                    "{} {:?} task={:?}",
+                    row.step_path, row.state, row.human_task_id
+                )
+            })
             .collect();
         panic!("state {state:?} steps {summary:?}");
     }
@@ -993,4 +1002,3 @@ async fn state_changes_land_in_the_outbox() {
     assert!(types.iter().any(|t| t == "daimyo.workflow.run.v1"));
     assert!(types.iter().any(|t| t == "daimyo.workflow.step.v1"));
 }
-

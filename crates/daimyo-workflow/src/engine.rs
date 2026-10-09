@@ -630,7 +630,7 @@ async fn start_step(
                     title,
                     description,
                     assignees: task.assignees.clone(),
-                    form: task.form.clone(),
+                    form: task.form.clone().into(),
                     decisions: task.decisions.clone(),
                     expires_at,
                 },

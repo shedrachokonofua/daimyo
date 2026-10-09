@@ -176,30 +176,14 @@ spec:
                       pattern: ^[0-9]+(s|m|h|d)$
                       type: string
                     inputSchema:
-                      anyOf:
-                      - required:
-                        - $ref
-                      - {}
                       description: Input JSON Schema.
-                      properties:
-                        $ref:
-                          description: The reference string.
-                          type: string
                       type: object
                     name:
                       description: Operation name.
                       pattern: ^[a-z][a-z0-9-]{0,62}$
                       type: string
                     outputSchema:
-                      anyOf:
-                      - required:
-                        - $ref
-                      - {}
                       description: Output JSON Schema.
-                      properties:
-                        $ref:
-                          description: The reference string.
-                          type: string
                       type: object
                   required:
                   - inputSchema

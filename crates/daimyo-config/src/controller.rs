@@ -220,7 +220,7 @@ async fn bundle_contents(
             .find(|version| version.version == agent.config.version)
             .map(|version| version.contents.clone())
     }) {
-        return Ok(Some(contents));
+        return Ok(Some(contents.into()));
     }
     Ok(daimyo_store::config_bundles::get(
         conn,

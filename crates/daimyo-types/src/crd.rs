@@ -367,7 +367,7 @@ pub struct Resources {
 }
 
 /// A JSON Schema reference: a ConfigMap ref (P3) or an inline schema.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SchemaRef {
     /// `configmap://<name>/<key>` in the agent's `org-<org>` namespace.
@@ -377,7 +377,25 @@ pub enum SchemaRef {
         r#ref: String,
     },
     /// An inline JSON Schema object.
-    Inline(Value),
+    Inline(FreeformJson),
+}
+
+impl schemars::JsonSchema for SchemaRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("SchemaRef")
+    }
+
+    /// Structural-schema-safe shape: either a `{$ref}` object or any JSON
+    /// object. The derived `anyOf` placed
+    /// `x-kubernetes-preserve-unknown-fields` on the variant itself, which
+    /// the apiserver forbids; the permissive variant is just `type: object`
+    /// (inline schemas are validated by the controller, not the apiserver).
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "description": "A JSON Schema reference: `{\"$ref\": \"configmap://<name>/<key>\"}` or an inline schema object.",
+        })
+    }
 }
 
 impl SchemaRef {
@@ -586,7 +604,7 @@ pub struct BundleVersion {
     /// Version number, starting at 1.
     pub version: u32,
     /// The bundle contents.
-    pub contents: Value,
+    pub contents: FreeformJson,
 }
 
 /// `ConfigBundle` spec: append-only versions (P2).
@@ -674,6 +692,51 @@ impl schemars::JsonSchema for Duration {
             "type": "string",
             "pattern": "^[0-9]+(s|m|h|d)$",
             "description": "A Kubernetes-style duration such as 45m or 2h."
+        })
+    }
+}
+
+/// Free-form JSON inside a CRD spec: an inline JSON Schema, a bundle, a form.
+///
+/// `serde_json::Value` generates an empty schema, which the apiserver rejects
+/// (`must not be empty for specified object fields`). This wrapper serializes
+/// exactly like `Value` but emits `type: object` with
+/// `x-kubernetes-preserve-unknown-fields: true`, so arbitrary JSON validates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FreeformJson(pub Value);
+
+impl std::ops::Deref for FreeformJson {
+    type Target = Value;
+    /// Treats the wrapper as the JSON it holds.
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl From<FreeformJson> for Value {
+    /// Unwraps the JSON the wrapper holds.
+    fn from(wrapped: FreeformJson) -> Value {
+        wrapped.0
+    }
+}
+
+impl From<Value> for FreeformJson {
+    /// Wraps arbitrary JSON (tests, builders).
+    fn from(value: Value) -> Self {
+        Self(value)
+    }
+}
+
+impl schemars::JsonSchema for FreeformJson {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("FreeformJson")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "x-kubernetes-preserve-unknown-fields": true,
         })
     }
 }
@@ -948,7 +1011,7 @@ impl WorkflowSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkflowInput {
     /// JSON Schema the run input is validated against.
-    pub schema: Value,
+    pub schema: FreeformJson,
 }
 
 /// A trigger starting a workflow run from a NATS event (§11.2).
@@ -968,7 +1031,7 @@ pub struct WorkflowTrigger {
 ///
 /// `kind` is flattened, so exactly one step type is a sibling of `id` — the
 /// shape §11.2 writes (`condition` next to `then`/`else`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowStep {
     /// Step id, unique among its siblings.
@@ -987,6 +1050,39 @@ pub struct WorkflowStep {
     pub kind: StepKind,
 }
 
+impl schemars::JsonSchema for WorkflowStep {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("WorkflowStep")
+    }
+
+    /// Structural-schema-safe shape: scalar step fields plus `type: object`
+    /// placeholders for every nested step list. The apiserver forbids
+    /// recursive `$ref`; the controller owns deep validation.
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        schemars::json_schema!({
+            "type": "object",
+            "description": "One step of a workflow graph (§11.1).",
+            "properties": {
+                "id": {"type": "string"},
+                "timeout": {"type": "string"},
+                "retry": {"type": "object"},
+                "onFailure": {"type": "object"},
+                "agent": {"type": "object"},
+                "humanTask": {"type": "object"},
+                "waitEvent": {"type": "object"},
+                "timer": {"type": "object"},
+                "parallel": {"type": "object"},
+                "map": {"type": "object"},
+                "loop": {"type": "object"},
+                "workflow": {"type": "object"},
+                "condition": {"type": "string"},
+                "then": {"type": "array", "items": {"type": "object"}},
+                "else": {"type": "array", "items": {"type": "object"}},
+            },
+        })
+    }
+}
 impl WorkflowStep {
     fn collect_cel<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a str)>) {
         if let StepKind::HumanTask(task) = &self.kind {
@@ -1028,7 +1124,9 @@ pub struct StepBackoff {
 ///
 /// `condition` is a CEL string sitting next to `then` and `else`, matching the
 /// §11.2 document rather than nesting those branches under the condition.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Schema: see [`WorkflowStep`]'s structural placeholder (recursive `$ref`
+/// is forbidden by the apiserver).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepKind {
     /// Create a run of an agent's operation.
@@ -1211,7 +1309,7 @@ pub struct HumanTaskStep {
     /// Users or groups allowed to resolve the task.
     pub assignees: Vec<String>,
     /// JSON Schema form the resolution values validate against.
-    pub form: Value,
+    pub form: FreeformJson,
     /// Decisions the resolver may choose.
     pub decisions: Vec<String>,
 }
@@ -1240,14 +1338,15 @@ pub struct TimerStep {
 }
 
 /// A `parallel` step (§11.1).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParallelStep {
     /// Branches run concurrently; each branch is an ordered step list.
     pub branches: Vec<Vec<WorkflowStep>>,
 }
 
 /// A `map` step (§11.1).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapStep {
     /// CEL expression producing the list to iterate.
@@ -1259,7 +1358,7 @@ pub struct MapStep {
 }
 
 /// A `loop` step (§11.1).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoopStep {
     /// CEL condition; the sub-graph repeats while it is true.
@@ -1268,6 +1367,54 @@ pub struct LoopStep {
     pub max_iterations: u32,
     /// The sub-graph repeated each iteration.
     pub steps: Vec<WorkflowStep>,
+}
+
+/// The per-variant schema fragments the composite step types share.
+macro_rules! composite_step_schema {
+    ($description:literal, $($prop:literal : $schema:tt),*) => {
+        schemars::json_schema!({
+            "type": "object",
+            "description": $description,
+            "properties": { $($prop : $schema),* },
+        })
+    };
+}
+
+impl schemars::JsonSchema for ParallelStep {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ParallelStep")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        composite_step_schema!("A `parallel` step (§11.1).",
+            "branches": {"type": "array", "items": {"type": "array", "items": {"type": "object"}}})
+    }
+}
+
+impl schemars::JsonSchema for MapStep {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("MapStep")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        composite_step_schema!("A `map` step (§11.1).",
+            "items": {"type": "string"},
+            "maxConcurrency": {"type": "integer"},
+            "steps": {"type": "array", "items": {"type": "object"}})
+    }
+}
+
+impl schemars::JsonSchema for LoopStep {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("LoopStep")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        composite_step_schema!("A `loop` step (§11.1).",
+            "while": {"type": "string"},
+            "maxIterations": {"type": "integer"},
+            "steps": {"type": "array", "items": {"type": "object"}})
+    }
 }
 
 /// A `workflow` step: start another workflow and wait (§11.1).

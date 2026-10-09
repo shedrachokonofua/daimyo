@@ -20,6 +20,4 @@ pub use admission::{AuthzSource, WorkflowAdmission};
 pub use engine::{WorkflowDeps, WorkflowEngine, advance_until_idle};
 pub use human::HumanTasks;
 pub use launcher::{CreateRunRequest, RunLauncher, RunRef};
-pub use view::{
-    HumanTaskQuery, HumanTaskView, Page, Resolution, StartWorkflow, WorkflowRunView,
-};
+pub use view::{HumanTaskQuery, HumanTaskView, Page, Resolution, StartWorkflow, WorkflowRunView};
