@@ -1,0 +1,200 @@
+//! The per-run archive: `run.json`, the event log, input, result and artifacts.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use daimyo_types::events::CloudEvent;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
+use object_store::buffered::BufWriter;
+use object_store::path::Path;
+use serde::Serialize;
+use tokio::io::AsyncWriteExt;
+
+use crate::error::{ArchiveError, Result};
+use crate::record::{
+    ArchiveRef, ArtifactRef, RunKey, RunRecord, artifact_key, events_jsonl, run_prefix,
+};
+use crate::store::ObjectStores;
+
+/// The largest artifact the archive accepts (§17).
+pub const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// How much of an artifact is buffered before a multipart upload starts.
+///
+/// Below this the whole object is written in one request, so aborting before
+/// the finish leaves nothing behind; above it the upload is multipart and
+/// aborting drops the uncommitted parts.
+const ARTIFACT_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Writes a run's archive into its org bucket (§15.1).
+pub struct RunArchive {
+    stores: ObjectStores,
+}
+
+impl RunArchive {
+    /// Builds an archive over `stores`.
+    pub fn new(stores: ObjectStores) -> Self {
+        Self { stores }
+    }
+
+    /// Writes the run's archive and returns where it landed.
+    ///
+    /// Layout: `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/` holding
+    /// `run.json`, `events.jsonl`, `input.json` and `result.json`.
+    pub async fn write(
+        &self,
+        bucket: &str,
+        record: &RunRecord,
+        events: &[CloudEvent],
+    ) -> Result<ArchiveRef> {
+        let store = self.stores.for_bucket(bucket)?;
+        let prefix = run_prefix(&record.key());
+
+        put_json(&store, &format!("{prefix}/run.json"), record).await?;
+        put_bytes(
+            &store,
+            &format!("{prefix}/events.jsonl"),
+            Bytes::from(events_jsonl(events)?),
+        )
+        .await?;
+        put_json(&store, &format!("{prefix}/input.json"), &record.input).await?;
+        put_json(
+            &store,
+            &format!("{prefix}/result.json"),
+            record.result.as_ref().unwrap_or(&serde_json::Value::Null),
+        )
+        .await?;
+
+        Ok(ArchiveRef {
+            bucket: bucket.to_owned(),
+            prefix,
+        })
+    }
+
+    /// Stores an artifact under the run's `artifacts/` prefix.
+    ///
+    /// `name` must match `^[A-Za-z0-9._-]{1,128}$` and the body must stay within
+    /// `max` (and within [`MAX_ARTIFACT_BYTES`] either way). A body that
+    /// overruns the cap is rejected before the object is committed, so no
+    /// partial object is left behind.
+    pub async fn put_artifact(
+        &self,
+        bucket: &str,
+        run: &RunKey,
+        name: &str,
+        body: impl futures::Stream<Item = std::io::Result<Bytes>> + Send,
+        max: u64,
+    ) -> Result<ArtifactRef> {
+        validate_name(name)?;
+        let store = self.stores.for_bucket(bucket)?;
+        let key = artifact_key(run, name);
+        let size = write_capped(&store, &key, body, max.min(MAX_ARTIFACT_BYTES)).await?;
+        Ok(ArtifactRef {
+            bucket: bucket.to_owned(),
+            key,
+            size,
+        })
+    }
+
+    /// Reads an artifact back as a byte stream.
+    pub async fn get_artifact(
+        &self,
+        bucket: &str,
+        run: &RunKey,
+        name: &str,
+    ) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
+        validate_name(name)?;
+        let store = self.stores.for_bucket(bucket)?;
+        let result = store.get(&Path::from(artifact_key(run, name))).await?;
+        Ok(result.into_stream())
+    }
+
+    /// Reads a JSON document out of a bucket.
+    pub async fn read_json(&self, bucket: &str, key: &str) -> Result<serde_json::Value> {
+        let store = self.stores.for_bucket(bucket)?;
+        let bytes = store.get(&Path::from(key)).await?.bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+/// Writes `body` to `key`, aborting without committing once `limit` is passed.
+async fn write_capped<S>(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    body: S,
+    limit: u64,
+) -> Result<u64>
+where
+    S: futures::Stream<Item = std::io::Result<Bytes>>,
+{
+    let mut body = std::pin::pin!(body);
+    let mut writer =
+        BufWriter::with_capacity(Arc::clone(store), Path::from(key), ARTIFACT_BUFFER_BYTES);
+    let mut written: u64 = 0;
+    while let Some(chunk) = body.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                abort(&mut writer, key).await;
+                return Err(ArchiveError::Body(error));
+            }
+        };
+        written = written.saturating_add(chunk.len() as u64);
+        if written > limit {
+            abort(&mut writer, key).await;
+            return Err(ArchiveError::TooLarge);
+        }
+        if let Err(error) = writer.write_all(&chunk).await {
+            abort(&mut writer, key).await;
+            return Err(ArchiveError::Body(error));
+        }
+    }
+    if let Err(error) = writer.shutdown().await {
+        // The object was not committed; drop whatever partial state exists.
+        abort(&mut writer, key).await;
+        return Err(ArchiveError::Body(error));
+    }
+    Ok(written)
+}
+
+/// Aborts an unfinished upload, logging a failure instead of masking the cause.
+async fn abort(writer: &mut BufWriter, key: &str) {
+    if let Err(error) = writer.abort().await {
+        tracing::warn!(key, %error, "aborting the artifact upload failed");
+    }
+}
+
+/// Writes a JSON document.
+async fn put_json(store: &Arc<dyn ObjectStore>, key: &str, value: &impl Serialize) -> Result<()> {
+    put_bytes(store, key, Bytes::from(serde_json::to_vec(value)?)).await
+}
+
+/// Writes `bytes` as one object.
+async fn put_bytes(store: &Arc<dyn ObjectStore>, key: &str, bytes: Bytes) -> Result<()> {
+    store.put(&Path::from(key), bytes.into()).await?;
+    Ok(())
+}
+
+/// Rejects an artifact name outside `^[A-Za-z0-9._-]{1,128}$`.
+///
+/// The pattern admits `.` and `..`, which name no artifact and would read as a
+/// path segment, so they are rejected on top of it.
+fn validate_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(ArchiveError::InvalidName {
+            name: name.to_owned(),
+        })
+    }
+}

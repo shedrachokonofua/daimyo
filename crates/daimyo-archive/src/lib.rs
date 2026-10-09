@@ -1,2 +1,21 @@
 //! Run archive and audit export to S3-compatible object storage.
+//!
+//! [`RunArchive`] writes a finished run to its org bucket (§15.1) and stores
+//! the run's artifacts; [`AuditExporter`] writes one UTC day of the audit chain
+//! to `audit/<yyyy>/<mm>/<dd>.jsonl` and reports whether the chain verifies
+//! (§15.2).
 #![warn(missing_docs)]
+
+mod archive;
+mod audit;
+mod error;
+mod record;
+mod store;
+
+pub use archive::{MAX_ARTIFACT_BYTES, RunArchive};
+pub use audit::{AuditExporter, ExportReport};
+pub use error::{ArchiveError, Result};
+pub use record::{
+    ArchiveRef, ArchivedGrant, ArchivedRevision, ArtifactRef, Cost, RunKey, RunRecord, Timings,
+};
+pub use store::{ObjectStores, StorageConfig};

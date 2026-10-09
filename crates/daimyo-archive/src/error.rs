@@ -1,0 +1,43 @@
+//! Failures from writing the run archive and exporting the audit log.
+
+use std::io;
+
+use daimyo_store::StoreError;
+
+/// Why an archive write or audit export failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    /// The object store rejected a request.
+    #[error("object store error: {0}")]
+    Store(#[from] object_store::Error),
+
+    /// A record could not be serialized.
+    #[error("serialization error: {0}")]
+    Serialize(#[from] serde_json::Error),
+
+    /// An artifact name does not match `^[A-Za-z0-9._-]{1,128}$`.
+    #[error("invalid artifact name {name:?}")]
+    InvalidName {
+        /// The rejected name.
+        name: String,
+    },
+
+    /// An artifact exceeds the 1 GiB cap (§17).
+    #[error("artifact exceeds the 1 GiB limit")]
+    TooLarge,
+
+    /// Reading the artifact body failed.
+    #[error("reading artifact body: {0}")]
+    Body(#[from] io::Error),
+
+    /// The endpoint, bucket or credentials are not valid configuration.
+    #[error("invalid storage configuration: {0}")]
+    Config(String),
+
+    /// Reading the audit chain failed.
+    #[error(transparent)]
+    Audit(#[from] StoreError),
+}
+
+/// The archive's result alias.
+pub type Result<T, E = ArchiveError> = std::result::Result<T, E>;

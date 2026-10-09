@@ -1,0 +1,520 @@
+//! The run archive, its artifacts and the audit export, against the dev stack.
+//!
+//! `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-archive`.
+//!
+//! Every test writes under its own run id, so the tests can run in parallel
+//! against the shared `daimyo-dev` bucket.
+
+use bytes::Bytes;
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use futures::stream;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
+use serde_json::{Value, json};
+use sqlx::Connection as _;
+
+use daimyo_archive::{
+    ArchiveError, ArchivedGrant, ArchivedRevision, ArtifactRef, AuditExporter, Cost, ExportReport,
+    ObjectStores, RunArchive, RunRecord, StorageConfig, Timings,
+};
+use daimyo_store::Store;
+use daimyo_store::audit::{self, AuditRecord, ChainBreak, Decision};
+use daimyo_store::grants::GrantRow;
+use daimyo_types::events::{CloudEvent, RUN_EVENT_V1, RUN_STATE_V1};
+use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::run::RunState;
+
+/// The bucket the dev stack exposes.
+const BUCKET: &str = "daimyo-dev";
+
+/// The storage configuration of the dev stack.
+fn storage() -> StorageConfig {
+    StorageConfig::from_env()
+}
+
+/// The archive and its stores, pointed at the dev bucket.
+fn archive() -> RunArchive {
+    RunArchive::new(ObjectStores::new(&storage()))
+}
+
+/// A run record for `run`, created two minutes ago.
+fn record(run: RunId, grants: Vec<ArchivedGrant>) -> RunRecord {
+    let created_at = Utc::now() - ChronoDuration::minutes(2);
+    RunRecord {
+        run: run.clone(),
+        org: OrgName::new("seven30").unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("marrow").unwrap(),
+        operation: "shape".parse().unwrap(),
+        state: RunState::Succeeded,
+        failure_reason: None,
+        revision: ArchivedRevision {
+            id: RevisionId::new("r-3").unwrap(),
+            content_hash: "b".repeat(64),
+        },
+        config: json!({"prompt": "shape the opportunity"}),
+        input: json!({"opportunity": "0550"}),
+        result: Some(json!({"verdict": "go"})),
+        blocked: None,
+        grants,
+        cost: Cost { usd: Some(0.42) },
+        timings: Timings {
+            created_at,
+            ended_at: Some(created_at + ChronoDuration::minutes(2)),
+            deadline: created_at + ChronoDuration::hours(1),
+        },
+    }
+}
+
+/// A `grants_issued` row of the kind the broker records; it carries no credential.
+fn grant_row(name: &str, kind: &str) -> GrantRow {
+    GrantRow {
+        id: format!("grant-{name}"),
+        run_id: "run".to_owned(),
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        external_ref: Some(format!("key-{name}")),
+        expires_at: Utc::now() + ChronoDuration::hours(1),
+        revoked_at: None,
+    }
+}
+
+/// The run's state and progress events.
+fn events(run: &RunId) -> Vec<CloudEvent> {
+    let subject = format!("agents/marrow/runs/{run}");
+    vec![
+        CloudEvent::new(
+            "/orgs/seven30/projects/marrow",
+            subject.clone(),
+            RUN_STATE_V1,
+            1,
+            json!({"state": "running"}),
+        ),
+        CloudEvent::new(
+            "/orgs/seven30/projects/marrow",
+            subject.clone(),
+            RUN_EVENT_V1,
+            2,
+            json!({"text": "shaping"}),
+        ),
+        CloudEvent::new(
+            "/orgs/seven30/projects/marrow",
+            subject,
+            RUN_STATE_V1,
+            3,
+            json!({"state": "succeeded"}),
+        ),
+    ]
+}
+
+/// Reads an object back as JSON.
+async fn read_json(key: &str) -> Value {
+    let store = ObjectStores::new(&storage())
+        .for_bucket(BUCKET)
+        .expect("store");
+    let bytes = store
+        .get(&Path::from(key))
+        .await
+        .expect("object exists")
+        .bytes()
+        .await
+        .expect("object body");
+    serde_json::from_slice(&bytes).expect("valid json")
+}
+
+/// Whether an object exists.
+async fn exists(key: &str) -> bool {
+    let store = ObjectStores::new(&storage())
+        .for_bucket(BUCKET)
+        .expect("store");
+    store.head(&Path::from(key)).await.is_ok()
+}
+
+/// Every object key under `prefix`, sorted.
+async fn keys_under(prefix: &str) -> Vec<String> {
+    use futures::StreamExt as _;
+
+    let store = ObjectStores::new(&storage())
+        .for_bucket(BUCKET)
+        .expect("store");
+    let mut keys = store
+        .list(Some(&Path::from(prefix)))
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|meta| meta.expect("listed object").location.to_string())
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys
+}
+
+/// A byte stream over `chunks`.
+fn body(
+    chunks: Vec<Vec<u8>>,
+) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send + Unpin {
+    stream::iter(chunks.into_iter().map(|chunk| Ok(Bytes::from(chunk))))
+}
+
+#[tokio::test]
+async fn write_lays_out_the_run_directory_and_keeps_grant_secrets_out() {
+    let run = RunId::generate();
+    let archive = archive();
+    let grants = vec![
+        ArchivedGrant::from_row(&grant_row("models", "model")),
+        ArchivedGrant::from_row(&grant_row("api", "daimyo_api")),
+    ];
+    let record = record(run.clone(), grants.clone());
+    let reference = archive
+        .write(BUCKET, &record, &events(&run))
+        .await
+        .expect("write");
+
+    assert_eq!(reference.bucket, BUCKET);
+    assert_eq!(reference.prefix, record.key().prefix());
+    assert_eq!(
+        keys_under(&reference.prefix).await,
+        vec![
+            reference.key("events.jsonl"),
+            reference.key("input.json"),
+            reference.key("result.json"),
+            reference.key("run.json"),
+        ]
+    );
+
+    let run_json = read_json(&reference.key("run.json")).await;
+    assert_eq!(run_json["run"], json!(run.to_string()));
+    assert_eq!(run_json["org"], json!("seven30"));
+    assert_eq!(run_json["operation"], json!("shape"));
+    assert_eq!(run_json["state"], json!("succeeded"));
+    assert_eq!(run_json["revision"]["id"], json!("r-3"));
+    assert_eq!(run_json["revision"]["content_hash"], json!("b".repeat(64)));
+    assert_eq!(
+        run_json["config"],
+        json!({"prompt": "shape the opportunity"})
+    );
+    assert_eq!(run_json["grants"], json!(grants));
+    assert_eq!(run_json["cost"]["usd"], json!(0.42));
+    assert_eq!(
+        run_json["timings"]["created_at"],
+        json!(record.timings.created_at)
+    );
+    assert_eq!(
+        read_json(&reference.key("input.json")).await,
+        json!({"opportunity": "0550"})
+    );
+    assert_eq!(
+        read_json(&reference.key("result.json")).await,
+        json!({"verdict": "go"})
+    );
+
+    // The run was issued grants that carry tokens; the archive must not.
+    let issued = GrantsFile::new(
+        run.clone(),
+        vec![IssuedGrant::Model {
+            name: "models".to_owned(),
+            upstream: "https://litellm.example.test".parse().unwrap(),
+            token: SecretString::new("sk-do-not-archive"),
+        }],
+    );
+    let archived = serde_json::to_string(&run_json).expect("json");
+    let issued_json = serde_json::to_string(&issued).expect("json");
+    assert!(
+        !archived.contains("sk-do-not-archive"),
+        "run.json must not carry a grant token"
+    );
+    assert!(!archived.contains("token"), "run.json has no token field");
+    assert!(
+        issued_json.contains("sk-do-not-archive"),
+        "the issued grant does carry the token the archive must drop"
+    );
+}
+
+#[tokio::test]
+async fn events_are_one_cloud_event_per_line_in_order() {
+    let run = RunId::generate();
+    let archive = archive();
+    let record = record(run.clone(), vec![]);
+    let reference = archive
+        .write(BUCKET, &record, &events(&run))
+        .await
+        .expect("write");
+
+    let store = ObjectStores::new(&storage())
+        .for_bucket(BUCKET)
+        .expect("store");
+    let bytes = store
+        .get(&Path::from(reference.key("events.jsonl")))
+        .await
+        .expect("object")
+        .bytes()
+        .await
+        .expect("body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let sequences: Vec<i64> = lines
+        .iter()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).expect("json")["sequence"]
+                .as_i64()
+                .expect("sequence")
+        })
+        .collect();
+    assert_eq!(sequences, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn artifacts_round_trip_under_the_runs_prefix() {
+    let run = RunId::generate();
+    let archive = archive();
+    let record = record(run.clone(), vec![]);
+    let reference = archive
+        .write(BUCKET, &record, &events(&run))
+        .await
+        .expect("write");
+    let key = record.key();
+
+    let stored = archive
+        .put_artifact(
+            BUCKET,
+            &key,
+            "report.v1.json",
+            body(vec![b"{\"verdict\"".to_vec(), b":\"go\"}".to_vec()]),
+            1024,
+        )
+        .await
+        .expect("put");
+    assert_eq!(
+        stored,
+        ArtifactRef {
+            bucket: BUCKET.to_owned(),
+            key: format!("{}/artifacts/report.v1.json", reference.prefix),
+            size: 16,
+        }
+    );
+
+    let mut fetched = Vec::new();
+    let mut stream = archive
+        .get_artifact(BUCKET, &key, "report.v1.json")
+        .await
+        .expect("get");
+    use futures::StreamExt as _;
+    while let Some(chunk) = stream.next().await {
+        fetched.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(fetched, b"{\"verdict\":\"go\"}".to_vec());
+}
+
+#[tokio::test]
+async fn artifact_names_outside_the_pattern_are_rejected() {
+    let run = RunId::generate();
+    let archive = archive();
+    let key = record(run, vec![]).key();
+    for name in ["", "a b", "dir/name", "..", &"x".repeat(129), "unicode-ünï"] {
+        let error = archive
+            .put_artifact(BUCKET, &key, name, body(vec![b"x".to_vec()]), 1024)
+            .await
+            .expect_err("rejected");
+        assert!(
+            matches!(error, ArchiveError::InvalidName { .. }),
+            "{name:?} must be rejected, got {error:?}"
+        );
+    }
+    // None of the rejected names may have created an object.
+    assert!(
+        keys_under(&format!("{}/artifacts", key.prefix()))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_artifact_over_the_cap_leaves_no_object_behind() {
+    let run = RunId::generate();
+    let archive = archive();
+    let key = record(run.clone(), vec![]).key();
+
+    // Small enough to be buffered, large enough to be over a 4-byte cap.
+    let error = archive
+        .put_artifact(
+            BUCKET,
+            &key,
+            "small.bin",
+            body(vec![b"0123456789".to_vec()]),
+            4,
+        )
+        .await
+        .expect_err("over the cap");
+    assert!(matches!(error, ArchiveError::TooLarge), "got {error:?}");
+    assert!(
+        !exists(&format!("{}/artifacts/small.bin", key.prefix())).await,
+        "no object may be committed"
+    );
+
+    // Larger than the 8 MiB write buffer, so the upload is multipart and the
+    // abort has to drop the uncommitted parts.
+    let chunk = vec![7u8; 1024 * 1024];
+    let error = archive
+        .put_artifact(
+            BUCKET,
+            &key,
+            "large.bin",
+            body(vec![chunk.clone(); 9]),
+            8 * 1024 * 1024,
+        )
+        .await
+        .expect_err("over the cap");
+    assert!(matches!(error, ArchiveError::TooLarge), "got {error:?}");
+    assert!(
+        !exists(&format!("{}/artifacts/large.bin", key.prefix())).await,
+        "an aborted multipart upload must leave no object"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_artifact_is_a_store_error() {
+    let run = RunId::generate();
+    let archive = archive();
+    let key = record(run, vec![]).key();
+    let result = archive.get_artifact(BUCKET, &key, "nope.bin").await;
+    assert!(
+        matches!(result, Err(ArchiveError::Store(_))),
+        "a missing artifact must surface as a store error"
+    );
+}
+
+/// Creates a migrated database and returns a store over it.
+async fn store() -> Store {
+    let base = std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    });
+    let name = format!("daimyo_test_{}", RunId::generate().as_str().to_lowercase());
+    let mut conn = sqlx::postgres::PgConnection::connect(&base)
+        .await
+        .expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await
+        .expect("create database");
+    conn.close().await.expect("close");
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    let owner = format!("{scheme}://daimyo:{password}@{hostport}/{name}");
+    let engine = format!("{scheme}://daimyo_engine:{password}@{hostport}/{name}");
+    Store::migrate(&owner).await.expect("migrate");
+    Store::connect(&owner, &engine).await.expect("connect")
+}
+
+/// Appends `count` audit records for `org`.
+async fn append_chain(store: &Store, org: &OrgName, count: i64) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    for index in 0..count {
+        audit::append(
+            &mut tx,
+            &AuditRecord {
+                org: org.clone(),
+                principal: "user:shdrch".to_owned(),
+                act: None,
+                action: format!("agent::invoke{index}"),
+                resource: format!("agents/marrow/runs/{index}"),
+                decision: Decision::Allow,
+                policy_ids: vec![],
+                request_id: None,
+                detail: json!({"n": index}),
+            },
+        )
+        .await
+        .expect("append");
+    }
+    tx.commit().await.expect("commit");
+}
+
+/// An exporter writing into the dev bucket.
+fn exporter() -> AuditExporter {
+    AuditExporter::new(ObjectStores::new(&storage()), BUCKET)
+}
+
+/// Serializes the export tests.
+///
+/// A day exports to one key in the shared `daimyo-dev` bucket, so the two
+/// database tests must not write that key at the same time.
+static EXPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Holds [`EXPORT_LOCK`] for the rest of the test.
+async fn export_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    EXPORT_LOCK.lock().await
+}
+
+#[tokio::test]
+async fn export_writes_the_days_records_and_verifies_the_chain() {
+    let store = store().await;
+    let org = OrgName::new("seven30").unwrap();
+    append_chain(&store, &org, 3).await;
+    let day: NaiveDate = Utc::now().date_naive();
+
+    let _serialized = export_lock().await;
+    let report = exporter()
+        .export_day(&store, &org, day)
+        .await
+        .expect("export");
+    assert_eq!(
+        report,
+        ExportReport {
+            key: format!("audit/{}.jsonl", day.format("%Y/%m/%d")),
+            records: 3,
+            broken: None,
+        }
+    );
+
+    let store = ObjectStores::new(&storage())
+        .for_bucket(BUCKET)
+        .expect("store");
+    let bytes = store
+        .get(&Path::from(report.key.as_str()))
+        .await
+        .expect("object")
+        .bytes()
+        .await
+        .expect("body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.contains("agent::invoke1"));
+}
+
+#[tokio::test]
+async fn export_reports_the_first_broken_record_of_a_tampered_chain() {
+    let store = store().await;
+    let org = OrgName::new("seven30").unwrap();
+    append_chain(&store, &org, 4).await;
+
+    // Tamper with the third record: its hash no longer covers what is stored.
+    let mut conn = store.engine_conn().await.expect("conn");
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE audit SET detail = '{\"n\": 99}'::jsonb WHERE id = 3".to_owned(),
+    ))
+    .execute(&mut *conn)
+    .await
+    .expect("tamper");
+
+    let _serialized = export_lock().await;
+    let report = exporter()
+        .export_day(&store, &org, Utc::now().date_naive())
+        .await
+        .expect("export");
+
+    match report.broken.expect("the chain must not verify") {
+        ChainBreak::Broken { index, id, reason } => {
+            assert_eq!(index, 2, "the third record is the first break");
+            assert_eq!(id, 3);
+            assert!(reason.contains("hash"), "reason: {reason}");
+        }
+    }
+}

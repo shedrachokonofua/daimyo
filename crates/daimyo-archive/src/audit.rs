@@ -1,0 +1,104 @@
+//! Daily export of an org's audit chain to its bucket (§15.2).
+
+use chrono::{DateTime, NaiveDate, Utc};
+use daimyo_store::Store;
+use daimyo_store::audit::{self, AuditRow, ChainBreak};
+use daimyo_types::ids::OrgName;
+use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
+
+use crate::error::Result;
+use crate::record::audit_key;
+use crate::store::ObjectStores;
+
+/// What one day's export wrote and whether its chain verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportReport {
+    /// The object key the day was written to.
+    pub key: String,
+    /// Records exported.
+    pub records: usize,
+    /// The first record that breaks the chain, when the day does not verify.
+    pub broken: Option<ChainBreak>,
+}
+
+/// Exports one UTC day of an org's audit log to its bucket.
+pub struct AuditExporter {
+    stores: ObjectStores,
+    /// Bucket the org's audit log is exported to.
+    bucket: String,
+}
+
+impl AuditExporter {
+    /// Builds an exporter writing into `bucket`.
+    pub fn new(stores: ObjectStores, bucket: impl Into<String>) -> Self {
+        Self {
+            stores,
+            bucket: bucket.into(),
+        }
+    }
+
+    /// Exports `day` for `org` and reports whether the day's chain verifies.
+    ///
+    /// The day's records are read with [`audit::list_day`] and written to
+    /// `audit/<yyyy>/<mm>/<dd>.jsonl` whether or not the chain holds: a broken
+    /// chain is reported in [`ExportReport::broken`], not hidden.
+    pub async fn export_day(
+        &self,
+        store: &Store,
+        org: &OrgName,
+        day: NaiveDate,
+    ) -> Result<ExportReport> {
+        let mut conn = store.engine_conn().await?;
+        let rows = audit::list_day(&mut conn, org, day).await?;
+
+        // A day is a segment of the org's chain, so it only verifies when its
+        // first record links to the last record written before it — the genesis
+        // hash when the org's chain starts on this day. Without the anchor every
+        // day but the org's first would report a break at index 0, hiding the
+        // records that really broke.
+        let broken = match rows.first() {
+            None => None,
+            Some(first) => {
+                let anchor = audit::last_hash_before(&mut conn, org, day_start(first.ts))
+                    .await?
+                    .unwrap_or_else(|| audit::GENESIS_PREV_HASH.to_owned());
+                audit::verify_from(&rows, &anchor).err()
+            }
+        };
+
+        let key = audit_key(day);
+        let client = self.stores.for_bucket(&self.bucket)?;
+        client
+            .put(
+                &Path::from(key.as_str()),
+                bytes::Bytes::from(rows_jsonl(&rows)?).into(),
+            )
+            .await?;
+
+        Ok(ExportReport {
+            key,
+            records: rows.len(),
+            broken,
+        })
+    }
+}
+
+/// Midnight UTC of the day `instant` falls in.
+fn day_start(instant: DateTime<Utc>) -> DateTime<Utc> {
+    instant
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc()
+}
+
+/// Serializes the day's records as JSON Lines, one record per line.
+fn rows_jsonl(rows: &[AuditRow]) -> Result<String> {
+    let mut out = String::new();
+    for row in rows {
+        serde_json::to_writer(unsafe { out.as_mut_vec() }, row)?;
+        out.push('\n');
+    }
+    Ok(out)
+}

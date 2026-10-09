@@ -66,6 +66,14 @@ impl Store {
         Ok(self.engine.begin().await?)
     }
 
+    /// A connection from the engine pool, which bypasses row-level security.
+    ///
+    /// For reads that are not part of a larger transaction; callers that write
+    /// should take [`Store::engine_tx`] instead.
+    pub async fn engine_conn(&self) -> Result<sqlx::pool::PoolConnection<Postgres>> {
+        Ok(self.engine.acquire().await?)
+    }
+
     /// Another handle on the same pools.
     ///
     /// Pools are reference-counted, so the controller's watches can each hold
