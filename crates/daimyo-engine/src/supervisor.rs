@@ -168,21 +168,33 @@ impl Supervisor {
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
             .with_traceparent(crate::TraceContext::from_env().traceparent().to_owned());
         match client.message_stream(&self.message()).await {
-            Ok(stream) => self.consume_stream(client, stream, shutdown).await,
+            Ok(stream) => {
+                let outcome = self.consume_stream(client, stream, shutdown).await?;
+                // A severed tail with a committed task id and a live instance
+                // diverts into the reattach loop, which re-locates and
+                // resubscribes the recorded task (with the identity check)
+                // instead of opening a second agent task. Anything else flows
+                // through unchanged.
+                if matches!(outcome, SuperviseOutcome::RetryReattach) {
+                    return self.reattach(shutdown).await;
+                }
+                Ok(outcome)
+            }
             Err(err) => self.fail_start(&err).await,
         }
     }
 
     /// Adopts a run whose instance is still there (§8.5).
     ///
-    /// A resubscribe stream severed while the backend still reports the
-    /// instance alive is retried exactly once with a fresh resubscribe: the
-    /// identity check below guards against split-brain replay, so reopening
-    /// distinguishes a transient RST from a dead agent. Steady-state
-    /// consumption never retries and treats a break as the instance being
-    /// gone. `consume_stream` reports a severed tail back here through the
-    /// [`SuperviseOutcome`]-adjacent `Ok` path only when the retry is still
-    /// unspent; otherwise the break means `lost` as before.
+    /// A stream severed while the backend still reports the instance alive
+    /// is retried exactly once, by reopening the recorded task's stream
+    /// (never a fresh `message_stream`, which would execute the agent twice).
+    /// The resubscribe identity check guards against split-brain replay, so
+    /// reopening distinguishes a transient RST from a dead agent. A second
+    /// severing, a missing instance, or an unknown task id means `lost` as
+    /// before. `consume_stream` reports a severed tail back here through
+    /// [`SuperviseOutcome::RetryReattach`] only when the retry is still
+    /// unspent.
     async fn reattach(
         &mut self,
         shutdown: &CancellationToken,
@@ -248,7 +260,7 @@ impl Supervisor {
             );
             opened = replayed;
         }
-        self.consume_adoption_stream(client, opened, shutdown).await
+        self.consume_stream(client, opened, shutdown).await
     }
 
     /// Relays the stream until a terminal event, a cap, a cancel, or shutdown.
@@ -256,39 +268,14 @@ impl Supervisor {
     /// A resubscribe replays the events the run already consumed and then the
     /// task's current state (§8.5): only the tail's terminal event may move
     /// the run, and a verdict the run already holds is acknowledged without
-    /// moving it.
+    /// moving it. A severed tail with a committed task id and a live instance
+    /// reports [`SuperviseOutcome::RetryReattach`] once; callers divert that
+    /// into [`Self::reattach`], which reopens the recorded task's stream.
     async fn consume_stream(
-        &mut self,
-        client: A2aClient,
-        stream: A2aStream,
-        shutdown: &CancellationToken,
-    ) -> Result<SuperviseOutcome, StepError> {
-        self.consume_stream_inner(client, stream, shutdown, false)
-            .await
-    }
-
-    /// Consumes an adoption stream, retrying a severed tail exactly once.
-    ///
-    /// The retry only fires when the backend still reports the instance
-    /// alive: a second severing, or a missing instance, means `lost` as
-    /// before. Every break logs how many replay events were relayed, so the
-    /// gate transcript shows whether the handshake and replay worked.
-    async fn consume_adoption_stream(
-        &mut self,
-        client: A2aClient,
-        stream: A2aStream,
-        shutdown: &CancellationToken,
-    ) -> Result<SuperviseOutcome, StepError> {
-        self.consume_stream_inner(client, stream, shutdown, true)
-            .await
-    }
-
-    async fn consume_stream_inner(
         &mut self,
         client: A2aClient,
         mut stream: A2aStream,
         shutdown: &CancellationToken,
-        adopting: bool,
     ) -> Result<SuperviseOutcome, StepError> {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -328,7 +315,7 @@ impl Supervisor {
                             }
                         }
                         Some(Err(err)) => {
-                            return self.stream_severed(err, adopting).await;
+                            return self.stream_severed(err).await;
                         }
                         None => return self.lost().await,
                     }
@@ -337,22 +324,28 @@ impl Supervisor {
         }
     }
 
-    /// Handles a severed tail: retry once when adopting against a live
-    /// instance, else `lost` as before.
+    /// Handles a severed tail: retry once when the instance is alive and the
+    /// task id is known, else `lost` as before.
     ///
     /// `relayed` counts the replay events already persisted, so the log shows
-    /// whether the resubscribe handshake and replay worked before the break:
-    /// a nonzero count means the open, identity check and replay all
-    /// succeeded and the severing is mid-tail (pod restart or network RST),
-    /// not a bad resubscribe.
+    /// whether the open and replay worked before the break: a nonzero count
+    /// means the severing is mid-tail (pod restart or network RST), not a bad
+    /// open. The retry reopens the RECORDED task's stream — never a fresh
+    /// `message_stream` — so the agent is not executed twice. It fires for
+    /// any consumer (launch or adoption) because a launch stream whose task
+    /// id is already committed is observationally identical to a resubscribe:
+    /// same task, same replay, same identity check on reopen.
     async fn stream_severed(
         &mut self,
         err: daimyo_a2a::A2aError,
-        adopting: bool,
     ) -> Result<SuperviseOutcome, StepError> {
         let relayed = self.relayed;
-        if !adopting || self.reattached > 0 {
+        if self.reattached > 0 {
             warn!(run = %self.row.id, error = %err, relayed, "stream failed; the instance is treated as gone");
+            return self.lost().await;
+        }
+        if self.row.a2a_task_id.is_none() {
+            warn!(run = %self.row.id, error = %err, relayed, "stream failed before the task id was recorded; the instance is treated as gone");
             return self.lost().await;
         }
         let alive = match self.row.backend_handle.clone().map(Handle) {
@@ -362,7 +355,7 @@ impl Supervisor {
         match alive {
             Ok(Some(_)) => {
                 self.reattached += 1;
-                warn!(run = %self.row.id, error = %err, relayed, attempt = self.reattached, "adoption stream severed but the instance is alive; reopening the resubscribe once");
+                warn!(run = %self.row.id, error = %err, relayed, attempt = self.reattached, "stream severed but the instance is alive; reopening the recorded task's stream once");
                 Ok(SuperviseOutcome::RetryReattach)
             }
             Ok(None) => {
