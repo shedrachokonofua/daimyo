@@ -17,10 +17,10 @@ metadata:
     {{- include "daimyo.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["daimyo.shdr.ch"]
-    resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses"]
+    resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses", "workflows", "policies"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["daimyo.shdr.ch"]
-    resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status"]
+    resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status"]
     verbs: ["get", "patch", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
