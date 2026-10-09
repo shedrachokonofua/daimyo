@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT count(*) AS \"count!\"\n        FROM runs\n        WHERE org_id = $1 AND state <> ALL($2::text[])\n        ",
+  "query": "\n        SELECT count(*) AS \"count!\"\n        FROM sandboxes\n        WHERE org_id = $1 AND state <> 'deleted'\n        ",
   "describe": {
     "columns": [
       {
@@ -12,13 +12,12 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "TextArray"
+        "Text"
       ]
     },
     "nullable": [
       null
     ]
   },
-  "hash": "cebf8f40c13996d248f07c383cb5bba66a46b933cdf4d871d5392b37c0409fa1"
+  "hash": "c2f16ff5b3bf8ef96d4cc7d057957067833bb33f2e95513a5f9c1eb9e8f69f0a"
 }

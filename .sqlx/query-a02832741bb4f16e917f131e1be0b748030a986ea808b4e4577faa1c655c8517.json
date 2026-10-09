@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence\n        FROM runs\n        WHERE id = $1\n        ",
+  "query": "\n        UPDATE runs\n        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()\n        WHERE id IN (\n            SELECT id\n            FROM runs\n            WHERE state = $3 AND deadline > now()\n              AND (lease_expires_at IS NULL OR lease_expires_at < now())\n            ORDER BY id\n            FOR UPDATE SKIP LOCKED\n            LIMIT $4\n        )\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id\n        ",
   "describe": {
     "columns": [
       {
@@ -255,11 +255,25 @@
             "name": "next_sequence"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "a2a_task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "a2a_task_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -285,8 +299,9 @@
       false,
       false,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "475ba4d97c7a5c5e951e3ff598abeb0d4f6f78d9f490f7f26ae2ed35f69d4694"
+  "hash": "a02832741bb4f16e917f131e1be0b748030a986ea808b4e4577faa1c655c8517"
 }

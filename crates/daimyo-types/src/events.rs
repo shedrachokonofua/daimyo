@@ -66,6 +66,19 @@ pub fn run_subject(
     )
 }
 
+/// The subject an org's audit records are published on (§12.1, Q6).
+pub fn audit_subject(org: &OrgName) -> String {
+    format!("daimyo.{org}.audit")
+}
+
+/// The subject a sandbox's state events are published on (§12.1).
+///
+/// Sandboxes have no stream of their own in §12.2; the subject still follows
+/// the `daimyo.<org>.…` shape so an org's account can carry it.
+pub fn sandbox_subject(org: &OrgName, sandbox: &str) -> String {
+    format!("daimyo.{org}.sandboxes.{sandbox}")
+}
+
 /// A CloudEvents 1.0 envelope with Daimyo's fixed attributes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CloudEvent {

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE sandboxes\n        SET state = $3::text,\n            pod = COALESCE($4::text, pod),\n            updated_at = now()\n        WHERE id = $1 AND state = $2::text\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b8eefc34b99943c4f35c175f510cbd38968fb8bee00aa024bfecc9e29f4acd75"
+}

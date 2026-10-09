@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT COALESCE(SUM(usd), 0)\n        FROM ledger\n        WHERE org_id = $1\n          AND month >= $2\n          AND month < $3\n          AND ($4::text IS NULL OR project = $4)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "coalesce",
+        "type_info": "Numeric",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Date",
+        "Date",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "875a2d0809829b0dd98c00c224e2124d3a048d9d4083b773c8c6161540599583"
+}

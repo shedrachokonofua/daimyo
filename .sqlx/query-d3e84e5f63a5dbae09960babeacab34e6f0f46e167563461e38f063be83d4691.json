@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence\n        FROM runs\n        WHERE ($1::text IS NULL OR org_id = $1)\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR agent = $3)\n          AND ($4::text IS NULL OR state = $4)\n          AND ($5::text IS NULL OR id < $5)\n        ORDER BY id DESC\n        LIMIT $6\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id\n        FROM runs\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
   "describe": {
     "columns": [
       {
@@ -255,16 +255,23 @@
             "name": "next_sequence"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "a2a_task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "a2a_task_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8"
+        "Timestamptz",
+        "TextArray"
       ]
     },
     "nullable": [
@@ -290,8 +297,9 @@
       false,
       false,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "d4a1c868c1175480536bea31caaa98b2d2de7fdd5754abad59cff77a6bad8625"
+  "hash": "d3e84e5f63a5dbae09960babeacab34e6f0f46e167563461e38f063be83d4691"
 }

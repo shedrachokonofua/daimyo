@@ -1,0 +1,174 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT id, org_id, ts, principal, act, action, resource, decision,\n               policy_ids, request_id, detail, prev_hash, hash\n        FROM audit\n        WHERE org_id = $1 AND ts >= $2 AND ts < $3\n        ORDER BY id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "ts",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "ts"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "principal",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "principal"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "act",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "act"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "action",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "resource",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "resource"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "decision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "policy_ids",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "policy_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "request_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "request_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "detail",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "detail"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "prev_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "prev_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2726d5b34a844f5ca8714df1a57f91edae572a9abe40da7cc9731eaf1fe71b1b"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence\n        FROM runs\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
+  "query": "\n        UPDATE runs\n        SET state = $2::text,\n            failure_reason = COALESCE($3::text, failure_reason),\n            result = COALESCE($4::jsonb, result),\n            blocked = COALESCE($5::jsonb, blocked),\n            backend_handle = COALESCE($6::jsonb, backend_handle),\n            lease_owner = COALESCE($7::text, lease_owner),\n            session_id = COALESCE($8::text, session_id),\n            lease_expires_at = CASE\n                WHEN $9::timestamptz IS NULL THEN lease_expires_at ELSE $9::timestamptz\n            END,\n            updated_at = now(),\n            ended_at = CASE WHEN $10::boolean THEN now() ELSE ended_at END,\n            next_sequence = next_sequence + 1\n        WHERE id = $1 AND state = $11::text\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, next_sequence - 1 AS \"sequence!\"\n        ",
   "describe": {
     "columns": [
       {
@@ -255,12 +255,38 @@
             "name": "next_sequence"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "a2a_task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "a2a_task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "sequence!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
         "Timestamptz",
-        "TextArray"
+        "Bool",
+        "Text"
       ]
     },
     "nullable": [
@@ -286,8 +312,10 @@
       false,
       false,
       true,
-      false
+      false,
+      true,
+      null
     ]
   },
-  "hash": "4d88f7f70434f917a84d42f068fd5b76ad5fea2f781e4d4e0d92357cc03cf7c7"
+  "hash": "838058ad0d1187b9d6440a0f64d9dff7f78fef5570a2d3417edfc782e50ca6c9"
 }
