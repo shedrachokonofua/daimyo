@@ -66,6 +66,18 @@ impl Store {
         Ok(self.engine.begin().await?)
     }
 
+    /// Another handle on the same pools.
+    ///
+    /// Pools are reference-counted, so the controller's watches can each hold
+    /// one without opening new connections.
+    pub fn share(&self) -> Self {
+        Self {
+            api: self.api.clone(),
+            engine: self.engine.clone(),
+            engine_url: self.engine_url.clone(),
+        }
+    }
+
     /// Tries to take a session-level advisory lock on a dedicated connection
     /// (D17); `None` means another replica already holds it.
     pub async fn try_advisory_lock(&self, key: LockKey) -> Result<Option<AdvisoryLockGuard>> {

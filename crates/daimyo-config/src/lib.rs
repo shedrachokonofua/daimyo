@@ -1,2 +1,22 @@
 //! CRD controller, revision compiler and endpoint resolution.
+//!
+//! [`compile_revision`] is pure: given an `Agent`, the contents of the bundle
+//! version it pins and a [`SchemaResolver`], it either returns a
+//! [`CompiledRevision`] or the conditions that keep it from becoming `Ready`
+//! (§6.2). [`reconcile_agent`] is the same decision against the store, so the
+//! controller loop is testable without a cluster; [`Controller`] is only the
+//! kube watch plumbing around it.
 #![warn(missing_docs)]
+
+mod compile;
+mod controller;
+mod resolve;
+
+pub use compile::{
+    CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,
+    SchemaResolver, compile_revision, content_hash, reason,
+};
+pub use controller::{Controller, ControllerError, ReconcileOutcome, reconcile_agent};
+pub use resolve::{ResolveError, resolve_endpoint};
+
+pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

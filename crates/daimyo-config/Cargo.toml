@@ -9,21 +9,27 @@ publish.workspace = true
 
 [dependencies]
 daimyo-types.workspace = true
+async-trait.workspace = true
 daimyo-store.workspace = true
 kube.workspace = true
 kube-runtime.workspace = true
 k8s-openapi.workspace = true
 jsonschema.workspace = true
 sha2.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 rand.workspace = true
 futures.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+sqlx.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+
+

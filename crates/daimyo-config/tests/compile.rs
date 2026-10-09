@@ -1,0 +1,361 @@
+//! Acceptance tests for the revision compiler, reconcile loop and endpoint
+//! resolution (§6.2, §15.3).
+//!
+//! These need the dev stack:
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-config`.
+
+use std::collections::BTreeMap;
+
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use serde_json::{Value, json};
+
+use daimyo_store::Store;
+use daimyo_types::crd::{
+    BundleVersion, ConfigBundleSpec, ConfigRef, Duration, EndpointSpec, OperationSpec, Resources,
+    RevisionRef, SchemaRef,
+};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
+
+use daimyo_config::reason;
+use daimyo_config::{
+    InMemorySchemas, ReconcileOutcome, compile_revision, reconcile_agent, resolve_endpoint,
+};
+
+const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+async fn fresh_store() -> Store {
+    let owner = daimyo_store::create_test_database(&base_url())
+        .await
+        .expect("create test database");
+    Store::migrate(&owner).await.expect("migrate");
+    Store::connect(&owner, &owner).await.expect("connect")
+}
+
+fn schema() -> Value {
+    json!({"type": "object"})
+}
+
+fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
+    daimyo_types::crd::AgentSpec {
+        project: ProjectName::new("marrow").unwrap(),
+        description: None,
+        contract: "v1".to_owned(),
+        image: image.to_owned(),
+        resources: Resources {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+        },
+        operations: vec![OperationSpec {
+            name: OperationName::new("say").unwrap(),
+            input_schema: SchemaRef::Inline(schema()),
+            output_schema: SchemaRef::Inline(schema()),
+            deadline: Some(Duration::parse("45m").unwrap()),
+        }],
+        config: ConfigRef {
+            bundle: "marrow".to_owned(),
+            version,
+        },
+        grants: Vec::new(),
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        triggers: Vec::new(),
+        endpoints: BTreeMap::from([(
+            "stable".to_owned(),
+            EndpointSpec {
+                revision: RevisionRef::Latest,
+                weight: None,
+            },
+        )]),
+    }
+}
+
+fn bundle(versions: &[(u32, Value)]) -> ConfigBundleSpec {
+    ConfigBundleSpec {
+        versions: versions
+            .iter()
+            .map(|(version, contents)| BundleVersion {
+                version: *version,
+                contents: contents.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn org() -> OrgName {
+    OrgName::new("seven30").unwrap()
+}
+
+fn agent_name() -> AgentName {
+    AgentName::new("echo").unwrap()
+}
+
+#[tokio::test]
+async fn tag_only_image_is_not_ready_with_image_not_digest() {
+    let failure = compile_revision(
+        &agent("registry.example/echo:latest", 1),
+        Some(&json!({"prompt": "hi"})),
+        &InMemorySchemas::new(),
+    )
+    .await
+    .expect_err("a tag is not a digest");
+    assert!(
+        failure.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status == "False"
+                && condition.reason == reason::IMAGE_NOT_DIGEST
+        }),
+        "{failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn bad_schema_is_schema_invalid() {
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.operations[0].input_schema = SchemaRef::Inline(json!({"type": "nope"}));
+    let failure = compile_revision(&spec, Some(&json!({})), &InMemorySchemas::new())
+        .await
+        .expect_err("schema does not compile");
+    assert!(
+        failure
+            .iter()
+            .any(|condition| condition.reason == reason::SCHEMA_INVALID),
+        "{failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn same_inputs_keep_the_revision() {
+    let store = fresh_store().await;
+    let spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    let pinned = bundle(&[(1, json!({"prompt": "hi"}))]);
+    let (first, _) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        Some(&pinned),
+    )
+    .await
+    .expect("first compile");
+    let ReconcileOutcome::Compiled { revision, ready } = first else {
+        panic!("first reconcile must create a revision, got {first:?}");
+    };
+    assert!(ready);
+    assert_eq!(revision, RevisionId::new("r-1").unwrap());
+
+    let (second, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        2,
+        &spec,
+        Some(&pinned),
+    )
+    .await
+    .expect("second compile");
+    assert_eq!(
+        second,
+        ReconcileOutcome::Unchanged {
+            revision: RevisionId::new("r-1").unwrap(),
+        }
+    );
+    assert!(conditions.iter().any(|condition| {
+        condition.r#type == "Ready"
+            && condition.status == "True"
+            && condition.reason == reason::VALID
+    }));
+}
+
+#[tokio::test]
+async fn bundle_version_bump_allocates_the_next_revision() {
+    let store = fresh_store().await;
+    let schemas = InMemorySchemas::new();
+    let first = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    let (outcome, _) = reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        1,
+        &first,
+        Some(&bundle(&[(1, json!({"prompt": "one"}))])),
+    )
+    .await
+    .expect("version 1");
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Compiled {
+            revision: RevisionId::new("r-1").unwrap(),
+            ready: true,
+        }
+    );
+
+    let second = agent(&format!("registry.example/echo@{DIGEST}"), 2);
+    let (outcome, _) = reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        2,
+        &second,
+        Some(&bundle(&[
+            (1, json!({"prompt": "one"})),
+            (2, json!({"prompt": "two"})),
+        ])),
+    )
+    .await
+    .expect("version 2");
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Compiled {
+            revision: RevisionId::new("r-2").unwrap(),
+            ready: true,
+        }
+    );
+}
+
+#[tokio::test]
+async fn latest_resolves_to_the_newest_ready_revision() {
+    let store = fresh_store().await;
+    let schemas = InMemorySchemas::new();
+    let image = format!("registry.example/echo@{DIGEST}");
+    reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        1,
+        &agent(&image, 1),
+        Some(&bundle(&[(1, json!({"n": 1}))])),
+    )
+    .await
+    .unwrap();
+    reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        2,
+        &agent(&image, 2),
+        Some(&bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))])),
+    )
+    .await
+    .unwrap();
+
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        agent_name().as_str(),
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await
+    .expect("latest");
+    assert_eq!(resolved, RevisionId::new("r-2").unwrap());
+}
+
+#[tokio::test]
+async fn canary_weight_boundaries_are_exact() {
+    let store = fresh_store().await;
+    let schemas = InMemorySchemas::new();
+    let image = format!("registry.example/echo@{DIGEST}");
+    reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        1,
+        &agent(&image, 1),
+        Some(&bundle(&[(1, json!({"n": 1}))])),
+    )
+    .await
+    .unwrap();
+    let mut canary = agent(&image, 2);
+    canary.endpoints.insert(
+        "stable".to_owned(),
+        EndpointSpec {
+            revision: RevisionRef::Pinned(RevisionId::new("r-1").unwrap()),
+            weight: None,
+        },
+    );
+    canary.endpoints.insert(
+        "canary".to_owned(),
+        EndpointSpec {
+            revision: RevisionRef::Pinned(RevisionId::new("r-2").unwrap()),
+            weight: Some(0),
+        },
+    );
+    reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        2,
+        &canary,
+        Some(&bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))])),
+    )
+    .await
+    .unwrap();
+
+    let mut tx = store.engine_tx().await.unwrap();
+    for seed in 0..32u64 {
+        let resolved = resolve_endpoint(
+            &mut tx,
+            org().as_str(),
+            agent_name().as_str(),
+            "stable",
+            &mut StdRng::seed_from_u64(seed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.as_str(),
+            "r-1",
+            "weight 0 never selects the canary"
+        );
+    }
+
+    canary.endpoints.get_mut("canary").unwrap().weight = Some(100);
+    reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        3,
+        &canary,
+        Some(&bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))])),
+    )
+    .await
+    .unwrap();
+    for seed in 0..32u64 {
+        let resolved = resolve_endpoint(
+            &mut tx,
+            org().as_str(),
+            agent_name().as_str(),
+            "stable",
+            &mut StdRng::seed_from_u64(seed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved.as_str(),
+            "r-2",
+            "weight 100 always selects the canary"
+        );
+    }
+}

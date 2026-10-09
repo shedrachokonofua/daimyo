@@ -1,0 +1,698 @@
+//! The config controller: mirror CRDs, compile revisions, publish status (§6.1–6.2).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration as StdDuration;
+
+use futures::StreamExt;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::ResourceExt;
+use kube::api::{Api, Patch, PatchParams};
+use kube::runtime::watcher::{self, Event};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use sqlx::PgConnection;
+
+use daimyo_store::{LockKey, Store};
+use daimyo_types::crd::{
+    Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Project,
+    Status, config_namespace,
+};
+use daimyo_types::ids::{AgentName, OrgName, RevisionId};
+
+use crate::compile::{self, SchemaResolver, compile_revision};
+
+/// What [`reconcile_agent`] did with one agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// The compiled hash matches a stored revision, so none was created.
+    Unchanged {
+        /// The revision that already had this hash.
+        revision: RevisionId,
+    },
+    /// A new revision row was inserted.
+    Compiled {
+        /// The new revision id, `r-<n>`.
+        revision: RevisionId,
+        /// Whether validation passed.
+        ready: bool,
+    },
+}
+
+/// Failures of the controller loop and of [`reconcile_agent`].
+#[derive(Debug, thiserror::Error)]
+pub enum ControllerError {
+    /// The store rejected a query.
+    #[error(transparent)]
+    Store(#[from] daimyo_store::StoreError),
+    /// The Kubernetes API rejected a call.
+    #[error("kubernetes api: {0}")]
+    Kube(#[from] kube::Error),
+    /// A resource name or namespace is not a Daimyo identifier.
+    #[error("invalid {entity} {value:?}: {source}")]
+    InvalidId {
+        /// What was being parsed.
+        entity: &'static str,
+        /// The offending value.
+        value: String,
+        /// Why it was rejected.
+        source: daimyo_types::ids::IdError,
+    },
+}
+
+/// Mirrors one agent and compiles a revision when its content changed.
+///
+/// `bundle` is the `ConfigBundle` the agent pins; pass it so a version bump is
+/// visible here. A content hash equal to a stored revision creates nothing.
+/// The returned conditions are what the caller writes back onto the `Agent`
+/// (`Ready` and `Compiled`).
+pub async fn reconcile_agent(
+    store: &Store,
+    schemas: &dyn SchemaResolver,
+    org: &OrgName,
+    agent_name: &AgentName,
+    generation: i64,
+    agent: &AgentSpec,
+    bundle: Option<&ConfigBundleSpec>,
+) -> Result<(ReconcileOutcome, Vec<Condition>), ControllerError> {
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::agents::upsert(
+        &mut tx,
+        org.as_str(),
+        agent.project.as_str(),
+        agent_name.as_str(),
+        &serde_json::to_value(agent).expect("agent spec is JSON"),
+        generation,
+    )
+    .await?;
+
+    if let Some(bundle) = bundle {
+        mirror_versions(&mut tx, org.as_str(), &agent.config.bundle, bundle).await?;
+    }
+    let contents = bundle_contents(&mut tx, org.as_str(), agent, bundle).await?;
+
+    let compiled = compile_revision(agent, contents.as_ref(), schemas).await;
+    let (ready, document, conditions) = match &compiled {
+        Ok(revision) => (
+            true,
+            serde_json::to_value(revision).expect("compiled revision is JSON"),
+            vec![
+                Condition::new(
+                    "Compiled",
+                    "True",
+                    compile::reason::VALID,
+                    "revision compiled",
+                ),
+                Condition::new("Ready", "True", compile::reason::VALID, "revision is ready"),
+            ],
+        ),
+        Err(failed) => {
+            let bare = serde_json::json!({
+                "image": agent.image,
+                "contract": agent.contract,
+                "operations": agent.operations,
+                "config": agent.config,
+                "contents": contents,
+                "reasons": failed.iter().map(|condition| &condition.reason).collect::<Vec<_>>(),
+            });
+            let hash = compile::content_hash(&bare);
+            let mut document = bare;
+            if let Value::Object(map) = &mut document {
+                map.insert("contentHash".to_owned(), Value::String(hash));
+            }
+            let mut conditions = vec![Condition::new(
+                "Compiled",
+                "False",
+                failed
+                    .first()
+                    .map(|condition| condition.reason.clone())
+                    .unwrap_or_else(|| compile::reason::SCHEMA_INVALID.to_owned()),
+                "revision failed validation",
+            )];
+            conditions.extend(failed.iter().cloned());
+            (false, document, conditions)
+        }
+    };
+    let hash = document
+        .get("contentHash")
+        .and_then(Value::as_str)
+        .expect("compiled document carries contentHash")
+        .to_owned();
+    let outcome = match find_by_hash(&mut tx, org.as_str(), agent_name.as_str(), &hash).await? {
+        Some(existing) => ReconcileOutcome::Unchanged {
+            revision: parse_revision(existing)?,
+        },
+        None => {
+            let id = alloc_revision(&mut tx, org.as_str(), agent_name.as_str()).await?;
+            daimyo_store::revisions::insert(
+                &mut tx,
+                org.as_str(),
+                agent_name.as_str(),
+                id.as_str(),
+                &hash,
+                &document,
+            )
+            .await?;
+            daimyo_store::revisions::set_ready(
+                &mut tx,
+                org.as_str(),
+                agent_name.as_str(),
+                id.as_str(),
+                ready,
+                &serde_json::to_value(&conditions).expect("conditions are JSON"),
+            )
+            .await?;
+            ReconcileOutcome::Compiled {
+                revision: id,
+                ready,
+            }
+        }
+    };
+
+    upsert_endpoints(&mut tx, org.as_str(), agent_name.as_str(), &agent.endpoints).await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok((outcome, conditions))
+}
+
+async fn mirror_versions(
+    conn: &mut PgConnection,
+    org: &str,
+    name: &str,
+    bundle: &ConfigBundleSpec,
+) -> Result<(), daimyo_store::StoreError> {
+    for version in &bundle.versions {
+        daimyo_store::config_bundles::upsert_version(
+            conn,
+            org,
+            name,
+            i32::try_from(version.version).unwrap_or(i32::MAX),
+            &version.contents,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The contents of the version the agent pins, from the passed bundle or the store.
+async fn bundle_contents(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &AgentSpec,
+    bundle: Option<&ConfigBundleSpec>,
+) -> Result<Option<Value>, daimyo_store::StoreError> {
+    if let Some(contents) = bundle.and_then(|bundle| {
+        bundle
+            .versions
+            .iter()
+            .find(|version| version.version == agent.config.version)
+            .map(|version| version.contents.clone())
+    }) {
+        return Ok(Some(contents));
+    }
+    Ok(daimyo_store::config_bundles::get(
+        conn,
+        org,
+        &agent.config.bundle,
+        i32::try_from(agent.config.version).unwrap_or(i32::MAX),
+    )
+    .await?
+    .map(|row| row.contents))
+}
+
+/// Walks an agent's revisions from `r-1` upward; agents accumulate few of them.
+async fn find_by_hash(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &str,
+    hash: &str,
+) -> Result<Option<String>, daimyo_store::StoreError> {
+    let mut found = None;
+    let mut number = 1u32;
+    while let Ok(id) = RevisionId::from_number(number) {
+        match daimyo_store::revisions::get(conn, org, agent, id.as_str()).await? {
+            Some(row) => {
+                if row.content_hash == hash {
+                    found = Some(row.id);
+                }
+                number += 1;
+            }
+            None => break,
+        }
+    }
+    Ok(found)
+}
+
+async fn alloc_revision(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &str,
+) -> Result<RevisionId, ControllerError> {
+    let number = daimyo_store::agents::alloc_revision_number(conn, org, agent).await?;
+    let id = u32::try_from(number).unwrap_or(1);
+    RevisionId::from_number(id).map_err(|source| ControllerError::InvalidId {
+        entity: "revision",
+        value: format!("r-{number}"),
+        source,
+    })
+}
+
+fn parse_revision(id: String) -> Result<RevisionId, ControllerError> {
+    let value = id.clone();
+    id.parse().map_err(|source| ControllerError::InvalidId {
+        entity: "revision",
+        value,
+        source,
+    })
+}
+
+async fn upsert_endpoints(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &str,
+    endpoints: &std::collections::BTreeMap<String, EndpointSpec>,
+) -> Result<(), ControllerError> {
+    let Some(stable) = endpoints
+        .keys()
+        .find(|name| name.as_str() == "stable")
+        .map(String::as_str)
+        .or_else(|| endpoints.keys().next().map(String::as_str))
+    else {
+        return Ok(());
+    };
+    let canary = crate::resolve::canary_of(endpoints, conn, org, agent, stable).await?;
+    for (name, spec) in endpoints {
+        let Some(resolved) = crate::resolve::resolve_spec(conn, org, agent, spec).await? else {
+            // `revision: latest` and nothing is ready yet: keep the previous row.
+            continue;
+        };
+        let (canary_revision, canary_weight) = if name == stable {
+            match &canary {
+                Some((revision, weight)) => (Some(revision.as_str()), Some(*weight)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        daimyo_store::endpoints::upsert(
+            conn,
+            org,
+            agent,
+            name,
+            &resolved.revision,
+            canary_revision,
+            canary_weight,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Watches Org, Project, Agent and ConfigBundle and mirrors them into the store.
+pub struct Controller {
+    client: kube::Client,
+    store: Store,
+}
+
+impl Controller {
+    /// Builds a controller from an existing client and store.
+    pub fn new(kube: kube::Client, store: Store) -> Self {
+        Self {
+            client: kube,
+            store,
+        }
+    }
+
+    /// Runs until `shutdown` is cancelled.
+    ///
+    /// Holds [`LockKey::Controller`] for the whole loop (D17). A replica that
+    /// cannot take the lock waits and retries until shutdown. `Org` is
+    /// cluster-scoped; `Project`, `Agent` and `ConfigBundle` are watched in
+    /// namespaces matching `org-*`, and namespace `org-<org>` is the org.
+    pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
+        let guard = loop {
+            if shutdown.is_cancelled() {
+                return Ok(());
+            }
+            if let Some(guard) = self.store.try_advisory_lock(LockKey::Controller).await? {
+                break guard;
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return Ok(()),
+                () = tokio::time::sleep(StdDuration::from_secs(2)) => {}
+            }
+        };
+        tracing::info!("config controller holds the lock");
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(watch_orgs(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+        ));
+        tasks.spawn(watch_namespaced(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+            apply_project_owned,
+        ));
+        tasks.spawn(watch_namespaced(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+            apply_bundle_owned,
+        ));
+        tasks.spawn(watch_namespaced(
+            self.client.clone(),
+            self.store.share(),
+            shutdown.clone(),
+            apply_agent_owned,
+        ));
+
+        let mut first_error = None;
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                joined = tasks.join_next() => {
+                    match joined {
+                        None => break,
+                        Some(Ok(Ok(()))) => {}
+                        Some(Ok(Err(err))) => {
+                            tracing::error!(error = %err, "config watch failed");
+                            first_error.get_or_insert(err);
+                            shutdown.cancel();
+                        }
+                        Some(Err(err)) => {
+                            tracing::error!(error = %err, "config watch task panicked");
+                            shutdown.cancel();
+                        }
+                    }
+                }
+            }
+        }
+        drop(guard);
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+type WatchFut = Pin<Box<dyn Future<Output = Result<(), ControllerError>> + Send>>;
+
+fn apply_project_owned(store: Store, client: kube::Client, project: Project) -> WatchFut {
+    Box::pin(async move { apply_project(&store, client, &project).await })
+}
+
+fn apply_bundle_owned(store: Store, client: kube::Client, bundle: ConfigBundle) -> WatchFut {
+    Box::pin(async move { apply_bundle(&store, client, &bundle).await })
+}
+
+fn apply_agent_owned(store: Store, client: kube::Client, agent: Agent) -> WatchFut {
+    Box::pin(async move { apply_agent(&store, client, &agent).await })
+}
+
+async fn watch_orgs(
+    client: kube::Client,
+    store: Store,
+    shutdown: CancellationToken,
+) -> Result<(), ControllerError> {
+    let api: Api<Org> = Api::all(client);
+    let mut stream = Box::pin(watcher::watcher(api.clone(), watcher::Config::default()));
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            event = stream.next() => {
+                let Some(event) = event else { return Ok(()) };
+                match event {
+                    Ok(Event::Apply(org) | Event::InitApply(org)) => {
+                        if let Err(err) = mirror_org(&store, &api, &org).await {
+                            tracing::warn!(error = %err, "org reconcile failed");
+                        }
+                    }
+                    Ok(Event::Delete(_) | Event::Init | Event::InitDone) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "org watch error");
+                        tokio::time::sleep(StdDuration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn mirror_org(store: &Store, api: &Api<Org>, org: &Org) -> Result<(), ControllerError> {
+    let name = org.name_any();
+    let org_name = OrgName::new(&name).map_err(|source| ControllerError::InvalidId {
+        entity: "org",
+        value: name.clone(),
+        source,
+    })?;
+    let generation = org.metadata.generation.unwrap_or(1);
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        org_name.as_str(),
+        &serde_json::to_value(&org.spec).expect("org spec is JSON"),
+        generation,
+    )
+    .await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    patch_status(api, &name, &ready_status("org mirrored")).await?;
+    Ok(())
+}
+
+async fn watch_namespaced<K>(
+    client: kube::Client,
+    store: Store,
+    shutdown: CancellationToken,
+    on_apply: fn(Store, kube::Client, K) -> WatchFut,
+) -> Result<(), ControllerError>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let api: Api<K> = Api::all(client.clone());
+    let mut stream = Box::pin(watcher::watcher(api, watcher::Config::default()));
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            event = stream.next() => {
+                let Some(event) = event else { return Ok(()) };
+                match event {
+                    Ok(Event::Apply(object) | Event::InitApply(object)) => {
+                        let namespace = object.namespace().unwrap_or_default();
+                        if !namespace.starts_with("org-") {
+                            continue;
+                        }
+                        if let Err(err) = on_apply(store.share(), client.clone(), object).await {
+                            tracing::warn!(error = %err, namespace, "reconcile failed");
+                        }
+                    }
+                    Ok(Event::Delete(_) | Event::Init | Event::InitDone) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "watch error");
+                        tokio::time::sleep(StdDuration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies one project into the store. Namespace `org-<org>` is the org.
+pub async fn apply_project(
+    store: &Store,
+    client: kube::Client,
+    project: &Project,
+) -> Result<(), ControllerError> {
+    let namespace = project.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = project.name_any();
+    let project_name = daimyo_types::ids::ProjectName::new(&name).map_err(|source| {
+        ControllerError::InvalidId {
+            entity: "project",
+            value: name.clone(),
+            source,
+        }
+    })?;
+    let generation = project.metadata.generation.unwrap_or(1);
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::projects::upsert(
+        &mut tx,
+        org.as_str(),
+        project_name.as_str(),
+        &serde_json::to_value(&project.spec).expect("project spec is JSON"),
+        generation,
+    )
+    .await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    let api: Api<Project> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, &ready_status("project mirrored")).await?;
+    Ok(())
+}
+
+/// Mirrors every version of a bundle, then recompiles agents that pin it.
+pub async fn apply_bundle(
+    store: &Store,
+    client: kube::Client,
+    bundle: &ConfigBundle,
+) -> Result<(), ControllerError> {
+    let namespace = bundle.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = bundle.name_any();
+    let mut tx = store.engine_tx().await?;
+    mirror_versions(&mut tx, org.as_str(), &name, &bundle.spec).await?;
+    let agents = daimyo_store::agents::list(&mut tx, org.as_str()).await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+
+    let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
+    for row in agents {
+        let spec: AgentSpec = match serde_json::from_value(row.spec) {
+            Ok(spec) => spec,
+            Err(err) => {
+                tracing::warn!(agent = %row.name, error = %err, "stored agent spec is unreadable");
+                continue;
+            }
+        };
+        if spec.config.bundle != name {
+            continue;
+        }
+        let Ok(agent_name) = AgentName::new(&row.name) else {
+            tracing::warn!(agent = %row.name, "stored agent name is invalid");
+            continue;
+        };
+        let (outcome, conditions) = reconcile_agent(
+            store,
+            &schemas,
+            &org,
+            &agent_name,
+            row.generation,
+            &spec,
+            Some(&bundle.spec),
+        )
+        .await?;
+        tracing::info!(agent = %agent_name, ?outcome, "recompiled after bundle change");
+        let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
+        patch_status(&api, agent_name.as_str(), &status_from(&conditions)).await?;
+    }
+
+    let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, &ready_status("bundle versions mirrored")).await?;
+    Ok(())
+}
+
+/// Reconciles one watched agent and writes its status conditions back.
+pub async fn apply_agent(
+    store: &Store,
+    client: kube::Client,
+    agent: &Agent,
+) -> Result<(), ControllerError> {
+    let namespace = agent.namespace().unwrap_or_default();
+    let org = org_from_namespace(&namespace)?;
+    let name = agent.name_any();
+    let agent_name = AgentName::new(&name).map_err(|source| ControllerError::InvalidId {
+        entity: "agent",
+        value: name.clone(),
+        source,
+    })?;
+    let generation = agent.metadata.generation.unwrap_or(1);
+    let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
+    let (_outcome, conditions) = reconcile_agent(
+        store,
+        &schemas,
+        &org,
+        &agent_name,
+        generation,
+        &agent.spec,
+        None,
+    )
+    .await?;
+    let api: Api<Agent> = Api::namespaced(client, &namespace);
+    patch_status(&api, &name, &status_from(&conditions)).await?;
+    Ok(())
+}
+
+fn ready_status(message: &str) -> Status {
+    Status {
+        conditions: vec![Condition::new(
+            "Ready",
+            "True",
+            compile::reason::VALID,
+            message,
+        )],
+    }
+}
+
+fn status_from(conditions: &[Condition]) -> Status {
+    let mut status = Status::default();
+    for condition in conditions {
+        status.set(condition.clone());
+    }
+    status
+}
+
+/// Maps namespace `org-<org>` to the org (§6.1).
+pub fn org_from_namespace(namespace: &str) -> Result<OrgName, ControllerError> {
+    let Some(raw) = namespace.strip_prefix("org-") else {
+        return Err(ControllerError::InvalidId {
+            entity: "namespace",
+            value: namespace.to_owned(),
+            source: OrgName::new("-").unwrap_err(),
+        });
+    };
+    let org = OrgName::new(raw).map_err(|source| ControllerError::InvalidId {
+        entity: "namespace",
+        value: namespace.to_owned(),
+        source,
+    })?;
+    if config_namespace(&org) != namespace {
+        return Err(ControllerError::InvalidId {
+            entity: "namespace",
+            value: namespace.to_owned(),
+            source: OrgName::new("-").unwrap_err(),
+        });
+    }
+    Ok(org)
+}
+
+/// A status document for a server-side apply against the status subresource.
+#[derive(Debug, Serialize)]
+struct StatusPatch<'a> {
+    #[serde(rename = "apiVersion")]
+    api_version: String,
+    kind: String,
+    metadata: ObjectMeta,
+    status: &'a Status,
+}
+
+async fn patch_status<K>(api: &Api<K>, name: &str, status: &Status) -> Result<(), kube::Error>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let patch = StatusPatch {
+        api_version: K::api_version(&()).to_string(),
+        kind: K::kind(&()).to_string(),
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            ..ObjectMeta::default()
+        },
+        status,
+    };
+    let params = PatchParams::apply("daimyo-config").force();
+    api.patch_status(name, &params, &Patch::Apply(&patch))
+        .await
+        .map(|_: K| ())
+}
