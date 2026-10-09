@@ -16,6 +16,13 @@ rsync -a --delete \
   --exclude __pycache__ --exclude .pytest_cache \
   "$ROOT/" "$HOST:$DIR/"
 
+# The dev shell is evaluated from a directory holding only flake.nix and
+# flake.lock. Evaluating the checkout itself (no .git after rsync) would copy
+# the whole tree, target/ included, into /nix/store on every change.
+SHELL_DIR=.daimyo-shell
+ssh "$HOST" "mkdir -p ~/$SHELL_DIR"
+rsync -a --checksum "$ROOT/flake.nix" "$ROOT/flake.lock" "$HOST:$SHELL_DIR/"
+
 printf -v cmd '%q ' "$@"
-inner="cd ~/$DIR && nix develop -c sh -c $(printf %q "$cmd") 2>&1 | { grep -v '^warning: Git tree' || true; }; exit \${PIPESTATUS[0]}"
+inner="cd ~/$DIR && nix develop ~/$SHELL_DIR --profile ~/.local/state/daimyo-devshell -c sh -c $(printf %q "$cmd") 2>&1 | { grep -v '^warning: Git tree' || true; }; exit \${PIPESTATUS[0]}"
 exec ssh "$HOST" "bash -c $(printf %q "$inner")"
