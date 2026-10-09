@@ -2,9 +2,10 @@
 #
 # The server's `storage` config points at this Service and the archive path
 # (run.json on completion) is exercised instead of 403-warning against the
-# real `s3.home.shdr.ch`. One replica, emptyDir data (disposable), bucket
-# `daimyo-e2e` created by the `s3-init` init container via the S3 API.
-# Credentials are the dev-stack well-knowns (minioadmin), passed to the
+# real `s3.home.shdr.ch`. One replica, emptyDir data (disposable). Bucket
+# `daimyo-e2e` is created by the `e2e-s3-init` Job after the server is up
+# (an initContainer would deadlock: it gates the server it needs to talk
+# to). Credentials are the dev-stack well-knowns (minioadmin), passed to the
 # server through `config.storage.*` --set overrides, never committed.
 apiVersion: apps/v1
 kind: Deployment
@@ -80,9 +81,11 @@ spec:
         - name: data
           emptyDir: {}
 ---
-# Bucket creation runs AFTER the server is up (an initContainer would
-# deadlock: it gates the server it needs to talk to). The gate script waits
-# for this Job before rendering the chart.
+# Bucket creation runs AFTER the server is up. The gate script waits for
+# this Job before rendering the chart.
+#
+# Verified against rustfs locally: `aws --endpoint-url=<url> s3 mb` (flag
+# BEFORE `s3`; `--no-verify-ssl` breaks parsing and http needs none).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -119,10 +122,10 @@ spec:
               export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin
               export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
               for _ in $(seq 1 60); do
-                aws --endpoint-url=http://e2e-s3:9000 --no-verify-ssl \
+                aws --endpoint-url=http://e2e-s3:9000 \
                   s3 mb s3://daimyo-e2e 2>/dev/null && break || sleep 2
               done
-              aws --endpoint-url=http://e2e-s3:9000 --no-verify-ssl s3 ls s3://daimyo-e2e
+              aws --endpoint-url=http://e2e-s3:9000 s3 ls s3://daimyo-e2e
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {cpu: 250m, memory: 128Mi}
@@ -133,53 +136,6 @@ spec:
             runAsUser: 1000
             capabilities:
               drop: [ALL]
-      containers:
-        - name: s3
-          image: rustfs/rustfs:latest
-          imagePullPolicy: IfNotPresent
-          args: ["/data"]
-          ports:
-            - name: s3
-              containerPort: 9000
-          env:
-            - name: RUSTFS_ACCESS_KEY
-              value: minioadmin
-            - name: RUSTFS_SECRET_KEY
-              value: minioadmin
-            - name: RUSTFS_VOLUMES
-              value: /data
-            - name: RUSTFS_ADDRESS
-              value: :9000
-            - name: RUSTFS_CONSOLE_ENABLE
-              value: "false"
-          readinessProbe:
-            httpGet:
-              path: /minio/health/live
-              port: 9000
-            initialDelaySeconds: 5
-            periodSeconds: 5
-          livenessProbe:
-            httpGet:
-              path: /minio/health/live
-              port: 9000
-            initialDelaySeconds: 15
-            periodSeconds: 10
-          resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {cpu: 1, memory: 1Gi}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: false
-            runAsNonRoot: true
-            runAsUser: 1000
-            capabilities:
-              drop: [ALL]
-          volumeMounts:
-            - name: data
-              mountPath: /data
-      volumes:
-        - name: data
-          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
