@@ -89,6 +89,17 @@ impl Store {
         }
     }
 
+    /// Closes both pools, waiting until every connection returns.
+    ///
+    /// [`TestDatabase`] holds a clone and calls this on drop, so the drop's
+    /// `DROP DATABASE` never waits on the test's own pooled connections. The
+    /// clone shares the pools (reference-counted), so closing through it
+    /// closes the test's pools too.
+    pub async fn close(&self) {
+        self.api.close().await;
+        self.engine.close().await;
+    }
+
     /// Tries to take a session-level advisory lock on a dedicated connection
     /// (D17); `None` means another replica already holds it.
     pub async fn try_advisory_lock(&self, key: LockKey) -> Result<Option<AdvisoryLockGuard>> {
@@ -118,26 +129,209 @@ where
     })
 }
 
-/// Creates an empty database named `daimyo_test_<ulid>` on the server `admin_url`
+/// Creates a migrated database named `daimyo_test_<ulid>` on the server `admin_url`
 /// points at and returns a URL for it as the same role.
 ///
-/// Tests use this so each one migrates its own database and can run in parallel.
+/// Tests use this so each one gets its own database and they can run in
+/// parallel. The schema is migrated once into a `daimyo_test_template`
+/// database and each test database is copied from it with
+/// `CREATE DATABASE … TEMPLATE`, which takes ~100 ms instead of the 2+ s a
+/// fresh `CREATE DATABASE` plus full migration costs under load.
+///
+/// The template is rebuilt whenever the migrations on disk drift from what it
+/// was built with, tracked in a `daimyo_test_template_meta` table inside the
+/// template itself. A session-level advisory lock serializes template builds
+/// across parallel tests, so two processes never create or replace it at once.
+///
 /// Databases left behind by a killed test run are dropped first, once their
 /// ULID timestamp is older than [`TEST_DATABASE_MAX_AGE`], so a long-lived dev
 /// server does not accumulate them.
 pub async fn create_test_database(admin_url: &str) -> Result<String> {
+    // The migration fingerprint: the ordered file names the binary was built
+    // with. Rebuilding on drift keeps a stale template from ever serving a
+    // test whose code expects a newer schema.
+    const MIGRATION_VERSIONS: &str = concat!(
+        "0001_init.sql\n",
+        "0002_engine_columns.sql\n",
+        "0003_audit_ledger.sql\n",
+        "0004_sandboxes.sql\n",
+        "0005_workflows.sql\n",
+    );
+    const TEMPLATE: &str = "daimyo_test_template";
     let name = format!(
         "daimyo_test_{}",
         ulid::Ulid::generate().to_string().to_lowercase()
     );
+    // The template lock lives on its own connection for the whole build: the
+    // lock is session-level, so running DDL on the locking connection would
+    // be fine, but a `conn.close()` mid-build (below, around the migrate)
+    // would release the lock early and let a second test drop the template
+    // out from under the first. `lock` is never closed or reused until the
+    // build commits and the copy below lands.
+    let mut lock = PgConnection::connect(admin_url).await?;
+    let () = sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(TEST_TEMPLATE_LOCK)
+        .execute(&mut lock)
+        .await
+        .map(|_| ())?;
     let mut conn = PgConnection::connect(admin_url).await?;
     drop_stale_test_databases(&mut conn).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+    let build = async {
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT versions FROM daimyo_test_template_meta WHERE id = 1",
+        )
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap_or(None);
+        if current.as_deref() != Some(MIGRATION_VERSIONS) {
+            // No other backend may be connected to a database that is dropped
+            // or used as a template source, so evict everyone first. The
+            // template is only ever touched here, under this lock, so the only
+            // connections are a previous crashed build's.
+            for db in [TEMPLATE, &name] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db}'"
+                )))
+                .execute(&mut conn)
+                .await;
+            }
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS {TEMPLATE}"
+            )))
+            .execute(&mut conn)
+            .await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {TEMPLATE}"
+            )))
+            .execute(&mut conn)
+            .await?;
+            conn.close().await?;
+            let template_url = replace_database(admin_url, TEMPLATE);
+            Store::migrate(&template_url).await?;
+            let mut template = PgConnection::connect(&template_url).await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS daimyo_test_template_meta (id int PRIMARY KEY, versions text NOT NULL)",
+            )
+            .execute(&mut template)
+            .await?;
+            sqlx::query(
+                "INSERT INTO daimyo_test_template_meta (id, versions) VALUES (1, $1) \
+                 ON CONFLICT (id) DO UPDATE SET versions = EXCLUDED.versions",
+            )
+            .bind(MIGRATION_VERSIONS)
+            .execute(&mut template)
+            .await?;
+            template.close().await?;
+            conn = PgConnection::connect(admin_url).await?;
+        }
+        // Copying a template needs no other connection on the source; the
+        // terminate above covers a crashed build that still holds one.
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{TEMPLATE}'"
+        )))
+        .execute(&mut conn)
+        .await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE {TEMPLATE}"
+        )))
         .execute(&mut conn)
         .await?;
-    conn.close().await?;
-    Ok(replace_database(admin_url, &name))
+        Ok::<_, crate::error::StoreError>(replace_database(admin_url, &name))
+    }
+    .await;
+    // The lock lives on its own connection, which was never closed or reused
+    // mid-build: closing it releases the session lock. This runs even when
+    // the build failed, so a dead holder never blocks every later test.
+    let _ = lock.close().await;
+    build
 }
+
+/// A test database that drops itself when the test ends.
+///
+/// [`create_test_database`] returns the URL; this guard wraps it so a loop of
+/// hundreds of tests never leaks hundreds of databases. The drop spawns a
+/// thread with its own runtime and admin connection (the test's pools may
+/// already be gone), terminates the test's backends and drops the database
+/// with `WITH (FORCE)` where the server supports it.
+pub struct TestDatabase {
+    admin_url: String,
+    name: String,
+    /// A clone of the test's pools: closing it on drop drains the test's own
+    /// pooled connections before `DROP DATABASE` runs. Set with
+    /// [`TestDatabase::with_pools`]; without it the drop still terminates
+    /// backends first, which covers tests that never held pools.
+    pools: Option<Store>,
+    /// The database URL as the same role `admin_url` names.
+    pub url: String,
+}
+
+impl TestDatabase {
+    /// Creates a migrated test database (see [`create_test_database`]).
+    pub async fn create(admin_url: &str) -> Result<Self> {
+        let url = create_test_database(admin_url).await?;
+        let name = url.rsplit('/').next().unwrap_or_default().to_owned();
+        Ok(Self {
+            admin_url: admin_url.to_owned(),
+            name,
+            pools: None,
+            url,
+        })
+    }
+
+    /// Registers the test's pools so the drop can close them first.
+    pub fn with_pools(mut self, pools: &Store) -> Self {
+        self.pools = Some(pools.share());
+        self
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let admin_url = self.admin_url.clone();
+        let name = self.name.clone();
+        let pools = self.pools.take();
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                // Close the test's pools first: `DROP DATABASE` below would
+                // otherwise wait on the test's own pooled connections. The
+                // clone shares the pools, so this drains the test's too.
+                if let Some(pools) = pools {
+                    pools.close().await;
+                }
+                let Ok(mut conn) = PgConnection::connect(&admin_url).await else {
+                    return;
+                };
+                // `WITH (FORCE)` (PG 13+) drops backends server-side; the
+                // terminate below covers older servers.
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&mut conn)
+                .await;
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'"
+                )))
+                .execute(&mut conn)
+                .await;
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name}"
+                )))
+                .execute(&mut conn)
+                .await;
+            });
+        });
+    }
+}
+
+/// A `pg_advisory_lock` key serializing test-template builds across every
+/// parallel test process. Negative to stay clear of the [`LockKey`] range.
+const TEST_TEMPLATE_LOCK: i64 = -7_301_955_077;
 
 /// How long a leftover test database survives before the next test reaps it.
 pub const TEST_DATABASE_MAX_AGE: Duration = Duration::from_secs(30 * 60);

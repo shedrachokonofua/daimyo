@@ -34,4 +34,4 @@ mod store;
 
 pub use error::{Result, StoreError};
 pub use lock::{AdvisoryLockGuard, LockKey};
-pub use store::{Store, create_test_database};
+pub use store::{Store, TestDatabase, create_test_database};

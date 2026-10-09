@@ -28,7 +28,6 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::run::{FailureReason, RunState, TriggerInfo, TriggerKind};
 use object_store::ObjectStoreExt;
 use serde_json::{Value, json};
-use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -43,6 +42,11 @@ const PROJECT: &str = "marrow";
 const AGENT: &str = "marrow";
 /// The agent whose output schema rejects the echo result.
 const STRICT_AGENT: &str = "marrow-strict";
+
+/// The lease TTL the timing-sensitive tests (adoption, deadline-expiry) run
+/// with. One named constant keeps the waits derived below honest: every wait
+/// that must outlast the lease reads this instead of guessing.
+const LEASE_TTL: Duration = Duration::from_millis(600);
 
 /// The maintenance database URL; tests create their own database inside it.
 fn base_url() -> String {
@@ -61,22 +65,6 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
-}
-
-/// Creates an empty database and returns its owner URL.
-async fn fresh_database() -> String {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
-        .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    url_for(&base, "daimyo", &name)
 }
 
 /// The database name at the end of a URL.
@@ -301,7 +289,9 @@ impl AuthzSource for BaselineAuthz {
 
 /// One test's database, engine wiring and seed data.
 struct Harness {
-    owner_url: String,
+    // Owns the test database: dropped (and the database with it) when the
+    // test ends, so acceptance loops never leak hundreds of databases.
+    _db: daimyo_store::TestDatabase,
     store: Store,
     backend: Arc<RecordingBackend>,
     keys: Arc<RecordingKeys>,
@@ -310,7 +300,7 @@ struct Harness {
 }
 
 impl Harness {
-    /// Migrates a fresh database and seeds the org, its agents and their endpoints.
+    /// Copies a migrated database and seeds the org, its agents and their endpoints.
     async fn new(concurrent_runs: Option<u32>) -> Self {
         // The engine logs why a supervision step failed; without a subscriber
         // those warnings vanish and a timeout is the only symptom.
@@ -318,14 +308,19 @@ impl Harness {
             .with_max_level(tracing::Level::DEBUG)
             .with_test_writer()
             .try_init();
-        let owner_url = fresh_database().await;
-        Store::migrate(&owner_url).await.expect("migrate");
+        // `TestDatabase` is already migrated (copied from the template); only
+        // connect and seed. The guard drops the database when the test ends.
+        let db = daimyo_store::TestDatabase::create(&base_url())
+            .await
+            .expect("create test database");
+        let owner_url = db.url.clone();
         let store = Store::connect(
             &url_for(&owner_url, "daimyo_api", &db_name(&owner_url)),
             &owner_url,
         )
         .await
         .expect("connect");
+        let db = db.with_pools(&store);
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
 
@@ -355,8 +350,8 @@ impl Harness {
         if let Some(object) = spec.as_object_mut() {
             object.remove("git");
         }
-        let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
-        daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 1)
+        let mut tx = store.engine_tx().await.expect("tx");
+        daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 1)
             .await
             .expect("org");
         for (agent, output_schema) in [
@@ -366,12 +361,12 @@ impl Harness {
                 json!({"type": "object", "required": ["result"]}),
             ),
         ] {
-            seed_agent(&mut conn, &org, &project, agent, output_schema, Vec::new()).await;
+            seed_agent(&mut tx, &org, &project, agent, output_schema, Vec::new()).await;
         }
-        conn.close().await.expect("close");
+        tx.commit().await.expect("seed");
 
         Self {
-            owner_url,
+            _db: db,
             store,
             backend: RecordingBackend::new(),
             keys: RecordingKeys::new(),
@@ -540,25 +535,25 @@ impl Harness {
         }
     }
 
-    /// Reads a run row straight from the engine pool.
+    /// Reads a run row through the engine pool.
+    ///
+    /// Through the pool, not a fresh connection per call: `terminal` polls
+    /// this every 50 ms, and a fresh TCP+auth handshake per poll chokes the
+    /// server when 27 tests poll at once.
     async fn row(&self, run: &RunId) -> RunRow {
-        let mut conn = PgConnection::connect(&self.owner_url)
-            .await
-            .expect("connect");
-        let row = runs::get(&mut conn, run).await.expect("get").expect("row");
-        conn.close().await.expect("close");
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        let row = runs::get(&mut tx, run).await.expect("get").expect("row");
+        let _ = tx.commit().await;
         row
     }
 
     /// The events of a run, oldest first.
     async fn events(&self, run: &RunId) -> Vec<daimyo_store::run_events::EventRow> {
-        let mut conn = PgConnection::connect(&self.owner_url)
-            .await
-            .expect("connect");
-        let rows = run_events::list_after(&mut conn, run, None, 100)
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        let rows = run_events::list_after(&mut tx, run, None, 100)
             .await
             .expect("events");
-        conn.close().await.expect("close");
+        let _ = tx.commit().await;
         rows
     }
 
@@ -570,40 +565,66 @@ impl Harness {
     /// row's lease columns are printed on failure: they say which replica held
     /// the run and whether adoption could see it.
     async fn terminal(&self, run: &RunId) -> RunRow {
-        for _ in 0..600 {
+        // 30 s: on a loaded host the settle steps (ledger, revocation, finish,
+        // each taking its own pool connection) take seconds, not milliseconds.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
             let row = self.row(run).await;
             if row.state.is_terminal() && self.cleaned_up(run).await {
                 return row;
             }
+            if tokio::time::Instant::now() >= deadline {
+                let row = self.row(run).await;
+                panic!(
+                    "run {run} never reached a terminal state: state={:?} lease_owner={:?} lease_expires_at={:?} deadline={:?} handle={} task={:?}",
+                    row.state,
+                    row.lease_owner,
+                    row.lease_expires_at,
+                    row.deadline,
+                    row.backend_handle.is_some(),
+                    row.a2a_task_id
+                );
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let row = self.row(run).await;
-        panic!(
-            "run {run} never reached a terminal state: state={:?} lease_owner={:?} lease_expires_at={:?} deadline={:?} handle={} task={:?}",
-            row.state,
-            row.lease_owner,
-            row.lease_expires_at,
-            row.deadline,
-            row.backend_handle.is_some(),
-            row.a2a_task_id
-        );
     }
 
     /// Whether every grant the run was issued has been revoked.
     async fn cleaned_up(&self, run: &RunId) -> bool {
-        let mut conn = match PgConnection::connect(&self.owner_url).await {
-            Ok(conn) => conn,
+        let mut tx = match self.store.engine_tx().await {
+            Ok(tx) => tx,
             Err(_) => return false,
         };
         let unrevoked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM grants_issued WHERE run_id = $1 AND revoked_at IS NULL",
         )
         .bind(run.as_str())
-        .fetch_one(&mut conn)
+        .fetch_one(&mut *tx)
         .await
         .unwrap_or(1);
-        let _ = conn.close().await;
+        let _ = tx.commit().await;
         unrevoked == 0
+    }
+
+    /// Waits until the run is in `state`, polling the row with a 30 s deadline.
+    ///
+    /// Fixed wall-clock budgets assume an unloaded host; on a loaded one the
+    /// claim loop, the launch and the stream handshake take seconds. Polling
+    /// the observable row state instead makes the wait load-independent.
+    async fn wait_for_state(&self, run: &RunId, state: RunState) -> RunRow {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let row = self.row(run).await;
+            if row.state == state {
+                return row;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "run {run} never reached {state:?}: stuck in {:?}",
+                row.state
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 
@@ -758,16 +779,14 @@ async fn completed_run_records_a_ledger_row() {
     assert_eq!(row.state, RunState::Succeeded);
 
     // The fake gateway reports $0.01 of spend for the run's model key.
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     let (usd, provisional): (rust_decimal::Decimal, bool) =
         sqlx::query_as("SELECT usd, provisional FROM ledger WHERE run_id = $1")
             .bind(created.id.as_str())
-            .fetch_one(&mut conn)
+            .fetch_one(&mut *tx)
             .await
             .expect("ledger row");
-    conn.close().await.expect("close");
+    let _ = tx.commit().await;
     assert!(!provisional, "spend was known, so the row is final");
     assert_eq!(usd.to_string(), "0.010000");
 }
@@ -787,15 +806,13 @@ async fn admission_decisions_are_audited() {
         .await
         .expect_err("quota exceeded");
 
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT action, decision FROM audit ORDER BY id")
-            .fetch_all(&mut conn)
+            .fetch_all(&mut *tx)
             .await
             .expect("audit rows");
-    conn.close().await.expect("close");
+    let _ = tx.commit().await;
     assert_eq!(
         rows,
         vec![
@@ -811,19 +828,17 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
     let harness = Harness::new(None).await;
     // The dev stack creates the `daimyo-dev` bucket; point the org at it.
     // Archive prefixes are per-run, so parallel tests never collide.
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
-    let row = daimyo_store::orgs::get(&mut conn, ORG)
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let row = daimyo_store::orgs::get(&mut tx, ORG)
         .await
         .expect("org row")
         .expect("org seeded");
     let mut spec = row.spec.clone();
     spec["storage"] = json!({"bucket": "daimyo-dev"});
-    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+    daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
         .await
         .expect("bucket set");
-    conn.close().await.expect("close");
+    tx.commit().await.expect("bucket set");
 
     let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
     let created = admission
@@ -836,8 +851,6 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
 
     let (engine, shutdown) = start_engine(harness.deps_with_archive(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
-    shutdown.cancel();
-    engine.await.expect("engine stops");
     assert_eq!(row.state, RunState::Succeeded);
 
     // `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/run.json` exists and
@@ -851,7 +864,12 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
         row.created_at.format("%m"),
         created.id
     );
+    // The archive is the last settle step, written after the revocation
+    // `terminal` waits on: keep the engine alive while polling, or a shutdown
+    // abort kills the settle before the PUT lands.
     let run_json = poll_object(&store, &format!("{prefix}/run.json")).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
     let run_json: Value = serde_json::from_slice(&run_json).expect("run.json is JSON");
     assert_eq!(
         run_json.get("run").and_then(Value::as_str),
@@ -969,13 +987,32 @@ async fn deadline_ends_the_run_in_timed_out() {
 
     let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
+    assert_eq!(row.state, RunState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+    // `finish` is the settle step after the revocation `terminal` waits on:
+    // poll it while the engine is still running, or the shutdown abort lands
+    // between revocation and finish.
+    poll_backend(&harness.backend, "finish", 1).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::TimedOut);
-    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+/// Polls until the backend recorded `want` `call`s, with a 30 s deadline.
+async fn poll_backend(backend: &Arc<RecordingBackend>, call: &str, want: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if backend.count(call) == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "backend {call} never reached {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]
@@ -994,14 +1031,12 @@ async fn the_same_idempotency_key_returns_the_same_run() {
         .expect("second");
     assert_eq!(first.id, second.id);
 
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
-        .fetch_one(&mut conn)
+        .fetch_one(&mut *tx)
         .await
         .expect("count");
-    conn.close().await.expect("close");
+    let _ = tx.commit().await;
     assert_eq!(count, 1, "a repeated key creates no second row");
 }
 
@@ -1028,19 +1063,17 @@ async fn quota_rejection_records_a_rejected_run() {
 
     let row = harness.row(&first.id).await;
     assert_eq!(row.state, RunState::Admitted);
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE state = 'rejected'")
-        .fetch_one(&mut conn)
+        .fetch_one(&mut *tx)
         .await
         .expect("count");
     let reason: String =
         sqlx::query_scalar("SELECT failure_reason FROM runs WHERE state = 'rejected'")
-            .fetch_one(&mut conn)
+            .fetch_one(&mut *tx)
             .await
             .expect("reason");
-    conn.close().await.expect("close");
+    let _ = tx.commit().await;
     assert_eq!(rejected, 1);
     assert_eq!(reason, "limits");
 }
@@ -1049,11 +1082,9 @@ async fn quota_rejection_records_a_rejected_run() {
 async fn project_quota_rejection_names_the_project_scope() {
     let harness = Harness::new(Some(10)).await;
     // The org allows 10, but the project allows only 1.
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     daimyo_store::projects::upsert(
-        &mut conn,
+        &mut tx,
         ORG,
         PROJECT,
         &json!({"quotas": {"concurrentRuns": 1}}),
@@ -1061,7 +1092,7 @@ async fn project_quota_rejection_names_the_project_scope() {
     )
     .await
     .expect("project quota");
-    conn.close().await.expect("close");
+    tx.commit().await.expect("project quota");
 
     let admission = harness.admission(Duration::from_secs(30));
     let principal = harness.principal();
@@ -1084,19 +1115,17 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
     let harness = Harness::new(Some(10)).await;
     // The seeded revision projects $5 of model spend; the org budget is $4.
     // Rewrite the org spec with a $4 monthly budget.
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
-    let row = daimyo_store::orgs::get(&mut conn, ORG)
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let row = daimyo_store::orgs::get(&mut tx, ORG)
         .await
         .expect("org row")
         .expect("org seeded");
     let mut spec = row.spec.clone();
     spec["budget"] = json!({"monthlyUsd": 4.0});
-    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+    daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
         .await
         .expect("budget set");
-    conn.close().await.expect("close");
+    tx.commit().await.expect("budget set");
 
     let admission = harness.admission(Duration::from_secs(30));
     let problem = admission
@@ -1111,19 +1140,17 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
     assert_eq!(extra(&problem, "scope"), json!("org"));
     assert!(extra(&problem, "remainingUsd").is_number());
 
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE state = 'rejected'")
-        .fetch_one(&mut conn)
+        .fetch_one(&mut *tx)
         .await
         .expect("count");
     let reason: String =
         sqlx::query_scalar("SELECT failure_reason FROM runs WHERE state = 'rejected'")
-            .fetch_one(&mut conn)
+            .fetch_one(&mut *tx)
             .await
             .expect("reason");
-    conn.close().await.expect("close");
+    let _ = tx.commit().await;
     assert_eq!(rejected, 1);
     assert_eq!(reason, "budget");
 }
@@ -1149,14 +1176,12 @@ async fn policy_denial_creates_no_row() {
             .is_some_and(|ids| !ids.is_empty())
     );
 
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
-        .fetch_one(&mut conn)
+        .fetch_one(&mut *tx)
         .await
         .expect("count");
-    conn.close().await.expect("close");
+    let _ = tx.commit().await;
     assert_eq!(count, 0, "a denied request creates no run row");
 }
 
@@ -1166,11 +1191,9 @@ async fn policy_denial_creates_no_row() {
 async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
     let harness = Harness::new(None).await;
     // The caller's revision allows calling `marrow.say`.
-    let mut conn = PgConnection::connect(&harness.owner_url)
-        .await
-        .expect("connect");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
     seed_agent(
-        &mut conn,
+        &mut tx,
         &harness.org,
         &harness.project,
         "caller",
@@ -1178,7 +1201,7 @@ async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
         vec!["marrow.say".to_owned()],
     )
     .await;
-    conn.close().await.expect("close");
+    tx.commit().await.expect("seed caller");
 
     // An org permit for the invoke: the baseline forbids only calls outside
     // the revision's `calls`, so the allowed call is admitted.
@@ -1290,9 +1313,14 @@ async fn terminal_run_deletes_its_sandboxes() {
 
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
+    assert_eq!(row.state, RunState::Succeeded);
+    // Settlement runs after the terminal transition (and after the
+    // revocation `terminal` waits on): poll the effect while the engine is
+    // still running. Shutting down first aborts the supervisor mid-settle and
+    // the cleanup never happens — that is the flake this waits out.
+    poll_cleaned(&cleaner, &created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
-    assert_eq!(row.state, RunState::Succeeded);
     assert_eq!(
         cleaner.cleaned(),
         vec![created.id.clone()],
@@ -1395,20 +1423,11 @@ async fn invalid_input_is_rejected_with_schema_errors() {
 #[tokio::test]
 async fn an_unready_revision_is_a_revision_not_ready_problem() {
     let harness = Harness::new(None).await;
-    let mut conn = PgConnection::connect(&harness.owner_url)
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-1", false, &json!([]))
         .await
-        .expect("connect");
-    daimyo_store::revisions::set_ready(
-        conn_as_mut(&mut conn),
-        ORG,
-        AGENT,
-        "r-1",
-        false,
-        &json!([]),
-    )
-    .await
-    .expect("unready");
-    conn.close().await.expect("close");
+        .expect("unready");
+    tx.commit().await.expect("unready");
     let problem = harness
         .admission(Duration::from_secs(30))
         .create_run(
@@ -1424,7 +1443,7 @@ async fn an_unready_revision_is_a_revision_not_ready_problem() {
 #[tokio::test]
 async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
     let harness = Harness::new(None).await;
-    let deps = harness.deps(Duration::from_millis(600));
+    let deps = harness.deps(LEASE_TTL);
     let admission = Admission::new(deps.clone());
     let created = admission
         .create_run(
@@ -1436,20 +1455,16 @@ async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
 
     let (first, first_shutdown) = start_engine(deps.clone());
     // Wait until the run is streaming, then kill the replica without a shutdown.
-    for _ in 0..200 {
-        if harness.row(&created.id).await.state == RunState::Running {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(harness.row(&created.id).await.state, RunState::Running);
+    // Polls the observable row state (30 s): a fixed 200×25 ms budget assumes
+    // an unloaded host and exhausts under load before `running` lands.
+    harness.wait_for_state(&created.id, RunState::Running).await;
     first.abort();
     let _ = first_shutdown;
 
     // The lease expires; a second replica adopts the run and finishes it. It
     // has its own replica id: a crashed replica's lease and lock belong to a
     // different owner than the adopter's.
-    let (second, second_shutdown) = start_engine(harness.deps(Duration::from_millis(600)));
+    let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
     let row = harness.terminal(&created.id).await;
     second_shutdown.cancel();
     second.await.expect("engine stops");
@@ -1473,7 +1488,7 @@ async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
 #[tokio::test]
 async fn a_vanished_backend_instance_ends_the_run_in_lost() {
     let harness = Harness::new(None).await;
-    let deps = harness.deps(Duration::from_millis(600));
+    let deps = harness.deps(LEASE_TTL);
     let admission = Admission::new(deps.clone());
     let created = admission
         .create_run(
@@ -1484,18 +1499,12 @@ async fn a_vanished_backend_instance_ends_the_run_in_lost() {
         .expect("admitted");
 
     let (first, first_shutdown) = start_engine(deps.clone());
-    for _ in 0..200 {
-        if harness.row(&created.id).await.state == RunState::Running {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(harness.row(&created.id).await.state, RunState::Running);
+    harness.wait_for_state(&created.id, RunState::Running).await;
     first.abort();
     let _ = first_shutdown;
     harness.backend.vanish();
 
-    let (second, second_shutdown) = start_engine(harness.deps(Duration::from_millis(600)));
+    let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
     let row = harness.terminal(&created.id).await;
     second_shutdown.cancel();
     second.await.expect("engine stops");
@@ -1509,17 +1518,21 @@ async fn a_vanished_backend_instance_ends_the_run_in_lost() {
 #[tokio::test]
 async fn an_admitted_run_past_its_deadline_is_not_stranded() {
     let harness = Harness::new(None).await;
-    let admission = harness.admission(Duration::from_millis(600));
+    let admission = harness.admission(LEASE_TTL);
     let mut request = harness.request(AGENT, json!({"sleepMs": 5_000}));
     request.deadline = Some(Duration::from_millis(300));
     let created = admission
         .create_run(&harness.principal(), &request)
         .await
         .expect("admitted");
-    // No engine runs, so nobody claims it and its deadline passes.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // No engine runs, so nobody claims it and its deadline passes. The wait
+    // is derived from the run's own deadline plus the lease: the adoption arm
+    // that ends it only sees the run once the deadline has passed, and the
+    // claim arm must have had a chance to see it first.
+    let wait = Duration::from_millis(300) + LEASE_TTL + Duration::from_secs(1);
+    tokio::time::sleep(wait).await;
 
-    let (engine, shutdown) = start_engine(harness.deps(Duration::from_millis(600)));
+    let (engine, shutdown) = start_engine(harness.deps(LEASE_TTL));
     let row = harness.terminal(&created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
@@ -1546,12 +1559,7 @@ async fn cancelling_a_running_run_ends_in_canceled() {
         .expect("admitted");
 
     let (engine, shutdown) = start_engine(deps.clone());
-    for _ in 0..200 {
-        if harness.row(&created.id).await.state == RunState::Running {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    harness.wait_for_state(&created.id, RunState::Running).await;
     let canceled = admission
         .cancel(&harness.principal(), &created.id, None)
         .await
@@ -1559,11 +1567,14 @@ async fn cancelling_a_running_run_ends_in_canceled() {
     assert_eq!(canceled.state, RunState::Running);
 
     let row = harness.terminal(&created.id).await;
+    assert_eq!(row.state, RunState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    // Same settle race as the deadline test: `finish` lands after the
+    // revocation `terminal` waits on, so poll it before shutting down.
+    poll_backend(&harness.backend, "finish", 1).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Canceled);
-    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
@@ -1757,11 +1768,6 @@ impl Backend for FailingBackend {
     }
 }
 
-/// Borrows a connection as the mutable reference the store functions take.
-fn conn_as_mut(conn: &mut PgConnection) -> &mut PgConnection {
-    conn
-}
-
 /// Records the run ids the engine reports as terminal.
 struct RecordingHook {
     calls: Mutex<Vec<String>>,
@@ -1818,15 +1824,48 @@ async fn terminal_runs_of_workflow_steps_call_the_workflow_hook() {
 
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
+    assert_eq!(row.state, RunState::Succeeded);
+    // The hook fires after `finish_terminal` returns, i.e. after everything
+    // `terminal` waits on: poll it while the engine is still running, or a
+    // shutdown abort lands between the state commit and the hook call.
+    poll_hook(&hook, &created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Succeeded);
     assert_eq!(
         hook.calls(),
         vec![created.id.to_string()],
         "the workflow step's run wakes its workflow once"
     );
+}
+/// Polls until `cleaner` recorded `run`, with a 30 s deadline.
+async fn poll_cleaned(cleaner: &Arc<RecordingCleaner>, run: &RunId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if cleaner.cleaned() == vec![run.clone()] {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sandbox cleanup for run {run} never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Polls until `hook` recorded `run`, with a 30 s deadline.
+async fn poll_hook(hook: &Arc<RecordingHook>, run: &RunId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if hook.calls() == vec![run.to_string()] {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "workflow hook for run {run} never fired"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[tokio::test]

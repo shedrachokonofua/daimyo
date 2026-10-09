@@ -22,8 +22,6 @@ use daimyo_workflow::{
     WorkflowDeps,
 };
 use serde_json::{Value, json};
-use sqlx::Connection;
-use sqlx::postgres::PgConnection;
 use tokio::time::timeout;
 
 /// The admin URL of the dev PostgreSQL.
@@ -48,26 +46,6 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
     let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
-}
-
-/// Migrates a fresh database and returns a store over it.
-async fn fresh_store() -> Store {
-    let base = database_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
-        .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let owner = url_for(&base, "daimyo", &name);
-    Store::migrate(&owner).await.expect("migrate");
-    Store::connect(&url_for(&base, "daimyo_api", &name), &owner)
-        .await
-        .expect("connect pools")
 }
 
 /// An org name unique to this test, so its streams never collide.
@@ -238,6 +216,7 @@ impl daimyo_workflow::AuthzSource for BaselineAuthz {
 
 /// A trigger world: a store, a launcher, an authz source, a NATS router and org.
 struct World {
+    _db: daimyo_store::TestDatabase,
     store: Store,
     launcher: Arc<FakeLauncher>,
     deps: Arc<WorkflowDeps>,
@@ -249,7 +228,14 @@ struct World {
 
 impl World {
     async fn new(scripts: &[(&str, Value)]) -> Self {
-        let store = fresh_store().await;
+        let db = daimyo_store::TestDatabase::create(&database_url())
+            .await
+            .expect("create test database");
+        let name = db.url.rsplit('/').next().unwrap_or("daimyo").to_owned();
+        let store = Store::connect(&url_for(&database_url(), "daimyo_api", &name), &db.url)
+            .await
+            .expect("connect pools");
+        let db = db.with_pools(&store);
         let nats = router().await;
         let org = unique_org();
         let launcher = FakeLauncher::new(scripts);
@@ -261,6 +247,7 @@ impl World {
         let js = nats.for_org(&org);
         ensure_streams(js, &org).await.expect("streams");
         Self {
+            _db: db,
             store,
             launcher,
             deps,

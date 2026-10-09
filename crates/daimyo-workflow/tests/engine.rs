@@ -23,8 +23,6 @@ use daimyo_workflow::{
     WorkflowAdmission, WorkflowDeps, WorkflowEngine,
 };
 use serde_json::{Value, json};
-use sqlx::Connection;
-use sqlx::postgres::PgConnection;
 
 const ORG: &str = "seven30";
 const PROJECT: &str = "siege";
@@ -46,23 +44,26 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-async fn fresh_store() -> Store {
-    let base = base_url();
-    let name = format!(
-        "daimyo_test_{}",
-        ulid::Ulid::generate().to_string().to_lowercase()
-    );
-    let mut conn = PgConnection::connect(&base).await.expect("connect");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut conn)
+/// One test's store: the guard drops the database when the test ends, so
+/// acceptance loops never leak hundreds of databases.
+struct TestStore {
+    _db: daimyo_store::TestDatabase,
+    store: Store,
+}
+
+async fn fresh_store() -> TestStore {
+    // Copied from the migrated template (`TestDatabase::create`), not
+    // created+migrated from scratch: full migration costs 2+ s under load and
+    // storms the server when every test sets up at once.
+    let db = daimyo_store::TestDatabase::create(&base_url())
         .await
-        .expect("create database");
-    conn.close().await.expect("close");
-    let owner = url_for(&base, "daimyo", &name);
-    Store::migrate(&owner).await.expect("migrate");
-    Store::connect(&url_for(&base, "daimyo_api", &name), &owner)
+        .expect("create test database");
+    let name = db.url.rsplit('/').next().unwrap_or("daimyo").to_owned();
+    let store = Store::connect(&url_for(&base_url(), "daimyo_api", &name), &db.url)
         .await
-        .expect("connect pools")
+        .expect("connect pools");
+    let db = db.with_pools(&store);
+    TestStore { _db: db, store }
 }
 
 /// An in-memory launcher. `start_run` is idempotent on the key and, unless
@@ -237,6 +238,7 @@ fn user() -> Principal {
 }
 
 struct World {
+    _db: daimyo_store::TestDatabase,
     store: Store,
     launcher: Arc<FakeLauncher>,
     deps: Arc<WorkflowDeps>,
@@ -244,7 +246,8 @@ struct World {
 
 impl World {
     async fn new(scripts: &[(&str, Value)]) -> Self {
-        let store = fresh_store().await;
+        let fresh = fresh_store().await;
+        let store = fresh.store;
         let launcher = FakeLauncher::new(scripts);
         let deps = Arc::new(WorkflowDeps {
             store: store.share(),
@@ -252,6 +255,7 @@ impl World {
             replica_id: "test".to_owned(),
         });
         Self {
+            _db: fresh._db,
             store,
             launcher,
             deps,
@@ -648,46 +652,52 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
         .expect_err("stranger");
     assert_eq!(denied.kind, ProblemKind::PolicyDenied);
 
-    let invalid = world
-        .tasks()
-        .resolve(
-            &user(),
-            &task_id,
-            Resolution {
-                decision: "accept".to_owned(),
-                values: json!({}),
-            },
-        )
-        .await
-        .expect_err("schema");
+    // Each failed resolve drops its transaction without committing; under load
+    // the executor delay before the server processes the ROLLBACK lets the
+    // next resolve's `claim_open ... FOR UPDATE SKIP LOCKED` skip the
+    // still-locked row and report transient `Conflict` ("being resolved")
+    // instead of reaching validation. Retry those: the validation verdict is
+    // the steady state, the Conflict is not.
+    let invalid = resolve_settled(
+        &world,
+        &user(),
+        &task_id,
+        Resolution {
+            decision: "accept".to_owned(),
+            values: json!({}),
+        },
+    )
+    .await
+    .expect_err("schema");
     assert_eq!(invalid.kind, ProblemKind::InvalidInput);
 
-    let bad_decision = world
-        .tasks()
-        .resolve(
-            &user(),
-            &task_id,
-            Resolution {
-                decision: "defer".to_owned(),
-                values: json!({"notes": "later"}),
-            },
-        )
-        .await
-        .expect_err("decision");
+    let bad_decision = resolve_settled(
+        &world,
+        &user(),
+        &task_id,
+        Resolution {
+            decision: "defer".to_owned(),
+            values: json!({"notes": "later"}),
+        },
+    )
+    .await
+    .expect_err("decision");
     assert_eq!(bad_decision.kind, ProblemKind::InvalidInput);
 
-    let resolved = world
-        .tasks()
-        .resolve(
-            &user(),
-            &task_id,
-            Resolution {
-                decision: "accept".to_owned(),
-                values: json!({"notes": "real"}),
-            },
-        )
-        .await
-        .expect("resolve");
+    // The final resolve takes the same transient-`Conflict` retry as the
+    // validation probes above: the "being resolved" window belongs to the
+    // previous attempt's ROLLBACK, not to this call.
+    let resolved = resolve_settled(
+        &world,
+        &user(),
+        &task_id,
+        Resolution {
+            decision: "accept".to_owned(),
+            values: json!({"notes": "real"}),
+        },
+    )
+    .await
+    .expect("resolve");
     assert_eq!(resolved.state, "resolved");
     assert_eq!(resolved.decision.as_deref(), Some("accept"));
     let state = world.drain(&id, 4).await;
@@ -725,6 +735,36 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     tx.commit().await.expect("commit");
     let state = world.drain(&id, 4).await;
     assert_eq!(state, WorkflowRunState::Failed);
+}
+
+/// Resolves `task_id`, retrying the transient `Conflict` a contended
+/// `claim_open` (`FOR UPDATE SKIP LOCKED`) reports while a previous attempt's
+/// ROLLBACK is still in flight. Deterministic verdicts (deny, invalid input,
+/// success) return at once; only the lock-skipped transient is retried.
+async fn resolve_settled(
+    world: &World,
+    principal: &Principal,
+    task_id: &str,
+    resolution: Resolution,
+) -> Result<daimyo_workflow::HumanTaskView, Problem> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match world
+            .tasks()
+            .resolve(principal, task_id, resolution.clone())
+            .await
+        {
+            Err(problem) if problem.kind == ProblemKind::Conflict => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "resolve kept reporting Conflict: {}",
+                    problem.detail.unwrap_or_default()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            settled => return settled,
+        }
+    }
 }
 
 #[tokio::test]
