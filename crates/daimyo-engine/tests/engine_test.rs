@@ -698,7 +698,9 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
 /// waits on) commits.
 async fn poll_object(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> bytes::Bytes {
     let path = object_store::path::Path::from(key);
-    for _ in 0..100 {
+    // Settlement writes the archive after the terminal transition commits;
+    // under parallel CI load S3 can take a while, so poll for 60 s.
+    for _ in 0..600 {
         match store.get(&path).await {
             Ok(object) => return object.bytes().await.expect("bytes"),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
