@@ -129,7 +129,7 @@ impl RunArchive {
         body: impl futures::Stream<Item = std::io::Result<Bytes>> + Send,
     ) -> Result<u64> {
         validate_name(name)?;
-        let store = self.stores.for_bucket(bucket)?;
+        let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
         write_capped(&store, &format!("datasets/{name}"), body, MAX_DATASET_BYTES).await
     }
 
