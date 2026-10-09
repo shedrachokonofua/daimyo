@@ -35,6 +35,21 @@
 **Owns:** tunnel WebSocket + port-forward (Y3), port URL proxy (Y4), `daimyoctl machine ssh|scp|tunnel|expose`, `machine prompt` (task whose backend is the machine: exec the harness runner inside the running machine via the sidecar, events streamed), MCP `machine_*` tools.
 **Tests:** tunnel byte round-trip over a fake port-forward; Host parsing and authz; `machine prompt` emits events through the existing task pipeline.
 
+## Task E — Tool permission policies and approvals (§9.4)
+
+**Owns:** `daimyo-types` (policy types on `mcp` grants and `harness.tools`), sidecar policy engine (CEL `when` via a small embedded evaluator or a decision call to the API) + MCP `tools/call` hold, sidecar decision endpoint for harness permission hooks, harness runner wiring (Claude Code `--permission-prompt-tool` as a local MCP tool served by the sidecar, Codex approval policy, omp permissions), approvals generalization (workflow human tasks and tool approvals share the `approvals` table, routes, MCP tools, CLI), `daimyo.approval.v1` events, audit.
+**Tests:** allow/deny/ask/auto per tool and glob; `ask` holds the call until resolved (once/session/deny) and denies at timeout; harness bash call gated through the hook; deny hides the tool from `tools/list`; audit rows per decision.
+
+## Task F — `s3` grant, files, mounts (§11c.1–2)
+
+**Owns:** `IssuedGrant::S3` + broker mint, sidecar S3 endpoint (15007; SigV4 verify-free proxy that parses bucket/key from path-style and virtual-host requests, enforces prefixes with `self`/`owner` placeholders, re-signs with `aws-sigv4`, streams; handles ListObjectsV2 prefix checks, multipart upload, presign-free), launcher env (`AWS_ENDPOINT_URL`, dummy keys), files API + `files` table + lifecycle sweeper, mounts (`files: [{key|prefix, path}]` through the restore init container), MCP `files_*`, `session_send`/`task_create` `files`, Cedar `file::*`, `daimyoctl files`.
+**Tests:** `aws s3 cp`/`ls`/multipart through the sidecar inside a test container (or the Rust `aws-sdk-s3` client in-process) against dev S3; prefix escape → AccessDenied; placeholder resolution; mount copies files before the agent starts; presigned upload/download round trip.
+
+## Task G — Memory stores (§11c.3)
+
+**Owns:** migration (`memory_stores`, `memory_versions`, `memory_chunks` with pgvector), store modules, `Agent.spec.memory`, mount + periodic diff sync in the sidecar (write-back on turn end and every 60 s while hot), system-prompt note for harness agents, `DAIMYO_MEMORY` env, REST/CLI/MCP `memory_*`, indexer loop (chunk, embed through LiteLLM embedding alias, FTS), `memory_search` built-in MCP tool in the sidecar (hybrid BM25 + vector with RRF), built-in `dreamer` harness agent + `memory dream` command producing a candidate version set gated by an approval.
+**Tests:** write in one session, read in the next; perUser isolation; every write versioned + restore; search ranks the right note above distractors (fixture corpus); dream on fixture transcripts produces a candidate and applies only after approval; read-only store refuses writes.
+
 ## Gate (aether)
 
-`scripts/e2e-aether.sh --m7`: the §21 M7 acceptance list, plus a `researcher` CR applied with `kubectl` answering in a session over MCP, and an outcome run iterating to pass.
+`scripts/e2e-aether.sh --m7`: the full §21 M7 acceptance list (machines, MCP grant + Deskplane, tool approval from the phone, harness `researcher` via `kubectl apply`, file attachment + `aws s3 cp`, memory note found by `memory_search` in a later session, approved dream, outcome iteration).
