@@ -1,0 +1,1207 @@
+//! MCP over Streamable HTTP at `/mcp`, bearer-authenticated like REST (F2).
+//!
+//! Tools are exactly the §14.3 list minus the `session_*` tools (M6 owns
+//! sessions): `agents_list`, `agent_get`, `run_create`, `run_get`,
+//! `run_cancel`, `run_events_tail`, `workflow_start`, `workflow_run_get`,
+//! `humantasks_list`, `humantask_resolve`, `sandbox_create`, `sandbox_exec`,
+//! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
+//!
+//! Authentication rides the HTTP layer: the axum route checks the bearer
+//! token exactly like the REST middleware and builds one [`DaimyoMcp`]
+//! service clone per request carrying the [`Principal`]. Tools run against
+//! that clone, so no tool ever sees a token.
+//!
+//! The workflow and human-task tools call through the same traits the REST
+//! layer would use when the admission APIs are wired into [`ApiState`]. Until
+//! M4 lands the workflow routes, the state carries no workflow admission and
+//! those four tools answer `unavailable` with a problem-shaped payload.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RunId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use futures::StreamExt;
+use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
+use rmcp::handler::server::tool::{ToolCallContext, parse_json_object};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Tool};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::{RoleServer, ServerHandler};
+use serde_json::{Value, json};
+
+use crate::state::ApiState;
+
+/// Tools the MCP server exposes (§14.3 minus the `session_*` tools).
+pub const TOOL_NAMES: &[&str] = &[
+    "agents_list",
+    "agent_get",
+    "run_create",
+    "run_get",
+    "run_cancel",
+    "run_events_tail",
+    "workflow_start",
+    "workflow_run_get",
+    "humantasks_list",
+    "humantask_resolve",
+    "sandbox_create",
+    "sandbox_exec",
+    "sandbox_read_file",
+    "sandbox_write_file",
+    "sandbox_delete",
+];
+
+/// Longest `run_events_tail` long-polls when no new event arrives (§14.3).
+const MAX_WAIT_SECONDS: u64 = 30;
+/// Page size of one `run_events_tail` answer.
+const TAIL_LIMIT: i64 = 200;
+
+/// `POST /mcp` — the Streamable HTTP endpoint (F2).
+///
+/// The bearer token is verified exactly like REST before the request reaches
+/// rmcp: missing or invalid tokens get 401 with `WWW-Authenticate: Bearer
+/// resource_metadata=…` pointing at the RFC 9728 document, so OAuth-capable
+/// clients (Open WebUI) discover the org issuers.
+pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Response {
+    let Some(principal) = authenticate_header(&state, &headers).await else {
+        return unauthorized(&state);
+    };
+    let service = DaimyoMcp::with_principal(state.clone(), principal);
+    let session_manager = Arc::new(LocalSessionManager::default());
+    let mut http_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        move || Ok(service.clone()),
+        session_manager,
+        Default::default(),
+    );
+    let request = match http_request(&headers, body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match service_call(&mut http_service, request).await {
+        Ok(response) => axum_response(response).await,
+        Err(response) => response,
+    }
+}
+
+/// Calls the rmcp tower service (isolated for its error type).
+async fn service_call(
+    service: &mut rmcp::transport::streamable_http_server::StreamableHttpService<
+        DaimyoMcp,
+        LocalSessionManager,
+    >,
+    request: http::Request<axum::body::Body>,
+) -> Result<
+    http::Response<http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>>,
+    Response,
+> {
+    use tower_service::Service as _;
+    service.call(request).await.map_err(|_| {
+        crate::problem_response(
+            Problem::new(ProblemKind::Unavailable).with_detail("the MCP service failed"),
+        )
+    })
+}
+
+/// Rebuilds an http request from the axum parts for the rmcp tower service.
+fn http_request(
+    headers: &HeaderMap,
+    body: String,
+) -> Result<http::Request<axum::body::Body>, Response> {
+    let mut builder = http::Request::builder().method("POST").uri("/mcp");
+    for (name, value) in headers.iter() {
+        if let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes()) {
+            builder = builder.header(name.as_str(), value);
+        }
+    }
+    builder.body(axum::body::Body::from(body)).map_err(|_| {
+        crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput).with_detail("the MCP request is malformed"),
+        )
+    })
+}
+
+/// Converts the rmcp boxed response into an axum response.
+async fn axum_response(
+    response: http::Response<
+        http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>,
+    >,
+) -> Response {
+    use http_body_util::BodyExt;
+    let (parts, body) = response.into_parts();
+    let bytes = body
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .unwrap_or_default();
+    let mut response = Response::builder().status(parts.status);
+    for (name, value) in parts.headers.iter() {
+        response = response.header(name.as_str(), value.as_bytes());
+    }
+    response
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| {
+            crate::problem_response(
+                Problem::new(ProblemKind::Unavailable).with_detail("the MCP response failed"),
+            )
+        })
+}
+
+/// Verifies the bearer token exactly like the REST middleware.
+///
+/// The org comes from the `X-Daimyo-Org` header the client sets (MCP has no
+/// org in its path), falling back to the run-token `iss` like REST. Returns
+/// the authenticated principal, or `None` when the request is unauthenticated.
+async fn authenticate_header(state: &ApiState, headers: &HeaderMap) -> Option<Principal> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?
+        .to_owned();
+    let org = headers
+        .get("x-daimyo-org")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| OrgName::new(value.trim()).ok())
+        .or_else(|| run_token_org(state, &token))?;
+    let issuers = state.issuers(&org).await.ok()?;
+    state
+        .authenticator()
+        .authenticate(&org, &issuers, &token)
+        .await
+        .ok()
+}
+
+/// The org a Daimyo run token was issued for, from its unverified `iss`.
+fn run_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    let issuer = claims.get("iss").and_then(Value::as_str)?;
+    let base = format!(
+        "{}/orgs/",
+        state.public_base_url.as_str().trim_end_matches('/')
+    );
+    OrgName::new(issuer.strip_prefix(&base)?).ok()
+}
+
+/// 401 with the RFC 9728 resource-metadata challenge (§14.3, F2).
+fn unauthorized(state: &ApiState) -> Response {
+    let metadata = format!(
+        "{}/.well-known/oauth-protected-resource",
+        state.public_base_url.as_str().trim_end_matches('/')
+    );
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (
+                header::WWW_AUTHENTICATE,
+                format!("Bearer resource_metadata=\"{metadata}\""),
+            ),
+            (
+                header::CONTENT_TYPE,
+                "application/problem+json".to_owned(),
+            ),
+        ],
+        serde_json::to_string(
+            &Problem::new(ProblemKind::Unauthenticated).with_detail(
+                "the request carries no valid bearer token; see resource_metadata for the issuers",
+            ).to_json(),
+        )
+        .unwrap_or_else(|_| "{}".to_owned()),
+    )
+        .into_response()
+}
+
+/// `GET /.well-known/oauth-protected-resource` (RFC 9728).
+///
+/// `resource` is the API base; `authorization_servers` are the distinct org
+/// issuer URLs, so OAuth clients learn where to get a token.
+pub async fn protected_resource(State(state): State<Arc<ApiState>>) -> Response {
+    let base = state
+        .public_base_url
+        .as_str()
+        .trim_end_matches('/')
+        .to_owned();
+    let mut tx = match state.store().engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()),
+            );
+        }
+    };
+    let orgs = daimyo_store::orgs::list(&mut tx).await.unwrap_or_default();
+    drop(tx);
+    let mut servers = BTreeMap::new();
+    for row in orgs {
+        if let Ok(spec) = serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec) {
+            for issuer in spec.issuers {
+                servers.insert(
+                    issuer.issuer.to_string(),
+                    Value::String(issuer.issuer.to_string()),
+                );
+            }
+        }
+    }
+    axum::Json(json!({
+        "resource": base,
+        "authorization_servers": servers.into_keys().collect::<Vec<_>>(),
+        "bearer_methods_supported": ["header"],
+    }))
+    .into_response()
+}
+
+/// The MCP server: one clone per request, carrying its principal.
+#[derive(Clone)]
+pub struct DaimyoMcp {
+    /// Shared API state (admission, store, sandbox, issuers).
+    state: Arc<ApiState>,
+    /// The bearer-authenticated caller every tool authorizes as.
+    principal: Principal,
+    /// The tool router, built once per clone.
+    router: ToolRouter<Self>,
+}
+
+/// A tool handler: parsed JSON arguments in, JSON value out.
+type Handler = Arc<
+    dyn for<'a> Fn(
+            &'a mut ToolCallContext<'a, DaimyoMcp>,
+        ) -> futures::future::BoxFuture<'a, Result<Value, Problem>>
+        + Send
+        + Sync,
+>;
+
+impl DaimyoMcp {
+    /// A server answering as `principal`.
+    pub fn with_principal(state: Arc<ApiState>, principal: Principal) -> Self {
+        let router = Self::router();
+        Self {
+            state,
+            principal,
+            router,
+        }
+    }
+
+    /// The tool definitions, in [`TOOL_NAMES`] order.
+    pub fn tool_defs() -> Vec<Tool> {
+        TOOL_NAMES
+            .iter()
+            .map(|name| {
+                let (description, schema) = tool_shape(name);
+                let schema: rmcp::model::JsonObject =
+                    serde_json::from_value(schema).unwrap_or_default();
+                Tool::new(name.to_string(), description, std::sync::Arc::new(schema))
+            })
+            .collect()
+    }
+
+    /// The tool router: exactly the §14.3 tools minus `session_*`.
+    fn router() -> ToolRouter<Self> {
+        let mut router = ToolRouter::new();
+        for name in TOOL_NAMES {
+            let handler = handler_for(name);
+            let (description, schema) = tool_shape(name);
+            let schema: rmcp::model::JsonObject =
+                serde_json::from_value(schema).unwrap_or_default();
+            let route = ToolRoute::new_dyn(
+                Tool::new(name.to_string(), description, std::sync::Arc::new(schema)),
+                move |ctx: ToolCallContext<'_, DaimyoMcp>| {
+                    let handler = handler.clone();
+                    Box::pin(async move {
+                        let mut ctx = ctx;
+                        match handler(&mut ctx).await {
+                            Ok(value) => Ok(CallToolResponse::Complete(
+                                CallToolResult::structured(value),
+                            )),
+                            Err(problem) => {
+                                Ok(CallToolResponse::Complete(problem_result(&problem)))
+                            }
+                        }
+                    })
+                },
+            );
+            router.add_route(route);
+        }
+        router
+    }
+}
+
+impl ServerHandler for DaimyoMcp {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+        .with_instructions("Daimyo agent control plane: start runs, tail events, manage sandboxes.")
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<rmcp::model::ListToolsResult, ErrorData>>
+    + rmcp::service::MaybeSendFuture
+    + '_ {
+        std::future::ready(Ok(rmcp::model::ListToolsResult {
+            tools: self.router.list_all(),
+            ..Default::default()
+        }))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let ctx = ToolCallContext::new(self, request, context);
+        match self.router.call(ctx).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND {
+                    return Err(ErrorData::invalid_params(
+                        format!("unknown tool: {}", error.message),
+                        None,
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Parses tool arguments from the context, or a caller-visible problem.
+fn parse_args<T: serde::de::DeserializeOwned>(
+    ctx: &mut ToolCallContext<'_, DaimyoMcp>,
+) -> Result<T, Problem> {
+    parse_json_object(ctx.arguments.take().unwrap_or_default()).map_err(|err| {
+        Problem::new(ProblemKind::InvalidInput)
+            .with_detail(format!("the tool arguments do not match the schema: {err}"))
+    })
+}
+
+/// Dispatches a tool name to its handler.
+fn handler_for(name: &str) -> Handler {
+    match name {
+        "agents_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agents_list(ctx)) as _)
+        }
+        "agent_get" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_get(ctx)) as _)
+        }
+        "run_create" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_create(ctx)) as _)
+        }
+        "run_get" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_get(ctx)) as _)
+        }
+        "run_cancel" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_cancel(ctx)) as _)
+        }
+        "run_events_tail" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_events_tail(ctx)) as _)
+        }
+        "workflow_start" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
+        }
+        "workflow_run_get" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(workflow_run_get(ctx)) as _
+        }),
+        "humantasks_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(humantasks_list(ctx)) as _)
+        }
+        "humantask_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(humantask_resolve(ctx)) as _
+        }),
+        "sandbox_create" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_create(ctx)) as _)
+        }
+        "sandbox_exec" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_exec(ctx)) as _)
+        }
+        "sandbox_read_file" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(sandbox_read_file(ctx)) as _
+        }),
+        "sandbox_write_file" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(sandbox_write_file(ctx)) as _
+        }),
+        "sandbox_delete" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_delete(ctx)) as _)
+        }
+        other => {
+            let name = other.to_owned();
+            Arc::new(move |_ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+                let name = name.clone();
+                Box::pin(async move {
+                    Err::<Value, Problem>(
+                        Problem::new(ProblemKind::NotFound)
+                            .with_detail(format!("unknown tool {name:?}")),
+                    )
+                }) as futures::future::BoxFuture<'_, Result<Value, Problem>>
+            })
+        }
+    }
+}
+
+/// The description and JSON input schema of a tool.
+fn tool_shape(name: &str) -> (&'static str, Value) {
+    match name {
+        "agents_list" => (
+            "Lists the agents of an org the caller may read.",
+            json!({
+                "type": "object",
+                "properties": { "org": { "type": "string" } },
+                "required": ["org"],
+            }),
+        ),
+        "agent_get" => (
+            "Reads one agent with its revisions and endpoints.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "agent": { "type": "string" },
+                },
+                "required": ["org", "project", "agent"],
+            }),
+        ),
+        "run_create" => (
+            "Creates a run of an operation; a repeated idempotency key returns the existing run.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "operation": { "type": "string" },
+                    "input": {},
+                    "endpoint": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "project", "agent", "operation", "input"],
+            }),
+        ),
+        "run_get" => (
+            "Reads one run.",
+            json!({
+                "type": "object",
+                "properties": { "runId": { "type": "string" } },
+                "required": ["runId"],
+            }),
+        ),
+        "run_cancel" => (
+            "Cancels a running run.",
+            json!({
+                "type": "object",
+                "properties": { "runId": { "type": "string" } },
+                "required": ["runId"],
+            }),
+        ),
+        "run_events_tail" => (
+            "Returns the run's events after a sequence, long-polling up to waitSeconds.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "runId": { "type": "string" },
+                    "after": { "type": "number" },
+                    "waitSeconds": { "type": "number" },
+                },
+                "required": ["runId"],
+            }),
+        ),
+        "workflow_start" => (
+            "Starts a workflow run.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "workflow": { "type": "string" },
+                    "input": {},
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "project", "workflow", "input"],
+            }),
+        ),
+        "workflow_run_get" => (
+            "Reads one workflow run.",
+            json!({
+                "type": "object",
+                "properties": { "workflowRunId": { "type": "string" } },
+                "required": ["workflowRunId"],
+            }),
+        ),
+        "humantasks_list" => (
+            "Lists open human tasks visible to the caller.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "assignee": { "type": "string" },
+                    "limit": { "type": "number" },
+                    "cursor": { "type": "string" },
+                },
+            }),
+        ),
+        "humantask_resolve" => (
+            "Resolves an open human task with a decision and values.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "decision": { "type": "string" },
+                    "values": {},
+                },
+                "required": ["taskId", "decision"],
+            }),
+        ),
+        "sandbox_create" => (
+            "Creates a sandbox of a class.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "class": { "type": "string" },
+                    "ttl": { "type": "string" },
+                    "labels": {},
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "class"],
+            }),
+        ),
+        "sandbox_exec" => (
+            "Runs a command in a sandbox and returns its output.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sandboxId": { "type": "string" },
+                    "command": { "type": "array", "items": { "type": "string" } },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object" },
+                    "timeoutSeconds": { "type": "number" },
+                },
+                "required": ["sandboxId", "command"],
+            }),
+        ),
+        "sandbox_read_file" => (
+            "Reads one file relative to the sandbox workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sandboxId": { "type": "string" },
+                    "path": { "type": "string" },
+                },
+                "required": ["sandboxId", "path"],
+            }),
+        ),
+        "sandbox_write_file" => (
+            "Writes one file relative to the sandbox workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sandboxId": { "type": "string" },
+                    "path": { "type": "string" },
+                    "contents": { "type": "string" },
+                },
+                "required": ["sandboxId", "path", "contents"],
+            }),
+        ),
+        _ => (
+            "Deletes a sandbox.",
+            json!({
+                "type": "object",
+                "properties": { "sandboxId": { "type": "string" } },
+                "required": ["sandboxId"],
+            }),
+        ),
+    }
+}
+
+/// `agents_list {org}`: every agent the caller may read, with revisions.
+async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        org: OrgName,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+    let authorizer = state
+        .engine
+        .authz
+        .authorizer(&args.org)
+        .await
+        .map_err(|problem| {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
+        })?;
+    let mut tx = state
+        .store()
+        .org_tx(&args.org)
+        .await
+        .map_err(store_unavailable)?;
+    let rows = daimyo_store::agents::list(&mut tx, args.org.as_str())
+        .await
+        .map_err(store_unavailable)?;
+    drop(tx);
+    let mut items = Vec::new();
+    for row in rows {
+        let Ok(project) = ProjectName::new(row.project.clone()) else {
+            continue;
+        };
+        let Ok(name) = AgentName::new(row.name.clone()) else {
+            continue;
+        };
+        let decision = authorizer.authorize(&AuthzRequest {
+            principal: principal.clone(),
+            action: Action::AgentRead,
+            resource: Resource::Agent {
+                org: args.org.clone(),
+                project: project.clone(),
+                agent: name.clone(),
+            },
+            context: AuthzContext::default(),
+        });
+        if !decision.allowed {
+            continue;
+        }
+        let revisions = crate::state::agent_revisions(state.store(), &args.org, &row.name).await?;
+        let endpoints = crate::state::agent_endpoints(state.store(), &args.org, &row.name).await?;
+        items.push(json!({
+            "name": name.as_str(),
+            "project": project.as_str(),
+            "description": row.spec.get("description"),
+            "revisions": revisions,
+            "endpoints": endpoints,
+        }));
+    }
+    Ok(json!({"agents": items}))
+}
+
+/// `agent_get {org, project, agent}`: one agent with revisions and endpoints.
+async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        org: OrgName,
+        project: ProjectName,
+        agent: AgentName,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+    let authorizer = state
+        .engine
+        .authz
+        .authorizer(&args.org)
+        .await
+        .map_err(|problem| {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
+        })?;
+    let decision = authorizer.authorize(&AuthzRequest {
+        principal: principal.clone(),
+        action: Action::AgentRead,
+        resource: Resource::Agent {
+            org: args.org.clone(),
+            project: args.project.clone(),
+            agent: args.agent.clone(),
+        },
+        context: AuthzContext::default(),
+    });
+    if !decision.allowed {
+        return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+            "agent {}/{}/{} may not be read",
+            args.org, args.project, args.agent
+        )));
+    }
+    let mut tx = state
+        .store()
+        .org_tx(&args.org)
+        .await
+        .map_err(store_unavailable)?;
+    let row = daimyo_store::agents::get(&mut tx, args.org.as_str(), args.agent.as_str())
+        .await
+        .map_err(store_unavailable)?;
+    drop(tx);
+    let Some(row) = row else {
+        return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
+            "agent {}/{}/{} does not exist",
+            args.org, args.project, args.agent
+        )));
+    };
+    if row.project != args.project.as_str() {
+        return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
+            "agent {}/{}/{} does not exist",
+            args.org, args.project, args.agent
+        )));
+    }
+    let revisions = crate::state::agent_revisions(state.store(), &args.org, &row.name).await?;
+    let endpoints = crate::state::agent_endpoints(state.store(), &args.org, &row.name).await?;
+    Ok(json!({
+        "name": row.name,
+        "project": row.project,
+        "description": row.spec.get("description"),
+        "revisions": revisions,
+        "endpoints": endpoints,
+    }))
+}
+
+/// `run_create {org, project, agent, operation, input, endpoint?}`.
+async fn run_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        org: OrgName,
+        project: ProjectName,
+        agent: AgentName,
+        operation: daimyo_types::ids::OperationName,
+        input: Value,
+        endpoint: Option<String>,
+        idempotency_key: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let request = daimyo_engine::CreateRun {
+        org: args.org,
+        project: args.project,
+        agent: args.agent,
+        operation: args.operation,
+        input: args.input,
+        endpoint: args.endpoint,
+        idempotency_key: args
+            .idempotency_key
+            .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+        trigger: daimyo_types::run::TriggerInfo::new(
+            daimyo_types::run::TriggerKind::Mcp,
+            principal.sub(),
+        ),
+        deadline: None,
+        request_id: None,
+    };
+    let view = state.admission().create_run(principal, &request).await?;
+    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// `run_get {run_id}`.
+async fn run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        run_id: RunId,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = state.admission().get(principal, &args.run_id).await?;
+    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// `run_cancel {run_id}`.
+async fn run_cancel(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        run_id: RunId,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = state
+        .admission()
+        .cancel(principal, &args.run_id, None)
+        .await?;
+    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// `run_events_tail {run_id, after?, wait_seconds≤30}`.
+///
+/// Returns the run's events after `after` (exclusive), oldest first. When no
+/// event is available and `wait_seconds > 0`, long-polls the store until one
+/// arrives or the wait expires. Authorization goes through the engine's read,
+/// so the tool sees exactly what `GET /v1/runs/{id}/events` would show.
+async fn run_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        run_id: RunId,
+        after: Option<i64>,
+        wait_seconds: Option<u64>,
+    }
+    let args: Args = parse_args(ctx)?;
+    if args
+        .wait_seconds
+        .is_some_and(|wait| wait > MAX_WAIT_SECONDS)
+    {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail(format!("waitSeconds must be at most {MAX_WAIT_SECONDS}")));
+    }
+    let (state, principal) = ctx.service.parts();
+    state.admission().get(principal, &args.run_id).await?;
+    let wait = Duration::from_secs(args.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let mut tx = state.store().engine_tx().await.map_err(store_unavailable)?;
+        let rows =
+            daimyo_store::run_events::list_after(&mut tx, &args.run_id, args.after, TAIL_LIMIT)
+                .await
+                .map_err(store_unavailable)?;
+        drop(tx);
+        if !rows.is_empty() || tokio::time::Instant::now() >= deadline {
+            return Ok(json!({
+                "events": rows.iter().map(|row| &row.event).collect::<Vec<_>>(),
+                "nextAfter": rows.last().map(|row| row.sequence),
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `workflow_start {org, project, workflow, input, idempotency_key?}`.
+///
+/// Calls through the workflow admission the REST layer uses when M4 wires it
+/// into [`ApiState`]; until then the tool answers `unavailable`.
+async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        org: OrgName,
+        project: ProjectName,
+        workflow: String,
+        input: Value,
+        idempotency_key: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.workflow_admission() {
+        Some(admission) => {
+            let view = admission
+                .start(
+                    principal,
+                    daimyo_workflow::StartWorkflow {
+                        org: args.org,
+                        project: args.project,
+                        workflow: args.workflow,
+                        input: args.input,
+                        idempotency_key: args.idempotency_key,
+                        trigger: daimyo_types::run::TriggerInfo::new(
+                            daimyo_types::run::TriggerKind::Mcp,
+                            principal.sub(),
+                        ),
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "workflow_start",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
+/// `workflow_run_get {workflow_run_id}`.
+///
+/// Reads through the workflow admission when present, else `unavailable`.
+async fn workflow_run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        workflow_run_id: String,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.workflow_admission() {
+        Some(admission) => {
+            let view = admission.get(principal, &args.workflow_run_id).await?;
+            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "workflow_run_get",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
+/// `humantasks_list {assignee?, limit?, cursor?}`.
+///
+/// Lists through the human-task service when present, else `unavailable`.
+async fn humantasks_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        assignee: Option<String>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.human_tasks() {
+        Some(tasks) => {
+            let page = tasks
+                .list(
+                    principal,
+                    daimyo_workflow::HumanTaskQuery {
+                        org: None,
+                        assignee: args.assignee,
+                        limit: args.limit.unwrap_or(50),
+                        cursor: args.cursor,
+                    },
+                )
+                .await?;
+            Ok(json!({"tasks": page.items, "nextCursor": page.next_cursor}))
+        }
+        None => Err(unavailable_tool(
+            "humantasks_list",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
+/// `humantask_resolve {task_id, decision, values?}`.
+///
+/// Resolves through the human-task service when present, else `unavailable`.
+async fn humantask_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        task_id: String,
+        decision: String,
+        values: Option<Value>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.human_tasks() {
+        Some(tasks) => {
+            let view = tasks
+                .resolve(
+                    principal,
+                    &args.task_id,
+                    daimyo_workflow::Resolution {
+                        decision: args.decision,
+                        values: args.values.unwrap_or(Value::Null),
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "humantask_resolve",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
+/// `sandbox_create {org, class, ttl?, labels?, idempotency_key?}`.
+async fn sandbox_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        org: OrgName,
+        class: String,
+        ttl: Option<String>,
+        labels: Option<Value>,
+        idempotency_key: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    if principal.org() != &args.org {
+        return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+            "sandbox org {} does not match the caller's org",
+            args.org
+        )));
+    }
+    let ttl = match args.ttl {
+        None => None,
+        Some(raw) => Some(
+            daimyo_types::crd::Duration::parse(&raw)
+                .map(|duration| {
+                    chrono::TimeDelta::from_std(Duration::from_secs(duration.as_secs()))
+                        .unwrap_or(chrono::TimeDelta::zero())
+                })
+                .map_err(|_| {
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("ttl {raw:?} is not a duration such as 30m"))
+                })?,
+        ),
+    };
+    let view = state
+        .sandbox()
+        .create(
+            principal,
+            daimyo_sandbox::CreateSandbox {
+                class: args.class,
+                ttl,
+                labels: args.labels.unwrap_or(Value::Null),
+                idempotency_key: args.idempotency_key,
+            },
+        )
+        .await?;
+    Ok(json!({
+        "id": view.id,
+        "state": view.state,
+        "class": view.class,
+        "owner": view.owner,
+        "expiresAt": view.expires_at,
+        "labels": view.labels,
+    }))
+}
+
+/// `sandbox_exec {sandbox_id, command, cwd?, env?, timeout_seconds?}`.
+///
+/// Collects the exec stream into `{stdout, stderr, exitCode, timedOut}`.
+async fn sandbox_exec(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        sandbox_id: String,
+        command: Vec<String>,
+        cwd: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        timeout_seconds: Option<u64>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let stream = state
+        .sandbox()
+        .exec(
+            principal,
+            &args.sandbox_id,
+            daimyo_sandbox::ExecRequest {
+                command: args.command,
+                cwd: args.cwd,
+                env: args.env.unwrap_or_default().into_iter().collect(),
+                timeout_seconds: args.timeout_seconds,
+            },
+            None,
+        )
+        .await?;
+    futures::pin_mut!(stream);
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut exit_code = None;
+    let mut timed_out = false;
+    while let Some(event) = stream.next().await {
+        let event = event
+            .map_err(|err| Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()))?;
+        match event {
+            daimyo_sandbox::ExecEvent::Stdout { data, .. } => stdout.push_str(&data),
+            daimyo_sandbox::ExecEvent::Stderr { data, .. } => stderr.push_str(&data),
+            daimyo_sandbox::ExecEvent::Exit {
+                exit_code: code,
+                timed_out: timed,
+            } => {
+                exit_code = code;
+                timed_out = timed;
+            }
+        }
+    }
+    Ok(json!({
+        "stdout": stdout,
+        "stderr": stderr,
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+    }))
+}
+
+/// `sandbox_read_file {sandbox_id, path}`: the file bytes as text.
+async fn sandbox_read_file(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        sandbox_id: String,
+        path: String,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let stream = state
+        .sandbox()
+        .read_file(principal, &args.sandbox_id, &args.path)
+        .await?;
+    futures::pin_mut!(stream);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|err| Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    let contents = String::from_utf8(bytes).map_err(|_| {
+        Problem::new(ProblemKind::Unavailable).with_detail("the file is not UTF-8 text")
+    })?;
+    Ok(json!({"path": args.path, "contents": contents}))
+}
+
+/// `sandbox_write_file {sandbox_id, path, contents}`.
+async fn sandbox_write_file(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        sandbox_id: String,
+        path: String,
+        contents: String,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let bytes: bytes::Bytes = args.contents.into_bytes().into();
+    let stream: daimyo_sandbox::BoxStream<Result<bytes::Bytes, daimyo_sandbox::SandboxError>> =
+        Box::pin(futures::stream::once(async move { Ok(bytes) }));
+    state
+        .sandbox()
+        .write_file(principal, &args.sandbox_id, &args.path, stream)
+        .await?;
+    Ok(json!({"path": args.path}))
+}
+
+/// `sandbox_delete {sandbox_id}`.
+async fn sandbox_delete(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        sandbox_id: String,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    state.sandbox().delete(principal, &args.sandbox_id).await?;
+    Ok(json!({"deleted": args.sandbox_id}))
+}
+
+/// The `unavailable` problem for a tool whose backing APIs have not landed.
+fn unavailable_tool(tool: &str, detail: &str) -> Problem {
+    Problem::new(ProblemKind::Unavailable)
+        .with_detail(format!("tool {tool} is unavailable: {detail}"))
+        .with_extra("tool", json!(tool))
+}
+
+/// A store failure as a 503 problem.
+fn store_unavailable(err: daimyo_store::StoreError) -> Problem {
+    Problem::new(ProblemKind::Unavailable).with_detail(format!("database error: {err}"))
+}
+
+impl DaimyoMcp {
+    /// The state and the principal this clone answers as.
+    fn parts(&self) -> (&ApiState, &Principal) {
+        (&self.state, &self.principal)
+    }
+}
+
+/// A problem as a caller-visible tool error (MCP has no problem documents).
+fn problem_result(problem: &Problem) -> CallToolResult {
+    use rmcp::model::ContentBlock;
+    let mut result = CallToolResult::error(vec![ContentBlock::text(
+        problem
+            .detail
+            .clone()
+            .unwrap_or_else(|| problem.title.clone()),
+    )]);
+    result.structured_content = Some(problem.to_json());
+    result
+}

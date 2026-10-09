@@ -147,13 +147,22 @@ fn run_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
 }
 
 /// The `org` path parameter of the matched route, when it has one.
+///
+/// Both `/v1/orgs/{org}` and the A2A facade's `/a2a/{org}/…` carry the org
+/// first, so the same bearer check serves both bindings.
 fn path_org(request: &Request) -> Option<OrgName> {
     let path = request.uri().path();
     let mut segments = path.trim_start_matches('/').split('/');
-    if segments.next()? != "v1" || segments.next()? != "orgs" {
-        return None;
+    match segments.next()? {
+        "v1" => {
+            if segments.next()? != "orgs" {
+                return None;
+            }
+            OrgName::new(segments.next()?).ok()
+        }
+        "a2a" => OrgName::new(segments.next()?).ok(),
+        _ => None,
     }
-    OrgName::new(segments.next()?).ok()
 }
 
 /// The run id of a `/v1/runs/{id}` route, when the request addresses one.

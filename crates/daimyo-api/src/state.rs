@@ -42,6 +42,14 @@ pub struct ApiState {
     issuer: Arc<RunTokenIssuer>,
     /// Cached OIDC discovery documents, keyed by issuer URL.
     discovery: Mutex<HashMap<String, DiscoveredIssuer>>,
+    /// The workflow admission M4 wires in (§11, §14.1).
+    ///
+    /// `None` until the workflow routes land: the MCP workflow and
+    /// human-task tools call through these same traits when present and
+    /// answer `unavailable` when absent.
+    workflow: Option<Arc<daimyo_workflow::WorkflowAdmission>>,
+    /// The human-task service M4 wires in (§11.4).
+    humans: Option<Arc<daimyo_workflow::HumanTasks>>,
 }
 
 /// One issuer's cached `jwks_uri`.
@@ -86,6 +94,8 @@ impl ApiState {
             issuer,
             public_base_url,
             discovery: Mutex::new(HashMap::new()),
+            workflow: None,
+            humans: None,
         })
     }
 
@@ -97,6 +107,27 @@ impl ApiState {
     /// The sandbox service the sandbox routes call (§10).
     pub fn sandbox(&self) -> &daimyo_sandbox::SandboxService {
         &self.sandbox
+    }
+
+    /// The workflow admission the workflow tools call through, when M4 wired it.
+    pub fn workflow_admission(&self) -> Option<&daimyo_workflow::WorkflowAdmission> {
+        self.workflow.as_deref()
+    }
+
+    /// The human-task service the human-task tools call through, when M4 wired it.
+    pub fn human_tasks(&self) -> Option<&daimyo_workflow::HumanTasks> {
+        self.humans.as_deref()
+    }
+
+    /// Wires the workflow admission and human-task service (M4).
+    pub fn with_workflow(
+        mut self,
+        workflow: Arc<daimyo_workflow::WorkflowAdmission>,
+        humans: Arc<daimyo_workflow::HumanTasks>,
+    ) -> Self {
+        self.workflow = Some(workflow);
+        self.humans = Some(humans);
+        self
     }
 
     /// The store behind the engine.

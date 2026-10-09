@@ -1,7 +1,9 @@
 //! The axum router and its route table (§14.1).
 
+pub mod a2a_facade;
 pub mod agents;
 pub mod artifacts;
+pub mod mcp;
 pub mod meta;
 pub mod metrics;
 pub mod openapi;
@@ -55,18 +57,35 @@ pub fn router(state: ApiState) -> Router {
             "/v1/sandboxes/{id}/archive",
             get(sandboxes::get_archive).put(sandboxes::put_archive),
         )
+        // The A2A facade is org-scoped and bearer-authenticated like REST
+        // (§14.2); the card and the JSON-RPC endpoint share the path.
+        .route(
+            "/a2a/{org}/{project}/{agent}/.well-known/agent-card.json",
+            get(a2a_facade::agent_card),
+        )
+        .route("/a2a/{org}/{project}/{agent}", post(a2a_facade::jsonrpc))
         .route_layer(axum::middleware::from_fn_with_state(
             shared.clone(),
             authenticate,
         ));
+    // MCP serves its own bearer check (no org in its path) so Open WebUI's
+    // OAuth modes work: unauthenticated calls get the RFC 9728 challenge.
+    let mcp = Router::new()
+        .route("/mcp", post(mcp::mcp))
+        .with_state(shared.clone());
     Router::new()
         .merge(api)
+        .merge(mcp)
         .route("/v1/openapi.json", get(openapi::openapi))
         .route(
             "/orgs/{org}/.well-known/openid-configuration",
             get(meta::openid_configuration),
         )
         .route("/orgs/{org}/jwks.json", get(meta::jwks))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(mcp::protected_resource),
+        )
         .route("/healthz", get(meta::healthz))
         .route("/readyz", get(meta::readyz))
         .route("/metrics", get(metrics::metrics))
