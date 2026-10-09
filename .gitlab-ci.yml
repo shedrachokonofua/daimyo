@@ -180,11 +180,11 @@ rust-test:
     - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://nats:8222/healthz?js-enabled-only=true" && break || sleep 2; done
     # The API and engine database roles, exactly as deploy/dev/initdb.sql does.
     - psql "$DAIMYO_TEST_DATABASE_URL" -f deploy/dev/initdb.sql
-    # The dev object store bucket: a SigV4-signed PUT, the same call
-    # scripts/dev-native.sh makes (idempotent when the bucket exists), then
-    # a listing that fails the job while the store is still coming up.
-    - for i in $(seq 1 60); do curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -X PUT "http://minio:9000/daimyo-dev" && break || sleep 2; done
-    - curl -fsS -o /dev/null --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "http://minio:9000/daimyo-dev?list-type=2"
+    # The dev object store bucket, exactly like deploy/dev/compose.yaml's
+    # minio-init service (idempotent when the bucket exists), then a listing
+    # that fails the job while the store is still coming up.
+    - for i in $(seq 1 60); do aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 mb "s3://daimyo-dev" && break || sleep 2; done
+    - aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 ls "s3://daimyo-dev"
   script:
     - cargo test --workspace
 
