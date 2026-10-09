@@ -85,15 +85,22 @@ async def probe(ctx, payload: dict) -> dict:
     sandbox_id = str(created["id"])
     try:
         await asyncio.to_thread(sandbox.write_file, sandbox_id, "probe.py", PROBE_SCRIPT.encode())
+        # `exec` is a blocking generator over the SSE stream: drain it in the
+        # worker thread so the event loop stays free while the script runs.
+        events = await asyncio.to_thread(
+            lambda: list(sandbox.exec(sandbox_id, ["python3", "probe.py", url], None, None, 300))
+        )
         chunks: list[str] = []
-        for event in await asyncio.to_thread(
-            sandbox.exec, sandbox_id, ["python3", "probe.py", url], None, None, 300, None
-        ):
+        errors: list[str] = []
+        for event in events:
             if event.get("type") == "stdout" and "data" in event:
                 chunks.append(str(event["data"]))
+            elif event.get("type") == "stderr" and "data" in event:
+                errors.append(str(event["data"]))
             elif event.get("type") == "exit":
                 if event.get("exitCode") not in (0, None):
-                    raise RuntimeError(f"probe script exited {event.get('exitCode')}")
+                    detail = "".join(errors)[-2000:]
+                    raise RuntimeError(f"probe script exited {event.get('exitCode')}: {detail}")
                 if event.get("timedOut"):
                     raise RuntimeError("probe script timed out")
         output = json.loads("".join(chunks).strip().splitlines()[-1])
