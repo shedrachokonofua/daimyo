@@ -1,0 +1,68 @@
+//! Queries over the `projects` table (§6.3).
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// A mirrored `Project` row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRow {
+    /// The project's name.
+    pub name: String,
+    /// The `Project` spec as applied.
+    pub spec: Value,
+    /// Generation of the spec this row reflects.
+    pub generation: i64,
+    /// When the row was last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Inserts or updates the mirrored project row.
+pub async fn upsert(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    spec: &Value,
+    generation: i64,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO projects (org_id, name, spec, generation, updated_at)
+        VALUES ($1, $2, $3, $4, now())
+        ON CONFLICT (org_id, name) DO UPDATE
+            SET spec = EXCLUDED.spec,
+                generation = EXCLUDED.generation,
+                updated_at = now()
+        "#,
+        org_id,
+        name,
+        spec,
+        generation
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one project row.
+pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<ProjectRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT name, spec, generation, updated_at
+        FROM projects
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| ProjectRow {
+        name: row.name,
+        spec: row.spec,
+        generation: row.generation,
+        updated_at: row.updated_at,
+    }))
+}

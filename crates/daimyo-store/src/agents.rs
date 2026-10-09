@@ -1,0 +1,125 @@
+//! Queries over the `agents` table (§6.3).
+
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// A mirrored `Agent` row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRow {
+    /// The project the agent belongs to.
+    pub project: String,
+    /// The agent's name.
+    pub name: String,
+    /// The `Agent` spec as applied.
+    pub spec: Value,
+    /// Generation of the spec this row reflects.
+    pub generation: i64,
+    /// Next revision number to hand out (already incremented past the last).
+    pub next_revision: i32,
+}
+
+/// Inserts or updates the mirrored agent row.
+pub async fn upsert(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    name: &str,
+    spec: &Value,
+    generation: i64,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO agents (org_id, project, name, spec, generation, next_revision)
+        VALUES ($1, $2, $3, $4, $5, 1)
+        ON CONFLICT (org_id, name) DO UPDATE
+            SET project = EXCLUDED.project,
+                spec = EXCLUDED.spec,
+                generation = EXCLUDED.generation
+        "#,
+        org_id,
+        project,
+        name,
+        spec,
+        generation
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one agent row.
+pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<AgentRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT project, name, spec, generation, next_revision
+        FROM agents
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| AgentRow {
+        project: row.project,
+        name: row.name,
+        spec: row.spec,
+        generation: row.generation,
+        next_revision: row.next_revision,
+    }))
+}
+
+/// Lists every agent of the org, ordered by name.
+pub async fn list(conn: &mut PgConnection, org_id: &str) -> Result<Vec<AgentRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT project, name, spec, generation, next_revision
+        FROM agents
+        WHERE org_id = $1
+        ORDER BY name
+        "#,
+        org_id
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| AgentRow {
+            project: row.project,
+            name: row.name,
+            spec: row.spec,
+            generation: row.generation,
+            next_revision: row.next_revision,
+        })
+        .collect())
+}
+
+/// Allocates the next revision number for an agent, atomically incrementing the
+/// counter so two compilers can never share a number.
+pub async fn alloc_revision_number(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+) -> Result<i32> {
+    let allocated = sqlx::query!(
+        r#"
+        UPDATE agents
+        SET next_revision = next_revision + 1
+        WHERE org_id = $1 AND name = $2
+        RETURNING next_revision - 1 AS "number!"
+        "#,
+        org_id,
+        agent
+    )
+    .fetch_optional(conn)
+    .await?;
+    match allocated {
+        Some(row) => Ok(row.number),
+        None => Err(crate::error::StoreError::NotFound {
+            entity: "agent",
+            id: format!("{org_id}/{agent}"),
+        }),
+    }
+}

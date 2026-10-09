@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE agents\n        SET next_revision = next_revision + 1\n        WHERE org_id = $1 AND name = $2\n        RETURNING next_revision - 1 AS \"number!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "number!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "613e3fe5c44ab1fd9a7e3a8ae6a02fcb5e9b92c498fd557d4eda229a0d15fd78"
+}

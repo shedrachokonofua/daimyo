@@ -1,0 +1,26 @@
+[package]
+name = "daimyo-types"
+description = "Shared Daimyo domain types: identifiers, run states, principals, problems, CloudEvents, the agent contract, grants and CRDs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+ulid.workspace = true
+schemars = { workspace = true, features = ["url2", "chrono04"] }
+url.workspace = true
+thiserror.workspace = true
+kube.workspace = true
+# k8s-openapi needs exactly one Kubernetes version feature; declaring it here (with
+# `latest`) fixes the version for the whole workspace, since every crate depends on
+# daimyo-types.
+k8s-openapi.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+insta.workspace = true

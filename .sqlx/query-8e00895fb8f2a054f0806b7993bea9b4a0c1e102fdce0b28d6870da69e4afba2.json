@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE revisions\n        SET ready = $4, conditions = $5\n        WHERE org_id = $1 AND agent = $2 AND id = $3\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8e00895fb8f2a054f0806b7993bea9b4a0c1e102fdce0b28d6870da69e4afba2"
+}

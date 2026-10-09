@@ -1,0 +1,121 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bins/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# --- internal crates -------------------------------------------------------
+daimyo-types = { path = "crates/daimyo-types", version = "0.1.0" }
+daimyo-store = { path = "crates/daimyo-store", version = "0.1.0" }
+daimyo-identity = { path = "crates/daimyo-identity", version = "0.1.0" }
+daimyo-authz = { path = "crates/daimyo-authz", version = "0.1.0" }
+daimyo-expr = { path = "crates/daimyo-expr", version = "0.1.0" }
+daimyo-config = { path = "crates/daimyo-config", version = "0.1.0" }
+daimyo-engine = { path = "crates/daimyo-engine", version = "0.1.0" }
+daimyo-workflow = { path = "crates/daimyo-workflow", version = "0.1.0" }
+daimyo-launcher = { path = "crates/daimyo-launcher", version = "0.1.0" }
+daimyo-broker = { path = "crates/daimyo-broker", version = "0.1.0" }
+daimyo-sandbox = { path = "crates/daimyo-sandbox", version = "0.1.0" }
+daimyo-events = { path = "crates/daimyo-events", version = "0.1.0" }
+daimyo-a2a = { path = "crates/daimyo-a2a", version = "0.1.0" }
+daimyo-api = { path = "crates/daimyo-api", version = "0.1.0" }
+daimyo-archive = { path = "crates/daimyo-archive", version = "0.1.0" }
+
+# --- async runtime ---------------------------------------------------------
+tokio = { version = "1.53.2", features = ["full"] }
+tokio-util = { version = "0.7.19", features = ["rt"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+futures = "0.3.34"
+futures-util = "0.3.34"
+axum = "0.8.9"
+hyper = { version = "1.12.0", features = ["http1", "server", "client"] }
+async-trait = "0.1.92"
+reqwest = { version = "0.13.5", default-features = false, features = [
+  "rustls",
+  "json",
+  "stream",
+  "http2",
+] }
+hyper-util = { version = "0.1.21", features = ["server", "client", "http1", "tokio"] }
+http = "1.5.0"
+http-body-util = "0.1.5"
+tower = "0.5.3"
+tower-http = "0.7.1"
+
+# --- data ------------------------------------------------------------------
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+serde_yaml = "0.9.34"
+ulid = "3.0.0"
+chrono = { version = "0.4.45", features = ["serde"] }
+url = { version = "2.5.8", features = ["serde"] }
+schemars = "1.2.2"
+
+# --- persistence -----------------------------------------------------------
+sqlx = { version = "0.9.0", features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "postgres",
+  "macros",
+  "migrate",
+  "chrono",
+  "json",
+] }
+
+# --- kubernetes ------------------------------------------------------------
+kube = { version = "4.2.0", features = ["derive", "client", "runtime", "ws"] }
+kube-runtime = "4.2.0"
+k8s-openapi = { version = "0.28.0", features = ["latest"] }
+
+# --- messaging and events --------------------------------------------------
+async-nats = "0.50.0"
+
+# --- policy, expressions, schemas -----------------------------------------
+cedar-policy = "4.13.0"
+cel-interpreter = "0.10.0"
+jsonschema = "0.58.6"
+
+# --- identity --------------------------------------------------------------
+jsonwebtoken = "11.1.0"
+p256 = { version = "0.14.0", features = ["ecdsa", "pem"] }
+ecdsa = "0.17.0"
+
+# --- mcp -------------------------------------------------------------------
+rmcp = { version = "3.5.1", features = [
+  "server",
+  "client",
+  "macros",
+  "transport-streamable-http-server",
+  "transport-streamable-http-client",
+] }
+
+# --- observability ---------------------------------------------------------
+opentelemetry = "0.33.0"
+opentelemetry_sdk = { version = "0.33.0", features = ["rt-tokio"] }
+opentelemetry-otlp = "0.33.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tracing-opentelemetry = "0.34.0"
+
+# --- misc ------------------------------------------------------------------
+thiserror = "2.0.21"
+anyhow = "1.0.104"
+bytes = "1.12.1"
+sha2 = "0.11.0"
+base64 = "0.23.1"
+secrecy = "0.10.3"
+rand = "0.10.3"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+utoipa = { version = "6.0.0", features = ["macros", "chrono", "url", "ulid"] }
+
+# --- test-only -------------------------------------------------------------
+proptest = "1.11.0"
+insta = { version = "1.49.0", features = ["json", "yaml"] }
+wiremock = "0.6.5"
+tower-test = "0.4.0"

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO agent_endpoints (org_id, agent, name, revision, canary_revision, canary_weight)\n        VALUES ($1, $2, $3, $4, $5, $6)\n        ON CONFLICT (org_id, agent, name) DO UPDATE\n            SET revision = EXCLUDED.revision,\n                canary_revision = EXCLUDED.canary_revision,\n                canary_weight = EXCLUDED.canary_weight\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cbf0caf8317787428a7289cc9feddfebbe243f9e7d6a91d0cebee65fcbd49863"
+}

@@ -1,0 +1,76 @@
+//! Queries over the `agent_endpoints` table (§6.3, §15.3).
+
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+
+/// A resolved endpoint: the revision to route to and an optional canary split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointRow {
+    /// Endpoint name, e.g. `stable`.
+    pub name: String,
+    /// Revision new runs are routed to.
+    pub revision: String,
+    /// Canary revision, when the endpoint splits traffic.
+    pub canary_revision: Option<String>,
+    /// Share of new runs routed to the canary, 0–100.
+    pub canary_weight: Option<i32>,
+}
+
+/// Inserts or updates an endpoint.
+pub async fn upsert(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    name: &str,
+    revision: &str,
+    canary_revision: Option<&str>,
+    canary_weight: Option<i32>,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO agent_endpoints (org_id, agent, name, revision, canary_revision, canary_weight)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (org_id, agent, name) DO UPDATE
+            SET revision = EXCLUDED.revision,
+                canary_revision = EXCLUDED.canary_revision,
+                canary_weight = EXCLUDED.canary_weight
+        "#,
+        org_id,
+        agent,
+        name,
+        revision,
+        canary_revision,
+        canary_weight
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one endpoint.
+pub async fn get(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    name: &str,
+) -> Result<Option<EndpointRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT name, revision, canary_revision, canary_weight
+        FROM agent_endpoints
+        WHERE org_id = $1 AND agent = $2 AND name = $3
+        "#,
+        org_id,
+        agent,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| EndpointRow {
+        name: row.name,
+        revision: row.revision,
+        canary_revision: row.canary_revision,
+        canary_weight: row.canary_weight,
+    }))
+}

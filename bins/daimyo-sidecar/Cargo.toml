@@ -1,0 +1,28 @@
+[package]
+name = "daimyo-sidecar"
+description = "Localhost credential proxy injected into every run pod."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "daimyo-sidecar"
+path = "src/main.rs"
+
+[dependencies]
+daimyo-types.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true

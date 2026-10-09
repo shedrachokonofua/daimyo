@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO agents (org_id, project, name, spec, generation, next_revision)\n        VALUES ($1, $2, $3, $4, $5, 1)\n        ON CONFLICT (org_id, name) DO UPDATE\n            SET project = EXCLUDED.project,\n                spec = EXCLUDED.spec,\n                generation = EXCLUDED.generation\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a0aede9adb27b3e6c880509683161030be9dbf9d035d912be562dfe7d51368c"
+}

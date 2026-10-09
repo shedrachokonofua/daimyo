@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE runs\n        SET lease_expires_at = $3, updated_at = now()\n        WHERE id = $1 AND lease_owner = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b15f235102099d79ec9bfaae81d9d8e43ca3e70027f106bd2ecd088b465c7d9e"
+}

@@ -1,0 +1,15 @@
+//! Shared Daimyo domain types: identifiers, run states, principals, RFC 9457
+//! problems, CloudEvents, the agent contract, grants and CRDs.
+//!
+//! Every type in this crate is a shared contract consumed by the other Daimyo
+//! crates; it must stay dependency-light and stable across a release.
+#![warn(missing_docs)]
+
+pub mod contract;
+pub mod crd;
+pub mod events;
+pub mod grants;
+pub mod ids;
+pub mod principal;
+pub mod problem;
+pub mod run;

@@ -1,0 +1,34 @@
+[package]
+name = "daimyo-engine"
+description = "Run state machine, admission, leases, adoption and deadline timers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+daimyo-types.workspace = true
+daimyo-store.workspace = true
+daimyo-identity.workspace = true
+daimyo-authz.workspace = true
+daimyo-config.workspace = true
+daimyo-launcher.workspace = true
+daimyo-broker.workspace = true
+daimyo-events.workspace = true
+daimyo-a2a.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+insta.workspace = true
+rand.workspace = true

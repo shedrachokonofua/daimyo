@@ -1,0 +1,45 @@
+[package]
+name = "daimyo-server"
+description = "Daimyo control-plane binary composing the api, engine and controller roles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "daimyo-server"
+path = "src/main.rs"
+
+[dependencies]
+daimyo-types.workspace = true
+daimyo-store.workspace = true
+daimyo-identity.workspace = true
+daimyo-authz.workspace = true
+daimyo-expr.workspace = true
+daimyo-config.workspace = true
+daimyo-engine.workspace = true
+daimyo-workflow.workspace = true
+daimyo-launcher.workspace = true
+daimyo-broker.workspace = true
+daimyo-sandbox.workspace = true
+daimyo-events.workspace = true
+daimyo-a2a.workspace = true
+daimyo-api.workspace = true
+daimyo-archive.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+url.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tracing-opentelemetry.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true

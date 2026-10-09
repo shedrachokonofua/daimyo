@@ -1,0 +1,349 @@
+//! Integration tests for the store: migrations, row-level security, the run
+//! transition contract and advisory locks.
+//!
+//! These need the dev stack: `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-store`.
+
+use sqlx::Connection;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::{Value, json};
+use sqlx::Row;
+use sqlx::postgres::PgConnection;
+
+use daimyo_types::events::{CloudEvent, RUN_STATE_V1, RunSubjectKind, run_subject, source};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::run::{FailureReason, RunState};
+
+use daimyo_store::runs::{self, NewRun, RunPatch};
+use daimyo_store::{LockKey, Store};
+
+/// The maintenance database URL; tests create their own database inside it.
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+/// Rewrites a `postgres://user:pass@host:port/db` URL for another role and database.
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+/// Creates an empty database and returns its owner URL.
+async fn fresh_database() -> String {
+    let base = base_url();
+    let name = format!(
+        "daimyo_test_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
+    let mut conn = PgConnection::connect(&base).await.expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await
+        .expect("create database");
+    conn.close().await.expect("close");
+    url_for(&base, "daimyo", &name)
+}
+
+/// Builds a run row ready to insert.
+fn new_run(state: RunState) -> NewRun {
+    NewRun {
+        id: RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+        org: OrgName::new("seven30").unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("marrow").unwrap(),
+        operation: OperationName::new("shape").unwrap(),
+        revision: RevisionId::new("r-1").unwrap(),
+        state,
+        input: json!({"opportunity": "0550"}),
+        trigger: json!({"kind": "api", "by": "user:shdrch"}),
+        principal: "user:shdrch".to_owned(),
+        act: None,
+        deadline: Utc::now() + ChronoDuration::hours(1),
+        session_id: None,
+    }
+}
+
+/// A state event for the given run.
+fn state_event(run: &RunId, sequence: i64, state: &str) -> CloudEvent {
+    CloudEvent::new(
+        source(
+            &OrgName::new("seven30").unwrap(),
+            &ProjectName::new("marrow").unwrap(),
+        ),
+        format!("agents/marrow/runs/{run}"),
+        RUN_STATE_V1,
+        sequence,
+        json!({"state": state}),
+    )
+}
+
+/// The subject a run's state events are published on.
+fn subject(run: &RunId) -> String {
+    run_subject(
+        &OrgName::new("seven30").unwrap(),
+        &ProjectName::new("marrow").unwrap(),
+        &AgentName::new("marrow").unwrap(),
+        run,
+        RunSubjectKind::State,
+    )
+}
+
+#[tokio::test]
+async fn migrations_apply_to_an_empty_database() {
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+
+    let store = Store::connect(
+        &url_for(&owner_url, "daimyo_api", &db_name(&owner_url)),
+        &owner_url,
+    )
+    .await
+    .expect("connect");
+    let mut tx = store.engine_tx().await.expect("tx");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("runs table exists");
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn rls_keeps_the_api_role_inside_its_org() {
+    let owner_url = fresh_database().await;
+    let db = db_name(&owner_url);
+    Store::migrate(&owner_url).await.expect("migrate");
+
+    // Seed two orgs as the owner, which bypasses row-level security.
+    let mut owner = PgConnection::connect(&owner_url).await.expect("connect");
+    for org in ["orga", "orgb"] {
+        sqlx::query("INSERT INTO orgs (org_id, spec) VALUES ($1, '{}'::jsonb)")
+            .bind(org)
+            .execute(&mut owner)
+            .await
+            .expect("seed org");
+    }
+
+    let api_url = url_for(&owner_url, "daimyo_api", &db);
+    let mut api = PgConnection::connect(&api_url)
+        .await
+        .expect("connect as api");
+
+    // Without app.org_id set, nothing is visible.
+    let rows = sqlx::query("SELECT org_id FROM orgs")
+        .fetch_all(&mut api)
+        .await
+        .expect("select");
+    assert!(rows.is_empty(), "no org_id means no rows");
+
+    let mut tx = api.begin().await.expect("begin");
+    sqlx::query("SET LOCAL app.org_id = 'orga'")
+        .execute(&mut *tx)
+        .await
+        .expect("set org in tx");
+    let visible: Vec<String> = sqlx::query_scalar("SELECT org_id FROM orgs")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("select own org");
+    assert_eq!(visible, vec!["orga".to_owned()]);
+
+    let own = sqlx::query(
+        "INSERT INTO projects (org_id, name, spec) VALUES ('orga', 'marrow', '{}'::jsonb)",
+    )
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = &own {
+        panic!("inserting inside the org must be allowed: {error}");
+    }
+
+    // Writing another org's row is refused by the WITH CHECK clause; the
+    // savepoint keeps the rest of the transaction usable.
+    sqlx::query("SAVEPOINT cross_org")
+        .execute(&mut *tx)
+        .await
+        .expect("savepoint");
+    let denied =
+        sqlx::query("INSERT INTO projects (org_id, name, spec) VALUES ('orgb', 'x', '{}'::jsonb)")
+            .execute(&mut *tx)
+            .await;
+    assert!(denied.is_err(), "cross-org insert must be denied by RLS");
+    sqlx::query("ROLLBACK TO SAVEPOINT cross_org")
+        .execute(&mut *tx)
+        .await
+        .expect("rollback to savepoint");
+
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn transition_rejects_stale_state_and_writes_event_and_outbox_atomically() {
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+
+    let run = new_run(RunState::Pending);
+    runs::insert(&mut conn, &run).await.expect("insert run");
+
+    let event = state_event(&run.id, 0, "running");
+    let transitioned = runs::transition(
+        &mut conn,
+        &run.id,
+        RunState::Pending,
+        RunState::Running,
+        None,
+        RunPatch::default(),
+        event,
+        &subject(&run.id),
+    )
+    .await
+    .expect("transition");
+    assert_eq!(transitioned.sequence, 1);
+    assert_eq!(transitioned.run.state, RunState::Running);
+
+    // A second transition from the same `from` is stale.
+    let stale = runs::transition(
+        &mut conn,
+        &run.id,
+        RunState::Pending,
+        RunState::Running,
+        None,
+        RunPatch::default(),
+        state_event(&run.id, 0, "running"),
+        &subject(&run.id),
+    )
+    .await;
+    assert!(matches!(stale, Err(daimyo_store::StoreError::StaleState)));
+
+    // Exactly one event and one outbox row exist, and they carry the sequence.
+    let events = sqlx::query("SELECT sequence, event FROM run_events")
+        .fetch_all(&mut conn)
+        .await
+        .expect("events");
+    assert_eq!(events.len(), 1);
+    let event_json: Value = events[0].get("event");
+    assert_eq!(events[0].get::<i64, _>("sequence"), 1);
+    assert_eq!(event_json["sequence"], 1);
+    assert_eq!(event_json["type"], RUN_STATE_V1);
+
+    let outbox = sqlx::query("SELECT subject, event, published_at FROM outbox")
+        .fetch_all(&mut conn)
+        .await
+        .expect("outbox");
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].get::<String, _>("subject"), subject(&run.id));
+    assert!(
+        outbox[0]
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("published_at")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn sequences_are_gapless_per_run() {
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+
+    let run = new_run(RunState::Pending);
+    runs::insert(&mut conn, &run).await.expect("insert run");
+
+    let steps = [
+        (RunState::Pending, RunState::Admitted),
+        (RunState::Admitted, RunState::Starting),
+        (RunState::Starting, RunState::Running),
+        (RunState::Running, RunState::Succeeded),
+    ];
+    for (index, (from, to)) in steps.iter().enumerate() {
+        let transitioned = runs::transition(
+            &mut conn,
+            &run.id,
+            *from,
+            *to,
+            if to.is_terminal() {
+                Some(FailureReason::Limits)
+            } else {
+                None
+            },
+            RunPatch {
+                ended: to.is_terminal(),
+                ..RunPatch::default()
+            },
+            state_event(&run.id, 0, &to.to_string()),
+            &subject(&run.id),
+        )
+        .await
+        .expect("transition");
+        assert_eq!(transitioned.sequence, index as i64 + 1);
+        assert_eq!(transitioned.run.state, *to);
+    }
+
+    let sequences: Vec<i64> =
+        sqlx::query_scalar("SELECT sequence FROM run_events ORDER BY sequence")
+            .fetch_all(&mut conn)
+            .await
+            .expect("sequences");
+    assert_eq!(sequences, vec![1, 2, 3, 4]);
+    let row = runs::get(&mut conn, &run.id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.failure_reason, Some(FailureReason::Limits));
+    assert!(row.ended_at.is_some());
+}
+
+#[tokio::test]
+async fn advisory_lock_is_exclusive_across_pools() {
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+    let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
+
+    let first = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let second = Store::connect(&api_url, &owner_url).await.expect("connect");
+
+    let held = first
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .expect("lock")
+        .expect("first store holds the lock");
+    assert_eq!(held.key(), LockKey::Outbox);
+    assert!(
+        second
+            .try_advisory_lock(LockKey::Outbox)
+            .await
+            .expect("lock")
+            .is_none(),
+        "the second store must not acquire the same lock"
+    );
+    // A different key is a different lock.
+    assert!(
+        second
+            .try_advisory_lock(LockKey::Controller)
+            .await
+            .expect("lock")
+            .is_some()
+    );
+    held.release().await.expect("release");
+    assert!(
+        second
+            .try_advisory_lock(LockKey::Outbox)
+            .await
+            .expect("lock")
+            .is_some(),
+        "the lock is free again after release"
+    );
+}
+
+/// The database name at the end of a URL.
+fn db_name(url: &str) -> String {
+    url.rsplit('/').next().unwrap_or("daimyo").to_owned()
+}

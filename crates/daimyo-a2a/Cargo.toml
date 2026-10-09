@@ -1,0 +1,26 @@
+[package]
+name = "daimyo-a2a"
+description = "A2A 0.3.0 JSON-RPC types, client and in-process test agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+daimyo-types.workspace = true
+reqwest.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

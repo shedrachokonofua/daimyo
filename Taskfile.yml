@@ -1,0 +1,71 @@
+version: "3"
+
+vars:
+  COMPOSE_FILE: deploy/dev/compose.yaml
+  # The dev stack runs on localhost; tests create their own database inside it.
+  TEST_DATABASE_URL:
+    sh: echo "${DAIMYO_TEST_DATABASE_URL:-postgres://daimyo:daimyo@localhost:5432/daimyo}"
+  TEST_NATS_URL:
+    sh: echo "${DAIMYO_TEST_NATS_URL:-nats://localhost:4222}"
+  TEST_S3_URL:
+    sh: echo "${DAIMYO_TEST_S3_URL:-http://localhost:9000}"
+
+env:
+  DAIMYO_TEST_DATABASE_URL: "{{.TEST_DATABASE_URL}}"
+  DAIMYO_TEST_NATS_URL: "{{.TEST_NATS_URL}}"
+  DAIMYO_TEST_S3_URL: "{{.TEST_S3_URL}}"
+  # `cargo sqlx prepare` and non-offline builds talk to the running stack.
+  DATABASE_URL: "{{.TEST_DATABASE_URL}}"
+
+tasks:
+  default:
+    desc: Run the workspace test suite against the dev stack
+    cmds:
+      - task: test
+
+  dev:up:
+    desc: Start the dev stack (PostgreSQL 17, NATS 2.11 + JetStream, S3)
+    cmds:
+      - docker compose -f {{.COMPOSE_FILE}} up -d
+      - |
+        echo "waiting for the stack to become healthy..."
+        while [ "$$(docker compose -f {{.COMPOSE_FILE}} ps --status running --quiet | wc -l)" != "3" ]; do
+          sleep 1
+        done
+      - docker compose -f {{.COMPOSE_FILE}} ps
+
+  dev:down:
+    desc: Stop the dev stack
+    cmds:
+      - docker compose -f {{.COMPOSE_FILE}} down
+
+  dev:reset:
+    desc: Recreate the dev stack, dropping its volumes
+    cmds:
+      - docker compose -f {{.COMPOSE_FILE}} down -v
+      - task: dev:up
+
+  fmt:
+    desc: Format the workspace
+    cmds:
+      - cargo fmt --all
+
+  lint:
+    desc: Clippy with warnings denied
+    cmds:
+      - cargo clippy --workspace --all-targets -- -D warnings
+
+  build:
+    desc: Build the workspace from the committed offline query cache
+    cmds:
+      - SQLX_OFFLINE=true cargo build --workspace
+
+  test:
+    desc: Run the workspace test suite (needs the dev stack)
+    cmds:
+      - cargo test --workspace
+
+  sqlx:prepare:
+    desc: Regenerate the committed .sqlx offline query cache
+    cmds:
+      - cargo sqlx prepare --workspace -- --all-targets

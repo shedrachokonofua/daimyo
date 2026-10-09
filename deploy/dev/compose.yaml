@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: daimyo-postgres
+    environment:
+      POSTGRES_USER: daimyo
+      POSTGRES_PASSWORD: daimyo
+      POSTGRES_DB: daimyo
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./initdb.sql:/docker-entrypoint-initdb.d/10-daimyo-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U daimyo -d daimyo"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # NATS 2.11 with JetStream. The `-alpine` variant of the very same release is
+  # used because the default (scratch) image ships no shell, so it cannot run a
+  # healthcheck command.
+  nats:
+    image: nats:2.11-alpine
+    container_name: daimyo-nats
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget -q --spider http://127.0.0.1:8222/healthz?js-enabled-only=true",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  # MinIO is not published on Docker Hub any more, so the dev stack runs RustFS,
+  # an S3-API-compatible server that speaks the same protocol on the same ports.
+  minio:
+    image: rustfs/rustfs:latest
+    container_name: daimyo-minio
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  minio-init:
+    image: amazon/aws-cli:latest
+    container_name: daimyo-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - aws --endpoint-url=http://minio:9000 s3 mb s3://daimyo-dev
+
+volumes:
+  nats-data:
+  minio-data:

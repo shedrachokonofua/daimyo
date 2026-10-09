@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO orgs (org_id, spec, generation, updated_at)\n        VALUES ($1, $2, $3, now())\n        ON CONFLICT (org_id) DO UPDATE\n            SET spec = EXCLUDED.spec,\n                generation = EXCLUDED.generation,\n                updated_at = now()\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "16eb8f3c2fc45dfafd8ac6750345869298ede13f219091f8aea01bfebc5973b8"
+}

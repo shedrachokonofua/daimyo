@@ -1,0 +1,2 @@
+channel = "1.97"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,19 @@
+[package]
+name = "daimyo-store"
+description = "sqlx queries, migrations and row-level-security session setup for Daimyo."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+daimyo-types.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+chrono.workspace = true
+ulid.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
