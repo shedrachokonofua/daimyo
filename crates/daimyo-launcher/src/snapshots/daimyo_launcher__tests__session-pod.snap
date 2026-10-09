@@ -1,0 +1,184 @@
+---
+source: crates/daimyo-launcher/src/tests.rs
+expression: pod
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    daimyo.shdr.ch/agent: marrow
+    daimyo.shdr.ch/org: seven30
+    daimyo.shdr.ch/project: marrow
+    daimyo.shdr.ch/run: 01J9Z8GYB2M3N4P5Q6R7S8T9V0
+  name: run-01j9z8gyb2m3n4p5q6r7s8t9v0
+  namespace: seven30-runs
+spec:
+  activeDeadlineSeconds: 3900
+  automountServiceAccountToken: false
+  containers:
+    - env:
+        - name: DAIMYO_API_URL
+          value: "http://127.0.0.1:15003"
+        - name: DAIMYO_CONFIG
+          value: /run/config/bundle.json
+        - name: DAIMYO_GIT_BASE_URL
+          value: "http://127.0.0.1:15002"
+        - name: DAIMYO_MODEL_BASE_URL
+          value: "http://127.0.0.1:15001/v1"
+        - name: DAIMYO_RUN_ID
+          value: 01J9Z8GYB2M3N4P5Q6R7S8T9V0
+        - name: DAIMYO_WORKSPACE
+          value: /workspace
+        - name: TRACEPARENT
+          value: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+      image: "registry.example/seven30/marrow@sha256:0123456789abcdef"
+      imagePullPolicy: IfNotPresent
+      name: agent
+      ports:
+        - containerPort: 8080
+          protocol: TCP
+      readinessProbe:
+        failureThreshold: 3
+        httpGet:
+          path: /readyz
+          port: 8080
+          scheme: HTTP
+        periodSeconds: 2
+        timeoutSeconds: 1
+      resources:
+        limits:
+          cpu: "1"
+          memory: 2Gi
+        requests:
+          cpu: "1"
+          memory: 2Gi
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: true
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - mountPath: /run/config
+          name: config
+          readOnly: true
+        - mountPath: /workspace
+          name: workspace
+  initContainers:
+    - command:
+        - daimyo-sidecar
+        - restore
+        - "--url"
+        - "https://s3.example/sessions/workspace-3.tar.zst?X-Amz-Signature=abc"
+        - "--dir"
+        - /workspace
+      env:
+        - name: DAIMYO_SIDECAR_SPOOL
+          value: /sidecar-spool
+      image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
+      imagePullPolicy: IfNotPresent
+      name: restore-workspace
+      resources:
+        limits:
+          cpu: 50m
+          memory: 64Mi
+        requests:
+          cpu: 50m
+          memory: 64Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: true
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - mountPath: /workspace
+          name: workspace
+          readOnly: false
+        - mountPath: /sidecar-spool
+          name: sidecar-spool
+          readOnly: false
+    - image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
+      imagePullPolicy: IfNotPresent
+      name: daimyo-sidecar
+      ports:
+        - containerPort: 15000
+          protocol: TCP
+      readinessProbe:
+        failureThreshold: 3
+        httpGet:
+          path: /readyz
+          port: 15000
+          scheme: HTTP
+        periodSeconds: 2
+        timeoutSeconds: 1
+      resources:
+        limits:
+          cpu: 50m
+          memory: 64Mi
+        requests:
+          cpu: 50m
+          memory: 64Mi
+      restartPolicy: Always
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: true
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - mountPath: /grants
+          name: grants
+          readOnly: true
+        - mountPath: /workspace
+          name: workspace
+          readOnly: true
+        - mountPath: /sidecar-spool
+          name: sidecar-spool
+          readOnly: false
+  restartPolicy: Never
+  runtimeClassName: kata
+  securityContext:
+    fsGroup: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  serviceAccountName: ""
+  volumes:
+    - name: grants
+      secret:
+        items:
+          - key: grants.json
+            path: grants.json
+        secretName: run-01j9z8gyb2m3n4p5q6r7s8t9v0-grants
+    - configMap:
+        items:
+          - key: bundle.json
+            path: bundle.json
+        name: run-01j9z8gyb2m3n4p5q6r7s8t9v0-config
+      name: config
+    - emptyDir:
+        sizeLimit: 4Gi
+      name: workspace
+    - emptyDir: {}
+      name: sidecar-spool

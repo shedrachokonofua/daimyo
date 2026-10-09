@@ -24,7 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
 use crate::error::Error;
+use crate::grants::GrantsWatch;
 use crate::proxy::{self, ProxyBody, ProxyClient};
+use crate::snapshot;
 
 /// How long a draining connection may outlive SIGTERM before the process exits.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -36,6 +38,12 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result<(), Error> {
     let client = proxy::client();
     let (drain_tx, drain_rx) = watch::channel(false);
+    let grants = Arc::new(GrantsWatch::new(
+        config.grants_path.clone(),
+        config.grants.clone(),
+    ));
+    let workspace = snapshot::workspace_dir();
+    let spool = snapshot::spool_dir();
 
     // Readiness binds and starts serving before any proxy port, so a probe
     // during startup sees 503 rather than a refused connection, and a later
@@ -44,6 +52,9 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     let ready = Arc::new(AtomicBool::new(false));
     let local = LocalSet::new();
     let readiness_flag = Arc::clone(&ready);
+    let grants_for_ready = Arc::clone(&grants);
+    let workspace_for_ready = workspace.clone();
+    let spool_for_ready = spool.clone();
     let drain = drain_rx.clone();
     let readiness_shutdown = shutdown.clone();
     let (serving_tx, serving) = watch::channel(false);
@@ -56,10 +67,21 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             Some(serving_tx),
             move |stream| {
                 let ready = Arc::clone(&readiness_flag);
+                let grants = Arc::clone(&grants_for_ready);
+                let workspace = workspace_for_ready.clone();
+                let spool = spool_for_ready.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
-                        service_fn(move |request| readiness_response(Arc::clone(&ready), request)),
+                        service_fn(move |request| {
+                            readiness_response(
+                                Arc::clone(&ready),
+                                Arc::clone(&grants),
+                                workspace.clone(),
+                                spool.clone(),
+                                request,
+                            )
+                        }),
                     )
                     .into_owned()
             },
@@ -115,6 +137,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
 
     for (listener, socket) in bound {
         let client = client.clone();
+        let grants = Arc::clone(&grants);
         let drain = drain_rx.clone();
         let shutdown = shutdown.clone();
         let listener = Arc::new(listener);
@@ -122,12 +145,13 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             let builder = Builder::new(TokioExecutor::new());
             accept(socket, drain, shutdown, None, move |stream| {
                 let listener = listener.clone();
+                let grants = Arc::clone(&grants);
                 let client = client.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |request| {
-                            proxy_request(listener.clone(), client.clone(), request)
+                            proxy_request(listener.clone(), grants.clone(), client.clone(), request)
                         }),
                     )
                     .into_owned()
@@ -245,19 +269,65 @@ async fn drive<Svc, B>(
     }
 }
 /// Forwards one request through the listener's first matching route.
+///
+/// The route is rebuilt from the grants file when that file's mtime changed,
+/// so a renewed Secret takes effect on the next request (X5).
 async fn proxy_request(
     listener: Arc<Listener>,
+    grants: Arc<GrantsWatch>,
     client: ProxyClient,
     request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    let listener = refreshed(&listener, &grants);
     Ok(proxy::dispatch(&listener, &client, request).await)
 }
 
-/// Answers one readiness probe: 200 on `/readyz` once bound, 503 before, 404 otherwise.
+/// A listener whose routes match the grants currently on disk.
+///
+/// Falls back to the listener built at startup when the reloaded file cannot
+/// be turned into routes, so a bad rewrite does not open or drop the port.
+fn refreshed(listener: &Listener, grants: &GrantsWatch) -> Listener {
+    let current = grants.current();
+    match SidecarConfig::from_grants_at(listener_path(grants), current) {
+        Ok(config) => config
+            .listeners()
+            .into_iter()
+            .find(|planned| planned.bind == listener.bind)
+            .unwrap_or_else(|| listener.clone()),
+        Err(error) => {
+            tracing::warn!(%error, "reloaded grants did not build routes; keeping the previous listener");
+            listener.clone()
+        }
+    }
+}
+
+/// The path [`GrantsWatch`] is watching; recovered from the watch itself.
+fn listener_path(grants: &GrantsWatch) -> std::path::PathBuf {
+    grants.path().to_path_buf()
+}
+
+/// Answers readiness, and `POST /snapshot` once the sidecar is ready.
 async fn readiness_response(
     ready: Arc<AtomicBool>,
+    grants: Arc<GrantsWatch>,
+    workspace: std::path::PathBuf,
+    spool: std::path::PathBuf,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    if request.uri().path() == "/snapshot" {
+        if !ready.load(Ordering::Acquire) {
+            return Ok(text(StatusCode::SERVICE_UNAVAILABLE, "not ready"));
+        }
+        let _ = grants.current();
+        return match snapshot::handle(&workspace, &spool, request).await {
+            Ok(Some(response)) => Ok(response),
+            Ok(None) => Ok(text(StatusCode::NOT_FOUND, "not found")),
+            Err(error) => {
+                tracing::warn!(%error, "snapshot failed");
+                Ok(text(StatusCode::INTERNAL_SERVER_ERROR, "snapshot failed"))
+            }
+        };
+    }
     let response = if request.uri().path() == "/readyz" {
         if ready.load(Ordering::Acquire) {
             Response::new(Full::new(Bytes::from_static(b"ok")))

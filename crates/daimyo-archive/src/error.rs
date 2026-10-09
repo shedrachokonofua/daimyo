@@ -37,6 +37,14 @@ pub enum ArchiveError {
     /// Reading the audit chain failed.
     #[error(transparent)]
     Audit(#[from] StoreError),
+
+    /// A session workspace key is not
+    /// `sessions/<project>/<agent>/<session_id>/workspace-<n>.tar.zst`.
+    #[error("invalid session workspace key {key:?}")]
+    InvalidKey {
+        /// The rejected key.
+        key: String,
+    },
 }
 
 /// The archive's result alias.

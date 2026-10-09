@@ -519,3 +519,50 @@ async fn export_reports_the_first_broken_record_of_a_tampered_chain() {
         }
     }
 }
+
+#[tokio::test]
+async fn presigned_put_and_get_round_trip_a_session_workspace() {
+    use std::time::Duration;
+
+    use daimyo_archive::{DEFAULT_PRESIGN_TTL, SessionWorkspace, session_workspace_key};
+
+    let session = ulid::Ulid::generate().to_string();
+    let key = session_workspace_key("marrow", "notes", &session, 1);
+    let workspace = SessionWorkspace::new(ObjectStores::new(&storage()));
+    let put = workspace
+        .presign_put(BUCKET, &key, DEFAULT_PRESIGN_TTL)
+        .await
+        .unwrap();
+    let body = b"workspace-bytes";
+    let response = reqwest::Client::new()
+        .put(put)
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+
+    let get = workspace
+        .presign_get(BUCKET, &key, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let fetched = reqwest::Client::new().get(get).send().await.unwrap();
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), body);
+
+    let store = ObjectStores::new(&storage()).for_bucket(BUCKET).unwrap();
+    store.delete(&Path::from(key)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_key_outside_sessions_is_not_presigned() {
+    use std::time::Duration;
+
+    use daimyo_archive::SessionWorkspace;
+
+    let workspace = SessionWorkspace::new(ObjectStores::new(&storage()));
+    let error = workspace
+        .presign_put(BUCKET, "runs/not/a/session", Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ArchiveError::InvalidKey { .. }));
+}

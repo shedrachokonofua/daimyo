@@ -10,10 +10,13 @@ use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+pub mod archive;
 pub mod config;
 pub mod error;
+pub mod grants;
 pub mod proxy;
 pub mod server;
+pub mod snapshot;
 
 use config::SidecarConfig;
 use error::Error;
@@ -28,6 +31,10 @@ mod git_tests;
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -94,10 +101,20 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Loads grants, installs tracing, and serves until SIGTERM.
+/// Loads grants and either restores a workspace or serves until SIGTERM.
+///
+/// `daimyo-sidecar restore --url <presigned GET> --dir <path>` is the init
+/// container: it downloads the archive and extracts it, then exits. With no
+/// subcommand the process is the native sidecar.
 async fn run() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("restore") {
+        init_tracing();
+        return snapshot::restore_command(&args[1..]).await;
+    }
     init_tracing();
-    let config = SidecarConfig::load(grants_arg().as_deref())?;
+    let grants_path = grants_arg();
+    let config = SidecarConfig::load(grants_path.as_deref())?;
     tracing::info!(
         run = %config.grants.run,
         proxies = config.routes().count(),

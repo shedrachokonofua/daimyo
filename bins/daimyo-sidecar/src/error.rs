@@ -55,4 +55,29 @@ pub enum Error {
         /// The underlying I/O error.
         source: std::io::Error,
     },
+    /// Packing, uploading, or extracting a workspace snapshot failed.
+    #[error("{context}: {source}")]
+    Io {
+        /// What the sidecar was doing.
+        context: String,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+    /// The snapshot request body was not `{"url": "..."}`.
+    #[error("invalid snapshot request: {0}")]
+    SnapshotRequest(String),
+    /// The presigned upload or download failed.
+    #[error("snapshot transfer failed: {0}")]
+    Upload(String),
+    /// The workspace archive would exceed the 5 GiB cap (§17).
+    #[error("workspace archive exceeds the 5 GiB cap")]
+    TooLarge,
+    /// A tar entry or link target would leave the restore directory.
+    #[error("tar entry {entry} escapes the destination: {source}")]
+    PathEscape {
+        /// The entry that was rejected.
+        entry: String,
+        /// Why it was rejected.
+        source: std::io::Error,
+    },
 }

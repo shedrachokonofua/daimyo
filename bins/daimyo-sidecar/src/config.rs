@@ -168,6 +168,8 @@ pub struct Listener {
 /// The listeners a grants file implies: readiness plus one proxy per grant kind.
 #[derive(Debug)]
 pub struct SidecarConfig {
+    /// Where the grants were loaded from; the proxy re-reads this file.
+    pub grants_path: PathBuf,
     /// The loaded grants file.
     pub grants: GrantsFile,
     /// Model grant proxy, when the file contains one.
@@ -189,12 +191,23 @@ impl SidecarConfig {
             source,
         })?;
         let grants: GrantsFile =
-            serde_json::from_slice(&bytes).map_err(|source| Error::ParseGrants { path, source })?;
-        Self::from_grants(grants)
+            serde_json::from_slice(&bytes).map_err(|source| Error::ParseGrants {
+                path: path.clone(),
+                source,
+            })?;
+        Self::from_grants_at(path, grants)
     }
 
     /// Builds the listener plan from an already-parsed grants file.
+    ///
+    /// The path is recorded so the proxy can re-read the file; tests that
+    /// never rewrite grants pass a dummy path.
     pub fn from_grants(grants: GrantsFile) -> Result<Self, Error> {
+        Self::from_grants_at(PathBuf::from(DEFAULT_GRANTS_FILE), grants)
+    }
+
+    /// [`from_grants`](Self::from_grants) with the path the file was read from.
+    pub fn from_grants_at(path: PathBuf, grants: GrantsFile) -> Result<Self, Error> {
         let mut model = None;
         let mut git = None;
         let mut daimyo_api = None;
@@ -266,6 +279,7 @@ impl SidecarConfig {
             }
         }
         Ok(Self {
+            grants_path: path,
             grants,
             model,
             git,

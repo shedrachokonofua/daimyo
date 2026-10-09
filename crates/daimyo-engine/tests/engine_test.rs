@@ -825,7 +825,8 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
     // `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/run.json` exists and
     // carries no grant token.
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
-    let store = stores.for_bucket("daimyo-dev").expect("bucket");
+    let store: Arc<dyn object_store::ObjectStore> =
+        stores.for_bucket("daimyo-dev").expect("bucket");
     let prefix = format!(
         "runs/{PROJECT}/{AGENT}/{}/{}/{}",
         row.created_at.format("%Y"),

@@ -72,6 +72,8 @@ fn spec() -> LaunchSpec {
         deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
         sidecar_image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210".to_owned(),
         namespace: "seven30-runs".to_owned(),
+        restore: None,
+        workspace_readonly_in_sidecar: false,
     }
 }
 
@@ -222,6 +224,24 @@ fn the_secret_and_config_map_hold_the_run_inputs() {
             .map(String::as_str),
         Some("{\"model\":\"marrow-author\"}")
     );
+}
+
+#[test]
+fn a_session_pod_restores_then_mounts_the_workspace_read_only() {
+    let mut spec = spec();
+    spec.restore = Some(
+        Url::parse("https://s3.example/sessions/workspace-3.tar.zst?X-Amz-Signature=abc").unwrap(),
+    );
+    spec.workspace_readonly_in_sidecar = true;
+    let pod = {
+        let mut rendered = manifest::run_objects(&spec, &config()).pod;
+        let seconds = (spec.deadline + chrono::TimeDelta::seconds(300)
+            - "2026-10-06T20:15:00Z".parse::<DateTime<Utc>>().unwrap())
+        .num_seconds();
+        rendered.spec.as_mut().unwrap().active_deadline_seconds = Some(seconds);
+        serde_json::to_value(rendered).unwrap()
+    };
+    insta::assert_yaml_snapshot!("session-pod", pod);
 }
 
 #[tokio::test]

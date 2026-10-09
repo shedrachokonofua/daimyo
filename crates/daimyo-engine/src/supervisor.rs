@@ -741,6 +741,8 @@ impl Supervisor {
             deadline: self.row.deadline,
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::runs_namespace(&self.context.org),
+            restore: None,
+            workspace_readonly_in_sidecar: false,
         }
     }
 }

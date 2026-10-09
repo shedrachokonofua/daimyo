@@ -19,6 +19,10 @@ futures.workspace = true
 bytes.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+url.workspace = true
+http.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
+reqwest.workspace = true
+ulid.workspace = true

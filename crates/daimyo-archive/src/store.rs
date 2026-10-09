@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use object_store::ObjectStore;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3, AmazonS3Builder};
 
 use crate::error::{ArchiveError, Result};
 
@@ -48,7 +47,7 @@ impl StorageConfig {
 #[derive(Debug)]
 pub struct ObjectStores {
     config: StorageConfig,
-    buckets: Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
+    buckets: Mutex<HashMap<String, Arc<AmazonS3>>>,
 }
 
 impl ObjectStores {
@@ -61,7 +60,10 @@ impl ObjectStores {
     }
 
     /// Returns the object store for `bucket`, building it on first use.
-    pub fn for_bucket(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
+    ///
+    /// The concrete client implements [`object_store::signer::Signer`], so
+    /// callers can presign without a second client.
+    pub fn for_bucket(&self, bucket: &str) -> Result<Arc<AmazonS3>> {
         let mut buckets = self
             .buckets
             .lock()
@@ -76,7 +78,7 @@ impl ObjectStores {
 }
 
 /// Builds an S3 client for one bucket against the configured endpoint.
-fn build_store(config: &StorageConfig, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
+fn build_store(config: &StorageConfig, bucket: &str) -> Result<Arc<AmazonS3>> {
     let client = AmazonS3Builder::new()
         .with_endpoint(&config.endpoint)
         .with_bucket_name(bucket)

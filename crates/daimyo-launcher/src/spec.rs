@@ -33,6 +33,15 @@ pub struct LaunchSpec {
     pub sidecar_image: String,
     /// The `<org>-runs` namespace the run lands in.
     pub namespace: String,
+    /// Presigned GET of a saved workspace. When set, an init container runs
+    /// `daimyo-sidecar restore` into `/workspace` before the agent starts (§11a.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Url>,
+    /// Mount `/workspace` read-only into the sidecar so it can snapshot it.
+    ///
+    /// Session pods set this; one-shot runs leave the sidecar off the workspace.
+    #[serde(default)]
+    pub workspace_readonly_in_sidecar: bool,
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -47,6 +56,11 @@ impl std::fmt::Debug for LaunchSpec {
             .field("deadline", &self.deadline)
             .field("sidecar_image", &self.sidecar_image)
             .field("namespace", &self.namespace)
+            .field("restore", &self.restore.as_ref().map(|_| "<url>"))
+            .field(
+                "workspace_readonly_in_sidecar",
+                &self.workspace_readonly_in_sidecar,
+            )
             .finish()
     }
 }

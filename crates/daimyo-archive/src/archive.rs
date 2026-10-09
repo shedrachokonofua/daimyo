@@ -50,7 +50,7 @@ impl RunArchive {
         record: &RunRecord,
         events: &[CloudEvent],
     ) -> Result<ArchiveRef> {
-        let store = self.stores.for_bucket(bucket)?;
+        let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
         let prefix = run_prefix(&record.key());
 
         put_json(&store, &format!("{prefix}/run.json"), record).await?;
@@ -89,7 +89,7 @@ impl RunArchive {
         max: u64,
     ) -> Result<ArtifactRef> {
         validate_name(name)?;
-        let store = self.stores.for_bucket(bucket)?;
+        let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
         let key = artifact_key(run, name);
         let size = write_capped(&store, &key, body, max.min(MAX_ARTIFACT_BYTES)).await?;
         Ok(ArtifactRef {

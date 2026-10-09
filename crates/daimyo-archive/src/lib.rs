@@ -10,6 +10,7 @@ mod archive;
 mod audit;
 mod error;
 mod record;
+mod session;
 mod store;
 
 pub use archive::{MAX_ARTIFACT_BYTES, RunArchive};
@@ -17,5 +18,8 @@ pub use audit::{AuditExporter, ExportReport};
 pub use error::{ArchiveError, Result};
 pub use record::{
     ArchiveRef, ArchivedGrant, ArchivedRevision, ArtifactRef, Cost, RunKey, RunRecord, Timings,
+};
+pub use session::{
+    DEFAULT_PRESIGN_TTL, MAX_WORKSPACE_BYTES, SessionWorkspace, session_workspace_key,
 };
 pub use store::{ObjectStores, StorageConfig};

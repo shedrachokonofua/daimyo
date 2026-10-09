@@ -47,6 +47,13 @@ pub(crate) const CONFIG_KEY: &str = "bundle.json";
 const WORKSPACE_VOLUME: &str = "workspace";
 /// Where the agent sees its scratch volume.
 const WORKSPACE_MOUNT: &str = "/workspace";
+/// The sidecar's spool emptyDir: snapshot archives land here, never on the
+/// read-only workspace mount.
+const SPOOL_VOLUME: &str = "sidecar-spool";
+/// Where the sidecar writes its snapshot spool.
+const SPOOL_MOUNT: &str = "/sidecar-spool";
+/// Name of the restore init container, ahead of the native sidecar.
+const RESTORE_CONTAINER: &str = "restore-workspace";
 
 /// Grace added to the run deadline for `activeDeadlineSeconds` (§8.3).
 const DEADLINE_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(300);
@@ -137,6 +144,19 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
                 .collect(),
         )
     };
+    let mut init = Vec::new();
+    if spec.restore.is_some() {
+        init.push(restore(cfg, &sidecar_image, spec));
+    }
+    init.push(sidecar(cfg, &sidecar_image, spec));
+    let mut volumes = vec![
+        grants_volume(spec),
+        config_volume(spec),
+        workspace_volume(spec),
+    ];
+    if spec.workspace_readonly_in_sidecar || spec.restore.is_some() {
+        volumes.push(spool_volume());
+    }
     Pod {
         metadata: meta.clone(),
         spec: Some(PodSpec {
@@ -148,13 +168,9 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
             service_account_name: Some("".to_owned()),
             image_pull_secrets: pull_secrets,
             security_context: Some(pod_security_context()),
-            init_containers: Some(vec![sidecar(cfg, &sidecar_image)]),
+            init_containers: Some(init),
             containers: vec![agent(spec, cfg)],
-            volumes: Some(vec![
-                grants_volume(spec),
-                config_volume(spec),
-                workspace_volume(spec),
-            ]),
+            volumes: Some(volumes),
             ..PodSpec::default()
         }),
         ..Pod::default()
@@ -178,7 +194,27 @@ fn pod_security_context() -> PodSecurityContext {
     }
 }
 
-fn sidecar(cfg: &KataConfig, image: &str) -> Container {
+fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
+    let mut mounts = vec![VolumeMount {
+        name: GRANTS_VOLUME.to_owned(),
+        mount_path: GRANTS_MOUNT.to_owned(),
+        read_only: Some(true),
+        ..VolumeMount::default()
+    }];
+    if spec.workspace_readonly_in_sidecar {
+        mounts.push(VolumeMount {
+            name: WORKSPACE_VOLUME.to_owned(),
+            mount_path: WORKSPACE_MOUNT.to_owned(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        });
+        mounts.push(VolumeMount {
+            name: SPOOL_VOLUME.to_owned(),
+            mount_path: SPOOL_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
+    }
     Container {
         name: SIDECAR_CONTAINER.to_owned(),
         image: Some(image.to_owned()),
@@ -196,12 +232,54 @@ fn sidecar(cfg: &KataConfig, image: &str) -> Container {
             "probe".to_owned(),
         ])),
         security_context: Some(restricted_security_context()),
-        volume_mounts: Some(vec![VolumeMount {
-            name: GRANTS_VOLUME.to_owned(),
-            mount_path: GRANTS_MOUNT.to_owned(),
-            read_only: Some(true),
-            ..VolumeMount::default()
+        volume_mounts: Some(mounts),
+        resources: Some(small_resources()),
+        ..Container::default()
+    }
+}
+
+/// Init container that extracts a saved workspace before the agent starts.
+///
+/// It shares the sidecar image and writes into the workspace emptyDir. The
+/// root filesystem stays read-only; the spool holds the download.
+fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
+    let url = spec
+        .restore
+        .as_ref()
+        .map(|url| url.as_str().to_owned())
+        .unwrap_or_default();
+    Container {
+        name: RESTORE_CONTAINER.to_owned(),
+        image: Some(image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(vec![
+            "daimyo-sidecar".to_owned(),
+            "restore".to_owned(),
+            "--url".to_owned(),
+            url,
+            "--dir".to_owned(),
+            WORKSPACE_MOUNT.to_owned(),
+        ]),
+        env: Some(vec![EnvVar {
+            name: "DAIMYO_SIDECAR_SPOOL".to_owned(),
+            value: Some(SPOOL_MOUNT.to_owned()),
+            value_from: None,
         }]),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: WORKSPACE_VOLUME.to_owned(),
+                mount_path: WORKSPACE_MOUNT.to_owned(),
+                read_only: Some(false),
+                ..VolumeMount::default()
+            },
+            VolumeMount {
+                name: SPOOL_VOLUME.to_owned(),
+                mount_path: SPOOL_MOUNT.to_owned(),
+                read_only: Some(false),
+                ..VolumeMount::default()
+            },
+        ]),
         resources: Some(small_resources()),
         ..Container::default()
     }
@@ -285,7 +363,7 @@ fn exec_probe(command: Vec<String>) -> Probe {
 }
 
 /// The restricted profile: no root, no privilege escalation, no capabilities,
-/// read-only root filesystem.
+/// read-only root filesystem. Snapshot and restore write only to mounted emptyDirs.
 fn restricted_security_context() -> SecurityContext {
     SecurityContext {
         allow_privilege_escalation: Some(false),
@@ -372,6 +450,17 @@ fn workspace_volume(spec: &LaunchSpec) -> Volume {
             size_limit: Some(Quantity(spec.resources.workspace.clone())),
             ..EmptyDirVolumeSource::default()
         }),
+        ..Volume::default()
+    }
+}
+
+/// EmptyDir the sidecar spools a snapshot into. Unsized: the 5 GiB cap is
+/// enforced by the sidecar before the upload, and the workspace volume already
+/// bounds the tree being archived.
+fn spool_volume() -> Volume {
+    Volume {
+        name: SPOOL_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource::default()),
         ..Volume::default()
     }
 }

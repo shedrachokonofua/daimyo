@@ -30,7 +30,14 @@ tracing-subscriber.workspace = true
 thiserror.workspace = true
 # Selects the workspace-wide rustls crypto provider (aws-lc-rs) at startup.
 rustls = { workspace = true, features = ["aws-lc-rs"] }
+sha2.workspace = true
+hex.workspace = true
+tar.workspace = true
+zstd.workspace = true
+daimyo-archive.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
 axum.workspace = true
+ulid.workspace = true
