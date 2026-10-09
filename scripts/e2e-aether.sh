@@ -322,7 +322,10 @@ for _ in $(seq 1 90); do
   sleep 5
 done
 if [ "$READY" != "True" ]; then
-  "${KUBECTL[@]}" -n "$CFG_NS" get agent echo -o yaml 2>/dev/null | tail -n 20
+  log "agent status:"
+  "${KUBECTL[@]}" -n "$CFG_NS" get agent echo -o yaml 2>/dev/null | sed -n '/status:/,$p'
+  log "server log tail:"
+  "${KUBECTL[@]}" -n "$SYS_NS" logs "deploy/${FULLNAME}-server" --tail=50 2>&1 | tail -n 50
   fail "agent echo never became Ready"
 fi
 
