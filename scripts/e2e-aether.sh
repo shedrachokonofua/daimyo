@@ -212,6 +212,7 @@ mirror_configmap "$WORK/test-issuer.yaml" test-issuer-app "$ROOT/deploy/e2e/test
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/fake-litellm --timeout=240s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/test-issuer --timeout=240s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/e2e-s3 --timeout=240s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-s3-init --timeout=300s >/dev/null
 
 log "creating litellm + postgres secrets"
 "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
