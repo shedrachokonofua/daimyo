@@ -384,6 +384,95 @@ fn workflow_run_doc() -> Value {
     })
 }
 
+/// Serves the session routes `chat_from` issues, then returns the base URL
+/// once the listener accepts connections.
+async fn chat_api() -> String {
+    let session = Json(json!({
+        "id": "01JA0EXK2CHVARG90P8QW3S7D5", "org": "seven30",
+        "project": "marrow", "agent": "echo", "operation": "say",
+        "revision": "r-1", "owner": "user:alice", "state": "hot",
+        "idleTtl": 600, "maxLifetime": 604800,
+        "expiresAt": "2026-10-16T00:00:00Z", "workspaceRef": Value::Null,
+        "checkpoint": Value::Null, "nextTurn": 1,
+        "createdAt": "2026-10-09T00:00:00Z", "updatedAt": "2026-10-09T00:00:00Z",
+        "endedAt": Value::Null,
+    }));
+    let app = Router::new()
+        .route(
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
+            axum::routing::post({
+                let session = session.clone();
+                move || {
+                    let session = session.clone();
+                    async move { session }
+                }
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}/messages",
+            axum::routing::post({
+                let session = session.clone();
+                move || {
+                    let session = session.clone();
+                    async move {
+                        Json(json!({
+                            "session": session.0,
+                            "run": {
+                                "id": "01JA0EXK2CHVARG90P8QW3S7D6", "org": "seven30",
+                                "project": "marrow", "agent": "echo", "operation": "say",
+                                "revision": "r-1", "state": "succeeded",
+                                "failureReason": Value::Null, "result": {"echo": "hi"},
+                                "blocked": Value::Null,
+                                "createdAt": "2026-10-09T00:00:00Z",
+                                "updatedAt": "2026-10-09T00:00:00Z",
+                                "endedAt": "2026-10-09T00:00:01Z",
+                                "deadline": "2026-10-09T01:00:00Z",
+                            },
+                            "turn": 1,
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/runs/{id}/events",
+            get(|| async {
+                "id: 1\nevent: daimyo.run.state.v1\ndata: {\"sequence\":1,\"type\":\"daimyo.run.state.v1\",\"data\":{\"state\":\"succeeded\"}}\n\n"
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the mock binds");
+    let address: SocketAddr = listener.local_addr().expect("local address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn chat_scripts_two_messages_and_leaves() {
+    let server = chat_api().await;
+    let client = Client::new(ClientConfig {
+        server,
+        token: Some("token".to_owned()),
+    })
+    .expect("client builds");
+    let input = tokio::io::BufReader::new("hello\nsecond\n/quit\n".as_bytes());
+    let code = daimyoctl::commands::chat_from(
+        &client,
+        "seven30/marrow/echo.say",
+        None,
+        None,
+        None,
+        Format::Table,
+        input,
+    )
+    .await
+    .expect("chat succeeds");
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+}
+
 /// Serves the two `GET` routes `eval compare` issues, then returns the base
 /// URL once the listener accepts connections.
 async fn mock_api() -> String {

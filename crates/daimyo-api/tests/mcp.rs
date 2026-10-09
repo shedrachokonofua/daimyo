@@ -33,7 +33,7 @@ const OPERATION: &str = "say";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
 
-/// The §14.3 tool list minus the `session_*` tools, in order.
+/// The §14.3 tool list, in order.
 const EXPECTED_TOOLS: &[&str] = &[
     "agents_list",
     "agent_get",
@@ -41,6 +41,11 @@ const EXPECTED_TOOLS: &[&str] = &[
     "run_get",
     "run_cancel",
     "run_events_tail",
+    "session_create",
+    "session_send",
+    "session_events_tail",
+    "sessions_list",
+    "session_close",
     "workflow_start",
     "workflow_run_get",
     "humantasks_list",

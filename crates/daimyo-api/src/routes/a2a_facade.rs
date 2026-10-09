@@ -10,10 +10,11 @@
 //! status-updates with the §13.4 vocabulary, and the final status carries
 //! `{result}` / `{blocked}` or a failed state.
 //!
-//! A message carrying a `contextId` is reserved for M6 (context id →
-//! session). The facade accepts and ignores it today: every message starts a
-//! fresh run and the context id is echoed on the task, so clients that always
-//! send one keep working once sessions land.
+//! For an agent with sessions enabled, a message carrying a `contextId` is a
+//! turn of the session with that id: a new context id creates the session
+//! against the operation the data part names, and the same context id queues
+//! another turn (§14.2). Agents without sessions ignore the context id, so a
+//! client that always sends one keeps working.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,7 +40,7 @@ use daimyo_engine::CreateRun;
 use daimyo_store::{agents, endpoints, revisions};
 use daimyo_types::contract::AgentEvent;
 use daimyo_types::events::{CloudEvent, RUN_EVENT_V1, RUN_STATE_V1};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId, SessionId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
@@ -376,25 +377,58 @@ async fn send_message(
         org: path.org.clone(),
         project: path.project.clone(),
         agent: path.agent.clone(),
-        operation,
-        input,
+        operation: operation.clone(),
+        input: input.clone(),
         endpoint: Some("stable".to_owned()),
         idempotency_key: format!("a2a:{message_id}"),
         trigger: TriggerInfo::new(TriggerKind::A2a, principal.sub()),
         deadline: None,
         request_id: None,
     };
-    let view = match state.admission().create_run(principal, &request).await {
-        Ok(view) => view,
+    // Sessions (§14.2): a context id on a session-enabled agent is the
+    // session. A context id that is not a session yet creates one; the same
+    // context id queues another turn. The task id stays the turn's run id.
+    let context = match session_turn(
+        state,
+        principal,
+        path,
+        &operation,
+        &input,
+        &message_id,
+        context_id.as_deref(),
+    )
+    .await
+    {
+        Ok(turn) => turn,
         Err(problem) => return rpc_error_from_problem(id, &problem),
     };
-    // The context id is the M6 seam: accepted, echoed on the task, and
-    // otherwise ignored until sessions land.
-    let _ = context_id;
+    let (view, is_session) = match context {
+        Some(turn) => (turn, true),
+        None => {
+            let run = match state.admission().create_run(principal, &request).await {
+                Ok(view) => view,
+                Err(problem) => return rpc_error_from_problem(id, &problem),
+            };
+            (
+                daimyo_engine::session::TurnView {
+                    session: oneshot_session(&run),
+                    run,
+                    turn: 0,
+                },
+                false,
+            )
+        }
+    };
+    if is_session {
+        // A session turn is owned by the supervisor; answering the accepted
+        // turn's task keeps message/send from blocking on its completion.
+        let task = task_for(state, path, &view.run, &view.session.id);
+        return rpc_result(id, task);
+    }
     if stream {
-        stream_task(state, principal, path, id, &view.id).await
+        stream_task(state, principal, path, id, &view).await
     } else {
-        send_task(state, principal, path, id, &view.id).await
+        send_task(state, principal, path, id, &view).await
     }
 }
 
@@ -437,23 +471,27 @@ async fn send_task(
     principal: &Principal,
     path: &A2aPath,
     id: Value,
-    run: &RunId,
+    turn: &daimyo_engine::session::TurnView,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
     loop {
-        let view = match state.admission().get(principal, run).await {
-            Ok(view) => view,
-            Err(problem) => return rpc_error_from_problem(id, &problem),
+        let view = if turn.run.state.is_terminal() {
+            turn.run.clone()
+        } else {
+            match state.admission().get(principal, &turn.run.id).await {
+                Ok(view) => view,
+                Err(problem) => return rpc_error_from_problem(id, &problem),
+            }
         };
         if view.state.is_terminal() {
-            let task = task_for(state, path, &view);
+            let task = task_for(state, path, &view, &turn.session.id);
             return rpc_result(id, task);
         }
         if tokio::time::Instant::now() >= deadline {
             return rpc_error(
                 id,
                 CODE_TASK_NOT_FOUND,
-                &format!("run {run} did not finish within 600s"),
+                &format!("run {} did not finish within 600s", turn.run.id),
                 None,
             );
         }
@@ -467,19 +505,19 @@ async fn stream_task(
     principal: &Principal,
     path: &A2aPath,
     id: Value,
-    run: &RunId,
+    turn: &daimyo_engine::session::TurnView,
 ) -> Response {
-    let view = match state.admission().get(principal, run).await {
+    let view = match state.admission().get(principal, &turn.run.id).await {
         Ok(view) => view,
         Err(problem) => return rpc_error_from_problem(id, &problem),
     };
-    let context_id = session_seam(&view);
+    let context_id = turn.session.id.to_string();
     let task_id = view.id.to_string();
     let org = view.org.clone();
     let run_id = view.id.clone();
     let store = state.store().share();
     let nats = state.nats.clone();
-    let task = task_for(state, path, &view);
+    let task = task_for(state, path, &view, &turn.session.id);
     let opening = JsonRpcResponse::success(id.clone(), StreamResult::Task(task));
     let frames = async_stream::stream! {
         yield sse_data(&opening);
@@ -552,7 +590,10 @@ async fn tasks_get(
     match state.admission().get(principal, &run).await {
         Ok(view) => match check_agent(path, &view) {
             Some(response) => response,
-            None => rpc_result(id, task_for(state, path, &view)),
+            None => rpc_result(
+                id,
+                task_for(state, path, &view, &run_session(state, &view).await),
+            ),
         },
         Err(problem) => rpc_error_from_problem(id, &problem),
     }
@@ -593,7 +634,10 @@ async fn tasks_cancel(
         );
     }
     match state.admission().cancel(principal, &run, None).await {
-        Ok(view) => rpc_result(id, task_for(state, path, &view)),
+        Ok(view) => rpc_result(
+            id,
+            task_for(state, path, &view, &run_session(state, &view).await),
+        ),
         Err(problem) => rpc_error_from_problem(id, &problem),
     }
 }
@@ -624,7 +668,16 @@ async fn tasks_resubscribe(
     if let Some(response) = check_agent(path, &view) {
         return response;
     }
-    stream_task(state, principal, path, id, &run).await
+    let session = run_session(state, &view).await;
+    let turn = daimyo_engine::session::TurnView {
+        session: daimyo_engine::session::SessionView {
+            id: session,
+            ..oneshot_session(&view)
+        },
+        run: view,
+        turn: 0,
+    };
+    stream_task(state, principal, path, id, &turn).await
 }
 
 /// Rejects a task that names a different agent than the route addresses.
@@ -641,10 +694,18 @@ fn check_agent(path: &A2aPath, view: &daimyo_engine::RunView) -> Option<Response
     }
 }
 
-/// The current task for a run view: id and context id are the run id (§14.2).
-fn task_for(state: &ApiState, path: &A2aPath, view: &daimyo_engine::RunView) -> Task {
-    let context_id = session_seam(view);
-    let (task_state, message) = task_status(view);
+/// The current task for a run view (§14.2).
+///
+/// `session` is the context id: the session a turn belongs to, or the run id
+/// for a one-shot run.
+fn task_for(
+    state: &ApiState,
+    path: &A2aPath,
+    view: &daimyo_engine::RunView,
+    session: &SessionId,
+) -> Task {
+    let context_id = session.to_string();
+    let (task_state, message) = task_status(view, session);
     Task {
         kind: KIND_TASK.to_owned(),
         id: view.id.to_string(),
@@ -660,18 +721,139 @@ fn task_for(state: &ApiState, path: &A2aPath, view: &daimyo_engine::RunView) -> 
     }
 }
 
-/// The M6 seam: the context id a task carries.
+/// The session a run belongs to, or the run id for a one-shot run (§14.2).
+async fn run_session(state: &ApiState, view: &daimyo_engine::RunView) -> SessionId {
+    let fallback = SessionId::new(view.id.as_str()).unwrap_or_else(|_| SessionId::generate());
+    let Ok(mut tx) = state.store().engine_tx().await else {
+        return fallback;
+    };
+    let Ok(Some(row)) = daimyo_store::runs::get(&mut tx, &view.id).await else {
+        return fallback;
+    };
+    row.session_id
+        .as_deref()
+        .and_then(|id| SessionId::new(id).ok())
+        .unwrap_or(fallback)
+}
+
+/// A session view standing in for a one-shot run, so both paths share one shape.
+fn oneshot_session(run: &daimyo_engine::RunView) -> daimyo_engine::session::SessionView {
+    daimyo_engine::session::SessionView {
+        id: SessionId::new(run.id.as_str()).unwrap_or_else(|_| SessionId::generate()),
+        org: run.org.clone(),
+        project: run.project.clone(),
+        agent: run.agent.clone(),
+        operation: run.operation.clone(),
+        revision: run.revision.clone(),
+        owner: String::new(),
+        state: daimyo_types::session::SessionState::Hot,
+        idle_ttl: 0,
+        max_lifetime: 0,
+        expires_at: run.deadline,
+        workspace_ref: None,
+        checkpoint: None,
+        next_turn: 0,
+        created_at: run.created_at,
+        updated_at: run.updated_at,
+        ended_at: run.ended_at,
+    }
+}
+
+/// Routes a message onto a session when the agent has sessions enabled and
+/// the message carries a context id (§14.2).
 ///
-/// Runs carry no session yet, so the task's context id is the run id — the
-/// same value a fresh session would start from. M6 replaces this one function
-/// with the run's session id lookup.
-fn session_seam(view: &daimyo_engine::RunView) -> String {
-    view.id.to_string()
+/// Returns the turn when the message became one, or `None` when the agent
+/// does not serve sessions (the caller creates an ordinary run then). A
+/// context id that is not a session yet creates the session; the same context
+/// id queues the next turn. The context id must be a session id, because that
+/// is what the task echoes back.
+async fn session_turn(
+    state: &ApiState,
+    principal: &Principal,
+    path: &A2aPath,
+    operation: &OperationName,
+    input: &Value,
+    message_id: &str,
+    context_id: Option<&str>,
+) -> Result<Option<daimyo_engine::session::TurnView>, Problem> {
+    let Some(context_id) = context_id else {
+        return Ok(None);
+    };
+    if !agent_sessions_enabled(state, path).await? {
+        return Ok(None);
+    }
+    let session = SessionId::new(context_id).map_err(|_| {
+        Problem::new(ProblemKind::InvalidInput).with_detail(
+            "contextId must be a session id (a 26-character ULID) for a session-enabled agent",
+        )
+    })?;
+    let key = format!("a2a:{message_id}");
+    match state.sessions().get(principal, &session).await {
+        Ok(_) => Ok(Some(
+            state
+                .sessions()
+                .send(
+                    principal,
+                    &session,
+                    &daimyo_engine::session::SendMessage {
+                        input: input.clone(),
+                        interrupt: false,
+                        idempotency_key: key,
+                    },
+                )
+                .await?,
+        )),
+        Err(problem) if problem.kind == ProblemKind::NotFound => {
+            let turn = state
+                .sessions()
+                .bind(
+                    principal,
+                    &session,
+                    &daimyo_engine::session::CreateSession {
+                        org: path.org.clone(),
+                        project: path.project.clone(),
+                        agent: path.agent.clone(),
+                        operation: operation.clone(),
+                        endpoint: Some("stable".to_owned()),
+                        idle_ttl: None,
+                        max_lifetime: None,
+                        message: Some(input.clone()),
+                        idempotency_key: key,
+                    },
+                )
+                .await?;
+            Ok(Some(turn))
+        }
+        Err(problem) => Err(problem),
+    }
+}
+
+/// Whether the agent's spec opts into sessions (§11a.1).
+async fn agent_sessions_enabled(state: &ApiState, path: &A2aPath) -> Result<bool, Problem> {
+    let mut tx = state
+        .store()
+        .org_tx(&path.org)
+        .await
+        .map_err(|err| Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()))?;
+    let row = agents::get(&mut tx, path.org.as_str(), path.agent.as_str())
+        .await
+        .map_err(|err| Problem::new(ProblemKind::Unavailable).with_detail(err.to_string()))?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let spec: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).map_err(|err| {
+        Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!("stored agent spec is unreadable: {err}"))
+    })?;
+    Ok(spec
+        .sessions
+        .as_ref()
+        .is_some_and(|sessions| sessions.enabled))
 }
 
 /// The task status for a run: live runs are `working`, terminal runs carry
 /// the final message with `{result}` / `{blocked}` / failure text.
-fn task_status(view: &daimyo_engine::RunView) -> (TaskState, Option<Message>) {
+fn task_status(view: &daimyo_engine::RunView, session: &SessionId) -> (TaskState, Option<Message>) {
     let agent = |data: Map<String, Value>| Message {
         kind: KIND_MESSAGE.to_owned(),
         role: Role::Agent,
@@ -681,7 +863,7 @@ fn task_status(view: &daimyo_engine::RunView) -> (TaskState, Option<Message>) {
         }],
         message_id: format!("{}-final", view.id),
         task_id: Some(view.id.to_string()),
-        context_id: Some(session_seam(view)),
+        context_id: Some(session.to_string()),
         metadata: None,
         extensions: Vec::new(),
         reference_task_ids: Vec::new(),

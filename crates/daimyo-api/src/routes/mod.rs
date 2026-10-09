@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod openapi;
 pub mod runs;
 pub mod sandboxes;
+pub mod sessions;
 pub mod tasks;
 pub mod webhooks;
 pub mod workflows;
@@ -43,6 +44,19 @@ pub fn router(state: ApiState) -> Router {
         // and the handler strips it.
         .route("/v1/runs/{id}", get(runs::get_run).post(runs::cancel_run))
         .route("/v1/runs/{id}/events", get(runs::run_events))
+        .route(
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
+            post(sessions::create_session),
+        )
+        .route("/v1/sessions", get(sessions::list_sessions))
+        // `:close` and `:upgrade` arrive inside the `{id}` segment; the
+        // handlers strip them (same as `/v1/runs/{id}:cancel`).
+        .route(
+            "/v1/sessions/{id}",
+            get(sessions::get_session).post(sessions::session_action),
+        )
+        .route("/v1/sessions/{id}/messages", post(sessions::send_message))
+        .route("/v1/sessions/{id}/events", get(sessions::session_events))
         .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
             post(workflows::start_workflow_run),

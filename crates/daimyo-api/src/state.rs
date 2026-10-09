@@ -68,6 +68,8 @@ pub struct ApiState {
     /// Streamable HTTP sessions span many POSTs (initialize, then one per
     /// tool call), so the manager must outlive any single request.
     mcp_sessions: Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+    /// Creates, addresses and closes sessions (§11a, §14.1).
+    sessions: daimyo_engine::session::Sessions,
 }
 
 /// The workflow services the HTTP layer needs (M4 Task C).
@@ -125,7 +127,7 @@ impl ApiState {
         let tasks = HumanTasks::new(workflow.deps.clone(), workflow.authz.clone());
         Ok(Self {
             admission,
-            engine,
+            engine: engine.clone(),
             signer,
             nats,
             sandbox,
@@ -146,6 +148,7 @@ impl ApiState {
                 ),
             ),
             require_attestations: true,
+            sessions: daimyo_engine::session::Sessions::new(engine.clone()),
         })
     }
 
@@ -199,6 +202,12 @@ impl ApiState {
         &self,
     ) -> &Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager> {
         &self.mcp_sessions
+    }
+
+    /// The session service the session routes, the A2A facade and the MCP
+    /// session tools call (§14.1–14.3).
+    pub fn sessions(&self) -> &daimyo_engine::session::Sessions {
+        &self.sessions
     }
 
     /// The store behind the engine.
@@ -258,9 +267,9 @@ impl ApiState {
     /// `/v1/runs/{id}` carries no org in its path, so the org comes from the
     /// run itself; the engine then authorizes against that org. Sandbox,
     /// workflow run and human task ids are ULID-shaped too, so the auth
-    /// middleware routes `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}` and
-    /// `/v1/human-tasks/{id}` here as well: the first matching row's org is
-    /// returned (§10.1, §11.4, §14.1).
+    /// middleware routes `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}`,
+    /// `/v1/human-tasks/{id}` and `/v1/sessions/{id}` here as well: the first
+    /// matching row's org is returned (§10.1, §11.4, §14.1).
     pub async fn run_org(&self, id: &str) -> Result<OrgName, Problem> {
         let mut tx = self.store().engine_tx().await.map_err(unavailable_store)?;
         if let Ok(run) = id.parse::<daimyo_types::ids::RunId>()
@@ -284,6 +293,13 @@ impl ApiState {
             .map_err(unavailable_store)?
         {
             return row.org_id.parse().map_err(|_| not_found("human task", id));
+        }
+        if let Ok(session) = id.parse::<daimyo_types::ids::SessionId>()
+            && let Some(row) = daimyo_store::sessions::get(&mut tx, &session)
+                .await
+                .map_err(unavailable_store)?
+        {
+            return row.org().map_err(|_| not_found("session", id));
         }
         let sandbox = daimyo_store::sandboxes::get(&mut tx, id)
             .await

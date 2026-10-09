@@ -1,0 +1,736 @@
+//! Session interface tests (M6 Task D, §14.1–14.3).
+//!
+//! The routes, the A2A context-id mapping and the MCP session tools run
+//! against the in-process session service, so they exercise the bindings
+//! without a session supervisor. The engine's `Sessions` replaces that
+//! service in the server; these tests pin the wire behavior.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use daimyo_api::routes::router;
+use daimyo_api::{ApiState, BaselineAuthz, WorkflowSetup};
+use daimyo_engine::{EngineConfig, EngineDeps};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
+use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_store::Store;
+use daimyo_types::crd::AgentSpec;
+use daimyo_types::ids::{OrgName, RunId};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use url::Url;
+
+/// The org the fixtures use.
+const ORG: &str = "seven30";
+/// A second org, for the cross-org tests.
+const OTHER: &str = "other";
+/// The project the agent belongs to.
+const PROJECT: &str = "marrow";
+/// The agent the sessions converse with.
+const AGENT: &str = "echo";
+/// The operation every turn invokes.
+const OPERATION: &str = "say";
+/// The public base URL the API believes it serves.
+const BASE_URL: &str = "http://127.0.0.1:8080";
+
+fn database_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://daimyo:daimyo@localhost:5432/daimyo".to_owned())
+}
+
+fn nats_url() -> String {
+    std::env::var("DAIMYO_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned())
+}
+
+fn api_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_api:daimyo@")
+}
+
+fn engine_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
+}
+
+/// A launcher that refuses every run: these tests never drive workflows.
+struct RefusingLauncher;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::RunLauncher for RefusingLauncher {
+    async fn start_run(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _req: daimyo_workflow::CreateRunRequest,
+    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn run_state(
+        &self,
+        _run: &RunId,
+    ) -> Result<(daimyo_types::run::RunState, Option<Value>), daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+}
+
+struct TestIssuer {
+    url: Url,
+    key: p256::ecdsa::SigningKey,
+}
+
+impl TestIssuer {
+    async fn spawn() -> Self {
+        let key = p256::ecdsa::SigningKey::random(&mut rand::rng());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let point = key.verifying_key().to_sec1_point(false);
+        let jwk = json!({
+            "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "kid": "test",
+            "x": base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD, point.x().unwrap()
+            ),
+            "y": base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD, point.y().unwrap()
+            ),
+        });
+        let state = Arc::new(IssuerState {
+            jwk,
+            issuer: url.clone(),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(discovery),
+            )
+            .route("/jwks.json", axum::routing::get(jwks))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        Self { url, key }
+    }
+
+    fn url(&self) -> &Url {
+        &self.url
+    }
+
+    fn token(&self, user: &str, groups: &[&str]) -> String {
+        self.sign(json!({
+            "iss": self.url.as_str().trim_end_matches('/'),
+            "sub": user,
+            "aud": "daimyo",
+            "preferred_username": user,
+            "groups": groups,
+            "exp": chrono::Utc::now().timestamp() + 3600,
+        }))
+    }
+
+    fn sign(&self, claims: Value) -> String {
+        use p256::ecdsa::signature::Signer;
+        let header = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"alg":"ES256","kid":"test","typ":"JWT"}"#,
+        );
+        let payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            serde_json::to_vec(&claims).unwrap(),
+        );
+        let signing = format!("{header}.{payload}");
+        let signature: p256::ecdsa::Signature = self.key.sign(signing.as_bytes());
+        format!(
+            "{signing}.{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                signature.to_bytes()
+            )
+        )
+    }
+}
+
+struct IssuerState {
+    jwk: Value,
+    issuer: Url,
+}
+
+async fn discovery(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let issuer = state.issuer.as_str().trim_end_matches('/');
+    axum::Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks.json") }))
+}
+
+async fn jwks(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    axum::Json(json!({ "keys": [state.jwk.clone()] }))
+}
+
+struct Fixture {
+    app: axum::Router,
+    issuer: TestIssuer,
+    base: String,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let admin = database_url();
+        let database = daimyo_store::create_test_database(&admin)
+            .await
+            .expect("a test database is created");
+        Store::migrate(&database).await.expect("migrations apply");
+        let store = Store::connect(&api_url(&database), &engine_url(&database))
+            .await
+            .expect("the store connects");
+        let issuer = TestIssuer::spawn().await;
+        // The issuer's discovery document points at itself.
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([
+            OrgName::new(ORG).unwrap(),
+            OrgName::new(OTHER).unwrap(),
+        ]));
+        seed(&store, issuer.url()).await;
+        let nats = NatsRouter::connect(&NatsConfig {
+            default: NatsConn {
+                url: nats_url(),
+                creds_file: None,
+            },
+            orgs: Default::default(),
+        })
+        .await
+        .expect("nats connects");
+        let run_issuer = Arc::new(RunTokenIssuer::new(
+            Url::parse(BASE_URL).unwrap(),
+            signer.clone(),
+        ));
+        let broker = Arc::new(daimyo_broker::Broker::new(
+            Arc::new(daimyo_broker::LiteLlm::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                daimyo_broker::SecretString::new("sk-dev"),
+            )),
+            run_issuer,
+            daimyo_broker::BrokerConfig::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                Url::parse(BASE_URL).unwrap(),
+                Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+            ),
+            Arc::new(daimyo_broker::StaticSecrets::new()),
+        ));
+        let deps = Arc::new(EngineDeps {
+            store: store.share(),
+            backend: Arc::new(daimyo_launcher::FakeBackend::new()),
+            broker,
+            archive: None,
+            metrics: daimyo_engine::Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(BaselineAuthz),
+            cfg: EngineConfig::default(),
+            sandbox: None,
+            workflow: None,
+        });
+        let state = ApiState::new(
+            deps,
+            signer,
+            nats,
+            Url::parse(BASE_URL).unwrap(),
+            Arc::new(daimyo_sandbox::SandboxService::new(
+                kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                    .unwrap(),
+                store.share(),
+                daimyo_sandbox::SandboxConfig::default(),
+            )),
+            WorkflowSetup {
+                deps: Arc::new(daimyo_workflow::WorkflowDeps {
+                    store: store.share(),
+                    runs: Arc::new(RefusingLauncher),
+                    replica_id: "sessions-test".to_owned(),
+                }),
+                authz: Arc::new(BaselineAuthz),
+                secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+            },
+        )
+        .await
+        .expect("the api state builds");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(state);
+        let served = app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.ok();
+        });
+        Self { app, issuer, base }
+    }
+
+    async fn call(&self, request: Request<Body>) -> axum::response::Response {
+        tower::ServiceExt::oneshot(self.app.clone(), request)
+            .await
+            .expect("the router answers")
+    }
+
+    fn token(&self, user: &str) -> String {
+        self.issuer.token(user, &[])
+    }
+}
+
+async fn seed(store: &Store, issuer: &Url) {
+    for org in [ORG, OTHER] {
+        let name = OrgName::new(org).unwrap();
+        let mut tx = store.org_tx(&name).await.expect("an org transaction");
+        daimyo_store::orgs::upsert(
+            &mut tx,
+            org,
+            &json!({
+                "issuers": [{
+                    "issuer": issuer.as_str().trim_end_matches('/'),
+                    "audiences": ["daimyo"],
+                    "principal": { "claim": "preferred_username", "prefix": "user:" },
+                }],
+                "namespaces": { "config": format!("org-{org}"), "runs": format!("{org}-runs") },
+                "storage": { "bucket": "daimyo-dev" },
+                "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
+            }),
+            1,
+        )
+        .await
+        .expect("the org is written");
+        tx.commit().await.expect("the org transaction commits");
+    }
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = store.org_tx(&org).await.expect("an agent transaction");
+    daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
+        .await
+        .expect("the project is written");
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(agent_spec(true)).unwrap(),
+        1,
+    )
+    .await
+    .expect("the agent is written");
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-1", "hash", &compiled())
+        .await
+        .expect("the revision is written");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-1", true, &json!([]))
+        .await
+        .expect("the revision is ready");
+    // A second ready revision, so `:upgrade` has somewhere to move to.
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-2", &compiled())
+        .await
+        .expect("the second revision is written");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", true, &json!([]))
+        .await
+        .expect("the second revision is ready");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-2", None, None)
+        .await
+        .expect("the endpoint is written");
+    tx.commit().await.expect("the agent transaction commits");
+}
+
+fn agent_spec(sessions: bool) -> AgentSpec {
+    serde_json::from_value(json!({
+        "project": PROJECT,
+        "contract": "v1",
+        "image": "registry.example/echo@sha256:4f",
+        "resources": { "cpu": "1", "memory": "1Gi", "workspace": "1Gi" },
+        "operations": [{ "name": OPERATION, "deadline": "1h", "inputSchema": { "type": "object" }, "outputSchema": { "type": "object" } }],
+        "config": { "bundle": "echo", "version": 1 },
+        "sessions": { "enabled": sessions },
+    }))
+    .unwrap()
+}
+
+fn compiled() -> Value {
+    json!({
+        "image": "registry.example/echo@sha256:4f",
+        "contract": "v1",
+        "operations": [{
+            "name": OPERATION,
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object" },
+        }],
+        "resources": { "cpu": "1", "memory": "1Gi", "workspace": "1Gi" },
+        "grants": [], "sandboxes": [], "calls": [],
+        "config": { "bundle": "echo", "version": 1 },
+        "configContents": {},
+        "contentHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    })
+}
+
+fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = body.map(|body| Body::from(serde_json::to_vec(&body).unwrap()));
+    builder.body(body.unwrap_or_else(Body::empty)).unwrap()
+}
+
+async fn json_body(response: axum::response::Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+fn sessions_path() -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/sessions")
+}
+
+/// Creates a session and returns its id.
+async fn create_session(fixture: &Fixture, token: &str, key: &str) -> String {
+    let mut request = request(
+        "POST",
+        &sessions_path(),
+        Some(token),
+        Some(json!({ "operation": OPERATION })),
+    );
+    request
+        .headers_mut()
+        .insert("idempotency-key", key.parse().unwrap());
+    let response = fixture.call(request).await;
+    assert_eq!(response.status(), StatusCode::OK, "{:?}", response.status());
+    json_body(response).await["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn creating_a_session_is_idempotent_and_lists() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let first = create_session(&fixture, &token, "key-1").await;
+    let again = create_session(&fixture, &token, "key-1").await;
+    assert_eq!(first, again, "a repeated key returns the same session");
+
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = json_body(response).await;
+    assert_eq!(page["items"][0]["id"], first);
+    assert_eq!(page["items"][0]["state"], "hot");
+    assert_eq!(page["items"][0]["operation"], OPERATION);
+}
+
+#[tokio::test]
+async fn a_message_queues_a_turn_and_the_events_resume() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "key-2").await;
+
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({ "input": { "text": "hello" } })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "turn-1".parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let turn = json_body(response).await;
+    assert_eq!(turn["turn"], 1);
+    assert_eq!(turn["session"]["id"], session);
+    assert!(turn["run"]["id"].as_str().is_some());
+
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/event-stream"
+    );
+    // The stream stays open while the session does; read the first frames
+    // with a deadline instead of the whole body.
+    let mut body = http_body_util::BodyExt::into_data_stream(response.into_body());
+    use futures::StreamExt;
+    let mut text = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while text.is_empty() && std::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), body.next()).await
+            && let Some(bytes) = chunk.ok()
+        {
+            text.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(
+        text.contains("id: 1\n"),
+        "the stream opens at sequence 1: {text}"
+    );
+
+    let mut resume = request(
+        "GET",
+        &format!("/v1/sessions/{session}/events?after=1"),
+        Some(&token),
+        None,
+    );
+    resume
+        .headers_mut()
+        .insert("last-event-id", "1".parse().unwrap());
+    let response = fixture.call(resume).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // A resume is a new open stream, not a closed body: it must not replay
+    // the first sequence in its opening frames.
+    let mut body = http_body_util::BodyExt::into_data_stream(response.into_body());
+    let mut resumed = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while resumed.is_empty() && std::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), body.next()).await
+            && let Some(bytes) = chunk.ok()
+        {
+            resumed.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(
+        !resumed.contains("id: 1\n"),
+        "Last-Event-ID resumes after the event: {resumed}"
+    );
+}
+
+#[tokio::test]
+async fn closing_and_upgrading_a_session() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "key-3").await;
+
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:upgrade"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let upgraded = json_body(response).await;
+    assert_ne!(upgraded["revision"], "r-1", "upgrade moves the revision");
+
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sessions/{session}:close"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["state"], "closed");
+
+    let mut request = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({ "input": { "text": "too late" } })),
+    );
+    request
+        .headers_mut()
+        .insert("idempotency-key", "turn-late".parse().unwrap());
+    let response = fixture.call(request).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn another_principal_cannot_read_the_session() {
+    let fixture = Fixture::new().await;
+    let session = create_session(&fixture, &fixture.token("alice"), "key-4").await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}"),
+            Some(&fixture.token("bob")),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn the_openapi_document_lists_the_session_paths() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document = json_body(response).await;
+    let paths = document["paths"].as_object().unwrap();
+    for path in [
+        "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
+        "/v1/sessions",
+        "/v1/sessions/{id}",
+        "/v1/sessions/{id}/messages",
+        "/v1/sessions/{id}/events",
+        "/v1/sessions/{id}:close",
+        "/v1/sessions/{id}:upgrade",
+    ] {
+        assert!(paths.contains_key(path), "missing {path}");
+    }
+}
+
+/// One A2A JSON-RPC call against the live server.
+async fn rpc(base: &str, token: &str, method: &str, params: Value, id: &str) -> Value {
+    let response = reqwest::Client::new()
+        .post(format!("{base}/a2a/{ORG}/{PROJECT}/{AGENT}"))
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+        .send()
+        .await
+        .expect("the facade answers");
+    response.json().await.expect("a JSON-RPC envelope")
+}
+
+fn message(message_id: &str, context_id: &str, text: &str) -> Value {
+    json!({
+        "message": {
+            "kind": "message", "role": "user", "messageId": message_id,
+            "contextId": context_id,
+            "parts": [{ "kind": "data", "data": { "operation": OPERATION, "input": { "text": text } } }],
+        }
+    })
+}
+
+#[tokio::test]
+async fn two_messages_with_one_context_id_are_one_session() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let context = daimyo_types::ids::SessionId::generate().to_string();
+
+    let first = rpc(
+        &fixture.base,
+        &token,
+        "message/send",
+        message("m-1", &context, "one"),
+        "1",
+    )
+    .await;
+    let second = rpc(
+        &fixture.base,
+        &token,
+        "message/send",
+        message("m-2", &context, "two"),
+        "2",
+    )
+    .await;
+    for envelope in [&first, &second] {
+        assert!(envelope.get("error").is_none(), "{envelope}");
+        assert_eq!(envelope["result"]["contextId"], context, "{envelope}");
+        // The facade answers the accepted turn at once; the supervisor owns
+        // its completion, so a fresh turn is still running.
+        assert_eq!(
+            envelope["result"]["status"]["state"], "working",
+            "{envelope}"
+        );
+    }
+    assert_ne!(
+        first["result"]["id"], second["result"]["id"],
+        "each message is its own turn"
+    );
+
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let page = json_body(response).await;
+    let sessions = page["items"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "both messages landed on one session: {page}"
+    );
+    assert_eq!(sessions[0]["id"], context);
+    assert_eq!(sessions[0]["nextTurn"], 3, "two turns were queued: {page}");
+}
+
+#[tokio::test]
+async fn mcp_session_create_send_and_tail() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        http::HeaderName::from_static("x-daimyo-org"),
+        http::HeaderValue::from_static(ORG),
+    );
+    let config =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            format!("{}/mcp", fixture.base),
+        )
+        .auth_header(token)
+        .custom_headers(headers);
+    let transport =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransport::from_config(config);
+    let client = rmcp::service::serve_client(rmcp::model::ClientConfig::default(), transport)
+        .await
+        .expect("the mcp client connects");
+
+    let created = mcp_tool(
+        &client,
+        "session_create",
+        json!({
+            "org": ORG, "project": PROJECT, "agent": AGENT, "operation": OPERATION,
+            "idempotencyKey": "mcp-session-1",
+        }),
+    )
+    .await;
+    let session = created["id"].as_str().expect("a session id").to_owned();
+
+    let turn = mcp_tool(
+        &client,
+        "session_send",
+        json!({
+            "sessionId": session, "input": { "text": "hi" },
+            "idempotencyKey": "mcp-turn-1",
+        }),
+    )
+    .await;
+    assert_eq!(turn["turn"], 1, "{turn}");
+    // The turn is queued and owned by the supervisor; the tool answers
+    // without waiting for it.
+    assert!(turn["run"]["id"].as_str().is_some(), "{turn}");
+
+    let tail = mcp_tool(
+        &client,
+        "session_events_tail",
+        json!({ "sessionId": session }),
+    )
+    .await;
+    // The tail answers the event-list shape; a queued turn has not completed
+    // yet, so the events may still be empty.
+    assert!(tail["events"].as_array().is_some(), "{tail}");
+    client.cancel().await.expect("the client closes");
+}
+
+async fn mcp_tool(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, rmcp::model::ClientConfig>,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let arguments: rmcp::model::JsonObject =
+        serde_json::from_value(arguments).expect("arguments are an object");
+    let result = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new(name.to_owned()).with_arguments(arguments),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("tool {name} failed: {err}"));
+    assert!(!result.is_error.unwrap_or(false), "{name}: {result:?}");
+    result.structured_content.unwrap_or(Value::Null)
+}

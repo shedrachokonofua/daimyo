@@ -1,0 +1,556 @@
+//! Session routes: create, list, read, message, stream, close and upgrade (§14.1).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId};
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::session::SessionState;
+use serde_json::json;
+
+use crate::dto::{Page, RunView as RunDoc};
+use crate::state::{ApiState, not_found};
+use daimyo_engine::session::{CreateSession, ListSessions, SendMessage, SessionView};
+
+/// Path parameters of the session-creation route.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPath {
+    /// Organization the session belongs to.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    #[param(value_type = String)]
+    pub project: ProjectName,
+    /// Agent the session converses with.
+    #[param(value_type = String)]
+    pub agent: AgentName,
+}
+
+/// The body of `POST …/sessions` (§14.1).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionRequest {
+    /// The operation every turn invokes.
+    #[schema(value_type = String)]
+    pub operation: OperationName,
+    /// Endpoint to resolve the revision from; `stable` when absent.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Idle time after which a hot session goes cold, e.g. `10m`.
+    #[serde(default)]
+    pub idle_ttl: Option<String>,
+    /// How long the session may live, e.g. `7d`.
+    #[serde(default)]
+    pub max_lifetime: Option<String>,
+    /// The first turn's input, when the caller sends one with the creation.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub message: Option<serde_json::Value>,
+}
+
+/// The body of `POST /v1/sessions/{id}/messages` (§14.1).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageRequest {
+    /// The turn's input.
+    #[schema(value_type = Object)]
+    pub input: serde_json::Value,
+    /// Cancels the running turn and runs this message next (§11a.3).
+    #[serde(default)]
+    pub interrupt: bool,
+}
+
+/// One turn as the messages route returns it: the session, the turn's run and
+/// the turn number (§14.1).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnDoc {
+    /// The session after the message was queued.
+    pub session: SessionDoc,
+    /// The run the turn is.
+    pub run: RunDoc,
+    /// This turn's number.
+    pub turn: u32,
+}
+
+/// One session as the API returns it (§11a.1).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDoc {
+    /// Session id.
+    #[schema(value_type = String)]
+    pub id: SessionId,
+    /// Owning organization.
+    #[schema(value_type = String)]
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    #[schema(value_type = String)]
+    pub project: ProjectName,
+    /// Agent the session converses with.
+    #[schema(value_type = String)]
+    pub agent: AgentName,
+    /// The operation every turn invokes.
+    #[schema(value_type = String)]
+    pub operation: OperationName,
+    /// Revision the session pinned.
+    #[schema(value_type = String)]
+    pub revision: daimyo_types::ids::RevisionId,
+    /// `sub` of the owning principal.
+    pub owner: String,
+    /// Current state.
+    #[schema(value_type = String)]
+    pub state: SessionState,
+    /// Seconds a hot session survives with no turn before going cold.
+    pub idle_ttl: i64,
+    /// Seconds the session may live overall.
+    pub max_lifetime: i64,
+    /// When the session must be closed by.
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    /// S3 key of the latest saved workspace, once snapshotted.
+    pub workspace_ref: Option<String>,
+    /// The agent's last checkpoint event payload, once it emitted one.
+    #[schema(value_type = Option<Object>)]
+    pub checkpoint: Option<serde_json::Value>,
+    /// The next turn number the session will hand out.
+    pub next_turn: i32,
+    /// When the session was created.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When the session row was last written.
+    #[schema(value_type = String, format = DateTime)]
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// When the session reached `closed`.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Query parameters of `GET /v1/sessions`.
+#[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsQuery {
+    /// Restrict to one organization.
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub org: Option<OrgName>,
+    /// Restrict to one agent.
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub agent: Option<AgentName>,
+    /// Restrict to one state.
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    pub state: Option<SessionState>,
+    /// Maximum number of sessions; defaults to 50, capped at 200.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Keyset cursor returned by the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/sessions`.
+///
+/// Requires an `Idempotency-Key` header; a repeated key returns the session
+/// the first call created (§11a.3).
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
+    tag = "sessions",
+    params(SessionPath),
+    request_body = CreateSessionRequest,
+    responses(
+        (status = 200, description = "The session, new or already created.", body = SessionDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
+        (status = 429, description = "The hot-session quota is exhausted.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn create_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<SessionPath>,
+    headers: HeaderMap,
+    Json(body): Json<CreateSessionRequest>,
+) -> Response {
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let Some(idle_ttl) = parse_duration(body.idle_ttl.as_deref(), "idleTtl") else {
+        return crate::problem_response(bad_duration("idleTtl"));
+    };
+    let Some(max_lifetime) = parse_duration(body.max_lifetime.as_deref(), "maxLifetime") else {
+        return crate::problem_response(bad_duration("maxLifetime"));
+    };
+    let request = CreateSession {
+        org: path.org,
+        project: path.project,
+        agent: path.agent,
+        operation: body.operation,
+        endpoint: body.endpoint,
+        idle_ttl,
+        max_lifetime,
+        message: body.message,
+        idempotency_key: key,
+    };
+    match state.sessions().create(&principal, &request).await {
+        Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions`.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions",
+    tag = "sessions",
+    params(ListSessionsQuery),
+    responses(
+        (status = 200, description = "A page of sessions.", body = Page<SessionDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_sessions(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Query(query): Query<ListSessionsQuery>,
+) -> Response {
+    let request = ListSessions {
+        org: query.org,
+        agent: query.agent,
+        state: query.state,
+        limit: query.limit.unwrap_or(50).clamp(1, 200),
+        cursor: query.cursor,
+    };
+    match state.sessions().list(&principal, &request).await {
+        Ok(page) => Json(Page {
+            items: page.items.iter().map(session_doc).collect(),
+            next_cursor: page.next_cursor,
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}`.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The session.", body = SessionDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+) -> Response {
+    match state.sessions().get(&principal, &session).await {
+        Ok(view) => Json(session_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}/messages`.
+///
+/// Queues `{input, interrupt?}` as the session's next turn and returns the
+/// turn's run (§14.1). A repeated `Idempotency-Key` returns the same turn.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/messages",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = SendMessageRequest,
+    responses(
+        (status = 200, description = "The turn: the session, its run and the turn number.", body = TurnDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn send_message(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    headers: HeaderMap,
+    Json(body): Json<SendMessageRequest>,
+) -> Response {
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let message = SendMessage {
+        input: body.input,
+        interrupt: body.interrupt,
+        idempotency_key: key,
+    };
+    match state.sessions().send(&principal, &session, &message).await {
+        Ok(turn) => Json(turn_doc(&turn)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}/events` — the session's CloudEvents as SSE (§14.1).
+///
+/// The stream spans every turn. `Last-Event-ID` (or the `after` query
+/// parameter) resumes the replay; the SSE `id` is the session-wide sequence.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/events",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id"), crate::routes::runs::AfterQuery),
+    responses(
+        (status = 200, description = "The session's events as server-sent events.", body = String, content_type = "text/event-stream"),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn session_events(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    headers: HeaderMap,
+    Query(query): Query<crate::routes::runs::AfterQuery>,
+) -> Response {
+    let view = match state.sessions().get(&principal, &session).await {
+        Ok(view) => view,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let after = query.after.or_else(|| last_event_id(&headers));
+    let stream = daimyo_engine::session::session_event_stream(
+        state.store().share(),
+        state.nats.clone(),
+        view.org.clone(),
+        session,
+        after.filter(|value| *value > 0),
+    );
+    use futures::StreamExt;
+    let frames = stream.map(|item| {
+        Ok::<_, std::convert::Infallible>(match item {
+            Ok(event) => sse_frame(&event),
+            Err(err) => {
+                tracing::warn!(error = ?err, "session event stream failed");
+                sse_comment("stream error")
+            }
+        })
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(axum::body::Body::from_stream(frames))
+        .expect("static response builds")
+}
+
+/// `POST /v1/sessions/{id}:close` and `POST /v1/sessions/{id}:upgrade`.
+///
+/// Both suffixes arrive inside the `{id}` segment, so one route handler
+/// strips the one it finds and dispatches. The two functions below stay
+/// separate because each is an OpenAPI operation.
+pub async fn session_action(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+) -> Response {
+    if session.ends_with(":upgrade") {
+        upgrade_session(state, principal, Path(session)).await
+    } else {
+        close_session(state, principal, Path(session)).await
+    }
+}
+
+/// `POST /v1/sessions/{id}:close`.
+///
+/// The `:close` suffix arrives inside the `{id}` segment and is stripped here.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:close",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The closed session.", body = SessionDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn close_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+) -> Response {
+    let Some(session) = action_target(&session, ":close") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match state.sessions().close(&principal, &session).await {
+        Ok(view) => Json(session_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}:upgrade`.
+///
+/// Moves the session to its endpoint's current revision, effective at the
+/// next cold start (§11a.1).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:upgrade",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The session after the upgrade was recorded.", body = SessionDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is closed.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn upgrade_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+) -> Response {
+    let Some(session) = action_target(&session, ":upgrade") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    match state.sessions().upgrade(&principal, &session).await {
+        Ok(view) => Json(session_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The session an action request addresses, or `None` when the segment is not
+/// a session id followed by `suffix`.
+fn action_target(segment: &str, suffix: &str) -> Option<SessionId> {
+    let id = segment.strip_suffix(suffix)?;
+    SessionId::new(id).ok()
+}
+
+/// The required idempotency key, or `None` when the header is absent or empty.
+fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// The `Last-Event-ID` header as a sequence number.
+fn last_event_id(headers: &HeaderMap) -> Option<i64> {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Parses an optional Kubernetes-style duration, or `None` when it is malformed.
+fn parse_duration(value: Option<&str>, _field: &str) -> Option<Option<Duration>> {
+    match value {
+        None => Some(None),
+        Some(value) => daimyo_types::crd::Duration::parse(value)
+            .ok()
+            .map(|duration| Some(Duration::from_secs(duration.as_secs()))),
+    }
+}
+
+fn missing_key() -> Problem {
+    Problem::new(ProblemKind::InvalidInput)
+        .with_detail("the Idempotency-Key header is required")
+        .with_extra(
+            "errors",
+            json!([{ "header": "Idempotency-Key", "message": "is required" }]),
+        )
+}
+
+fn bad_duration(field: &str) -> Problem {
+    Problem::new(ProblemKind::InvalidInput)
+        .with_detail(format!("{field} must be a duration such as 10m, 24h or 7d"))
+        .with_extra(
+            "errors",
+            json!([{ "field": field, "message": "expected a duration such as 10m" }]),
+        )
+}
+
+/// The service's view, re-shaped as the API's document.
+fn session_doc(view: &SessionView) -> SessionDoc {
+    SessionDoc {
+        id: view.id.clone(),
+        org: view.org.clone(),
+        project: view.project.clone(),
+        agent: view.agent.clone(),
+        operation: view.operation.clone(),
+        revision: view.revision.clone(),
+        owner: view.owner.clone(),
+        state: view.state,
+        idle_ttl: view.idle_ttl,
+        max_lifetime: view.max_lifetime,
+        expires_at: view.expires_at,
+        workspace_ref: view.workspace_ref.clone(),
+        checkpoint: view.checkpoint.clone(),
+        next_turn: view.next_turn,
+        created_at: view.created_at,
+        updated_at: view.updated_at,
+        ended_at: view.ended_at,
+    }
+}
+
+/// The service's turn, re-shaped as the API's document.
+fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
+    TurnDoc {
+        session: session_doc(&turn.session),
+        run: RunDoc {
+            id: turn.run.id.clone(),
+            org: turn.run.org.clone(),
+            project: turn.run.project.clone(),
+            agent: turn.run.agent.clone(),
+            operation: turn.run.operation.clone(),
+            revision: turn.run.revision.clone(),
+            state: turn.run.state,
+            failure_reason: turn.run.failure_reason,
+            result: turn.run.result.clone(),
+            blocked: turn.run.blocked.clone(),
+            created_at: turn.run.created_at,
+            updated_at: turn.run.updated_at,
+            ended_at: turn.run.ended_at,
+            deadline: turn.run.deadline,
+        },
+        turn: turn.turn,
+    }
+}
+
+/// One SSE frame: `id` is the session-wide sequence, `event` the CloudEvent type.
+fn sse_frame(event: &daimyo_types::events::CloudEvent) -> String {
+    format!(
+        "id: {}\nevent: {}\ndata: {}\n\n",
+        event.sequence,
+        event.r#type,
+        serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned())
+    )
+}
+
+/// An SSE comment, used for stream-level notices.
+fn sse_comment(text: &str) -> String {
+    format!(": {text}\n\n")
+}

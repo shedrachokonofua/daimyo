@@ -16,6 +16,7 @@ use crate::dto::{
 };
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
+use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
 use crate::state::ApiState;
 
 /// The Daimyo REST API.
@@ -32,6 +33,13 @@ use crate::state::ApiState;
         crate::routes::runs::get_run,
         crate::routes::runs::cancel_run,
         crate::routes::runs::run_events,
+        crate::routes::sessions::create_session,
+        crate::routes::sessions::list_sessions,
+        crate::routes::sessions::get_session,
+        crate::routes::sessions::send_message,
+        crate::routes::sessions::session_events,
+        crate::routes::sessions::close_session,
+        crate::routes::sessions::upgrade_session,
         crate::routes::datasets::put_dataset,
         crate::routes::datasets::get_dataset,
         crate::routes::workflows::start_workflow_run,
@@ -82,10 +90,16 @@ use crate::state::ApiState;
         CreateSandboxRequest,
         ExecRequestDoc,
         ExecEventDoc,
+        SessionDoc,
+        Page<SessionDoc>,
+        CreateSessionRequest,
+        SendMessageRequest,
+        TurnDoc,
     )),
     modifiers(&BearerSecurity),
     tags(
         (name = "runs", description = "Start, read and cancel runs."),
+        (name = "sessions", description = "Create sessions and converse with them."),
         (name = "workflows", description = "Start, read and cancel workflow runs."),
         (name = "human-tasks", description = "List and resolve human tasks."),
         (name = "webhooks", description = "Verified external event ingress."),

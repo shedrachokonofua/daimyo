@@ -181,7 +181,10 @@ fn path_resource(request: &Request) -> Option<String> {
         return None;
     }
     let kind = segments.next()?;
-    if !matches!(kind, "runs" | "sandboxes" | "workflow-runs" | "human-tasks") {
+    if !matches!(
+        kind,
+        "runs" | "sandboxes" | "workflow-runs" | "human-tasks" | "sessions"
+    ) {
         return None;
     }
     let segment = segments.next()?;

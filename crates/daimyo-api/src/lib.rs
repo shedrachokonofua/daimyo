@@ -16,13 +16,15 @@ pub mod routes;
 mod state;
 
 pub use auth::PRINCIPAL;
+pub use daimyo_engine::session::{
+    CreateSession, ListSessions, SendMessage, SessionView, Sessions, TurnView,
+};
 pub use dto::{
     AgentView, CreateRunRequest, EndpointView, ListRunsQuery, Page, ProblemDoc, RevisionView,
     RunView,
 };
 pub use routes::router;
 pub use state::{ApiState, BaselineAuthz, StoreAuthz, StorePolicies, WorkflowSetup};
-
 use std::sync::Arc;
 use std::time::Instant;
 

@@ -79,6 +79,26 @@ pub enum Command {
         #[arg(long)]
         idempotency_key: Option<String>,
     },
+    /// Hold a conversation with a session-enabled agent (§14.4).
+    Chat {
+        /// `<org>/<project>/<agent>.<operation>`.
+        target: String,
+        /// Continue an existing session instead of creating one.
+        #[arg(long)]
+        session: Option<String>,
+        /// Idle time for a new session, e.g. `10m`.
+        #[arg(long)]
+        idle_ttl: Option<String>,
+        /// Lifetime of a new session, e.g. `7d`.
+        #[arg(long)]
+        max_lifetime: Option<String>,
+    },
+    /// List, read, close or upgrade sessions.
+    Sessions {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: SessionsAction,
+    },
     /// Read, follow or cancel runs.
     Runs {
         /// The subcommand.
@@ -217,6 +237,41 @@ pub enum RunsAction {
     /// Cancel a run.
     Cancel {
         /// The run id.
+        id: String,
+    },
+}
+
+/// The `sessions` subcommands (§14.4).
+#[derive(Debug, Subcommand)]
+pub enum SessionsAction {
+    /// List sessions.
+    Ls {
+        /// The organization (defaults to `--org`).
+        #[arg(long)]
+        org: Option<String>,
+        /// Restrict to an agent.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Restrict to a state.
+        #[arg(long)]
+        state: Option<String>,
+        /// Maximum number of rows.
+        #[arg(long, default_value = "50")]
+        limit: u32,
+    },
+    /// Read one session.
+    Get {
+        /// The session id.
+        id: String,
+    },
+    /// Close a session.
+    Close {
+        /// The session id.
+        id: String,
+    },
+    /// Move a session to its endpoint's current revision (§11a.1).
+    Upgrade {
+        /// The session id.
         id: String,
     },
 }

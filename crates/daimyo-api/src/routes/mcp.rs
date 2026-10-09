@@ -1,9 +1,10 @@
 //! MCP over Streamable HTTP at `/mcp`, bearer-authenticated like REST (F2).
 //!
-//! Tools are exactly the §14.3 list minus the `session_*` tools (M6 owns
-//! sessions): `agents_list`, `agent_get`, `run_create`, `run_get`,
-//! `run_cancel`, `run_events_tail`, `workflow_start`, `workflow_run_get`,
-//! `humantasks_list`, `humantask_resolve`, `sandbox_create`, `sandbox_exec`,
+//! Tools are exactly the §14.3 list: `agents_list`, `agent_get`,
+//! `run_create`, `run_get`, `run_cancel`, `run_events_tail`,
+//! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
+//! `session_close`, `workflow_start`, `workflow_run_get`, `humantasks_list`,
+//! `humantask_resolve`, `sandbox_create`, `sandbox_exec`,
 //! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 //!
 //! Authentication rides the HTTP layer: the axum route checks the bearer
@@ -39,7 +40,7 @@ use serde_json::{Value, json};
 
 use crate::state::ApiState;
 
-/// Tools the MCP server exposes (§14.3 minus the `session_*` tools).
+/// Tools the MCP server exposes (§14.3).
 pub const TOOL_NAMES: &[&str] = &[
     "agents_list",
     "agent_get",
@@ -47,6 +48,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "run_get",
     "run_cancel",
     "run_events_tail",
+    "session_create",
+    "session_send",
+    "session_events_tail",
+    "sessions_list",
+    "session_close",
     "workflow_start",
     "workflow_run_get",
     "humantasks_list",
@@ -309,7 +315,7 @@ impl DaimyoMcp {
             .collect()
     }
 
-    /// The tool router: exactly the §14.3 tools minus `session_*`.
+    /// The tool router: exactly the §14.3 tools.
     fn router() -> ToolRouter<Self> {
         let mut router = ToolRouter::new();
         for name in TOOL_NAMES {
@@ -414,6 +420,21 @@ fn handler_for(name: &str) -> Handler {
         }
         "run_events_tail" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_events_tail(ctx)) as _)
+        }
+        "session_create" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_create(ctx)) as _)
+        }
+        "session_send" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_send(ctx)) as _)
+        }
+        "session_events_tail" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(session_events_tail(ctx)) as _
+        }),
+        "sessions_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sessions_list(ctx)) as _)
+        }
+        "session_close" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_close(ctx)) as _)
         }
         "workflow_start" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
@@ -522,6 +543,71 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "waitSeconds": { "type": "number" },
                 },
                 "required": ["runId"],
+            }),
+        ),
+        "session_create" => (
+            "Creates a session against an agent's turn operation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "operation": { "type": "string" },
+                    "endpoint": { "type": "string" },
+                    "idleTtl": { "type": "string" },
+                    "maxLifetime": { "type": "string" },
+                    "message": {},
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "project", "agent", "operation"],
+            }),
+        ),
+        "session_send" => (
+            "Sends a message to a session; with wait, blocks until the turn ends.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "input": {},
+                    "interrupt": { "type": "boolean" },
+                    "wait": { "type": "boolean" },
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["sessionId", "input"],
+            }),
+        ),
+        "session_events_tail" => (
+            "Returns the session's events after a session-wide sequence.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "after": { "type": "number" },
+                    "waitSeconds": { "type": "number" },
+                },
+                "required": ["sessionId"],
+            }),
+        ),
+        "sessions_list" => (
+            "Lists the caller's sessions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "state": { "type": "string" },
+                    "limit": { "type": "number" },
+                    "cursor": { "type": "string" },
+                },
+            }),
+        ),
+        "session_close" => (
+            "Closes a session.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } },
+                "required": ["sessionId"],
             }),
         ),
         "workflow_start" => (
@@ -863,6 +949,196 @@ async fn run_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
             }));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `session_create {org, project, agent, operation, message?, …}`.
+async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        org: OrgName,
+        project: ProjectName,
+        agent: AgentName,
+        operation: daimyo_types::ids::OperationName,
+        endpoint: Option<String>,
+        idle_ttl: Option<String>,
+        max_lifetime: Option<String>,
+        message: Option<Value>,
+        idempotency_key: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let idle_ttl = parse_tool_duration(args.idle_ttl.as_deref(), "idleTtl")?;
+    let max_lifetime = parse_tool_duration(args.max_lifetime.as_deref(), "maxLifetime")?;
+    let (state, principal) = ctx.service.parts();
+    let view = state
+        .sessions()
+        .create(
+            principal,
+            &daimyo_engine::session::CreateSession {
+                org: args.org,
+                project: args.project,
+                agent: args.agent,
+                operation: args.operation,
+                endpoint: args.endpoint,
+                idle_ttl,
+                max_lifetime,
+                message: args.message,
+                idempotency_key: args
+                    .idempotency_key
+                    .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+            },
+        )
+        .await?;
+    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// `session_send {sessionId, input, interrupt?, wait?, idempotencyKey?}`.
+///
+/// `wait` blocks until the turn's run reaches a terminal state and returns
+/// that run alongside the turn (§14.3).
+async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        session_id: daimyo_types::ids::SessionId,
+        input: Value,
+        interrupt: Option<bool>,
+        wait: Option<bool>,
+        idempotency_key: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let mut turn = state
+        .sessions()
+        .send(
+            principal,
+            &args.session_id,
+            &daimyo_engine::session::SendMessage {
+                input: args.input,
+                interrupt: args.interrupt.unwrap_or(false),
+                idempotency_key: args
+                    .idempotency_key
+                    .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+            },
+        )
+        .await?;
+    if args.wait.unwrap_or(false) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_WAIT_SECONDS);
+        loop {
+            if turn.run.state.is_terminal() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            turn.run = state.admission().get(principal, &turn.run.id).await?;
+        }
+    }
+    Ok(json!({ "session": turn.session, "run": turn.run, "turn": turn.turn }))
+}
+
+/// `session_events_tail {sessionId, after?, waitSeconds≤30}`.
+///
+/// Returns the session's events after `after` (exclusive), oldest first, each
+/// carrying the session-wide sequence (§14.1).
+async fn session_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        session_id: daimyo_types::ids::SessionId,
+        after: Option<i64>,
+        wait_seconds: Option<u64>,
+    }
+    let args: Args = parse_args(ctx)?;
+    if args
+        .wait_seconds
+        .is_some_and(|wait| wait > MAX_WAIT_SECONDS)
+    {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail(format!("waitSeconds must be at most {MAX_WAIT_SECONDS}")));
+    }
+    let (state, principal) = ctx.service.parts();
+    let session = state.sessions().get(principal, &args.session_id).await?;
+    let wait = Duration::from_secs(args.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
+    let deadline = tokio::time::Instant::now() + wait;
+    use futures::StreamExt;
+    loop {
+        let stream = daimyo_engine::session::session_event_stream(
+            state.store().share(),
+            state.nats.clone(),
+            session.org.clone(),
+            args.session_id.clone(),
+            args.after.filter(|value| *value > 0),
+        );
+        futures::pin_mut!(stream);
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item?);
+            if events.len() >= usize::try_from(TAIL_LIMIT).unwrap_or(usize::MAX) {
+                break;
+            }
+        }
+        if !events.is_empty() || tokio::time::Instant::now() >= deadline {
+            return Ok(json!({
+                "events": events,
+                "nextAfter": events.last().map(|event| event.sequence),
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `sessions_list {org?, agent?, state?, limit?, cursor?}`.
+async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        org: Option<OrgName>,
+        agent: Option<AgentName>,
+        state: Option<daimyo_types::session::SessionState>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let page = state
+        .sessions()
+        .list(
+            principal,
+            &daimyo_engine::session::ListSessions {
+                org: args.org,
+                agent: args.agent,
+                state: args.state,
+                limit: args.limit.unwrap_or(50).clamp(1, 200),
+                cursor: args.cursor,
+            },
+        )
+        .await?;
+    Ok(serde_json::to_value(&page).unwrap_or(Value::Null))
+}
+
+/// `session_close {sessionId}`.
+async fn session_close(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        session_id: daimyo_types::ids::SessionId,
+    }
+    let args: Args = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = state.sessions().close(principal, &args.session_id).await?;
+    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// Parses an optional Kubernetes-style duration from a tool argument.
+fn parse_tool_duration(value: Option<&str>, field: &str) -> Result<Option<Duration>, Problem> {
+    match value {
+        None => Ok(None),
+        Some(value) => daimyo_types::crd::Duration::parse(value)
+            .map(|duration| Some(Duration::from_secs(duration.as_secs())))
+            .map_err(|_| {
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("{field} must be a duration such as 10m, 24h or 7d"))
+            }),
     }
 }
 

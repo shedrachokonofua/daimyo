@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
-use crate::{AgentsAction, RunsAction, SandboxAction, TasksAction, WorkflowsAction};
+use crate::{
+    AgentsAction, RunsAction, SandboxAction, SessionsAction, TasksAction, WorkflowsAction,
+};
 
 /// An agent as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -369,6 +371,230 @@ fn parse_target(target: &str) -> Result<(String, String, String, String)> {
         agent.to_owned(),
         operation.to_owned(),
     ))
+}
+/// One line of the chat REPL.
+#[derive(Debug, PartialEq, Eq)]
+enum ChatLine {
+    /// A message for the agent.
+    Message(String),
+    /// `/interrupt`: cancel the running turn and send the rest.
+    Interrupt(String),
+    /// `/close`: end the session.
+    Close,
+    /// `/quit`: leave without closing.
+    Quit,
+}
+
+/// Classifies one REPL line (§14.4).
+fn chat_line(line: &str) -> Option<ChatLine> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if line == "/quit" {
+        return Some(ChatLine::Quit);
+    }
+    if line == "/close" {
+        return Some(ChatLine::Close);
+    }
+    if let Some(rest) = line.strip_prefix("/interrupt") {
+        return Some(ChatLine::Interrupt(rest.trim().to_owned()));
+    }
+    Some(ChatLine::Message(line.to_owned()))
+}
+
+/// A session as the API returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct SessionDoc {
+    id: String,
+    agent: String,
+    operation: String,
+    state: String,
+    owner: String,
+    #[serde(rename = "nextTurn")]
+    next_turn: u32,
+}
+
+/// A turn as the messages route returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct TurnDoc {
+    session: SessionDoc,
+    run: RunDoc,
+    turn: u32,
+}
+
+/// Holds a conversation with `<org>/<project>/<agent>.<operation>` (§14.4).
+///
+/// Creates the session (or continues `--session`), then reads stdin: each
+/// line is a turn whose events are streamed as they arrive. `/interrupt`
+/// cancels the running turn, `/close` ends the session, `/quit` leaves.
+pub async fn chat(
+    client: &Client,
+    target: &str,
+    session: Option<String>,
+    idle_ttl: Option<String>,
+    max_lifetime: Option<String>,
+    format: Format,
+) -> Result<ExitCode> {
+    chat_from(
+        client,
+        target,
+        session,
+        idle_ttl,
+        max_lifetime,
+        format,
+        tokio::io::stdin(),
+    )
+    .await
+}
+
+/// Runs [`chat`] with `reader` as its stdin, so tests script the REPL.
+pub async fn chat_from(
+    client: &Client,
+    target: &str,
+    session: Option<String>,
+    idle_ttl: Option<String>,
+    max_lifetime: Option<String>,
+    format: Format,
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<ExitCode> {
+    let (org, project, agent, operation) = parse_target(target)?;
+    let session = match session {
+        Some(session) => session,
+        None => {
+            let created: SessionDoc = client
+                .post_with_key(
+                    &format!("/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions"),
+                    Some(&json!({
+                        "operation": operation,
+                        "idleTtl": idle_ttl,
+                        "maxLifetime": max_lifetime,
+                    })),
+                    &ulid::Ulid::generate().to_string(),
+                )
+                .await?;
+            if format == Format::Json {
+                print_json(&created, format);
+            } else {
+                println!("session {} is {}", created.id, created.state);
+            }
+            created.id
+        }
+    };
+
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    use tokio::io::AsyncBufReadExt;
+    while let Some(line) = lines.next_line().await.context("stdin could not be read")? {
+        match chat_line(&line) {
+            None => {}
+            Some(ChatLine::Quit) => return Ok(ExitCode::SUCCESS),
+            Some(ChatLine::Close) => {
+                let closed: SessionDoc = client
+                    .post(&format!("/v1/sessions/{session}:close"), None)
+                    .await?;
+                if format == Format::Table {
+                    println!("session {} is {}", closed.id, closed.state);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(ChatLine::Message(text)) => {
+                send_turn(client, &session, &text, false, format).await?;
+            }
+            Some(ChatLine::Interrupt(text)) => {
+                send_turn(client, &session, &text, true, format).await?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Sends one turn and streams its events until the turn's run ends.
+async fn send_turn(
+    client: &Client,
+    session: &str,
+    text: &str,
+    interrupt: bool,
+    format: Format,
+) -> Result<()> {
+    let turn: TurnDoc = client
+        .post_with_key(
+            &format!("/v1/sessions/{session}/messages"),
+            Some(&json!({ "input": { "text": text }, "interrupt": interrupt })),
+            &ulid::Ulid::generate().to_string(),
+        )
+        .await?;
+    if format == Format::Table {
+        println!("turn {} run {}", turn.turn, turn.run.id);
+    }
+    let path = format!("/v1/runs/{}/events", turn.run.id);
+    client
+        .events(&path, |_sequence, event_type, data| {
+            print_event(event_type, data, format);
+        })
+        .await
+}
+
+/// Lists, reads, closes or upgrades sessions.
+pub async fn sessions(
+    client: &Client,
+    action: SessionsAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        SessionsAction::Ls {
+            org: action,
+            agent,
+            state,
+            limit,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let mut query = format!("/v1/sessions?org={org}&limit={limit}");
+            if let Some(agent) = agent {
+                query.push_str(&format!("&agent={agent}"));
+            }
+            if let Some(state) = state {
+                query.push_str(&format!("&state={state}"));
+            }
+            let page: Page<SessionDoc> = client.get(&query).await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("ID", |s: &SessionDoc| s.id.clone()),
+                    ("AGENT", |s: &SessionDoc| s.agent.clone()),
+                    ("OPERATION", |s: &SessionDoc| s.operation.clone()),
+                    ("STATE", |s: &SessionDoc| s.state.clone()),
+                    ("TURN", |s: &SessionDoc| s.next_turn.to_string()),
+                ],
+                format,
+            );
+        }
+        SessionsAction::Get { id } => {
+            let session: SessionDoc = client.get(&format!("/v1/sessions/{id}")).await?;
+            print_json(&session, format);
+        }
+        SessionsAction::Close { id } => {
+            let session: SessionDoc = client
+                .post(&format!("/v1/sessions/{id}:close"), None)
+                .await?;
+            if format == Format::Json {
+                print_json(&session, format);
+            } else {
+                println!("session {} is {}", session.id, session.state);
+            }
+        }
+        SessionsAction::Upgrade { id } => {
+            let session: SessionDoc = client
+                .post(&format!("/v1/sessions/{id}:upgrade"), None)
+                .await?;
+            if format == Format::Json {
+                print_json(&session, format);
+            } else {
+                println!("session {} upgraded", session.id);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Renders one streamed CloudEvent: a human line under `table`, the raw
