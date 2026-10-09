@@ -32,7 +32,9 @@
 #
 # With --m3 (spec §10 + §21 M3 row), additionally:
 #   5. SandboxClasses `shell`/`browser` and Agents `browser-probe` (sandbox
-#      grant `browser`) and `caller` (`calls: [echo.say]`) become Ready.
+#      grant `browser`) and `caller` (`calls: [echo.say]`), plus the org
+#      Policies permitting task invoke/sandbox actions (tasks have no
+#      baseline permits; rule 2 still bounds them), become Ready.
 #   6. `browser-probe.probe` against an in-cluster nginx page ends `succeeded`
 #      with schema-valid findings naming the page's real title and status.
 #   7. While it runs, a sandbox pod owned by the task exists in the tasks
@@ -219,7 +221,7 @@ done
 # --- 3. CRDs -----------------------------------------------------------------
 # Shared with production: never replace an existing CRD (its schema belongs
 # to the deployed release) and remember the ones created here for teardown.
-for kind in orgs projects agents configbundles sandboxclasses; do
+for kind in orgs projects agents configbundles sandboxclasses policies; do
   crd="${kind}.daimyo.shdr.ch"
   if "${KUBECTL[@]}" get crd "$crd" >/dev/null 2>&1; then
     log "CRD $crd exists (shared); leaving it as is"
@@ -407,6 +409,9 @@ if [ "$M3" -eq 1 ]; then
   wait_ready sandboxclass browser
   wait_ready agent browser-probe
   wait_ready agent caller
+  wait_ready policy e2e-task-invoke
+  wait_ready policy e2e-task-sandbox-create
+  wait_ready policy e2e-task-sandbox-use
 fi
 
 # --- 8. CLI token ---------------------------------------------------------------
@@ -668,7 +673,16 @@ print(urllib.request.urlopen(req, timeout=10).read().decode())
     "${KUBECTL[@]}" -n "$SYS_NS" create configmap "$2" --from-file=in.json="$4" >/dev/null
     ctl_job_yaml "$1" "$2" "$3"
     "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/$1.yaml" >/dev/null
-    "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete "job/$1" --timeout=600s >/dev/null \
+    # Wait for either outcome: `kubectl wait` on `complete` alone sits out the
+    # whole timeout when daimyoctl exits non-zero.
+    local outcome=""
+    for _ in $(seq 1 120); do
+      outcome=$("${KUBECTL[@]}" -n "$SYS_NS" get "job/$1" \
+        -o jsonpath='{.status.succeeded}/{.status.failed}' 2>/dev/null || true)
+      case "$outcome" in 1/*|*/[1-9]*) break ;; esac
+      sleep 5
+    done
+    [ "${outcome%%/*}" = "1" ] \
       || { "${KUBECTL[@]}" -n "$SYS_NS" logs "job/$1" >&2 || true; return 1; }
     "${KUBECTL[@]}" -n "$SYS_NS" logs "job/$1" | tee "$5"
   }

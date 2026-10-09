@@ -107,3 +107,41 @@ spec:
   calls: [echo.say]
   endpoints:
     stable: {revision: latest}
+---
+# Tasks get no baseline permits (§7.4): the baseline only forbids calls and
+# sandbox classes outside the revision's `calls`/`sandboxes` (rule 2) and
+# sandboxes the task does not own. These org Policies (one Cedar statement
+# each) add the permits, so the agents' declared `calls` and `sandboxes` are
+# exactly what they may use.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Policy
+metadata:
+  name: e2e-task-invoke
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  text: permit (principal is Task, action == Action::"agent::invoke", resource is Operation);
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Policy
+metadata:
+  name: e2e-task-sandbox-create
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  text: permit (principal is Task, action == Action::"sandbox::create", resource is SandboxClass);
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Policy
+metadata:
+  name: e2e-task-sandbox-use
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  text: permit (principal is Task, action in [Action::"sandbox::use", Action::"sandbox::delete"], resource is Sandbox);
