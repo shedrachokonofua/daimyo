@@ -11,7 +11,7 @@
 # -- Docker image of `daimyo-server`.
 image:
   # -- Image repository.
-  repository: ghcr.io/shdrch/daimyo-server
+  repository: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-server
   # -- Image tag. Defaults to the chart appVersion.
   tag: ""
   # -- Image pull policy.
@@ -23,7 +23,7 @@ imagePullSecrets: []
 
 # -- `daimyo-sidecar` image injected into every task pod (`launcher.sidecarImage`).
 sidecarImage:
-  repository: ghcr.io/shdrch/daimyo-sidecar
+  repository: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-sidecar
   tag: ""
 
 # -- Number of `daimyo-server` replicas (spec §18.4: 2 in production).

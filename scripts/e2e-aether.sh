@@ -34,7 +34,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEEP=0
 ID=""
 TAG="main"
-REGISTRY="registry.gitlab.home.shdr.ch/shdrch/daimyo"
+REGISTRY="registry.gitlab.home.shdr.ch/so/daimyo"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -91,7 +91,7 @@ teardown() {
   if [ -n "${TOKEN_ID:-}" ]; then
     log "teardown: deleting deploy token $TOKEN_ID"
     GITLAB_HOST=gitlab.home.shdr.ch glab api -X DELETE \
-      "projects/shdrch%2Fdaimyo/deploy_tokens/${TOKEN_ID}" >/dev/null 2>&1
+      "projects/so%2Fdaimyo/deploy_tokens/${TOKEN_ID}" >/dev/null 2>&1
   fi
   rm -rf "$WORK"
   if [ "$code" -ne 0 ]; then
@@ -109,7 +109,7 @@ log "resolving image digests for tag $TAG"
 digest() {
   local repo="$1" tag="$2" rid
   rid=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-    "projects/shdrch%2Fdaimyo/registry/repositories?per_page=100" 2>/dev/null \
+    "projects/so%2Fdaimyo/registry/repositories?per_page=100" 2>/dev/null \
     | python3 -c "
 import json, sys
 for r in json.load(sys.stdin):
@@ -119,7 +119,7 @@ for r in json.load(sys.stdin):
 ")
   local out
   out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-    "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
+    "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
   if [ -z "$out" ]; then
     # Image jobs are path-filtered: a pipeline only tags images it rebuilt.
@@ -127,10 +127,10 @@ for r in json.load(sys.stdin):
     # The tag LIST has no digest field: pick the newest tag name, then GET it.
     local latest
     latest=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-      "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags?per_page=100" 2>/dev/null \
+      "projects/so%2Fdaimyo/registry/repositories/${rid}/tags?per_page=100" 2>/dev/null \
       | python3 -c "import json,sys; ts=[t['name'] for t in json.load(sys.stdin) if t['name'] != 'main']; print(ts[0] if ts else '')")
     [ -n "$latest" ] && out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-      "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags/${latest}" 2>/dev/null \
+      "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/${latest}" 2>/dev/null \
       | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
     log "WARN: $repo has no tag $tag; using its newest tag instead"
   fi
@@ -155,7 +155,7 @@ log "echo:      $ECHO_IMAGE"
 # missing` (400) on this GitLab version.
 log "creating disposable deploy token (read_registry only)"
 TOKEN_JSON_OUT=$(GITLAB_HOST=gitlab.home.shdr.ch glab api -X POST \
-  "projects/shdrch%2Fdaimyo/deploy_tokens?name=daimyo-e2e-${ID}&scopes%5B%5D=read_registry" 2>/dev/null)
+  "projects/so%2Fdaimyo/deploy_tokens?name=daimyo-e2e-${ID}&scopes%5B%5D=read_registry" 2>/dev/null)
 TOKEN_ID=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
 TOKEN_USER=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['username'])")
 TOKEN_PASS=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
