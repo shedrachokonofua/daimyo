@@ -10,9 +10,9 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
-    AgentView, CreateRunRequest, EndpointView, HumanTaskDoc, JsonDoc, ListHumanTasksQuery,
-    ListRunsQuery, Page, ProblemDoc, ResolveTaskRequest, RevisionView, RunView,
-    StartWorkflowRunRequest, WebhookAccepted, WorkflowRunDoc,
+    AgentView, CreateRunRequest, DatasetDoc, EndpointView, HumanTaskDoc, JsonDoc,
+    ListHumanTasksQuery, ListRunsQuery, Page, ProblemDoc, ResolveTaskRequest, RevisionView,
+    RunView, StartWorkflowRunRequest, WebhookAccepted, WorkflowRunDoc,
 };
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
@@ -32,6 +32,8 @@ use crate::state::ApiState;
         crate::routes::runs::get_run,
         crate::routes::runs::cancel_run,
         crate::routes::runs::run_events,
+        crate::routes::datasets::put_dataset,
+        crate::routes::datasets::get_dataset,
         crate::routes::workflows::start_workflow_run,
         crate::routes::workflows::get_workflow_run,
         crate::routes::workflows::cancel_workflow_run,
@@ -75,6 +77,7 @@ use crate::state::ApiState;
         CreateAttestationRequest,
         CreateRunRequest,
         ListRunsQuery, JsonDoc, ProblemDoc,
+        DatasetDoc,
         SandboxDoc,
         CreateSandboxRequest,
         ExecRequestDoc,
@@ -88,6 +91,7 @@ use crate::state::ApiState;
         (name = "webhooks", description = "Verified external event ingress."),
         (name = "agents", description = "Read agents, their revisions and endpoints."),
         (name = "attestations", description = "Post and list conformance attestations."),
+        (name = "datasets", description = "Upload and read org datasets."),
         (name = "sandboxes", description = "Create sandboxes, execute in them and transfer files."),
         (name = "meta", description = "Discovery, keys and probes."),
     )

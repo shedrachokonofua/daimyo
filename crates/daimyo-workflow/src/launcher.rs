@@ -26,6 +26,8 @@ pub struct CreateRunRequest {
     pub operation: OperationName,
     /// The run input, already evaluated from the step's CEL expression.
     pub input: Value,
+    /// Endpoint to resolve the revision from; `None` means `stable`.
+    pub endpoint: Option<String>,
     /// `workflow_run_id/step_path/attempt` (§8.2, W4).
     pub idempotency_key: String,
     /// `{kind: workflow, by: <workflow run principal>}`.

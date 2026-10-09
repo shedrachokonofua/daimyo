@@ -1176,6 +1176,9 @@ impl StepKind {
         match self {
             Self::Agent(step) => {
                 out.push((format!("{path}.agent.input"), step.input.as_str()));
+                if let Some(endpoint) = &step.endpoint {
+                    out.push((format!("{path}.agent.endpoint"), endpoint.as_str()));
+                }
             }
             Self::HumanTask(_) => {}
             Self::WaitEvent(step) => {
@@ -1300,6 +1303,9 @@ pub struct AgentStep {
     pub operation: String,
     /// CEL expression building the run input.
     pub input: String,
+    /// CEL expression naming the endpoint the run resolves; absent means `stable` (§14.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 /// A `humanTask` step (§11.1, §11.4).

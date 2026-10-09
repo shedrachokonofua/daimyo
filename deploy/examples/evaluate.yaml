@@ -1,0 +1,63 @@
+# Offline evaluation (F6): score one agent on two endpoints (§15.3).
+#
+# The workflow reads a JSON Lines dataset, runs the agent under test once
+# per row on each named endpoint, and scores both outputs with a
+# deterministic evaluator job. It needs the `dataset-reader` and
+# `score-evaluator` agents (see examples/). The dataset is uploaded with
+# `PUT /v1/orgs/{org}/datasets/{name}` as JSON Lines, and
+# `daimyoctl eval compare <workflow-run>` prints the mean score per
+# fingerprint.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Workflow
+metadata: { name: evaluate, namespace: org-seven30 }
+spec:
+  project: marrow
+  input:
+    schema:
+      type: object
+      required: [dataset, agent, operation, evaluator, endpointA, endpointB]
+      properties:
+        dataset: { type: string, description: "Org-bucket dataset name (`datasets/<name>`), JSON Lines." }
+        agent: { const: marrow, description: "The agent under test; the workflow steps are pinned to it." }
+        operation: { const: shape, description: "The operation of the agent under test." }
+        evaluator: { const: score-evaluator, description: "The scoring job." }
+        endpointA: { type: string, description: "Endpoint name the A-side runs resolve." }
+        endpointB: { type: string, description: "Endpoint name the B-side runs resolve." }
+  steps:
+    - id: read
+      agent: { agent: dataset-reader, operation: read, input: '{"dataset": input.dataset}' }
+    - id: evaluate
+      map:
+        items: 'steps.read.output.rows'
+        maxConcurrency: 5
+        steps:
+          - id: runA
+            agent:
+              {
+                agent: marrow,
+                operation: shape,
+                endpoint: 'input.endpointA',
+                input: '{"prompt": item.prompt}',
+              }
+          - id: runB
+            agent:
+              {
+                agent: marrow,
+                operation: shape,
+                endpoint: 'input.endpointB',
+                input: '{"prompt": item.prompt}',
+              }
+          - id: scoreA
+            agent:
+              {
+                agent: score-evaluator,
+                operation: score,
+                input: '{"output": steps.runA.output, "expected": item.expected, "endpoint": input.endpointA}',
+              }
+          - id: scoreB
+            agent:
+              {
+                agent: score-evaluator,
+                operation: score,
+                input: '{"output": steps.runB.output, "expected": item.expected, "endpoint": input.endpointB}',
+              }

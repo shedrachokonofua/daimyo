@@ -297,6 +297,20 @@ build:fake-siege:
     DOCKERFILE: examples/fake-siege/Dockerfile
     CONTEXT: .
 
+build:dataset-reader:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/dataset-reader
+    DOCKERFILE: examples/dataset-reader/Dockerfile
+    CONTEXT: .
+
+build:score-evaluator:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/score-evaluator
+    DOCKERFILE: examples/score-evaluator/Dockerfile
+    CONTEXT: .
+
 build:echo-agent-ts:
   extends: .buildah-image
   variables:

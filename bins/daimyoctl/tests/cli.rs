@@ -1,0 +1,421 @@
+//! CLI command tests (M5 Task D): argument parsing for every §14.4
+//! subcommand, `eval compare` fixtures, and an end-to-end `eval compare`
+//! against a mock API server.
+//!
+//! The mock serves the two `GET` routes `compare` issues
+//! (`/v1/workflow-runs/{id}`, `/v1/orgs/{org}/agents/{agent}`) with the
+//! evaluate workflow's output shape and the agent document shape the real
+//! API returns.
+
+use std::net::SocketAddr;
+
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use serde_json::{Value, json};
+
+use daimyoctl::client::{Client, ClientConfig};
+use daimyoctl::output::Format;
+use daimyoctl::{Cli, Command, RunsAction, SandboxAction, TasksAction};
+
+/// Parses `args` as a `daimyoctl` invocation.
+fn parse(args: &[&str]) -> Cli {
+    let mut argv = vec!["daimyoctl"];
+    argv.extend_from_slice(args);
+    Cli::try_parse_from(argv).expect("the arguments parse")
+}
+
+#[test]
+fn every_section_14_4_subcommand_parses() {
+    // The subcommand `--org` overrides the (absent) global.
+    let cli = parse(&["agents", "ls", "--org", "seven30"]);
+    let Command::Agents {
+        action: daimyoctl::AgentsAction::Ls { org },
+    } = cli.command
+    else {
+        panic!("expected agents ls");
+    };
+    assert_eq!(org.as_deref(), Some("seven30"));
+    assert_eq!(
+        daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
+        "seven30"
+    );
+
+    let cli = parse(&["agents", "get", "marrow"]);
+    assert!(matches!(cli.command, Command::Agents { .. }));
+
+    let cli = parse(&[
+        "run",
+        "seven30/marrow/marrow.say",
+        "-f",
+        "input.json",
+        "--follow",
+        "--endpoint",
+        "canary",
+    ]);
+    let Command::Run {
+        target,
+        follow,
+        endpoint,
+        ..
+    } = cli.command
+    else {
+        panic!("expected run");
+    };
+    assert_eq!(target, "seven30/marrow/marrow.say");
+    assert!(follow);
+    assert_eq!(endpoint.as_deref(), Some("canary"));
+
+    let cli = parse(&["runs", "ls", "--org", "seven30", "--state", "succeeded"]);
+    assert!(matches!(
+        cli.command,
+        Command::Runs {
+            action: RunsAction::Ls { .. }
+        }
+    ));
+
+    for args in [
+        vec!["runs", "get", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec![
+            "runs",
+            "events",
+            "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "--after",
+            "3",
+        ],
+        vec!["runs", "cancel", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec![
+            "workflows",
+            "start",
+            "seven30/marrow/evaluate",
+            "-f",
+            "in.json",
+        ],
+        vec!["workflows", "get", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["workflows", "events", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["workflows", "cancel", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["tasks", "ls", "--org", "seven30"],
+        vec![
+            "tasks",
+            "resolve",
+            "task-1",
+            "--decision",
+            "accept",
+            "--values",
+            "{}",
+        ],
+        vec!["sandbox", "create", "--org", "seven30", "--class", "shell"],
+        vec!["sandbox", "exec", "sb-1", "--", "echo", "hi"],
+        vec![
+            "sandbox",
+            "cp",
+            "--recursive",
+            "sb-1:/workspace/out",
+            "./out",
+        ],
+        vec!["sandbox", "rm", "sb-1"],
+        vec!["conformance", "registry.example/echo@sha256:4f"],
+        vec!["eval", "compare", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec![
+            "login",
+            "--issuer",
+            "https://issuer.test",
+            "--client-id",
+            "daimyo",
+        ],
+    ] {
+        let _ = parse(&args);
+    }
+}
+
+#[test]
+fn global_org_falls_back_and_overrides() {
+    let cli = parse(&["--org", "seven30", "tasks", "ls"]);
+    assert_eq!(cli.org.as_deref(), Some("seven30"));
+    let Command::Tasks {
+        action: TasksAction::Ls { org, .. },
+    } = cli.command
+    else {
+        panic!("expected tasks ls");
+    };
+    // A clap `global = true` flag set before the subcommand is visible
+    // inside it: `tasks ls` sees `--org seven30` too.
+    assert_eq!(org.as_deref(), Some("seven30"));
+    assert_eq!(
+        daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
+        "seven30"
+    );
+
+    let cli = parse(&["--org", "seven30", "runs", "ls", "--org", "other"]);
+    let Command::Runs {
+        action: RunsAction::Ls { org, .. },
+    } = cli.command
+    else {
+        panic!("expected runs ls");
+    };
+    assert_eq!(
+        daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
+        "other"
+    );
+
+    assert!(daimyoctl::resolve_org(None, None).is_err());
+}
+
+#[test]
+fn sandbox_create_reads_the_global_org() {
+    let cli = parse(&["--org", "seven30", "sandbox", "create", "--class", "shell"]);
+    let Command::Sandbox {
+        action: SandboxAction::Create { org, .. },
+    } = cli.command
+    else {
+        panic!("expected sandbox create");
+    };
+    assert_eq!(
+        daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
+        "seven30"
+    );
+}
+
+#[test]
+fn output_format_selects_table_or_json() {
+    assert_eq!(
+        parse(&["-o", "json", "runs", "ls", "--org", "o"]).output,
+        "json"
+    );
+    assert_eq!(parse(&["runs", "ls", "--org", "o"]).output, "table");
+}
+
+/// The evaluate workflow's output over two rows: two stable scores of 1.0
+/// and two canary scores of 0.5, plus noise (a `match` flag, a run record)
+/// the walk must ignore, and a nested score the walk must still find.
+fn workflow_output() -> Value {
+    json!({
+        "read": {"output": {"rows": [{}, {}]}, "state": "succeeded"},
+        "evaluate": {"output": [
+            {
+                "runA": {"output": {"text": "p1"}, "state": "succeeded"},
+                "runB": {"output": {"text": "p1x"}, "state": "succeeded"},
+                "scoreA": {"output": {"endpoint": "stable", "score": 1.0, "match": true}, "state": "succeeded"},
+                "scoreB": {"output": {"endpoint": "canary", "score": 0.5, "match": false}, "state": "succeeded"}
+            },
+            {
+                "scoreA": {"output": {"endpoint": "stable", "score": 1.0, "match": true}, "state": "succeeded"},
+                "deep": {"nested": {"endpoint": "canary", "score": 0.5, "match": false}}
+            }
+        ], "state": "succeeded"}
+    })
+}
+
+/// An agent with two endpoints pinned to two revisions.
+fn agent_doc() -> Value {
+    json!({
+        "name": "marrow",
+        "project": "marrow",
+        "revisions": [
+            {"id": "r-1", "contentHash": "hash-stable", "ready": true},
+            {"id": "r-2", "contentHash": "hash-canary", "ready": true}
+        ],
+        "endpoints": [
+            {"name": "stable", "revision": "r-1"},
+            {"name": "canary", "revision": "r-2"}
+        ]
+    })
+}
+
+#[test]
+fn collect_scores_walks_the_output_shape() {
+    let records = daimyoctl::eval::collect_scores(&workflow_output());
+    assert_eq!(
+        records,
+        vec![
+            daimyoctl::eval::ScoreRecord {
+                endpoint: "stable".to_owned(),
+                score: 1.0
+            },
+            daimyoctl::eval::ScoreRecord {
+                endpoint: "canary".to_owned(),
+                score: 0.5
+            },
+            daimyoctl::eval::ScoreRecord {
+                endpoint: "stable".to_owned(),
+                score: 1.0
+            },
+            daimyoctl::eval::ScoreRecord {
+                endpoint: "canary".to_owned(),
+                score: 0.5
+            },
+        ]
+    );
+}
+
+#[test]
+fn summarize_groups_scores_by_fingerprint() {
+    let records = daimyoctl::eval::collect_scores(&workflow_output());
+    let agent: daimyoctl::commands::AgentDoc =
+        serde_json::from_value(agent_doc()).expect("agent doc parses");
+    let summaries = daimyoctl::eval::summarize(&records, &agent).expect("summarize");
+    assert_eq!(summaries.len(), 2, "two endpoints, two fingerprints");
+    assert_eq!(summaries[0].fingerprint, "hash-stable");
+    assert_eq!(summaries[0].mean, 1.0);
+    assert_eq!(summaries[0].rows, 2);
+    assert_eq!(summaries[1].fingerprint, "hash-canary");
+    assert_eq!(summaries[1].mean, 0.5);
+    assert_eq!(summaries[1].rows, 2);
+}
+
+#[test]
+fn summarize_merges_endpoints_sharing_one_fingerprint() {
+    let agent: daimyoctl::commands::AgentDoc = serde_json::from_value(json!({
+        "name": "marrow", "project": "marrow",
+        "revisions": [{"id": "r-1", "contentHash": "hash", "ready": true}],
+        "endpoints": [
+            {"name": "a", "revision": "r-1"},
+            {"name": "b", "revision": "r-1"}
+        ]
+    }))
+    .expect("agent doc parses");
+    let summaries = daimyoctl::eval::summarize(
+        &[
+            daimyoctl::eval::ScoreRecord {
+                endpoint: "a".to_owned(),
+                score: 1.0,
+            },
+            daimyoctl::eval::ScoreRecord {
+                endpoint: "b".to_owned(),
+                score: 0.0,
+            },
+        ],
+        &agent,
+    )
+    .expect("summarize");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].fingerprint, "hash");
+    assert_eq!(summaries[0].mean, 0.5);
+    assert_eq!(summaries[0].rows, 2);
+}
+
+#[test]
+fn summarize_rejects_a_split_endpoint() {
+    let agent: daimyoctl::commands::AgentDoc = serde_json::from_value(json!({
+        "name": "marrow", "project": "marrow",
+        "revisions": [
+            {"id": "r-1", "contentHash": "hash-a", "ready": true},
+            {"id": "r-2", "contentHash": "hash-b", "ready": true}
+        ],
+        "endpoints": [
+            {"name": "stable", "revision": "r-1", "canaryRevision": "r-2", "canaryWeight": 50}
+        ]
+    }))
+    .expect("agent doc parses");
+    let error = daimyoctl::eval::summarize(
+        &[daimyoctl::eval::ScoreRecord {
+            endpoint: "stable".to_owned(),
+            score: 1.0,
+        }],
+        &agent,
+    )
+    .expect_err("a splitting endpoint has no single fingerprint");
+    assert!(error.to_string().contains("splits traffic"));
+}
+
+#[test]
+fn a_full_canary_endpoint_resolves_to_the_canary_fingerprint() {
+    let agent: daimyoctl::commands::AgentDoc = serde_json::from_value(json!({
+        "name": "marrow", "project": "marrow",
+        "revisions": [
+            {"id": "r-1", "contentHash": "hash-a", "ready": true},
+            {"id": "r-2", "contentHash": "hash-b", "ready": true}
+        ],
+        "endpoints": [
+            {"name": "stable", "revision": "r-1", "canaryRevision": "r-2", "canaryWeight": 100}
+        ]
+    }))
+    .expect("agent doc parses");
+    let summaries = daimyoctl::eval::summarize(
+        &[daimyoctl::eval::ScoreRecord {
+            endpoint: "stable".to_owned(),
+            score: 0.5,
+        }],
+        &agent,
+    )
+    .expect("summarize");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].fingerprint, "hash-b");
+}
+
+#[test]
+fn render_prints_two_fingerprints_with_mean_scores() {
+    let records = daimyoctl::eval::collect_scores(&workflow_output());
+    let agent: daimyoctl::commands::AgentDoc =
+        serde_json::from_value(agent_doc()).expect("agent doc parses");
+    let summaries = daimyoctl::eval::summarize(&records, &agent).expect("summarize");
+    let json = daimyoctl::eval::render(&summaries, Format::Json);
+    let parsed: Value = serde_json::from_str(&json).expect("json renders");
+    assert_eq!(parsed.as_array().map(Vec::len), Some(2));
+    let table = daimyoctl::eval::render(&summaries, Format::Table);
+    for line in ["hash-stable", "hash-canary", "1.00", "0.50"] {
+        assert!(table.contains(line), "table {table:?} names {line}");
+    }
+}
+
+/// A workflow run document shaped like the API's, holding the evaluate
+/// workflow's input and output.
+fn workflow_run_doc() -> Value {
+    json!({
+        "id": "eval-run-1",
+        "org": "seven30",
+        "project": "marrow",
+        "workflow": "evaluate",
+        "generation": 1,
+        "state": "succeeded",
+        "failure": null,
+        "output": workflow_output(),
+        "input": {
+            "dataset": "two.jsonl",
+            "agent": "marrow",
+            "operation": "shape",
+            "evaluator": "score-evaluator",
+            "endpointA": "stable",
+            "endpointB": "canary"
+        },
+        "createdAt": "2026-10-09T00:00:00Z",
+        "updatedAt": "2026-10-09T00:01:00Z",
+        "endedAt": "2026-10-09T00:01:00Z"
+    })
+}
+
+/// Serves the two `GET` routes `eval compare` issues, then returns the base
+/// URL once the listener accepts connections.
+async fn mock_api() -> String {
+    let app = Router::new()
+        .route(
+            "/v1/workflow-runs/{id}",
+            get(|| async { Json(workflow_run_doc()) }),
+        )
+        .route(
+            "/v1/orgs/{org}/agents/{agent}",
+            get(|| async { Json(json!({"items": [agent_doc()]})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the mock binds");
+    let address: SocketAddr = listener.local_addr().expect("local address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn compare_end_to_end_prints_two_fingerprints_with_mean_scores() {
+    let server = mock_api().await;
+    let client = Client::new(ClientConfig {
+        server,
+        token: Some("token".to_owned()),
+    })
+    .expect("client builds");
+    let code = daimyoctl::eval::compare(&client, "eval-run-1", Format::Json)
+        .await
+        .expect("compare succeeds");
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+}

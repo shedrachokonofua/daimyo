@@ -633,6 +633,13 @@ async fn start_step(
         StepKind::Agent(agent) => {
             let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))
                 .map_err(into_problem)?;
+            let endpoint = match &agent.endpoint {
+                Some(source) => Some(
+                    graph::eval_string(source, &scope, &format!("{path}.agent.endpoint"))
+                        .map_err(into_problem)?,
+                ),
+                None => None,
+            };
             let key = launcher::idempotency_key(&run.id, path, attempt);
             let principal = workflow_principal(run)?;
             let started = deps
@@ -645,6 +652,7 @@ async fn start_step(
                         agent: agent.agent.parse().map_err(into_problem)?,
                         operation: agent.operation.parse().map_err(into_problem)?,
                         input: input.clone(),
+                        endpoint,
                         idempotency_key: key,
                         trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                     },

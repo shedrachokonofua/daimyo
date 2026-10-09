@@ -554,7 +554,7 @@ impl daimyo_workflow::RunLauncher for AdmissionLauncher {
                     agent: req.agent,
                     operation: req.operation,
                     input: req.input,
-                    endpoint: None,
+                    endpoint: req.endpoint,
                     idempotency_key: req.idempotency_key,
                     trigger: req.trigger,
                     deadline: None,

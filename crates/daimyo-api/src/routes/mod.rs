@@ -4,6 +4,7 @@ pub mod a2a_facade;
 pub mod agents;
 pub mod artifacts;
 pub mod attestations;
+pub mod datasets;
 pub mod mcp;
 pub mod meta;
 pub mod metrics;
@@ -64,6 +65,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::list_agents))
+        .route(
+            "/v1/orgs/{org}/datasets/{name}",
+            get(datasets::get_dataset).put(datasets::put_dataset),
+        )
         .route(
             "/v1/orgs/{org}/attestations",
             post(attestations::create_attestation).get(attestations::list_attestations),

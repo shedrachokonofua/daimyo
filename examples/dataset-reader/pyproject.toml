@@ -1,0 +1,9 @@
+[project]
+name = "dataset-reader"
+version = "0.1.0"
+description = "Daimyo dataset-reader agent: reads a JSON Lines dataset for offline evaluation."
+requires-python = ">=3.12"
+dependencies = ["daimyo-agent-sdk==0.1.0"]
+
+[tool.uv.sources]
+daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }

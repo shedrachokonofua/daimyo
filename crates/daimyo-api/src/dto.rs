@@ -349,3 +349,13 @@ pub struct WebhookAccepted {
     /// The CloudEvent id published to `daimyo.<org>.ext.<name>`.
     pub event_id: String,
 }
+
+/// What a dataset `PUT` returns: the stored dataset and its size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetDoc {
+    /// Dataset name in the org bucket.
+    pub name: String,
+    /// Bytes stored.
+    pub size: u64,
+}

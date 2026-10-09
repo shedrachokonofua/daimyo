@@ -94,6 +94,44 @@ permit (
   resource is Artifact
 );
 
+// Datasets (M5): org datasets upload through `dataset::write` and read back
+// through `dataset::read`. Rule 1 still confines them to their own org, and
+// runs may read org datasets but never write them.
+@id("baseline-default-dataset-read")
+permit (
+  principal is User,
+  action == Action::"dataset::read",
+  resource is Dataset
+);
+
+@id("baseline-default-dataset-read-service")
+permit (
+  principal is Service,
+  action == Action::"dataset::read",
+  resource is Dataset
+);
+
+@id("baseline-default-dataset-read-run")
+permit (
+  principal is Run,
+  action == Action::"dataset::read",
+  resource is Dataset
+);
+
+@id("baseline-default-dataset-write")
+permit (
+  principal is User,
+  action == Action::"dataset::write",
+  resource is Dataset
+);
+
+@id("baseline-default-dataset-write-service")
+permit (
+  principal is Service,
+  action == Action::"dataset::write",
+  resource is Dataset
+);
+
 // Rule 3: humantask::resolve requires the principal to match an assignee,
 // either by user id or by one of the user's groups.
 @id("baseline-humantask-assignee")

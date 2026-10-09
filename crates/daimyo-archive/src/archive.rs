@@ -22,6 +22,11 @@ use crate::store::ObjectStores;
 /// The largest artifact the archive accepts (§17).
 pub const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// The largest dataset the archive accepts (§15.3).
+///
+/// §17 sets no dataset-specific limit, so datasets share the artifact cap.
+pub const MAX_DATASET_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// How much of an artifact is buffered before a multipart upload starts.
 ///
 /// Below this the whole object is written in one request, so aborting before
@@ -109,6 +114,34 @@ impl RunArchive {
         validate_name(name)?;
         let store = self.stores.for_bucket(bucket)?;
         let result = store.get(&Path::from(artifact_key(run, name))).await?;
+        Ok(result.into_stream())
+    }
+
+    /// Stores a dataset under the org bucket's `datasets/` prefix.
+    ///
+    /// `name` must match `^[A-Za-z0-9._-]{1,128}$` and the body must stay
+    /// within [`MAX_DATASET_BYTES`]. A body that overruns the cap is rejected
+    /// before the object is committed, so no partial object is left behind.
+    pub async fn put_dataset(
+        &self,
+        bucket: &str,
+        name: &str,
+        body: impl futures::Stream<Item = std::io::Result<Bytes>> + Send,
+    ) -> Result<u64> {
+        validate_name(name)?;
+        let store = self.stores.for_bucket(bucket)?;
+        write_capped(&store, &format!("datasets/{name}"), body, MAX_DATASET_BYTES).await
+    }
+
+    /// Reads a dataset back as a byte stream.
+    pub async fn get_dataset(
+        &self,
+        bucket: &str,
+        name: &str,
+    ) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
+        validate_name(name)?;
+        let store = self.stores.for_bucket(bucket)?;
+        let result = store.get(&Path::from(format!("datasets/{name}"))).await?;
         Ok(result.into_stream())
     }
 

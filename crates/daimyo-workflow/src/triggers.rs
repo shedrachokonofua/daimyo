@@ -338,6 +338,7 @@ impl TriggerConsumer {
                     agent: agent.clone(),
                     operation: trigger.operation.clone(),
                     input,
+                    endpoint: None,
                     idempotency_key: format!("{}/{agent}/{operation}", event.id),
                     trigger: TriggerInfo::new(TriggerKind::Trigger, principal.sub()),
                 },

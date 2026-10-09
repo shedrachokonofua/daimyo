@@ -113,4 +113,11 @@ pub enum Resource {
         /// The run id the artifact belongs to.
         run: RunId,
     },
+    /// A dataset stored in the org bucket.
+    Dataset {
+        /// The owning organization.
+        org: OrgName,
+        /// The dataset name.
+        name: String,
+    },
 }

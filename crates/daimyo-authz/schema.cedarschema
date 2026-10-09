@@ -69,6 +69,8 @@ entity Artifact in [Org] = {
   "org": String,
 };
 
+entity Dataset in [Org] = { "name": String, "org": String };
+
 action
   "agent::invoke",
   "agent::read",
@@ -84,10 +86,12 @@ action
   "sandbox::delete",
   "artifact::read",
   "artifact::write",
-  "attestation::write"
+  "attestation::write",
+  "dataset::read",
+  "dataset::write"
 appliesTo {
   principal: [User, Service, Run],
-  resource: [Org, Project, Agent, Operation, Run, Workflow, WorkflowRun, HumanTask, Sandbox, SandboxClass, Artifact],
+  resource: [Org, Project, Agent, Operation, Run, Workflow, WorkflowRun, HumanTask, Sandbox, SandboxClass, Artifact, Dataset],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,

@@ -12,38 +12,47 @@ use crate::{AgentsAction, RunsAction, SandboxAction, TasksAction, WorkflowsActio
 
 /// An agent as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
-struct AgentDoc {
+pub struct AgentDoc {
     /// The agent's name.
-    name: String,
+    pub name: String,
     /// The project the agent belongs to.
-    project: String,
+    pub project: String,
     /// What the agent does.
     #[serde(default)]
-    description: Option<String>,
+    pub description: Option<String>,
     /// The agent's revisions.
     #[serde(default)]
-    revisions: Vec<RevisionDoc>,
+    pub revisions: Vec<RevisionDoc>,
     /// The agent's endpoints.
     #[serde(default)]
-    endpoints: Vec<EndpointDoc>,
+    pub endpoints: Vec<EndpointDoc>,
 }
 
 /// A revision as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
-struct RevisionDoc {
+pub struct RevisionDoc {
     /// Revision id.
-    id: String,
+    pub id: String,
     /// Whether the revision is ready.
-    ready: bool,
+    pub ready: bool,
+    /// The revision's content hash: the run fingerprint (§15.1).
+    #[serde(default, rename = "contentHash")]
+    pub content_hash: String,
 }
 
 /// An endpoint as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
-struct EndpointDoc {
+pub struct EndpointDoc {
     /// Endpoint name.
-    name: String,
+    pub name: String,
     /// The revision the endpoint routes to.
-    revision: String,
+    pub revision: String,
+    /// Canary revision, when the endpoint splits traffic.
+    #[serde(default, rename = "canaryRevision")]
+    pub canary_revision: Option<String>,
+    /// Share of new runs routed to the canary, 0–100.
+    #[serde(default, rename = "canaryWeight")]
+    pub canary_weight: Option<i32>,
 }
 
 /// A run as the API returns it.
@@ -161,9 +170,15 @@ pub async fn login(issuer: &str, client_id: &str) -> Result<()> {
 }
 
 /// Lists or reads agents.
-pub async fn agents(client: &Client, action: AgentsAction, format: Format) -> Result<ExitCode> {
+pub async fn agents(
+    client: &Client,
+    action: AgentsAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
     match action {
-        AgentsAction::Ls { org } => {
+        AgentsAction::Ls { org: action } => {
+            let org = crate::resolve_org(action, org)?;
             let page: Page<AgentDoc> = client.get(&format!("/v1/orgs/{org}/agents")).await?;
             print(
                 &Page::from_items(page.items),
@@ -183,7 +198,8 @@ pub async fn agents(client: &Client, action: AgentsAction, format: Format) -> Re
                 format,
             );
         }
-        AgentsAction::Get { org, agent } => {
+        AgentsAction::Get { org: action, agent } => {
+            let org = crate::resolve_org(action, org)?;
             let page: Page<AgentDoc> = client
                 .get(&format!("/v1/orgs/{org}/agents/{agent}"))
                 .await?;
@@ -215,6 +231,7 @@ pub async fn run(
     target: &str,
     file: &std::path::Path,
     follow: bool,
+    endpoint: Option<String>,
     idempotency_key: Option<String>,
     format: Format,
 ) -> Result<ExitCode> {
@@ -231,7 +248,7 @@ pub async fn run(
             &format!(
                 "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{operation}/runs"
             ),
-            Some(&json!({ "input": input })),
+            Some(&json!({ "input": input, "endpoint": endpoint })),
             &key,
         )
         .await?;
@@ -249,7 +266,7 @@ pub async fn run(
     let mut final_state = run.state.clone();
     client
         .events(&path, |_sequence, event_type, data| {
-            print_event(event_type, data);
+            print_event(event_type, data, format);
             if event_type == "daimyo.run.state.v1"
                 && let Some(state) = data
                     .get("data")
@@ -270,15 +287,21 @@ pub async fn run(
 }
 
 /// Lists, reads, streams or cancels runs.
-pub async fn runs(client: &Client, action: RunsAction, format: Format) -> Result<ExitCode> {
+pub async fn runs(
+    client: &Client,
+    action: RunsAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
     match action {
         RunsAction::Ls {
-            org,
+            org: action,
             project,
             agent,
             state,
             limit,
         } => {
+            let org = crate::resolve_org(action, org)?;
             let mut query = format!("/v1/runs?org={org}&limit={limit}");
             if let Some(project) = project {
                 query.push_str(&format!("&project={project}"));
@@ -296,6 +319,7 @@ pub async fn runs(client: &Client, action: RunsAction, format: Format) -> Result
                     ("ID", |r: &RunDoc| r.id.clone()),
                     ("AGENT", |r: &RunDoc| r.agent.clone()),
                     ("OPERATION", |r: &RunDoc| r.operation.clone()),
+                    ("REVISION", |r: &RunDoc| r.revision.clone()),
                     ("STATE", |r: &RunDoc| r.state.clone()),
                 ],
                 format,
@@ -313,7 +337,7 @@ pub async fn runs(client: &Client, action: RunsAction, format: Format) -> Result
             client
                 .events(&path, |sequence, event_type, data| {
                     let _ = sequence;
-                    print_event(event_type, data);
+                    print_event(event_type, data, format);
                 })
                 .await?;
         }
@@ -349,8 +373,13 @@ fn parse_target(target: &str) -> Result<(String, String, String, String)> {
     ))
 }
 
-/// Renders one streamed CloudEvent.
-fn print_event(event_type: &str, event: &Value) {
+/// Renders one streamed CloudEvent: a human line under `table`, the raw
+/// event document under `json`.
+fn print_event(event_type: &str, event: &Value, format: Format) {
+    if format == Format::Json {
+        println!("{}", serde_json::to_string(event).unwrap_or_default());
+        return;
+    }
     let sequence = event.get("sequence").and_then(Value::as_i64).unwrap_or(0);
     let summary = match event.get("data") {
         Some(data) => serde_json::to_string(data).unwrap_or_default(),
@@ -451,7 +480,7 @@ pub async fn workflows(
             client
                 .events(&path, |sequence, event_type, data| {
                     let _ = sequence;
-                    print_event(event_type, data);
+                    print_event(event_type, data, format);
                 })
                 .await?;
         }
@@ -531,14 +560,20 @@ struct HumanTaskDoc {
 }
 
 /// Lists or resolves human tasks.
-pub async fn tasks(client: &Client, action: TasksAction, format: Format) -> Result<ExitCode> {
+pub async fn tasks(
+    client: &Client,
+    action: TasksAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
     match action {
         TasksAction::Ls {
-            org,
+            org: action,
             assignee,
             state,
             limit,
         } => {
+            let org = crate::resolve_org(action, org)?;
             let mut query = format!("/v1/human-tasks?org={org}&limit={limit}");
             if let Some(assignee) = assignee {
                 query.push_str(&format!("&assignee={assignee}"));
@@ -613,15 +648,21 @@ struct SandboxDoc {
 }
 
 /// Creates, uses or deletes sandboxes (§14.4).
-pub async fn sandbox(client: &Client, action: SandboxAction, format: Format) -> Result<ExitCode> {
+pub async fn sandbox(
+    client: &Client,
+    action: SandboxAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
     match action {
         SandboxAction::Create {
-            org,
+            org: action,
             class,
             ttl,
             label,
             idempotency_key,
         } => {
+            let org = crate::resolve_org(action, org)?;
             let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
             let labels = label
                 .iter()

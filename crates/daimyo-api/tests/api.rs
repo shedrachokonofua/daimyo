@@ -1431,3 +1431,99 @@ async fn a_ci_service_token_may_post_attestations() {
     let posted = json_body(response).await;
     assert_eq!(posted["principal"], json!("ci:seven30/marrow"));
 }
+
+/// The path of one org dataset.
+fn dataset_path(name: &str) -> String {
+    format!("/v1/orgs/{ORG}/datasets/{name}")
+}
+
+#[tokio::test]
+async fn a_dataset_round_trips() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
+    let body: Vec<u8> = concat!("{\"input\":\"hi\"}\n", "{\"input\":\"bye\"}\n")
+        .bytes()
+        .collect();
+
+    let put = fixture
+        .call(raw_request(
+            "PUT",
+            &dataset_path(&name),
+            &token,
+            body.clone(),
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let stored = json_body(put).await;
+    assert_eq!(
+        stored.get("name").and_then(Value::as_str),
+        Some(name.as_str())
+    );
+    assert_eq!(
+        stored.get("size").and_then(Value::as_u64),
+        Some(body.len() as u64)
+    );
+
+    let get = fixture
+        .call(request("GET", &dataset_path(&name), Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(raw_body(get).await, body);
+}
+
+#[tokio::test]
+async fn a_run_token_reads_a_dataset() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
+    let body = b"{\"input\":\"hi\"}\n".to_vec();
+
+    let put = fixture
+        .call(raw_request(
+            "PUT",
+            &dataset_path(&name),
+            &token,
+            body.clone(),
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let run = seeded_run(&fixture).await;
+    let run_token = fixture.run_token(ORG, &run).await;
+    let get = fixture
+        .call(request("GET", &dataset_path(&name), Some(&run_token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(raw_body(get).await, body);
+}
+
+#[tokio::test]
+async fn an_unknown_dataset_is_not_found() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
+
+    let get = fixture
+        .call(request("GET", &dataset_path(&name), Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_run_token_cannot_write_a_dataset() {
+    let fixture = Fixture::new().await;
+    let run = seeded_run(&fixture).await;
+    let run_token = fixture.run_token(ORG, &run).await;
+    let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
+
+    let put = fixture
+        .call(raw_request(
+            "PUT",
+            &dataset_path(&name),
+            &run_token,
+            b"{\"input\":\"hi\"}\n".to_vec(),
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::FORBIDDEN);
+}

@@ -1,0 +1,411 @@
+//! Offline evaluation over the shipped `evaluate` workflow (§15.3, F6).
+//!
+//! These need the dev stack:
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
+//! cargo test -p daimyo-workflow`. Each test migrates its own database.
+//!
+//! The test parses `deploy/examples/evaluate.yaml`, mirrors it, and runs it
+//! over five rows with an in-memory launcher: `stable` answers the prompt
+//! verbatim while `canary` appends `!`, so the exact-equality scorer marks
+//! every A-side row 1.0 and every B-side row 0.0.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use daimyo_authz::Authorizer;
+use daimyo_store::workflow_runs::WorkflowRunState;
+use daimyo_store::{Store, workflow_runs, workflows};
+use daimyo_types::crd::WorkflowSpec;
+use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_workflow::{
+    CreateRunRequest, RunLauncher, RunRef, StartWorkflow, WorkflowAdmission, WorkflowDeps,
+    WorkflowEngine,
+};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+const ORG: &str = "seven30";
+const PROJECT: &str = "marrow";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack and export \
+             DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+async fn fresh_store() -> Store {
+    let base = base_url();
+    let name = format!(
+        "daimyo_test_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
+    let mut conn = PgConnection::connect(&base).await.expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await
+        .expect("create database");
+    conn.close().await.expect("close");
+    let owner = url_for(&base, "daimyo", &name);
+    Store::migrate(&owner).await.expect("migrate");
+    Store::connect(&url_for(&base, "daimyo_api", &name), &owner)
+        .await
+        .expect("connect pools")
+}
+
+/// The five dataset rows the fake `dataset-reader/read` serves.
+fn five_rows() -> Value {
+    Value::Array(
+        (1..=5)
+            .map(|n| json!({"prompt": format!("p{n}"), "expected": {"text": format!("p{n}")}}))
+            .collect(),
+    )
+}
+
+/// An in-memory launcher keyed on `(agent, operation)`, idempotent on the
+/// run's idempotency key like the production launcher.
+struct EvalLauncher {
+    inner: Mutex<EvalInner>,
+}
+
+struct EvalInner {
+    runs: HashMap<String, (RunState, Value)>,
+    by_key: HashMap<String, String>,
+    /// `(endpoint, input)` of every `marrow/shape` start.
+    marrow_starts: Vec<(Option<String>, Value)>,
+    reads: usize,
+    scores: usize,
+}
+
+impl EvalLauncher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(EvalInner {
+                runs: HashMap::new(),
+                by_key: HashMap::new(),
+                marrow_starts: Vec::new(),
+                reads: 0,
+                scores: 0,
+            }),
+        })
+    }
+    fn marrow_endpoints(&self) -> Vec<Option<String>> {
+        self.inner
+            .lock()
+            .expect("lock")
+            .marrow_starts
+            .iter()
+            .map(|(endpoint, _)| endpoint.clone())
+            .collect()
+    }
+
+    fn reads(&self) -> usize {
+        self.inner.lock().expect("lock").reads
+    }
+
+    fn scores(&self) -> usize {
+        self.inner.lock().expect("lock").scores
+    }
+}
+
+#[async_trait]
+impl RunLauncher for EvalLauncher {
+    async fn start_run(
+        &self,
+        _principal: &Principal,
+        req: CreateRunRequest,
+    ) -> Result<RunRef, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
+            return Ok(RunRef {
+                id: existing.parse().expect("run id"),
+            });
+        }
+        let key = format!("{}/{}", req.agent, req.operation);
+        let output = match key.as_str() {
+            "dataset-reader/read" => {
+                inner.reads += 1;
+                match req.input.get("rows") {
+                    Some(rows) => json!({"rows": rows.clone()}),
+                    None => json!({"rows": five_rows()}),
+                }
+            }
+            "marrow/shape" => {
+                let prompt = req
+                    .input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = match req.endpoint.as_deref() {
+                    Some("stable") => prompt.to_owned(),
+                    Some("canary") => format!("{prompt}!"),
+                    other => {
+                        return Err(Problem::new(ProblemKind::InvalidInput)
+                            .with_detail(format!("unknown endpoint {other:?}")));
+                    }
+                };
+                inner
+                    .marrow_starts
+                    .push((req.endpoint.clone(), req.input.clone()));
+                json!({"text": text})
+            }
+            "score-evaluator/score" => {
+                inner.scores += 1;
+                let output = req.input.get("output").cloned().unwrap_or(Value::Null);
+                let expected = req.input.get("expected").cloned().unwrap_or(Value::Null);
+                let matched = output == expected;
+                json!({
+                    "endpoint": req.input.get("endpoint").cloned().unwrap_or(Value::Null),
+                    "score": if matched { 1.0 } else { 0.0 },
+                    "match": matched,
+                })
+            }
+            other => {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("no script for {other}")));
+            }
+        };
+        let id = RunId::generate();
+        inner
+            .runs
+            .insert(id.to_string(), (RunState::Succeeded, output));
+        inner
+            .by_key
+            .insert(req.idempotency_key.clone(), id.to_string());
+        Ok(RunRef { id })
+    }
+
+    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+        let inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .runs
+            .get(run.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        let value = existing.0.is_terminal().then(|| existing.1.clone());
+        Ok((existing.0, value))
+    }
+}
+
+struct BaselineAuthz;
+
+#[async_trait]
+impl daimyo_workflow::AuthzSource for BaselineAuthz {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        Ok(Arc::new(permit_workflows()))
+    }
+}
+fn permit_workflows() -> Authorizer {
+    let permits = [
+        (
+            "org-workflow-start",
+            r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+        ),
+        (
+            "org-workflow-read",
+            r#"permit(principal, action == Action::"workflow::read", resource is WorkflowRun);"#,
+        ),
+        (
+            "org-workflow-cancel",
+            r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
+        ),
+        (
+            "org-task-read",
+            r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+        ),
+        (
+            "org-task-resolve",
+            r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+        ),
+    ];
+    let owned: Vec<(String, String)> = permits
+        .into_iter()
+        .map(|(id, text)| (id.to_owned(), text.to_owned()))
+        .collect();
+    Authorizer::new(&owned).expect("policies validate")
+}
+
+fn user() -> Principal {
+    Principal::User {
+        org: ORG.parse().unwrap(),
+        id: "shdrch".to_owned(),
+        groups: vec!["group:seven30-developer".to_owned()],
+    }
+}
+
+struct World {
+    store: Store,
+    launcher: Arc<EvalLauncher>,
+    deps: Arc<WorkflowDeps>,
+}
+
+impl World {
+    async fn new() -> Self {
+        let store = fresh_store().await;
+        let launcher = EvalLauncher::new();
+        let deps = Arc::new(WorkflowDeps {
+            store: store.share(),
+            runs: launcher.clone(),
+            replica_id: "test".to_owned(),
+        });
+        Self {
+            store,
+            launcher,
+            deps,
+        }
+    }
+
+    async fn mirror(&self, name: &str, spec: Value) {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflows::upsert(&mut tx, ORG, PROJECT, name, &spec, 1)
+            .await
+            .expect("upsert");
+        tx.commit().await.expect("commit");
+    }
+
+    fn admission(&self) -> WorkflowAdmission {
+        WorkflowAdmission::new(self.deps.clone(), Arc::new(BaselineAuthz))
+    }
+
+    fn engine(&self) -> WorkflowEngine {
+        WorkflowEngine::new(self.deps.clone())
+    }
+
+    async fn start(&self, name: &str, input: Value) -> String {
+        let view = self
+            .admission()
+            .start(
+                &user(),
+                StartWorkflow {
+                    org: ORG.parse().unwrap(),
+                    project: PROJECT.parse().unwrap(),
+                    workflow: name.to_owned(),
+                    input,
+                    idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                    trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+                },
+            )
+            .await
+            .expect("start");
+        view.id
+    }
+
+    /// Advances until the run is terminal or `limit` rounds pass.
+    async fn drain(&self, id: &str, limit: usize) -> WorkflowRunState {
+        for _ in 0..limit {
+            daimyo_workflow::advance_until_idle(&self.deps, id)
+                .await
+                .expect("advance");
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let row = workflow_runs::get(&mut tx, id)
+                .await
+                .expect("get")
+                .expect("row");
+            if row.state.is_terminal() {
+                return row.state;
+            }
+        }
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflow_runs::get(&mut tx, id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state
+    }
+}
+
+#[tokio::test]
+async fn evaluate_workflow_scores_both_endpoints() {
+    let doc: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../../deploy/examples/evaluate.yaml"))
+            .expect("shipped evaluate.yaml parses");
+    let spec_value = doc.get("spec").cloned().expect("evaluate.yaml has spec");
+    let spec_typed: WorkflowSpec =
+        serde_json::from_value(spec_value.clone()).expect("evaluate spec deserializes");
+    spec_typed.validate().expect("evaluate spec validates");
+    assert!(
+        spec_typed
+            .cel_expressions()
+            .iter()
+            .any(|(path, _)| path.ends_with("agent.endpoint")),
+        "the endpoint CEL expressions are collected"
+    );
+
+    let world = World::new().await;
+    world.mirror("evaluate", spec_value).await;
+    let id = world
+        .start(
+            "evaluate",
+            json!({
+                "dataset": "five.jsonl",
+                "agent": "marrow",
+                "operation": "shape",
+                "evaluator": "score-evaluator",
+                "endpointA": "stable",
+                "endpointB": "canary",
+            }),
+        )
+        .await;
+    let state = world.drain(&id, 20).await;
+    assert_eq!(state, WorkflowRunState::Succeeded, "run {id} {state:?}");
+
+    let endpoints = world.launcher.marrow_endpoints();
+    assert_eq!(
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.as_deref() == Some("stable"))
+            .count(),
+        5,
+        "five A-side runs resolve stable"
+    );
+    assert_eq!(
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.as_deref() == Some("canary"))
+            .count(),
+        5,
+        "five B-side runs resolve canary"
+    );
+    assert_eq!(world.launcher.reads(), 1, "the read step runs once");
+    assert_eq!(world.launcher.scores(), 10, "two scores per row");
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let row = workflow_runs::get(&mut tx, &id)
+        .await
+        .expect("get")
+        .expect("row");
+    let output = row.output.expect("succeeded runs carry output");
+    let rows = output
+        .get("evaluate")
+        .and_then(|evaluate| evaluate.get("output"))
+        .and_then(Value::as_array)
+        .expect("the evaluate step outputs one object per row");
+    assert_eq!(rows.len(), 5, "one score pair per dataset row");
+    for elem in rows {
+        assert_eq!(
+            elem.get("scoreA").and_then(|step| step.get("output")),
+            Some(&json!({"endpoint": "stable", "score": 1.0, "match": true})),
+            "the A-side output matches the prompt exactly"
+        );
+        assert_eq!(
+            elem.get("scoreB").and_then(|step| step.get("output")),
+            Some(&json!({"endpoint": "canary", "score": 0.0, "match": false})),
+            "the canary `!` breaks exact equality"
+        );
+    }
+    let _ = world.engine();
+}

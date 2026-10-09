@@ -38,6 +38,10 @@ pub enum Action {
     AttestationWrite,
     /// `artifact::write` — write an artifact for a run.
     ArtifactWrite,
+    /// `dataset::read` — read an org dataset.
+    DatasetRead,
+    /// `dataset::write` — upload an org dataset.
+    DatasetWrite,
 }
 
 impl Action {
@@ -59,6 +63,8 @@ impl Action {
             Self::ArtifactRead => "artifact::read",
             Self::AttestationWrite => "attestation::write",
             Self::ArtifactWrite => "artifact::write",
+            Self::DatasetRead => "dataset::read",
+            Self::DatasetWrite => "dataset::write",
         }
     }
 }

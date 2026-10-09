@@ -4,26 +4,179 @@
 pub mod client;
 pub mod commands;
 pub mod conformance;
+pub mod eval;
 pub mod output;
-
 use std::path::PathBuf;
 
-use clap::Subcommand;
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+/// The Daimyo command line client.
+#[derive(Debug, Parser)]
+#[command(name = "daimyoctl", version, about, long_about = None)]
+pub struct Cli {
+    /// Base URL of the Daimyo API.
+    #[arg(
+        long,
+        global = true,
+        env = "DAIMYO_SERVER",
+        default_value = "http://127.0.0.1:8080"
+    )]
+    pub server: String,
+    /// Bearer token; `DAIMYO_TOKEN` and the cached token are fallbacks.
+    #[arg(long, global = true, env = "DAIMYO_TOKEN")]
+    pub token: Option<String>,
+    /// The organization commands default to; every command needing an org
+    /// accepts its own `--org` to override this.
+    #[arg(long, global = true, env = "DAIMYO_ORG")]
+    pub org: Option<String>,
+    /// Output format: `table` for humans, `json` for scripts.
+    #[arg(
+        short = 'o',
+        long,
+        global = true,
+        env = "DAIMYO_OUTPUT",
+        default_value = "table"
+    )]
+    pub output: String,
+    /// The subcommand to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// What the CLI was asked to do.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Log in through the OIDC device flow and cache the token.
+    Login {
+        /// The OIDC issuer to authenticate against.
+        #[arg(long)]
+        issuer: String,
+        /// The OIDC client id.
+        #[arg(long, default_value = "daimyo")]
+        client_id: String,
+    },
+    /// List or read agents.
+    Agents {
+        /// `ls` lists every agent; `get <agent>` reads one.
+        #[command(subcommand)]
+        action: AgentsAction,
+    },
+    /// Start a run.
+    Run {
+        /// `<org>/<project>/<agent>.<operation>`.
+        target: String,
+        /// File holding the operation input as JSON.
+        #[arg(short, long)]
+        file: PathBuf,
+        /// Follow the run's events until it reaches a terminal state.
+        #[arg(long)]
+        follow: bool,
+        /// Endpoint to resolve the revision from; absent means `stable`.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Read, follow or cancel runs.
+    Runs {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: RunsAction,
+    },
+    /// Create, use or delete sandboxes (§14.4).
+    Sandbox {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: SandboxAction,
+    },
+    /// Start, read, follow or cancel workflows.
+    Workflows {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: WorkflowsAction,
+    },
+    /// List or resolve human tasks.
+    Tasks {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: TasksAction,
+    },
+    /// Compare per-fingerprint evaluation scores (M5 F6).
+    Eval {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: EvalAction,
+    },
+    /// Check an agent image against the agent contract (M5).
+    Conformance {
+        /// The agent image to check.
+        image: String,
+        /// An Agent CR document (YAML) the card and schemas are read from.
+        #[arg(long)]
+        agent: Option<PathBuf>,
+        /// How the kit starts the image.
+        #[arg(long, value_enum, default_value = "docker")]
+        runtime: conformance::ConformanceRuntime,
+        /// The running agent's base URL (with `--runtime url`).
+        #[arg(long)]
+        url: Option<String>,
+        /// The namespace conformance pods land in (with `--runtime kubernetes`).
+        #[arg(long)]
+        namespace: Option<String>,
+        /// The `runtimeClassName` of conformance pods.
+        #[arg(long)]
+        runtime_class: Option<String>,
+        /// An `imagePullSecret` for the pod, repeatable.
+        #[arg(long)]
+        pull_secret: Vec<String>,
+        /// Post the report as an attestation for `--org`.
+        #[arg(long)]
+        attest: bool,
+        /// The organization the attestation belongs to (defaults to `--org`).
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+/// Resolves an org-requiring command's `--org` against the global `--org`.
+///
+/// Every org-scoped command names its org explicitly (embedded in the target,
+/// or a command `--org`); the global `--org` is the fallback when a command
+/// does not name one. An absent org is a usage error, not a guess.
+pub fn resolve_org(command: Option<String>, global: Option<&str>) -> Result<String> {
+    command
+        .or_else(|| global.map(str::to_owned))
+        .context("the command needs an org: pass --org or set DAIMYO_ORG")
+}
 
 /// The `agents` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AgentsAction {
     /// List the org's agents.
     Ls {
-        /// The organization.
-        org: String,
+        /// The organization (defaults to the global `--org`).
+        #[arg(long)]
+        org: Option<String>,
     },
     /// Read one agent.
     Get {
-        /// The organization.
-        org: String,
+        /// The organization (defaults to the global `--org`).
+        #[arg(long)]
+        org: Option<String>,
         /// The agent.
         agent: String,
+    },
+}
+
+/// The `eval` subcommands (M5 F6: offline evaluation).
+#[derive(Debug, Subcommand)]
+pub enum EvalAction {
+    /// Compare the per-fingerprint mean scores of an evaluation workflow run.
+    Compare {
+        /// The evaluation workflow run id.
+        id: String,
     },
 }
 
@@ -32,8 +185,9 @@ pub enum AgentsAction {
 pub enum RunsAction {
     /// List runs.
     Ls {
-        /// The organization.
-        org: String,
+        /// The organization (defaults to `--org`).
+        #[arg(long)]
+        org: Option<String>,
         /// Restrict to a project.
         #[arg(long)]
         project: Option<String>,
@@ -72,9 +226,9 @@ pub enum RunsAction {
 pub enum SandboxAction {
     /// Create a sandbox.
     Create {
-        /// The organization owning the sandbox.
+        /// The organization owning the sandbox (defaults to `--org`).
         #[arg(long)]
-        org: String,
+        org: Option<String>,
         /// The sandbox class (`shell` or `browser`).
         #[arg(long)]
         class: String,
@@ -164,9 +318,9 @@ pub enum WorkflowsAction {
 pub enum TasksAction {
     /// List human tasks.
     Ls {
-        /// The organization.
+        /// The organization (defaults to `--org`).
         #[arg(long)]
-        org: String,
+        org: Option<String>,
         /// Restrict to an assignee.
         #[arg(long)]
         assignee: Option<String>,

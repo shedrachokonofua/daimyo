@@ -31,4 +31,5 @@ ulid.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 sqlx.workspace = true
+serde_yaml.workspace = true
 tokio.workspace = true

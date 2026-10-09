@@ -290,6 +290,10 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 &[("Org", org.as_str())],
             ),
         ],
+        Resource::Dataset { org, name } => vec![
+            org_entity(org.as_str()),
+            child("Dataset", name, org.as_str(), "Org", org.as_str()),
+        ],
     }
 }
 
@@ -306,6 +310,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::Sandbox { id, .. } => uid("Sandbox", id),
         Resource::SandboxClass { class, .. } => uid("SandboxClass", class),
         Resource::Artifact { id, .. } => uid("Artifact", id),
+        Resource::Dataset { name, .. } => uid("Dataset", name),
     }
 }
 
