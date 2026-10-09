@@ -370,7 +370,7 @@ sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WO
 ISSUER_URL="http://test-issuer.${SYS_NS}.svc:8080"
 log "applying Org $ORG (issuer $ISSUER_URL)"
 sed -e "s/E2E_ORG/${ORG}/g" -e "s|E2E_ISSUER|${ISSUER_URL}|g" \
-  -e "s|E2E_AGENT_IMAGE|${ECHO_IMAGE}|g" \
+  -e "s|E2E_AGENT_IMAGE|${ECHO_IMAGE}|g" -e "s/E2E_INSTANCE/${FULLNAME}/g" \
   "$ROOT/deploy/e2e/org-agent.yaml" > "$WORK/org-agent.yaml"
 "${KUBECTL[@]}" apply -f "$WORK/org-agent.yaml" >/dev/null
 
@@ -400,6 +400,7 @@ if [ "$M3" -eq 1 ]; then
   sed -e "s/E2E_ORG/${ORG}/g" \
     -e "s|E2E_SHELL_IMAGE|${SHELL_IMAGE}|g" -e "s|E2E_BROWSER_IMAGE|${BROWSER_IMAGE}|g" \
     -e "s|E2E_PROBE_IMAGE|${PROBE_IMAGE}|g" -e "s|E2E_CALLER_IMAGE|${CALLER_IMAGE}|g" \
+    -e "s/E2E_INSTANCE/${FULLNAME}/g" \
     "$ROOT/deploy/e2e/m3-agents.yaml" > "$WORK/m3-agents.yaml"
   "${KUBECTL[@]}" apply -f "$WORK/m3-agents.yaml" >/dev/null
   wait_ready sandboxclass shell

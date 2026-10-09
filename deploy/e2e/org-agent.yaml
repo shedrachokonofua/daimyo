@@ -1,9 +1,12 @@
 # Org/Project/Agent/ConfigBundle for the e2e gate.
 #
 # Rendered per run with `E2E_ORG` (the org name, e.g. `e2etesth`), `E2E_ISSUER`
-# (the test-issuer URL), `E2E_AGENT_IMAGE` (echo-agent by digest),
-# substituted by the e2e script. The controller derives the config namespace
-# as `org-<org>` from the CR name (`org_from_namespace`), so the namespaced
+# (the test-issuer URL), `E2E_AGENT_IMAGE` (echo-agent by digest) and
+# `E2E_INSTANCE` (the release fullname, which the chart makes the controller
+# instance: the controller only reconciles CRs labelled
+# `daimyo.shdr.ch/instance` with it), substituted by the e2e script. The
+# controller derives the config namespace as `org-<org>` from the CR name
+# (`org_from_namespace`), so the namespaced
 # CRs must live in `org-E2E_ORG`; the task namespace is `<org>-tasks`
 # (`tasks_namespace`), created by the script with the sandbox-tier labels.
 #
@@ -17,6 +20,7 @@ metadata:
   name: E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   issuers:
     - issuer: E2E_ISSUER
@@ -35,6 +39,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   description: E2E marrow project.
 ---
@@ -45,6 +50,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   versions:
     - version: 1
@@ -57,6 +63,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   project: marrow
   description: Echoes its input.

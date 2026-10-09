@@ -4,8 +4,10 @@
 # `marrow` Project, the `echo` ConfigBundle and the `echo` Agent).
 #
 # Rendered per run with `E2E_ORG`, `E2E_SHELL_IMAGE`, `E2E_BROWSER_IMAGE`,
-# `E2E_PROBE_IMAGE` and `E2E_CALLER_IMAGE` (all by digest) substituted by the
-# e2e script.
+# `E2E_PROBE_IMAGE` and `E2E_CALLER_IMAGE` (all by digest) and `E2E_INSTANCE`
+# (the release fullname, which the chart makes the controller instance: the
+# controller only reconciles CRs labelled `daimyo.shdr.ch/instance` with it)
+# substituted by the e2e script.
 apiVersion: daimyo.shdr.ch/v1alpha1
 kind: SandboxClass
 metadata:
@@ -13,6 +15,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   image: E2E_SHELL_IMAGE
   resources: {cpu: "500m", memory: 1Gi, workspace: 1Gi}
@@ -26,6 +29,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   image: E2E_BROWSER_IMAGE
   resources: {cpu: "1", memory: 2Gi, workspace: 1Gi}
@@ -41,6 +45,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   project: marrow
   description: Probes a URL in a browser sandbox and reports findings.
@@ -81,6 +86,7 @@ metadata:
   namespace: org-E2E_ORG
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   project: marrow
   description: Relays its input through echo.say.
