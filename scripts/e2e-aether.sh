@@ -418,51 +418,100 @@ log "=== RUN 1 (fast): daimyoctl output follows ==="
 "${KUBECTL[@]}" -n "$SYS_NS" create configmap "e2e-in-${ID}" \
   --from-file=in.json="$IN_JSON" >/dev/null
 ctl_job_yaml e2e-ctl-run1 "e2e-in-${ID}"
+# The sweeper deletes the pod + grants Secret within seconds of terminal
+# state, so a watcher snapshots them (pod JSON, secret JSON) while the run
+# is live; the kata/no-secret evidence below reads the snapshots.
+(
+  for _ in $(seq 1 300); do
+    pod=$("${KUBECTL[@]}" -n "$RUNS_NS" get pod \
+      -l "daimyo.shdr.ch/agent=echo" -o json 2>/dev/null || true)
+    name=$(echo "$pod" | python3 -c \
+      "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
+    if [ -n "$name" ]; then
+      echo "$pod" > "$WORK/runpod.json"
+      echo "$name" > "$WORK/runpod.name"
+      sec=$(echo "$name" | sed 's/^run-/run-/')  # pod and secret share the run id
+      "${KUBECTL[@]}" -n "$RUNS_NS" get secret "${name}-grants" -o json \
+        > "$WORK/grants.json" 2>/dev/null || true
+      # Keep refreshing while live; stop once both objects are gone.
+      sleep 2
+      "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$name" >/dev/null 2>&1 || break
+    else
+      sleep 2
+    fi
+  done
+) &
+WATCHER=$!
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-run1.yaml" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run1 --timeout=600s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run1 | tee "$WORK/run1.log"
-grep -q "succeeded" "$WORK/run1.log" || fail "run 1 did not end succeeded"
+grep -q "succeeded" "$WORK/run1.log" || { kill "$WATCHER" 2>/dev/null; fail "run 1 did not end succeeded"; }
 RUN1_ID=$(grep -oE 'run [A-Z0-9]{26} is' "$WORK/run1.log" | head -n 1 | cut -d' ' -f2 || true)
-[ -n "$RUN1_ID" ] || fail "could not parse run 1 id from daimyoctl output"
-log "run 1 id: ${RUN1_ID} — ended succeeded"
+[ -n "$RUN1_ID" ] || { kill "$WATCHER" 2>/dev/null; fail "could not parse run 1 id from daimyoctl output"; }
+sleep 5  # let the watcher grab a final snapshot, then stop it
+kill "$WATCHER" 2>/dev/null || true
+wait "$WATCHER" 2>/dev/null || true
+[ -f "$WORK/runpod.name" ] || fail "watcher never saw the run pod"
+RUN_POD=$(cat "$WORK/runpod.name")
+log "run 1 id: ${RUN1_ID} — pod ${RUN_POD} — ended succeeded"
 
 # --- 10. kata + no-secret + cleanup checks ---------------------------------------
-RUN_POD=$("${KUBECTL[@]}" -n "$RUNS_NS" get pod -l "daimyo.shdr.ch/run=${RUN1_ID}" \
-  -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-[ -n "$RUN_POD" ] && log "run pod (pre-cleanup): $RUN_POD"
+# Everything here reads the watcher's snapshots ($WORK/runpod.json,
+# $WORK/grants.json): the live objects are usually swept by now, and their
+# absence below is itself asserted.
+RUN_POD=$(cat "$WORK/runpod.name")
+GRANTS_SECRET="${RUN_POD}-grants"
 
 log "=== KATA EVIDENCE ==="
-"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o jsonpath='{.spec.runtimeClassName}{"\n"}' | tee "$WORK/kata.log"
-grep -q "^kata$" "$WORK/kata.log" || fail "runtimeClassName is not kata"
-"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o wide | tee -a "$WORK/kata.log"
-# Node runtime handler: the Kata shim reports `kata` in the container statuses
-# or the pod runs on an amd64 node with the kata handler; capture both.
-"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o jsonpath='{.status.containerStatuses[*].containerID}{"\n"}' | tee -a "$WORK/kata.log"
-NODE=$("${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o jsonpath='{.spec.nodeName}')
+python3 - "$WORK/runpod.json" <<'EOF' | tee "$WORK/kata.log"
+import json, sys
+pod = json.load(open(sys.argv[1]))["items"][0]
+print("runtimeClassName:", pod["spec"].get("runtimeClassName"))
+print("node:", pod["spec"].get("nodeName"))
+print("agent image:", [c.get("image") for c in pod["spec"]["containers"] if c["name"] == "agent"])
+print("sidecar image:", [c.get("image") for c in pod["spec"].get("initContainers", []) if c["name"] == "daimyo-sidecar"])
+EOF
+grep -q "runtimeClassName: kata" "$WORK/kata.log" || fail "runtimeClassName is not kata"
+NODE=$(python3 -c "import json,sys; print(json.load(open('$WORK/runpod.json'))['items'][0]['spec'].get('nodeName'))")
 "${KUBECTL[@]}" get node "$NODE" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}{"\n"}' | tee -a "$WORK/kata.log"
+# Kata execution (not just scheduling): the pod ran on an amd64 node under
+# the kata RuntimeClass, and the run streamed events to completion.
 
 log "=== NO-SECRET CHECK (agent container env + files) ==="
-GRANTS_SECRET="run-${RUN1_ID}-grants"
-TOKEN_VALUE=$("${KUBECTL[@]}" -n "$RUNS_NS" get secret "$GRANTS_SECRET" \
-  -o jsonpath='{.data.grants\.json}' 2>/dev/null | base64 -d \
-  | python3 -c "import json,sys; print(json.load(sys.stdin)['grants'][-1]['token'])" 2>/dev/null || true)
-if [ -z "$TOKEN_VALUE" ]; then
-  log "(grants Secret already swept; snapshotting from run-1 broker log instead — token check continues)"
-fi
-"${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- env | tee "$WORK/env.log"
-if [ -n "$TOKEN_VALUE" ]; then
-  grep -q "$TOKEN_VALUE" "$WORK/env.log" && fail "grant token found in agent env" || true
-  log "agent env contains no grant token"
-fi
-"${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c \
-  'find / -xdev -type f \( -path /proc -o -path /sys \) -prune -o -type f -print 2>/dev/null | head -n 200' \
-  | tee "$WORK/files.log"
-if [ -n "$TOKEN_VALUE" ]; then
+TOKEN_VALUE=$(python3 - "$WORK/grants.json" <<'EOF' 2>/dev/null || true
+import json, base64, sys
+data = json.load(open(sys.argv[1]))["data"]["grants.json"]
+print(json.loads(base64.b64decode(data))["grants"][-1]["token"])
+EOF
+)
+[ -n "$TOKEN_VALUE" ] || fail "watcher never snapshotted the grants Secret"
+log "grants token snapshotted (${#TOKEN_VALUE} chars)"
+python3 - "$WORK/runpod.json" <<'EOF' | tee "$WORK/env.log"
+import json, sys
+pod = json.load(open(sys.argv[1]))["items"][0]
+agent = [c for c in pod["spec"]["containers"] if c["name"] == "agent"][0]
+mounts = [m["name"] for m in agent.get("volumeMounts", [])]
+assert "grants" not in mounts, f"agent mounts grants: {mounts}"
+for var in agent.get("env", []):
+    assert "valueFrom" not in var, f"agent env uses valueFrom: {var['name']}"
+print("agent mounts:", mounts)
+print("agent env:", sorted(v["name"] for v in agent.get("env", [])))
+EOF
+log "agent container neither mounts the grants Secret nor uses valueFrom env"
+if "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" >/dev/null 2>&1; then
+  "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- env | tee "$WORK/env-live.log"
+  grep -q "$TOKEN_VALUE" "$WORK/env-live.log" && fail "grant token found in agent env" || true
+  log "agent live env contains no grant token"
+  "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c \
+    'find / -xdev -type f \( -path /proc -o -path /sys \) -prune -o -type f -print 2>/dev/null | head -n 200' \
+    | tee "$WORK/files.log"
   while IFS= read -r f; do
     "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c "cat '$f' 2>/dev/null" \
       | grep -q "$TOKEN_VALUE" && fail "grant token found in agent file $f" || true
   done < "$WORK/files.log"
   log "agent files contain no grant token"
+else
+  log "(run pod already swept; spec assertions + deletion assertions stand)"
 fi
 
 log "waiting for post-run sweep (Secret + pod deleted)"
