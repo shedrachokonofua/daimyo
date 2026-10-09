@@ -249,7 +249,6 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        self.enforce_budget(&run).await;
         Ok(())
     }
 
@@ -310,7 +309,12 @@ impl Guard {
         events: &RunEvents,
         terminal: Terminal,
     ) -> Result<(), String> {
+        let over_budget = matches!(&terminal, Terminal::Result(_)) && self.turn_spent().await > self.turn_budget().unwrap_or(f64::INFINITY);
         let (input, patch) = match &terminal {
+            _ if over_budget => (
+                RunInput::BudgetExceeded,
+                RunPatch { ended: true, ..RunPatch::default() },
+            ),
             Terminal::Result(result) => (
                 RunInput::Result { valid: self.result_valid(turn, result) },
                 RunPatch { result: Some(result.clone()), ended: true, ..RunPatch::default() },
@@ -456,12 +460,16 @@ impl Guard {
         Ok(requested)
     }
 
-    /// Fails the turn when its model spend passed the grant's per-turn budget (X5).
-    async fn enforce_budget(&self, run: &RunId) {
-        let Some(cap) = self.turn_budget() else { return };
-        let Ok(mut tx) = self.deps.store.engine_tx().await else { return };
-        let Ok(grants) = daimyo_store::grants::list_unrevoked_for_run(&mut tx, run).await else {
-            return;
+    /// The model spend against the session's grants so far (X5).
+    ///
+    /// The grants live under the session's own run id, not the turn's: one
+    /// set covers the whole hot period.
+    async fn turn_spent(&self) -> f64 {
+        let Ok(session) = self.session() else { return 0.0 };
+        let Ok(grants_run) = RunId::new(session.to_string()) else { return 0.0 };
+        let Ok(mut tx) = self.deps.store.engine_tx().await else { return 0.0 };
+        let Ok(grants) = daimyo_store::grants::list_unrevoked_for_run(&mut tx, &grants_run).await else {
+            return 0.0;
         };
         let mut spent = 0.0;
         for grant in &grants {
@@ -471,30 +479,7 @@ impl Guard {
                 spent += amount.unwrap_or(0.0);
             }
         }
-        if spent <= cap {
-            return;
-        }
-        let Ok(row) = runs::get(&mut tx, run).await else { return };
-        let Some(row) = row else { return };
-        if row.state.is_terminal() {
-            return;
-        }
-        let events = match turn_events(&row) {
-            Ok(events) => events,
-            Err(_) => return,
-        };
-        let _ = runs::transition(
-            &mut tx,
-            run,
-            row.state,
-            RunState::Failed,
-            Some(FailureReason::Budget),
-            RunPatch { ended: true, ..RunPatch::default() },
-            events.state(RunState::Failed, Some(FailureReason::Budget)),
-            &events.state_subject(),
-        )
-        .await;
-        let _ = tx.commit().await;
+        spent
     }
 
     /// The model grant's `budgetUsd`, the per-turn cap (X5).

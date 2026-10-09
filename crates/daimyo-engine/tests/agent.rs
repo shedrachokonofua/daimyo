@@ -46,15 +46,24 @@ pub struct ScriptedAgent {
 impl ScriptedAgent {
     /// Starts the agent and returns its handle.
     pub async fn spawn() -> Self {
+        Self::spawn_recording(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))).await.0
+    }
+
+    /// Starts the agent, recording every [`RunMessage`] it receives.
+    pub async fn spawn_recording(
+        seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) {
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let port = listener.local_addr().expect("local addr").port();
         let base: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
+        let out = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
-            axum::serve(listener, router()).await.ok();
+            axum::serve(listener, router_with(seen)).await.ok();
         });
-        Self { base }
+        (Self { base }, out)
     }
 
     /// The base URL, with no trailing slash.
@@ -63,6 +72,33 @@ impl ScriptedAgent {
     }
 }
 
+fn router_with(seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) -> Router {
+    let seen = seen;
+    Router::new()
+        .route("/readyz", get(|| async { StatusCode::OK }))
+        .route("/", post(move |headers: HeaderMap, body: String| rpc_recorded(seen, headers, body)))
+}
+
+async fn rpc_recorded(
+    seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    // Peek the message for the recorder, then handle it exactly as [`rpc`].
+    if let Ok(request) = serde_json::from_str::<JsonRpcRequest<Value>>(&body)
+        && let Some(params) = request.params.clone()
+        && let Ok(params) = serde_json::from_value::<MessageSendParams>(params)
+        && let Some(data) = params.message.parts.iter().find_map(Part::data_value).cloned()
+        && let Ok(message) = serde_json::from_value::<RunMessage>(Value::Object(data))
+    {
+        seen.lock().expect("lock").push(message);
+    }
+    rpc(headers, body).await
+}
+
+
+
+#[allow(dead_code)]
 fn router() -> Router {
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))

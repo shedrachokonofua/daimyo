@@ -419,6 +419,333 @@ async fn a_crashed_engine_is_adopted() {
     engine.await.expect("stops");
 }
 
+#[path = "agent.rs"]
+mod agent;
+
+/// A backend that records every launch spec and every agent message.
+struct RecordingBackend {
+    inner: FakeBackend,
+    specs: std::sync::Mutex<Vec<LaunchSpec>>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<daimyo_types::contract::RunMessage>>>,
+}
+
+impl RecordingBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::new(),
+            specs: std::sync::Mutex::new(Vec::new()),
+            seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+    }
+
+    fn specs(&self) -> Vec<LaunchSpec> {
+        self.specs.lock().expect("lock").clone()
+    }
+
+    fn messages(&self) -> Vec<daimyo_types::contract::RunMessage> {
+        self.seen.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl Backend for RecordingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.specs.lock().expect("lock").push(spec.clone());
+        let (agent, seen) = agent::ScriptedAgent::spawn_recording(std::sync::Arc::clone(&self.seen)).await;
+        let _ = seen;
+        let (handle, _url) = self.inner.start(spec).await?;
+        Ok((handle, agent.url().clone()))
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv).await
+    }
+}
+
+/// A backend serving the scripted agent, whose mode comes from the turn input.
+struct BlockingBackend {
+    url: Url,
+}
+
+#[async_trait]
+impl Backend for BlockingBackend {
+    async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        Ok((Handle(json!({"run": "blocked"})), self.url.clone()))
+    }
+    async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        Ok(Some(self.url.clone()))
+    }
+    async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
+        Ok(())
+    }
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// Waits until `pred` holds for one of the session's turns.
+async fn until_turn(
+    harness: &Harness,
+    id: &SessionId,
+    pred: impl Fn(&daimyo_store::runs::RunRow) -> bool,
+) -> Vec<daimyo_store::runs::RunRow> {
+    for _ in 0..100 {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let turns = daimyo_store::sessions::turns(&mut conn, id).await.unwrap();
+        conn.close().await.unwrap();
+        if turns.iter().any(&pred) {
+            return turns;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no turn matched")
+}
+
+#[tokio::test]
+async fn a_message_sent_during_a_turn_runs_after_it() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"sleepMs": 1500, "n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    until_turn(&harness, &created.id, |turn| turn.state == daimyo_types::run::RunState::Running).await;
+    sessions
+        .send(&principal, &created.id, &SendMessage { input: json!({"n": 2}), interrupt: false, idempotency_key: "second".into() })
+        .await
+        .expect("queued");
+    let turns = until_turn(&harness, &created.id, |turn| {
+        turn.input.get("n").and_then(Value::as_i64) == Some(2) && turn.state.is_terminal()
+    })
+    .await;
+    let order: Vec<_> = turns
+        .iter()
+        .map(|turn| turn.input.get("n").and_then(Value::as_i64))
+        .collect();
+    assert_eq!(order, vec![Some(1), Some(2)], "turns ran in queue order");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let agent = agent::ScriptedAgent::spawn().await;
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("blocked-{}", ulid::Ulid::generate());
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: Arc::new(BlockingBackend { url: agent.url().clone() }),
+        broker: harness.deps.broker.clone(),
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"mode": "blocked"}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    assert_eq!(turns[0].state, daimyo_types::run::RunState::NeedsReview);
+    assert_eq!(
+        turns[0].blocked.as_ref().and_then(|b| b.get("reason")).and_then(Value::as_str),
+        Some("awaiting_input")
+    );
+    sessions
+        .send(&principal, &created.id, &SendMessage { input: json!({"mode": "echo"}), interrupt: false, idempotency_key: "reply".into() })
+        .await
+        .expect("the reply is the next turn");
+    let turns = until_turn(&harness, &created.id, |turn| {
+        turn.input.get("mode").and_then(Value::as_str) == Some("echo") && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(turns.len(), 2, "the reply ran as the next turn");
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_cold_session_resumes_with_checkpoint_and_history() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let backend = RecordingBackend::new();
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("resume-{}", ulid::Ulid::generate());
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: backend.clone(),
+        broker: harness.deps.broker.clone(),
+        archive: Some(Arc::new(daimyo_archive::RunArchive::new(stores))),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+    });
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::orgs::get(&mut conn, ORG).await.unwrap().unwrap();
+    let mut spec = row.spec.clone();
+    spec["storage"] = json!({"bucket": "daimyo-dev"});
+    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2).await.unwrap();
+    conn.close().await.unwrap();
+
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    daimyo_store::sessions::set_checkpoint(
+        &mut conn,
+        &created.id,
+        &json!({"label": "noted", "state": {"count": 1}}),
+    )
+    .await
+    .unwrap();
+    // Bulk history past the 256 KiB resume cap: 300 finished turns with 2 KiB
+    // inputs each. The resume must drop the oldest first.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let bulk = "x".repeat(2048);
+    for n in 0..300 {
+        let id = ulid::Ulid::generate().to_string();
+        sqlx::query(sqlx::AssertSqlSafe(
+            "INSERT INTO runs (id, org_id, project, agent, operation, revision, state, input, trigger, principal, deadline, session_id, created_at) \
+             VALUES ($1, 'seven30', 'marrow', 'marrow', 'say', 'r-1', 'succeeded', $2, '{\"kind\":\"api\",\"by\":\"user:shdrch\"}', 'user:shdrch', now() + interval '1 day', $3, now() - (interval '1 second' * $4))".to_owned(),
+        ))
+        .bind(&id)
+        .bind(json!({"pad": bulk}))
+        .bind(created.id.as_str())
+        .bind(n + 10)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+
+    let (engine, shutdown) = start(deps.clone());
+    harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    sessions
+        .send(&principal, &created.id, &SendMessage { input: json!({"n": 2}), interrupt: false, idempotency_key: "resume".into() })
+        .await
+        .expect("resumed");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &created.id, |turn| {
+        turn.input.get("n").and_then(Value::as_i64) == Some(2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let launches: Vec<_> = backend.specs().into_iter().filter(|spec| spec.restore.is_some()).collect();
+    assert_eq!(launches.len(), 1, "the resume launch carried a restore URL");
+    let resumed: Vec<_> = backend
+        .messages()
+        .into_iter()
+        .filter_map(|message| message.run.session)
+        .filter(|session| session.resumed)
+        .collect();
+    assert_eq!(resumed.len(), 1, "one turn after the resume carries resumed=true");
+    assert_eq!(resumed[0].checkpoint.as_ref().map(|c| c.label.as_str()), Some("noted"));
+    assert!(resumed[0].history.is_some(), "a resume carries the transcript");
+    let history = resumed[0].history.clone().unwrap();
+    let bytes = serde_json::to_vec(&history).unwrap().len();
+    assert!(bytes <= 256 * 1024, "history is capped at 256 KiB, got {bytes}");
+    let kept_bulk = history
+        .iter()
+        .filter(|entry| entry.input.as_ref().is_some_and(|input| input.get("pad").is_some()))
+        .count();
+    assert!(kept_bulk < 300, "the oldest bulk turns were dropped first, kept {kept_bulk}");
+}
+
+struct Spendthrift;
+
+#[async_trait]
+impl ModelKeys for Spendthrift {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        Ok(("key-9".to_owned(), SecretString::new("sk-test")))
+    }
+    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+        Ok(())
+    }
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(100.0))
+    }
+}
+
+#[tokio::test]
+async fn a_turn_past_its_model_budget_fails() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(RunTokenIssuer::new(Url::parse("https://daimyo.test").unwrap(), signer));
+    let broker = Arc::new(Broker::new(
+        Arc::new(Spendthrift),
+        issuer,
+        BrokerConfig::new(
+            Url::parse("http://litellm.test").unwrap(),
+            Url::parse("http://daimyo.test").unwrap(),
+            Url::parse("http://git.test").unwrap(),
+        ),
+        Arc::new(StaticSecrets::new()),
+    ));
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("budget-{}", ulid::Ulid::generate());
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: Arc::new(FakeBackend::new()),
+        broker,
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    assert_eq!(turns[0].state, daimyo_types::run::RunState::Failed);
+    assert_eq!(turns[0].failure_reason, Some(daimyo_types::run::FailureReason::Budget));
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
 #[allow(dead_code)]
 fn _backend_trait_is_used(backend: &dyn Backend, spec: &LaunchSpec) -> Option<Handle> {
     let _ = (backend, spec, LaunchError::Handle(String::new()));
