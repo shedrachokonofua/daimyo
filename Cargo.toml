@@ -9,12 +9,10 @@ rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Keep target/ small: line tables for workspace crates, no debug info for deps.
+# Keep target/ small on a space-constrained host: no debug info (macOS keeps
+# unpacked debug info in per-codegen-unit .o files, which dominated target/).
 [profile.dev]
 incremental = false
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
 debug = false
 
 [workspace.dependencies]
