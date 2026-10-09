@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-workflow"
-description = "Workflow and human-task engine: steps, durable timers and event waits."
+description = "Workflow and approval engine: steps, durable timers and event waits."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

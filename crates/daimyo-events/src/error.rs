@@ -26,9 +26,9 @@ pub enum Error {
     /// The credentials file for an org could not be read.
     #[error("reading nats credentials: {0}")]
     Credentials(#[from] std::io::Error),
-    /// The run being tailed does not exist.
-    #[error("run {0} not found")]
-    RunNotFound(String),
+    /// The task being tailed does not exist.
+    #[error("task {0} not found")]
+    TaskNotFound(String),
 }
 
 /// The events crate's result alias.

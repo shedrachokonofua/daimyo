@@ -1,11 +1,11 @@
-//! The trigger consumer: events in, runs and matches out (§12.3, W6).
+//! The trigger consumer: events in, tasks and matches out (§12.3, W6).
 //!
 //! One durable pull consumer per org on `TRIGGERS-<org>` (the `daimyo.<org>.ext.>`
-//! work queue) plus one on each of `RUNS-<org>` and `WORKFLOWS-<org>` evaluates
+//! work queue) plus one on each of `TASKS-<org>` and `WORKFLOWS-<org>` evaluates
 //! every `Agent` and `Workflow` trigger and every open `event_waits` row against
-//! each message. A matching trigger starts a run or a workflow run with an
+//! each message. A matching trigger starts a task or a workflow run with an
 //! idempotency key derived from the CloudEvent id (the JetStream `Nats-Msg-Id`
-//! publishers set, §12.2: `<event-id>/<agent>/<operation>` for runs and
+//! publishers set, §12.2: `<event-id>/<agent>/<operation>` for tasks and
 //! `<event-id>/<workflow>` for workflow runs), so a redelivered message starts
 //! nothing twice (§20 recovery). A poison message (unparseable, or a trigger the
 //! admission rejects permanently) is logged and acknowledged, so the queue keeps
@@ -23,7 +23,7 @@ use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +32,7 @@ use tracing::{info, warn};
 use crate::WorkflowAdmission;
 use crate::admission::AuthzSource;
 use crate::engine::{WorkflowDeps, WorkflowEngine};
-use crate::launcher::CreateRunRequest;
+use crate::launcher::CreateTaskRequest;
 use crate::view::StartWorkflow;
 
 /// How often an idle consumer loop rescans for new orgs.
@@ -46,7 +46,7 @@ const MAX_DELIVER: i64 = 10;
 /// How long an unacknowledged message waits before redelivery.
 const ACK_WAIT: Duration = Duration::from_secs(30);
 
-/// Consumes trigger and state events and starts runs for them (§12.3, W6).
+/// Consumes trigger and state events and starts tasks for them (§12.3, W6).
 pub struct TriggerConsumer {
     deps: Arc<WorkflowDeps>,
     authz: Arc<dyn AuthzSource>,
@@ -115,9 +115,9 @@ impl TriggerConsumer {
                 DeliverPolicy::All,
             ),
             (
-                format!("RUNS-{org}"),
+                format!("TASKS-{org}"),
                 format!("state-triggers-{org}"),
-                format!("daimyo.{org}.runs.>"),
+                format!("daimyo.{org}.tasks.>"),
                 DeliverPolicy::New,
             ),
             (
@@ -236,7 +236,7 @@ impl TriggerConsumer {
         let poison = |err: &str| {
             warn!(org = %org, event = %event.id, error = %err, "trigger failed; acknowledged");
         };
-        // Agent triggers first: a started run commits before the ack, so a
+        // Agent triggers first: a started task commits before the ack, so a
         // crash redelivers onto the same idempotency key (§20).
         for (agent, project, specs) in &triggers.agents {
             for trigger in specs {
@@ -306,7 +306,7 @@ impl TriggerConsumer {
         true
     }
 
-    /// Evaluates one agent trigger against `event`, starting a run on a match.
+    /// Evaluates one agent trigger against `event`, starting a task on a match.
     async fn agent_trigger(
         &self,
         org: &OrgName,
@@ -329,10 +329,10 @@ impl TriggerConsumer {
         })?;
         match self
             .deps
-            .runs
-            .start_run(
+            .tasks
+            .start_task(
                 principal,
-                CreateRunRequest {
+                CreateTaskRequest {
                     org: org.clone(),
                     project: project.clone(),
                     agent: agent.clone(),
@@ -346,7 +346,7 @@ impl TriggerConsumer {
             .await
         {
             Ok(started) => {
-                info!(org = %org, agent = %agent, run = %started.id, "agent trigger started a run");
+                info!(org = %org, agent = %agent, task = %started.id, "agent trigger started a task");
                 Ok(())
             }
             Err(problem) if retryable(&problem) => Err(TriggerFailure::Retry),
@@ -366,7 +366,7 @@ struct LoadedTriggers {
     workflows: Vec<(String, ProjectName, Vec<daimyo_types::crd::WorkflowTrigger>)>,
 }
 
-/// Why one trigger could not start its run.
+/// Why one trigger could not start its task.
 enum TriggerFailure {
     /// Quota or database failures: retry by leaving the message unacked.
     Retry,

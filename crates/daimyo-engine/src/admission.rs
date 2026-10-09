@@ -1,7 +1,7 @@
-//! Run admission (§8.2) and the authorized reads over runs.
+//! Task admission (§8.2) and the authorized reads over tasks.
 //!
-//! [`Admission::create_run`] applies the admission steps in the spec's order
-//! and is the only way a run row comes into existence. Reads and cancellation
+//! [`Admission::create_task`] applies the admission steps in the spec's order
+//! and is the only way a task row comes into existence. Reads and cancellation
 //! authorize against the resource's own org, never against the caller's, so a
 //! cross-org request is `policy-denied` rather than an empty answer.
 
@@ -15,13 +15,13 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike, Utc};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
-use daimyo_store::runs::{self, NewRun, RunPatch};
+use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{agents, idempotency, ledger, orgs, projects, revisions};
 use daimyo_types::crd::{OrgSpec, ProjectSpec};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{FailureReason, RunState, TriggerKind};
+use daimyo_types::task::{FailureReason, TaskState, TriggerKind};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::{Value, json};
@@ -29,17 +29,17 @@ use sqlx::postgres::PgConnection;
 use tracing::warn;
 
 use crate::deps::EngineDeps;
-use crate::events::RunEvents;
-use crate::machine::{RunInput, next_state};
-use crate::view::{CreateRun, ListRuns, Page, RunView};
+use crate::events::TaskEvents;
+use crate::machine::{TaskInput, next_state};
+use crate::view::{CreateTask, ListTasks, Page, TaskView};
 
 /// Scope of the idempotency keys admission records (§8.2).
-const IDEMPOTENCY_SCOPE: &str = "runs";
+const IDEMPOTENCY_SCOPE: &str = "tasks";
 
 /// How soon a quota rejection tells the caller to try again (§10.1).
 const QUOTA_RETRY_AFTER_SECS: u64 = 30;
 
-/// Creates, reads and cancels runs.
+/// Creates, reads and cancels tasks.
 pub struct Admission {
     deps: Arc<EngineDeps>,
 }
@@ -50,16 +50,16 @@ impl Admission {
         Self { deps }
     }
 
-    /// Admits one run, in the order §8.2 fixes.
+    /// Admits one task, in the order §8.2 fixes.
     ///
-    /// A repeated `idempotency_key` returns the run the first call created.
+    /// A repeated `idempotency_key` returns the task the first call created.
     /// Authorization failures create no row; quota failures create a `rejected`
     /// row and return `quota-exceeded`.
-    pub async fn create_run(
+    pub async fn create_task(
         &self,
         principal: &Principal,
-        req: &CreateRun,
-    ) -> Result<RunView, Problem> {
+        req: &CreateTask,
+    ) -> Result<TaskView, Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
 
         // 1. Resolve the endpoint to a Ready revision.
@@ -99,7 +99,7 @@ impl Admission {
             })?;
 
         // 2. Cedar: agent::invoke on the operation. Denied requests leave no row.
-        // A Run principal carries the calls of the revision it pins (rule 2).
+        // A Task principal carries the calls of the revision it pins (rule 2).
         let caller = caller_context(&mut tx, principal).await;
         let decision = authorize(
             &self.deps,
@@ -138,7 +138,7 @@ impl Admission {
                 .with_extra("errors", Value::Array(errors)));
         }
 
-        // 4. Idempotency: a repeated key returns the run it already created.
+        // 4. Idempotency: a repeated key returns the task it already created.
         if let Some(existing) = idempotency::get(
             &mut tx,
             req.org.as_str(),
@@ -148,8 +148,8 @@ impl Admission {
         .await
         .map_err(unavailable)?
         {
-            let run = parse_run_id(&existing)?;
-            return load_view(&mut tx, &run).await;
+            let task = parse_task_id(&existing)?;
+            return load_view(&mut tx, &task).await;
         }
 
         let operation_deadline = operation.deadline.map(|d| Duration::from_secs(d.as_secs()));
@@ -162,17 +162,17 @@ impl Admission {
         if let Some((scope, limit, active)) = quota_exceeded(&mut tx, req, &self.deps.cfg).await? {
             // A rejected row is terminal from birth: it is inserted with its
             // failure reason, and the rejection event rides the same transaction.
-            let run = insert_run(
+            let task = insert_task(
                 &mut tx,
                 req,
                 principal,
                 &revision,
-                RunState::Rejected,
+                TaskState::Rejected,
                 deadline_at,
             )
             .await?;
-            let events = RunEvents::new(&req.org, &req.project, &req.agent, &run);
-            record_rejection(&mut tx, &run, &events, FailureReason::Limits).await?;
+            let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
+            record_rejection(&mut tx, &task, &events, FailureReason::Limits).await?;
             audit_admission(
                 &mut tx,
                 AdmissionAudit {
@@ -186,7 +186,7 @@ impl Admission {
                     ),
                     decision: crate::audit::Decision::Deny,
                     policy_ids: decision.policy_ids,
-                    run: &run,
+                    task: &task,
                     detail: json!({"limit": limit, "scope": scope}),
                     request_id: req.request_id.as_deref(),
                 },
@@ -196,11 +196,11 @@ impl Admission {
             if req.trigger.kind == TriggerKind::Workflow
                 && let Some(hook) = &self.deps.workflow
             {
-                hook.on_run_terminal(run.as_str()).await;
+                hook.on_task_terminal(task.as_str()).await;
             }
             return Err(Problem::new(ProblemKind::QuotaExceeded)
                 .with_detail(format!(
-                    "{active} {scope} runs are active, the limit is {limit}"
+                    "{active} {scope} tasks are active, the limit is {limit}"
                 ))
                 .with_extra("limit", json!(limit))
                 .with_extra("scope", json!(scope))
@@ -212,17 +212,17 @@ impl Admission {
         if let Some((scope, remaining_usd)) =
             budget_exceeded(&mut tx, req, &compiled, &req.operation).await?
         {
-            let run = insert_run(
+            let task = insert_task(
                 &mut tx,
                 req,
                 principal,
                 &revision,
-                RunState::Rejected,
+                TaskState::Rejected,
                 deadline_at,
             )
             .await?;
-            let events = RunEvents::new(&req.org, &req.project, &req.agent, &run);
-            record_rejection(&mut tx, &run, &events, FailureReason::Budget).await?;
+            let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
+            record_rejection(&mut tx, &task, &events, FailureReason::Budget).await?;
             audit_admission(
                 &mut tx,
                 AdmissionAudit {
@@ -236,7 +236,7 @@ impl Admission {
                     ),
                     decision: crate::audit::Decision::Deny,
                     policy_ids: decision.policy_ids,
-                    run: &run,
+                    task: &task,
                     detail: json!({"scope": scope, "remainingUsd": remaining_usd}),
                     request_id: req.request_id.as_deref(),
                 },
@@ -246,7 +246,7 @@ impl Admission {
             if req.trigger.kind == TriggerKind::Workflow
                 && let Some(hook) = &self.deps.workflow
             {
-                hook.on_run_terminal(run.as_str()).await;
+                hook.on_task_terminal(task.as_str()).await;
             }
             return Err(Problem::new(ProblemKind::BudgetExceeded)
                 .with_detail(format!(
@@ -258,31 +258,31 @@ impl Admission {
 
         // Admitted: the row is inserted `pending` and moved to `admitted` in
         // the same transaction, so the engine only ever observes `admitted`.
-        let run = insert_run(
+        let task = insert_task(
             &mut tx,
             req,
             principal,
             &revision,
-            RunState::Pending,
+            TaskState::Pending,
             deadline_at,
         )
         .await?;
-        let events = RunEvents::new(&req.org, &req.project, &req.agent, &run);
+        let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
         let (state, reason) =
-            next_state(RunState::Pending, RunInput::Admit).expect("pending admits");
-        let transitioned = runs::transition(
+            next_state(TaskState::Pending, TaskInput::Admit).expect("pending admits");
+        let transitioned = tasks::transition(
             &mut tx,
-            &run,
-            RunState::Pending,
+            &task,
+            TaskState::Pending,
             state,
             reason,
-            RunPatch::default(),
+            TaskPatch::default(),
             events.state(state, reason),
             &events.state_subject(),
         )
         .await
         .map_err(unavailable)?;
-        debug_assert_eq!(transitioned.run.state, RunState::Admitted);
+        debug_assert_eq!(transitioned.task.state, TaskState::Admitted);
         audit_admission(
             &mut tx,
             AdmissionAudit {
@@ -296,17 +296,17 @@ impl Admission {
                 ),
                 decision: crate::audit::Decision::Allow,
                 policy_ids: decision.policy_ids,
-                run: &run,
+                task: &task,
                 detail: json!({"revision": revision.to_string()}),
                 request_id: req.request_id.as_deref(),
             },
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
-        RunView::from_row(&transitioned.run).map_err(row_unreadable)
+        TaskView::from_row(&transitioned.task).map_err(row_unreadable)
     }
 
-    /// Cancels a run (§8.5).
+    /// Cancels a task (§8.5).
     ///
     /// The cancel is recorded on the row; the engine replica holding the lease
     /// performs the A2A `tasks/cancel` and the `canceling` transition. The
@@ -314,20 +314,20 @@ impl Admission {
     pub async fn cancel(
         &self,
         principal: &Principal,
-        run: &RunId,
+        task: &TaskId,
         request_id: Option<&str>,
-    ) -> Result<RunView, Problem> {
+    ) -> Result<TaskView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let row = load_row(&mut tx, run).await?;
+        let row = load_row(&mut tx, task).await?;
         let caller = caller_context(&mut tx, principal).await;
-        let view = authorize_run(&self.deps, principal, Action::RunCancel, &row, &caller).await?;
+        let view = authorize_task(&self.deps, principal, Action::TaskCancel, &row, &caller).await?;
         if view.state.is_terminal() {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-                "run {run} is {state}, which is terminal",
+                "task {task} is {state}, which is terminal",
                 state = view.state
             )));
         }
-        runs::request_cancel(&mut tx, run)
+        tasks::request_cancel(&mut tx, task)
             .await
             .map_err(unavailable)?;
         crate::audit::append_in(
@@ -336,12 +336,12 @@ impl Admission {
                 org: view.org.clone(),
                 principal: principal.sub(),
                 act: principal_act(principal),
-                action: "run::cancel".to_owned(),
-                resource: format!("agents/{}/runs/{run}", view.agent.as_str()),
+                action: "task::cancel".to_owned(),
+                resource: format!("agents/{}/tasks/{task}", view.agent.as_str()),
                 decision: crate::audit::Decision::Allow,
                 policy_ids: Vec::new(),
                 request_id: request_id.map(str::to_owned),
-                detail: json!({"run": run.to_string()}),
+                detail: json!({"task": task.to_string()}),
             },
         )
         .await
@@ -350,26 +350,26 @@ impl Admission {
         Ok(view)
     }
 
-    /// Reads one run, authorized against the run's own org.
-    pub async fn get(&self, principal: &Principal, run: &RunId) -> Result<RunView, Problem> {
+    /// Reads one task, authorized against the task's own org.
+    pub async fn get(&self, principal: &Principal, task: &TaskId) -> Result<TaskView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let row = load_row(&mut tx, run).await?;
+        let row = load_row(&mut tx, task).await?;
         let caller = caller_context(&mut tx, principal).await;
-        authorize_run(&self.deps, principal, Action::RunRead, &row, &caller).await
+        authorize_task(&self.deps, principal, Action::TaskRead, &row, &caller).await
     }
 
-    /// Lists runs, newest first, authorized against the requested scope.
+    /// Lists tasks, newest first, authorized against the requested scope.
     ///
     /// A request naming an org, project or agent the principal may not read is
-    /// `policy-denied`, not an empty page. A listing has no single run, so the
+    /// `policy-denied`, not an empty page. A listing has no single task, so the
     /// check is `agent::read` on the agent scope it reads from: agents that may
-    /// not be read have no runs to list, and the baseline permits cover users
+    /// not be read have no tasks to list, and the baseline permits cover users
     /// and services inside their own org exactly.
     pub async fn list(
         &self,
         principal: &Principal,
-        query: &ListRuns,
-    ) -> Result<Page<RunView>, Problem> {
+        query: &ListTasks,
+    ) -> Result<Page<TaskView>, Problem> {
         let org = query.org.clone().unwrap_or_else(|| principal.org().clone());
         let mut ctx_conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
         let caller = caller_context(&mut ctx_conn, principal).await;
@@ -388,7 +388,7 @@ impl Admission {
         .or_deny()?;
 
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let filter = runs::RunFilter {
+        let filter = tasks::TaskFilter {
             org: Some(&org),
             project: query.project.as_ref(),
             agent: query.agent.as_ref(),
@@ -396,10 +396,10 @@ impl Admission {
             cursor: query.cursor.as_deref(),
             limit: i64::from(query.limit.max(1)),
         };
-        let rows = runs::list(&mut tx, &filter).await.map_err(unavailable)?;
+        let rows = tasks::list(&mut tx, &filter).await.map_err(unavailable)?;
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
-            items.push(RunView::from_row(row).map_err(row_unreadable)?);
+            items.push(TaskView::from_row(row).map_err(row_unreadable)?);
         }
         let next_cursor = rows.last().map(|row| row.id.clone());
         let next_cursor = if rows.len() == query.limit.max(1) as usize {
@@ -411,7 +411,7 @@ impl Admission {
     }
 }
 
-/// The project a listing reads: the requested one, the run principal's own,
+/// The project a listing reads: the requested one, the task principal's own,
 /// or the agents' scope marker when neither names one.
 ///
 /// No baseline permit reads these attributes for the listing check; only
@@ -419,7 +419,7 @@ impl Admission {
 pub(crate) fn scope_project(principal: &Principal, project: &Option<ProjectName>) -> ProjectName {
     match (project, principal) {
         (Some(project), _) => project.clone(),
-        (None, Principal::Run { project, .. }) => project.clone(),
+        (None, Principal::Task { project, .. }) => project.clone(),
         (None, _) => ProjectName::new("agents").expect("project name is valid"),
     }
 }
@@ -431,24 +431,24 @@ fn scope_agent(agent: &Option<AgentName>) -> AgentName {
         .unwrap_or_else(|| AgentName::new("agents").expect("agent name is valid"))
 }
 
-/// Authorizes `action` on the run the row describes, against the row's org.
-async fn authorize_run(
+/// Authorizes `action` on the task the row describes, against the row's org.
+async fn authorize_task(
     deps: &EngineDeps,
     principal: &Principal,
     action: Action,
-    row: &runs::RunRow,
+    row: &tasks::TaskRow,
     caller: &AuthzContext,
-) -> Result<RunView, Problem> {
-    let view = RunView::from_row(row).map_err(row_unreadable)?;
+) -> Result<TaskView, Problem> {
+    let view = TaskView::from_row(row).map_err(row_unreadable)?;
     let decision = authorize(
         deps,
         principal,
         action,
-        Resource::Run {
+        Resource::Task {
             org: view.org.clone(),
             project: view.project.clone(),
             agent: view.agent.clone(),
-            run: view.id.clone(),
+            task: view.id.clone(),
             owner: row.principal.clone(),
         },
         caller,
@@ -460,7 +460,7 @@ async fn authorize_run(
 
 /// Evaluates one Cedar request against the org the principal belongs to.
 ///
-/// A `Run` principal is checked with the `calls` and `sandboxes` of the
+/// A `Task` principal is checked with the `calls` and `sandboxes` of the
 /// revision it pins (rule 2); users and services carry an empty context.
 async fn authorize(
     deps: &EngineDeps,
@@ -480,10 +480,10 @@ async fn authorize(
 
 /// Loads the `calls` and `sandboxes` of the revision `principal` pins (§7.4 rule 2).
 ///
-/// Non-run principals, and run principals whose revision is gone, authorize
+/// Non-task principals, and task principals whose revision is gone, authorize
 /// with an empty context: the baseline forbids then apply without the grant.
 pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principal) -> AuthzContext {
-    let Principal::Run {
+    let Principal::Task {
         org,
         agent,
         revision,
@@ -529,7 +529,7 @@ fn denied(decision: Decision) -> Problem {
         .with_extra("policies", json!(decision.policy_ids))
 }
 
-/// The deadline a run runs under: the shortest of the requested deadline, the
+/// The deadline a task is subject to: the shortest of the requested deadline, the
 /// operation's deadline and the 8 h maximum, or the 1 h default (§17).
 fn compute_deadline(
     requested: Option<Duration>,
@@ -543,19 +543,19 @@ fn compute_deadline(
     deadline.min(cfg.deadline_max)
 }
 
-/// Inserts the run row and records its idempotency key in the same transaction.
-async fn insert_run(
+/// Inserts the task row and records its idempotency key in the same transaction.
+async fn insert_task(
     conn: &mut PgConnection,
-    req: &CreateRun,
+    req: &CreateTask,
     principal: &Principal,
     revision: &RevisionId,
-    state: RunState,
+    state: TaskState,
     deadline: DateTime<Utc>,
-) -> Result<RunId, Problem> {
-    let id = RunId::generate();
-    runs::insert(
+) -> Result<TaskId, Problem> {
+    let id = TaskId::generate();
+    tasks::insert(
         conn,
-        &NewRun {
+        &NewTask {
             id: id.clone(),
             org: req.org.clone(),
             project: req.project.clone(),
@@ -585,13 +585,13 @@ async fn insert_run(
     Ok(id)
 }
 
-/// The delegation chain a `Run` principal carries into the new run (§7.3, S5).
+/// The delegation chain a `Task` principal carries into the new task (§7.3, S5).
 ///
-/// The new run's `act` links the caller: `{sub: <caller sub>, act: <caller act>}`.
-/// Users and services delegate nothing, so their runs carry no chain.
+/// The new task's `act` links the caller: `{sub: <caller sub>, act: <caller act>}`.
+/// Users and services delegate nothing, so their tasks carry no chain.
 pub(crate) fn principal_act(principal: &Principal) -> Option<Value> {
     match principal {
-        Principal::Run { act, .. } => {
+        Principal::Task { act, .. } => {
             let actor = daimyo_types::principal::Actor::new(principal.sub(), act.as_ref().cloned());
             Some(serde_json::to_value(&actor).expect("actor serializes"))
         }
@@ -599,21 +599,21 @@ pub(crate) fn principal_act(principal: &Principal) -> Option<Value> {
     }
 }
 
-/// Writes the `rejected` event and stamps the failure reason onto a run that
-/// was inserted already terminal, where `runs::transition` cannot start.
+/// Writes the `rejected` event and stamps the failure reason onto a task that
+/// was inserted already terminal, where `tasks::transition` cannot start.
 async fn record_rejection(
     conn: &mut PgConnection,
-    run: &RunId,
-    events: &RunEvents,
+    task: &TaskId,
+    events: &TaskEvents,
     reason: FailureReason,
 ) -> Result<(), Problem> {
-    runs::mark_rejected(conn, run, reason)
+    tasks::mark_rejected(conn, task, reason)
         .await
         .map_err(unavailable)?;
-    daimyo_store::run_events::append_progress(
+    daimyo_store::task_events::append_progress(
         conn,
-        run,
-        events.state(RunState::Rejected, Some(reason)),
+        task,
+        events.state(TaskState::Rejected, Some(reason)),
         &events.state_subject(),
     )
     .await
@@ -621,11 +621,11 @@ async fn record_rejection(
     Ok(())
 }
 
-/// The first quota scope whose concurrent runs are at their limit, in
+/// The first quota scope whose concurrent tasks are at their limit, in
 /// org → project → agent order: `(scope, limit, active)` (Q4).
 async fn quota_exceeded(
     conn: &mut PgConnection,
-    req: &CreateRun,
+    req: &CreateTask,
     cfg: &crate::config::EngineConfig,
 ) -> Result<Option<(String, u32, i64)>, Problem> {
     let org_row = orgs::get(conn, req.org.as_str())
@@ -636,8 +636,8 @@ async fn quota_exceeded(
         .map(|row| quota_of(&row.spec))
         .transpose()?
         .flatten()
-        .unwrap_or(cfg.quota_default_concurrent_runs);
-    let active = runs::count_active_by_org(conn, &req.org)
+        .unwrap_or(cfg.quota_default_concurrent_tasks);
+    let active = tasks::count_active_by_org(conn, &req.org)
         .await
         .map_err(unavailable)?;
     if active >= i64::from(org_limit) {
@@ -649,7 +649,7 @@ async fn quota_exceeded(
         .map_err(unavailable)?
         && let Some(limit) = project_quota_of(&project_row.spec)?
     {
-        let active = runs::count_active_by_project(conn, &req.org, &req.project)
+        let active = tasks::count_active_by_project(conn, &req.org, &req.project)
             .await
             .map_err(unavailable)?;
         if active >= i64::from(limit) {
@@ -662,7 +662,7 @@ async fn quota_exceeded(
         .map_err(unavailable)?
         && let Some(limit) = agent_quota_of(&agent_row.spec)?
     {
-        let active = runs::count_active_by_agent(conn, &req.org, &req.agent)
+        let active = tasks::count_active_by_agent(conn, &req.org, &req.agent)
             .await
             .map_err(unavailable)?;
         if active >= i64::from(limit) {
@@ -673,32 +673,32 @@ async fn quota_exceeded(
     Ok(None)
 }
 
-/// The org's concurrent-run quota, or `None` when the spec names none.
+/// The org's concurrent-task quota, or `None` when the spec names none.
 fn quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
     let spec: OrgSpec = serde_json::from_value(spec.clone()).map_err(|err| {
         Problem::new(ProblemKind::Unavailable).with_detail(format!("org spec did not parse: {err}"))
     })?;
-    Ok(spec.quotas.concurrent_runs)
+    Ok(spec.quotas.concurrent_tasks)
 }
 
-/// The project's concurrent-run quota, or `None` when the spec names none (Q4).
+/// The project's concurrent-task quota, or `None` when the spec names none (Q4).
 fn project_quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
     let spec: ProjectSpec = serde_json::from_value(spec.clone()).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("project spec did not parse: {err}"))
     })?;
-    Ok(spec.quotas.and_then(|quotas| quotas.concurrent_runs))
+    Ok(spec.quotas.and_then(|quotas| quotas.concurrent_tasks))
 }
 
-/// The agent's concurrent-run quota, or `None` when the spec names none (Q4).
+/// The agent's concurrent-task quota, or `None` when the spec names none (Q4).
 ///
-/// `Agent.spec.limits.concurrentRuns` is additive: the mirrored agent row
+/// `Agent.spec.limits.concurrentTasks` is additive: the mirrored agent row
 /// carries the full CRD spec, so an unknown shape is stored-but-unset, never
 /// a rejection.
 fn agent_quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
     Ok(spec
         .get("limits")
-        .and_then(|limits| limits.get("concurrentRuns"))
+        .and_then(|limits| limits.get("concurrentTasks"))
         .and_then(Value::as_u64)
         .and_then(|limit| u32::try_from(limit).ok()))
 }
@@ -706,12 +706,12 @@ fn agent_quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
 /// The first budget scope whose remainder cannot cover the projected spend:
 /// `(scope, remaining_usd)` (Q3).
 ///
-/// The projection is the sum of the run's model-grant `budgetUsd`; a run with
+/// The projection is the sum of the task's model-grant `budgetUsd`; a task with
 /// no model budget spends nothing and is always admitted. The project scope
 /// is checked before the org scope, so the tighter remainder reports first.
 async fn budget_exceeded(
     conn: &mut PgConnection,
-    req: &CreateRun,
+    req: &CreateTask,
     revision: &CompiledRevision,
     operation: &OperationName,
 ) -> Result<Option<(String, f64)>, Problem> {
@@ -755,7 +755,7 @@ async fn budget_exceeded(
     Ok(None)
 }
 
-/// The run's projected spend: the sum of its model-grant `budgetUsd` (Q3).
+/// The task's projected spend: the sum of its model-grant `budgetUsd` (Q3).
 fn projected_spend(revision: &CompiledRevision) -> f64 {
     revision
         .grants
@@ -806,7 +806,7 @@ struct AdmissionAudit<'a> {
     resource: String,
     decision: crate::audit::Decision,
     policy_ids: Vec<String>,
-    run: &'a RunId,
+    task: &'a TaskId,
     detail: Value,
     request_id: Option<&'a str>,
 }
@@ -818,7 +818,7 @@ async fn audit_admission(
     let principal = audit.principal;
     let mut detail = audit.detail.clone();
     if let Some(object) = detail.as_object_mut() {
-        object.insert("run".to_owned(), json!(audit.run.to_string()));
+        object.insert("task".to_owned(), json!(audit.task.to_string()));
     }
     crate::audit::append_in(
         conn,
@@ -860,24 +860,24 @@ async fn load_revision(
 
 pub(crate) async fn load_row(
     conn: &mut PgConnection,
-    run: &RunId,
-) -> Result<runs::RunRow, Problem> {
-    runs::get(conn, run)
+    task: &TaskId,
+) -> Result<tasks::TaskRow, Problem> {
+    tasks::get(conn, task)
         .await
         .map_err(unavailable)?
         .ok_or_else(|| {
-            Problem::new(ProblemKind::NotFound).with_detail(format!("run {run} not found"))
+            Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
         })
 }
 
-async fn load_view(conn: &mut PgConnection, run: &RunId) -> Result<RunView, Problem> {
-    RunView::from_row(&load_row(conn, run).await?).map_err(row_unreadable)
+async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, Problem> {
+    TaskView::from_row(&load_row(conn, task).await?).map_err(row_unreadable)
 }
 
-fn parse_run_id(value: &str) -> Result<RunId, Problem> {
+fn parse_task_id(value: &str) -> Result<TaskId, Problem> {
     value.parse().map_err(|_| {
         Problem::new(ProblemKind::Unavailable)
-            .with_detail(format!("stored run id {value:?} is not a run id"))
+            .with_detail(format!("stored task id {value:?} is not a task id"))
     })
 }
 
@@ -888,5 +888,5 @@ fn unavailable(err: impl std::fmt::Display) -> Problem {
 
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Unavailable)
-        .with_detail(format!("stored run could not be read: {err}"))
+        .with_detail(format!("stored task could not be read: {err}"))
 }

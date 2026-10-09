@@ -1,22 +1,22 @@
-//! How a workflow step starts an agent run (W4).
+//! How a workflow step starts an agent task (W4).
 //!
-//! The server implements [`RunLauncher`] over `daimyo_engine::Admission`.
-//! Tests use an in-memory fake that completes runs with scripted outputs.
+//! The server implements [`TaskLauncher`] over `daimyo_engine::Admission`.
+//! Tests use an in-memory fake that completes tasks with scripted outputs.
 //! Agent steps are at-most-once: the idempotency key is
 //! `workflow_run_id/step_path/attempt`, so a crash between start and commit
-//! resumes onto the same run.
+//! resumes onto the same task.
 
 use async_trait::async_trait;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
-use daimyo_types::run::{RunState, TriggerInfo};
+use daimyo_types::task::{TaskState, TriggerInfo};
 use serde_json::Value;
 
-/// A request to create the run an `agent` step waits on.
+/// A request to create the task an `agent` step waits on.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CreateRunRequest {
-    /// Organization the run belongs to.
+pub struct CreateTaskRequest {
+    /// Organization the task belongs to.
     pub org: OrgName,
     /// Project the agent belongs to.
     pub project: ProjectName,
@@ -24,7 +24,7 @@ pub struct CreateRunRequest {
     pub agent: AgentName,
     /// Operation to execute.
     pub operation: OperationName,
-    /// The run input, already evaluated from the step's CEL expression.
+    /// The task input, already evaluated from the step's CEL expression.
     pub input: Value,
     /// Endpoint to resolve the revision from; `None` means `stable`.
     pub endpoint: Option<String>,
@@ -34,31 +34,31 @@ pub struct CreateRunRequest {
     pub trigger: TriggerInfo,
 }
 
-/// The run an agent step created, or the one its idempotency key already had.
+/// The task an agent step created, or the one its idempotency key already had.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunRef {
-    /// The agent run id.
-    pub id: RunId,
+pub struct TaskRef {
+    /// The agent task id.
+    pub id: TaskId,
 }
 
-/// Creates agent runs for workflow steps and reports their state.
+/// Creates agent tasks for workflow steps and reports their state.
 ///
-/// `start_run` is idempotent on `idempotency_key`: a repeated key returns the
-/// existing run instead of starting another (D14, §11.3).
+/// `start_task` is idempotent on `idempotency_key`: a repeated key returns the
+/// existing task instead of starting another (D14, §11.3).
 #[async_trait]
-pub trait RunLauncher: Send + Sync {
-    /// Starts a run, or returns the run `idempotency_key` already created.
-    async fn start_run(
+pub trait TaskLauncher: Send + Sync {
+    /// Starts a task, or returns the task `idempotency_key` already created.
+    async fn start_task(
         &self,
         principal: &Principal,
-        req: CreateRunRequest,
-    ) -> Result<RunRef, Problem>;
+        req: CreateTaskRequest,
+    ) -> Result<TaskRef, Problem>;
 
-    /// The run's state and, once terminal, its result.
+    /// The task's state and, once terminal, its result.
     ///
     /// `Succeeded` carries the result. `NeedsReview` carries the blocked
     /// payload. Failure states carry no value; the workflow step fails.
-    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem>;
+    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem>;
 }
 
 /// The idempotency key of one agent-step attempt (W4).

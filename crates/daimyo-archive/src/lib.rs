@@ -1,7 +1,7 @@
-//! Run archive and audit export to S3-compatible object storage.
+//! Task archive and audit export to S3-compatible object storage.
 //!
-//! [`RunArchive`] writes a finished run to its org bucket (§15.1) and stores
-//! the run's artifacts; [`AuditExporter`] writes one UTC day of the audit chain
+//! [`TaskArchive`] writes a finished task to its org bucket (§15.1) and stores
+//! the task's artifacts; [`AuditExporter`] writes one UTC day of the audit chain
 //! to `audit/<yyyy>/<mm>/<dd>.jsonl` and reports whether the chain verifies
 //! (§15.2).
 #![warn(missing_docs)]
@@ -13,11 +13,11 @@ mod record;
 mod session;
 mod store;
 
-pub use archive::{MAX_ARTIFACT_BYTES, RunArchive};
+pub use archive::{MAX_ARTIFACT_BYTES, TaskArchive};
 pub use audit::{AuditExporter, ExportReport};
 pub use error::{ArchiveError, Result};
 pub use record::{
-    ArchiveRef, ArchivedGrant, ArchivedRevision, ArtifactRef, Cost, RunKey, RunRecord, Timings,
+    ArchiveRef, ArchivedGrant, ArchivedRevision, ArtifactRef, Cost, TaskKey, TaskRecord, Timings,
 };
 pub use session::{
     DEFAULT_PRESIGN_TTL, MAX_WORKSPACE_BYTES, SessionWorkspace, session_workspace_key,

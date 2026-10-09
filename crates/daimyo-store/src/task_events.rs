@@ -1,0 +1,108 @@
+//! Queries over the `task_events` table (§8.1, §12.5).
+
+use sqlx::postgres::PgConnection;
+
+use daimyo_types::events::CloudEvent;
+use daimyo_types::ids::TaskId;
+
+use crate::error::{Result, StoreError};
+
+/// One appended task event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventRow {
+    /// The per-task sequence, also the SSE id (§12.5).
+    pub sequence: i64,
+    /// The CloudEvent that was appended.
+    pub event: CloudEvent,
+}
+
+/// Lists a task's events with a sequence greater than `after`, oldest first.
+pub async fn list_after(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    after: Option<i64>,
+    limit: i64,
+) -> Result<Vec<EventRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT sequence, event
+        FROM task_events
+        WHERE task_id = $1 AND ($2::bigint IS NULL OR sequence > $2)
+        ORDER BY sequence ASC
+        LIMIT $3
+        "#,
+        task.as_str(),
+        after,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let event: CloudEvent =
+                serde_json::from_value(row.event).map_err(|_| StoreError::InvalidValue {
+                    entity: "task event",
+                    value: "not a CloudEvent".to_owned(),
+                })?;
+            Ok::<_, StoreError>(EventRow {
+                sequence: row.sequence,
+                event,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
+/// Appends a non-transition event, assigning the next per-task sequence and
+/// mirroring it into the outbox on `subject`.
+///
+/// State changes go through [`crate::tasks::transition`]; this is for progress
+/// events the engine relays without moving the task (§8.4).
+pub async fn append_progress(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    mut event: CloudEvent,
+    subject: &str,
+) -> Result<i64> {
+    let row = sqlx::query!(
+        r#"
+        UPDATE tasks
+        SET next_sequence = next_sequence + 1
+        WHERE id = $1
+        RETURNING org_id, next_sequence - 1 AS "sequence!"
+        "#,
+        task.as_str()
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "task",
+        id: task.to_string(),
+    })?;
+
+    event.sequence = row.sequence;
+    let payload = serde_json::to_value(&event).expect("event is serializable");
+    sqlx::query!(
+        r#"
+        INSERT INTO task_events (task_id, org_id, sequence, event)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        task.as_str(),
+        row.org_id,
+        row.sequence,
+        payload
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        r#"
+        INSERT INTO outbox (org_id, subject, event)
+        VALUES ($1, $2, $3)
+        "#,
+        row.org_id,
+        subject,
+        payload
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(row.sequence)
+}

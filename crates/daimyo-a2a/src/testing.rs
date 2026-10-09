@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use daimyo_types::contract::RunMessage;
+use daimyo_types::contract::TaskMessage;
 use futures::StreamExt;
 use futures::stream::{self, Stream};
 use serde::Serialize;
@@ -205,19 +205,19 @@ async fn message_stream(
         .find_map(Part::data_value)
         .cloned()
         .ok_or_else(|| JsonRpcError::new(CODE_INVALID_PARAMS, "message needs one data part"))?;
-    let run_message: RunMessage = serde_json::from_value(Value::Object(data))
+    let task_message: TaskMessage = serde_json::from_value(Value::Object(data))
         .map_err(|error| JsonRpcError::new(CODE_INVALID_PARAMS, error.to_string()))?;
-    if run_message.operation.as_str() != OPERATION {
+    if task_message.operation.as_str() != OPERATION {
         return Err(JsonRpcError::new(
             CODE_INVALID_PARAMS,
-            format!("unknown operation {}", run_message.operation),
+            format!("unknown operation {}", task_message.operation),
         ));
     }
 
     let n = app.ids.fetch_add(1, Ordering::Relaxed);
     let task_id = format!("task-{n}");
     let context_id = format!("ctx-{n}");
-    let sleep_ms = run_message
+    let sleep_ms = task_message
         .input
         .get("sleepMs")
         .and_then(Value::as_u64)
@@ -242,11 +242,11 @@ async fn message_stream(
         cancel: cancel_tx,
     });
 
-    tokio::spawn(run_say(Say {
+    tokio::spawn(task_say(Say {
         app: Arc::clone(&app),
         task_id,
         context_id,
-        input: run_message.input,
+        input: task_message.input,
         sleep_ms,
         live,
         cancel: cancel_rx,
@@ -266,7 +266,7 @@ struct Say {
     opening: StreamResult,
 }
 
-async fn run_say(mut say: Say) {
+async fn task_say(mut say: Say) {
     let emit = |result: StreamResult| {
         let app = Arc::clone(&say.app);
         let task_id = say.task_id.clone();

@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
 use crate::{Backend, Handle, KataConfig, KataPodBackend, LaunchError};
 
-use super::{RUN, config, spec};
+use super::{TASK, config, spec};
 
 /// What the scripted apiserver does with one request.
 enum Step {
@@ -107,7 +107,7 @@ fn creates() -> Vec<Step> {
 
 /// A created pod the apiserver has not scheduled yet.
 fn pending_pod() -> Pod {
-    let mut pod = manifest::run_objects(&spec(), &config()).pod;
+    let mut pod = manifest::task_objects(&spec(), &config()).pod;
     pod.status = Some(k8s_openapi::api::core::v1::PodStatus {
         phase: Some("Pending".to_owned()),
         ..Default::default()
@@ -117,7 +117,7 @@ fn pending_pod() -> Pod {
 
 /// A pod whose sidecar is ready and whose agent is running at 10.0.0.8.
 fn ready_pod() -> Pod {
-    let mut pod = manifest::run_objects(&spec(), &config()).pod;
+    let mut pod = manifest::task_objects(&spec(), &config()).pod;
     pod.status = Some(k8s_openapi::api::core::v1::PodStatus {
         phase: Some("Running".to_owned()),
         pod_ip: Some("10.0.0.8".to_owned()),
@@ -175,7 +175,7 @@ async fn start_creates_the_secret_the_config_map_and_the_pod_then_polls() {
 
     let seen = paths(&mut seen, 4).await;
     assert!(
-        seen[0].starts_with("POST") && seen[0].contains("/namespaces/seven30-runs/secrets"),
+        seen[0].starts_with("POST") && seen[0].contains("/namespaces/seven30-tasks/secrets"),
         "{seen:?}"
     );
     assert!(
@@ -188,7 +188,7 @@ async fn start_creates_the_secret_the_config_map_and_the_pod_then_polls() {
     );
     assert!(
         seen[3].starts_with("GET")
-            && seen[3].contains(&format!("/pods/run-{}", RUN.to_lowercase())),
+            && seen[3].contains(&format!("/pods/task-{}", TASK.to_lowercase())),
         "{seen:?}"
     );
 }
@@ -238,7 +238,7 @@ async fn a_ready_pod_is_located_by_its_ip() {
 
 #[tokio::test]
 async fn creates_are_idempotent_when_the_objects_already_exist() {
-    let objects = manifest::run_objects(&spec(), &config());
+    let objects = manifest::task_objects(&spec(), &config());
     let steps = vec![
         conflict(),
         Step::Body(
@@ -319,10 +319,10 @@ async fn finish_is_idempotent_when_everything_is_already_gone() {
 
 fn handle() -> Handle {
     Handle(json!({
-        "namespace": "seven30-runs",
-        "pod": format!("run-{}", RUN.to_lowercase()),
-        "secret": format!("run-{}-grants", RUN.to_lowercase()),
-        "config_map": format!("run-{}-config", RUN.to_lowercase()),
+        "namespace": "seven30-tasks",
+        "pod": format!("task-{}", TASK.to_lowercase()),
+        "secret": format!("task-{}-grants", TASK.to_lowercase()),
+        "config_map": format!("task-{}-config", TASK.to_lowercase()),
         "agent_port": 8080,
         "deadline": "2026-10-06T21:15:00Z",
     }))

@@ -1,4 +1,4 @@
-//! `run_event_stream`: replay a run's events, then tail JetStream (P8, §12.5).
+//! `task_event_stream`: replay a task's events, then tail JetStream (P8, §12.5).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -6,11 +6,11 @@ use std::time::Duration;
 use async_nats::jetstream::consumer::pull::Config as PullConfig;
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
 use daimyo_store::Store;
-use daimyo_store::run_events;
-use daimyo_store::runs;
-use daimyo_types::events::{CloudEvent, RUN_STATE_V1};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RunId};
-use daimyo_types::run::RunState;
+use daimyo_store::task_events;
+use daimyo_store::tasks;
+use daimyo_types::events::{CloudEvent, TASK_STATE_V1};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
+use daimyo_types::task::TaskState;
 use futures::StreamExt;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -20,28 +20,28 @@ use crate::nats::{NatsRouter, ensure_streams, stream_name};
 
 /// Replay page size.
 const PAGE: i64 = 100;
-/// How long a tail waits for the next live event before rechecking the run.
+/// How long a tail waits for the next live event before rechecking the task.
 const TAIL_WAIT: Duration = Duration::from_secs(2);
 
-/// Replays `run`'s events after `after`, then tails its JetStream subjects (P8).
+/// Replays `task`'s events after `after`, then tails its JetStream subjects (P8).
 ///
-/// Events already in `run_events` come first, oldest first, starting at the
+/// Events already in `task_events` come first, oldest first, starting at the
 /// sequence after `after` (`None` replays from the beginning). The stream then
-/// tails `daimyo.<org>.runs.<project>.<agent>.<run>.>` and drops any sequence
+/// tails `daimyo.<org>.tasks.<project>.<agent>.<task>.>` and drops any sequence
 /// already yielded, so the hand-off neither gaps nor duplicates. It ends after
-/// yielding the run's terminal state event (`daimyo.run.state.v1` whose
+/// yielding the task's terminal state event (`daimyo.task.state.v1` whose
 /// `data.state` is terminal).
-pub fn run_event_stream(
+pub fn task_event_stream(
     store: Store,
     nats: NatsRouter,
     org: OrgName,
-    run: RunId,
+    task: TaskId,
     after: Option<i64>,
 ) -> impl futures::Stream<Item = Result<CloudEvent>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     let store = store.share();
     tokio::spawn(async move {
-        if let Err(err) = drive(store, nats, org, run, after, tx.clone()).await {
+        if let Err(err) = drive(store, nats, org, task, after, tx.clone()).await {
             let _ = tx.send(Err(err)).await;
         }
     });
@@ -52,7 +52,7 @@ async fn drive(
     store: Store,
     nats: NatsRouter,
     org: OrgName,
-    run: RunId,
+    task: TaskId,
     after: Option<i64>,
     tx: tokio::sync::mpsc::Sender<Result<CloudEvent>>,
 ) -> Result<()> {
@@ -60,7 +60,7 @@ async fn drive(
     let mut cursor = after;
     loop {
         let mut tx_db = store.engine_tx().await?;
-        let rows = run_events::list_after(&mut tx_db, &run, cursor, PAGE).await?;
+        let rows = task_events::list_after(&mut tx_db, &task, cursor, PAGE).await?;
         drop(tx_db);
         if rows.is_empty() {
             break;
@@ -80,7 +80,7 @@ async fn drive(
         }
     }
 
-    let mut messages = open_tail(&store, &nats, &org, &run).await?;
+    let mut messages = open_tail(&store, &nats, &org, &task).await?;
     loop {
         let next = timeout(TAIL_WAIT, messages.next()).await;
         match next {
@@ -108,7 +108,7 @@ async fn drive(
             Err(_) => {
                 // Nothing live arrived. A terminal event committed before the
                 // consumer attached is still only in PostgreSQL.
-                if replay_new(&store, &run, &mut cursor, &mut seen, &tx).await? {
+                if replay_new(&store, &task, &mut cursor, &mut seen, &tx).await? {
                     return Ok(());
                 }
             }
@@ -116,17 +116,17 @@ async fn drive(
     }
 }
 
-/// Yields events committed past `cursor`. Returns whether a terminal event ended the run.
+/// Yields events committed past `cursor`. Returns whether a terminal event ended the task.
 async fn replay_new(
     store: &Store,
-    run: &RunId,
+    task: &TaskId,
     cursor: &mut Option<i64>,
     seen: &mut HashSet<i64>,
     tx: &tokio::sync::mpsc::Sender<Result<CloudEvent>>,
 ) -> Result<bool> {
     loop {
         let mut db = store.engine_tx().await?;
-        let rows = run_events::list_after(&mut db, run, *cursor, PAGE).await?;
+        let rows = task_events::list_after(&mut db, task, *cursor, PAGE).await?;
         drop(db);
         if rows.is_empty() {
             return Ok(false);
@@ -151,12 +151,12 @@ async fn open_tail(
     store: &Store,
     nats: &NatsRouter,
     org: &OrgName,
-    run: &RunId,
+    task: &TaskId,
 ) -> Result<async_nats::jetstream::consumer::pull::Stream> {
     let mut db = store.engine_tx().await?;
-    let row = runs::get(&mut db, run)
+    let row = tasks::get(&mut db, task)
         .await?
-        .ok_or_else(|| Error::RunNotFound(run.to_string()))?;
+        .ok_or_else(|| Error::TaskNotFound(task.to_string()))?;
     drop(db);
     let project = ProjectName::new(row.project.clone()).map_err(|err| {
         Error::Store(daimyo_store::StoreError::invalid_id(
@@ -170,16 +170,16 @@ async fn open_tail(
             "agent", row.agent, err,
         ))
     })?;
-    let filter = format!("daimyo.{org}.runs.{project}.{agent}.{run}.>");
+    let filter = format!("daimyo.{org}.tasks.{project}.{agent}.{task}.>");
     let js = nats.for_org(org);
     ensure_streams(js, org).await?;
     let stream = js
-        .get_stream(stream_name(org, "RUNS"))
+        .get_stream(stream_name(org, "TASKS"))
         .await
         .map_err(|err| Error::Nats(Box::new(err)))?;
     let consumer = stream
         .create_consumer(PullConfig {
-            name: Some(format!("sse-{run}")),
+            name: Some(format!("sse-{task}")),
             durable_name: None,
             filter_subject: filter,
             deliver_policy: DeliverPolicy::New,
@@ -192,13 +192,13 @@ async fn open_tail(
 }
 
 fn is_terminal_state(event: &CloudEvent) -> bool {
-    if event.r#type != RUN_STATE_V1 {
+    if event.r#type != TASK_STATE_V1 {
         return false;
     }
     let Some(state) = event.data.get("state").and_then(|value| value.as_str()) else {
         return false;
     };
-    state.parse::<RunState>().is_ok_and(RunState::is_terminal)
+    state.parse::<TaskState>().is_ok_and(TaskState::is_terminal)
 }
 
 /// The `WORKFLOW_RUN_V1` terminal states.
@@ -207,23 +207,24 @@ const WORKFLOW_TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_
 /// Tails a workflow run's events from JetStream (§12.5, M4 Task C).
 ///
 /// Workflow events live only on the `WORKFLOWS-<org>` stream (30 days), not
-/// in a per-run table, so this replays the subject range
-/// `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` from `after` (the
+/// in a per-task table, so this replays the subject range
+/// `daimyo.<org>.workflows.<project>.<workflow>.<task>.>` from `after` (the
 /// JetStream stream sequence, i.e. the previous SSE id) and then tails live
 /// events. Items carry the stream sequence first, because workflow
-/// CloudEvents carry no per-run sequence. The stream ends after yielding the
+/// CloudEvents carry no per-task sequence. The stream ends after yielding the
 /// terminal `daimyo.workflow.run.v1` state event.
 pub fn workflow_event_stream(
     nats: NatsRouter,
     org: OrgName,
     project: ProjectName,
     workflow: String,
-    run: String,
+    task: String,
     after: Option<u64>,
 ) -> impl futures::Stream<Item = Result<(u64, CloudEvent)>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        if let Err(err) = drive_workflow(nats, org, project, workflow, run, after, tx.clone()).await
+        if let Err(err) =
+            drive_workflow(nats, org, project, workflow, task, after, tx.clone()).await
         {
             let _ = tx.send(Err(err)).await;
         }
@@ -236,7 +237,7 @@ async fn drive_workflow(
     org: OrgName,
     project: ProjectName,
     workflow: String,
-    run: String,
+    task: String,
     after: Option<u64>,
     tx: tokio::sync::mpsc::Sender<Result<(u64, CloudEvent)>>,
 ) -> Result<()> {
@@ -254,9 +255,9 @@ async fn drive_workflow(
     };
     let consumer = stream
         .create_consumer(PullConfig {
-            name: Some(format!("sse-wf-{run}")),
+            name: Some(format!("sse-wf-{task}")),
             durable_name: None,
-            filter_subject: format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.>"),
+            filter_subject: format!("daimyo.{org}.workflows.{project}.{workflow}.{task}.>"),
             deliver_policy: deliver,
             ack_policy: AckPolicy::None,
             inactive_threshold: Duration::from_secs(60),
@@ -281,7 +282,7 @@ async fn drive_workflow(
             Ok(Some(Err(err))) => return Err(Error::Nats(Box::new(err))),
             Ok(None) => return Ok(()),
             Err(_) => {
-                // No live event yet; the run may still be advancing.
+                // No live event yet; the task may still be advancing.
             }
         }
     }

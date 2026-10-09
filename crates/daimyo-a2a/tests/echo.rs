@@ -4,18 +4,18 @@ use std::time::Duration;
 
 use daimyo_a2a::testing::EchoAgent;
 use daimyo_a2a::{A2aClient, A2aError, StreamItem, Terminal};
-use daimyo_types::contract::{AgentEvent, RunContext, RunMessage};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::contract::{AgentEvent, TaskContext, TaskMessage};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-fn message(input: Value) -> RunMessage {
-    RunMessage {
+fn message(input: Value) -> TaskMessage {
+    TaskMessage {
         operation: OperationName::new("say").unwrap(),
         input,
-        run: RunContext {
-            id: RunId::generate(),
+        task: TaskContext {
+            id: TaskId::generate(),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("echo").unwrap(),

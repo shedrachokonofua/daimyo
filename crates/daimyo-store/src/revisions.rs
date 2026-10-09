@@ -15,7 +15,7 @@ pub struct RevisionRow {
     pub content_hash: String,
     /// The compiled revision.
     pub compiled: Value,
-    /// Whether validation passed and runs may pin this revision.
+    /// Whether validation passed and tasks may pin this revision.
     pub ready: bool,
     /// Status conditions as a JSON array.
     pub conditions: Value,

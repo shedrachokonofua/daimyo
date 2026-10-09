@@ -2,7 +2,7 @@
 //
 // Entity ids are opaque strings chosen by the control plane:
 //   Org / Project / Agent / Operation / SandboxClass — their names
-//   Run / WorkflowRun / HumanTask / Sandbox / Artifact — their ids
+//   Task / WorkflowRun / Approval / Sandbox / Artifact — their ids
 //   User / Service / Group — the principal id (`user:<id>`, `ci:…`, group name)
 //
 // Cedar policies cannot read an entity id, so every entity repeats it as
@@ -31,7 +31,7 @@ entity Service in [Org] = {
   "org": String,
 };
 
-entity Run in [Org] = {
+entity Task in [Org] = {
   "name": String,
   "sub": String,
   "owner": String,
@@ -48,7 +48,7 @@ entity WorkflowRun in [Org, Workflow] = {
   "org": String,
 };
 
-entity HumanTask in [Org, WorkflowRun] = {
+entity Approval in [Org, WorkflowRun] = {
   "name": String,
   "assignees": Set<String>,
   "org": String,
@@ -65,7 +65,7 @@ entity SandboxClass in [Org] = { "name": String, "org": String };
 
 entity Artifact in [Org] = {
   "name": String,
-  "run": String,
+  "task": String,
   "org": String,
 };
 
@@ -82,13 +82,13 @@ entity Session in [Org, Agent] = {
 action
   "agent::invoke",
   "agent::read",
-  "run::read",
-  "run::cancel",
+  "task::read",
+  "task::cancel",
   "workflow::start",
   "workflow::read",
   "workflow::cancel",
-  "humantask::read",
-  "humantask::resolve",
+  "approval::read",
+  "approval::resolve",
   "sandbox::create",
   "sandbox::use",
   "sandbox::delete",
@@ -102,8 +102,8 @@ action
   "session::read",
   "session::close"
 appliesTo {
-  principal: [User, Service, Run],
-  resource: [Org, Project, Agent, Operation, Run, Workflow, WorkflowRun, HumanTask, Sandbox, SandboxClass, Artifact, Dataset, Session],
+  principal: [User, Service, Task],
+  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, Session],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,

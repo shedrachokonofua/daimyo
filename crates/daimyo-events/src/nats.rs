@@ -10,7 +10,7 @@ use daimyo_types::ids::OrgName;
 
 use crate::error::{Error, Result};
 
-/// How long `RUNS` and `WORKFLOWS` keep messages (§12.2).
+/// How long `TASKS` and `WORKFLOWS` keep messages (§12.2).
 pub const LIMITS_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How long `TRIGGERS` keeps an unacknowledged message (§12.2).
 pub const TRIGGERS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -80,10 +80,10 @@ async fn connect_context(conn: &NatsConn) -> Result<Context> {
     Ok(async_nats::jetstream::new(client))
 }
 
-/// Creates the org's `RUNS`, `WORKFLOWS` and `TRIGGERS` streams if missing (§12.2).
+/// Creates the org's `TASKS`, `WORKFLOWS` and `TRIGGERS` streams if missing (§12.2).
 ///
-/// `RUNS` retains `daimyo.<org>.runs.>` for 30 days. `WORKFLOWS` retains
-/// `daimyo.<org>.workflows.>` and `daimyo.<org>.humantasks.>` for 30 days.
+/// `TASKS` retains `daimyo.<org>.tasks.>` for 30 days. `WORKFLOWS` retains
+/// `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>` for 30 days.
 /// `TRIGGERS` is a work queue over `daimyo.<org>.ext.>` with a 7 day max age.
 /// Every stream deduplicates message ids for at least two minutes. An existing
 /// stream is left as it is, so a second call is a no-op.
@@ -91,8 +91,8 @@ pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
     ensure_one(
         js,
         Config {
-            name: stream_name(org, "RUNS"),
-            subjects: vec![format!("daimyo.{org}.runs.>")],
+            name: stream_name(org, "TASKS"),
+            subjects: vec![format!("daimyo.{org}.tasks.>")],
             max_age: LIMITS_MAX_AGE,
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
@@ -105,7 +105,7 @@ pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
             name: stream_name(org, "WORKFLOWS"),
             subjects: vec![
                 format!("daimyo.{org}.workflows.>"),
-                format!("daimyo.{org}.humantasks.>"),
+                format!("daimyo.{org}.approvals.>"),
             ],
             max_age: LIMITS_MAX_AGE,
             duplicate_window: DUPLICATE_WINDOW,
@@ -128,7 +128,7 @@ pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
     Ok(())
 }
 
-/// `RUNS-<org>`, `WORKFLOWS-<org>` or `TRIGGERS-<org>`.
+/// `TASKS-<org>`, `WORKFLOWS-<org>` or `TRIGGERS-<org>`.
 pub(crate) fn stream_name(org: &OrgName, kind: &str) -> String {
     format!("{kind}-{org}")
 }

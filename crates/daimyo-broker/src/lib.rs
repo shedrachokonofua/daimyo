@@ -1,4 +1,4 @@
-//! Per-run grants: minting, delivery and revocation (§9).
+//! Per-task grants: minting, delivery and revocation (§9).
 //!
 //! [`Broker::mint`] turns an agent's `model` grants into LiteLLM virtual keys
 //! and always adds the implicit Daimyo API grant. [`Broker::revoke`] deletes
@@ -17,4 +17,4 @@ pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
 pub use model::{LiteLlm, ModelKeyRequest, ModelKeys};
 pub use secrets::{OpenBaoKv, SecretStore, StaticSecrets};
-pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishRuns, SweepReport};
+pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishTasks, SweepReport};

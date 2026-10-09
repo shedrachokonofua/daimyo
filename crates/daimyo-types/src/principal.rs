@@ -2,12 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use crate::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 
 /// The authenticated caller of a request.
 ///
 /// `User` and `Service` principals come from inbound OIDC tokens (§7.1, P1);
-/// `Run` principals come from run tokens issued by Daimyo (§7.2).
+/// `Task` principals come from task tokens issued by Daimyo (§7.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Principal {
     /// A human user; `sub` is `user:<id>`.
@@ -27,17 +27,17 @@ pub enum Principal {
         /// Prefixed principal id, e.g. `ci:seven30/marrow`.
         id: String,
     },
-    /// The workload identity of a run, presented through the sidecar.
-    Run {
-        /// Organization that owns the run.
+    /// The workload identity of a task, presented through the sidecar.
+    Task {
+        /// Organization that owns the task.
         org: OrgName,
         /// Project the agent belongs to.
         project: ProjectName,
-        /// Agent the run executes.
+        /// Agent the task executes.
         agent: AgentName,
-        /// The run itself.
-        run: RunId,
-        /// Revision the run pins.
+        /// The task itself.
+        task: TaskId,
+        /// Revision the task pins.
         revision: RevisionId,
         /// Delegation chain, innermost first (§7.3).
         act: Option<Actor>,
@@ -50,7 +50,7 @@ impl Principal {
         match self {
             Principal::User { org, .. }
             | Principal::Service { org, .. }
-            | Principal::Run { org, .. } => org,
+            | Principal::Task { org, .. } => org,
         }
     }
 
@@ -59,20 +59,20 @@ impl Principal {
         match self {
             Principal::User { id, .. } => format!("user:{id}"),
             Principal::Service { id, .. } => id.clone(),
-            Principal::Run {
+            Principal::Task {
                 org,
                 project,
                 agent,
-                run,
+                task,
                 ..
-            } => format!("run:{org}/{project}/{agent}/{run}"),
+            } => format!("task:{org}/{project}/{agent}/{task}"),
         }
     }
 
-    /// The run context, when this principal is a run.
-    pub fn run_id(&self) -> Option<&RunId> {
+    /// The task context, when this principal is a task.
+    pub fn task_id(&self) -> Option<&TaskId> {
         match self {
-            Principal::Run { run, .. } => Some(run),
+            Principal::Task { task, .. } => Some(task),
             _ => None,
         }
     }
@@ -111,7 +111,7 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::RunId;
+    use crate::ids::TaskId;
 
     fn user() -> Principal {
         Principal::User {
@@ -137,26 +137,29 @@ mod tests {
     }
 
     #[test]
-    fn run_sub_is_the_run_path() {
-        let principal = Principal::Run {
+    fn task_sub_is_the_task_path() {
+        let principal = Principal::Task {
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            run: RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             revision: crate::ids::RevisionId::new("r-12").unwrap(),
             act: Some(Actor::new("user:shdrch", None)),
         };
         assert_eq!(
             principal.sub(),
-            format!("run:seven30/marrow/marrow/{}", principal.run_id().unwrap())
+            format!(
+                "task:seven30/marrow/marrow/{}",
+                principal.task_id().unwrap()
+            )
         );
-        assert_eq!(principal.run_id().map(|r| r.to_string().len()), Some(26));
+        assert_eq!(principal.task_id().map(|r| r.to_string().len()), Some(26));
     }
 
     #[test]
     fn actor_chain_is_innermost_first() {
-        let actor = Actor::new("run:a/b/c/1", Some(Actor::new("ci:seven30/marrow", None)));
-        assert_eq!(actor.chain(), vec!["run:a/b/c/1", "ci:seven30/marrow"]);
+        let actor = Actor::new("task:a/b/c/1", Some(Actor::new("ci:seven30/marrow", None)));
+        assert_eq!(actor.chain(), vec!["task:a/b/c/1", "ci:seven30/marrow"]);
         let json = serde_json::to_string(&actor).unwrap();
         let back: Actor = serde_json::from_str(&json).unwrap();
         assert_eq!(back, actor);

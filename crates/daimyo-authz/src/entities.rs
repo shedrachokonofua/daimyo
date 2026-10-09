@@ -11,14 +11,14 @@ use crate::resource::Resource;
 
 /// Per-request facts the baseline policies read but no entity carries.
 ///
-/// `calls` and `sandboxes` come from the revision a `Run` principal pins
+/// `calls` and `sandboxes` come from the revision a `Task` principal pins
 /// (§7.4 rule 2): `calls` holds `agent.operation` strings, `sandboxes` holds
 /// sandbox class names. Both are empty for user and service principals.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthzContext {
-    /// Operations the run's revision allows it to invoke, as `agent.operation`.
+    /// Operations the task's revision allows it to invoke, as `agent.operation`.
     pub calls: Vec<String>,
-    /// Sandbox classes the run's revision allows it to create.
+    /// Sandbox classes the task's revision allows it to create.
     pub sandboxes: Vec<String>,
 }
 
@@ -31,7 +31,7 @@ pub struct AuthzRequest {
     pub action: Action,
     /// The resource the action targets.
     pub resource: Resource,
-    /// Revision-scoped facts for `Run` principals.
+    /// Revision-scoped facts for `Task` principals.
     pub context: AuthzContext,
 }
 
@@ -97,25 +97,25 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
             .expect("service attributes are restricted expressions");
             (uid, vec![entity, org_entity(org.as_str())])
         }
-        Principal::Run {
+        Principal::Task {
             org,
             project: _,
             agent: _,
-            run,
+            task,
             ..
         } => {
             let sub = principal.sub();
-            let uid = uid("Run", run.as_str());
+            let uid = uid("Task", task.as_str());
             let entity = Entity::new(
                 uid.clone(),
                 named(
-                    run.as_str(),
+                    task.as_str(),
                     org.as_str(),
                     &[("sub", str_expr(&sub)), ("owner", str_expr(&sub))],
                 ),
                 parents_of(&[("Org", org.as_str())]),
             )
-            .expect("run attributes are restricted expressions");
+            .expect("task attributes are restricted expressions");
             (uid, vec![entity, org_entity(org.as_str())])
         }
     }
@@ -185,17 +185,17 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             ),
             operation_entity(org.as_str(), agent.as_str(), operation.as_str()),
         ],
-        Resource::Run {
+        Resource::Task {
             org,
             project: _,
             agent: _,
-            run,
+            task,
             owner,
         } => vec![
             org_entity(org.as_str()),
             with_attrs(
-                "Run",
-                run.as_str(),
+                "Task",
+                task.as_str(),
                 &[("sub", str_expr(owner)), ("owner", str_expr(owner))],
                 &[("Org", org.as_str())],
             ),
@@ -236,7 +236,7 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 &[("Org", org.as_str()), ("Workflow", workflow.as_str())],
             ),
         ],
-        Resource::HumanTask {
+        Resource::Approval {
             org,
             workflow_run,
             id,
@@ -255,11 +255,11 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             }
             entities.push(
                 Entity::new(
-                    uid("HumanTask", id),
+                    uid("Approval", id),
                     named(id, org.as_str(), &[("assignees", set_expr(assignees))]),
                     parents.into_iter().collect(),
                 )
-                .expect("human task attributes are restricted expressions"),
+                .expect("approval attributes are restricted expressions"),
             );
             entities
         }
@@ -281,12 +281,12 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             org_entity(org.as_str()),
             child("SandboxClass", class, org.as_str(), "Org", org.as_str()),
         ],
-        Resource::Artifact { org, id, run } => vec![
+        Resource::Artifact { org, id, task } => vec![
             org_entity(org.as_str()),
             with_attrs(
                 "Artifact",
                 id,
-                &[("run", str_expr(run.as_str()))],
+                &[("task", str_expr(task.as_str()))],
                 &[("Org", org.as_str())],
             ),
         ],
@@ -339,10 +339,10 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::Project { project, .. } => uid("Project", project.as_str()),
         Resource::Agent { agent, .. } => uid("Agent", agent.as_str()),
         Resource::Operation { operation, .. } => uid("Operation", operation.as_str()),
-        Resource::Run { run, .. } => uid("Run", run.as_str()),
+        Resource::Task { task, .. } => uid("Task", task.as_str()),
         Resource::Workflow { workflow, .. } => uid("Workflow", workflow),
         Resource::WorkflowRun { id, .. } => uid("WorkflowRun", id),
-        Resource::HumanTask { id, .. } => uid("HumanTask", id),
+        Resource::Approval { id, .. } => uid("Approval", id),
         Resource::Sandbox { id, .. } => uid("Sandbox", id),
         Resource::SandboxClass { class, .. } => uid("SandboxClass", class),
         Resource::Artifact { id, .. } => uid("Artifact", id),

@@ -31,7 +31,7 @@ pub enum ResolveError {
     },
 }
 
-/// Resolves `endpoint` to the revision a new run should pin (§15.3).
+/// Resolves `endpoint` to the revision a new task should pin (§15.3).
 ///
 /// `revision: latest` was already resolved to a concrete id when the endpoint
 /// was upserted, so this reads that row. When the row carries a canary,

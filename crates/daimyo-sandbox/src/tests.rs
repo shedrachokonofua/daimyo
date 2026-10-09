@@ -8,12 +8,12 @@ use daimyo_types::crd::{Resources, SandboxClassSpec};
 use daimyo_types::ids::OrgName;
 
 use crate::error::SandboxError;
-use crate::manifest::{self, CONTAINER, LABEL_ORG, LABEL_OWNER_RUN, LABEL_SANDBOX, PodRequest};
+use crate::manifest::{self, CONTAINER, LABEL_ORG, LABEL_OWNER_TASK, LABEL_SANDBOX, PodRequest};
 use crate::service::{ExecEvent, ExecRequest, SandboxConfig, SandboxView};
 
 const IMAGE: &str = "registry.example/daimyo/shell@sha256:abc123";
 const SANDBOX: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
-const RUN: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
+const TASK: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn class() -> SandboxClassSpec {
     SandboxClassSpec {
@@ -28,8 +28,8 @@ fn class() -> SandboxClassSpec {
     }
 }
 
-/// Renders the pod a run-owned sandbox gets, with the §10.1 defaults.
-fn run_pod() -> Value {
+/// Renders the pod a task-owned sandbox gets, with the §10.1 defaults.
+fn task_pod() -> Value {
     let class = class();
     serde_json::to_value(manifest::sandbox_pod(
         &PodRequest {
@@ -38,7 +38,7 @@ fn run_pod() -> Value {
             image: &class.image,
             resources: &class.resources,
             ttl_seconds: 3600,
-            owner_run: Some(RUN),
+            owner_task: Some(TASK),
         },
         &SandboxConfig::default(),
     ))
@@ -55,7 +55,7 @@ fn principal_pod() -> Value {
             image: &class.image,
             resources: &class.resources,
             ttl_seconds: 1800,
-            owner_run: None,
+            owner_task: None,
         },
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
@@ -67,8 +67,8 @@ fn principal_pod() -> Value {
 }
 
 #[test]
-fn the_run_pod_matches_the_spec() {
-    insta::assert_yaml_snapshot!("run-pod", run_pod());
+fn the_task_pod_matches_the_spec() {
+    insta::assert_yaml_snapshot!("task-pod", task_pod());
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn the_principal_pod_uses_the_configured_runtime_class() {
 
 #[test]
 fn the_pod_carries_the_spec_invariants() {
-    let pod = run_pod();
+    let pod = task_pod();
     let spec = &pod["spec"];
     assert_eq!(spec["runtimeClassName"], "kata");
     assert_eq!(spec["restartPolicy"], "Never");
@@ -107,24 +107,24 @@ fn pull_secrets_land_on_the_pod() {
         "configured pull secrets land on the pod"
     );
     assert!(
-        run_pod()["spec"].get("imagePullSecrets").is_none(),
+        task_pod()["spec"].get("imagePullSecrets").is_none(),
         "no pull secrets by default"
     );
 }
 
 #[test]
-fn the_labels_identify_the_org_sandbox_and_owning_run() {
-    let labels = run_pod()["metadata"]["labels"].clone();
+fn the_labels_identify_the_org_sandbox_and_owning_task() {
+    let labels = task_pod()["metadata"]["labels"].clone();
     assert_eq!(labels["daimyo.shdr.ch/org"], "seven30");
     assert_eq!(labels["daimyo.shdr.ch/sandbox"], SANDBOX);
-    assert_eq!(labels["daimyo.shdr.ch/owner-run"], RUN);
+    assert_eq!(labels["daimyo.shdr.ch/owner-task"], TASK);
     assert!(
         principal_pod()["metadata"]["labels"]
-            .get("daimyo.shdr.ch/owner-run")
+            .get("daimyo.shdr.ch/owner-task")
             .is_none(),
-        "a principal-owned sandbox carries no owner-run label"
+        "a principal-owned sandbox carries no owner-task label"
     );
-    let _ = (LABEL_ORG, LABEL_SANDBOX, LABEL_OWNER_RUN);
+    let _ = (LABEL_ORG, LABEL_SANDBOX, LABEL_OWNER_TASK);
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
             image: &class.image,
             resources: &class.resources,
             ttl_seconds: 0,
-            owner_run: None,
+            owner_task: None,
         },
         &SandboxConfig::default(),
     );
@@ -224,13 +224,13 @@ fn a_view_round_trips_through_json() {
 #[test]
 fn problems_carry_the_status_and_extra_fields_of_the_spec() {
     let denied = SandboxError::Denied {
-        policies: vec!["baseline-run-sandbox-owner".to_owned()],
+        policies: vec!["baseline-task-sandbox-owner".to_owned()],
     };
     let problem = denied.problem();
     assert_eq!(problem.status(), 403);
     assert_eq!(
         problem.extra["policies"],
-        json!(["baseline-run-sandbox-owner"])
+        json!(["baseline-task-sandbox-owner"])
     );
 
     let quota = SandboxError::Quota { retry_after: 30 };

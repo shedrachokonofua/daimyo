@@ -1,21 +1,21 @@
-//! Run artifacts: authorized writes, reads and audit (§13.4, §15.1).
+//! Task artifacts: authorized writes, reads and audit (§13.4, §15.1).
 //!
-//! A `PUT /v1/runs/{id}/artifacts/{name}` is allowed for the run itself or
-//! for users with `run::read` on the run (or an owner rule per §7.4, which
-//! the baseline encodes as `run::read`); every write appends a
-//! `daimyo.run.artifact.v1` event and an audit row in the same transaction.
+//! A `PUT /v1/tasks/{id}/artifacts/{name}` is allowed for the task itself or
+//! for users with `task::read` on the task (or an owner rule per §7.4, which
+//! the baseline encodes as `task::read`); every write appends a
+//! `daimyo.task.artifact.v1` event and an audit row in the same transaction.
 //! Reads require `artifact::read` on the artifact.
 
 use bytes::Bytes;
 use daimyo_authz::{Action, AuthzRequest, Resource};
-use daimyo_types::ids::RunId;
+use daimyo_types::ids::TaskId;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use futures::Stream;
 use serde_json::json;
 
 use crate::deps::EngineDeps;
-use crate::events::RunEvents;
+use crate::events::TaskEvents;
 
 /// What a successful artifact write stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,13 +28,13 @@ pub struct ArtifactWritten {
 
 /// Authorizes and stores one artifact, emitting its event and audit row.
 ///
-/// The body streams straight into the org bucket; the run row, the
-/// `daimyo.run.artifact.v1` event and the audit row commit in one database
+/// The body streams straight into the org bucket; the task row, the
+/// `daimyo.task.artifact.v1` event and the audit row commit in one database
 /// transaction, so a failed write leaves no event behind.
 pub async fn write_artifact<S>(
     deps: &EngineDeps,
     principal: &Principal,
-    run: &RunId,
+    task: &TaskId,
     name: &str,
     body: S,
     request_id: Option<&str>,
@@ -43,16 +43,16 @@ where
     S: Stream<Item = std::io::Result<Bytes>> + Send,
 {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let row = crate::admission::load_row(&mut tx, run).await?;
+    let row = crate::admission::load_row(&mut tx, task).await?;
     let view = authorize_artifact_write(deps, principal, &row, name).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
     })?;
     let bucket = org_bucket(&mut tx, &row.org_id).await?;
-    let key = daimyo_archive::RunKey {
+    let key = daimyo_archive::TaskKey {
         project: view.project.clone(),
         agent: view.agent.clone(),
-        run: run.clone(),
+        task: task.clone(),
         created_at: view.created_at,
     };
     drop(tx);
@@ -79,10 +79,10 @@ where
     // The event and the audit row join one transaction after the bytes land:
     // a failed commit leaves an orphan object, never a missing event.
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let events = RunEvents::new(&view.org, &view.project, &view.agent, run);
-    daimyo_store::run_events::append_progress(
+    let events = TaskEvents::new(&view.org, &view.project, &view.agent, task);
+    daimyo_store::task_events::append_progress(
         &mut tx,
-        run,
+        task,
         events.artifact(name, stored.size),
         &events.event_subject(),
     )
@@ -95,11 +95,14 @@ where
             principal: principal.sub(),
             act: crate::admission::principal_act(principal),
             action: "artifact::write".to_owned(),
-            resource: format!("agents/{}/runs/{run}/artifacts/{name}", view.agent.as_str()),
+            resource: format!(
+                "agents/{}/tasks/{task}/artifacts/{name}",
+                view.agent.as_str()
+            ),
             decision: crate::audit::Decision::Allow,
             policy_ids: Vec::new(),
             request_id: request_id.map(str::to_owned),
-            detail: json!({"run": run.to_string(), "name": name, "size": stored.size}),
+            detail: json!({"task": task.to_string(), "name": name, "size": stored.size}),
         },
     )
     .await
@@ -115,20 +118,20 @@ where
 pub async fn read_artifact(
     deps: &EngineDeps,
     principal: &Principal,
-    run: &RunId,
+    task: &TaskId,
     name: &str,
 ) -> Result<futures::stream::BoxStream<'static, object_store::Result<Bytes>>, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let row = crate::admission::load_row(&mut tx, run).await?;
+    let row = crate::admission::load_row(&mut tx, task).await?;
     let view = authorize_artifact_read(deps, principal, &row, name).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
     })?;
     let bucket = org_bucket(&mut tx, &row.org_id).await?;
-    let key = daimyo_archive::RunKey {
+    let key = daimyo_archive::TaskKey {
         project: view.project.clone(),
         agent: view.agent.clone(),
-        run: run.clone(),
+        task: task.clone(),
         created_at: view.created_at,
     };
     archive
@@ -137,7 +140,7 @@ pub async fn read_artifact(
         .map_err(|err| match err {
             daimyo_archive::ArchiveError::Store(object_store::Error::NotFound { .. }) => {
                 Problem::new(ProblemKind::NotFound)
-                    .with_detail(format!("artifact {name:?} of run {run} does not exist"))
+                    .with_detail(format!("artifact {name:?} of task {task} does not exist"))
             }
             other => unavailable(other),
         })
@@ -165,22 +168,22 @@ async fn org_bucket(
         })
 }
 
-/// Authorizes an artifact write: the run itself, or `run::read` on the run.
+/// Authorizes an artifact write: the task itself, or `task::read` on the task.
 async fn authorize_artifact_write(
     deps: &EngineDeps,
     principal: &Principal,
-    row: &daimyo_store::runs::RunRow,
+    row: &daimyo_store::tasks::TaskRow,
     name: &str,
-) -> Result<crate::RunView, Problem> {
-    let view = crate::RunView::from_row(row).map_err(|err| {
+) -> Result<crate::TaskView, Problem> {
+    let view = crate::TaskView::from_row(row).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
-            .with_detail(format!("stored run could not be read: {err}"))
+            .with_detail(format!("stored task could not be read: {err}"))
     })?;
-    // The run itself always writes its own artifacts (§7.4 rule 2).
-    if principal.run_id().is_some_and(|id| id == &view.id) {
+    // The task itself always writes its own artifacts (§7.4 rule 2).
+    if principal.task_id().is_some_and(|id| id == &view.id) {
         return Ok(view);
     }
-    // Users with `run::read`/owner rule per §7.4 write through the same check
+    // Users with `task::read`/owner rule per §7.4 write through the same check
     // the reads use; Cedar decides.
     let authorizer = deps.authz.authorizer(principal.org()).await?;
     let decision = authorizer.authorize(&AuthzRequest {
@@ -189,23 +192,23 @@ async fn authorize_artifact_write(
         resource: Resource::Artifact {
             org: view.org.clone(),
             id: name.to_owned(),
-            run: view.id.clone(),
+            task: view.id.clone(),
         },
         context: daimyo_authz::AuthzContext::default(),
     });
     if decision.allowed {
         return Ok(view);
     }
-    // Fall back to `run::read`: owners read their runs, so they may attach
+    // Fall back to `task::read`: owners read their tasks, so they may attach
     // artifacts to them.
     let decision = authorizer.authorize(&AuthzRequest {
         principal: principal.clone(),
-        action: Action::RunRead,
-        resource: Resource::Run {
+        action: Action::TaskRead,
+        resource: Resource::Task {
             org: view.org.clone(),
             project: view.project.clone(),
             agent: view.agent.clone(),
-            run: view.id.clone(),
+            task: view.id.clone(),
             owner: row.principal.clone(),
         },
         context: daimyo_authz::AuthzContext::default(),
@@ -223,14 +226,14 @@ async fn authorize_artifact_write(
 async fn authorize_artifact_read(
     deps: &EngineDeps,
     principal: &Principal,
-    row: &daimyo_store::runs::RunRow,
+    row: &daimyo_store::tasks::TaskRow,
     name: &str,
-) -> Result<crate::RunView, Problem> {
-    let view = crate::RunView::from_row(row).map_err(|err| {
+) -> Result<crate::TaskView, Problem> {
+    let view = crate::TaskView::from_row(row).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
-            .with_detail(format!("stored run could not be read: {err}"))
+            .with_detail(format!("stored task could not be read: {err}"))
     })?;
-    if principal.run_id().is_some_and(|id| id == &view.id) {
+    if principal.task_id().is_some_and(|id| id == &view.id) {
         return Ok(view);
     }
     let authorizer = deps.authz.authorizer(principal.org()).await?;
@@ -240,7 +243,7 @@ async fn authorize_artifact_read(
         resource: Resource::Artifact {
             org: view.org.clone(),
             id: name.to_owned(),
-            run: view.id.clone(),
+            task: view.id.clone(),
         },
         context: daimyo_authz::AuthzContext::default(),
     });

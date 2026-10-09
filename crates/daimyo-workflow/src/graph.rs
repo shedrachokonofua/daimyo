@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 /// Why a step attempt failed, as stored on the step row.
 pub const TIMEOUT_ERROR: &str = "timeout";
-/// A human task expired before anyone resolved it (§11.4).
+/// An approval expired before anyone resolved it (§11.4).
 pub const EXPIRED_ERROR: &str = "expired";
 /// The workflow run was cancelled while the step was running.
 pub const CANCELED_ERROR: &str = "canceled";
@@ -729,7 +729,7 @@ pub fn eval_string(source: &str, scope: &Scope, role: &str) -> Result<String, St
 pub fn step_type_name(kind: &StepKind) -> &'static str {
     match kind {
         StepKind::Agent(_) => "agent",
-        StepKind::HumanTask(_) => "humanTask",
+        StepKind::Approval(_) => "approval",
         StepKind::WaitEvent(_) => "waitEvent",
         StepKind::Timer(_) => "timer",
         StepKind::Parallel(_) => "parallel",

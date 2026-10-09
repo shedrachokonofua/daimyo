@@ -1030,7 +1030,7 @@ pub async fn apply_workflow(
     let org = org_from_namespace(&namespace)?;
     let name = workflow.name_any();
     let generation = workflow.metadata.generation.unwrap_or(1);
-    // Human-task forms may reference ConfigMaps (P3); the stored row carries
+    // Approval forms may reference ConfigMaps (P3); the stored row carries
     // the resolved schemas because the workflow engine has no kube access.
     let schemas = KubeConfigMapSchemas::new(client.clone(), &namespace);
     let (stored, mut failures) =

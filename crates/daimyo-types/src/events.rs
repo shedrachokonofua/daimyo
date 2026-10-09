@@ -6,20 +6,20 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{AgentName, OrgName, ProjectName, RunId, SessionId};
+use crate::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
 
-/// CloudEvent type: a run changed state (§12.1).
-pub const RUN_STATE_V1: &str = "daimyo.run.state.v1";
+/// CloudEvent type: a task changed state (§12.1).
+pub const TASK_STATE_V1: &str = "daimyo.task.state.v1";
 /// CloudEvent type: an agent emitted a progress event (§12.1).
-pub const RUN_EVENT_V1: &str = "daimyo.run.event.v1";
+pub const TASK_EVENT_V1: &str = "daimyo.task.event.v1";
 /// CloudEvent type: an artifact was stored (§12.1).
-pub const RUN_ARTIFACT_V1: &str = "daimyo.run.artifact.v1";
+pub const TASK_ARTIFACT_V1: &str = "daimyo.task.artifact.v1";
 /// CloudEvent type: a workflow run changed state (§12.1).
 pub const WORKFLOW_RUN_V1: &str = "daimyo.workflow.run.v1";
 /// CloudEvent type: a workflow step changed state (§12.1).
 pub const WORKFLOW_STEP_V1: &str = "daimyo.workflow.step.v1";
-/// CloudEvent type: a human task was created, resolved or expired (§12.1).
-pub const HUMANTASK_V1: &str = "daimyo.humantask.v1";
+/// CloudEvent type: an approval was created, resolved or expired (§12.1).
+pub const APPROVAL_V1: &str = "daimyo.approval.v1";
 /// CloudEvent type: a session changed state (§11a, X2).
 pub const SESSION_V1: &str = "daimyo.session.v1";
 /// CloudEvent type: a sandbox changed state (§12.1).
@@ -32,21 +32,21 @@ pub const AUDIT_V1: &str = "daimyo.audit.v1";
 /// The `datacontenttype` every Daimyo event carries.
 pub const DATACONTENTTYPE_JSON: &str = "application/json";
 
-/// Which per-run subject an event is published on (§12.2).
+/// Which per-task subject an event is published on (§12.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RunSubjectKind {
-    /// `…<run>.state` — run state changes.
+pub enum TaskSubjectKind {
+    /// `…<task>.state` — task state changes.
     State,
-    /// `…<run>.event` — agent progress events.
+    /// `…<task>.event` — agent progress events.
     Event,
 }
 
-impl RunSubjectKind {
+impl TaskSubjectKind {
     /// The trailing subject segment for this kind.
     pub fn suffix(self) -> &'static str {
         match self {
-            RunSubjectKind::State => "state",
-            RunSubjectKind::Event => "event",
+            TaskSubjectKind::State => "state",
+            TaskSubjectKind::Event => "event",
         }
     }
 }
@@ -56,16 +56,16 @@ pub fn source(org: &OrgName, project: &ProjectName) -> String {
     format!("/orgs/{org}/projects/{project}")
 }
 
-/// The subject for a run state or event (§12.2).
-pub fn run_subject(
+/// The subject for a task state or event (§12.2).
+pub fn task_subject(
     org: &OrgName,
     project: &ProjectName,
     agent: &AgentName,
-    run: &RunId,
-    kind: RunSubjectKind,
+    task: &TaskId,
+    kind: TaskSubjectKind,
 ) -> String {
     format!(
-        "daimyo.{org}.runs.{project}.{agent}.{run}.{}",
+        "daimyo.{org}.tasks.{project}.{agent}.{task}.{}",
         kind.suffix()
     )
 }
@@ -85,7 +85,7 @@ pub fn sandbox_subject(org: &OrgName, sandbox: &str) -> String {
 
 /// The subject a session's `SESSION_V1` events are published on (§11a, M6).
 ///
-/// A session's turns each keep their own run subjects; the session subject
+/// A session's turns each keep their own task subjects; the session subject
 /// carries the session's own state changes, so one subscription follows a
 /// session across all its turns.
 pub fn session_subject(
@@ -107,7 +107,7 @@ pub struct CloudEvent {
     /// One of the `*_V1` constants (§12.1).
     #[serde(rename = "type")]
     pub r#type: String,
-    /// The resource path, e.g. `agents/marrow/runs/01J…` (§12.1).
+    /// The resource path, e.g. `agents/marrow/tasks/01J…` (§12.1).
     pub subject: String,
     /// When the event was produced.
     pub time: DateTime<Utc>,
@@ -152,37 +152,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn ids() -> (OrgName, ProjectName, AgentName, RunId) {
+    fn ids() -> (OrgName, ProjectName, AgentName, TaskId) {
         (
             OrgName::new("seven30").unwrap(),
             ProjectName::new("marrow").unwrap(),
             AgentName::new("marrow").unwrap(),
-            RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
         )
     }
 
     #[test]
     fn subject_builders_match_the_spec() {
-        let (org, project, agent, run) = ids();
+        let (org, project, agent, task) = ids();
         assert_eq!(source(&org, &project), "/orgs/seven30/projects/marrow");
         assert_eq!(
-            run_subject(&org, &project, &agent, &run, RunSubjectKind::State),
-            "daimyo.seven30.runs.marrow.marrow.01J9Z8GYB2M3N4P5Q6R7S8T9V0.state"
+            task_subject(&org, &project, &agent, &task, TaskSubjectKind::State),
+            "daimyo.seven30.tasks.marrow.marrow.01J9Z8GYB2M3N4P5Q6R7S8T9V0.state"
         );
         assert_eq!(
-            run_subject(&org, &project, &agent, &run, RunSubjectKind::Event),
-            "daimyo.seven30.runs.marrow.marrow.01J9Z8GYB2M3N4P5Q6R7S8T9V0.event"
+            task_subject(&org, &project, &agent, &task, TaskSubjectKind::Event),
+            "daimyo.seven30.tasks.marrow.marrow.01J9Z8GYB2M3N4P5Q6R7S8T9V0.event"
         );
     }
 
     #[test]
     fn event_type_constants_are_the_spec_ones() {
-        assert_eq!(RUN_STATE_V1, "daimyo.run.state.v1");
-        assert_eq!(RUN_EVENT_V1, "daimyo.run.event.v1");
-        assert_eq!(RUN_ARTIFACT_V1, "daimyo.run.artifact.v1");
+        assert_eq!(TASK_STATE_V1, "daimyo.task.state.v1");
+        assert_eq!(TASK_EVENT_V1, "daimyo.task.event.v1");
+        assert_eq!(TASK_ARTIFACT_V1, "daimyo.task.artifact.v1");
         assert_eq!(WORKFLOW_RUN_V1, "daimyo.workflow.run.v1");
         assert_eq!(WORKFLOW_STEP_V1, "daimyo.workflow.step.v1");
-        assert_eq!(HUMANTASK_V1, "daimyo.humantask.v1");
+        assert_eq!(APPROVAL_V1, "daimyo.approval.v1");
         assert_eq!(SANDBOX_V1, "daimyo.sandbox.v1");
         assert_eq!(SESSION_V1, "daimyo.session.v1");
         assert_eq!(AUDIT_V1, "daimyo.audit.v1");
@@ -202,13 +202,13 @@ mod tests {
     fn event_serializes_as_a_cloudevent() {
         let event = CloudEvent::new(
             "/orgs/seven30/projects/marrow",
-            "agents/marrow/runs/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
-            RUN_STATE_V1,
+            "agents/marrow/tasks/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            TASK_STATE_V1,
             7,
             json!({"state": "running"}),
         );
         let json = serde_json::to_value(&event).unwrap();
-        assert_eq!(json["type"], "daimyo.run.state.v1");
+        assert_eq!(json["type"], "daimyo.task.state.v1");
         assert_eq!(json["datacontenttype"], "application/json");
         assert_eq!(json["sequence"], 7);
         assert_eq!(json["data"]["state"], "running");

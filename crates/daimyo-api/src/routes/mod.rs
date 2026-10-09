@@ -2,6 +2,7 @@
 
 pub mod a2a_facade;
 pub mod agents;
+pub mod approvals;
 pub mod artifacts;
 pub mod attestations;
 pub mod datasets;
@@ -9,7 +10,6 @@ pub mod mcp;
 pub mod meta;
 pub mod metrics;
 pub mod openapi;
-pub mod runs;
 pub mod sandboxes;
 pub mod sessions;
 pub mod tasks;
@@ -35,22 +35,25 @@ pub fn router(state: ApiState) -> Router {
     // `State<Arc<ApiState>>` extractor matches the router's state type.
     let api = Router::new()
         .route(
-            "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs",
-            post(runs::create_run),
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
+            post(tasks::create_task),
         )
-        .route("/v1/runs", get(runs::list_runs))
-        // The cancel route is `POST /v1/runs/{id}:cancel`. A path parameter
+        .route("/v1/tasks", get(tasks::list_tasks))
+        // The cancel route is `POST /v1/tasks/{id}:cancel`. A path parameter
         // spans a whole segment, so the `:cancel` suffix arrives inside `id`
         // and the handler strips it.
-        .route("/v1/runs/{id}", get(runs::get_run).post(runs::cancel_run))
-        .route("/v1/runs/{id}/events", get(runs::run_events))
+        .route(
+            "/v1/tasks/{id}",
+            get(tasks::get_task).post(tasks::cancel_task),
+        )
+        .route("/v1/tasks/{id}/events", get(tasks::task_events))
         .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
             post(sessions::create_session),
         )
         .route("/v1/sessions", get(sessions::list_sessions))
         // `:close` and `:upgrade` arrive inside the `{id}` segment; the
-        // handlers strip them (same as `/v1/runs/{id}:cancel`).
+        // handlers strip them (same as `/v1/tasks/{id}:cancel`).
         .route(
             "/v1/sessions/{id}",
             get(sessions::get_session).post(sessions::session_action),
@@ -58,11 +61,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
         .route("/v1/sessions/{id}/events", get(sessions::session_events))
         .route(
-            "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
+            "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/tasks",
             post(workflows::start_workflow_run),
         )
         // The `:cancel` and `:resolve` suffixes arrive inside the `{id}`
-        // segment; the handlers strip them (same as `/v1/runs/{id}:cancel`).
+        // segment; the handlers strip them (same as `/v1/tasks/{id}:cancel`).
         .route(
             "/v1/workflow-runs/{id}",
             get(workflows::get_workflow_run).post(workflows::cancel_workflow_run),
@@ -71,10 +74,10 @@ pub fn router(state: ApiState) -> Router {
             "/v1/workflow-runs/{id}/events",
             get(workflows::workflow_run_events),
         )
-        .route("/v1/human-tasks", get(tasks::list_human_tasks))
-        .route("/v1/human-tasks/{id}", post(tasks::resolve_human_task))
+        .route("/v1/approvals", get(approvals::list_approvals))
+        .route("/v1/approvals/{id}", post(approvals::resolve_approval))
         .route(
-            "/v1/runs/{id}/artifacts/{name}",
+            "/v1/tasks/{id}/artifacts/{name}",
             get(artifacts::get_artifact).put(artifacts::put_artifact),
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))

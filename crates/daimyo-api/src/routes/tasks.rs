@@ -1,51 +1,132 @@
-//! Human task routes: list and resolve (§11.4, §14.1).
+//! Task routes: create, list, read, stream and cancel (§14.1).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use daimyo_engine::{CreateTask, ListTasks, TaskView};
+use daimyo_events::task_event_stream;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::task::TriggerKind;
+use serde_json::json;
 
-use crate::dto::{HumanTaskDoc, ListHumanTasksQuery, Page, ResolveTaskRequest};
-use crate::state::ApiState;
+use crate::dto::{CreateTaskRequest, ListTasksQuery, Page, TaskView as TaskDoc};
+use crate::state::{ApiState, not_found};
 
-/// `GET /v1/human-tasks?assignee=me&state=open`.
+/// Path parameters of the task-creation route.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPath {
+    /// Organization the task belongs to.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    #[param(value_type = String)]
+    pub project: ProjectName,
+    /// Agent to run.
+    #[param(value_type = String)]
+    pub agent: AgentName,
+    /// Operation to execute.
+    #[param(value_type = String)]
+    #[serde(rename = "op")]
+    pub operation: OperationName,
+}
+
+/// `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks`.
 ///
-/// The org comes from the `org` query parameter (bearer auth needs it);
-/// `assignee=me` (or absent) lists the caller's own tasks. Only `open` tasks
-/// are listed.
+/// Requires an `Idempotency-Key` header; a repeated key returns the task the
+/// first call created (§8.2).
 #[utoipa::path(
-    get,
-    path = "/v1/human-tasks",
-    tag = "human-tasks",
-    params(ListHumanTasksQuery),
+    post,
+    path = "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
+    tag = "tasks",
+    params(TaskPath),
+    request_body = CreateTaskRequest,
     responses(
-        (status = 200, description = "A page of open human tasks.", body = Page<HumanTaskDoc>),
+        (status = 200, description = "The task, new or already created.", body = TaskDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
-        (status = 422, description = "Invalid state filter.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The revision is not ready.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
-pub async fn list_human_tasks(
+pub async fn create_task(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    Query(query): Query<ListHumanTasksQuery>,
+    Path(path): Path<TaskPath>,
+    headers: HeaderMap,
+    Json(body): Json<CreateTaskRequest>,
 ) -> Response {
-    if let Some(state) = &query.state
-        && state != "open"
-    {
-        return crate::problem_response(super::workflows::state_not_open(state));
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("the Idempotency-Key header is required")
+                .with_extra(
+                    "errors",
+                    json!([{ "header": "Idempotency-Key", "message": "is required" }]),
+                ),
+        );
+    };
+    let Some(deadline) = parse_deadline(body.deadline.as_deref()) else {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("deadline must be a duration such as 45m, 2h or 30s")
+                .with_extra(
+                    "errors",
+                    json!([{ "field": "deadline", "message": "expected a duration such as 45m" }]),
+                ),
+        );
+    };
+
+    let request = CreateTask {
+        org: path.org,
+        project: path.project,
+        agent: path.agent,
+        operation: path.operation,
+        input: body.input,
+        endpoint: body.endpoint,
+        idempotency_key: key,
+        trigger: daimyo_types::task::TriggerInfo::new(TriggerKind::Api, principal.sub()),
+        deadline,
+        request_id: Some(crate::request_id(&headers)),
+    };
+    match state.admission().create_task(&principal, &request).await {
+        Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),
+        Err(problem) => crate::problem_response(problem),
     }
-    // `limit` is validated by the service; an absent assignee lists the
-    // caller's own tasks.
-    let request = daimyo_workflow::HumanTaskQuery {
+}
+
+/// `GET /v1/tasks`.
+#[utoipa::path(
+    get,
+    path = "/v1/tasks",
+    tag = "tasks",
+    params(ListTasksQuery),
+    responses(
+        (status = 200, description = "A page of tasks.", body = Page<TaskDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_tasks(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Query(query): Query<ListTasksQuery>,
+) -> Response {
+    let request = ListTasks {
         org: query.org,
-        assignee: query.assignee,
-        limit: query.limit.unwrap_or(50),
+        project: query.project,
+        agent: query.agent,
+        state: query.state,
+        limit: query.limit.unwrap_or(50).clamp(1, 200),
         cursor: query.cursor,
     };
-    match state.tasks.list(&principal, request).await {
+    match state.admission().list(&principal, &request).await {
         Ok(page) => Json(Page {
             items: page.items.iter().map(task_doc).collect(),
             next_cursor: page.next_cursor,
@@ -55,71 +136,208 @@ pub async fn list_human_tasks(
     }
 }
 
-/// `POST /v1/human-tasks/{id}:resolve`.
-///
-/// The `:resolve` suffix is part of the `{id}` path segment, so it is stripped
-/// here before the task is resolved.
+/// `GET /v1/tasks/{id}`.
 #[utoipa::path(
-    post,
-    path = "/v1/human-tasks/{id}:resolve",
-    tag = "human-tasks",
-    params(("id" = String, Path, description = "Human task id")),
-    request_body = ResolveTaskRequest,
+    get,
+    path = "/v1/tasks/{id}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
     responses(
-        (status = 200, description = "The resolved human task.", body = HumanTaskDoc),
+        (status = 200, description = "The task.", body = TaskDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
-        (status = 404, description = "No such human task.", body = crate::dto::ProblemDoc),
-        (status = 409, description = "The task is no longer open.", body = crate::dto::ProblemDoc),
-        (status = 422, description = "Invalid decision or values.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
-pub async fn resolve_human_task(
+pub async fn get_task(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    Path(id): Path<String>,
-    Json(body): Json<ResolveTaskRequest>,
+    Path(task): Path<TaskId>,
 ) -> Response {
-    let Some(id) = resolve_target(&id) else {
-        return crate::problem_response(crate::state::not_found("human task", id));
-    };
-    let resolution = daimyo_workflow::Resolution {
-        decision: body.decision,
-        values: body.values,
-    };
-    match state.tasks.resolve(&principal, &id, resolution).await {
+    match state.admission().get(&principal, &task).await {
         Ok(view) => Json(task_doc(&view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }
 
-/// The human task a `:resolve` request addresses, or `None` when the segment
-/// is not an id followed by `:resolve`.
-fn resolve_target(segment: &str) -> Option<String> {
-    segment
-        .strip_suffix(":resolve")
-        .filter(|id| !id.is_empty())
+/// `POST /v1/tasks/{id}:cancel`.
+///
+/// The `:cancel` suffix is part of the `{id}` path segment, so it is stripped
+/// here before the task is resolved.
+#[utoipa::path(
+    post,
+    path = "/v1/tasks/{id}:cancel",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 200, description = "The task after the cancel was recorded.", body = TaskDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The task is already terminal.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn cancel_task(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(task) = cancel_target(&task) else {
+        return crate::problem_response(not_found("task", task));
+    };
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .cancel(&principal, &task, Some(request_id.as_str()))
+        .await
+    {
+        Ok(view) => Json(task_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/tasks/{id}/events` — the task's CloudEvents as SSE (§12.5).
+///
+/// `Last-Event-ID` (or the `after` query parameter) resumes the replay; the
+/// SSE `id` is the per-task sequence and `event` the CloudEvent type.
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/events",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id"), AfterQuery),
+    responses(
+        (status = 200, description = "The task's events as server-sent events.", body = String, content_type = "text/event-stream"),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn task_events(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<TaskId>,
+    headers: HeaderMap,
+    Query(query): Query<AfterQuery>,
+) -> Response {
+    let after = query.after.or_else(|| last_event_id(&headers)).or(Some(0));
+    let after = after.map(|value| value.saturating_sub(0));
+
+    // Reads are authorized through the engine, which checks the task's own org.
+    if let Err(problem) = state.admission().get(&principal, &task).await {
+        return crate::problem_response(problem);
+    }
+    let org = match state.task_org(task.as_str()).await {
+        Ok(org) => org,
+        Err(problem) => return crate::problem_response(problem),
+    };
+
+    let stream = task_event_stream(
+        state.store().share(),
+        state.nats.clone(),
+        org,
+        task,
+        after.filter(|value| *value > 0),
+    );
+    use futures::StreamExt;
+    let frames = stream.map(|item| {
+        Ok::<_, std::convert::Infallible>(match item {
+            Ok(event) => sse_frame(&event),
+            Err(err) => {
+                tracing::warn!(error = %err, "task event stream failed");
+                sse_comment("stream error")
+            }
+        })
+    });
+    let body = axum::body::Body::from_stream(frames);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(body)
+        .expect("static response builds")
+}
+
+/// Query parameters of the events route.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+pub struct AfterQuery {
+    /// Resume after this sequence; `Last-Event-ID` takes precedence.
+    #[serde(default)]
+    #[param(value_type = Option<i64>)]
+    pub after: Option<i64>,
+}
+
+/// The task a `:cancel` request addresses, or `None` when the segment is not a
+/// task id followed by `:cancel`.
+fn cancel_target(segment: &str) -> Option<TaskId> {
+    let id = segment.strip_suffix(":cancel")?;
+    TaskId::new(id).ok()
+}
+
+/// The required idempotency key, or `None` when the header is absent or empty.
+fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .map(str::to_owned)
 }
 
-/// A human task view, re-shaped as the API's document.
-fn task_doc(view: &daimyo_workflow::HumanTaskView) -> HumanTaskDoc {
-    HumanTaskDoc {
-        id: view.id.clone(),
-        org: view.org.to_string(),
-        project: view.project.to_string(),
-        workflow_run_id: view.workflow_run_id.clone(),
-        step_path: view.step_path.clone(),
-        title: view.title.clone(),
-        description: view.description.clone(),
-        assignees: view.assignees.clone(),
-        decisions: view.decisions.clone(),
-        state: view.state.clone(),
-        decision: view.decision.clone(),
-        values: view.values.clone(),
-        resolved_by: view.resolved_by.clone(),
-        expires_at: view.expires_at,
-        created_at: view.created_at,
+/// The `Last-Event-ID` header as a sequence number.
+fn last_event_id(headers: &HeaderMap) -> Option<i64> {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Parses an optional Kubernetes-style duration.
+fn parse_deadline(value: Option<&str>) -> Option<Option<Duration>> {
+    match value {
+        None => Some(None),
+        Some(value) => daimyo_types::crd::Duration::parse(value)
+            .ok()
+            .map(|duration| Some(Duration::from_secs(duration.as_secs()))),
     }
+}
+
+/// The engine's view, re-shaped as the API's document.
+fn task_doc(view: &TaskView) -> TaskDoc {
+    TaskDoc {
+        id: view.id.clone(),
+        org: view.org.clone(),
+        project: view.project.clone(),
+        agent: view.agent.clone(),
+        operation: view.operation.clone(),
+        revision: view.revision.clone(),
+        state: view.state,
+        failure_reason: view.failure_reason,
+        result: view.result.clone(),
+        blocked: view.blocked.clone(),
+        created_at: view.created_at,
+        updated_at: view.updated_at,
+        ended_at: view.ended_at,
+        deadline: view.deadline,
+    }
+}
+
+/// One SSE frame: `id` is the sequence, `event` the CloudEvent type.
+fn sse_frame(event: &daimyo_types::events::CloudEvent) -> String {
+    let mut frame = format!("id: {}\n", event.sequence);
+    frame.push_str(&format!("event: {}\n", event.r#type));
+    frame.push_str(&format!(
+        "data: {}\n\n",
+        serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned())
+    ));
+    frame
+}
+
+/// An SSE comment, used as a keep-alive and for stream-level notices.
+fn sse_comment(text: &str) -> String {
+    format!(": {text}\n\n")
 }

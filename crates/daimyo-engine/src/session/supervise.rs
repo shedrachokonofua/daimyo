@@ -2,9 +2,9 @@
 //!
 //! The supervisor holds the session's lease and is the only thing that moves
 //! it. It launches one pod whose deadline is the session's `expires_at` and
-//! whose run id is the session id, then drains the session's `pending` turns
-//! in order: each turn is a run the supervisor admits and streams itself,
-//! never the run engine. After the last turn it starts the idle timer; when
+//! whose task id is the session id, then drains the session's `pending` turns
+//! in order: each turn is a task the supervisor admits and streams itself,
+//! never the task engine. After the last turn it starts the idle timer; when
 //! that fires it snapshots `/workspace`, finishes the pod, revokes the grants
 //! and leaves the session `cold`.
 
@@ -16,18 +16,18 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_broker::Broker;
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::Handle;
-use daimyo_store::{revisions, runs, sessions};
+use daimyo_store::{revisions, sessions, tasks};
 use daimyo_types::contract::{
-    RunContext, RunMessage, SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole,
+    SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
     env, ports,
 };
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::ids::{
-    AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId, SessionId,
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
 
-use daimyo_types::run::{FailureReason, RunState};
 use daimyo_types::session::SessionState;
+use daimyo_types::task::{FailureReason, TaskState};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -35,10 +35,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::deps::EngineDeps;
-use crate::events::RunEvents;
-use crate::machine::{RunInput, next_state};
+use crate::events::TaskEvents;
+use crate::machine::{TaskInput, next_state};
 use crate::session::{GRANT_RENEW_LEAD, GRANT_WINDOW, HISTORY_CAP_BYTES, PRESIGN_TTL};
-use daimyo_store::runs::RunPatch;
+use daimyo_store::tasks::TaskPatch;
 
 /// How many sessions one claim round takes.
 const CLAIM_BATCH: i64 = 8;
@@ -235,25 +235,25 @@ impl Guard {
     async fn drive_turn(
         &mut self,
         url: &url::Url,
-        mut turn: runs::RunRow,
+        mut turn: tasks::TaskRow,
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
-        let run = turn.run_id().map_err(|e| e.to_string())?;
+        let task = turn.task_id().map_err(|e| e.to_string())?;
         let events = turn_events(&turn)?;
         self.transition_turn(
-            &run,
+            &task,
             &mut turn,
             &events,
-            RunInput::Admit,
-            RunPatch::default(),
+            TaskInput::Admit,
+            TaskPatch::default(),
         )
         .await?;
         self.transition_turn(
-            &run,
+            &task,
             &mut turn,
             &events,
-            RunInput::Launched,
-            RunPatch::default(),
+            TaskInput::Launched,
+            TaskPatch::default(),
         )
         .await?;
 
@@ -264,7 +264,7 @@ impl Guard {
             .message_stream(&message)
             .await
             .map_err(|err| err.to_string())?;
-        self.consume(&client, stream, &run, &mut turn, &events, shutdown)
+        self.consume(&client, stream, &task, &mut turn, &events, shutdown)
             .await?;
         let mut tx = self
             .deps
@@ -284,9 +284,9 @@ impl Guard {
         &mut self,
         client: &A2aClient,
         mut stream: A2aStream,
-        run: &RunId,
-        turn: &mut runs::RunRow,
-        events: &RunEvents,
+        task: &TaskId,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
@@ -295,31 +295,31 @@ impl Guard {
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = cancel_poll.tick() => {
-                    if self.turn_canceled(run).await? {
-                        self.cancel_turn(client, run, turn, events, false).await?;
+                    if self.turn_canceled(task).await? {
+                        self.cancel_turn(client, task, turn, events, false).await?;
                         return Ok(());
                     }
                     if Utc::now() >= turn.deadline {
-                        self.cancel_turn(client, run, turn, events, true).await?;
+                        self.cancel_turn(client, task, turn, events, true).await?;
                         return Ok(());
                     }
                 }
                 item = stream.next() => {
                     let Some(item) = item else { return Ok(()) };
                     match item.map_err(|err| err.to_string())? {
-                        StreamItem::Started { task_id } => {
-                            self.note_task(run, &task_id).await?;
-                            self.transition_turn(run, turn, events, RunInput::Streamed, RunPatch::default()).await?;
-                            turn.state = RunState::Running;
+                        StreamItem::Started { task_id: a2a_task_id } => {
+                            self.note_a2a_task(task, &a2a_task_id).await?;
+                            self.transition_turn(task, turn, events, TaskInput::Streamed, TaskPatch::default()).await?;
+                            turn.state = TaskState::Running;
                         }
                         StreamItem::Event(event) => {
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {
                                 self.note_checkpoint(label, state).await?;
                             }
-                            self.relay(run, events, &serde_json::to_value(&event).unwrap_or(Value::Null)).await?;
+                            self.relay(task, events, &serde_json::to_value(&event).unwrap_or(Value::Null)).await?;
                         }
                         StreamItem::Terminal(terminal) => {
-                            self.finish_turn(run, turn, events, terminal).await?;
+                            self.finish_turn(task, turn, events, terminal).await?;
                             return Ok(());
                         }
                     }
@@ -331,75 +331,75 @@ impl Guard {
     /// Moves the turn to its terminal state and settles it.
     async fn finish_turn(
         &self,
-        run: &RunId,
-        turn: &mut runs::RunRow,
-        events: &RunEvents,
+        task: &TaskId,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
         terminal: Terminal,
     ) -> Result<(), String> {
         let over_budget = matches!(&terminal, Terminal::Result(_))
             && self.turn_spent().await > self.turn_budget().unwrap_or(f64::INFINITY);
         let (input, patch) = match &terminal {
             _ if over_budget => (
-                RunInput::BudgetExceeded,
-                RunPatch {
+                TaskInput::BudgetExceeded,
+                TaskPatch {
                     ended: true,
-                    ..RunPatch::default()
+                    ..TaskPatch::default()
                 },
             ),
             Terminal::Result(result) => (
-                RunInput::Result {
+                TaskInput::Result {
                     valid: self.result_valid(turn, result),
                 },
-                RunPatch {
+                TaskPatch {
                     result: Some(result.clone()),
                     ended: true,
-                    ..RunPatch::default()
+                    ..TaskPatch::default()
                 },
             ),
             Terminal::Blocked(blocked) => (
-                RunInput::Blocked,
-                RunPatch {
+                TaskInput::Blocked,
+                TaskPatch {
                     blocked: Some(json!({"reason": "awaiting_input", "details": blocked.details})),
                     ended: true,
-                    ..RunPatch::default()
+                    ..TaskPatch::default()
                 },
             ),
             Terminal::Failed { .. } => (
-                RunInput::AgentFailed,
-                RunPatch {
+                TaskInput::AgentFailed,
+                TaskPatch {
                     ended: true,
-                    ..RunPatch::default()
+                    ..TaskPatch::default()
                 },
             ),
             Terminal::Canceled => (
-                RunInput::CancelDone { deadline: false },
-                RunPatch {
+                TaskInput::CancelDone { deadline: false },
+                TaskPatch {
                     ended: true,
-                    ..RunPatch::default()
+                    ..TaskPatch::default()
                 },
             ),
         };
         // A blocked turn is `needs_review` with the awaiting-input reason the
         // spec fixes (§11a.3), whatever reason the agent reported.
         if matches!(terminal, Terminal::Blocked(_)) {
-            self.force_needs_review(run, turn, events, patch).await?;
+            self.force_needs_review(task, turn, events, patch).await?;
         } else {
-            self.transition_turn(run, turn, events, input, patch)
+            self.transition_turn(task, turn, events, input, patch)
                 .await?;
         }
-        crate::completion::settle_terminal(&self.deps, run).await;
+        crate::completion::settle_terminal(&self.deps, task).await;
         Ok(())
     }
 
     /// Writes `needs_review` with `blocked.reason = "awaiting_input"` (§11a.3).
     async fn force_needs_review(
         &self,
-        run: &RunId,
-        turn: &mut runs::RunRow,
-        events: &RunEvents,
-        patch: RunPatch,
+        task: &TaskId,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
+        patch: TaskPatch,
     ) -> Result<(), String> {
-        self.transition_turn(run, turn, events, RunInput::Blocked, patch)
+        self.transition_turn(task, turn, events, TaskInput::Blocked, patch)
             .await
     }
 
@@ -407,45 +407,45 @@ impl Guard {
     async fn cancel_turn(
         &self,
         client: &A2aClient,
-        run: &RunId,
-        turn: &mut runs::RunRow,
-        events: &RunEvents,
+        task: &TaskId,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
         deadline: bool,
     ) -> Result<(), String> {
         if let Some(task) = &turn.a2a_task_id {
             let _ = client.cancel(task).await;
         }
         self.transition_turn(
-            run,
+            task,
             turn,
             events,
-            RunInput::Cancel { deadline },
-            RunPatch::default(),
+            TaskInput::Cancel { deadline },
+            TaskPatch::default(),
         )
         .await?;
         self.transition_turn(
-            run,
+            task,
             turn,
             events,
-            RunInput::CancelDone { deadline },
-            RunPatch {
+            TaskInput::CancelDone { deadline },
+            TaskPatch {
                 ended: true,
-                ..RunPatch::default()
+                ..TaskPatch::default()
             },
         )
         .await?;
-        crate::completion::settle_terminal(&self.deps, run).await;
+        crate::completion::settle_terminal(&self.deps, task).await;
         Ok(())
     }
 
-    /// Applies one edge of the run state machine to a turn.
+    /// Applies one edge of the task state machine to a turn.
     async fn transition_turn(
         &self,
-        run: &RunId,
-        turn: &mut runs::RunRow,
-        events: &RunEvents,
-        input: RunInput,
-        patch: RunPatch,
+        task: &TaskId,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
+        input: TaskInput,
+        patch: TaskPatch,
     ) -> Result<(), String> {
         let (to, reason) = next_state(turn.state, input).map_err(|err| err.to_string())?;
         let mut tx = self
@@ -454,9 +454,9 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        runs::transition(
+        tasks::transition(
             &mut tx,
-            run,
+            task,
             turn.state,
             to,
             reason,
@@ -471,8 +471,8 @@ impl Guard {
         Ok(())
     }
 
-    /// Relays one progress event onto the turn's run.
-    async fn relay(&self, run: &RunId, events: &RunEvents, data: &Value) -> Result<(), String> {
+    /// Relays one progress event onto the turn's task.
+    async fn relay(&self, task: &TaskId, events: &TaskEvents, data: &Value) -> Result<(), String> {
         let mut tx = self
             .deps
             .store
@@ -480,7 +480,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         let event = events.progress(data);
-        daimyo_store::run_events::append_progress(&mut tx, run, event, &events.event_subject())
+        daimyo_store::task_events::append_progress(&mut tx, task, event, &events.event_subject())
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -488,14 +488,14 @@ impl Guard {
     }
 
     /// Records the agent-side task id, so an interrupt can cancel it.
-    async fn note_task(&self, run: &RunId, task_id: &str) -> Result<(), String> {
+    async fn note_a2a_task(&self, task: &TaskId, a2a_task_id: &str) -> Result<(), String> {
         let mut tx = self
             .deps
             .store
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        runs::set_a2a_task_id(&mut tx, run, task_id)
+        tasks::set_a2a_task_id(&mut tx, task, a2a_task_id)
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -519,14 +519,14 @@ impl Guard {
     }
 
     /// Whether the caller asked this turn to stop.
-    async fn turn_canceled(&self, run: &RunId) -> Result<bool, String> {
+    async fn turn_canceled(&self, task: &TaskId) -> Result<bool, String> {
         let mut tx = self
             .deps
             .store
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        let requested = runs::cancel_requested(&mut tx, run)
+        let requested = tasks::cancel_requested(&mut tx, task)
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -535,19 +535,19 @@ impl Guard {
 
     /// The model spend against the session's grants so far (X5).
     ///
-    /// The grants live under the session's own run id, not the turn's: one
+    /// The grants live under the session's own task id, not the turn's: one
     /// set covers the whole hot period.
     async fn turn_spent(&self) -> f64 {
         let Ok(session) = self.session() else {
             return 0.0;
         };
-        let Ok(grants_run) = RunId::new(session.to_string()) else {
+        let Ok(grants_task) = TaskId::new(session.to_string()) else {
             return 0.0;
         };
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return 0.0;
         };
-        let Ok(grants) = daimyo_store::grants::list_unrevoked_for_run(&mut tx, &grants_run).await
+        let Ok(grants) = daimyo_store::grants::list_unrevoked_for_task(&mut tx, &grants_task).await
         else {
             return 0.0;
         };
@@ -571,7 +571,7 @@ impl Guard {
     }
 
     /// Whether the result satisfies the turn operation's output schema.
-    fn result_valid(&self, turn: &runs::RunRow, result: &Value) -> bool {
+    fn result_valid(&self, turn: &tasks::TaskRow, result: &Value) -> bool {
         let Ok(operation) = turn.operation.parse::<OperationName>() else {
             return false;
         };
@@ -587,10 +587,14 @@ impl Guard {
     }
 
     /// The message the agent receives, with the session object (§11a.4).
-    async fn turn_message(&self, turn: &runs::RunRow, resumed: bool) -> Result<RunMessage, String> {
+    async fn turn_message(
+        &self,
+        turn: &tasks::TaskRow,
+        resumed: bool,
+    ) -> Result<TaskMessage, String> {
         let session = self.session()?;
-        let context = RunContext {
-            id: turn.run_id().map_err(|e| e.to_string())?,
+        let context = TaskContext {
+            id: turn.task_id().map_err(|e| e.to_string())?,
             org: self.org()?,
             project: self.project()?,
             agent: self.agent()?,
@@ -598,8 +602,8 @@ impl Guard {
             config_version: self.compiled.config.version,
             deadline: turn.deadline,
             trigger: serde_json::from_value(turn.trigger.clone()).unwrap_or_else(|_| {
-                daimyo_types::run::TriggerInfo::new(
-                    daimyo_types::run::TriggerKind::Api,
+                daimyo_types::task::TriggerInfo::new(
+                    daimyo_types::task::TriggerKind::Api,
                     turn.principal.clone(),
                 )
             }),
@@ -615,18 +619,18 @@ impl Guard {
                 },
             }),
         };
-        Ok(RunMessage {
+        Ok(TaskMessage {
             operation: turn
                 .operation
                 .parse()
                 .map_err(|e: daimyo_types::ids::IdError| e.to_string())?,
             input: turn.input.clone(),
-            run: context,
+            task: context,
         })
     }
 
     /// The turn number, counted from the session's earlier turns.
-    async fn turn_number(&self, turn: &runs::RunRow) -> Result<u32, String> {
+    async fn turn_number(&self, turn: &tasks::TaskRow) -> Result<u32, String> {
         let mut tx = self
             .deps
             .store
@@ -634,7 +638,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM runs WHERE session_id = $1 AND created_at <= $2",
+            "SELECT count(*) FROM tasks WHERE session_id = $1 AND created_at <= $2",
         )
         .bind(self.session()?.as_str())
         .bind(turn.created_at)
@@ -654,7 +658,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         let rows = sqlx::query!(
-            "SELECT input, result, created_at FROM runs WHERE session_id = $1 AND state NOT IN ('pending') \
+            "SELECT input, result, created_at FROM tasks WHERE session_id = $1 AND state NOT IN ('pending') \
              ORDER BY created_at",
             session.as_str(),
         )
@@ -799,11 +803,11 @@ impl Guard {
         {
             warn!(session = %session, error = %err, "finishing the session pod failed");
         }
-        let run = RunId::new(session.to_string()).ok();
-        if let Some(run) = run
+        let task = TaskId::new(session.to_string()).ok();
+        if let Some(task) = task
             && let Ok(mut tx) = self.deps.store.engine_tx().await
         {
-            let _ = self.deps.broker.revoke(&mut tx, &run).await;
+            let _ = self.deps.broker.revoke(&mut tx, &task).await;
             let _ = sessions::set_pod_handle(&mut tx, &session, None).await;
             let _ = sessions::set_grants_expires_at(&mut tx, &session, None).await;
             let _ = tx.commit().await;
@@ -821,33 +825,33 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         let rows = sqlx::query!(
-            "SELECT id FROM runs WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running')",
+            "SELECT id FROM tasks WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running')",
             session.as_str()
         )
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         for row in rows {
-            let Ok(run) = row.id.parse::<RunId>() else {
+            let Ok(task) = row.id.parse::<TaskId>() else {
                 continue;
             };
-            let Ok(Some(turn)) = runs::get(&mut tx, &run).await else {
+            let Ok(Some(turn)) = tasks::get(&mut tx, &task).await else {
                 continue;
             };
             let Ok(events) = turn_events(&turn) else {
                 continue;
             };
-            let _ = runs::transition(
+            let _ = tasks::transition(
                 &mut tx,
-                &run,
+                &task,
                 turn.state,
-                RunState::Lost,
+                TaskState::Lost,
                 Some(FailureReason::Lost),
-                RunPatch {
+                TaskPatch {
                     ended: true,
-                    ..RunPatch::default()
+                    ..TaskPatch::default()
                 },
-                events.state(RunState::Lost, Some(FailureReason::Lost)),
+                events.state(TaskState::Lost, Some(FailureReason::Lost)),
                 &events.state_subject(),
             )
             .await;
@@ -927,7 +931,7 @@ impl Guard {
             .await;
     }
 
-    /// The launch spec: the session id is the pod's run id (X2).
+    /// The launch spec: the session id is the pod's task id (X2).
     fn launch_spec(
         &self,
         grants: GrantsFile,
@@ -935,7 +939,7 @@ impl Guard {
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
         let context = self.grant_context(self.row.expires_at)?;
         Ok(daimyo_launcher::LaunchSpec {
-            run: context,
+            task: context,
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
             env: agent_env(&self.session()?, &grants),
@@ -943,25 +947,25 @@ impl Guard {
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.expires_at,
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
-            namespace: daimyo_types::crd::runs_namespace(&self.org()?),
+            namespace: daimyo_types::crd::tasks_namespace(&self.org()?),
             restore,
             workspace_readonly_in_sidecar: true,
         })
     }
 
-    /// A run context naming the session, which is what the grants are minted for.
-    fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<RunContext, String> {
+    /// A task context naming the session, which is what the grants are minted for.
+    fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<TaskContext, String> {
         let session = self.session()?;
-        Ok(RunContext {
-            id: RunId::new(session.to_string()).map_err(|e| e.to_string())?,
+        Ok(TaskContext {
+            id: TaskId::new(session.to_string()).map_err(|e| e.to_string())?,
             org: self.org()?,
             project: self.project()?,
             agent: self.agent()?,
             revision: self.revision()?,
             config_version: self.compiled.config.version,
             deadline,
-            trigger: daimyo_types::run::TriggerInfo::new(
-                daimyo_types::run::TriggerKind::Api,
+            trigger: daimyo_types::task::TriggerInfo::new(
+                daimyo_types::task::TriggerKind::Api,
                 self.row.owner.clone(),
             ),
             session: None,
@@ -1113,7 +1117,7 @@ fn agent_env(
     grants: &daimyo_types::grants::GrantsFile,
 ) -> std::collections::BTreeMap<String, String> {
     let mut vars = std::collections::BTreeMap::new();
-    vars.insert(env::RUN_ID.to_owned(), session.to_string());
+    vars.insert(env::TASK_ID.to_owned(), session.to_string());
     vars.insert(
         env::MODEL_BASE_URL.to_owned(),
         format!("http://127.0.0.1:{}/v1", ports::MODEL),
@@ -1144,9 +1148,9 @@ fn agent_env(
     vars
 }
 
-/// The events a turn emits, named like a one-shot run's.
-fn turn_events(row: &runs::RunRow) -> Result<RunEvents, String> {
-    Ok(RunEvents::new(
+/// The events a turn emits, named like a one-shot task's.
+fn turn_events(row: &tasks::TaskRow) -> Result<TaskEvents, String> {
+    Ok(TaskEvents::new(
         &row.org_id
             .parse()
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())?,
@@ -1156,7 +1160,7 @@ fn turn_events(row: &runs::RunRow) -> Result<RunEvents, String> {
         &row.agent
             .parse()
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())?,
-        &row.run_id().map_err(|e| e.to_string())?,
+        &row.task_id().map_err(|e| e.to_string())?,
     ))
 }
 

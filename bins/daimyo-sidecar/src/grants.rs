@@ -79,7 +79,7 @@ mod tests {
 
     fn file(token: &str) -> String {
         format!(
-            r#"{{"run":"01ARZ3NDEKTSV4RRFFQ69G5FAV","grants":[{{"kind":"model","name":"primary","upstream":"http://127.0.0.1:9","token":"{token}"}}]}}"#
+            r#"{{"task":"01ARZ3NDEKTSV4RRFFQ69G5FAV","grants":[{{"kind":"model","name":"primary","upstream":"http://127.0.0.1:9","token":"{token}"}}]}}"#
         )
     }
 

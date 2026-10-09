@@ -3,10 +3,10 @@
 //! Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card
 //! generated from its `stable` revision (one A2A skill per operation, with
 //! the operation's schemas in the skill metadata). `message/send` and
-//! `message/stream` create a run: the message data part must carry
+//! `message/stream` create a task: the message data part must carry
 //! `{operation, input}`, the idempotency key is the A2A `messageId`, and the
 //! trigger kind is `a2a`. `tasks/get`, `tasks/cancel` and `tasks/resubscribe`
-//! map to the run; the A2A task id is the run id. Run events re-encode as A2A
+//! map to the task; the A2A task id is the task id. Task events re-encode as A2A
 //! status-updates with the §13.4 vocabulary, and the final status carries
 //! `{result}` / `{blocked}` or a failed state.
 //!
@@ -29,39 +29,39 @@ use daimyo_a2a::{
     AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
     CODE_METHOD_NOT_FOUND, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError,
     JsonRpcRequest, JsonRpcResponse, KIND_MESSAGE, KIND_STATUS_UPDATE, KIND_TASK, Message,
-    MessageSendParams, Part, Role, StreamResult, Task, TaskIdParams, TaskQueryParams, TaskState,
-    TaskStatus, TaskStatusUpdateEvent,
+    MessageSendParams, Part, Role, StreamResult, Task, TaskIdParams, TaskQueryParams,
+    TaskState as A2aTaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use futures::StreamExt;
 /// JSON-RPC code for an internal failure (no protocol constant exists).
 const CODE_INTERNAL_ERROR: i64 = -32603;
 use daimyo_config::CompiledRevision;
-use daimyo_engine::CreateRun;
+use daimyo_engine::CreateTask;
 use daimyo_store::{agents, endpoints, revisions};
 use daimyo_types::contract::AgentEvent;
-use daimyo_types::events::{CloudEvent, RUN_EVENT_V1, RUN_STATE_V1};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId, SessionId};
+use daimyo_types::events::{CloudEvent, TASK_EVENT_V1, TASK_STATE_V1};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Map, Value, json};
 
 use crate::state::ApiState;
 
-/// `message/send`: create a run and block until it is terminal (§14.2).
+/// `message/send`: create a task and block until it is terminal (§14.2).
 const METHOD_MESSAGE_SEND: &str = "message/send";
-/// `message/stream`: create a run and stream its events (§14.2).
+/// `message/stream`: create a task and stream its events (§14.2).
 const METHOD_MESSAGE_STREAM: &str = "message/stream";
-/// `tasks/get`: read the run the task id names.
+/// `tasks/get`: read the task the task id names.
 const METHOD_TASKS_GET: &str = "tasks/get";
-/// `tasks/cancel`: cancel the run the task id names.
+/// `tasks/cancel`: cancel the task the task id names.
 const METHOD_TASKS_CANCEL: &str = "tasks/cancel";
-/// `tasks/resubscribe`: re-stream the run's events from the beginning.
+/// `tasks/resubscribe`: re-stream the task's events from the beginning.
 const METHOD_TASKS_RESUBSCRIBE: &str = "tasks/resubscribe";
 
 /// How long `message/send` waits for the terminal event before giving up.
 const SEND_TIMEOUT: Duration = Duration::from_secs(600);
-/// How often `message/send` re-reads the run while waiting.
+/// How often `message/send` re-reads the task while waiting.
 const SEND_POLL: Duration = Duration::from_millis(200);
 
 /// Path parameters of the A2A routes: the addressed agent.
@@ -346,9 +346,9 @@ fn canonical(value: &Value) -> String {
 
 /// Handles `message/send` and `message/stream`.
 ///
-/// Both create a run from the message's data part `{operation, input}` with
+/// Both create a task from the message's data part `{operation, input}` with
 /// the A2A `messageId` as the idempotency key and trigger kind `a2a`.
-/// `message/send` blocks until the run is terminal and answers the task;
+/// `message/send` blocks until the task is terminal and answers the task;
 /// `message/stream` answers the SSE stream of status updates.
 async fn send_message(
     state: &ApiState,
@@ -373,7 +373,7 @@ async fn send_message(
             );
         }
     };
-    let request = CreateRun {
+    let request = CreateTask {
         org: path.org.clone(),
         project: path.project.clone(),
         agent: path.agent.clone(),
@@ -387,7 +387,7 @@ async fn send_message(
     };
     // Sessions (§14.2): a context id on a session-enabled agent is the
     // session. A context id that is not a session yet creates one; the same
-    // context id queues another turn. The task id stays the turn's run id.
+    // context id queues another turn. The task id stays the turn's task id.
     let context = match session_turn(
         state,
         principal,
@@ -405,14 +405,14 @@ async fn send_message(
     let (view, is_session) = match context {
         Some(turn) => (turn, true),
         None => {
-            let run = match state.admission().create_run(principal, &request).await {
+            let task = match state.admission().create_task(principal, &request).await {
                 Ok(view) => view,
                 Err(problem) => return rpc_error_from_problem(id, &problem),
             };
             (
                 daimyo_engine::session::TurnView {
-                    session: oneshot_session(&run),
-                    run,
+                    session: oneshot_session(&task),
+                    task,
                     turn: 0,
                 },
                 false,
@@ -422,7 +422,7 @@ async fn send_message(
     if is_session {
         // A session turn is owned by the supervisor; answering the accepted
         // turn's task keeps message/send from blocking on its completion.
-        let task = task_for(state, path, &view.run, &view.session.id);
+        let task = task_for(state, path, &view.task, &view.session.id);
         return rpc_result(id, task);
     }
     if stream {
@@ -465,7 +465,7 @@ fn message_payload(
     ))
 }
 
-/// Answers `message/send`: blocks until the run is terminal, then the task.
+/// Answers `message/send`: blocks until the task is terminal, then the task.
 async fn send_task(
     state: &ApiState,
     principal: &Principal,
@@ -475,10 +475,10 @@ async fn send_task(
 ) -> Response {
     let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
     loop {
-        let view = if turn.run.state.is_terminal() {
-            turn.run.clone()
+        let view = if turn.task.state.is_terminal() {
+            turn.task.clone()
         } else {
-            match state.admission().get(principal, &turn.run.id).await {
+            match state.admission().get(principal, &turn.task.id).await {
                 Ok(view) => view,
                 Err(problem) => return rpc_error_from_problem(id, &problem),
             }
@@ -491,7 +491,7 @@ async fn send_task(
             return rpc_error(
                 id,
                 CODE_TASK_NOT_FOUND,
-                &format!("run {} did not finish within 600s", turn.run.id),
+                &format!("task {} did not finish within 600s", turn.task.id),
                 None,
             );
         }
@@ -507,14 +507,14 @@ async fn stream_task(
     id: Value,
     turn: &daimyo_engine::session::TurnView,
 ) -> Response {
-    let view = match state.admission().get(principal, &turn.run.id).await {
+    let view = match state.admission().get(principal, &turn.task.id).await {
         Ok(view) => view,
         Err(problem) => return rpc_error_from_problem(id, &problem),
     };
     let context_id = turn.session.id.to_string();
-    let task_id = view.id.to_string();
+    let a2a_task_id = view.id.to_string();
     let org = view.org.clone();
-    let run_id = view.id.clone();
+    let task_id = view.id.clone();
     let store = state.store().share();
     let nats = state.nats.clone();
     let task = task_for(state, path, &view, &turn.session.id);
@@ -528,24 +528,24 @@ async fn stream_task(
                 return;
             }
         };
-        let rows = daimyo_store::run_events::list_after(&mut tx, &run_id, None, i64::MAX)
+        let rows = daimyo_store::task_events::list_after(&mut tx, &task_id, None, i64::MAX)
             .await
             .unwrap_or_default();
         drop(tx);
         for row in rows {
-            let event = status_update(&task_id, &context_id, &row.event);
+            let event = status_update(&a2a_task_id, &context_id, &row.event);
             yield sse_data(&JsonRpcResponse::success(id.clone(), StreamResult::StatusUpdate(event)));
-            if row.event.r#type == RUN_STATE_V1 && is_terminal_state(&row.event) {
+            if row.event.r#type == TASK_STATE_V1 && is_terminal_state(&row.event) {
                 return;
             }
         }
-        let stream = daimyo_events::run_event_stream(store, nats, org, run_id, None);
+        let stream = daimyo_events::task_event_stream(store, nats, org, task_id, None);
         futures::pin_mut!(stream);
                 while let Some(item) = stream.next().await {
             match item {
                 Ok(event) => {
-                    let terminal = event.r#type == RUN_STATE_V1 && is_terminal_state(&event);
-                    let update = status_update(&task_id, &context_id, &event);
+                    let terminal = event.r#type == TASK_STATE_V1 && is_terminal_state(&event);
+                    let update = status_update(&a2a_task_id, &context_id, &event);
                     yield sse_data(&JsonRpcResponse::success(id.clone(), StreamResult::StatusUpdate(update)));
                     if terminal {
                         return;
@@ -576,8 +576,8 @@ async fn tasks_get(
     id: Value,
     params: TaskQueryParams,
 ) -> Response {
-    let run = match RunId::new(&params.id) {
-        Ok(run) => run,
+    let task = match TaskId::new(&params.id) {
+        Ok(task) => task,
         Err(_) => {
             return rpc_error(
                 id,
@@ -587,19 +587,19 @@ async fn tasks_get(
             );
         }
     };
-    match state.admission().get(principal, &run).await {
+    match state.admission().get(principal, &task).await {
         Ok(view) => match check_agent(path, &view) {
             Some(response) => response,
             None => rpc_result(
                 id,
-                task_for(state, path, &view, &run_session(state, &view).await),
+                task_for(state, path, &view, &task_session(state, &view).await),
             ),
         },
         Err(problem) => rpc_error_from_problem(id, &problem),
     }
 }
 
-/// Answers `tasks/cancel` by cancelling the run.
+/// Answers `tasks/cancel` by cancelling the task.
 async fn tasks_cancel(
     state: &ApiState,
     principal: &Principal,
@@ -607,8 +607,8 @@ async fn tasks_cancel(
     id: Value,
     params: TaskIdParams,
 ) -> Response {
-    let run = match RunId::new(&params.id) {
-        Ok(run) => run,
+    let task = match TaskId::new(&params.id) {
+        Ok(task) => task,
         Err(_) => {
             return rpc_error(
                 id,
@@ -618,7 +618,7 @@ async fn tasks_cancel(
             );
         }
     };
-    let view = match state.admission().get(principal, &run).await {
+    let view = match state.admission().get(principal, &task).await {
         Ok(view) => view,
         Err(problem) => return rpc_error_from_problem(id, &problem),
     };
@@ -633,16 +633,16 @@ async fn tasks_cancel(
             None,
         );
     }
-    match state.admission().cancel(principal, &run, None).await {
+    match state.admission().cancel(principal, &task, None).await {
         Ok(view) => rpc_result(
             id,
-            task_for(state, path, &view, &run_session(state, &view).await),
+            task_for(state, path, &view, &task_session(state, &view).await),
         ),
         Err(problem) => rpc_error_from_problem(id, &problem),
     }
 }
 
-/// Answers `tasks/resubscribe` by re-streaming the run's events from the start.
+/// Answers `tasks/resubscribe` by re-streaming the task's events from the start.
 async fn tasks_resubscribe(
     state: &ApiState,
     principal: &Principal,
@@ -650,8 +650,8 @@ async fn tasks_resubscribe(
     id: Value,
     params: TaskIdParams,
 ) -> Response {
-    let run = match RunId::new(&params.id) {
-        Ok(run) => run,
+    let task = match TaskId::new(&params.id) {
+        Ok(task) => task,
         Err(_) => {
             return rpc_error(
                 id,
@@ -661,27 +661,27 @@ async fn tasks_resubscribe(
             );
         }
     };
-    let view = match state.admission().get(principal, &run).await {
+    let view = match state.admission().get(principal, &task).await {
         Ok(view) => view,
         Err(problem) => return rpc_error_from_problem(id, &problem),
     };
     if let Some(response) = check_agent(path, &view) {
         return response;
     }
-    let session = run_session(state, &view).await;
+    let session = task_session(state, &view).await;
     let turn = daimyo_engine::session::TurnView {
         session: daimyo_engine::session::SessionView {
             id: session,
             ..oneshot_session(&view)
         },
-        run: view,
+        task: view,
         turn: 0,
     };
     stream_task(state, principal, path, id, &turn).await
 }
 
 /// Rejects a task that names a different agent than the route addresses.
-fn check_agent(path: &A2aPath, view: &daimyo_engine::RunView) -> Option<Response> {
+fn check_agent(path: &A2aPath, view: &daimyo_engine::TaskView) -> Option<Response> {
     if view.org != path.org || view.project != path.project || view.agent != path.agent {
         Some(rpc_error(
             Value::Null,
@@ -694,14 +694,14 @@ fn check_agent(path: &A2aPath, view: &daimyo_engine::RunView) -> Option<Response
     }
 }
 
-/// The current task for a run view (§14.2).
+/// The current task for a task view (§14.2).
 ///
-/// `session` is the context id: the session a turn belongs to, or the run id
-/// for a one-shot run.
+/// `session` is the context id: the session a turn belongs to, or the task id
+/// for a one-shot task.
 fn task_for(
     state: &ApiState,
     path: &A2aPath,
-    view: &daimyo_engine::RunView,
+    view: &daimyo_engine::TaskView,
     session: &SessionId,
 ) -> Task {
     let context_id = session.to_string();
@@ -721,13 +721,13 @@ fn task_for(
     }
 }
 
-/// The session a run belongs to, or the run id for a one-shot run (§14.2).
-async fn run_session(state: &ApiState, view: &daimyo_engine::RunView) -> SessionId {
+/// The session a task belongs to, or the task id for a one-shot task (§14.2).
+async fn task_session(state: &ApiState, view: &daimyo_engine::TaskView) -> SessionId {
     let fallback = SessionId::new(view.id.as_str()).unwrap_or_else(|_| SessionId::generate());
     let Ok(mut tx) = state.store().engine_tx().await else {
         return fallback;
     };
-    let Ok(Some(row)) = daimyo_store::runs::get(&mut tx, &view.id).await else {
+    let Ok(Some(row)) = daimyo_store::tasks::get(&mut tx, &view.id).await else {
         return fallback;
     };
     row.session_id
@@ -736,26 +736,26 @@ async fn run_session(state: &ApiState, view: &daimyo_engine::RunView) -> Session
         .unwrap_or(fallback)
 }
 
-/// A session view standing in for a one-shot run, so both paths share one shape.
-fn oneshot_session(run: &daimyo_engine::RunView) -> daimyo_engine::session::SessionView {
+/// A session view standing in for a one-shot task, so both paths share one shape.
+fn oneshot_session(task: &daimyo_engine::TaskView) -> daimyo_engine::session::SessionView {
     daimyo_engine::session::SessionView {
-        id: SessionId::new(run.id.as_str()).unwrap_or_else(|_| SessionId::generate()),
-        org: run.org.clone(),
-        project: run.project.clone(),
-        agent: run.agent.clone(),
-        operation: run.operation.clone(),
-        revision: run.revision.clone(),
+        id: SessionId::new(task.id.as_str()).unwrap_or_else(|_| SessionId::generate()),
+        org: task.org.clone(),
+        project: task.project.clone(),
+        agent: task.agent.clone(),
+        operation: task.operation.clone(),
+        revision: task.revision.clone(),
         owner: String::new(),
         state: daimyo_types::session::SessionState::Hot,
         idle_ttl: 0,
         max_lifetime: 0,
-        expires_at: run.deadline,
+        expires_at: task.deadline,
         workspace_ref: None,
         checkpoint: None,
         next_turn: 0,
-        created_at: run.created_at,
-        updated_at: run.updated_at,
-        ended_at: run.ended_at,
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+        ended_at: task.ended_at,
     }
 }
 
@@ -763,7 +763,7 @@ fn oneshot_session(run: &daimyo_engine::RunView) -> daimyo_engine::session::Sess
 /// the message carries a context id (§14.2).
 ///
 /// Returns the turn when the message became one, or `None` when the agent
-/// does not serve sessions (the caller creates an ordinary run then). A
+/// does not serve sessions (the caller creates an ordinary task then). A
 /// context id that is not a session yet creates the session; the same context
 /// id queues the next turn. The context id must be a session id, because that
 /// is what the task echoes back.
@@ -851,9 +851,12 @@ async fn agent_sessions_enabled(state: &ApiState, path: &A2aPath) -> Result<bool
         .is_some_and(|sessions| sessions.enabled))
 }
 
-/// The task status for a run: live runs are `working`, terminal runs carry
+/// The task status for a task: live tasks are `working`, terminal tasks carry
 /// the final message with `{result}` / `{blocked}` / failure text.
-fn task_status(view: &daimyo_engine::RunView, session: &SessionId) -> (TaskState, Option<Message>) {
+fn task_status(
+    view: &daimyo_engine::TaskView,
+    session: &SessionId,
+) -> (A2aTaskState, Option<Message>) {
     let agent = |data: Map<String, Value>| Message {
         kind: KIND_MESSAGE.to_owned(),
         role: Role::Agent,
@@ -869,15 +872,15 @@ fn task_status(view: &daimyo_engine::RunView, session: &SessionId) -> (TaskState
         reference_task_ids: Vec::new(),
     };
     match view.state {
-        RunState::Succeeded => {
+        TaskState::Succeeded => {
             let mut data = Map::new();
             data.insert(
                 "result".to_owned(),
                 view.result.clone().unwrap_or(Value::Null),
             );
-            (TaskState::Completed, Some(agent(data)))
+            (A2aTaskState::Completed, Some(agent(data)))
         }
-        RunState::NeedsReview => {
+        TaskState::NeedsReview => {
             let mut data = Map::new();
             data.insert(
                 "blocked".to_owned(),
@@ -886,26 +889,26 @@ fn task_status(view: &daimyo_engine::RunView, session: &SessionId) -> (TaskState
                     .map(|blocked| serde_json::to_value(&blocked).unwrap_or(Value::Null))
                     .unwrap_or(Value::Null),
             );
-            (TaskState::Completed, Some(agent(data)))
+            (A2aTaskState::Completed, Some(agent(data)))
         }
-        RunState::Failed | RunState::TimedOut | RunState::Lost | RunState::Rejected => {
+        TaskState::Failed | TaskState::TimedOut | TaskState::Lost | TaskState::Rejected => {
             let mut data = Map::new();
             data.insert(
                 "message".to_owned(),
                 Value::String(
                     view.failure_reason
                         .map(|reason| reason.to_string())
-                        .unwrap_or_else(|| "the run failed".to_owned()),
+                        .unwrap_or_else(|| "the task failed".to_owned()),
                 ),
             );
-            (TaskState::Failed, Some(agent(data)))
+            (A2aTaskState::Failed, Some(agent(data)))
         }
-        RunState::Canceled => (TaskState::Canceled, None),
-        _ => (TaskState::Working, None),
+        TaskState::Canceled => (A2aTaskState::Canceled, None),
+        _ => (A2aTaskState::Working, None),
     }
 }
 
-/// The artifacts a succeeded run produced, from its result payload.
+/// The artifacts a succeeded task produced, from its result payload.
 ///
 /// The contract has no artifact store of its own: an agent that returns
 /// `{"artifacts": [{artifactId, name, parts}]}` in its result has those
@@ -913,7 +916,7 @@ fn task_status(view: &daimyo_engine::RunView, session: &SessionId) -> (TaskState
 fn artifacts_for(
     _state: &ApiState,
     _path: &A2aPath,
-    view: &daimyo_engine::RunView,
+    view: &daimyo_engine::TaskView,
 ) -> Option<Vec<daimyo_a2a::Artifact>> {
     let artifacts = view.result.as_ref()?.get("artifacts")?.as_array()?;
     let mut out = Vec::with_capacity(artifacts.len());
@@ -931,21 +934,21 @@ fn sse_data<T: serde::Serialize>(response: &JsonRpcResponse<T>) -> Result<String
     Ok(format!("data: {json}\n\n"))
 }
 
-/// Re-encodes one run event as an A2A status update (§13.4).
+/// Re-encodes one task event as an A2A status update (§13.4).
 ///
-/// Progress events (`daimyo.run.event.v1`) carry the §13.4 vocabulary in
+/// Progress events (`daimyo.task.event.v1`) carry the §13.4 vocabulary in
 /// `data` already, so they pass through as non-final updates. State events
-/// map run states onto task states; the terminal state event is final and
+/// map task states onto task states; the terminal state event is final and
 /// carries `{result}` / `{blocked}` / the failure message.
 fn status_update(task_id: &str, context_id: &str, event: &CloudEvent) -> TaskStatusUpdateEvent {
-    if event.r#type == RUN_EVENT_V1 {
+    if event.r#type == TASK_EVENT_V1 {
         let message = event_data_message(task_id, context_id, &event.data, false);
         return TaskStatusUpdateEvent {
             kind: KIND_STATUS_UPDATE.to_owned(),
             task_id: task_id.to_owned(),
             context_id: context_id.to_owned(),
             status: TaskStatus {
-                state: TaskState::Working,
+                state: A2aTaskState::Working,
                 message,
                 timestamp: Some(event.time.to_rfc3339()),
             },
@@ -953,7 +956,7 @@ fn status_update(task_id: &str, context_id: &str, event: &CloudEvent) -> TaskSta
             metadata: None,
         };
     }
-    if event.r#type == RUN_STATE_V1 {
+    if event.r#type == TASK_STATE_V1 {
         let state = event
             .data
             .get("state")
@@ -968,23 +971,23 @@ fn status_update(task_id: &str, context_id: &str, event: &CloudEvent) -> TaskSta
             "succeeded" => {
                 let mut data = Map::new();
                 data.insert("result".to_owned(), event_result(event));
-                (TaskState::Completed, true, Some(data))
+                (A2aTaskState::Completed, true, Some(data))
             }
             "needs_review" => {
                 let mut data = Map::new();
                 data.insert("blocked".to_owned(), event_blocked(event));
-                (TaskState::Completed, true, Some(data))
+                (A2aTaskState::Completed, true, Some(data))
             }
             "failed" | "timed_out" | "lost" | "rejected" => {
                 let mut data = Map::new();
                 data.insert(
                     "message".to_owned(),
-                    Value::String(reason.unwrap_or_else(|| "the run failed".to_owned())),
+                    Value::String(reason.unwrap_or_else(|| "the task failed".to_owned())),
                 );
-                (TaskState::Failed, true, Some(data))
+                (A2aTaskState::Failed, true, Some(data))
             }
-            "canceled" => (TaskState::Canceled, true, None),
-            _ => (TaskState::Working, false, None),
+            "canceled" => (A2aTaskState::Canceled, true, None),
+            _ => (A2aTaskState::Working, false, None),
         };
         let message = data.map(|data| agent_data_message(task_id, context_id, data));
         return TaskStatusUpdateEvent {
@@ -1005,7 +1008,7 @@ fn status_update(task_id: &str, context_id: &str, event: &CloudEvent) -> TaskSta
         task_id: task_id.to_owned(),
         context_id: context_id.to_owned(),
         status: TaskStatus {
-            state: TaskState::Working,
+            state: A2aTaskState::Working,
             message: None,
             timestamp: Some(event.time.to_rfc3339()),
         },
@@ -1014,7 +1017,7 @@ fn status_update(task_id: &str, context_id: &str, event: &CloudEvent) -> TaskSta
     }
 }
 
-/// Whether a state event names a terminal run state.
+/// Whether a state event names a terminal task state.
 fn is_terminal_state(event: &CloudEvent) -> bool {
     matches!(
         event.data.get("state").and_then(Value::as_str),
@@ -1031,7 +1034,7 @@ fn is_terminal_state(event: &CloudEvent) -> bool {
 /// The result payload a terminal state event should have carried.
 ///
 /// State events carry only `{state, reason}`; the result itself lives on the
-/// run row, so `tasks/get` (not the stream) is where the full task renders
+/// task row, so `tasks/get` (not the stream) is where the full task renders
 /// it. The stream's final event carries an empty result marker that the
 /// client's `completed_terminal` still decodes as a result.
 fn event_result(_event: &CloudEvent) -> Value {
@@ -1040,7 +1043,7 @@ fn event_result(_event: &CloudEvent) -> Value {
 
 /// The blocked payload a terminal state event should have carried.
 ///
-/// Like [`event_result`], the full payload lives on the run row; the stream
+/// Like [`event_result`], the full payload lives on the task row; the stream
 /// carries the marker shape only.
 fn event_blocked(_event: &CloudEvent) -> Value {
     json!({"reason": "", "details": {}})
@@ -1138,7 +1141,7 @@ fn rpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Respon
 ///
 /// Authentication and authorization failures keep their meaning across the
 /// bindings: unauthenticated is `-32600` (the request cannot be served as
-/// made), policy-denied is a task-level refusal, missing runs are
+/// made), policy-denied is a task-level refusal, missing tasks are
 /// task-not-found, and everything else is invalid-params or an internal
 /// error carried in `data`.
 fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {

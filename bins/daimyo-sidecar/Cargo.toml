@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-sidecar"
-description = "Localhost credential proxy injected into every run pod."
+description = "Localhost credential proxy injected into every task pod."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

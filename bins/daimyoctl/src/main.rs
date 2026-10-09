@@ -1,7 +1,7 @@
 //! Daimyo command line client (M1 subset, M5 full §14.4 + eval).
 //!
 //! `daimyoctl` talks to the Daimyo API over HTTP: it authenticates with an
-//! OIDC device flow, lists agents, starts runs and follows their events.
+//! OIDC device flow, lists agents, starts tasks and follows their events.
 #![warn(missing_docs)]
 
 use clap::Parser;
@@ -90,14 +90,16 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         Command::Sessions { action } => {
             daimyoctl::commands::sessions(&client, action, org, format).await
         }
-        Command::Runs { action } => daimyoctl::commands::runs(&client, action, org, format).await,
+        Command::Tasks { action } => daimyoctl::commands::tasks(&client, action, org, format).await,
         Command::Sandbox { action } => {
             daimyoctl::commands::sandbox(&client, action, org, format).await
         }
         Command::Workflows { action } => {
             daimyoctl::commands::workflows(&client, action, format).await
         }
-        Command::Tasks { action } => daimyoctl::commands::tasks(&client, action, org, format).await,
+        Command::Approvals { action } => {
+            daimyoctl::commands::approvals(&client, action, org, format).await
+        }
         Command::Eval { action } => daimyoctl::eval::eval(&client, action, format).await,
         Command::Conformance {
             image,

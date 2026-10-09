@@ -284,19 +284,19 @@ impl From<OperationName> for String {
         value.0
     }
 }
-/// Run identifier: a ULID rendered as its 26-character Crockford string.
+/// Task identifier: a ULID rendered as its 26-character Crockford string.
 ///
 /// The canonical string form is stored (rather than the `ulid::Ulid` value) so
 /// that every identifier type in this module offers the same borrowed-string
 /// API; Crockford base32 preserves ULID ordering, so sorting and comparing the
-/// strings matches the underlying timestamps. Use [`RunId::ulid`] for the typed
+/// strings matches the underlying timestamps. Use [`TaskId::ulid`] for the typed
 /// value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct RunId(String);
+pub struct TaskId(String);
 
-impl RunId {
-    /// Generates a new run ID from the current time.
+impl TaskId {
+    /// Generates a new task ID from the current time.
     pub fn generate() -> Self {
         Self(ulid::Ulid::generate().to_string())
     }
@@ -307,38 +307,38 @@ impl RunId {
         match ulid::Ulid::from_string(&value) {
             Ok(ulid) if ulid.to_string() == value => Ok(Self(value)),
             _ => Err(IdError::new(
-                "run id",
+                "task id",
                 &value,
                 "expected a 26-character ULID string",
             )),
         }
     }
 
-    /// The typed ULID behind this run ID.
+    /// The typed ULID behind this task ID.
     pub fn ulid(&self) -> ulid::Ulid {
         // Cannot fail: the constructor validated the canonical rendering.
-        ulid::Ulid::from_string(&self.0).expect("run id holds a valid ULID")
+        ulid::Ulid::from_string(&self.0).expect("task id holds a valid ULID")
     }
 
-    /// The run ID as a string slice.
+    /// The task ID as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl AsRef<str> for RunId {
+impl AsRef<str> for TaskId {
     fn as_ref(&self) -> &str {
         &self.0
     }
 }
 
-impl fmt::Display for RunId {
+impl fmt::Display for TaskId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl FromStr for RunId {
+impl FromStr for TaskId {
     type Err = IdError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -346,7 +346,7 @@ impl FromStr for RunId {
     }
 }
 
-impl TryFrom<String> for RunId {
+impl TryFrom<String> for TaskId {
     type Error = IdError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
@@ -354,16 +354,16 @@ impl TryFrom<String> for RunId {
     }
 }
 
-impl From<RunId> for String {
-    fn from(value: RunId) -> Self {
+impl From<TaskId> for String {
+    fn from(value: TaskId) -> Self {
         value.0
     }
 }
 
 /// Session identifier: a ULID rendered as its 26-character Crockford string.
 ///
-/// Sessions address conversations the way runs address one-shot invocations,
-/// so [`SessionId`] shares [`RunId`]'s validation and borrowed-string API.
+/// Sessions address conversations the way tasks address one-shot invocations,
+/// so [`SessionId`] shares [`TaskId`]'s validation and borrowed-string API.
 /// Use [`SessionId::ulid`] for the typed value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -533,7 +533,7 @@ id_schema!(OrgName, "OrgName", "^[a-z][a-z0-9-]{1,30}$");
 id_schema!(ProjectName, "ProjectName", "^[a-z][a-z0-9-]{1,30}$");
 id_schema!(AgentName, "AgentName", "^[a-z][a-z0-9-]{1,30}$");
 id_schema!(OperationName, "OperationName", "^[a-z][a-z0-9-]{0,62}$");
-id_schema!(RunId, "RunId", "^[0-9A-HJKMNP-TV-Z]{26}$");
+id_schema!(TaskId, "TaskId", "^[0-9A-HJKMNP-TV-Z]{26}$");
 id_schema!(SessionId, "SessionId", "^[0-9A-HJKMNP-TV-Z]{26}$");
 
 #[cfg(test)]
@@ -570,21 +570,21 @@ mod tests {
     }
 
     #[test]
-    fn run_id_round_trips() {
-        let run = RunId::generate();
-        let text = run.to_string();
+    fn task_id_round_trips() {
+        let task = TaskId::generate();
+        let text = task.to_string();
         assert_eq!(text.len(), 26, "ULIDs render as 26 chars");
-        assert_eq!(RunId::from_str(&text).unwrap(), run);
-        assert_eq!(run.ulid().to_string(), text);
+        assert_eq!(TaskId::from_str(&text).unwrap(), task);
+        assert_eq!(task.ulid().to_string(), text);
 
-        let json = serde_json::to_string(&run).unwrap();
+        let json = serde_json::to_string(&task).unwrap();
         assert_eq!(json, format!("\"{text}\""));
-        let back: RunId = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, run);
-        assert!(RunId::new("not-a-ulid").is_err());
-        assert!(RunId::new("").is_err());
+        let back: TaskId = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, task);
+        assert!(TaskId::new("not-a-ulid").is_err());
+        assert!(TaskId::new("").is_err());
         // Lowercase Crockford is not the canonical rendering.
-        assert!(RunId::new(run.to_string().to_lowercase().as_str()).is_err());
+        assert!(TaskId::new(task.to_string().to_lowercase().as_str()).is_err());
     }
 
     #[test]

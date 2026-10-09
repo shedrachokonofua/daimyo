@@ -3,9 +3,9 @@
 //! The A2A tests drive the facade with `daimyo-a2a`'s [`A2aClient`] against a
 //! router whose engine backend is the [`FakeBackend`] echo agent: `card`
 //! comes from the stable revision, `message/stream` yields
-//! Started/Event/Terminal, and cancel/resubscribe map onto the run. The MCP
+//! Started/Event/Terminal, and cancel/resubscribe map onto the task. The MCP
 //! tests assert `tools/list` matches the §14.3 list exactly, drive
-//! `run_create` + `run_events_tail` to `succeeded` through an rmcp client,
+//! `task_create` + `task_events_tail` to `succeeded` through an rmcp client,
 //! and check unauthenticated MCP answers 401 with the resource-metadata
 //! challenge.
 
@@ -19,7 +19,7 @@ use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::Engine as EngineLoop;
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
 use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
@@ -33,9 +33,9 @@ use url::Url;
 const ORG: &str = "seven30";
 /// The project the agent belongs to.
 const PROJECT: &str = "marrow";
-/// The agent the runs execute.
+/// The agent the tasks execute.
 const AGENT: &str = "echo";
-/// The operation the runs invoke.
+/// The operation the tasks invoke.
 const OPERATION: &str = "say";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
@@ -166,26 +166,26 @@ async fn jwks(
 }
 
 /// A test fixture: a live HTTP server plus a token minter.
-/// A launcher that refuses every run: these tests never drive workflows.
+/// A launcher that refuses every task: these tests never drive workflows.
 struct RefusingLauncher;
 
 #[async_trait::async_trait]
-impl daimyo_workflow::RunLauncher for RefusingLauncher {
-    async fn start_run(
+impl daimyo_workflow::TaskLauncher for RefusingLauncher {
+    async fn start_task(
         &self,
         _principal: &daimyo_types::principal::Principal,
-        _req: daimyo_workflow::CreateRunRequest,
-    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
     }
 
-    async fn run_state(
+    async fn task_state(
         &self,
-        _run: &daimyo_types::ids::RunId,
+        _run: &daimyo_types::ids::TaskId,
     ) -> Result<
-        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        (daimyo_types::task::TaskState, Option<serde_json::Value>),
         daimyo_types::problem::Problem,
     > {
         Err(daimyo_types::problem::Problem::new(
@@ -215,7 +215,7 @@ impl Fixture {
 
         let issuer = TestIssuer::spawn().await;
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([OrgName::new(ORG).unwrap()]));
-        let run_issuer = Arc::new(RunTokenIssuer::new(
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
         ));
@@ -235,7 +235,7 @@ impl Fixture {
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 SecretString::new("sk-dev-placeholder-not-used"),
             )),
-            run_issuer.clone(),
+            task_issuer.clone(),
             BrokerConfig::new(
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 Url::parse(BASE_URL).unwrap(),
@@ -278,7 +278,7 @@ impl Fixture {
         .unwrap();
         let workflow_deps = Arc::new(daimyo_workflow::WorkflowDeps {
             store: store.share(),
-            runs: Arc::new(RefusingLauncher),
+            tasks: Arc::new(RefusingLauncher),
             replica_id: "test".to_owned(),
         });
         let state = ApiState::new(
@@ -299,7 +299,7 @@ impl Fixture {
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("the api serves");
         });
-        // The engine supervises runs: without it the echo run never starts.
+        // The engine supervises tasks: without it the echo task never starts.
         let shutdown = CancellationToken::new();
         tokio::spawn(EngineLoop::new(deps).run(shutdown));
         Self { base, issuer }
@@ -333,8 +333,8 @@ async fn seed(store: &Store, issuer: &Url) {
                 "principal": { "claim": "preferred_username", "prefix": "user:" },
                 "groups": { "claim": "groups" },
             }],
-            "namespaces": { "config": format!("org-{ORG}"), "runs": format!("{ORG}-runs") },
-            "quotas": { "concurrentRuns": 10 },
+            "namespaces": { "config": format!("org-{ORG}"), "tasks": format!("{ORG}-tasks") },
+            "quotas": { "concurrentTasks": 10 },
             "storage": { "bucket": "daimyo-dev" },
             "secrets": { "openbaoPath": format!("kv/daimyo/{ORG}") },
         }),
@@ -488,7 +488,7 @@ async fn the_card_lists_the_stable_operations_with_streaming() {
 }
 
 #[tokio::test]
-async fn message_stream_drives_the_echo_run_to_a_result() {
+async fn message_stream_drives_the_echo_task_to_a_result() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let http = reqwest::Client::new();
@@ -615,12 +615,12 @@ async fn message_send_blocks_until_the_terminal_task() {
 }
 
 #[tokio::test]
-async fn tasks_get_and_cancel_map_to_the_run() {
+async fn tasks_get_and_cancel_map_to_the_task() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let http = reqwest::Client::new();
-    // A slow run the cancel can catch: the echo agent sleeps on sleepMs.
-    // message/stream answers SSE, so read one chunk and drop: the run keeps
+    // A slow task the cancel can catch: the echo agent sleeps on sleepMs.
+    // message/stream answers SSE, so read one chunk and drop: the task keeps
     // going on the engine while the stream is gone.
     let opened = http
         .post(fixture.facade())
@@ -637,33 +637,33 @@ async fn tasks_get_and_cancel_map_to_the_run() {
         .await
         .expect("the facade answers");
     assert_eq!(opened.status(), StatusCode::OK);
-    // Find the run id through the REST list (task id = run id).
-    let runs: Value = http
+    // Find the task id through the REST list (task id = task id).
+    let tasks: Value = http
         .get(format!(
-            "{}/v1/runs?org={ORG}",
+            "{}/v1/tasks?org={ORG}",
             fixture.base.as_str().trim_end_matches('/')
         ))
         .bearer_auth(&token)
         .send()
         .await
-        .expect("runs list")
+        .expect("tasks list")
         .json()
         .await
-        .expect("runs JSON");
-    let run_id = runs
+        .expect("tasks JSON");
+    let task_id = tasks
         .get("items")
         .and_then(Value::as_array)
         .and_then(|items| items.first())
-        .and_then(|run| run.get("id"))
+        .and_then(|task| task.get("id"))
         .and_then(Value::as_str)
-        .expect("a run exists")
+        .expect("a task exists")
         .to_owned();
     let got = rpc(
         &http,
         &fixture.facade(),
         &token,
         "tasks/get",
-        json!({"id": run_id}),
+        json!({"id": task_id}),
         "2",
     )
     .await;
@@ -671,7 +671,7 @@ async fn tasks_get_and_cancel_map_to_the_run() {
         got.get("result")
             .and_then(|task| task.get("id"))
             .and_then(Value::as_str),
-        Some(run_id.as_str()),
+        Some(task_id.as_str()),
         "{got}"
     );
     let canceled = rpc(
@@ -679,14 +679,14 @@ async fn tasks_get_and_cancel_map_to_the_run() {
         &fixture.facade(),
         &token,
         "tasks/cancel",
-        json!({"id": run_id}),
+        json!({"id": task_id}),
         "3",
     )
     .await;
     assert!(canceled.get("result").is_some(), "{canceled}");
     // Cancel is asynchronous: the engine performs the A2A tasks/cancel and
     // the transition after admission records the request. Poll tasks/get
-    // until the run reaches canceled.
+    // until the task reaches canceled.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let got = rpc(
@@ -694,7 +694,7 @@ async fn tasks_get_and_cancel_map_to_the_run() {
             &fixture.facade(),
             &token,
             "tasks/get",
-            json!({"id": run_id}),
+            json!({"id": task_id}),
             "3-poll",
         )
         .await;
@@ -710,7 +710,7 @@ async fn tasks_get_and_cancel_map_to_the_run() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the run cancels within 60s, last state {state}: {got}"
+            "the task cancels within 60s, last state {state}: {got}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
@@ -720,7 +720,7 @@ async fn tasks_get_and_cancel_map_to_the_run() {
         .bearer_auth(&token)
         .json(&json!({
             "jsonrpc": "2.0", "id": "4", "method": "tasks/resubscribe",
-            "params": {"id": run_id},
+            "params": {"id": task_id},
         }))
         .send()
         .await

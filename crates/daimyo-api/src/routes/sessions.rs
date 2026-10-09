@@ -12,7 +12,7 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
 use serde_json::json;
 
-use crate::dto::{Page, RunView as RunDoc};
+use crate::dto::{Page, TaskView as TaskDoc};
 use crate::state::{ApiState, not_found};
 use daimyo_engine::session::{CreateSession, ListSessions, SendMessage, SessionView};
 
@@ -65,15 +65,15 @@ pub struct SendMessageRequest {
     pub interrupt: bool,
 }
 
-/// One turn as the messages route returns it: the session, the turn's run and
+/// One turn as the messages route returns it: the session, the turn's task and
 /// the turn number (§14.1).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnDoc {
     /// The session after the message was queued.
     pub session: SessionDoc,
-    /// The run the turn is.
-    pub run: RunDoc,
+    /// The task the turn is.
+    pub task: TaskDoc,
     /// This turn's number.
     pub turn: u32,
 }
@@ -268,7 +268,7 @@ pub async fn get_session(
 /// `POST /v1/sessions/{id}/messages`.
 ///
 /// Queues `{input, interrupt?}` as the session's next turn and returns the
-/// turn's run (§14.1). A repeated `Idempotency-Key` returns the same turn.
+/// turn's task (§14.1). A repeated `Idempotency-Key` returns the same turn.
 #[utoipa::path(
     post,
     path = "/v1/sessions/{id}/messages",
@@ -276,7 +276,7 @@ pub async fn get_session(
     params(("id" = String, Path, description = "Session id")),
     request_body = SendMessageRequest,
     responses(
-        (status = 200, description = "The turn: the session, its run and the turn number.", body = TurnDoc),
+        (status = 200, description = "The turn: the session, its task and the turn number.", body = TurnDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
@@ -314,7 +314,7 @@ pub async fn send_message(
     get,
     path = "/v1/sessions/{id}/events",
     tag = "sessions",
-    params(("id" = String, Path, description = "Session id"), crate::routes::runs::AfterQuery),
+    params(("id" = String, Path, description = "Session id"), crate::routes::tasks::AfterQuery),
     responses(
         (status = 200, description = "The session's events as server-sent events.", body = String, content_type = "text/event-stream"),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
@@ -328,7 +328,7 @@ pub async fn session_events(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(session): Path<SessionId>,
     headers: HeaderMap,
-    Query(query): Query<crate::routes::runs::AfterQuery>,
+    Query(query): Query<crate::routes::tasks::AfterQuery>,
 ) -> Response {
     let view = match state.sessions().get(&principal, &session).await {
         Ok(view) => view,
@@ -520,21 +520,21 @@ fn session_doc(view: &SessionView) -> SessionDoc {
 fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
     TurnDoc {
         session: session_doc(&turn.session),
-        run: RunDoc {
-            id: turn.run.id.clone(),
-            org: turn.run.org.clone(),
-            project: turn.run.project.clone(),
-            agent: turn.run.agent.clone(),
-            operation: turn.run.operation.clone(),
-            revision: turn.run.revision.clone(),
-            state: turn.run.state,
-            failure_reason: turn.run.failure_reason,
-            result: turn.run.result.clone(),
-            blocked: turn.run.blocked.clone(),
-            created_at: turn.run.created_at,
-            updated_at: turn.run.updated_at,
-            ended_at: turn.run.ended_at,
-            deadline: turn.run.deadline,
+        task: TaskDoc {
+            id: turn.task.id.clone(),
+            org: turn.task.org.clone(),
+            project: turn.task.project.clone(),
+            agent: turn.task.agent.clone(),
+            operation: turn.task.operation.clone(),
+            revision: turn.task.revision.clone(),
+            state: turn.task.state,
+            failure_reason: turn.task.failure_reason,
+            result: turn.task.result.clone(),
+            blocked: turn.task.blocked.clone(),
+            created_at: turn.task.created_at,
+            updated_at: turn.task.updated_at,
+            ended_at: turn.task.ended_at,
+            deadline: turn.task.deadline,
         },
         turn: turn.turn,
     }

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE approvals\n        SET state = 'resolved', decision = $2::text, values = $3::jsonb,\n            resolved_by = $4::text, resolved_at = now(), updated_at = now()\n        WHERE id = $1 AND state = 'open'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c70b9e1ea12979775112ec713c1a89dc8e2b4aa0c2d5a983d1a60a40413ffdbc"
+}

@@ -13,10 +13,10 @@ use daimyo_api::routes::router;
 use daimyo_api::{ApiState, BaselineAuthz, WorkflowSetup};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_store::Store;
 use daimyo_types::crd::AgentSpec;
-use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::ids::{OrgName, TaskId};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use url::Url;
@@ -51,25 +51,26 @@ fn engine_url(database: &str) -> String {
     database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
 }
 
-/// A launcher that refuses every run: these tests never drive workflows.
+/// A launcher that refuses every task: these tests never drive workflows.
 struct RefusingLauncher;
 
 #[async_trait::async_trait]
-impl daimyo_workflow::RunLauncher for RefusingLauncher {
-    async fn start_run(
+impl daimyo_workflow::TaskLauncher for RefusingLauncher {
+    async fn start_task(
         &self,
         _principal: &daimyo_types::principal::Principal,
-        _req: daimyo_workflow::CreateRunRequest,
-    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
     }
 
-    async fn run_state(
+    async fn task_state(
         &self,
-        _run: &RunId,
-    ) -> Result<(daimyo_types::run::RunState, Option<Value>), daimyo_types::problem::Problem> {
+        _run: &TaskId,
+    ) -> Result<(daimyo_types::task::TaskState, Option<Value>), daimyo_types::problem::Problem>
+    {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
@@ -83,7 +84,8 @@ struct TestIssuer {
 
 impl TestIssuer {
     async fn spawn() -> Self {
-        let key = p256::ecdsa::SigningKey::random(&mut rand::rng());
+        use p256::elliptic_curve::Generate;
+        let key = p256::ecdsa::SigningKey::generate();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let point = key.verifying_key().to_sec1_point(false);
@@ -200,7 +202,7 @@ impl Fixture {
         })
         .await
         .expect("nats connects");
-        let run_issuer = Arc::new(RunTokenIssuer::new(
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
         ));
@@ -209,7 +211,7 @@ impl Fixture {
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 daimyo_broker::SecretString::new("sk-dev"),
             )),
-            run_issuer,
+            task_issuer,
             daimyo_broker::BrokerConfig::new(
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 Url::parse(BASE_URL).unwrap(),
@@ -243,7 +245,7 @@ impl Fixture {
             WorkflowSetup {
                 deps: Arc::new(daimyo_workflow::WorkflowDeps {
                     store: store.share(),
-                    runs: Arc::new(RefusingLauncher),
+                    tasks: Arc::new(RefusingLauncher),
                     replica_id: "sessions-test".to_owned(),
                 }),
                 authz: Arc::new(BaselineAuthz),
@@ -286,7 +288,7 @@ async fn seed(store: &Store, issuer: &Url) {
                     "audiences": ["daimyo"],
                     "principal": { "claim": "preferred_username", "prefix": "user:" },
                 }],
-                "namespaces": { "config": format!("org-{org}"), "runs": format!("{org}-runs") },
+                "namespaces": { "config": format!("org-{org}"), "tasks": format!("{org}-tasks") },
                 "storage": { "bucket": "daimyo-dev" },
                 "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
             }),
@@ -439,7 +441,7 @@ async fn a_message_queues_a_turn_and_the_events_resume() {
     let turn = json_body(response).await;
     assert_eq!(turn["turn"], 1);
     assert_eq!(turn["session"]["id"], session);
-    assert!(turn["run"]["id"].as_str().is_some());
+    assert!(turn["task"]["id"].as_str().is_some());
 
     let response = fixture
         .call(request(
@@ -704,7 +706,7 @@ async fn mcp_session_create_send_and_tail() {
     assert_eq!(turn["turn"], 1, "{turn}");
     // The turn is queued and owned by the supervisor; the tool answers
     // without waiting for it.
-    assert!(turn["run"]["id"].as_str().is_some(), "{turn}");
+    assert!(turn["task"]["id"].as_str().is_some(), "{turn}");
 
     let tail = mcp_tool(
         &client,

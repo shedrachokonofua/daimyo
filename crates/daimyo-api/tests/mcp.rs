@@ -1,7 +1,7 @@
 //! MCP tests (M5 Task A, F2).
 //!
-//! `tools/list` matches the §14.3 list exactly; `run_create` +
-//! `run_events_tail` drive a run to `succeeded` through an rmcp client; an
+//! `tools/list` matches the §14.3 list exactly; `task_create` +
+//! `task_events_tail` drive a task to `succeeded` through an rmcp client; an
 //! unauthenticated MCP call answers 401 with the resource-metadata challenge.
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::Engine as EngineLoop;
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
 use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
@@ -26,9 +26,9 @@ use url::Url;
 const ORG: &str = "seven30";
 /// The project the agent belongs to.
 const PROJECT: &str = "marrow";
-/// The agent the runs execute.
+/// The agent the tasks execute.
 const AGENT: &str = "echo";
-/// The operation the runs invoke.
+/// The operation the tasks invoke.
 const OPERATION: &str = "say";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
@@ -37,10 +37,10 @@ const BASE_URL: &str = "http://127.0.0.1:8080";
 const EXPECTED_TOOLS: &[&str] = &[
     "agents_list",
     "agent_get",
-    "run_create",
-    "run_get",
-    "run_cancel",
-    "run_events_tail",
+    "task_create",
+    "task_get",
+    "task_cancel",
+    "task_events_tail",
     "session_create",
     "session_send",
     "session_events_tail",
@@ -48,8 +48,8 @@ const EXPECTED_TOOLS: &[&str] = &[
     "session_close",
     "workflow_start",
     "workflow_run_get",
-    "humantasks_list",
-    "humantask_resolve",
+    "approvals_list",
+    "approval_resolve",
     "sandbox_create",
     "sandbox_exec",
     "sandbox_read_file",
@@ -183,26 +183,26 @@ async fn jwks(
 }
 
 /// A test fixture: a live HTTP server plus a token minter.
-/// A launcher that refuses every run: these tests never drive workflows.
+/// A launcher that refuses every task: these tests never drive workflows.
 struct RefusingLauncher;
 
 #[async_trait::async_trait]
-impl daimyo_workflow::RunLauncher for RefusingLauncher {
-    async fn start_run(
+impl daimyo_workflow::TaskLauncher for RefusingLauncher {
+    async fn start_task(
         &self,
         _principal: &daimyo_types::principal::Principal,
-        _req: daimyo_workflow::CreateRunRequest,
-    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
     }
 
-    async fn run_state(
+    async fn task_state(
         &self,
-        _run: &daimyo_types::ids::RunId,
+        _run: &daimyo_types::ids::TaskId,
     ) -> Result<
-        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        (daimyo_types::task::TaskState, Option<serde_json::Value>),
         daimyo_types::problem::Problem,
     > {
         Err(daimyo_types::problem::Problem::new(
@@ -232,7 +232,7 @@ impl Fixture {
 
         let issuer = TestIssuer::spawn().await;
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([OrgName::new(ORG).unwrap()]));
-        let run_issuer = Arc::new(RunTokenIssuer::new(
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
         ));
@@ -252,7 +252,7 @@ impl Fixture {
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 SecretString::new("sk-dev-placeholder-not-used"),
             )),
-            run_issuer.clone(),
+            task_issuer.clone(),
             BrokerConfig::new(
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 Url::parse(BASE_URL).unwrap(),
@@ -295,7 +295,7 @@ impl Fixture {
         .unwrap();
         let workflow_deps = Arc::new(daimyo_workflow::WorkflowDeps {
             store: store.share(),
-            runs: Arc::new(RefusingLauncher),
+            tasks: Arc::new(RefusingLauncher),
             replica_id: "test".to_owned(),
         });
         let state = ApiState::new(
@@ -346,8 +346,8 @@ async fn seed(store: &Store, issuer: &Url) {
                 "principal": { "claim": "preferred_username", "prefix": "user:" },
                 "groups": { "claim": "groups" },
             }],
-            "namespaces": { "config": format!("org-{ORG}"), "runs": format!("{ORG}-runs") },
-            "quotas": { "concurrentRuns": 10 },
+            "namespaces": { "config": format!("org-{ORG}"), "tasks": format!("{ORG}-tasks") },
+            "quotas": { "concurrentTasks": 10 },
             "storage": { "bucket": "daimyo-dev" },
             "secrets": { "openbaoPath": format!("kv/daimyo/{ORG}") },
         }),
@@ -506,13 +506,13 @@ async fn tools_list_matches_the_spec_list_exactly() {
 }
 
 #[tokio::test]
-async fn run_create_and_tail_drive_a_run_to_succeeded() {
+async fn task_create_and_tail_drive_a_task_to_succeeded() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let client = mcp_client(&fixture, &token).await;
     let created = call_tool(
         &client,
-        "run_create",
+        "task_create",
         json!({
             "org": ORG, "project": PROJECT, "agent": AGENT,
             "operation": OPERATION, "input": {"text": "hi"},
@@ -520,35 +520,35 @@ async fn run_create_and_tail_drive_a_run_to_succeeded() {
         }),
     )
     .await;
-    let run_id = created
+    let task_id = created
         .get("id")
         .and_then(Value::as_str)
-        .expect("the run has an id")
+        .expect("the task has an id")
         .to_owned();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let state = loop {
         let tail = call_tool(
             &client,
-            "run_events_tail",
-            json!({"runId": run_id, "waitSeconds": 5}),
+            "task_events_tail",
+            json!({"taskId": task_id, "waitSeconds": 5}),
         )
         .await;
-        let view = call_tool(&client, "run_get", json!({"runId": run_id})).await;
+        let view = call_tool(&client, "task_get", json!({"taskId": task_id})).await;
         let state = view
             .get("state")
             .and_then(Value::as_str)
-            .expect("the run has a state")
+            .expect("the task has a state")
             .to_owned();
         assert!(
             tail.get("events").and_then(Value::as_array).is_some(),
             "tail answers events"
         );
-        if daimyo_types::run::RunState::from_str(&state).is_ok_and(|state| state.is_terminal()) {
+        if daimyo_types::task::TaskState::from_str(&state).is_ok_and(|state| state.is_terminal()) {
             break state;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the run finished within 60s"
+            "the task finished within 60s"
         );
     };
     assert_eq!(state, "succeeded");

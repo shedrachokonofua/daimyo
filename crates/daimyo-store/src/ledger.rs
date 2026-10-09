@@ -1,6 +1,6 @@
 //! Queries over the `ledger` table (Q3).
 //!
-//! One row per run records what the run spent. A budget's remainder for a month
+//! One row per task records what the task spent. A budget's remainder for a month
 //! is its `monthlyUsd` minus [`month_total`] over that scope.
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -11,32 +11,32 @@ use daimyo_types::ids::{OrgName, ProjectName};
 
 use crate::error::Result;
 
-/// The spend of one run.
+/// The spend of one task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerRow {
-    /// Org the run belongs to.
+    /// Org the task belongs to.
     pub org: OrgName,
-    /// Project the run belongs to.
+    /// Project the task belongs to.
     pub project: ProjectName,
-    /// Agent that executed the run.
+    /// Agent that executed the task.
     pub agent: String,
-    /// The run, unique in the ledger.
-    pub run_id: String,
+    /// The task, unique in the ledger.
+    pub task_id: String,
     /// First day of the UTC month the spend counts against.
     pub month: NaiveDate,
-    /// What the run spent, in USD.
+    /// What the task spent, in USD.
     pub usd: Decimal,
     /// Whether the amount is still waiting on a final figure from LiteLLM.
     pub provisional: bool,
 }
 
-/// Records a run's spend, replacing the row when the run was recorded before.
+/// Records a task's spend, replacing the row when the task was recorded before.
 pub async fn record(conn: &mut PgConnection, row: &LedgerRow) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO ledger (org_id, project, agent, run_id, month, usd, provisional)
+        INSERT INTO ledger (org_id, project, agent, task_id, month, usd, provisional)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
-        ON CONFLICT (run_id) DO UPDATE
+        ON CONFLICT (task_id) DO UPDATE
         SET org_id = EXCLUDED.org_id,
             project = EXCLUDED.project,
             agent = EXCLUDED.agent,
@@ -48,7 +48,7 @@ pub async fn record(conn: &mut PgConnection, row: &LedgerRow) -> Result<()> {
         row.org.as_str(),
         row.project.as_str(),
         row.agent,
-        row.run_id,
+        row.task_id,
         row.month,
         row.usd,
         row.provisional
@@ -95,7 +95,7 @@ pub async fn provisional(
 ) -> Result<Vec<LedgerRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT org_id, project, agent, run_id, month, usd, provisional
+        SELECT org_id, project, agent, task_id, month, usd, provisional
         FROM ledger
         WHERE provisional AND recorded_at < $1
         ORDER BY recorded_at
@@ -110,7 +110,7 @@ pub async fn provisional(
                 org: crate::store::parse_id("org", row.org_id)?,
                 project: crate::store::parse_id("project", row.project)?,
                 agent: row.agent,
-                run_id: row.run_id,
+                task_id: row.task_id,
                 month: row.month,
                 usd: row.usd,
                 provisional: row.provisional,

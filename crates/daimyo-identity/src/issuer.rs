@@ -1,13 +1,13 @@
-//! Per-org run-token issuer (§7.2, §7.3).
+//! Per-org task-token issuer (§7.2, §7.3).
 
 use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Actor;
-use daimyo_types::run::TriggerInfo;
+use daimyo_types::task::TriggerInfo;
 use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -15,25 +15,25 @@ use url::Url;
 use crate::error::IssueError;
 use crate::signer::Signer;
 
-/// Claims carried by a run token (§7.2).
+/// Claims carried by a task token (§7.2).
 ///
-/// `exp` is the run deadline plus five minutes. The issuer stores the instant
+/// `exp` is the task deadline plus five minutes. The issuer stores the instant
 /// it is given and does not add the grace period itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunClaims {
-    /// Organization that owns the run.
+pub struct TaskClaims {
+    /// Organization that owns the task.
     pub org: OrgName,
     /// Project the agent belongs to.
     pub project: ProjectName,
-    /// Agent the run executes.
+    /// Agent the task executes.
     pub agent: AgentName,
-    /// The run being identified.
-    pub run: RunId,
-    /// Revision the run pins.
+    /// The task being identified.
+    pub task: TaskId,
+    /// Revision the task pins.
     pub revision: RevisionId,
-    /// Operation the run executes.
+    /// Operation the task executes.
     pub operation: OperationName,
-    /// Who started the run.
+    /// Who started the task.
     pub trigger: TriggerInfo,
     /// One destination. Daimyo API calls use `daimyo`.
     pub aud: String,
@@ -43,20 +43,20 @@ pub struct RunClaims {
     pub act: Option<Actor>,
 }
 
-/// Issues ES256 run tokens and serves one discovery document per org (§7.2).
-pub struct RunTokenIssuer {
+/// Issues ES256 task tokens and serves one discovery document per org (§7.2).
+pub struct TaskTokenIssuer {
     base_url: Url,
     signer: Arc<dyn Signer>,
 }
 
-impl RunTokenIssuer {
+impl TaskTokenIssuer {
     /// Issues tokens whose issuer URL is `<base_url>/orgs/<org>`.
     pub fn new(base_url: Url, signer: Arc<dyn Signer>) -> Self {
         Self { base_url, signer }
     }
 
     /// Signs `claims` and returns the compact JWT.
-    pub async fn issue(&self, claims: RunClaims) -> Result<String, IssueError> {
+    pub async fn issue(&self, claims: TaskClaims) -> Result<String, IssueError> {
         let kid = self
             .signer
             .kid(&claims.org)
@@ -117,9 +117,9 @@ impl RunTokenIssuer {
     }
 }
 
-impl std::fmt::Debug for RunTokenIssuer {
+impl std::fmt::Debug for TaskTokenIssuer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RunTokenIssuer")
+        f.debug_struct("TaskTokenIssuer")
             .field("base_url", &self.base_url.as_str())
             .finish()
     }
@@ -143,12 +143,12 @@ struct TokenClaims<'a> {
 }
 
 impl<'a> TokenClaims<'a> {
-    fn new(issuer: &'a str, claims: &'a RunClaims) -> Self {
+    fn new(issuer: &'a str, claims: &'a TaskClaims) -> Self {
         Self {
             iss: issuer,
             sub: format!(
-                "run:{}/{}/{}/{}",
-                claims.org, claims.project, claims.agent, claims.run
+                "task:{}/{}/{}/{}",
+                claims.org, claims.project, claims.agent, claims.task
             ),
             aud: &claims.aud,
             exp: u64::try_from(claims.exp.timestamp()).unwrap_or(0),

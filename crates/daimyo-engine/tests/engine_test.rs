@@ -1,4 +1,4 @@
-//! Integration tests for the run engine (§8.2–8.5).
+//! Integration tests for the task engine (§8.2–8.5).
 //!
 //! These need the dev stack: `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-engine`.
@@ -14,20 +14,20 @@ use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys, StaticSecrets};
 use daimyo_config::CompiledOperation;
-use daimyo_engine::{Admission, AuthzSource, CreateRun, Engine, EngineConfig, ListRuns};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_engine::{Admission, AuthzSource, CreateTask, Engine, EngineConfig, ListTasks};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
-use daimyo_store::runs::{self, RunRow};
-use daimyo_store::{Store, run_events};
+use daimyo_store::tasks::{self, TaskRow};
+use daimyo_store::{Store, task_events};
 use daimyo_types::contract::Blocked;
 use daimyo_types::crd::{
     ConfigRef, GrantSpec, McpAuth, McpGrant, ModelGrant, OrgSpec, Quotas, Resources,
 };
 use daimyo_types::grants::{IssuedGrant, SecretString};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{FailureReason, RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use object_store::ObjectStoreExt;
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnection;
@@ -45,7 +45,7 @@ const AGENT: &str = "marrow";
 /// The agent whose output schema rejects the echo result.
 const STRICT_AGENT: &str = "marrow-strict";
 
-/// The lease TTL the timing-sensitive tests (adoption, deadline-expiry) run
+/// The lease TTL the timing-sensitive tests (adoption, deadline-expiry) task
 /// with. One named constant keeps the waits derived below honest: every wait
 /// that must outlast the lease reads this instead of guessing.
 const LEASE_TTL: Duration = Duration::from_millis(600);
@@ -180,9 +180,9 @@ impl Backend for RecordingBackend {
     }
 }
 
-/// A [`daimyo_engine::SandboxCleaner`] that records the runs it cleaned.
+/// A [`daimyo_engine::SandboxCleaner`] that records the tasks it cleaned.
 struct RecordingCleaner {
-    cleaned: Mutex<Vec<RunId>>,
+    cleaned: Mutex<Vec<TaskId>>,
 }
 
 impl RecordingCleaner {
@@ -192,20 +192,20 @@ impl RecordingCleaner {
         })
     }
 
-    fn cleaned(&self) -> Vec<RunId> {
+    fn cleaned(&self) -> Vec<TaskId> {
         self.cleaned.lock().expect("lock").clone()
     }
 }
 
 #[async_trait]
 impl daimyo_engine::SandboxCleaner for RecordingCleaner {
-    async fn delete_owned_by_run(&self, run: &RunId) {
-        self.cleaned.lock().expect("lock").push(run.clone());
+    async fn delete_owned_by_task(&self, task: &TaskId) {
+        self.cleaned.lock().expect("lock").push(task.clone());
     }
 }
 
 /// A [`Backend`] that runs the echo agent and captures the launch spec's
-/// grants, so tests can read the minted run token.
+/// grants, so tests can read the minted task token.
 struct GrantsCaptor {
     inner: daimyo_launcher::FakeBackend,
     grants: Mutex<Vec<IssuedGrant>>,
@@ -221,7 +221,7 @@ impl GrantsCaptor {
         })
     }
 
-    /// The Daimyo API grant's run token from the captured launch spec.
+    /// The Daimyo API grant's task token from the captured launch spec.
     fn daimyo_api_token(&self) -> Option<String> {
         self.grants
             .lock()
@@ -259,7 +259,7 @@ impl Backend for GrantsCaptor {
     }
 }
 
-/// The `act` claim of a run token, decoded without verification: the test
+/// The `act` claim of a task token, decoded without verification: the test
 /// holds no verifier for the harness issuer, and only reads the claim back.
 fn token_act(token: &str) -> Value {
     use base64::Engine;
@@ -271,12 +271,12 @@ fn token_act(token: &str) -> Value {
     claims.get("act").cloned().unwrap_or(Value::Null)
 }
 
-/// An [`AuthzSource`] that permits `agent::invoke` for runs, so the baseline
-/// `baseline-run-calls` forbid is the only thing that can deny a run's call.
-struct PermittingRunInvoke(Arc<Authorizer>);
+/// An [`AuthzSource`] that permits `agent::invoke` for tasks, so the baseline
+/// `baseline-task-calls` forbid is the only thing that can deny a task's call.
+struct PermittingTaskInvoke(Arc<Authorizer>);
 
 #[async_trait]
-impl AuthzSource for PermittingRunInvoke {
+impl AuthzSource for PermittingTaskInvoke {
     async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
         Ok(self.0.clone())
     }
@@ -306,7 +306,7 @@ struct Harness {
 
 impl Harness {
     /// Copies a migrated database and seeds the org, its agents and their endpoints.
-    async fn new(concurrent_runs: Option<u32>) -> Self {
+    async fn new(concurrent_tasks: Option<u32>) -> Self {
         // The engine logs why a supervision step failed; without a subscriber
         // those warnings vanish and a timeout is the only symptom.
         let _ = tracing_subscriber::fmt()
@@ -333,10 +333,10 @@ impl Harness {
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
-                runs: "seven30-runs".to_owned(),
+                tasks: "seven30-tasks".to_owned(),
             },
             quotas: Quotas {
-                concurrent_runs,
+                concurrent_tasks,
                 concurrent_sandboxes: None,
                 concurrent_sessions: None,
             },
@@ -395,10 +395,10 @@ impl Harness {
         &self,
         lease_ttl: Duration,
         backend: Arc<dyn Backend>,
-        archive: Option<Arc<daimyo_archive::RunArchive>>,
+        archive: Option<Arc<daimyo_archive::TaskArchive>>,
     ) -> Arc<daimyo_engine::EngineDeps> {
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
-        let issuer = Arc::new(RunTokenIssuer::new(
+        let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").expect("url"),
             signer,
         ));
@@ -466,17 +466,17 @@ impl Harness {
         self.deps_with_options(lease_ttl, backend, None)
     }
 
-    /// An [`AuthzSource`] that permits `agent::invoke` for runs on top of the
-    /// baseline, so only `baseline-run-calls` can deny a run's call.
-    fn permitting_run_invoke(&self) -> Arc<dyn AuthzSource> {
+    /// An [`AuthzSource`] that permits `agent::invoke` for tasks on top of the
+    /// baseline, so only `baseline-task-calls` can deny a task's call.
+    fn permitting_task_invoke(&self) -> Arc<dyn AuthzSource> {
         let permitting = Arc::new(
             Authorizer::new(&[(
-                "org-run-invoke".to_owned(),
-                r#"permit(principal is Run, action == Action::"agent::invoke", resource is Operation);"#.to_owned(),
+                "org-task-invoke".to_owned(),
+                r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#.to_owned(),
             )])
             .expect("permitting policy loads"),
         );
-        Arc::new(PermittingRunInvoke(permitting))
+        Arc::new(PermittingTaskInvoke(permitting))
     }
 
     /// Engine dependencies with a caller-supplied backend and authorizer.
@@ -509,7 +509,7 @@ impl Harness {
         self.deps_with_options(
             lease_ttl,
             self.backend.clone(),
-            Some(Arc::new(daimyo_archive::RunArchive::new(
+            Some(Arc::new(daimyo_archive::TaskArchive::new(
                 daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
             ))),
         )
@@ -525,8 +525,8 @@ impl Harness {
     }
 
     /// A create request for `agent` and `input`.
-    fn request(&self, agent: &str, input: Value) -> CreateRun {
-        CreateRun {
+    fn request(&self, agent: &str, input: Value) -> CreateTask {
+        CreateTask {
             org: self.org.clone(),
             project: self.project.clone(),
             agent: AgentName::new(agent).unwrap(),
@@ -540,48 +540,48 @@ impl Harness {
         }
     }
 
-    /// Reads a run row through the engine pool.
+    /// Reads a task row through the engine pool.
     ///
     /// Through the pool, not a fresh connection per call: `terminal` polls
     /// this every 50 ms, and a fresh TCP+auth handshake per poll chokes the
     /// server when 27 tests poll at once.
-    async fn row(&self, run: &RunId) -> RunRow {
+    async fn row(&self, task: &TaskId) -> TaskRow {
         let mut tx = self.store.engine_tx().await.expect("tx");
-        let row = runs::get(&mut tx, run).await.expect("get").expect("row");
+        let row = tasks::get(&mut tx, task).await.expect("get").expect("row");
         let _ = tx.commit().await;
         row
     }
 
-    /// The events of a run, oldest first.
-    async fn events(&self, run: &RunId) -> Vec<daimyo_store::run_events::EventRow> {
+    /// The events of a task, oldest first.
+    async fn events(&self, task: &TaskId) -> Vec<daimyo_store::task_events::EventRow> {
         let mut tx = self.store.engine_tx().await.expect("tx");
-        let rows = run_events::list_after(&mut tx, run, None, 100)
+        let rows = task_events::list_after(&mut tx, task, None, 100)
             .await
             .expect("events");
         let _ = tx.commit().await;
         rows
     }
 
-    /// Waits for a run to reach a terminal state and be cleaned up.
+    /// Waits for a task to reach a terminal state and be cleaned up.
     ///
     /// The engine commits the terminal transition and only then revokes the
     /// grants and finishes the backend instance, so a test that asserts on the
     /// cleanup must wait for the revocation to land, not just the state. The
     /// row's lease columns are printed on failure: they say which replica held
-    /// the run and whether adoption could see it.
-    async fn terminal(&self, run: &RunId) -> RunRow {
+    /// the task and whether adoption could see it.
+    async fn terminal(&self, task: &TaskId) -> TaskRow {
         // 30 s: on a loaded host the settle steps (ledger, revocation, finish,
         // each taking its own pool connection) take seconds, not milliseconds.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let row = self.row(run).await;
-            if row.state.is_terminal() && self.cleaned_up(run).await {
+            let row = self.row(task).await;
+            if row.state.is_terminal() && self.cleaned_up(task).await {
                 return row;
             }
             if tokio::time::Instant::now() >= deadline {
-                let row = self.row(run).await;
+                let row = self.row(task).await;
                 panic!(
-                    "run {run} never reached a terminal state: state={:?} lease_owner={:?} lease_expires_at={:?} deadline={:?} handle={} task={:?}",
+                    "task {task} never reached a terminal state: state={:?} lease_owner={:?} lease_expires_at={:?} deadline={:?} handle={} task={:?}",
                     row.state,
                     row.lease_owner,
                     row.lease_expires_at,
@@ -594,16 +594,16 @@ impl Harness {
         }
     }
 
-    /// Whether every grant the run was issued has been revoked.
-    async fn cleaned_up(&self, run: &RunId) -> bool {
+    /// Whether every grant the task was issued has been revoked.
+    async fn cleaned_up(&self, task: &TaskId) -> bool {
         let mut tx = match self.store.engine_tx().await {
             Ok(tx) => tx,
             Err(_) => return false,
         };
         let unrevoked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM grants_issued WHERE run_id = $1 AND revoked_at IS NULL",
+            "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
         )
-        .bind(run.as_str())
+        .bind(task.as_str())
         .fetch_one(&mut *tx)
         .await
         .unwrap_or(1);
@@ -611,21 +611,21 @@ impl Harness {
         unrevoked == 0
     }
 
-    /// Waits until the run is in `state`, polling the row with a 30 s deadline.
+    /// Waits until the task is in `state`, polling the row with a 30 s deadline.
     ///
     /// Fixed wall-clock budgets assume an unloaded host; on a loaded one the
     /// claim loop, the launch and the stream handshake take seconds. Polling
     /// the observable row state instead makes the wait load-independent.
-    async fn wait_for_state(&self, run: &RunId, state: RunState) -> RunRow {
+    async fn wait_for_state(&self, task: &TaskId, state: TaskState) -> TaskRow {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let row = self.row(run).await;
+            let row = self.row(task).await;
             if row.state == state {
                 return row;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "run {run} never reached {state:?}: stuck in {:?}",
+                "task {task} never reached {state:?}: stuck in {:?}",
                 row.state
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -721,10 +721,10 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
     let principal = harness.principal();
     let request = harness.request(AGENT, json!({"opportunity": "0550"}));
     let created = admission
-        .create_run(&principal, &request)
+        .create_task(&principal, &request)
         .await
         .expect("admitted");
-    assert_eq!(created.state, RunState::Admitted);
+    assert_eq!(created.state, TaskState::Admitted);
     assert_eq!(created.revision.to_string(), "r-1");
 
     let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
@@ -732,7 +732,7 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
     assert_eq!(row.failure_reason, None);
     assert_eq!(row.result, Some(json!({"echo": {"opportunity": "0550"}})));
     assert_eq!(harness.backend.count("start"), 1);
@@ -748,7 +748,7 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
         .events(&created.id)
         .await
         .into_iter()
-        .filter(|event| event.event.r#type == daimyo_types::events::RUN_STATE_V1)
+        .filter(|event| event.event.r#type == daimyo_types::events::TASK_STATE_V1)
         .map(|event| {
             event.event.data["state"]
                 .as_str()
@@ -761,17 +761,17 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
         .events(&created.id)
         .await
         .into_iter()
-        .filter(|event| event.event.r#type == daimyo_types::events::RUN_EVENT_V1)
+        .filter(|event| event.event.r#type == daimyo_types::events::TASK_EVENT_V1)
         .count();
     assert!(relayed >= 1, "the agent's text event is relayed");
 }
 
 #[tokio::test]
-async fn completed_run_records_a_ledger_row() {
+async fn completed_task_records_a_ledger_row() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"opportunity": "0550"})),
         )
@@ -782,12 +782,12 @@ async fn completed_run_records_a_ledger_row() {
     let row = harness.terminal(&created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
 
-    // The fake gateway reports $0.01 of spend for the run's model key.
+    // The fake gateway reports $0.01 of spend for the task's model key.
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let (usd, provisional): (rust_decimal::Decimal, bool) =
-        sqlx::query_as("SELECT usd, provisional FROM ledger WHERE run_id = $1")
+        sqlx::query_as("SELECT usd, provisional FROM ledger WHERE task_id = $1")
             .bind(created.id.as_str())
             .fetch_one(&mut *tx)
             .await
@@ -804,11 +804,11 @@ async fn admission_decisions_are_audited() {
     let principal = harness.principal();
 
     admission
-        .create_run(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 1})))
         .await
         .expect("first admitted");
     admission
-        .create_run(&principal, &harness.request(AGENT, json!({"n": 2})))
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 2})))
         .await
         .expect_err("quota exceeded");
 
@@ -830,10 +830,10 @@ async fn admission_decisions_are_audited() {
 }
 
 #[tokio::test]
-async fn completed_run_writes_archive_objects_to_the_org_bucket() {
+async fn completed_task_writes_archive_objects_to_the_org_bucket() {
     let harness = Harness::new(None).await;
     // The dev stack creates the `daimyo-dev` bucket; point the org at it.
-    // Archive prefixes are per-run, so parallel tests never collide.
+    // Archive prefixes are per-task, so parallel tests never collide.
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let row = daimyo_store::orgs::get(&mut tx, ORG)
         .await
@@ -848,7 +848,7 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
 
     let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"opportunity": "0550"})),
         )
@@ -857,15 +857,15 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
 
     let (engine, shutdown) = start_engine(harness.deps_with_archive(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
 
-    // `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/run.json` exists and
+    // `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/task.json` exists and
     // carries no grant token.
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
     let store: Arc<dyn object_store::ObjectStore> =
         stores.for_bucket("daimyo-dev").expect("bucket");
     let prefix = format!(
-        "runs/{PROJECT}/{AGENT}/{}/{}/{}",
+        "tasks/{PROJECT}/{AGENT}/{}/{}/{}",
         row.created_at.format("%Y"),
         row.created_at.format("%m"),
         created.id
@@ -873,19 +873,19 @@ async fn completed_run_writes_archive_objects_to_the_org_bucket() {
     // The archive is the last settle step, written after the revocation
     // `terminal` waits on: keep the engine alive while polling, or a shutdown
     // abort kills the settle before the PUT lands.
-    let run_json = poll_object(&store, &format!("{prefix}/run.json")).await;
+    let task_json = poll_object(&store, &format!("{prefix}/task.json")).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
-    let run_json: Value = serde_json::from_slice(&run_json).expect("run.json is JSON");
+    let task_json: Value = serde_json::from_slice(&task_json).expect("task.json is JSON");
     assert_eq!(
-        run_json.get("run").and_then(Value::as_str),
+        task_json.get("task").and_then(Value::as_str),
         Some(created.id.as_str())
     );
     assert!(
-        !serde_json::to_vec(&run_json)
+        !serde_json::to_vec(&task_json)
             .map(|bytes| String::from_utf8_lossy(&bytes).contains("sk-test"))
             .unwrap_or(true),
-        "run.json contains no grant token"
+        "task.json contains no grant token"
     );
 }
 
@@ -910,7 +910,7 @@ async fn schema_invalid_result_fails_with_reason_schema() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(STRICT_AGENT, json!({"x": 1})),
         )
@@ -922,7 +922,7 @@ async fn schema_invalid_result_fails_with_reason_schema() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Failed);
+    assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::Schema));
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
@@ -935,7 +935,7 @@ async fn blocked_result_becomes_needs_review() {
     let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"mode": "blocked"})),
         )
@@ -947,7 +947,7 @@ async fn blocked_result_becomes_needs_review() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::NeedsReview);
+    assert_eq!(row.state, TaskState::NeedsReview);
     assert_eq!(row.failure_reason, None);
     let blocked: Blocked =
         serde_json::from_value(row.blocked.expect("blocked payload")).expect("blocked");
@@ -963,7 +963,7 @@ async fn agent_failure_becomes_failed_with_reason_agent_error() {
     let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"mode": "failed"})),
         )
@@ -975,25 +975,25 @@ async fn agent_failure_becomes_failed_with_reason_agent_error() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Failed);
+    assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::AgentError));
     assert_eq!(backend.count("finish"), 1);
 }
 
 #[tokio::test]
-async fn deadline_ends_the_run_in_timed_out() {
+async fn deadline_ends_the_task_in_timed_out() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
     let mut request = harness.request(AGENT, json!({"sleepMs": 60_000}));
     request.deadline = Some(Duration::from_secs(1));
     let created = admission
-        .create_run(&harness.principal(), &request)
+        .create_task(&harness.principal(), &request)
         .await
         .expect("admitted");
 
     let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
-    assert_eq!(row.state, RunState::TimedOut);
+    assert_eq!(row.state, TaskState::TimedOut);
     assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
     // `finish` is the settle step after the revocation `terminal` waits on:
     // poll it while the engine is still running, or the shutdown abort lands
@@ -1022,23 +1022,23 @@ async fn poll_backend(backend: &Arc<RecordingBackend>, call: &str, want: usize) 
 }
 
 #[tokio::test]
-async fn the_same_idempotency_key_returns_the_same_run() {
+async fn the_same_idempotency_key_returns_the_same_task() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
     let principal = harness.principal();
     let request = harness.request(AGENT, json!({"opportunity": "0550"}));
     let first = admission
-        .create_run(&principal, &request)
+        .create_task(&principal, &request)
         .await
         .expect("first");
     let second = admission
-        .create_run(&principal, &request)
+        .create_task(&principal, &request)
         .await
         .expect("second");
     assert_eq!(first.id, second.id);
 
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
         .fetch_one(&mut *tx)
         .await
         .expect("count");
@@ -1047,19 +1047,19 @@ async fn the_same_idempotency_key_returns_the_same_run() {
 }
 
 #[tokio::test]
-async fn quota_rejection_records_a_rejected_run() {
+async fn quota_rejection_records_a_rejected_task() {
     let harness = Harness::new(Some(1)).await;
     let admission = harness.admission(Duration::from_secs(30));
     let principal = harness.principal();
 
     let first = admission
-        .create_run(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 1})))
         .await
         .expect("first admitted");
-    assert_eq!(first.state, RunState::Admitted);
+    assert_eq!(first.state, TaskState::Admitted);
 
     let problem = admission
-        .create_run(&principal, &harness.request(AGENT, json!({"n": 2})))
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 2})))
         .await
         .expect_err("quota exceeded");
     assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
@@ -1068,14 +1068,14 @@ async fn quota_rejection_records_a_rejected_run() {
     assert!(extra(&problem, "retry_after").is_number());
 
     let row = harness.row(&first.id).await;
-    assert_eq!(row.state, RunState::Admitted);
+    assert_eq!(row.state, TaskState::Admitted);
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE state = 'rejected'")
+    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE state = 'rejected'")
         .fetch_one(&mut *tx)
         .await
         .expect("count");
     let reason: String =
-        sqlx::query_scalar("SELECT failure_reason FROM runs WHERE state = 'rejected'")
+        sqlx::query_scalar("SELECT failure_reason FROM tasks WHERE state = 'rejected'")
             .fetch_one(&mut *tx)
             .await
             .expect("reason");
@@ -1093,7 +1093,7 @@ async fn project_quota_rejection_names_the_project_scope() {
         &mut tx,
         ORG,
         PROJECT,
-        &json!({"quotas": {"concurrentRuns": 1}}),
+        &json!({"quotas": {"concurrentTasks": 1}}),
         1,
     )
     .await
@@ -1103,11 +1103,11 @@ async fn project_quota_rejection_names_the_project_scope() {
     let admission = harness.admission(Duration::from_secs(30));
     let principal = harness.principal();
     admission
-        .create_run(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 1})))
         .await
         .expect("first admitted");
     let problem = admission
-        .create_run(&principal, &harness.request(AGENT, json!({"n": 2})))
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 2})))
         .await
         .expect_err("project quota exceeded");
     assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
@@ -1135,7 +1135,7 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
 
     let admission = harness.admission(Duration::from_secs(30));
     let problem = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"n": 1})),
         )
@@ -1147,12 +1147,12 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
     assert!(extra(&problem, "remainingUsd").is_number());
 
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE state = 'rejected'")
+    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE state = 'rejected'")
         .fetch_one(&mut *tx)
         .await
         .expect("count");
     let reason: String =
-        sqlx::query_scalar("SELECT failure_reason FROM runs WHERE state = 'rejected'")
+        sqlx::query_scalar("SELECT failure_reason FROM tasks WHERE state = 'rejected'")
             .fetch_one(&mut *tx)
             .await
             .expect("reason");
@@ -1171,7 +1171,7 @@ async fn policy_denial_creates_no_row() {
         groups: Vec::new(),
     };
     let problem = admission
-        .create_run(&outsider, &harness.request(AGENT, json!({"x": 1})))
+        .create_task(&outsider, &harness.request(AGENT, json!({"x": 1})))
         .await
         .expect_err("policy denied");
     assert_eq!(problem.kind, ProblemKind::PolicyDenied);
@@ -1183,18 +1183,18 @@ async fn policy_denial_creates_no_row() {
     );
 
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
         .fetch_one(&mut *tx)
         .await
         .expect("count");
     let _ = tx.commit().await;
-    assert_eq!(count, 0, "a denied request creates no run row");
+    assert_eq!(count, 0, "a denied request creates no task row");
 }
 
-/// A run principal whose revision allows `agent.operation` creates a child run
+/// A task principal whose revision allows `agent.operation` creates a child task
 /// whose `act` chain links the caller (§7.3, S5).
 #[tokio::test]
-async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
+async fn task_principal_with_allowed_call_creates_child_with_act_chain() {
     let harness = Harness::new(None).await;
     // The caller's revision allows calling `marrow.say`.
     let mut tx = harness.store.engine_tx().await.expect("tx");
@@ -1214,24 +1214,24 @@ async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
     let admission = Admission::new(harness.deps_with_backend_and_authz(
         Duration::from_secs(30),
         harness.backend.clone() as Arc<dyn Backend>,
-        harness.permitting_run_invoke(),
+        harness.permitting_task_invoke(),
     ));
-    let caller_run = RunId::generate();
-    let caller = Principal::Run {
+    let caller_task = TaskId::generate();
+    let caller = Principal::Task {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new("caller").unwrap(),
-        run: caller_run,
+        task: caller_task,
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     };
     let child = admission
-        .create_run(&caller, &harness.request(AGENT, json!({"x": 1})))
+        .create_task(&caller, &harness.request(AGENT, json!({"x": 1})))
         .await
         .expect("allowed call admitted");
 
     let row = harness.row(&child.id).await;
-    let act: Value = row.act.clone().expect("child run stores its act chain");
+    let act: Value = row.act.clone().expect("child task stores its act chain");
     assert_eq!(
         act,
         json!({"sub": caller.sub(), "act": {"sub": "user:shdrch", "act": null}}),
@@ -1241,51 +1241,51 @@ async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
 
     // The child's token carries the chain: supervise it on a backend that
     // captures the launch spec, then read the `act` claim of the minted
-    // Daimyo API grant's run token.
+    // Daimyo API grant's task token.
     let captor = GrantsCaptor::new();
     let supervising = harness.deps_with_backend_and_authz(
         Duration::from_secs(30),
         captor.clone() as Arc<dyn Backend>,
-        harness.permitting_run_invoke(),
+        harness.permitting_task_invoke(),
     );
     let (engine, shutdown) = start_engine(supervising);
     let row = harness.terminal(&child.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
     let token = captor
         .daimyo_api_token()
         .expect("the launch spec carries a Daimyo API grant");
     assert_eq!(
         token_act(&token),
         json!({"sub": caller.sub(), "act": {"sub": "user:shdrch", "act": null}}),
-        "the child run token carries the act chain"
+        "the child task token carries the act chain"
     );
 }
 
-/// A run principal calling an operation outside its revision's `calls` is
-/// denied by `baseline-run-calls` (§7.4 rule 2).
+/// A task principal calling an operation outside its revision's `calls` is
+/// denied by `baseline-task-calls` (§7.4 rule 2).
 #[tokio::test]
-async fn run_principal_calling_outside_its_calls_is_denied() {
+async fn task_principal_calling_outside_its_calls_is_denied() {
     let harness = Harness::new(None).await;
-    // An org permit for the invoke, so the baseline `baseline-run-calls`
+    // An org permit for the invoke, so the baseline `baseline-task-calls`
     // forbid is the only thing that can deny the call.
     let admission = Admission::new(harness.deps_with_backend_and_authz(
         Duration::from_secs(30),
         harness.backend.clone() as Arc<dyn Backend>,
-        harness.permitting_run_invoke(),
+        harness.permitting_task_invoke(),
     ));
     // The seeded revisions allow no calls at all.
-    let caller = Principal::Run {
+    let caller = Principal::Task {
         org: harness.org.clone(),
         project: harness.project.clone(),
         agent: AgentName::new(AGENT).unwrap(),
-        run: RunId::generate(),
+        task: TaskId::generate(),
         revision: RevisionId::from_number(1).unwrap(),
         act: Some(Actor::new("user:shdrch", None)),
     };
     let problem = admission
-        .create_run(&caller, &harness.request(AGENT, json!({"x": 1})))
+        .create_task(&caller, &harness.request(AGENT, json!({"x": 1})))
         .await
         .expect_err("call outside calls denied");
     assert_eq!(problem.kind, ProblemKind::PolicyDenied);
@@ -1294,14 +1294,14 @@ async fn run_principal_calling_outside_its_calls_is_denied() {
     assert!(
         policies
             .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id == "baseline-run-calls")),
-        "the denial names baseline-run-calls, got {policies}"
+            .is_some_and(|ids| ids.iter().any(|id| id == "baseline-task-calls")),
+        "the denial names baseline-task-calls, got {policies}"
     );
 }
 
-/// The engine deletes a run's sandboxes on every terminal transition (§10).
+/// The engine deletes a task's sandboxes on every terminal transition (§10).
 #[tokio::test]
-async fn terminal_run_deletes_its_sandboxes() {
+async fn terminal_task_deletes_its_sandboxes() {
     let harness = Harness::new(None).await;
     let cleaner = RecordingCleaner::new();
     let deps = harness.deps_with_sandbox(
@@ -1310,7 +1310,7 @@ async fn terminal_run_deletes_its_sandboxes() {
     );
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"x": 1})),
         )
@@ -1319,7 +1319,7 @@ async fn terminal_run_deletes_its_sandboxes() {
 
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
     // Settlement runs after the terminal transition (and after the
     // revocation `terminal` waits on): poll the effect while the engine is
     // still running. Shutting down first aborts the supervisor mid-settle and
@@ -1330,21 +1330,21 @@ async fn terminal_run_deletes_its_sandboxes() {
     assert_eq!(
         cleaner.cleaned(),
         vec![created.id.clone()],
-        "settle_terminal cleaned the run's sandboxes"
+        "settle_terminal cleaned the task's sandboxes"
     );
 
     // The sweeper path cleans too: the broker sweep's finish closure calls the
-    // same helper for a terminal run the supervisor never settled.
+    // same helper for a terminal task the supervisor never settled.
     let second = RecordingCleaner::new();
     let finish_deps = harness.deps_with_sandbox(
         Duration::from_secs(30),
         second.clone() as Arc<dyn daimyo_engine::SandboxCleaner>,
     );
-    daimyo_engine::cleanup_run_sandboxes(&finish_deps, &created.id).await;
+    daimyo_engine::cleanup_task_sandboxes(&finish_deps, &created.id).await;
     assert_eq!(
         second.cleaned(),
         vec![created.id.clone()],
-        "the sweeper finish path cleaned the run's sandboxes"
+        "the sweeper finish path cleaned the task's sandboxes"
     );
 }
 
@@ -1353,7 +1353,7 @@ async fn cross_org_reads_are_policy_denied() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"x": 1})),
         )
@@ -1384,10 +1384,10 @@ async fn cross_org_reads_are_policy_denied() {
         admission
             .list(
                 &outsider,
-                &ListRuns {
+                &ListTasks {
                     org: Some(harness.org.clone()),
                     limit: 10,
-                    ..ListRuns::default()
+                    ..ListTasks::default()
                 },
             )
             .await
@@ -1414,7 +1414,7 @@ async fn invalid_input_is_rejected_with_schema_errors() {
     request.input = json!("not an object");
     let problem = harness
         .admission(Duration::from_secs(30))
-        .create_run(&harness.principal(), &request)
+        .create_task(&harness.principal(), &request)
         .await
         .expect_err("invalid input");
     assert_eq!(problem.kind, ProblemKind::InvalidInput);
@@ -1436,7 +1436,7 @@ async fn an_unready_revision_is_a_revision_not_ready_problem() {
     tx.commit().await.expect("unready");
     let problem = harness
         .admission(Duration::from_secs(30))
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"x": 1})),
         )
@@ -1447,12 +1447,12 @@ async fn an_unready_revision_is_a_revision_not_ready_problem() {
 }
 
 #[tokio::test]
-async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
+async fn killing_the_engine_mid_task_lets_another_replica_finish_it() {
     let harness = Harness::new(None).await;
     let deps = harness.deps(LEASE_TTL);
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"sleepMs": 4_000})),
         )
@@ -1460,14 +1460,16 @@ async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
         .expect("admitted");
 
     let (first, first_shutdown) = start_engine(deps.clone());
-    // Wait until the run is streaming, then kill the replica without a shutdown.
+    // Wait until the task is streaming, then kill the replica without a shutdown.
     // Polls the observable row state (30 s): a fixed 200×25 ms budget assumes
     // an unloaded host and exhausts under load before `running` lands.
-    harness.wait_for_state(&created.id, RunState::Running).await;
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
     first.abort();
     let _ = first_shutdown;
 
-    // The lease expires; a second replica adopts the run and finishes it. It
+    // The lease expires; a second replica adopts the task and finishes it. It
     // has its own replica id: a crashed replica's lease and lock belong to a
     // different owner than the adopter's.
     let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
@@ -1475,12 +1477,12 @@ async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
     second_shutdown.cancel();
     second.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
     assert_eq!(row.result, Some(json!({"echo": {"sleepMs": 4_000}})));
     assert_eq!(
         harness.row(&created.id).await.a2a_task_id.as_deref(),
         Some("task-1"),
-        "the adopted run resubscribed to the task the first replica recorded"
+        "the adopted task resubscribed to the task the first replica recorded"
     );
     assert_eq!(
         harness.backend.count("start"),
@@ -1492,12 +1494,12 @@ async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
 }
 
 #[tokio::test]
-async fn a_vanished_backend_instance_ends_the_run_in_lost() {
+async fn a_vanished_backend_instance_ends_the_task_in_lost() {
     let harness = Harness::new(None).await;
     let deps = harness.deps(LEASE_TTL);
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"sleepMs": 4_000})),
         )
@@ -1505,7 +1507,9 @@ async fn a_vanished_backend_instance_ends_the_run_in_lost() {
         .expect("admitted");
 
     let (first, first_shutdown) = start_engine(deps.clone());
-    harness.wait_for_state(&created.id, RunState::Running).await;
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
     first.abort();
     let _ = first_shutdown;
     harness.backend.vanish();
@@ -1515,25 +1519,25 @@ async fn a_vanished_backend_instance_ends_the_run_in_lost() {
     second_shutdown.cancel();
     second.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Lost);
+    assert_eq!(row.state, TaskState::Lost);
     assert_eq!(row.failure_reason, Some(FailureReason::Lost));
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
 
 #[tokio::test]
-async fn an_admitted_run_past_its_deadline_is_not_stranded() {
+async fn an_admitted_task_past_its_deadline_is_not_stranded() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(LEASE_TTL);
     let mut request = harness.request(AGENT, json!({"sleepMs": 5_000}));
     request.deadline = Some(Duration::from_millis(300));
     let created = admission
-        .create_run(&harness.principal(), &request)
+        .create_task(&harness.principal(), &request)
         .await
         .expect("admitted");
     // No engine runs, so nobody claims it and its deadline passes. The wait
-    // is derived from the run's own deadline plus the lease: the adoption arm
-    // that ends it only sees the run once the deadline has passed, and the
+    // is derived from the task's own deadline plus the lease: the adoption arm
+    // that ends it only sees the task once the deadline has passed, and the
     // claim arm must have had a chance to see it first.
     let wait = Duration::from_millis(300) + LEASE_TTL + Duration::from_secs(1);
     tokio::time::sleep(wait).await;
@@ -1547,17 +1551,17 @@ async fn an_admitted_run_past_its_deadline_is_not_stranded() {
     assert_eq!(
         harness.keys.created().len(),
         0,
-        "no grants are minted for a run that never launches"
+        "no grants are minted for a task that never launches"
     );
 }
 
 #[tokio::test]
-async fn cancelling_a_running_run_ends_in_canceled() {
+async fn cancelling_a_running_task_ends_in_canceled() {
     let harness = Harness::new(None).await;
     let deps = harness.deps(Duration::from_secs(30));
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"sleepMs": 60_000})),
         )
@@ -1565,15 +1569,17 @@ async fn cancelling_a_running_run_ends_in_canceled() {
         .expect("admitted");
 
     let (engine, shutdown) = start_engine(deps.clone());
-    harness.wait_for_state(&created.id, RunState::Running).await;
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
     let canceled = admission
         .cancel(&harness.principal(), &created.id, None)
         .await
         .expect("cancel");
-    assert_eq!(canceled.state, RunState::Running);
+    assert_eq!(canceled.state, TaskState::Running);
 
     let row = harness.terminal(&created.id).await;
-    assert_eq!(row.state, RunState::Canceled);
+    assert_eq!(row.state, TaskState::Canceled);
     assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
     // Same settle race as the deadline test: `finish` lands after the
     // revocation `terminal` waits on, so poll it before shutting down.
@@ -1586,13 +1592,13 @@ async fn cancelling_a_running_run_ends_in_canceled() {
 }
 
 #[tokio::test]
-async fn a_start_failure_ends_the_run_in_failed_start() {
+async fn a_start_failure_ends_the_task_in_failed_start() {
     let harness = Harness::new(None).await;
     let backend = Arc::new(FailingBackend::new());
     let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"x": 1})),
         )
@@ -1604,12 +1610,12 @@ async fn a_start_failure_ends_the_run_in_failed_start() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Failed);
+    assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::Start));
     assert_eq!(
         backend.count("finish"),
         0,
-        "a run that never started has nothing to finish"
+        "a task that never started has nothing to finish"
     );
     assert_eq!(
         harness.keys.deleted(),
@@ -1619,14 +1625,14 @@ async fn a_start_failure_ends_the_run_in_failed_start() {
 }
 
 #[tokio::test]
-async fn listing_runs_pages_newest_first() {
+async fn listing_tasks_pages_newest_first() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
     let principal = harness.principal();
     let mut ids = Vec::new();
     for n in 0..3 {
         let created = admission
-            .create_run(&principal, &harness.request(AGENT, json!({"n": n})))
+            .create_task(&principal, &harness.request(AGENT, json!({"n": n})))
             .await
             .expect("admitted");
         ids.push(created.id);
@@ -1634,9 +1640,9 @@ async fn listing_runs_pages_newest_first() {
     let page = admission
         .list(
             &principal,
-            &ListRuns {
+            &ListTasks {
                 limit: 2,
-                ..ListRuns::default()
+                ..ListTasks::default()
             },
         )
         .await
@@ -1648,10 +1654,10 @@ async fn listing_runs_pages_newest_first() {
     let next = admission
         .list(
             &principal,
-            &ListRuns {
+            &ListTasks {
                 limit: 2,
                 cursor: page.next_cursor,
-                ..ListRuns::default()
+                ..ListTasks::default()
             },
         )
         .await
@@ -1670,7 +1676,7 @@ struct ScriptedBackend {
 impl ScriptedBackend {
     /// Starts the scripted agent this backend serves.
     ///
-    /// The mode is read from the run input, so one agent serves every mode;
+    /// The mode is read from the task input, so one agent serves every mode;
     /// `mode` only documents what the caller built this backend for.
     async fn new(mode: Mode) -> Self {
         let _ = mode;
@@ -1694,7 +1700,10 @@ impl ScriptedBackend {
 impl Backend for ScriptedBackend {
     async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.calls.lock().expect("lock").push("start".to_owned());
-        Ok((Handle(json!({"run": "scripted"})), self.agent.url().clone()))
+        Ok((
+            Handle(json!({"task": "scripted"})),
+            self.agent.url().clone(),
+        ))
     }
 
     async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
@@ -1774,7 +1783,7 @@ impl Backend for FailingBackend {
     }
 }
 
-/// Records the run ids the engine reports as terminal.
+/// Records the task ids the engine reports as terminal.
 struct RecordingHook {
     calls: Mutex<Vec<String>>,
 }
@@ -1792,9 +1801,9 @@ impl RecordingHook {
 }
 
 #[async_trait]
-impl daimyo_engine::RunTerminal for RecordingHook {
-    async fn on_run_terminal(&self, run_id: &str) {
-        self.calls.lock().expect("lock").push(run_id.to_owned());
+impl daimyo_engine::TaskTerminal for RecordingHook {
+    async fn on_task_terminal(&self, task_id: &str) {
+        self.calls.lock().expect("lock").push(task_id.to_owned());
     }
 }
 
@@ -1816,7 +1825,7 @@ fn deps_with_hook(harness: &Harness, hook: Arc<RecordingHook>) -> Arc<daimyo_eng
 }
 
 #[tokio::test]
-async fn terminal_runs_of_workflow_steps_call_the_workflow_hook() {
+async fn terminal_tasks_of_workflow_steps_call_the_workflow_hook() {
     let harness = Harness::new(None).await;
     let hook = RecordingHook::new();
     let deps = deps_with_hook(&harness, hook.clone());
@@ -1824,13 +1833,13 @@ async fn terminal_runs_of_workflow_steps_call_the_workflow_hook() {
     let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
     request.trigger = TriggerInfo::new(TriggerKind::Workflow, "user:shdrch");
     let created = admission
-        .create_run(&harness.principal(), &request)
+        .create_task(&harness.principal(), &request)
         .await
         .expect("admitted");
 
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
     // The hook fires after `finish_terminal` returns, i.e. after everything
     // `terminal` waits on: poll it while the engine is still running, or a
     // shutdown abort lands between the state commit and the hook call.
@@ -1841,47 +1850,47 @@ async fn terminal_runs_of_workflow_steps_call_the_workflow_hook() {
     assert_eq!(
         hook.calls(),
         vec![created.id.to_string()],
-        "the workflow step's run wakes its workflow once"
+        "the workflow step's task wakes its workflow once"
     );
 }
-/// Polls until `cleaner` recorded `run`, with a 30 s deadline.
-async fn poll_cleaned(cleaner: &Arc<RecordingCleaner>, run: &RunId) {
+/// Polls until `cleaner` recorded `task`, with a 30 s deadline.
+async fn poll_cleaned(cleaner: &Arc<RecordingCleaner>, task: &TaskId) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if cleaner.cleaned() == vec![run.clone()] {
+        if cleaner.cleaned() == vec![task.clone()] {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "sandbox cleanup for run {run} never landed"
+            "sandbox cleanup for task {task} never landed"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
-/// Polls until `hook` recorded `run`, with a 30 s deadline.
-async fn poll_hook(hook: &Arc<RecordingHook>, run: &RunId) {
+/// Polls until `hook` recorded `task`, with a 30 s deadline.
+async fn poll_hook(hook: &Arc<RecordingHook>, task: &TaskId) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if hook.calls() == vec![run.to_string()] {
+        if hook.calls() == vec![task.to_string()] {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "workflow hook for run {run} never fired"
+            "workflow hook for task {task} never fired"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 #[tokio::test]
-async fn terminal_runs_of_api_calls_do_not_call_the_workflow_hook() {
+async fn terminal_tasks_of_api_calls_do_not_call_the_workflow_hook() {
     let harness = Harness::new(None).await;
     let hook = RecordingHook::new();
     let deps = deps_with_hook(&harness, hook.clone());
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"opportunity": "0550"})),
         )
@@ -1893,15 +1902,15 @@ async fn terminal_runs_of_api_calls_do_not_call_the_workflow_hook() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert_eq!(row.state, RunState::Succeeded);
-    assert!(hook.calls().is_empty(), "api runs never wake a workflow");
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert!(hook.calls().is_empty(), "api tasks never wake a workflow");
 }
 
-/// A run whose revision grants an mcp server gets `DAIMYO_MCP_SERVERS` in
+/// A task whose revision grants an mcp server gets `DAIMYO_MCP_SERVERS` in
 /// its launch env (§9.1, §13.3): one entry per mcp grant, in spec order.
-/// Runs without mcp grants get no such variable.
+/// Tasks without mcp grants get no such variable.
 #[tokio::test]
-async fn launched_runs_carry_mcp_servers_in_their_env() {
+async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("engine transaction");
     let compiled = daimyo_config::CompiledRevision {
@@ -1938,7 +1947,7 @@ async fn launched_runs_carry_mcp_servers_in_their_env() {
                     url: "http://deskplane-mcp.deskplane.svc:8100/mcp"
                         .parse()
                         .unwrap(),
-                    auth: McpAuth::RunToken {
+                    auth: McpAuth::TaskToken {
                         audience: "deskplane".to_owned(),
                     },
                     tools: Some(vec!["browser_open".to_owned()]),
@@ -1968,7 +1977,7 @@ async fn launched_runs_carry_mcp_servers_in_their_env() {
 
     let admission = harness.admission(Duration::from_secs(30));
     let created = admission
-        .create_run(
+        .create_task(
             &harness.principal(),
             &harness.request(AGENT, json!({"opportunity": "0550"})),
         )
@@ -1981,7 +1990,7 @@ async fn launched_runs_carry_mcp_servers_in_their_env() {
     let row = harness.terminal(&created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
 
     let env = captor.env.lock().expect("lock").clone();
     assert_eq!(

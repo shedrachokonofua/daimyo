@@ -1,32 +1,32 @@
 //! Terminal settlement: spend, ledger, revocation, archive (§8.4).
 //!
 //! [`settle_terminal`] runs after the terminal transition commits: it reads
-//! the final spend for the run's model keys from LiteLLM, records the `ledger`
+//! the final spend for the task's model keys from LiteLLM, records the `ledger`
 //! row (provisional when LiteLLM reports no spend yet), revokes the grants,
-//! finishes the backend instance, clears `runs.backend_handle`, and writes the
-//! [`RunArchive`] record. Every step is idempotent, and the broker sweeper
+//! finishes the backend instance, clears `tasks.backend_handle`, and writes the
+//! [`TaskArchive`] record. Every step is idempotent, and the broker sweeper
 //! retries whatever did not complete: ledger reconciliation for provisional
-//! rows, revocation for unrevoked grants, and finish for terminal runs that
+//! rows, revocation for unrevoked grants, and finish for terminal tasks that
 //! still carry a backend handle.
 
 use std::sync::Arc;
 
 use chrono::Utc;
-use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, RunRecord, Timings};
+use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, TaskRecord, Timings};
 use daimyo_store::ledger::LedgerRow;
-use daimyo_store::runs::{self, RunRow};
-use daimyo_types::ids::RunId;
+use daimyo_store::tasks::{self, TaskRow};
+use daimyo_types::ids::TaskId;
 use rust_decimal::Decimal;
 use tracing::warn;
 
 use crate::deps::EngineDeps;
 
-/// Settles a terminal run: ledger, revocation, finish, archive (§8.4).
+/// Settles a terminal task: ledger, revocation, finish, archive (§8.4).
 ///
 /// Failures are logged, never returned: the terminal transition already
 /// committed, and the sweeper retries each step independently.
-pub async fn settle_terminal(deps: &Arc<EngineDeps>, run: &RunId) {
-    let row = match load_row(deps, run).await {
+pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
+    let row = match load_row(deps, task).await {
         Some(row) => row,
         None => return,
     };
@@ -34,50 +34,50 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, run: &RunId) {
         return;
     }
     let spend = record_spend(deps, &row).await;
-    revoke(deps, run).await;
+    revoke(deps, task).await;
     finish_backend(deps, &row).await;
-    cleanup_run_sandboxes(deps, run).await;
+    cleanup_task_sandboxes(deps, task).await;
     write_archive(deps, &row, spend).await;
     observe(deps, &row, spend);
 }
 
-/// Deletes the run's sandboxes, idempotently (§10).
+/// Deletes the task's sandboxes, idempotently (§10).
 ///
 /// Both terminal paths call this: [`settle_terminal`] after the supervisor's
-/// terminal transition, and the broker sweeper's finish closure for runs the
+/// terminal transition, and the broker sweeper's finish closure for tasks the
 /// supervisor never settled. Failures are logged inside the port, never
 /// returned: the next sweep retries.
-pub async fn cleanup_run_sandboxes(deps: &Arc<EngineDeps>, run: &RunId) {
+pub async fn cleanup_task_sandboxes(deps: &Arc<EngineDeps>, task: &TaskId) {
     let Some(cleaner) = deps.sandbox.clone() else {
         return;
     };
-    cleaner.delete_owned_by_run(run).await;
+    cleaner.delete_owned_by_task(task).await;
 }
 
-/// Records the run's spend in `ledger`, returning the USD figure when known.
+/// Records the task's spend in `ledger`, returning the USD figure when known.
 ///
-/// The spend is the sum of `ModelKeys::spend` over the run's unrevoked model
+/// The spend is the sum of `ModelKeys::spend` over the task's unrevoked model
 /// grants. When LiteLLM reports no spend yet the row is recorded provisional
 /// with `0 USD`; [`reconcile_provisional`] replaces it once the gateway knows.
-async fn record_spend(deps: &Arc<EngineDeps>, row: &RunRow) -> Option<f64> {
-    let run = match row.run_id() {
-        Ok(run) => run,
+async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<f64> {
+    let task = match row.task_id() {
+        Ok(task) => task,
         Err(err) => {
-            warn!(run = %row.id, error = %err, "ledger record skipped: bad run id");
+            warn!(task = %row.id, error = %err, "ledger record skipped: bad task id");
             return None;
         }
     };
     let mut tx = match deps.store.engine_tx().await {
         Ok(tx) => tx,
         Err(err) => {
-            warn!(%run, error = %err, "ledger record skipped: no transaction");
+            warn!(%task, error = %err, "ledger record skipped: no transaction");
             return None;
         }
     };
-    let grants = match daimyo_store::grants::list_unrevoked_for_run(&mut tx, &run).await {
+    let grants = match daimyo_store::grants::list_unrevoked_for_task(&mut tx, &task).await {
         Ok(grants) => grants,
         Err(err) => {
-            warn!(%run, error = %err, "ledger record skipped: grants unreadable");
+            warn!(%task, error = %err, "ledger record skipped: grants unreadable");
             return None;
         }
     };
@@ -96,23 +96,23 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &RunRow) -> Option<f64> {
                 known = true;
             }
             Ok(None) => {}
-            Err(err) => warn!(%run, key = %grant.id, error = %err, "spend read failed"),
+            Err(err) => warn!(%task, key = %grant.id, error = %err, "spend read failed"),
         }
     }
     let (usd, provisional) = if known { (total, false) } else { (0.0, true) };
     let ledger_row = match ledger_row(row, usd, provisional) {
         Ok(ledger_row) => ledger_row,
         Err(err) => {
-            warn!(%run, error = %err, "ledger record skipped: bad row");
+            warn!(%task, error = %err, "ledger record skipped: bad row");
             return None;
         }
     };
     if let Err(err) = daimyo_store::ledger::record(&mut tx, &ledger_row).await {
-        warn!(%run, error = %err, "ledger record failed");
+        warn!(%task, error = %err, "ledger record failed");
         return None;
     }
     if let Err(err) = tx.commit().await {
-        warn!(%run, error = %err, "ledger record did not commit");
+        warn!(%task, error = %err, "ledger record did not commit");
         return None;
     }
     if known { Some(total) } else { None }
@@ -148,18 +148,18 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
                 continue;
             }
         };
-        let run: RunId = match stale.run_id.parse() {
-            Ok(run) => run,
+        let task: TaskId = match stale.task_id.parse() {
+            Ok(task) => task,
             Err(_) => continue,
         };
-        let grants = match daimyo_store::grants::list_unrevoked_for_run(&mut tx, &run).await {
+        let grants = match daimyo_store::grants::list_unrevoked_for_task(&mut tx, &task).await {
             Ok(grants) => grants,
             Err(_) => continue,
         };
-        // Revoked grants deleted their LiteLLM keys: fall back to the run row
-        // so a finished run's figure is still found.
+        // Revoked grants deleted their LiteLLM keys: fall back to the task row
+        // so a finished task's figure is still found.
         let grants = if grants.is_empty() {
-            match daimyo_store::grants::list_for_run(&mut tx, &run).await {
+            match daimyo_store::grants::list_for_task(&mut tx, &task).await {
                 Ok(grants) => grants,
                 Err(_) => continue,
             }
@@ -181,7 +181,7 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
                     known = true;
                 }
                 Ok(None) => {}
-                Err(err) => warn!(run = %stale.run_id, error = %err, "spend re-read failed"),
+                Err(err) => warn!(task = %stale.task_id, error = %err, "spend re-read failed"),
             }
         }
         if !known {
@@ -193,80 +193,80 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
             ..stale.clone()
         };
         if let Err(err) = daimyo_store::ledger::record(&mut tx, &updated).await {
-            warn!(run = %updated.run_id, error = %err, "provisional reconciliation failed");
+            warn!(task = %updated.task_id, error = %err, "provisional reconciliation failed");
             continue;
         }
         if let Err(err) = tx.commit().await {
-            warn!(run = %updated.run_id, error = %err, "provisional reconciliation did not commit");
+            warn!(task = %updated.task_id, error = %err, "provisional reconciliation did not commit");
         }
     }
 }
 
-/// Revokes the run's grants, idempotently.
-async fn revoke(deps: &Arc<EngineDeps>, run: &RunId) {
+/// Revokes the task's grants, idempotently.
+async fn revoke(deps: &Arc<EngineDeps>, task: &TaskId) {
     let Ok(mut tx) = deps.store.engine_tx().await else {
-        warn!(%run, "grant revocation could not start");
+        warn!(%task, "grant revocation could not start");
         return;
     };
-    if let Err(err) = deps.broker.revoke(&mut tx, run).await {
-        warn!(%run, error = %err, "grant revocation failed");
+    if let Err(err) = deps.broker.revoke(&mut tx, task).await {
+        warn!(%task, error = %err, "grant revocation failed");
         return;
     }
     if let Err(err) = tx.commit().await {
-        warn!(%run, error = %err, "grant revocation did not commit");
+        warn!(%task, error = %err, "grant revocation did not commit");
     }
 }
 
-/// Finishes the backend instance and clears `runs.backend_handle`.
+/// Finishes the backend instance and clears `tasks.backend_handle`.
 ///
 /// Clearing the handle is what stops the sweeper retrying the finish: a
-/// terminal run with no handle is settled, and a finish that failed keeps its
+/// terminal task with no handle is settled, and a finish that failed keeps its
 /// handle for the next sweep.
-async fn finish_backend(deps: &Arc<EngineDeps>, row: &RunRow) {
+async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
     let Some(handle_value) = row.backend_handle.clone() else {
         return;
     };
-    let Ok(run) = row.run_id() else { return };
+    let Ok(task) = row.task_id() else { return };
     let handle = daimyo_launcher::Handle(handle_value);
     if let Err(err) = deps.backend.finish(&handle).await {
-        warn!(%run, error = %err, "backend finish failed");
+        warn!(%task, error = %err, "backend finish failed");
         return;
     }
     let Ok(mut tx) = deps.store.engine_tx().await else {
-        warn!(%run, "backend handle could not be cleared");
+        warn!(%task, "backend handle could not be cleared");
         return;
     };
-    if let Err(err) = runs::clear_backend_handle(&mut tx, &run).await {
-        warn!(%run, error = %err, "backend handle could not be cleared");
+    if let Err(err) = tasks::clear_backend_handle(&mut tx, &task).await {
+        warn!(%task, error = %err, "backend handle could not be cleared");
         return;
     }
     if let Err(err) = tx.commit().await {
-        warn!(%run, error = %err, "backend handle clear did not commit");
+        warn!(%task, error = %err, "backend handle clear did not commit");
     }
 }
 
-/// Writes the run's archive record to the org bucket (§15.1).
-async fn write_archive(deps: &Arc<EngineDeps>, row: &RunRow, spend: Option<f64>) {
+/// Writes the task's archive record to the org bucket (§15.1).
+async fn write_archive(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>) {
     let Some(archive) = deps.archive.clone() else {
         return;
     };
-    let Ok(run) = row.run_id() else { return };
+    let Ok(task) = row.task_id() else { return };
     let bucket = match org_bucket(deps, row).await {
         Some(bucket) => bucket,
         None => return,
     };
-    let record = match run_record(deps, row, spend).await {
+    let record = match task_record(deps, row, spend).await {
         Some(record) => record,
         None => return,
     };
-    let events = run_events(deps, &run).await;
+    let events = task_events(deps, &task).await;
     if let Err(err) = archive.write(&bucket, &record, &events).await {
-        warn!(%run, error = %err, "archive write failed");
+        warn!(%task, error = %err, "archive write failed");
     }
 }
 
-/// Records the terminal metrics for the run (§15.4).
-fn observe(deps: &Arc<EngineDeps>, row: &RunRow, spend: Option<f64>) {
+/// Records the terminal metrics for the task (§15.4).
+fn observe(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>) {
     let duration = row
         .ended_at
         .unwrap_or_else(Utc::now)
@@ -288,21 +288,21 @@ fn observe(deps: &Arc<EngineDeps>, row: &RunRow, spend: Option<f64>) {
             duration_secs: duration,
             spend_usd: spend,
         });
-    // Keep the active-run gauge honest without a separate scan loop: every
+    // Keep the active-task gauge honest without a separate scan loop: every
     // settlement decrements from a fresh count is expensive, so the gauge is
     // refreshed on read in the metrics handler; here only the counters move.
 }
 
-/// Loads one run row.
-async fn load_row(deps: &Arc<EngineDeps>, run: &RunId) -> Option<RunRow> {
+/// Loads one task row.
+async fn load_row(deps: &Arc<EngineDeps>, task: &TaskId) -> Option<TaskRow> {
     let mut tx = deps.store.engine_tx().await.ok()?;
-    let row = runs::get(&mut tx, run).await.ok()??;
+    let row = tasks::get(&mut tx, task).await.ok()??;
     let _ = tx.commit().await;
     Some(row)
 }
 
 /// The org's archive bucket from its mirrored spec.
-async fn org_bucket(deps: &Arc<EngineDeps>, row: &RunRow) -> Option<String> {
+async fn org_bucket(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<String> {
     let mut tx = deps.store.engine_tx().await.ok()?;
     let org_row = daimyo_store::orgs::get(&mut tx, &row.org_id).await.ok()??;
     let _ = tx.commit().await;
@@ -314,8 +314,12 @@ async fn org_bucket(deps: &Arc<EngineDeps>, row: &RunRow) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Builds the archive record for the run.
-async fn run_record(deps: &Arc<EngineDeps>, row: &RunRow, spend: Option<f64>) -> Option<RunRecord> {
+/// Builds the archive record for the task.
+async fn task_record(
+    deps: &Arc<EngineDeps>,
+    row: &TaskRow,
+    spend: Option<f64>,
+) -> Option<TaskRecord> {
     let mut tx = deps.store.engine_tx().await.ok()?;
     let org: daimyo_types::ids::OrgName = row.org_id.parse().ok()?;
     let project: daimyo_types::ids::ProjectName = row.project.parse().ok()?;
@@ -328,16 +332,16 @@ async fn run_record(deps: &Arc<EngineDeps>, row: &RunRow, spend: Option<f64>) ->
             .ok()??;
     let compiled: daimyo_config::CompiledRevision =
         serde_json::from_value(revision_row.compiled).ok()?;
-    let run: RunId = row.run_id().ok()?;
-    let grants = daimyo_store::grants::list_for_run(&mut tx, &run)
+    let task: TaskId = row.task_id().ok()?;
+    let grants = daimyo_store::grants::list_for_task(&mut tx, &task)
         .await
         .unwrap_or_default()
         .into_iter()
         .map(|row| ArchivedGrant::from_row(&row))
         .collect();
     let _ = tx.commit().await;
-    Some(RunRecord {
-        run,
+    Some(TaskRecord {
+        task,
         org,
         project,
         agent,
@@ -362,21 +366,24 @@ async fn run_record(deps: &Arc<EngineDeps>, row: &RunRow, spend: Option<f64>) ->
     })
 }
 
-/// Every CloudEvent of the run, oldest first.
-async fn run_events(deps: &Arc<EngineDeps>, run: &RunId) -> Vec<daimyo_types::events::CloudEvent> {
+/// Every CloudEvent of the task, oldest first.
+async fn task_events(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+) -> Vec<daimyo_types::events::CloudEvent> {
     let mut tx = match deps.store.engine_tx().await {
         Ok(tx) => tx,
         Err(_) => return Vec::new(),
     };
-    let rows = daimyo_store::run_events::list_after(&mut tx, run, None, i64::MAX)
+    let rows = daimyo_store::task_events::list_after(&mut tx, task, None, i64::MAX)
         .await
         .unwrap_or_default();
     let _ = tx.commit().await;
     rows.into_iter().map(|row| row.event).collect()
 }
 
-/// A `ledger` row for the run, keyed to the current UTC month.
-fn ledger_row(row: &RunRow, usd: f64, provisional: bool) -> Result<LedgerRow, String> {
+/// A `ledger` row for the task, keyed to the current UTC month.
+fn ledger_row(row: &TaskRow, usd: f64, provisional: bool) -> Result<LedgerRow, String> {
     let today = Utc::now().date_naive();
     let month = chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
         .ok_or_else(|| "the first of a month exists".to_owned())?;
@@ -390,7 +397,7 @@ fn ledger_row(row: &RunRow, usd: f64, provisional: bool) -> Result<LedgerRow, St
             .parse()
             .map_err(|err: daimyo_types::ids::IdError| err.to_string())?,
         agent: row.agent.clone(),
-        run_id: row.id.clone(),
+        task_id: row.id.clone(),
         month,
         usd: usd_decimal(usd),
         provisional,

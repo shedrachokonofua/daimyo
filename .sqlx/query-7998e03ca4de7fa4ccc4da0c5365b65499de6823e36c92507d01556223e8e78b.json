@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT org_id, project, agent, task_id, month, usd, provisional\n        FROM ledger\n        WHERE provisional AND recorded_at < $1\n        ORDER BY recorded_at\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "agent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "agent"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "month",
+        "type_info": "Date",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "month"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "usd",
+        "type_info": "Numeric",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "usd"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "provisional",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "provisional"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7998e03ca4de7fa4ccc4da0c5365b65499de6823e36c92507d01556223e8e78b"
+}

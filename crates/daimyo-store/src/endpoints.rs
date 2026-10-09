@@ -9,11 +9,11 @@ use crate::error::Result;
 pub struct EndpointRow {
     /// Endpoint name, e.g. `stable`.
     pub name: String,
-    /// Revision new runs are routed to.
+    /// Revision new tasks are routed to.
     pub revision: String,
     /// Canary revision, when the endpoint splits traffic.
     pub canary_revision: Option<String>,
-    /// Share of new runs routed to the canary, 0–100.
+    /// Share of new tasks routed to the canary, 0–100.
     pub canary_weight: Option<i32>,
 }
 

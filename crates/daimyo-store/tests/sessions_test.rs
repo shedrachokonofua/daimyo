@@ -11,14 +11,14 @@ use serde_json::json;
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 
-use daimyo_store::runs::{self, NewRun};
 use daimyo_store::sessions::{
     self, NewSession, SessionFilter, count_hot_by_org, expired_idle, next_pending_turn,
 };
+use daimyo_store::tasks::{self, NewTask};
 use daimyo_store::{Store, create_test_database};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::RunState;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::session::SessionState;
+use daimyo_types::task::TaskState;
 
 /// The maintenance database URL; tests create their own database inside it.
 fn base_url() -> String {
@@ -70,9 +70,9 @@ fn new_session(id: &str, org: &str) -> NewSession {
     }
 }
 
-fn new_turn(id: &str, session: &str, state: RunState) -> NewRun {
-    NewRun {
-        id: RunId::new(id).unwrap(),
+fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
+    NewTask {
+        id: TaskId::new(id).unwrap(),
         org: OrgName::new("seven30").unwrap(),
         project: ProjectName::new("marrow").unwrap(),
         agent: AgentName::new("notes").unwrap(),
@@ -146,7 +146,7 @@ async fn session_crud_round_trips() {
     sessions::set_pod_handle(
         &mut conn,
         &session.parse().unwrap(),
-        Some(&json!({"pod": "seven30-runs/session-01j"})),
+        Some(&json!({"pod": "seven30-tasks/session-01j"})),
     )
     .await
     .expect("set handle");
@@ -156,7 +156,7 @@ async fn session_crud_round_trips() {
         .expect("row");
     assert_eq!(
         row.pod_handle,
-        Some(json!({"pod": "seven30-runs/session-01j"}))
+        Some(json!({"pod": "seven30-tasks/session-01j"}))
     );
     sessions::set_pod_handle(&mut conn, &session.parse().unwrap(), None)
         .await
@@ -369,20 +369,20 @@ async fn next_pending_turn_drains_in_created_at_order() {
 
     let older = "01JA0EXK2CHVARG90P8QW3S7D0";
     let newer = "01JA0EXK2CHVARG90P8QW3S7D1";
-    runs::insert(&mut conn, &new_turn(older, session, RunState::Pending))
+    tasks::insert(&mut conn, &new_turn(older, session, TaskState::Pending))
         .await
         .expect("insert older turn");
-    runs::insert(&mut conn, &new_turn(newer, session, RunState::Pending))
+    tasks::insert(&mut conn, &new_turn(newer, session, TaskState::Pending))
         .await
         .expect("insert newer turn");
     // An admitted turn is already being driven; other sessions' turns are out of scope.
-    let driven = new_turn("01JA0EXK2CHVARG90P8QW3S7D2", session, RunState::Admitted);
-    runs::insert(&mut conn, &driven)
+    let driven = new_turn("01JA0EXK2CHVARG90P8QW3S7D2", session, TaskState::Admitted);
+    tasks::insert(&mut conn, &driven)
         .await
         .expect("insert driven");
-    let mut foreign = new_turn("01JA0EXK2CHVARG90P8QW3S7D3", "other", RunState::Pending);
+    let mut foreign = new_turn("01JA0EXK2CHVARG90P8QW3S7D3", "other", TaskState::Pending);
     foreign.session_id = Some("01JA0EXK2CHVARG90P8QW3S7D9".to_owned());
-    runs::insert(&mut conn, &foreign)
+    tasks::insert(&mut conn, &foreign)
         .await
         .expect("insert foreign");
 
@@ -393,15 +393,15 @@ async fn next_pending_turn_drains_in_created_at_order() {
     assert_eq!(next.id, older);
 
     // Once the oldest turn leaves `pending`, the next one surfaces.
-    runs::transition(
+    tasks::transition(
         &mut conn,
         &older.parse().unwrap(),
-        RunState::Pending,
-        RunState::Admitted,
+        TaskState::Pending,
+        TaskState::Admitted,
         None,
         Default::default(),
-        run_state_event(&older.parse().unwrap(), 1),
-        &format!("daimyo.seven30.runs.marrow.notes.{older}.state"),
+        task_state_event(&older.parse().unwrap(), 1),
+        &format!("daimyo.seven30.tasks.marrow.notes.{older}.state"),
     )
     .await
     .expect("admit oldest");
@@ -413,15 +413,15 @@ async fn next_pending_turn_drains_in_created_at_order() {
     assert_eq!(next.session_id.as_deref(), Some(session));
 }
 
-/// A minimal run state event for turn transitions in the queue test.
-fn run_state_event(run: &RunId, sequence: i64) -> daimyo_types::events::CloudEvent {
+/// A minimal task state event for turn transitions in the queue test.
+fn task_state_event(task: &TaskId, sequence: i64) -> daimyo_types::events::CloudEvent {
     daimyo_types::events::CloudEvent::new(
         daimyo_types::events::source(
             &OrgName::new("seven30").unwrap(),
             &ProjectName::new("marrow").unwrap(),
         ),
-        format!("agents/notes/runs/{run}"),
-        daimyo_types::events::RUN_STATE_V1,
+        format!("agents/notes/tasks/{task}"),
+        daimyo_types::events::TASK_STATE_V1,
         sequence,
         json!({"state": "admitted"}),
     )
@@ -436,7 +436,7 @@ async fn rls_denies_cross_org_access_to_session_tables() {
     sessions::insert(&mut owner, &new_session(session, "orga"))
         .await
         .expect("seed session");
-    runs::insert(&mut owner, &new_turn(session, session, RunState::Pending))
+    tasks::insert(&mut owner, &new_turn(session, session, TaskState::Pending))
         .await
         .expect("seed turn");
 

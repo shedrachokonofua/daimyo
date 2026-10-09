@@ -1,4 +1,4 @@
-//! The per-run grants file the sidecar reads (P9, §9.1).
+//! The per-task grants file the sidecar reads (P9, §9.1).
 //!
 //! `Model` and `DaimyoApi` grants are proxied by bearer token; `Git` grants
 //! inject HTTP Basic `oauth2:<token>` and are restricted to one repository;
@@ -11,21 +11,21 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crd::GitAccess;
-use crate::ids::RunId;
+use crate::ids::TaskId;
 
-/// The contents of `/grants/grants.json` in the per-run Secret.
+/// The contents of `/grants/grants.json` in the per-task Secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantsFile {
-    /// The run these grants belong to.
-    pub run: RunId,
+    /// The task these grants belong to.
+    pub task: TaskId,
     /// The issued grants.
     pub grants: Vec<IssuedGrant>,
 }
 
 impl GrantsFile {
-    /// Builds a grants file for `run`.
-    pub fn new(run: RunId, grants: Vec<IssuedGrant>) -> Self {
-        Self { run, grants }
+    /// Builds a grants file for `task`.
+    pub fn new(task: TaskId, grants: Vec<IssuedGrant>) -> Self {
+        Self { task, grants }
     }
 }
 /// A credential the sidecar proxies on behalf of the agent (§9.1).
@@ -41,13 +41,13 @@ pub enum IssuedGrant {
         /// The virtual key.
         token: SecretString,
     },
-    /// A run token for the Daimyo API, proxied on port 15003.
+    /// A task token for the Daimyo API, proxied on port 15003.
     DaimyoApi {
         /// Grant name from the agent spec.
         name: String,
         /// Upstream base URL of the Daimyo API.
         upstream: url::Url,
-        /// The run token with `aud: daimyo`.
+        /// The task token with `aud: daimyo`.
         token: SecretString,
     },
     /// A Git repository credential, proxied on port 15002.
@@ -147,28 +147,28 @@ mod tests {
     #[test]
     fn grants_file_round_trips_with_the_raw_secret() {
         let file = GrantsFile::new(
-            RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             vec![IssuedGrant::DaimyoApi {
                 name: "daimyo".into(),
                 upstream: url::Url::parse("http://127.0.0.1:15003").unwrap(),
-                token: SecretString::new("run-token"),
+                token: SecretString::new("task-token"),
             }],
         );
         let json = serde_json::to_string(&file).unwrap();
         assert!(
-            json.contains("run-token"),
+            json.contains("task-token"),
             "the file must carry the raw secret"
         );
         assert_eq!(
             json,
-            r#"{"run":"01J9Z8GYB2M3N4P5Q6R7S8T9V0","grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"run-token"}]}"#
+            r#"{"task":"01J9Z8GYB2M3N4P5Q6R7S8T9V0","grants":[{"kind":"daimyo_api","name":"daimyo","upstream":"http://127.0.0.1:15003/","token":"task-token"}]}"#
         );
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
         let debug = format!("{back:?}");
         assert!(debug.contains("***"), "Debug must mask secrets: {debug}");
         assert!(
-            !debug.contains("run-token"),
+            !debug.contains("task-token"),
             "Debug must mask secrets: {debug}"
         );
     }
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn git_and_http_grants_round_trip_and_mask_secrets() {
         let file = GrantsFile::new(
-            RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             vec![
                 IssuedGrant::Git {
                     name: "plan-artifacts".into(),
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn mcp_grant_round_trips_and_masks_secrets() {
         let file = GrantsFile::new(
-            RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             vec![IssuedGrant::Mcp {
                 name: "deskplane".into(),
                 upstream: url::Url::parse("http://deskplane-mcp.deskplane.svc:8100/mcp").unwrap(),

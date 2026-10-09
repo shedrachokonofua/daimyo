@@ -1,9 +1,9 @@
-//! Run artifact routes: store and fetch (`PUT`/`GET`) (§14.1, §13.4).
+//! Task artifact routes: store and fetch (`PUT`/`GET`) (§14.1, §13.4).
 //!
-//! `PUT /v1/runs/{id}/artifacts/{name}` streams the request body into the
+//! `PUT /v1/tasks/{id}/artifacts/{name}` streams the request body into the
 //! org bucket through the engine (which authorizes, emits the
-//! `daimyo.run.artifact.v1` event and audits the write);
-//! `GET /v1/runs/{id}/artifacts/{name}` streams it back.
+//! `daimyo.task.artifact.v1` event and audits the write);
+//! `GET /v1/tasks/{id}/artifacts/{name}` streams it back.
 
 use std::sync::Arc;
 
@@ -12,16 +12,16 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use daimyo_types::ids::RunId;
+use daimyo_types::ids::TaskId;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 /// Path parameters of the artifact routes.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 pub struct ArtifactPath {
-    /// The run the artifact belongs to.
+    /// The task the artifact belongs to.
     #[param(value_type = String)]
-    pub id: RunId,
+    pub id: TaskId,
     /// Artifact name (`^[A-Za-z0-9._-]{1,128}$`).
     pub name: String,
 }
@@ -36,21 +36,21 @@ pub struct ArtifactDoc {
     pub size: u64,
 }
 
-/// `PUT /v1/runs/{id}/artifacts/{name}`.
+/// `PUT /v1/tasks/{id}/artifacts/{name}`.
 ///
-/// The run itself (through the sidecar) or users with `run::read`/owner rule
-/// per §7.4 may write; the engine emits the `daimyo.run.artifact.v1` event
+/// The task itself (through the sidecar) or users with `task::read`/owner rule
+/// per §7.4 may write; the engine emits the `daimyo.task.artifact.v1` event
 /// and audits the write.
 #[utoipa::path(
     put,
-    path = "/v1/runs/{id}/artifacts/{name}",
-    tag = "runs",
-    params(("id" = String, Path, description = "Run id"), ("name" = String, Path, description = "Artifact name")),
+    path = "/v1/tasks/{id}/artifacts/{name}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id"), ("name" = String, Path, description = "Artifact name")),
     responses(
         (status = 200, description = "The stored artifact.", body = ArtifactDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
-        (status = 404, description = "No such run.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -87,19 +87,19 @@ pub async fn put_artifact(
     }
 }
 
-/// `GET /v1/runs/{id}/artifacts/{name}`.
+/// `GET /v1/tasks/{id}/artifacts/{name}`.
 ///
-/// Requires `artifact::read` on the artifact (or the run's own token).
+/// Requires `artifact::read` on the artifact (or the task's own token).
 #[utoipa::path(
     get,
-    path = "/v1/runs/{id}/artifacts/{name}",
-    tag = "runs",
-    params(("id" = String, Path, description = "Run id"), ("name" = String, Path, description = "Artifact name")),
+    path = "/v1/tasks/{id}/artifacts/{name}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id"), ("name" = String, Path, description = "Artifact name")),
     responses(
         (status = 200, description = "The artifact bytes.", body = Vec<u8>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
-        (status = 404, description = "No such run or artifact.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task or artifact.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

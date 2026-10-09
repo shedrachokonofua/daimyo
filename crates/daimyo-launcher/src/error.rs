@@ -2,15 +2,15 @@
 
 use std::time::Duration;
 
-/// Why a backend refused to start, find, or finish a run.
+/// Why a backend refused to start, find, or finish a task.
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     /// The pod never became ready, or Kubernetes reported it failed, within the
     /// start timeout. The engine maps this to failure reason `start`.
-    #[error("run {run} did not start within {timeout:?}: {detail}")]
+    #[error("task {task} did not start within {timeout:?}: {detail}")]
     Start {
-        /// The run the pod belonged to.
-        run: String,
+        /// The task the pod belonged to.
+        task: String,
         /// How long readiness was waited for.
         timeout: Duration,
         /// What was observed instead of readiness.

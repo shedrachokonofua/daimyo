@@ -9,8 +9,8 @@
 //! `resolve_endpoint` with seeded RNGs (weight 0 never selects the canary,
 //! 100 always does). These tests drive the whole admission path with the
 //! system RNG instead: an `Agent.spec.endpoints.canary {revision, weight}`
-//! pair is upserted, and every run `Admission::create_run` returns pins the
-//! revision the weight dictates — the run view reports which revision ran.
+//! pair is upserted, and every task `Admission::create_task` returns pins the
+//! revision the weight dictates — the task view reports which revision ran.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,8 +18,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys, StaticSecrets};
 use daimyo_config::CompiledOperation;
-use daimyo_engine::{Admission, AuthzSource, CreateRun, EngineConfig, EngineDeps};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_engine::{Admission, AuthzSource, CreateTask, EngineConfig, EngineDeps};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
 use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, Resources};
@@ -27,7 +27,7 @@ use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::json;
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -125,8 +125,8 @@ impl Harness {
 
         let spec = json!({
             "issuers": [],
-            "namespaces": { "config": "org-seven30", "runs": "seven30-runs" },
-            "quotas": { "concurrentRuns": 50 },
+            "namespaces": { "config": "org-seven30", "tasks": "seven30-tasks" },
+            "quotas": { "concurrentTasks": 50 },
             "budget": {},
             "storage": { "bucket": "daimyo-seven30" },
             "secrets": { "openbaoPath": "orgs/seven30" },
@@ -140,7 +140,7 @@ impl Harness {
         conn.close().await.expect("close");
 
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
-        let issuer = Arc::new(RunTokenIssuer::new(
+        let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").expect("url"),
             signer,
         ));
@@ -189,8 +189,8 @@ impl Harness {
     }
 
     /// A create request for the agent under test.
-    fn request(&self) -> CreateRun {
-        CreateRun {
+    fn request(&self) -> CreateTask {
+        CreateTask {
             org: self.org.clone(),
             project: self.project.clone(),
             agent: AgentName::new(AGENT).unwrap(),
@@ -204,16 +204,16 @@ impl Harness {
         }
     }
 
-    /// Admits `count` runs and returns the revisions their views pin.
+    /// Admits `count` tasks and returns the revisions their views pin.
     async fn admitted_revisions(&self, count: usize) -> Vec<String> {
         let principal = self.principal();
         let mut revisions = Vec::with_capacity(count);
         for _ in 0..count {
             let view = self
                 .admission
-                .create_run(&principal, &self.request())
+                .create_task(&principal, &self.request())
                 .await
-                .expect("the run is admitted");
+                .expect("the task is admitted");
             revisions.push(view.revision.to_string());
         }
         revisions
@@ -298,40 +298,40 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
 }
 
 #[tokio::test]
-async fn weight_100_routes_every_new_run_to_the_canary() {
+async fn weight_100_routes_every_new_task_to_the_canary() {
     let harness = Harness::new().await;
     harness.set_canary(100).await;
 
     let revisions = harness.admitted_revisions(8).await;
     assert!(
         revisions.iter().all(|revision| revision == "r-2"),
-        "weight 100 must pin the canary revision for every run, got {revisions:?}"
+        "weight 100 must pin the canary revision for every task, got {revisions:?}"
     );
 }
 
 #[tokio::test]
-async fn weight_0_routes_no_new_run_to_the_canary() {
+async fn weight_0_routes_no_new_task_to_the_canary() {
     let harness = Harness::new().await;
     harness.set_canary(0).await;
 
     let revisions = harness.admitted_revisions(8).await;
     assert!(
         revisions.iter().all(|revision| revision == "r-1"),
-        "weight 0 must pin the stable revision for every run, got {revisions:?}"
+        "weight 0 must pin the stable revision for every task, got {revisions:?}"
     );
 }
 
 #[tokio::test]
-async fn the_run_view_reports_which_revision_ran() {
+async fn the_task_view_reports_which_revision_ran() {
     let harness = Harness::new().await;
     harness.set_canary(100).await;
 
     let principal = harness.principal();
     let view = harness
         .admission
-        .create_run(&principal, &harness.request())
+        .create_task(&principal, &harness.request())
         .await
-        .expect("the run is admitted");
+        .expect("the task is admitted");
     assert_eq!(view.revision, RevisionId::new("r-2").unwrap());
     assert_eq!(view.agent.as_str(), AGENT);
     assert_eq!(view.org.as_str(), ORG);
@@ -340,14 +340,14 @@ async fn the_run_view_reports_which_revision_ran() {
     let mut conn = PgConnection::connect(&harness.owner_url)
         .await
         .expect("connect");
-    let row = daimyo_store::runs::get(&mut conn, &view.id)
+    let row = daimyo_store::tasks::get(&mut conn, &view.id)
         .await
         .expect("get")
         .expect("row");
     conn.close().await.expect("close");
     assert_eq!(row.revision, "r-2");
 
-    // A read through admission agrees (§14.1: the run document carries the revision).
+    // A read through admission agrees (§14.1: the task document carries the revision).
     let read = harness
         .admission
         .get(&principal, &view.id)

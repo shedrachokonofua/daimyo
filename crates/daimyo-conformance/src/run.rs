@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{TimeDelta, Utc};
 use daimyo_a2a::{A2aClient, StreamItem, Terminal};
-use daimyo_types::contract::{RunContext, RunMessage, env};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::contract::{TaskContext, TaskMessage, env};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 use url::Url;
@@ -110,7 +110,7 @@ impl Conformance {
                 ));
             }
         };
-        let env = agent_env(&endpoints, &RunId::generate());
+        let env = agent_env(&endpoints, &TaskId::generate());
         let mounts = vec![Mount {
             host_path: bundle.clone(),
             container_path: "/run/config/bundle.json".to_owned(),
@@ -725,13 +725,13 @@ impl Conformance {
         self.timeouts.cancel + Duration::from_secs(2)
     }
 
-    /// One run's A2A message (§13.2).
-    fn message(&self, operation: OperationName, input: Value) -> RunMessage {
-        RunMessage {
+    /// One task's A2A message (§13.2).
+    fn message(&self, operation: OperationName, input: Value) -> TaskMessage {
+        TaskMessage {
             operation,
             input,
-            run: RunContext {
-                id: RunId::generate(),
+            task: TaskContext {
+                id: TaskId::generate(),
                 org: OrgName::new("conformance").expect("conformance is a valid org"),
                 project: ProjectName::new("kit").expect("kit is a valid project"),
                 agent: AgentName::new("agent").expect("agent is a valid agent name"),
@@ -746,9 +746,9 @@ impl Conformance {
 }
 
 /// The §13.3 environment for one agent: no variable holds a secret.
-fn agent_env(endpoints: &SidecarEndpoints, run_id: &RunId) -> BTreeMap<String, String> {
+fn agent_env(endpoints: &SidecarEndpoints, task_id: &TaskId) -> BTreeMap<String, String> {
     BTreeMap::from([
-        (env::RUN_ID.to_owned(), run_id.to_string()),
+        (env::TASK_ID.to_owned(), task_id.to_string()),
         (
             env::MODEL_BASE_URL.to_owned(),
             format!("http://{}:{}/v1", endpoints.host, endpoints.model_port),
@@ -1033,7 +1033,7 @@ mod tests {
             model_port: 15001,
             api_port: 15003,
         };
-        let env = agent_env(&endpoints, &RunId::generate());
+        let env = agent_env(&endpoints, &TaskId::generate());
         assert_eq!(env["DAIMYO_MODEL_BASE_URL"], "http://127.0.0.1:15001/v1");
         assert_eq!(env["DAIMYO_API_URL"], "http://127.0.0.1:15003");
         assert_eq!(env["DAIMYO_WORKSPACE"], "/workspace");

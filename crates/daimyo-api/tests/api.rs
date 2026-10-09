@@ -2,7 +2,7 @@
 //!
 //! The fixture serves a real OIDC issuer over loopback HTTP, because the API
 //! resolves every org issuer's `jwks_uri` through discovery (§7.1), and mints
-//! run tokens through the same signer the API verifies against.
+//! task tokens through the same signer the API verifies against.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,17 +16,17 @@ use daimyo_api::{ApiState, BaselineAuthz, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
-use daimyo_identity::{LocalSigner, RunClaims, RunTokenIssuer, Signer};
+use daimyo_identity::{LocalSigner, Signer, TaskClaims, TaskTokenIssuer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
-use daimyo_types::contract::RunContext;
+use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Actor;
 use daimyo_types::problem::ProblemKind;
-use daimyo_types::run::FailureReason;
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::FailureReason;
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use http_body_util::BodyExt;
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
@@ -39,9 +39,9 @@ const ORG: &str = "seven30";
 const OTHER: &str = "other";
 /// The project the agent belongs to.
 const PROJECT: &str = "marrow";
-/// The agent the runs execute.
+/// The agent the tasks execute.
 const AGENT: &str = "echo";
-/// The operation the runs invoke.
+/// The operation the tasks invoke.
 const OPERATION: &str = "say";
 /// The sandbox class the fixture seeds.
 const SANDBOX_CLASS: &str = "shell";
@@ -69,26 +69,26 @@ fn engine_url(database: &str) -> String {
     database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
 }
 
-/// A launcher that refuses every run: the API tests never drive workflows.
+/// A launcher that refuses every task: the API tests never drive workflows.
 struct RefusingLauncher;
 
 #[async_trait::async_trait]
-impl daimyo_workflow::RunLauncher for RefusingLauncher {
-    async fn start_run(
+impl daimyo_workflow::TaskLauncher for RefusingLauncher {
+    async fn start_task(
         &self,
         _principal: &daimyo_types::principal::Principal,
-        _req: daimyo_workflow::CreateRunRequest,
-    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
     }
 
-    async fn run_state(
+    async fn task_state(
         &self,
-        _run: &daimyo_types::ids::RunId,
+        _run: &daimyo_types::ids::TaskId,
     ) -> Result<
-        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        (daimyo_types::task::TaskState, Option<serde_json::Value>),
         daimyo_types::problem::Problem,
     > {
         Err(daimyo_types::problem::Problem::new(
@@ -101,7 +101,7 @@ impl daimyo_workflow::RunLauncher for RefusingLauncher {
 fn workflow_deps(store: &Store) -> Arc<daimyo_workflow::WorkflowDeps> {
     Arc::new(daimyo_workflow::WorkflowDeps {
         store: store.share(),
-        runs: Arc::new(RefusingLauncher),
+        tasks: Arc::new(RefusingLauncher),
         replica_id: "api-test".to_owned(),
     })
 }
@@ -240,8 +240,8 @@ struct Fixture {
     store: Store,
     /// The test issuer the fixture's user tokens come from.
     issuer: TestIssuer,
-    /// The run-token issuer the fixture's run tokens come from.
-    run_issuer: Arc<RunTokenIssuer>,
+    /// The task-token issuer the fixture's task tokens come from.
+    task_issuer: Arc<TaskTokenIssuer>,
 }
 
 impl Fixture {
@@ -261,7 +261,7 @@ impl Fixture {
             OrgName::new(ORG).unwrap(),
             OrgName::new(OTHER).unwrap(),
         ]));
-        let run_issuer = Arc::new(RunTokenIssuer::new(
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
         ));
@@ -281,7 +281,7 @@ impl Fixture {
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 SecretString::new("sk-dev-placeholder-not-used"),
             )),
-            run_issuer.clone(),
+            task_issuer.clone(),
             BrokerConfig::new(
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 Url::parse(BASE_URL).unwrap(),
@@ -293,7 +293,7 @@ impl Fixture {
             store: store.share(),
             backend: Arc::new(FakeBackend::new()),
             broker,
-            archive: Some(Arc::new(daimyo_archive::RunArchive::new(
+            archive: Some(Arc::new(daimyo_archive::TaskArchive::new(
                 daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
             ))),
             metrics: daimyo_engine::Metrics::new(),
@@ -329,7 +329,7 @@ impl Fixture {
             app: router(state),
             store,
             issuer,
-            run_issuer,
+            task_issuer,
         }
     }
 
@@ -357,14 +357,14 @@ impl Fixture {
         self.issuer.url().clone()
     }
 
-    /// A run token for `org` naming `run`.
-    async fn run_token(&self, org: &str, run: &RunId) -> String {
-        self.run_issuer
-            .issue(RunClaims {
+    /// A task token for `org` naming `task`.
+    async fn task_token(&self, org: &str, task: &TaskId) -> String {
+        self.task_issuer
+            .issue(TaskClaims {
                 org: OrgName::new(org).unwrap(),
                 project: ProjectName::new(PROJECT).unwrap(),
                 agent: AgentName::new(AGENT).unwrap(),
-                run: run.clone(),
+                task: task.clone(),
                 revision: RevisionId::from_number(1).unwrap(),
                 operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
                 trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
@@ -373,11 +373,11 @@ impl Fixture {
                 act: Some(Actor::new("user:alice", None)),
             })
             .await
-            .expect("a run token is issued")
+            .expect("a task token is issued")
     }
 }
 
-/// Writes the orgs, the agent, a ready revision and one run into the store.
+/// Writes the orgs, the agent, a ready revision and one task into the store.
 async fn seed(store: &Store, issuer: &Url) {
     for org in [ORG, OTHER] {
         let name = OrgName::new(org).unwrap();
@@ -392,8 +392,8 @@ async fn seed(store: &Store, issuer: &Url) {
                     "principal": { "claim": "preferred_username", "prefix": "user:" },
                     "groups": { "claim": "groups" },
                 }],
-                "namespaces": { "config": format!("org-{org}"), "runs": format!("{org}-runs") },
-                "quotas": { "concurrentRuns": 10 },
+                "namespaces": { "config": format!("org-{org}"), "tasks": format!("{org}-tasks") },
+                "quotas": { "concurrentTasks": 10 },
                 "storage": { "bucket": "daimyo-dev" },
                 "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
             }),
@@ -438,16 +438,16 @@ async fn seed(store: &Store, issuer: &Url) {
     daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
         .await
         .expect("the endpoint is written");
-    daimyo_store::runs::insert(
+    daimyo_store::tasks::insert(
         &mut tx,
-        &daimyo_store::runs::NewRun {
-            id: RunId::generate(),
+        &daimyo_store::tasks::NewTask {
+            id: TaskId::generate(),
             org: org.clone(),
             project: ProjectName::new(PROJECT).unwrap(),
             agent: AgentName::new(AGENT).unwrap(),
             operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
             revision: RevisionId::from_number(1).unwrap(),
-            state: RunState::Running,
+            state: TaskState::Running,
             input: json!({ "text": "hi" }),
             trigger: json!({ "kind": "api", "by": "user:alice" }),
             principal: "user:alice".to_owned(),
@@ -457,7 +457,7 @@ async fn seed(store: &Store, issuer: &Url) {
         },
     )
     .await
-    .expect("the run is written");
+    .expect("the task is written");
     tx.commit().await.expect("the agent transaction commits");
 }
 
@@ -582,9 +582,9 @@ async fn json_body(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).expect("the body is JSON")
 }
 
-/// The run path of the fixture's agent.
-fn runs_path() -> String {
-    format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/runs")
+/// The task path of the fixture's agent.
+fn tasks_path() -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks")
 }
 
 #[tokio::test]
@@ -593,7 +593,7 @@ async fn a_request_without_a_token_is_unauthenticated() {
     let response = fixture
         .call(request(
             "POST",
-            &runs_path(),
+            &tasks_path(),
             None,
             Some(json!({ "input": { "text": "hi" } })),
         ))
@@ -620,13 +620,13 @@ async fn a_request_without_a_token_is_unauthenticated() {
 }
 
 #[tokio::test]
-async fn a_run_creation_without_an_idempotency_key_is_invalid() {
+async fn a_task_creation_without_an_idempotency_key_is_invalid() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let response = fixture
         .call(request(
             "POST",
-            &runs_path(),
+            &tasks_path(),
             Some(&token),
             Some(json!({ "input": { "text": "hi" } })),
         ))
@@ -651,7 +651,7 @@ async fn schema_invalid_input_is_invalid_with_errors() {
     let token = fixture.token("alice");
     let mut request = request(
         "POST",
-        &runs_path(),
+        &tasks_path(),
         Some(&token),
         Some(json!({ "input": {} })),
     );
@@ -674,36 +674,36 @@ async fn schema_invalid_input_is_invalid_with_errors() {
 }
 
 #[tokio::test]
-async fn a_run_token_of_another_org_is_policy_denied() {
+async fn a_task_token_of_another_org_is_policy_denied() {
     let fixture = Fixture::new().await;
     let mut tx = fixture
         .store
         .org_tx(&OrgName::new(ORG).unwrap())
         .await
         .expect("an org transaction");
-    let rows = daimyo_store::runs::list(
+    let rows = daimyo_store::tasks::list(
         &mut tx,
-        &daimyo_store::runs::RunFilter {
+        &daimyo_store::tasks::TaskFilter {
             org: Some(&OrgName::new(ORG).unwrap()),
             limit: 1,
             ..Default::default()
         },
     )
     .await
-    .expect("the seeded run is listed");
-    let run = rows
+    .expect("the seeded task is listed");
+    let task = rows
         .first()
-        .expect("the fixture seeded a run")
-        .run_id()
+        .expect("the fixture seeded a task")
+        .task_id()
         .unwrap();
 
-    // The token names a different run, so the principal and the resource are
+    // The token names a different task, so the principal and the resource are
     // distinct Cedar entities and the denial comes from the org boundary.
-    let token = fixture.run_token(OTHER, &RunId::generate()).await;
+    let token = fixture.task_token(OTHER, &TaskId::generate()).await;
     let response = fixture
         .call(request(
             "GET",
-            &format!("/v1/runs/{run}"),
+            &format!("/v1/tasks/{task}"),
             Some(&token),
             None,
         ))
@@ -717,13 +717,13 @@ async fn a_run_token_of_another_org_is_policy_denied() {
 }
 
 #[tokio::test]
-async fn the_same_idempotency_key_returns_the_same_run() {
+async fn the_same_idempotency_key_returns_the_same_task() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
 
     let mut first = request(
         "POST",
-        &runs_path(),
+        &tasks_path(),
         Some(&token),
         Some(json!({ "input": { "text": "hi" } })),
     );
@@ -732,16 +732,16 @@ async fn the_same_idempotency_key_returns_the_same_run() {
         .insert("idempotency-key", "k-same".parse().unwrap());
     let response = fixture.call(first).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let first_run = json_body(response).await;
-    let id = first_run
+    let first_task = json_body(response).await;
+    let id = first_task
         .get("id")
         .and_then(Value::as_str)
-        .expect("the run has an id")
+        .expect("the task has an id")
         .to_owned();
 
     let mut second = request(
         "POST",
-        &runs_path(),
+        &tasks_path(),
         Some(&token),
         Some(json!({ "input": { "text": "hi" } })),
     );
@@ -750,21 +750,21 @@ async fn the_same_idempotency_key_returns_the_same_run() {
         .insert("idempotency-key", "k-same".parse().unwrap());
     let response = fixture.call(second).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let second_run = json_body(response).await;
+    let second_task = json_body(response).await;
     assert_eq!(
-        second_run.get("id").and_then(Value::as_str),
+        second_task.get("id").and_then(Value::as_str),
         Some(id.as_str())
     );
 }
 
 #[tokio::test]
-async fn an_unknown_run_is_not_found() {
+async fn an_unknown_task_is_not_found() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let response = fixture
         .call(request(
             "GET",
-            &format!("/v1/runs/{}", RunId::generate()),
+            &format!("/v1/tasks/{}", TaskId::generate()),
             Some(&token),
             None,
         ))
@@ -836,36 +836,36 @@ async fn raw_body(response: axum::response::Response) -> Vec<u8> {
         .to_vec()
 }
 
-/// The seeded running run's id.
-async fn seeded_run(fixture: &Fixture) -> RunId {
+/// The seeded running task's id.
+async fn seeded_task(fixture: &Fixture) -> TaskId {
     let org = OrgName::new(ORG).unwrap();
     let mut tx = fixture
         .store
         .org_tx(&org)
         .await
         .expect("an org transaction");
-    let rows = daimyo_store::runs::list(
+    let rows = daimyo_store::tasks::list(
         &mut tx,
-        &daimyo_store::runs::RunFilter {
+        &daimyo_store::tasks::TaskFilter {
             org: Some(&org),
             limit: 1,
             ..Default::default()
         },
     )
     .await
-    .expect("the seeded run is listed");
+    .expect("the seeded task is listed");
     rows.first()
-        .expect("the fixture seeded a run")
-        .run_id()
+        .expect("the fixture seeded a task")
+        .task_id()
         .unwrap()
 }
 
 #[tokio::test]
 async fn artifacts_round_trip_through_the_api() {
     let fixture = Fixture::new().await;
-    let run = seeded_run(&fixture).await;
+    let task = seeded_task(&fixture).await;
     let token = fixture.token("alice");
-    let path = format!("/v1/runs/{run}/artifacts/report.json");
+    let path = format!("/v1/tasks/{task}/artifacts/report.json");
 
     let put = fixture
         .call(raw_request("PUT", &path, &token, b"{\"ok\":true}".to_vec()))
@@ -880,28 +880,28 @@ async fn artifacts_round_trip_through_the_api() {
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(raw_body(get).await, b"{\"ok\":true}");
 
-    // The write emitted a `daimyo.run.artifact.v1` event on the run.
+    // The write emitted a `daimyo.task.artifact.v1` event on the task.
     let mut tx = fixture.store.engine_tx().await.expect("engine tx");
-    let events = daimyo_store::run_events::list_after(&mut tx, &run, None, 100)
+    let events = daimyo_store::task_events::list_after(&mut tx, &task, None, 100)
         .await
         .expect("events");
     let _ = tx.commit().await;
     assert!(
         events
             .iter()
-            .any(|row| row.event.r#type == "daimyo.run.artifact.v1"),
-        "the artifact write emits daimyo.run.artifact.v1"
+            .any(|row| row.event.r#type == "daimyo.task.artifact.v1"),
+        "the artifact write emits daimyo.task.artifact.v1"
     );
 }
 
 #[tokio::test]
-async fn a_run_token_writes_only_its_own_artifacts() {
+async fn a_task_token_writes_only_its_own_artifacts() {
     let fixture = Fixture::new().await;
-    let run = seeded_run(&fixture).await;
-    let own = fixture.run_token(ORG, &run).await;
-    let other = fixture.run_token(ORG, &RunId::generate()).await;
+    let task = seeded_task(&fixture).await;
+    let own = fixture.task_token(ORG, &task).await;
+    let other = fixture.task_token(ORG, &TaskId::generate()).await;
 
-    let path = format!("/v1/runs/{run}/artifacts/own.txt");
+    let path = format!("/v1/tasks/{task}/artifacts/own.txt");
     let put = fixture
         .call(raw_request("PUT", &path, &own, b"mine".to_vec()))
         .await;
@@ -917,10 +917,10 @@ async fn a_run_token_writes_only_its_own_artifacts() {
 async fn metrics_expose_every_section_15_4_name() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
-    // Admit a run so the counters have something to count.
+    // Admit a task so the counters have something to count.
     let mut created = request(
         "POST",
-        &runs_path(),
+        &tasks_path(),
         Some(&token),
         Some(json!({ "input": { "text": "hi" } })),
     );
@@ -933,30 +933,30 @@ async fn metrics_expose_every_section_15_4_name() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = String::from_utf8(raw_body(response).await).expect("metrics are text");
     for name in [
-        "daimyo_runs_total",
-        "daimyo_run_duration_seconds",
+        "daimyo_tasks_total",
+        "daimyo_task_duration_seconds",
         "daimyo_admission_rejections_total",
-        "daimyo_active_runs",
+        "daimyo_active_tasks",
         "daimyo_active_sandboxes",
         "daimyo_spend_usd_total",
         "daimyo_lease_adoptions_total",
         "daimyo_outbox_lag_seconds",
         "daimyo_trigger_consumer_pending",
         "daimyo_workflow_steps_total",
-        "daimyo_humantasks_open",
+        "daimyo_approvals_open",
     ] {
         assert!(body.contains(name), "metrics expose {name}");
     }
 }
 
 #[tokio::test]
-async fn run_creation_and_denial_append_audit_rows() {
+async fn task_creation_and_denial_append_audit_rows() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
 
     let mut created = request(
         "POST",
-        &runs_path(),
+        &tasks_path(),
         Some(&token),
         Some(json!({ "input": { "text": "hi" } })),
     );
@@ -973,7 +973,7 @@ async fn run_creation_and_denial_append_audit_rows() {
         .expect("org row")
         .expect("org seeded");
     let mut spec = row.spec.clone();
-    spec["quotas"] = json!({"concurrentRuns": 0});
+    spec["quotas"] = json!({"concurrentTasks": 0});
     daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
         .await
         .expect("quota zeroed");
@@ -981,7 +981,7 @@ async fn run_creation_and_denial_append_audit_rows() {
 
     let mut denied = request(
         "POST",
-        &runs_path(),
+        &tasks_path(),
         Some(&token),
         Some(json!({ "input": { "text": "hi" } })),
     );
@@ -1274,11 +1274,11 @@ async fn the_openapi_document_lists_the_sandbox_paths() {
     }
 }
 
-/// Keeps the run context type referenced for readers of the fixture.
+/// Keeps the task context type referenced for readers of the fixture.
 #[allow(dead_code)]
-fn run_context() -> RunContext {
-    RunContext {
-        id: RunId::generate(),
+fn task_context() -> TaskContext {
+    TaskContext {
+        id: TaskId::generate(),
         org: OrgName::new(ORG).unwrap(),
         project: ProjectName::new(PROJECT).unwrap(),
         agent: AgentName::new(AGENT).unwrap(),
@@ -1381,9 +1381,9 @@ async fn attestations_round_trip_and_gate_revisions() {
         1,
         "mallory reads seven30's listing (same test issuer), but the other org's row is not here"
     );
-    // A run token from another org is denied by the org boundary.
-    let run = RunId::generate();
-    let foreign = fixture.run_token(OTHER, &run).await;
+    // A task token from another org is denied by the org boundary.
+    let task = TaskId::generate();
+    let foreign = fixture.task_token(OTHER, &task).await;
     let response = fixture
         .call(request(
             "POST",
@@ -1475,7 +1475,7 @@ async fn a_dataset_round_trips() {
 }
 
 #[tokio::test]
-async fn a_run_token_reads_a_dataset() {
+async fn a_task_token_reads_a_dataset() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
@@ -1491,10 +1491,15 @@ async fn a_run_token_reads_a_dataset() {
         .await;
     assert_eq!(put.status(), StatusCode::OK);
 
-    let run = seeded_run(&fixture).await;
-    let run_token = fixture.run_token(ORG, &run).await;
+    let task = seeded_task(&fixture).await;
+    let task_token = fixture.task_token(ORG, &task).await;
     let get = fixture
-        .call(request("GET", &dataset_path(&name), Some(&run_token), None))
+        .call(request(
+            "GET",
+            &dataset_path(&name),
+            Some(&task_token),
+            None,
+        ))
         .await;
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(raw_body(get).await, body);
@@ -1513,17 +1518,17 @@ async fn an_unknown_dataset_is_not_found() {
 }
 
 #[tokio::test]
-async fn a_run_token_cannot_write_a_dataset() {
+async fn a_task_token_cannot_write_a_dataset() {
     let fixture = Fixture::new().await;
-    let run = seeded_run(&fixture).await;
-    let run_token = fixture.run_token(ORG, &run).await;
+    let task = seeded_task(&fixture).await;
+    let task_token = fixture.task_token(ORG, &task).await;
     let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
 
     let put = fixture
         .call(raw_request(
             "PUT",
             &dataset_path(&name),
-            &run_token,
+            &task_token,
             b"{\"input\":\"hi\"}\n".to_vec(),
         ))
         .await;

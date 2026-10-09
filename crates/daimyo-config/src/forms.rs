@@ -1,9 +1,9 @@
-//! Inline `configmap://` human-task forms at workflow mirror time (P3, §11.4).
+//! Inline `configmap://` approval forms at workflow mirror time (P3, §11.4).
 //!
-//! A `humanTask` step's `form` may be `{"$ref": "configmap://<name>/<key>"}`.
+//! An `approval` step's `form` may be `{"$ref": "configmap://<name>/<key>"}`.
 //! The workflow engine has no kube access, so the controller resolves those
 //! references when it mirrors the `Workflow`: the stored row carries the
-//! schema, and resolution values validate against it at task creation. A
+//! schema, and resolution values validate against it at approval creation. A
 //! reference that does not resolve becomes a `Ready=False` condition with
 //! reason `SchemaRefMissing` (the revision compiler's reason,
 //! [`crate::compile::reason::SCHEMA_REF_MISSING`]) while the row is still
@@ -14,7 +14,7 @@ use daimyo_types::crd::{Condition, StepKind, WorkflowSpec, WorkflowStep};
 
 use crate::compile::{SchemaResolver, reason};
 
-/// Resolves every `configmap://` human-task form in `spec` against `schemas`.
+/// Resolves every `configmap://` approval form in `spec` against `schemas`.
 ///
 /// Returns the stored spec and the `SchemaRefMissing` conditions for the
 /// references that did not resolve. Forms that are already inline pass through
@@ -77,17 +77,17 @@ async fn resolve_kind_inner(
     conditions: &mut Vec<Condition>,
 ) {
     match kind {
-        StepKind::HumanTask(task) => {
-            let Some((name, key)) = form_reference(&task.form.0) else {
+        StepKind::Approval(approval) => {
+            let Some((name, key)) = form_reference(&approval.form.0) else {
                 return;
             };
             match schemas.resolve(name, key).await {
-                Ok(Some(schema)) => task.form = schema.into(),
+                Ok(Some(schema)) => approval.form = schema.into(),
                 Ok(None) | Err(_) => conditions.push(Condition::new(
                     "Ready",
                     "False",
                     reason::SCHEMA_REF_MISSING,
-                    format!("human task form configmap://{name}/{key} does not exist"),
+                    format!("approval form configmap://{name}/{key} does not exist"),
                 )),
             }
         }
@@ -123,14 +123,14 @@ mod tests {
     use crate::compile::InMemorySchemas;
     use serde_json::json;
 
-    /// A spec with one `humanTask` step carrying `form`.
+    /// A spec with one `approval` step carrying `form`.
     fn spec_with_form(form: serde_json::Value) -> WorkflowSpec {
         serde_json::from_value(json!({
             "project": "siege",
             "input": {"schema": {"type": "object"}},
             "steps": [{
                 "id": "review",
-                "humanTask": {
+                "approval": {
                     "title": "\"t\"",
                     "assignees": ["user:shdrch"],
                     "form": form,
@@ -141,12 +141,12 @@ mod tests {
         .expect("spec")
     }
 
-    /// The form of the first step of `stored`, which the tests keep a human task.
+    /// The form of the first step of `stored`, which the tests keep an approval.
     fn first_form(stored: &WorkflowSpec) -> serde_json::Value {
-        let StepKind::HumanTask(task) = &stored.steps[0].kind else {
-            panic!("the first step is a human task");
+        let StepKind::Approval(approval) = &stored.steps[0].kind else {
+            panic!("the first step is an approval");
         };
-        task.form.0.clone()
+        approval.form.0.clone()
     }
 
     #[tokio::test]

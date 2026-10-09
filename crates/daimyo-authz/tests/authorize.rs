@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
 use daimyo_types::ids::{
-    AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId, SessionId,
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
 use daimyo_types::principal::Principal;
 
@@ -24,8 +24,8 @@ fn operation(name: &str) -> OperationName {
     OperationName::new(name).expect("operation name")
 }
 
-fn run_id() -> RunId {
-    RunId::new("01J00000000000000000000000").expect("run id")
+fn task_id() -> TaskId {
+    TaskId::new("01J00000000000000000000000").expect("task id")
 }
 
 fn session_id() -> SessionId {
@@ -47,12 +47,12 @@ fn service(org_name: &str, id: &str) -> Principal {
     }
 }
 
-fn run_principal(org_name: &str) -> Principal {
-    Principal::Run {
+fn task_principal(org_name: &str) -> Principal {
+    Principal::Task {
         org: org(org_name),
         project: project("marrow"),
         agent: agent("marrow"),
-        run: run_id(),
+        task: task_id(),
         revision: RevisionId::from_str("r-1").expect("revision"),
         act: None,
     }
@@ -75,12 +75,12 @@ fn agent_resource(org_name: &str) -> Resource {
     }
 }
 
-fn run_resource(org_name: &str, owner: &str) -> Resource {
-    Resource::Run {
+fn task_resource(org_name: &str, owner: &str) -> Resource {
+    Resource::Task {
         org: org(org_name),
         project: project("marrow"),
         agent: agent("marrow"),
-        run: run_id(),
+        task: task_id(),
         owner: owner.to_owned(),
     }
 }
@@ -122,10 +122,10 @@ fn cross_org_is_denied_even_when_an_org_policy_permits_it() {
 }
 
 #[test]
-fn run_principal_cannot_invoke_an_operation_outside_its_calls() {
+fn task_principal_cannot_invoke_an_operation_outside_its_calls() {
     let authz = authorizer(&[]);
     let mut req = request(
-        run_principal("seven30"),
+        task_principal("seven30"),
         Action::AgentInvoke,
         operation_resource("seven30", "say"),
     );
@@ -136,15 +136,15 @@ fn run_principal_cannot_invoke_an_operation_outside_its_calls() {
         decision
             .policy_ids
             .iter()
-            .any(|id| id == "baseline-run-calls")
+            .any(|id| id == "baseline-task-calls")
     );
 
     req.context.calls = vec!["marrow.say".to_owned()];
-    // A run still needs an org policy to permit the call; the baseline only
+    // A task still needs an org policy to permit the call; the baseline only
     // forbids calls outside the revision. Grant exactly that one action.
     let permitting = authorizer(&[(
-        "org-run-invoke",
-        r#"permit(principal is Run, action == Action::"agent::invoke", resource is Operation);"#,
+        "org-task-invoke",
+        r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
     )]);
     let decision = permitting.authorize(&req);
     assert!(
@@ -157,12 +157,12 @@ fn run_principal_cannot_invoke_an_operation_outside_its_calls() {
 fn org_forbid_overrides_the_default_permit() {
     let authz = authorizer(&[(
         "org-no-cancel",
-        r#"forbid(principal, action == Action::"run::cancel", resource is Run);"#,
+        r#"forbid(principal, action == Action::"task::cancel", resource is Task);"#,
     )]);
     let decision = authz.authorize(&request(
         user("seven30", "shdrch", &[]),
-        Action::RunCancel,
-        run_resource("seven30", "user:shdrch"),
+        Action::TaskCancel,
+        task_resource("seven30", "user:shdrch"),
     ));
     assert!(!decision.allowed);
     assert!(
@@ -203,13 +203,13 @@ fn users_and_services_get_the_default_permits_inside_their_org() {
         ),
         (
             user("seven30", "shdrch", &[]),
-            Action::RunRead,
-            run_resource("seven30", "user:shdrch"),
+            Action::TaskRead,
+            task_resource("seven30", "user:shdrch"),
         ),
         (
             user("seven30", "shdrch", &[]),
-            Action::RunCancel,
-            run_resource("seven30", "user:shdrch"),
+            Action::TaskCancel,
+            task_resource("seven30", "user:shdrch"),
         ),
         (
             service("seven30", "ci:seven30/marrow"),
@@ -218,8 +218,8 @@ fn users_and_services_get_the_default_permits_inside_their_org() {
         ),
         (
             service("seven30", "ci:seven30/marrow"),
-            Action::RunCancel,
-            run_resource("seven30", "ci:seven30/marrow"),
+            Action::TaskCancel,
+            task_resource("seven30", "ci:seven30/marrow"),
         ),
     ];
     for (principal, action, resource) in cases {
@@ -232,40 +232,40 @@ fn users_and_services_get_the_default_permits_inside_their_org() {
 }
 
 #[test]
-fn run_principals_are_not_covered_by_the_default_permits() {
+fn task_principals_are_not_covered_by_the_default_permits() {
     let authz = authorizer(&[]);
     let decision = authz.authorize(&request(
-        run_principal("seven30"),
-        Action::RunRead,
-        run_resource(
+        task_principal("seven30"),
+        Action::TaskRead,
+        task_resource(
             "seven30",
-            "run:seven30/marrow/marrow/01J00000000000000000000000",
+            "task:seven30/marrow/marrow/01J00000000000000000000000",
         ),
     ));
     assert!(!decision.allowed);
     assert!(
         decision.policy_ids.is_empty(),
-        "no baseline permit applies to runs, got {decision:?}"
+        "no baseline permit applies to tasks, got {decision:?}"
     );
 }
 
 #[test]
-fn humantask_resolve_requires_an_assignee_match() {
+fn approval_resolve_requires_an_assignee_match() {
     let authz = authorizer(&[(
         "org-resolve",
-        r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+        r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
     )]);
-    let task = |assignees: &[&str]| Resource::HumanTask {
+    let approval = |assignees: &[&str]| Resource::Approval {
         org: org("seven30"),
         workflow_run: None,
-        id: "task-1".to_owned(),
+        id: "approval-1".to_owned(),
         assignees: assignees.iter().map(|id| (*id).to_owned()).collect(),
     };
 
     let by_user = authz.authorize(&request(
         user("seven30", "shdrch", &[]),
-        Action::HumanTaskResolve,
-        task(&["user:shdrch"]),
+        Action::ApprovalResolve,
+        approval(&["user:shdrch"]),
     ));
     assert!(
         by_user.allowed,
@@ -274,8 +274,8 @@ fn humantask_resolve_requires_an_assignee_match() {
 
     let by_group = authz.authorize(&request(
         user("seven30", "shdrch", &["reviewers"]),
-        Action::HumanTaskResolve,
-        task(&["reviewers"]),
+        Action::ApprovalResolve,
+        approval(&["reviewers"]),
     ));
     assert!(
         by_group.allowed,
@@ -284,45 +284,48 @@ fn humantask_resolve_requires_an_assignee_match() {
 
     let stranger = authz.authorize(&request(
         user("seven30", "other", &["observers"]),
-        Action::HumanTaskResolve,
-        task(&["user:shdrch", "reviewers"]),
+        Action::ApprovalResolve,
+        approval(&["user:shdrch", "reviewers"]),
     ));
     assert!(!stranger.allowed);
     assert!(
         stranger
             .policy_ids
             .iter()
-            .any(|id| id == "baseline-humantask-assignee")
+            .any(|id| id == "baseline-approval-assignee")
     );
 
     let machine = authz.authorize(&request(
         service("seven30", "ci:seven30/marrow"),
-        Action::HumanTaskResolve,
-        task(&["ci:seven30/marrow"]),
+        Action::ApprovalResolve,
+        approval(&["ci:seven30/marrow"]),
     ));
     assert!(!machine.allowed, "rule 3 matches users, not services");
 }
 
 #[test]
-fn run_principal_writes_artifacts_only_for_itself() {
+fn task_principal_writes_artifacts_only_for_itself() {
     let authz = authorizer(&[(
         "org-artifact-write",
-        r#"permit(principal is Run, action == Action::"artifact::write", resource is Artifact);"#,
+        r#"permit(principal is Task, action == Action::"artifact::write", resource is Artifact);"#,
     )]);
-    let artifact = |run: &str| Resource::Artifact {
+    let artifact = |task: &str| Resource::Artifact {
         org: org("seven30"),
         id: "log".to_owned(),
-        run: RunId::new(run).expect("run id"),
+        task: TaskId::new(task).expect("task id"),
     };
     let own = authz.authorize(&request(
-        run_principal("seven30"),
+        task_principal("seven30"),
         Action::ArtifactWrite,
         artifact("01J00000000000000000000000"),
     ));
-    assert!(own.allowed, "a run may write its own artifact, got {own:?}");
+    assert!(
+        own.allowed,
+        "a task may write its own artifact, got {own:?}"
+    );
 
     let other = authz.authorize(&request(
-        run_principal("seven30"),
+        task_principal("seven30"),
         Action::ArtifactWrite,
         artifact("01J00000000000000000000001"),
     ));
@@ -331,27 +334,27 @@ fn run_principal_writes_artifacts_only_for_itself() {
         other
             .policy_ids
             .iter()
-            .any(|id| id == "baseline-run-artifacts")
+            .any(|id| id == "baseline-task-artifacts")
     );
 }
 
 #[test]
-fn run_principal_sandbox_rules() {
+fn task_principal_sandbox_rules() {
     let authz = authorizer(&[
         (
             "org-sandbox-create",
-            r#"permit(principal is Run, action == Action::"sandbox::create", resource is SandboxClass);"#,
+            r#"permit(principal is Task, action == Action::"sandbox::create", resource is SandboxClass);"#,
         ),
         (
             "org-sandbox-use",
-            r#"permit(principal is Run, action == Action::"sandbox::use", resource is Sandbox);"#,
+            r#"permit(principal is Task, action == Action::"sandbox::use", resource is Sandbox);"#,
         ),
     ]);
     let class = Resource::SandboxClass {
         org: org("seven30"),
         class: "siege".to_owned(),
     };
-    let mut req = request(run_principal("seven30"), Action::SandboxCreate, class);
+    let mut req = request(task_principal("seven30"), Action::SandboxCreate, class);
     req.context.sandboxes = vec!["build".to_owned()];
     let denied = authz.authorize(&req);
     assert!(!denied.allowed);
@@ -359,7 +362,7 @@ fn run_principal_sandbox_rules() {
         denied
             .policy_ids
             .iter()
-            .any(|id| id == "baseline-run-sandboxes")
+            .any(|id| id == "baseline-task-sandboxes")
     );
 
     req.context.sandboxes = vec!["siege".to_owned()];
@@ -376,13 +379,13 @@ fn run_principal_sandbox_rules() {
         class: "siege".to_owned(),
     };
     let own = authz.authorize(&request(
-        run_principal("seven30"),
+        task_principal("seven30"),
         Action::SandboxUse,
-        sandbox("run:seven30/marrow/marrow/01J00000000000000000000000"),
+        sandbox("task:seven30/marrow/marrow/01J00000000000000000000000"),
     ));
-    assert!(own.allowed, "a run may use its own sandbox, got {own:?}");
+    assert!(own.allowed, "a task may use its own sandbox, got {own:?}");
     let foreign = authz.authorize(&request(
-        run_principal("seven30"),
+        task_principal("seven30"),
         Action::SandboxUse,
         sandbox("user:shdrch"),
     ));
@@ -402,7 +405,7 @@ fn a_policy_that_does_not_match_the_schema_is_rejected() {
 }
 
 #[test]
-fn org_services_may_write_attestations_but_runs_may_not() {
+fn org_services_may_write_attestations_but_tasks_may_not() {
     let authz = authorizer(&[]);
     let org_resource = Resource::Org {
         org: org("seven30"),
@@ -425,14 +428,14 @@ fn org_services_may_write_attestations_but_runs_may_not() {
         service_decision.allowed,
         "services may attest, got {service_decision:?}"
     );
-    let run_decision = authz.authorize(&request(
-        run_principal("seven30"),
+    let task_decision = authz.authorize(&request(
+        task_principal("seven30"),
         Action::AttestationWrite,
         org_resource,
     ));
     assert!(
-        !run_decision.allowed,
-        "runs may not attest, got {run_decision:?}"
+        !task_decision.allowed,
+        "tasks may not attest, got {task_decision:?}"
     );
     let cross_org = authz.authorize(&request(
         user("seven30", "shdrch", &[]),
@@ -485,14 +488,14 @@ fn session_create_follows_agent_invoke_defaults() {
         "services may create sessions, got {service_create:?}"
     );
 
-    let run_create = authz.authorize(&request(
-        run_principal("seven30"),
+    let task_create = authz.authorize(&request(
+        task_principal("seven30"),
         Action::SessionCreate,
         operation_resource("seven30", "say"),
     ));
     assert!(
-        !run_create.allowed,
-        "runs get no default create permit, got {run_create:?}"
+        !task_create.allowed,
+        "tasks get no default create permit, got {task_create:?}"
     );
 
     let cross_org = authz.authorize(&request(
@@ -507,11 +510,11 @@ fn session_create_follows_agent_invoke_defaults() {
 }
 
 #[test]
-fn run_principal_creates_sessions_only_on_agents_in_calls() {
+fn task_principal_creates_sessions_only_on_agents_in_calls() {
     let authz = authorizer(&[]);
     for op in ["say", "shape"] {
         let mut req = request(
-            run_principal("seven30"),
+            task_principal("seven30"),
             Action::SessionCreate,
             operation_resource("seven30", op),
         );
@@ -528,18 +531,18 @@ fn run_principal_creates_sessions_only_on_agents_in_calls() {
                     decision
                         .policy_ids
                         .iter()
-                        .any(|id| id == "baseline-run-session-create")
+                        .any(|id| id == "baseline-task-session-create")
                 );
             }
         }
     }
 
     let permitting = authorizer(&[(
-        "org-run-session-create",
-        r#"permit(principal is Run, action == Action::"session::create", resource is Operation);"#,
+        "org-task-session-create",
+        r#"permit(principal is Task, action == Action::"session::create", resource is Operation);"#,
     )]);
     let mut req = request(
-        run_principal("seven30"),
+        task_principal("seven30"),
         Action::SessionCreate,
         operation_resource("seven30", "say"),
     );

@@ -5,13 +5,13 @@
 #![warn(missing_docs)]
 
 pub mod agents;
+pub mod approvals;
 pub mod attestations;
 pub mod audit;
 pub mod config_bundles;
 pub mod endpoints;
 pub mod event_waits;
 pub mod grants;
-pub mod human_tasks;
 pub mod idempotency;
 pub mod ledger;
 pub mod orgs;
@@ -19,10 +19,10 @@ pub mod outbox;
 pub mod policies;
 pub mod projects;
 pub mod revisions;
-pub mod run_events;
-pub mod runs;
 pub mod sandboxes;
 pub mod sessions;
+pub mod task_events;
+pub mod tasks;
 pub mod timers;
 pub mod workflow_runs;
 pub mod workflow_steps;

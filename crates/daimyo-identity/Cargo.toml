@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-identity"
-description = "Inbound JWT validation, run-token issuer, JWKS and OIDC discovery."
+description = "Inbound JWT validation, task-token issuer, JWKS and OIDC discovery."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

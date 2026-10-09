@@ -9,12 +9,12 @@ use daimyo_broker::{Broker, BrokerConfig, LiteLlm, OpenBaoKv, SecretStore, Stati
 use daimyo_config::Controller;
 use daimyo_engine::{Engine, EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_streams};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer, TransitSigner};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer, TransitSigner};
 use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
 use daimyo_store::{Store, orgs};
 use daimyo_types::crd::{
     Agent, ConfigBundle, Org, Policy, Project, SandboxClass, Workflow, config_namespace,
-    runs_namespace,
+    tasks_namespace,
 };
 use daimyo_types::ids::OrgName;
 
@@ -34,7 +34,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     ensure_streams_for_known_orgs(&store, &nats).await;
 
     let signer = signer(&config, &store).await?;
-    let issuer = Arc::new(RunTokenIssuer::new(
+    let issuer = Arc::new(TaskTokenIssuer::new(
         config.public_base_url.clone(),
         signer.clone(),
     ));
@@ -61,7 +61,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         secret_access_key: config.storage.secret_access_key.clone(),
         region: config.storage.region.clone(),
     };
-    let archive = Arc::new(daimyo_archive::RunArchive::new(
+    let archive = Arc::new(daimyo_archive::TaskArchive::new(
         daimyo_archive::ObjectStores::new(&storage),
     ));
 
@@ -92,13 +92,13 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // The workflow hook is wired below, once the workflow services exist.
         workflow: None,
     });
-    // Workflow services (§11): agent steps start runs through the run engine's
-    // admission (the `RunLauncher` port), and every terminal run transition of
-    // a workflow step's run flags its workflow for advance (M4 Task C).
+    // Workflow services (§11): agent steps start tasks through the task engine's
+    // admission (the `TaskLauncher` port), and every terminal task transition of
+    // a workflow step's task flags its workflow for advance (M4 Task C).
     let launcher = Arc::new(AdmissionLauncher::new(deps.clone()));
     let workflow_deps = Arc::new(daimyo_workflow::WorkflowDeps {
         store: store.share(),
-        runs: launcher,
+        tasks: launcher,
         replica_id: engine_cfg.replica_id.clone(),
     });
     let workflow_hook = Arc::new(WorkflowAdvanceHook::new(workflow_deps.clone()));
@@ -112,7 +112,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         authz: deps.authz.clone(),
         cfg: engine_cfg,
         sandbox: deps.sandbox.clone(),
-        workflow: Some(workflow_hook as Arc<dyn daimyo_engine::RunTerminal>),
+        workflow: Some(workflow_hook as Arc<dyn daimyo_engine::TaskTerminal>),
     });
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -197,7 +197,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let reaper = sandbox.clone();
         let reaper_shutdown = shutdown.clone();
         tasks.spawn(async move {
-            reaper.run_reaper(reaper_shutdown).await;
+            reaper.task_reaper(reaper_shutdown).await;
             Ok(())
         });
         let engine = Engine::new(deps.clone());
@@ -221,7 +221,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             Ok(())
         });
         // The trigger consumer (§12.3, W6): durable per-org consumers over the
-        // trigger and state streams, starting runs idempotently.
+        // trigger and state streams, starting tasks idempotently.
         let triggers = daimyo_workflow::TriggerConsumer::new(
             workflow_deps.clone(),
             authz_source(store.share()),
@@ -234,7 +234,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
 
         // The broker sweeper (§9.3) under `LockKey::Sweeps`: revokes
-        // expired/terminal grants, finishes backend resources of terminal runs
+        // expired/terminal grants, finishes backend resources of terminal tasks
         // whose finish did not complete, and reconciles provisional ledger
         // rows older than 5 minutes — all idempotent and retried every sweep.
         let sweeper_deps = deps.clone();
@@ -465,8 +465,8 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
 
 /// The authorizer built from each org's mirrored `Policy` rows plus the baseline.
 ///
-/// The same source serves the run engine and the workflow services (§7.4),
-/// so workflow admission, human tasks and the trigger consumer authorize
+/// The same source serves the task engine and the workflow services (§7.4),
+/// so workflow admission, approvals and the trigger consumer authorize
 /// against the same policies the API uses (M4 Task C).
 fn authz_source(store: Store) -> Arc<daimyo_api::StoreAuthz> {
     Arc::new(daimyo_api::StoreAuthz::new(store))
@@ -524,18 +524,18 @@ async fn ensure_streams_for_known_orgs(store: &Store, nats: &NatsRouter) {
 }
 
 /// Reads a secret file, trimming the trailing newline.
-/// Starts agent runs for workflow `agent` steps through run admission (§8.2, W4).
+/// Starts agent tasks for workflow `agent` steps through task admission (§8.2, W4).
 ///
-/// The `RunLauncher` port lets workflow steps create runs without the
-/// workflow crate depending on the run engine: every step attempt starts (or
-/// reattaches to, by idempotency key) exactly one run (D14).
+/// The `TaskLauncher` port lets workflow steps create tasks without the
+/// workflow crate depending on the task engine: every step attempt starts (or
+/// reattaches to, by idempotency key) exactly one task (D14).
 struct AdmissionLauncher {
     admission: daimyo_engine::Admission,
     deps: Arc<EngineDeps>,
 }
 
 impl AdmissionLauncher {
-    /// A launcher over the run engine's admission service.
+    /// A launcher over the task engine's admission service.
     fn new(deps: Arc<EngineDeps>) -> Self {
         Self {
             admission: daimyo_engine::Admission::new(deps.clone()),
@@ -545,17 +545,17 @@ impl AdmissionLauncher {
 }
 
 #[async_trait]
-impl daimyo_workflow::RunLauncher for AdmissionLauncher {
-    async fn start_run(
+impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
+    async fn start_task(
         &self,
         principal: &daimyo_types::principal::Principal,
-        req: daimyo_workflow::CreateRunRequest,
-    ) -> Result<daimyo_workflow::RunRef, daimyo_types::problem::Problem> {
+        req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
         let view = self
             .admission
-            .create_run(
+            .create_task(
                 principal,
-                &daimyo_engine::CreateRun {
+                &daimyo_engine::CreateTask {
                     org: req.org,
                     project: req.project,
                     agent: req.agent,
@@ -569,46 +569,47 @@ impl daimyo_workflow::RunLauncher for AdmissionLauncher {
                 },
             )
             .await?;
-        Ok(daimyo_workflow::RunRef { id: view.id })
+        Ok(daimyo_workflow::TaskRef { id: view.id })
     }
 
-    async fn run_state(
+    async fn task_state(
         &self,
-        run: &daimyo_types::ids::RunId,
+        task: &daimyo_types::ids::TaskId,
     ) -> Result<
-        (daimyo_types::run::RunState, Option<serde_json::Value>),
+        (daimyo_types::task::TaskState, Option<serde_json::Value>),
         daimyo_types::problem::Problem,
     > {
         use daimyo_types::problem::{Problem, ProblemKind};
         let mut tx = self.deps.store.engine_tx().await.map_err(|err| {
             Problem::new(ProblemKind::Unavailable)
-                .with_detail(format!("the run could not be read: {err}"))
+                .with_detail(format!("the task could not be read: {err}"))
         })?;
-        let row = daimyo_store::runs::get(&mut tx, run)
+        let row = daimyo_store::tasks::get(&mut tx, task)
             .await
             .map_err(|err| {
                 Problem::new(ProblemKind::Unavailable)
-                    .with_detail(format!("the run could not be read: {err}"))
+                    .with_detail(format!("the task could not be read: {err}"))
             })?
             .ok_or_else(|| {
-                Problem::new(ProblemKind::NotFound).with_detail(format!("run {run} does not exist"))
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("task {task} does not exist"))
             })?;
         // `Succeeded` carries the result, `NeedsReview` the blocked payload;
         // failure states carry no value (§11.1).
         let value = match row.state {
-            daimyo_types::run::RunState::Succeeded => row.result.clone(),
-            daimyo_types::run::RunState::NeedsReview => row.blocked.clone(),
+            daimyo_types::task::TaskState::Succeeded => row.result.clone(),
+            daimyo_types::task::TaskState::NeedsReview => row.blocked.clone(),
             _ => None,
         };
         Ok((row.state, value))
     }
 }
 
-/// Flags the workflow that owns a finished run (the engine's `RunTerminal` port).
+/// Flags the workflow that owns a finished task (the engine's `TaskTerminal` port).
 ///
 /// The single shared [`daimyo_workflow::WorkflowEngine`] call is the in-process
 /// half of the wake-up; the workflow engine's periodic reconciliation covers
-/// a crash between the run's terminal commit and this hook (§11.3).
+/// a crash between the task's terminal commit and this hook (§11.3).
 struct WorkflowAdvanceHook {
     engine: daimyo_workflow::WorkflowEngine,
 }
@@ -623,10 +624,10 @@ impl WorkflowAdvanceHook {
 }
 
 #[async_trait]
-impl daimyo_engine::RunTerminal for WorkflowAdvanceHook {
-    async fn on_run_terminal(&self, run_id: &str) {
-        if let Err(err) = self.engine.on_run_terminal(run_id).await {
-            tracing::warn!(run = %run_id, title = %err.title, "workflow advance flag failed");
+impl daimyo_engine::TaskTerminal for WorkflowAdvanceHook {
+    async fn on_task_terminal(&self, task_id: &str) {
+        if let Err(err) = self.engine.on_task_terminal(task_id).await {
+            tracing::warn!(task = %task_id, title = %err.title, "workflow advance flag failed");
         }
     }
 }
@@ -638,47 +639,50 @@ fn read_secret(path: &std::path::Path) -> Result<String, Error> {
     Ok(text.trim().to_owned())
 }
 
-/// The `FinishRuns` callback the sweeper finishes terminal runs with (§9.3).
+/// The `FinishTasks` callback the sweeper finishes terminal tasks with (§9.3).
 ///
 /// Finishing deletes the pod, the grants Secret and the config ConfigMap
-/// through the backend, then clears `runs.backend_handle` so the sweep
-/// finishes each run exactly once. Failures are logged for the next sweep.
-fn finish_runs(deps: Arc<EngineDeps>) -> daimyo_broker::FinishRuns {
-    Arc::new(move |run: &daimyo_types::ids::RunId| {
+/// through the backend, then clears `tasks.backend_handle` so the sweep
+/// finishes each task exactly once. Failures are logged for the next sweep.
+fn finish_tasks(deps: Arc<EngineDeps>) -> daimyo_broker::FinishTasks {
+    Arc::new(move |task: &daimyo_types::ids::TaskId| {
         let deps = deps.clone();
-        let run = run.clone();
+        let task = task.clone();
         Box::pin(async move {
             let mut tx = match deps.store.engine_tx().await {
                 Ok(tx) => tx,
                 Err(err) => {
-                    tracing::warn!(%run, error = %err, "sweep finish skipped: no transaction");
+                    tracing::warn!(%task, error = %err, "sweep finish skipped: no transaction");
                     return;
                 }
             };
-            let Some(row) = daimyo_store::runs::get(&mut tx, &run).await.unwrap_or(None) else {
+            let Some(row) = daimyo_store::tasks::get(&mut tx, &task)
+                .await
+                .unwrap_or(None)
+            else {
                 return;
             };
             let _ = tx.commit().await;
             if let Some(handle) = row.backend_handle.clone() {
                 let handle = daimyo_launcher::Handle(handle);
                 if let Err(err) = deps.backend.finish(&handle).await {
-                    tracing::warn!(%run, error = %err, "sweep finish failed");
+                    tracing::warn!(%task, error = %err, "sweep finish failed");
                     return;
                 }
             }
             let Ok(mut tx) = deps.store.engine_tx().await else {
                 return;
             };
-            if let Err(err) = daimyo_store::runs::clear_backend_handle(&mut tx, &run).await {
-                tracing::warn!(%run, error = %err, "sweep handle clear failed");
+            if let Err(err) = daimyo_store::tasks::clear_backend_handle(&mut tx, &task).await {
+                tracing::warn!(%task, error = %err, "sweep handle clear failed");
                 return;
             }
             if let Err(err) = tx.commit().await {
-                tracing::warn!(%run, error = %err, "sweep handle clear did not commit");
+                tracing::warn!(%task, error = %err, "sweep handle clear did not commit");
             }
-            // The sweep is the crash path: a terminal run the supervisor never
+            // The sweep is the crash path: a terminal task the supervisor never
             // settled still loses its sandboxes here (§10). Idempotent, like settle.
-            daimyo_engine::cleanup_run_sandboxes(&deps, &run).await;
+            daimyo_engine::cleanup_task_sandboxes(&deps, &task).await;
         })
     })
 }
@@ -693,7 +697,7 @@ async fn sweep_loop(
     store: Store,
     shutdown: CancellationToken,
 ) -> Result<(), Error> {
-    let finish = finish_runs(deps.clone());
+    let finish = finish_tasks(deps.clone());
     // The sweep future owns the lock discipline; reconciliation rides along
     // on the same interval without holding any lock.
     let reconcile_deps = deps;
@@ -713,7 +717,7 @@ async fn sweep_loop(
         }
     });
     broker
-        .run_sweeper(
+        .task_sweeper(
             store,
             daimyo_broker::DEFAULT_SWEEP_INTERVAL,
             finish,
@@ -847,7 +851,7 @@ fn init_tracing(otel: &crate::config::OtelSection) {
 /// The namespaces a CRD lives in, kept for the `crds` subcommand's callers.
 #[allow(dead_code)]
 fn crd_namespaces(org: &OrgName) -> (String, String) {
-    (config_namespace(org), runs_namespace(org))
+    (config_namespace(org), tasks_namespace(org))
 }
 
 /// The URL the API grant points agents at.

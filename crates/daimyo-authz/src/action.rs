@@ -8,24 +8,24 @@ use std::fmt;
 /// action names from §7.4 verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
-    /// `agent::invoke` — start a run of an operation.
+    /// `agent::invoke` — start a task of an operation.
     AgentInvoke,
     /// `agent::read` — read an agent's configuration.
     AgentRead,
-    /// `run::read` — read a run and its events.
-    RunRead,
-    /// `run::cancel` — cancel a running run.
-    RunCancel,
+    /// `task::read` — read a task and its events.
+    TaskRead,
+    /// `task::cancel` — cancel a running task.
+    TaskCancel,
     /// `workflow::start` — start a workflow run.
     WorkflowStart,
     /// `workflow::read` — read a workflow or workflow run.
     WorkflowRead,
     /// `workflow::cancel` — cancel a workflow run.
     WorkflowCancel,
-    /// `humantask::read` — read a human task.
-    HumanTaskRead,
-    /// `humantask::resolve` — resolve a human task.
-    HumanTaskResolve,
+    /// `approval::read` — read an approval.
+    ApprovalRead,
+    /// `approval::resolve` — resolve an approval.
+    ApprovalResolve,
     /// `sandbox::create` — create a sandbox of a class.
     SandboxCreate,
     /// `sandbox::use` — execute in or transfer files to a sandbox.
@@ -36,7 +36,7 @@ pub enum Action {
     ArtifactRead,
     /// `attestation::write` — post a conformance attestation for the org.
     AttestationWrite,
-    /// `artifact::write` — write an artifact for a run.
+    /// `artifact::write` — write an artifact for a task.
     ArtifactWrite,
     /// `dataset::read` — read an org dataset.
     DatasetRead,
@@ -58,13 +58,13 @@ impl Action {
         match self {
             Self::AgentInvoke => "agent::invoke",
             Self::AgentRead => "agent::read",
-            Self::RunRead => "run::read",
-            Self::RunCancel => "run::cancel",
+            Self::TaskRead => "task::read",
+            Self::TaskCancel => "task::cancel",
             Self::WorkflowStart => "workflow::start",
             Self::WorkflowRead => "workflow::read",
             Self::WorkflowCancel => "workflow::cancel",
-            Self::HumanTaskRead => "humantask::read",
-            Self::HumanTaskResolve => "humantask::resolve",
+            Self::ApprovalRead => "approval::read",
+            Self::ApprovalResolve => "approval::resolve",
             Self::SandboxCreate => "sandbox::create",
             Self::SandboxUse => "sandbox::use",
             Self::SandboxDelete => "sandbox::delete",

@@ -1,17 +1,17 @@
-//! Failures from minting and revoking per-run grants.
+//! Failures from minting and revoking per-task grants.
 
 use daimyo_identity::IssueError;
 use daimyo_store::StoreError;
 
-/// Why the broker could not mint or revoke a run's grants.
+/// Why the broker could not mint or revoke a task's grants.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
     /// The model gateway rejected a key create or delete.
     #[error("model gateway request failed: {0}")]
     Model(String),
 
-    /// A run token could not be issued.
-    #[error("run token could not be issued: {0}")]
+    /// A task token could not be issued.
+    #[error("task token could not be issued: {0}")]
     Issue(#[from] IssueError),
 
     /// Recording or reading `grants_issued` failed.

@@ -2,9 +2,9 @@
 //!
 //! A dataset is a JSON Lines file in the org bucket under `datasets/{name}`.
 //! `PUT /v1/orgs/{org}/datasets/{name}` requires `dataset::write` on the
-//! dataset (runs may never write); `GET` requires `dataset::read` (users,
-//! services and runs of the org may read). Every write appends an audit row
-//! in its own transaction after the bytes land. Datasets are not run-scoped,
+//! dataset (tasks may never write); `GET` requires `dataset::read` (users,
+//! services and tasks of the org may read). Every write appends an audit row
+//! in its own transaction after the bytes land. Datasets are not task-scoped,
 //! so no events are emitted (§12.2 defines no subject for them).
 
 use bytes::Bytes;

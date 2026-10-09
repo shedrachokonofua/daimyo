@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-engine"
-description = "Run state machine, admission, leases, adoption and deadline timers."
+description = "Task state machine, admission, leases, adoption and deadline timers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

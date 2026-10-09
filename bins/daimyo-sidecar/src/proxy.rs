@@ -283,8 +283,8 @@ mod tests {
     fn joins_a_root_upstream_without_doubling_the_slash() {
         let base: http::Uri = "http://daimyo.internal:8080".parse().unwrap();
         assert_eq!(
-            join_upstream(&base, "/v1/runs").unwrap(),
-            "http://daimyo.internal:8080/v1/runs"
+            join_upstream(&base, "/v1/tasks").unwrap(),
+            "http://daimyo.internal:8080/v1/tasks"
         );
     }
 

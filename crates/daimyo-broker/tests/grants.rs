@@ -9,13 +9,13 @@ use async_trait::async_trait;
 use chrono::Utc;
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::contract::RunContext;
+use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{
     GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, SecretRef,
 };
 use daimyo_types::grants::IssuedGrant;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -66,7 +66,7 @@ fn replace_database(url: &str, database: &str) -> String {
     }
 }
 
-/// A migrated test database, dropped when the test ends so runs never leak one.
+/// A migrated test database, dropped when the test ends so tasks never leak one.
 struct TestDb {
     admin_url: String,
     name: String,
@@ -76,7 +76,7 @@ impl TestDb {
     /// Creates and migrates a fresh database.
     async fn new() -> Self {
         let admin_url = base_url();
-        let name = format!("daimyo_test_{}", RunId::generate().as_str().to_lowercase());
+        let name = format!("daimyo_test_{}", TaskId::generate().as_str().to_lowercase());
         let mut conn = PgConnection::connect(&admin_url).await.expect("connect");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut conn)
@@ -137,9 +137,9 @@ where
     value.parse().expect("valid name")
 }
 
-fn context() -> RunContext {
-    RunContext {
-        id: RunId::generate(),
+fn context() -> TaskContext {
+    TaskContext {
+        id: TaskId::generate(),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
@@ -208,8 +208,8 @@ fn mcp_secret_grant() -> GrantSpec {
     }
 }
 
-/// An MCP server that trusts Daimyo's org issuer (§7.2) gets a run token.
-fn mcp_run_token_grant() -> GrantSpec {
+/// An MCP server that trusts Daimyo's org issuer (§7.2) gets a task token.
+fn mcp_task_token_grant() -> GrantSpec {
     GrantSpec {
         name: "marrow-mcp".into(),
         model: None,
@@ -217,7 +217,7 @@ fn mcp_run_token_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             url: Url::parse("http://marrow-mcp.marrow.svc:8100/mcp").unwrap(),
-            auth: McpAuth::RunToken {
+            auth: McpAuth::TaskToken {
                 audience: "marrow-mcp".into(),
             },
             tools: None,
@@ -282,7 +282,7 @@ fn broker_with(secrets: Arc<StaticSecrets>) -> Broker {
         Url::parse("http://127.0.0.1:9").unwrap(),
         daimyo_types::grants::SecretString::new("unused"),
     ));
-    let issuer = Arc::new(daimyo_identity::RunTokenIssuer::new(
+    let issuer = Arc::new(daimyo_identity::TaskTokenIssuer::new(
         Url::parse("https://daimyo.home.shdr.ch").unwrap(),
         Arc::new(StubSigner),
     ));
@@ -301,14 +301,14 @@ fn broker_with(secrets: Arc<StaticSecrets>) -> Broker {
 #[tokio::test]
 async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     let broker = broker();
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
 
     let file = broker
         .mint(
             &mut conn,
-            &run,
+            &task,
             &[git_grant(GitAccess::Write)],
             &parse("shape"),
             None,
@@ -337,9 +337,9 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     assert_eq!(git_grant.4.expose(), GITLAB_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE run_id = $1 AND name = 'plan-artifacts'",
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'plan-artifacts'",
     )
-    .bind(run.id.as_str())
+    .bind(task.id.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -353,12 +353,12 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
 #[tokio::test]
 async fn http_grant_reads_the_declared_secret_and_header() {
     let broker = broker();
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
 
     let file = broker
-        .mint(&mut conn, &run, &[http_grant()], &parse("shape"), None)
+        .mint(&mut conn, &task, &[http_grant()], &parse("shape"), None)
         .await
         .expect("mint");
 
@@ -383,9 +383,9 @@ async fn http_grant_reads_the_declared_secret_and_header() {
     assert_eq!(http.4.expose(), HTTP_TOKEN);
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE run_id = $1 AND name = 'gitlab-issues'",
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'gitlab-issues'",
     )
-    .bind(run.id.as_str())
+    .bind(task.id.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -395,14 +395,14 @@ async fn http_grant_reads_the_declared_secret_and_header() {
 #[tokio::test]
 async fn git_grant_without_any_secret_is_rejected() {
     let broker = broker_with(Arc::new(StaticSecrets::new()));
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
 
     let err = broker
         .mint(
             &mut conn,
-            &run,
+            &task,
             &[git_grant(GitAccess::Read)],
             &parse("shape"),
             None,
@@ -415,19 +415,19 @@ async fn git_grant_without_any_secret_is_rejected() {
 #[tokio::test]
 async fn a_missing_secret_fails_the_mint() {
     let broker = broker();
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
     let mut grant = http_grant();
     grant.http.as_mut().unwrap().secret.key = "absent".into();
 
     let err = broker
-        .mint(&mut conn, &run, &[grant], &parse("shape"), None)
+        .mint(&mut conn, &task, &[grant], &parse("shape"), None)
         .await
         .expect_err("missing secret");
     assert!(err.to_string().contains("absent"), "{err}");
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE run_id = $1")
-        .bind(run.id.as_str())
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE task_id = $1")
+        .bind(task.id.as_str())
         .fetch_one(&mut conn)
         .await
         .expect("count");
@@ -466,14 +466,14 @@ fn token_claims(token: &str) -> Value {
 #[tokio::test]
 async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     let broker = broker();
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
 
     let file = broker
         .mint(
             &mut conn,
-            &run,
+            &task,
             &[mcp_secret_grant()],
             &parse("shape"),
             None,
@@ -508,9 +508,9 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT kind, external_ref FROM grants_issued WHERE run_id = $1 AND name = 'deskplane'",
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'deskplane'",
     )
-    .bind(run.id.as_str())
+    .bind(task.id.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("row");
@@ -518,17 +518,17 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
 }
 
 #[tokio::test]
-async fn mcp_run_token_grant_mints_for_the_configured_audience() {
+async fn mcp_task_token_grant_mints_for_the_configured_audience() {
     let broker = broker();
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
 
     let file = broker
         .mint(
             &mut conn,
-            &run,
-            &[mcp_run_token_grant()],
+            &task,
+            &[mcp_task_token_grant()],
             &parse("shape"),
             None,
         )
@@ -553,7 +553,7 @@ async fn mcp_run_token_grant_mints_for_the_configured_audience() {
     assert_eq!(header, "Authorization");
     assert!(tools.is_none());
     let value = token.expose();
-    let jwt = value.strip_prefix("Bearer ").expect("bearer run token");
+    let jwt = value.strip_prefix("Bearer ").expect("bearer task token");
     let claims = token_claims(jwt);
     assert_eq!(claims["aud"], json!("marrow-mcp"));
     assert_eq!(claims["operation"], json!("shape"));
@@ -562,7 +562,7 @@ async fn mcp_run_token_grant_mints_for_the_configured_audience() {
 #[tokio::test]
 async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
     let broker = broker();
-    let run = context();
+    let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
     let mut grant = mcp_secret_grant();
@@ -572,7 +572,7 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
     });
 
     let err = broker
-        .mint(&mut conn, &run, &[grant], &parse("shape"), None)
+        .mint(&mut conn, &task, &[grant], &parse("shape"), None)
         .await
         .expect_err("ambiguous grant");
     assert!(err.to_string().contains("deskplane"), "{err}");

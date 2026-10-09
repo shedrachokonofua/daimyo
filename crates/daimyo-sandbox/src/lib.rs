@@ -4,8 +4,8 @@
 //! [`SandboxService`] owns the whole lifecycle. Creation is idempotent on an
 //! `Idempotency-Key` and enforces the org's concurrent-sandbox quota (S6);
 //! every other operation authorizes through Cedar (`daimyo-authz`), which is
-//! what keeps a run inside its own sandboxes (§7.4 rule 2). The run TTL is
-//! clamped to the owning run's deadline (S2) and the reaper deletes expired
+//! what keeps a task inside its own sandboxes (§7.4 rule 2). The task TTL is
+//! clamped to the owning task's deadline (S2) and the reaper deletes expired
 //! sandboxes under `LockKey::Sweeps`.
 #![warn(missing_docs)]
 

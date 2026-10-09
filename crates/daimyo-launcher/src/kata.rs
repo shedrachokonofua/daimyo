@@ -1,4 +1,4 @@
-//! The Kubernetes backend: one Kata pod per run (§8.3).
+//! The Kubernetes backend: one Kata pod per task (§8.3).
 
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often the pod is read while waiting for readiness.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Launches each run as a Kata pod with a native sidecar (§8.3, §22).
+/// Launches each task as a Kata pod with a native sidecar (§8.3, §22).
 ///
 /// The agent container never mounts the grants Secret and never receives an
 /// environment value from a Secret; credentials stay inside `daimyo-sidecar`.
@@ -45,7 +45,7 @@ impl KataPodBackend {
         }
     }
 
-    /// The runtime class run pods ask for.
+    /// The runtime class task pods ask for.
     pub fn runtime_class(&self) -> &str {
         &self.cfg.runtime_class
     }
@@ -66,7 +66,7 @@ struct PodHandle {
     secret: String,
     config_map: String,
     agent_port: u16,
-    /// When the run must be finished by.
+    /// When the task must be finished by.
     deadline: DateTime<Utc>,
 }
 
@@ -80,7 +80,7 @@ impl PodHandle {
 #[async_trait]
 impl Backend for KataPodBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        let objects = manifest::run_objects(spec, &self.cfg);
+        let objects = manifest::task_objects(spec, &self.cfg);
         let namespace = &spec.namespace;
         create(
             &Api::<Secret>::namespaced(self.client.clone(), namespace),
@@ -286,7 +286,7 @@ impl KataPodBackend {
 
 fn start_error(handle: &PodHandle, timeout: Duration, detail: &str) -> LaunchError {
     LaunchError::Start {
-        run: handle.pod.clone(),
+        task: handle.pod.clone(),
         timeout,
         detail: detail.to_owned(),
     }

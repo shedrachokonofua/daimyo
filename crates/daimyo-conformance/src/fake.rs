@@ -1,6 +1,6 @@
 //! Fake Daimyo services the kit runs itself (§13.7): an OpenAI-compatible
 //! model endpoint (15001) returning canned responses and the subset of the
-//! Daimyo API (15003) an agent may call: run creation, artifact PUTs, and run
+//! Daimyo API (15003) an agent may call: task creation, artifact PUTs, and task
 //! reads. The fake binds the contract ports when they are free and falls back
 //! to ephemeral ports otherwise; the agent learns the endpoints from its
 //! environment (§13.3), so it must never hardcode the ports.
@@ -78,7 +78,7 @@ impl FakeServices {
         self.api_port
     }
 
-    /// This run's canary secrets.
+    /// This task's canary secrets.
     pub fn canary(&self) -> &Canary {
         &self.canary
     }
@@ -117,17 +117,17 @@ fn model_router() -> Router {
         .route("/v1/chat/completions", post(chat_completions))
 }
 
-/// The Daimyo API subset an agent may call: run creation and artifacts.
+/// The Daimyo API subset an agent may call: task creation and artifacts.
 fn api_router() -> Router {
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
         .route(
-            "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs",
-            post(create_run),
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
+            post(create_task),
         )
-        .route("/v1/runs/{run}", get(get_run))
+        .route("/v1/tasks/{task}", get(get_task))
         .route(
-            "/v1/runs/{run}/artifacts/{name}",
+            "/v1/tasks/{task}/artifacts/{name}",
             put(put_artifact).get(get_artifact),
         )
         .with_state(ApiState::default())
@@ -168,12 +168,12 @@ async fn chat_completions(Json(body): Json<Value>) -> impl IntoResponse {
 /// What the fake API remembers across calls.
 #[derive(Clone, Default)]
 struct ApiState {
-    runs: std::sync::Arc<Mutex<BTreeMap<String, Value>>>,
+    tasks: std::sync::Arc<Mutex<BTreeMap<String, Value>>>,
     artifacts: std::sync::Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
-/// Creates a run that succeeds immediately, so SDK agent-call clients finish.
-async fn create_run(
+/// Creates a task that succeeds immediately, so SDK agent-call clients finish.
+async fn create_task(
     State(state): State<ApiState>,
     Path((org, project, agent, op)): Path<(String, String, String, String)>,
     body: Option<Json<Value>>,
@@ -194,46 +194,46 @@ async fn create_run(
         "trigger": {"kind": "api", "by": "user:conformance"},
     });
     state
-        .runs
+        .tasks
         .lock()
         .expect("fake locks are clean")
         .insert(id, doc.clone());
     (StatusCode::CREATED, Json(doc))
 }
 
-/// Returns a created run, or 404.
-async fn get_run(State(state): State<ApiState>, Path(run): Path<String>) -> impl IntoResponse {
+/// Returns a created task, or 404.
+async fn get_task(State(state): State<ApiState>, Path(task): Path<String>) -> impl IntoResponse {
     match state
-        .runs
+        .tasks
         .lock()
         .expect("fake locks are clean")
-        .get(&run)
+        .get(&task)
         .cloned()
     {
         Some(doc) => Json(doc).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "run not found"})),
+            Json(json!({"error": "task not found"})),
         )
             .into_response(),
     }
 }
 
-/// Accepts an artifact body for a created run.
+/// Accepts an artifact body for a created task.
 async fn put_artifact(
     State(state): State<ApiState>,
-    Path((run, name)): Path<(String, String)>,
+    Path((task, name)): Path<(String, String)>,
     body: Bytes,
 ) -> impl IntoResponse {
     let known = state
-        .runs
+        .tasks
         .lock()
         .expect("fake locks are clean")
-        .contains_key(&run);
+        .contains_key(&task);
     if !known {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "run not found"})),
+            Json(json!({"error": "task not found"})),
         )
             .into_response();
     }
@@ -241,7 +241,7 @@ async fn put_artifact(
         .artifacts
         .lock()
         .expect("fake locks are clean")
-        .insert(format!("{run}/{name}"), body.to_vec());
+        .insert(format!("{task}/{name}"), body.to_vec());
     (
         StatusCode::CREATED,
         Json(json!({"name": name, "bytes": body.len()})),
@@ -252,13 +252,13 @@ async fn put_artifact(
 /// Returns a stored artifact body.
 async fn get_artifact(
     State(state): State<ApiState>,
-    Path((run, name)): Path<(String, String)>,
+    Path((task, name)): Path<(String, String)>,
 ) -> impl IntoResponse {
     match state
         .artifacts
         .lock()
         .expect("fake locks are clean")
-        .get(&format!("{run}/{name}"))
+        .get(&format!("{task}/{name}"))
         .cloned()
     {
         Some(bytes) => (
@@ -315,15 +315,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_fake_api_accepts_runs_and_artifacts() {
+    async fn the_fake_api_accepts_tasks_and_artifacts() {
         let fake = FakeServices::start_on(0, 0, Canary::generate())
             .await
             .unwrap();
         let http = reqwest::Client::new();
         let base = format!("http://127.0.0.1:{}", fake.api_port());
-        let run: Value = http
+        let task: Value = http
             .post(format!(
-                "{base}/v1/orgs/seven30/projects/marrow/agents/marrow/operations/say/runs"
+                "{base}/v1/orgs/seven30/projects/marrow/agents/marrow/operations/say/tasks"
             ))
             .json(&json!({"input": {}}))
             .send()
@@ -334,8 +334,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let id = run["id"].as_str().unwrap();
-        http.put(format!("{base}/v1/runs/{id}/artifacts/out.txt"))
+        let id = task["id"].as_str().unwrap();
+        http.put(format!("{base}/v1/tasks/{id}/artifacts/out.txt"))
             .body("hello")
             .send()
             .await
@@ -343,7 +343,7 @@ mod tests {
             .error_for_status()
             .unwrap();
         let artifact = http
-            .get(format!("{base}/v1/runs/{id}/artifacts/out.txt"))
+            .get(format!("{base}/v1/tasks/{id}/artifacts/out.txt"))
             .send()
             .await
             .unwrap()

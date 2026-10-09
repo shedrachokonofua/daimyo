@@ -9,11 +9,11 @@ use daimyo_types::ids::OrgName;
 use crate::error::{Result, StoreError};
 use crate::store::parse_enum;
 
-/// Who owns a sandbox: the run that created it, or an external principal (§10).
+/// Who owns a sandbox: the task that created it, or an external principal (§10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OwnerKind {
-    /// Deleted when the owning run ends; TTL is clamped to the run's deadline.
-    Run,
+    /// Deleted when the owning task ends; TTL is clamped to the task's deadline.
+    Task,
     /// Its own TTL; survives the owner's restarts and is reattached by id.
     Principal,
 }
@@ -22,7 +22,7 @@ impl OwnerKind {
     /// The text stored in `sandboxes.owner_kind`.
     pub fn as_str(self) -> &'static str {
         match self {
-            OwnerKind::Run => "run",
+            OwnerKind::Task => "task",
             OwnerKind::Principal => "principal",
         }
     }
@@ -39,7 +39,7 @@ impl std::str::FromStr for OwnerKind {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "run" => Ok(OwnerKind::Run),
+            "task" => Ok(OwnerKind::Task),
             "principal" => Ok(OwnerKind::Principal),
             other => Err(format!("unknown owner kind {other:?}")),
         }
@@ -112,9 +112,9 @@ pub struct SandboxRow {
     pub org_id: String,
     /// The `SandboxClass` the sandbox was created from.
     pub class: String,
-    /// Whether `owner` is a run id or a principal sub.
+    /// Whether `owner` is a task id or a principal sub.
     pub owner_kind: OwnerKind,
-    /// The owning run id, or the owning principal's `sub`.
+    /// The owning task id, or the owning principal's `sub`.
     pub owner: String,
     /// Current state.
     pub state: SandboxState,
@@ -159,9 +159,9 @@ pub struct NewSandbox {
     pub org: OrgName,
     /// The sandbox class.
     pub class: String,
-    /// Whether `owner` is a run id or a principal sub.
+    /// Whether `owner` is a task id or a principal sub.
     pub owner_kind: OwnerKind,
-    /// The owning run id, or the owning principal's `sub`.
+    /// The owning task id, or the owning principal's `sub`.
     pub owner: String,
     /// When the sandbox must be reaped.
     pub expires_at: DateTime<Utc>,
@@ -249,16 +249,16 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
     Ok(count)
 }
 
-/// Lists a run's sandboxes that still have a pod to delete.
-pub async fn list_owned_by_run(conn: &mut PgConnection, run: &str) -> Result<Vec<SandboxRow>> {
+/// Lists a task's sandboxes that still have a pod to delete.
+pub async fn list_owned_by_task(conn: &mut PgConnection, task: &str) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
                created_at, updated_at
         FROM sandboxes
-        WHERE owner_kind = 'run' AND owner = $1 AND state <> 'deleted'
+        WHERE owner_kind = 'task' AND owner = $1 AND state <> 'deleted'
         "#,
-        run
+        task
     )
     .fetch_all(conn)
     .await?;

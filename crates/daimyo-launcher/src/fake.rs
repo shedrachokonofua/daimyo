@@ -1,4 +1,4 @@
-//! An in-process backend for tests: one echo agent per run, no cluster.
+//! An in-process backend for tests: one echo agent per task, no cluster.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -11,7 +11,7 @@ use crate::backend::{Backend, Handle};
 use crate::error::LaunchError;
 use crate::spec::LaunchSpec;
 
-/// Runs [`EchoAgent`] on `127.0.0.1:0` for each run.
+/// Tasks [`EchoAgent`] on `127.0.0.1:0` for each task.
 ///
 /// `locate` returns the agent's URL until [`Backend::finish`]; nothing is
 /// shared with other processes, so it stands in for the pod in engine tests.
@@ -41,27 +41,27 @@ impl Default for FakeBackend {
 impl Backend for FakeBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let url = EchoAgent::spawn().await.map_err(LaunchError::Fake)?;
-        let run = spec.run.id.to_string();
+        let task = spec.task.id.to_string();
         self.agents
             .lock()
             .expect("fake backend lock")
-            .insert(run.clone(), url.clone());
-        Ok((Handle(serde_json::json!({ "run": run, "url": url })), url))
+            .insert(task.clone(), url.clone());
+        Ok((Handle(serde_json::json!({ "task": task, "url": url })), url))
     }
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
-        let run = run_of(handle)?;
+        let task = task_of(handle)?;
         Ok(self
             .agents
             .lock()
             .expect("fake backend lock")
-            .get(&run)
+            .get(&task)
             .cloned())
     }
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
-        let run = run_of(handle)?;
-        self.agents.lock().expect("fake backend lock").remove(&run);
+        let task = task_of(handle)?;
+        self.agents.lock().expect("fake backend lock").remove(&task);
         Ok(())
     }
 
@@ -70,19 +70,19 @@ impl Backend for FakeBackend {
         handle: &Handle,
         argv: &[String],
     ) -> Result<std::process::Output, LaunchError> {
-        let run = run_of(handle)?;
+        let task = task_of(handle)?;
         if !self
             .agents
             .lock()
             .expect("fake backend lock")
-            .contains_key(&run)
+            .contains_key(&task)
         {
-            return Err(LaunchError::Handle(format!("run {run} has no pod")));
+            return Err(LaunchError::Handle(format!("task {task} has no pod")));
         }
         self.execs
             .lock()
             .expect("fake backend lock")
-            .push((run, argv.to_vec()));
+            .push((task, argv.to_vec()));
         // A snapshot prints `{bytes, sha256}` (§11a.2). Tests assert the
         // recorded argv; the body only has to parse.
         let stdout = br#"{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#
@@ -95,11 +95,11 @@ impl Backend for FakeBackend {
     }
 }
 
-fn run_of(handle: &Handle) -> Result<String, LaunchError> {
+fn task_of(handle: &Handle) -> Result<String, LaunchError> {
     handle
         .0
-        .get("run")
+        .get("task")
         .and_then(|value| value.as_str())
         .map(str::to_owned)
-        .ok_or_else(|| LaunchError::Handle("fake handle has no run".to_owned()))
+        .ok_or_else(|| LaunchError::Handle("fake handle has no task".to_owned()))
 }

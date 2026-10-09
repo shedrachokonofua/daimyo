@@ -12,12 +12,12 @@ pub enum StoreError {
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
     /// A conditional update matched no row because the state moved on.
-    #[error("run is no longer in the expected state")]
+    #[error("task is no longer in the expected state")]
     StaleState,
     /// The requested row does not exist.
     #[error("{entity} {id} not found")]
     NotFound {
-        /// Entity family, e.g. `run`.
+        /// Entity family, e.g. `task`.
         entity: &'static str,
         /// Identifier that was looked up.
         id: String,
@@ -25,7 +25,7 @@ pub enum StoreError {
     /// A text column held a value outside the domain type's domain.
     #[error("invalid {entity} value {value:?}")]
     InvalidValue {
-        /// Entity family, e.g. `run state`.
+        /// Entity family, e.g. `task state`.
         entity: &'static str,
         /// The offending value.
         value: String,
@@ -33,7 +33,7 @@ pub enum StoreError {
     /// An identifier read from the database did not parse.
     #[error("invalid {entity} id {id:?}: {source}")]
     InvalidId {
-        /// Entity family, e.g. `run`.
+        /// Entity family, e.g. `task`.
         entity: &'static str,
         /// Identifier that failed to parse.
         id: String,

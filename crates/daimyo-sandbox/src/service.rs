@@ -19,7 +19,7 @@ use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{Quotas, SandboxClassSpec};
 use daimyo_types::events::{CloudEvent, SANDBOX_V1, sandbox_subject};
 use daimyo_types::ids::OrgName;
-use daimyo_types::ids::RunId;
+use daimyo_types::ids::TaskId;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 
@@ -132,7 +132,7 @@ pub struct SandboxView {
     pub state: String,
     /// The class the sandbox was created from.
     pub class: String,
-    /// The owner: the run id for a run-owned sandbox, else the principal `sub`.
+    /// The owner: the task id for a task-owned sandbox, else the principal `sub`.
     pub owner: String,
     /// When the sandbox expires.
     pub expires_at: DateTime<Utc>,
@@ -192,10 +192,10 @@ pub enum ExecEvent {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RevisionPermits {
-    /// Operations of other agents the run may invoke.
+    /// Operations of other agents the task may invoke.
     #[serde(default)]
     calls: Vec<String>,
-    /// Sandbox classes the run may create.
+    /// Sandbox classes the task may create.
     #[serde(default)]
     sandboxes: Vec<String>,
 }
@@ -330,13 +330,13 @@ impl SandboxService {
         self.destroy(&row).await.map_err(Into::into)
     }
 
-    /// Deletes every sandbox a run owns.
+    /// Deletes every sandbox a task owns.
     ///
     /// The engine calls this on every terminal transition, so it authorizes
-    /// nothing: the run ending is the authority (§10).
-    pub async fn delete_owned_by_run(&self, run: &RunId) -> Result<()> {
+    /// nothing: the task ending is the authority (§10).
+    pub async fn delete_owned_by_task(&self, task: &TaskId) -> Result<()> {
         let mut tx = self.store.engine_tx().await?;
-        let owned = sandboxes::list_owned_by_run(&mut tx, run.as_str()).await?;
+        let owned = sandboxes::list_owned_by_task(&mut tx, task.as_str()).await?;
         drop(tx);
         for row in owned {
             self.destroy(&row).await?;
@@ -346,7 +346,7 @@ impl SandboxService {
 
     /// Deletes every sandbox whose TTL has passed and returns how many.
     ///
-    /// [`SandboxService::run_reaper`] is this in a loop under the sweeps lock;
+    /// [`SandboxService::task_reaper`] is this in a loop under the sweeps lock;
     /// it is public so a caller (or a test) can run one pass directly.
     pub async fn reap_expired(&self) -> Result<usize> {
         let mut tx = self.store.engine_tx().await?;
@@ -366,7 +366,7 @@ impl SandboxService {
     /// A replica that cannot take the lock waits and retries until `shutdown`
     /// (D17); expiry is re-checked on every pass, so a sandbox is reaped at most
     /// a [`REAPER_INTERVAL`] late.
-    pub async fn run_reaper(self: Arc<Self>, shutdown: CancellationToken) {
+    pub async fn task_reaper(self: Arc<Self>, shutdown: CancellationToken) {
         loop {
             if shutdown.is_cancelled() {
                 return;
@@ -450,7 +450,7 @@ impl SandboxService {
                 image: &class.image,
                 resources: &class.resources,
                 ttl_seconds: ttl.num_seconds(),
-                owner_run: principal.run_id().map(|run| run.as_str()),
+                owner_task: principal.task_id().map(|task| task.as_str()),
             },
             &self.cfg,
         );
@@ -610,7 +610,7 @@ impl SandboxService {
             principal: principal.clone(),
             action,
             resource,
-            context: self.run_context(principal).await?,
+            context: self.task_context(principal).await?,
         });
         if decision.allowed {
             Ok(decision)
@@ -621,9 +621,9 @@ impl SandboxService {
         }
     }
 
-    /// The `calls` and `sandboxes` a run principal's revision permits (§7.4).
-    async fn run_context(&self, principal: &Principal) -> Result<AuthzContext> {
-        let Principal::Run {
+    /// The `calls` and `sandboxes` a task principal's revision permits (§7.4).
+    async fn task_context(&self, principal: &Principal) -> Result<AuthzContext> {
+        let Principal::Task {
             org,
             agent,
             revision,
@@ -693,11 +693,11 @@ impl SandboxService {
         conn: &mut sqlx::PgConnection,
     ) -> Result<TimeDelta> {
         let deadline = match principal {
-            Principal::Run { run, .. } => Some(
-                daimyo_store::runs::get(conn, run)
+            Principal::Task { task, .. } => Some(
+                daimyo_store::tasks::get(conn, task)
                     .await?
                     .ok_or_else(|| SandboxError::NotFound {
-                        id: run.to_string(),
+                        id: task.to_string(),
                     })?
                     .deadline,
             ),
@@ -705,7 +705,7 @@ impl SandboxService {
         };
         crate::ttl::clamp_ttl(requested, class, principal, Utc::now(), deadline).ok_or_else(|| {
             SandboxError::Invalid {
-                detail: "the owning run has no time left".to_owned(),
+                detail: "the owning task has no time left".to_owned(),
             }
         })
     }
@@ -872,14 +872,14 @@ impl SandboxService {
     }
 
     fn pods(&self, org: &OrgName) -> Api<Pod> {
-        Api::namespaced(self.kube.clone(), &daimyo_types::crd::runs_namespace(org))
+        Api::namespaced(self.kube.clone(), &daimyo_types::crd::tasks_namespace(org))
     }
 }
 
-/// The row's owner: a run owns as itself, anyone else as their `sub`.
+/// The row's owner: a task owns as itself, anyone else as their `sub`.
 fn owner_of(principal: &Principal) -> (OwnerKind, String) {
     match principal {
-        Principal::Run { run, .. } => (OwnerKind::Run, run.to_string()),
+        Principal::Task { task, .. } => (OwnerKind::Task, task.to_string()),
         other => (OwnerKind::Principal, other.sub()),
     }
 }

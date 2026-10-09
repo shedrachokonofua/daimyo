@@ -175,7 +175,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
             "daimyo-git-{tag}-{}",
-            daimyo_types::ids::RunId::generate()
+            daimyo_types::ids::TaskId::generate()
         ));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -290,7 +290,7 @@ async fn get_status(url: &str) -> u16 {
         .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", url])
         .output()
         .await
-        .expect("curl runs");
+        .expect("curl tasks");
     String::from_utf8_lossy(&body.stdout)
         .trim()
         .parse()

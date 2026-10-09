@@ -15,7 +15,7 @@ pub struct Config {
     pub nats: NatsSection,
     /// The base URL this deployment is reachable at.
     pub public_base_url: Url,
-    /// Where run tokens are signed (P4).
+    /// Where task tokens are signed (P4).
     pub signer: SignerSection,
     /// The LiteLLM gateway model grants point at (§9.1).
     pub litellm: LiteLlmSection,
@@ -36,7 +36,7 @@ pub struct Config {
     pub otel: OtelSection,
     /// The Daimyo API URL the sidecar's API grant points at (§9.1).
     pub api_upstream: Url,
-    /// Where run pods come from.
+    /// Where task pods come from.
     pub launcher: LauncherSection,
     /// How sandbox pods are placed; absent means the launcher defaults.
     #[serde(default)]
@@ -84,7 +84,7 @@ pub struct NatsConnSection {
     pub creds_file: Option<PathBuf>,
 }
 
-/// How run tokens are signed (P4).
+/// How task tokens are signed (P4).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SignerSection {
@@ -201,7 +201,7 @@ impl Default for StorageSection {
 /// OpenTelemetry OTLP export (§15.4).
 ///
 /// When `endpoint` is set, the server installs an OTLP/HTTP exporter and a
-/// root span per run; when absent, tracing stays local-only. The section may
+/// root span per task; when absent, tracing stays local-only. The section may
 /// be omitted entirely.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -241,18 +241,18 @@ fn default_secret_mount() -> String {
     "secret".to_owned()
 }
 
-/// Where run pods come from.
+/// Where task pods come from.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LauncherSection {
     /// `fake` runs an in-process echo agent; `kata` creates pods (§8.3).
     pub kind: LauncherKind,
-    /// `runtimeClassName` for run pods.
+    /// `runtimeClassName` for task pods.
     #[serde(default = "default_runtime_class")]
     pub runtime_class: String,
     /// Image of the `daimyo-sidecar` native sidecar.
     pub sidecar_image: String,
-    /// `imagePullSecrets` set on every run pod (private registries).
+    /// `imagePullSecrets` set on every task pod (private registries).
     #[serde(default)]
     pub image_pull_secrets: Vec<String>,
 }
@@ -292,7 +292,7 @@ pub struct RolesSection {
     /// Serve the HTTP API.
     #[serde(default = "default_true")]
     pub api: bool,
-    /// Supervise runs.
+    /// Supervise tasks.
     #[serde(default = "default_true")]
     pub engine: bool,
     /// Mirror the CRDs and compile revisions.
@@ -373,7 +373,7 @@ pub enum ConfigError {
 pub struct Roles {
     /// Serve the HTTP API.
     pub api: bool,
-    /// Supervise runs.
+    /// Supervise tasks.
     pub engine: bool,
     /// Mirror CRDs and compile revisions.
     pub controller: bool,

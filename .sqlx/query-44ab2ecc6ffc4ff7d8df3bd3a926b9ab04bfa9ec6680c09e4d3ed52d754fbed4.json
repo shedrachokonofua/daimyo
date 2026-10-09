@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE tasks\n        SET failure_reason = $2, ended_at = now(), updated_at = now()\n        WHERE id = $1 AND ended_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "44ab2ecc6ffc4ff7d8df3bd3a926b9ab04bfa9ec6680c09e4d3ed52d754fbed4"
+}

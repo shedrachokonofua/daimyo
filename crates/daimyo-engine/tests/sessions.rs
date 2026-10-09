@@ -1,6 +1,6 @@
 //! Session engine tests (§11a, plan Task C).
 //!
-//! These need the dev stack, like the run engine tests: each one migrates its
+//! These need the dev stack, like the task engine tests: each one migrates its
 //! own database and drives a [`FakeBackend`].
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys, StaticSecr
 use daimyo_config::CompiledOperation;
 use daimyo_engine::session::{CreateSession, SendMessage, SessionEngine, Sessions};
 use daimyo_engine::{AuthzSource, EngineConfig, EngineDeps, Metrics};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::{Backend, FakeBackend, Handle, LaunchError, LaunchSpec};
 use daimyo_store::Store;
 use daimyo_types::crd::{
@@ -117,10 +117,10 @@ impl Harness {
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
-                runs: "seven30-runs".to_owned(),
+                tasks: "seven30-tasks".to_owned(),
             },
             quotas: Quotas {
-                concurrent_runs: Some(10),
+                concurrent_tasks: Some(10),
                 concurrent_sandboxes: None,
                 concurrent_sessions: Some(quota),
             },
@@ -146,7 +146,7 @@ impl Harness {
         conn.close().await.expect("close");
 
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
-        let issuer = Arc::new(RunTokenIssuer::new(
+        let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").unwrap(),
             signer,
         ));
@@ -502,7 +502,7 @@ async fn an_interrupt_cancels_the_running_turn() {
         conn.close().await.unwrap();
         if turns
             .iter()
-            .any(|turn| turn.state == daimyo_types::run::RunState::Running)
+            .any(|turn| turn.state == daimyo_types::task::TaskState::Running)
         {
             break;
         }
@@ -529,7 +529,7 @@ async fn an_interrupt_cancels_the_running_turn() {
     assert!(
         turns
             .iter()
-            .any(|turn| turn.state == daimyo_types::run::RunState::Canceled),
+            .any(|turn| turn.state == daimyo_types::task::TaskState::Canceled),
         "the running turn was canceled: {turns:?}"
     );
     shutdown.cancel();
@@ -578,7 +578,7 @@ mod agent;
 struct RecordingBackend {
     inner: FakeBackend,
     specs: std::sync::Mutex<Vec<LaunchSpec>>,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<daimyo_types::contract::RunMessage>>>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
 }
 
 impl RecordingBackend {
@@ -594,7 +594,7 @@ impl RecordingBackend {
         self.specs.lock().expect("lock").clone()
     }
 
-    fn messages(&self) -> Vec<daimyo_types::contract::RunMessage> {
+    fn messages(&self) -> Vec<daimyo_types::contract::TaskMessage> {
         self.seen.lock().expect("lock").clone()
     }
 }
@@ -632,7 +632,7 @@ struct BlockingBackend {
 #[async_trait]
 impl Backend for BlockingBackend {
     async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        Ok((Handle(json!({"run": "blocked"})), self.url.clone()))
+        Ok((Handle(json!({"task": "blocked"})), self.url.clone()))
     }
     async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
         Ok(Some(self.url.clone()))
@@ -657,8 +657,8 @@ impl Backend for BlockingBackend {
 async fn until_turn(
     harness: &Harness,
     id: &SessionId,
-    pred: impl Fn(&daimyo_store::runs::RunRow) -> bool,
-) -> Vec<daimyo_store::runs::RunRow> {
+    pred: impl Fn(&daimyo_store::tasks::TaskRow) -> bool,
+) -> Vec<daimyo_store::tasks::TaskRow> {
     for _ in 0..100 {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
         let turns = daimyo_store::sessions::turns(&mut conn, id).await.unwrap();
@@ -685,7 +685,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
         .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
     until_turn(&harness, &created.id, |turn| {
-        turn.state == daimyo_types::run::RunState::Running
+        turn.state == daimyo_types::task::TaskState::Running
     })
     .await;
     sessions
@@ -744,7 +744,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
         .expect("created");
     let (engine, shutdown) = start(deps);
     let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
-    assert_eq!(turns[0].state, daimyo_types::run::RunState::NeedsReview);
+    assert_eq!(turns[0].state, daimyo_types::task::TaskState::NeedsReview);
     assert_eq!(
         turns[0]
             .blocked
@@ -785,7 +785,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
         store: harness.deps.store.share(),
         backend: backend.clone(),
         broker: harness.deps.broker.clone(),
-        archive: Some(Arc::new(daimyo_archive::RunArchive::new(stores))),
+        archive: Some(Arc::new(daimyo_archive::TaskArchive::new(stores))),
         metrics: Metrics::new(),
         a2a_http: reqwest::Client::new(),
         authz: harness.deps.authz.clone(),
@@ -826,7 +826,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
     for n in 0..300 {
         let id = ulid::Ulid::generate().to_string();
         sqlx::query(sqlx::AssertSqlSafe(
-            "INSERT INTO runs (id, org_id, project, agent, operation, revision, state, input, trigger, principal, deadline, session_id, created_at) \
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, trigger, principal, deadline, session_id, created_at) \
              VALUES ($1, 'seven30', 'marrow', 'marrow', 'say', 'r-1', 'succeeded', $2, '{\"kind\":\"api\",\"by\":\"user:shdrch\"}', 'user:shdrch', now() + interval '1 day', $3, now() - (interval '1 second' * $4))".to_owned(),
         ))
         .bind(&id)
@@ -873,7 +873,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
     let resumed: Vec<_> = backend
         .messages()
         .into_iter()
-        .filter_map(|message| message.run.session)
+        .filter_map(|message| message.task.session)
         .filter(|session| session.resumed)
         .collect();
     assert_eq!(
@@ -929,7 +929,7 @@ impl ModelKeys for Spendthrift {
 async fn a_turn_past_its_model_budget_fails() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
-    let issuer = Arc::new(RunTokenIssuer::new(
+    let issuer = Arc::new(TaskTokenIssuer::new(
         Url::parse("https://daimyo.test").unwrap(),
         signer,
     ));
@@ -965,10 +965,10 @@ async fn a_turn_past_its_model_budget_fails() {
         .expect("created");
     let (engine, shutdown) = start(deps);
     let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
-    assert_eq!(turns[0].state, daimyo_types::run::RunState::Failed);
+    assert_eq!(turns[0].state, daimyo_types::task::TaskState::Failed);
     assert_eq!(
         turns[0].failure_reason,
-        Some(daimyo_types::run::FailureReason::Budget)
+        Some(daimyo_types::task::FailureReason::Budget)
     );
     shutdown.cancel();
     engine.await.expect("stops");
@@ -981,7 +981,7 @@ async fn the_event_stream_opens_on_a_queued_turn() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
     let principal = harness.principal();
-    // No supervisor runs: the turn stays `pending` forever, so the stream can
+    // No supervisor tasks: the turn stays `pending` forever, so the stream can
     // only see it if queueing itself is observable.
     let created = sessions
         .create(&principal, &harness.create(Some(json!({"hello": "world"}))))
@@ -1017,7 +1017,7 @@ async fn the_event_stream_opens_on_a_queued_turn() {
         .expect("the stream stays open")
         .expect("no stream error");
     assert_eq!(second.sequence, 2);
-    assert_eq!(second.r#type, daimyo_types::events::RUN_STATE_V1);
+    assert_eq!(second.r#type, daimyo_types::events::TASK_STATE_V1);
     assert_eq!(
         second.data.get("state").and_then(|state| state.as_str()),
         Some("pending"),

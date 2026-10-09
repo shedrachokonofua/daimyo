@@ -22,7 +22,7 @@ pub const PRINCIPAL: &str = "daimyo.principal";
 /// Authenticates the bearer token of `request`.
 ///
 /// The org is resolved from the path when the route is org-scoped, and from
-/// the run row when the route addresses a run by id alone; a run token carries
+/// the task row when the route addresses a task by id alone; a task token carries
 /// its own org, which wins so that the engine's authorization sees the
 /// principal's real org and denies cross-org access.
 pub async fn authenticate(
@@ -37,7 +37,7 @@ pub async fn authenticate(
 
     let org = match org_source(&state, &request, &token) {
         OrgSource::Known(org) => org,
-        OrgSource::FromResource(id) => match state.run_org(&id).await {
+        OrgSource::FromResource(id) => match state.task_org(&id).await {
             Ok(org) => org,
             Err(problem) => return crate::problem_response(problem),
         },
@@ -83,8 +83,8 @@ fn query_org(request: &Request) -> Option<OrgName> {
 enum OrgSource {
     /// The org is already known.
     Known(OrgName),
-    /// The org must be read from the resource row (run, sandbox, workflow
-    /// run or human task).
+    /// The org must be read from the resource row (task, sandbox, workflow
+    /// run or approval).
     FromResource(String),
     /// No org could be determined.
     Unknown,
@@ -112,11 +112,11 @@ fn bearer(request: &Request) -> Result<String, Problem> {
 
 /// The org the caller acts in.
 ///
-/// A run token's `iss` names the org it was issued for, so that org is used
-/// and a run presented under another org's path is denied by the engine
+/// A task token's `iss` names the org it was issued for, so that org is used
+/// and a task presented under another org's path is denied by the engine
 /// rather than silently re-scoped.
 fn org_source(state: &ApiState, request: &Request, token: &str) -> OrgSource {
-    if let Some(org) = run_token_org(state, token) {
+    if let Some(org) = task_token_org(state, token) {
         return OrgSource::Known(org);
     }
     if let Some(org) = path_org(request) {
@@ -131,12 +131,12 @@ fn org_source(state: &ApiState, request: &Request, token: &str) -> OrgSource {
     }
 }
 
-/// The org a Daimyo run token was issued for, from its `iss` claim.
+/// The org a Daimyo task token was issued for, from its `iss` claim.
 ///
 /// The claim is read without verification; the authenticator verifies the
 /// signature and the org afterwards, so a forged `iss` only changes which
 /// issuer list is consulted, never what is accepted.
-fn run_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
     let claims = unverified_claims(token)?;
     let issuer = claims.get("iss").and_then(Value::as_str)?;
     let base = format!(
@@ -168,11 +168,11 @@ fn path_org(request: &Request) -> Option<OrgName> {
 
 /// The resource id of a route that addresses one without its org.
 ///
-/// `/v1/runs/{id}`, `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}` and
-/// `/v1/human-tasks/{id}` carry no org in the path; an action suffix like
+/// `/v1/tasks/{id}`, `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}` and
+/// `/v1/approvals/{id}` carry no org in the path; an action suffix like
 /// `:cancel` or `:resolve` is stripped. This middleware is synchronous, so
 /// the row cannot be read here: the id string is returned and
-/// [`ApiState::run_org`] reads the first matching run, workflow run, human
+/// [`ApiState::task_org`] reads the first matching task, workflow run, human
 /// task or sandbox row.
 fn path_resource(request: &Request) -> Option<String> {
     let path = request.uri().path();
@@ -183,7 +183,7 @@ fn path_resource(request: &Request) -> Option<String> {
     let kind = segments.next()?;
     if !matches!(
         kind,
-        "runs" | "sandboxes" | "workflow-runs" | "human-tasks" | "sessions"
+        "tasks" | "sandboxes" | "workflow-runs" | "approvals" | "sessions"
     ) {
         return None;
     }
@@ -196,14 +196,14 @@ fn action_suffix(segment: &str) -> &str {
     segment.split_once(':').map(|(id, _)| id).unwrap_or(segment)
 }
 
-/// The run id on a resource route, when the segment parses as one.
+/// The task id on a resource route, when the segment parses as one.
 ///
-/// Run tokens name their own org directly, so this only serves bearer
+/// Task tokens name their own org directly, so this only serves bearer
 /// tokens on resource routes; the org then comes from the row.
 #[allow(dead_code)]
-fn path_run(request: &Request) -> Option<daimyo_types::ids::RunId> {
+fn path_task(request: &Request) -> Option<daimyo_types::ids::TaskId> {
     let id = path_resource(request)?;
-    daimyo_types::ids::RunId::new(&id).ok()
+    daimyo_types::ids::TaskId::new(&id).ok()
 }
 /// Decodes a JWT payload without verifying it.
 fn unverified_claims(token: &str) -> Option<serde_json::Value> {

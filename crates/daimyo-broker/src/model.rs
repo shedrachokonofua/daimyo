@@ -18,7 +18,7 @@ pub struct ModelKeyRequest {
     pub duration: String,
     /// Models the key may call (`models`).
     pub models: Vec<String>,
-    /// `{org, project, agent, run}` attached to the key (`metadata`).
+    /// `{org, project, agent, task}` attached to the key (`metadata`).
     pub metadata: BTreeMap<String, String>,
 }
 

@@ -16,12 +16,12 @@ use std::pin::Pin;
 use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys};
 use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_store::runs::{self, NewRun};
-use daimyo_types::contract::RunContext;
+use daimyo_store::tasks::{self, NewTask};
+use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GrantSpec, ModelGrant};
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -49,9 +49,10 @@ impl daimyo_broker::SecretStore for StaticSecrets {
     }
 }
 
-/// The engine's backend-finish callback (§9.3): finishes one terminal run's
+/// The engine's backend-finish callback (§9.3): finishes one terminal task's
 /// backend resources, idempotently.
-pub type FinishRuns = Arc<dyn Fn(&RunId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub type FinishTasks =
+    Arc<dyn Fn(&TaskId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Default)]
 struct RecordingModels {
@@ -108,7 +109,7 @@ fn replace_database(url: &str, database: &str) -> String {
     }
 }
 
-/// A migrated test database, dropped when the test ends so runs never leak one.
+/// A migrated test database, dropped when the test ends so tasks never leak one.
 struct TestDb {
     admin_url: String,
     name: String,
@@ -118,7 +119,7 @@ impl TestDb {
     /// Creates and migrates a fresh database.
     async fn new() -> Self {
         let admin_url = base_url();
-        let name = format!("daimyo_test_{}", RunId::generate().as_str().to_lowercase());
+        let name = format!("daimyo_test_{}", TaskId::generate().as_str().to_lowercase());
         let mut conn = PgConnection::connect(&admin_url).await.expect("connect");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut conn)
@@ -178,9 +179,9 @@ where
     value.parse().expect("valid name")
 }
 
-fn context() -> RunContext {
-    RunContext {
-        id: RunId::generate(),
+fn context() -> TaskContext {
+    TaskContext {
+        id: TaskId::generate(),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
@@ -206,36 +207,36 @@ fn _model_grant_shape() -> GrantSpec {
     }
 }
 
-/// Inserts the run row a sweep's candidate query joins against.
-async fn insert_run(
+/// Inserts the task row a sweep's candidate query joins against.
+async fn insert_task(
     conn: &mut PgConnection,
-    run: &RunContext,
-    state: RunState,
+    task: &TaskContext,
+    state: TaskState,
     handle: Option<Value>,
 ) {
-    runs::insert(
+    tasks::insert(
         conn,
-        &NewRun {
-            id: run.id.clone(),
-            org: run.org.clone(),
-            project: run.project.clone(),
-            agent: run.agent.clone(),
+        &NewTask {
+            id: task.id.clone(),
+            org: task.org.clone(),
+            project: task.project.clone(),
+            agent: task.agent.clone(),
             operation: parse("shape"),
-            revision: run.revision.clone(),
+            revision: task.revision.clone(),
             state,
             input: json!({}),
             trigger: json!({"kind": "api", "by": "user:shdrch"}),
             principal: "user:shdrch".into(),
             act: None,
-            deadline: run.deadline,
+            deadline: task.deadline,
             session_id: None,
         },
     )
     .await
-    .expect("insert run");
+    .expect("insert task");
     if let Some(handle) = handle {
-        sqlx::query("UPDATE runs SET backend_handle = $2 WHERE id = $1")
-            .bind(run.id.as_str())
+        sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
+            .bind(task.id.as_str())
             .bind(handle)
             .execute(&mut *conn)
             .await
@@ -255,7 +256,7 @@ async fn harness() -> Harness {
     let db = TestDb::new().await;
     let store = db.store().await;
     let models = Arc::new(RecordingModels::default());
-    let issuer = Arc::new(daimyo_identity::RunTokenIssuer::new(
+    let issuer = Arc::new(daimyo_identity::TaskTokenIssuer::new(
         Url::parse("https://daimyo.home.shdr.ch").unwrap(),
         Arc::new(StubSigner),
     ));
@@ -280,17 +281,17 @@ async fn harness() -> Harness {
 /// Mints the model grant directly, bypassing LiteLLM, so the test controls the key id.
 async fn mint_model(
     harness: &Harness,
-    run: &RunContext,
+    task: &TaskContext,
     key_id: &str,
     expires_at: chrono::DateTime<Utc>,
 ) {
     let mut tx = harness.store.engine_tx().await.expect("tx");
     daimyo_store::grants::insert(
         &mut tx,
-        run.org.as_str(),
+        task.org.as_str(),
         &daimyo_store::grants::GrantRow {
-            id: format!("{}:models", run.id),
-            run_id: run.id.to_string(),
+            id: format!("{}:models", task.id),
+            task_id: task.id.to_string(),
             name: "models".into(),
             kind: "model".into(),
             external_ref: Some(key_id.to_owned()),
@@ -303,22 +304,22 @@ async fn mint_model(
     tx.commit().await.expect("commit");
 }
 
-fn finish_recording(finished: Arc<Mutex<Vec<String>>>) -> FinishRuns {
-    Arc::new(move |run: &RunId| {
-        finished.lock().push(run.to_string());
+fn finish_recording(finished: Arc<Mutex<Vec<String>>>) -> FinishTasks {
+    Arc::new(move |task: &TaskId| {
+        finished.lock().push(task.to_string());
         Box::pin(async {})
     })
 }
 
 #[tokio::test]
-async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
+async fn sweep_revokes_expired_and_terminal_task_grants_exactly_once() {
     let harness = harness().await;
     let finished = Arc::new(Mutex::new(Vec::new()));
 
-    // A live run whose grant already expired.
+    // A live task whose grant already expired.
     let expired = context();
     let mut tx = harness.store.engine_tx().await.unwrap();
-    insert_run(&mut tx, &expired, RunState::Running, None).await;
+    insert_task(&mut tx, &expired, TaskState::Running, None).await;
     tx.commit().await.unwrap();
     mint_model(
         &harness,
@@ -328,14 +329,14 @@ async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
     )
     .await;
 
-    // A finished run whose grant is still open.
+    // A finished task whose grant is still open.
     let terminal = context();
     let mut tx = harness.store.engine_tx().await.unwrap();
-    insert_run(
+    insert_task(
         &mut tx,
         &terminal,
-        RunState::Succeeded,
-        Some(json!({"pod": "run-1"})),
+        TaskState::Succeeded,
+        Some(json!({"pod": "task-1"})),
     )
     .await;
     tx.commit().await.unwrap();
@@ -347,10 +348,10 @@ async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
     )
     .await;
 
-    // A live run whose grant is still valid: the sweep must leave it alone.
+    // A live task whose grant is still valid: the sweep must leave it alone.
     let live = context();
     let mut tx = harness.store.engine_tx().await.unwrap();
-    insert_run(&mut tx, &live, RunState::Running, None).await;
+    insert_task(&mut tx, &live, TaskState::Running, None).await;
     tx.commit().await.unwrap();
     mint_model(
         &harness,
@@ -370,10 +371,10 @@ async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
         report.revoked, 2,
         "expired and terminal grants, not the live one"
     );
-    assert_eq!(report.runs, 2);
+    assert_eq!(report.tasks, 2);
     assert_eq!(
         report.finished, 1,
-        "only the terminal run still has a backend handle"
+        "only the terminal task still has a backend handle"
     );
     assert_eq!(finished.lock().as_slice(), &[terminal.id.to_string()]);
 
@@ -408,15 +409,15 @@ async fn sweep_revokes_expired_and_terminal_run_grants_exactly_once() {
 }
 
 #[tokio::test]
-async fn sweep_ignores_a_grant_whose_run_is_still_running() {
+async fn sweep_ignores_a_grant_whose_task_is_still_running() {
     let harness = harness().await;
-    let run = context();
+    let task = context();
     let mut tx = harness.store.engine_tx().await.unwrap();
-    insert_run(&mut tx, &run, RunState::Running, None).await;
+    insert_task(&mut tx, &task, TaskState::Running, None).await;
     tx.commit().await.unwrap();
     mint_model(
         &harness,
-        &run,
+        &task,
         "key-live",
         Utc::now() + chrono::Duration::hours(1),
     )
@@ -428,7 +429,7 @@ async fn sweep_ignores_a_grant_whose_run_is_still_running() {
         .sweep(&harness.store, &finish)
         .await
         .expect("sweep");
-    assert_eq!((report.revoked, report.runs, report.finished), (0, 0, 0));
+    assert_eq!((report.revoked, report.tasks, report.finished), (0, 0, 0));
     assert!(harness.models.deleted.lock().is_empty());
 }
 
@@ -444,7 +445,7 @@ async fn sweeper_holds_the_lock_and_stops_on_shutdown() {
     let stop = shutdown.clone();
     let sweeper = tokio::spawn(async move {
         running
-            .run_sweeper(store, Duration::from_millis(20), finish, stop)
+            .task_sweeper(store, Duration::from_millis(20), finish, stop)
             .await
     });
 

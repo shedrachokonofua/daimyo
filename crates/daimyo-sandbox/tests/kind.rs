@@ -125,12 +125,12 @@ async fn ensure_runtime_class(client: &Client) {
     }
 }
 
-/// The `<org>-runs` namespace the sandbox pods land in.
+/// The `<org>-tasks` namespace the sandbox pods land in.
 async fn ensure_namespace(client: &Client) {
     let api: Api<Namespace> = Api::all(client.clone());
     let namespace = Namespace {
         metadata: ObjectMeta {
-            name: Some(format!("{ORG}-runs")),
+            name: Some(format!("{ORG}-tasks")),
             ..ObjectMeta::default()
         },
         ..Namespace::default()
@@ -138,7 +138,7 @@ async fn ensure_namespace(client: &Client) {
     match api.create(&PostParams::default(), &namespace).await {
         Ok(_) => {}
         Err(kube::Error::Api(status)) if status.code == 409 => {}
-        Err(err) => panic!("creating the runs namespace: {err}"),
+        Err(err) => panic!("creating the tasks namespace: {err}"),
     }
 }
 
@@ -457,7 +457,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
     tx.commit().await.expect("commit");
 
     // The pod itself, so the reaper has something to delete.
-    let pods: Api<Pod> = Api::namespaced(client.clone(), &format!("{ORG}-runs"));
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &format!("{ORG}-tasks"));
     let spec = class();
     pods.create(
         &PostParams::default(),
@@ -468,7 +468,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
                 image: &spec.image,
                 resources: &spec.resources,
                 ttl_seconds: 60,
-                owner_run: None,
+                owner_task: None,
             },
             &SandboxConfig::default(),
         ),
@@ -503,7 +503,7 @@ async fn the_reaper_loop_stops_on_shutdown() {
     let shutdown = CancellationToken::new();
     let handle = tokio::spawn({
         let shutdown = shutdown.clone();
-        async move { service.run_reaper(shutdown).await }
+        async move { service.task_reaper(shutdown).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     shutdown.cancel();

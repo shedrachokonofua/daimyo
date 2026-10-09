@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-types"
-description = "Shared Daimyo domain types: identifiers, run states, principals, problems, CloudEvents, the agent contract, grants and CRDs."
+description = "Shared Daimyo domain types: identifiers, task states, principals, problems, CloudEvents, the agent contract, grants and CRDs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

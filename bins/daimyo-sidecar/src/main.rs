@@ -1,6 +1,6 @@
-//! Localhost credential proxy injected into every run pod (§9.2).
+//! Localhost credential proxy injected into every task pod (§9.2).
 //!
-//! Reads the run's grants file, binds loopback listeners for readiness and for each
+//! Reads the task's grants file, binds loopback listeners for readiness and for each
 //! granted upstream, and exits 0 on SIGTERM once in-flight requests have drained.
 #![warn(missing_docs)]
 
@@ -132,7 +132,7 @@ async fn serve(args: &[String]) -> Result<(), Error> {
     let grants_path = grants_arg(args);
     let config = SidecarConfig::load(grants_path.as_deref())?;
     tracing::info!(
-        run = %config.grants.run,
+        task = %config.grants.task,
         proxies = config.routes().count(),
         "sidecar starting"
     );

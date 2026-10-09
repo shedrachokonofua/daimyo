@@ -10,24 +10,24 @@ use crate::spec::LaunchSpec;
 
 /// Opaque handle a backend returns from [`Backend::start`].
 ///
-/// Persisted verbatim in `runs.backend_handle`; a backend must be able to
-/// [`Backend::locate`] and [`Backend::finish`] a run from it alone.
+/// Persisted verbatim in `tasks.backend_handle`; a backend must be able to
+/// [`Backend::locate`] and [`Backend::finish`] a task from it alone.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Handle(pub Value);
 
 /// One way to run an agent container.
 ///
 /// `start` includes the readiness wait; `locate` answers adoption ("is the
-/// agent still there?"); `finish` tears the run down idempotently.
+/// agent still there?"); `finish` tears the task down idempotently.
 #[async_trait]
 pub trait Backend: Send + Sync {
-    /// Creates the run and waits until the agent answers `/readyz` (120 s).
+    /// Creates the task and waits until the agent answers `/readyz` (120 s).
     ///
     /// Returns the handle to persist and the base URL the engine opens the A2A
     /// stream against.
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError>;
 
-    /// The agent's base URL, or `None` when the run is gone (adoption → `lost`).
+    /// The agent's base URL, or `None` when the task is gone (adoption → `lost`).
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError>;
 
     /// Deletes everything `start` created. A second call is a no-op.

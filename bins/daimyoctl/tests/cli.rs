@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use daimyoctl::client::{Client, ClientConfig};
 use daimyoctl::output::Format;
-use daimyoctl::{Cli, Command, RunsAction, SandboxAction, TasksAction};
+use daimyoctl::{ApprovalsAction, Cli, Command, SandboxAction, TasksAction};
 
 /// Parses `args` as a `daimyoctl` invocation.
 fn parse(args: &[&str]) -> Cli {
@@ -66,24 +66,24 @@ fn every_section_14_4_subcommand_parses() {
     assert!(follow);
     assert_eq!(endpoint.as_deref(), Some("canary"));
 
-    let cli = parse(&["runs", "ls", "--org", "seven30", "--state", "succeeded"]);
+    let cli = parse(&["tasks", "ls", "--org", "seven30", "--state", "succeeded"]);
     assert!(matches!(
         cli.command,
-        Command::Runs {
-            action: RunsAction::Ls { .. }
+        Command::Tasks {
+            action: TasksAction::Ls { .. }
         }
     ));
 
     for args in [
-        vec!["runs", "get", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["tasks", "get", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
         vec![
-            "runs",
+            "tasks",
             "events",
             "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
             "--after",
             "3",
         ],
-        vec!["runs", "cancel", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
+        vec!["tasks", "cancel", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
         vec![
             "workflows",
             "start",
@@ -94,11 +94,11 @@ fn every_section_14_4_subcommand_parses() {
         vec!["workflows", "get", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
         vec!["workflows", "events", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
         vec!["workflows", "cancel", "01J9Z8GYB2M3N4P5Q6R7S8T9V0"],
-        vec!["tasks", "ls", "--org", "seven30"],
+        vec!["approvals", "ls", "--org", "seven30"],
         vec![
-            "tasks",
+            "approvals",
             "resolve",
-            "task-1",
+            "approval-1",
             "--decision",
             "accept",
             "--values",
@@ -130,28 +130,28 @@ fn every_section_14_4_subcommand_parses() {
 
 #[test]
 fn global_org_falls_back_and_overrides() {
-    let cli = parse(&["--org", "seven30", "tasks", "ls"]);
+    let cli = parse(&["--org", "seven30", "approvals", "ls"]);
     assert_eq!(cli.org.as_deref(), Some("seven30"));
-    let Command::Tasks {
-        action: TasksAction::Ls { org, .. },
+    let Command::Approvals {
+        action: ApprovalsAction::Ls { org, .. },
     } = cli.command
     else {
-        panic!("expected tasks ls");
+        panic!("expected approvals ls");
     };
     // A clap `global = true` flag set before the subcommand is visible
-    // inside it: `tasks ls` sees `--org seven30` too.
+    // inside it: `approvals ls` sees `--org seven30` too.
     assert_eq!(org.as_deref(), Some("seven30"));
     assert_eq!(
         daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
         "seven30"
     );
 
-    let cli = parse(&["--org", "seven30", "runs", "ls", "--org", "other"]);
-    let Command::Runs {
-        action: RunsAction::Ls { org, .. },
+    let cli = parse(&["--org", "seven30", "tasks", "ls", "--org", "other"]);
+    let Command::Tasks {
+        action: TasksAction::Ls { org, .. },
     } = cli.command
     else {
-        panic!("expected runs ls");
+        panic!("expected tasks ls");
     };
     assert_eq!(
         daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
@@ -179,22 +179,22 @@ fn sandbox_create_reads_the_global_org() {
 #[test]
 fn output_format_selects_table_or_json() {
     assert_eq!(
-        parse(&["-o", "json", "runs", "ls", "--org", "o"]).output,
+        parse(&["-o", "json", "tasks", "ls", "--org", "o"]).output,
         "json"
     );
-    assert_eq!(parse(&["runs", "ls", "--org", "o"]).output, "table");
+    assert_eq!(parse(&["tasks", "ls", "--org", "o"]).output, "table");
 }
 
 /// The evaluate workflow's output over two rows: two stable scores of 1.0
-/// and two canary scores of 0.5, plus noise (a `match` flag, a run record)
+/// and two canary scores of 0.5, plus noise (a `match` flag, a task record)
 /// the walk must ignore, and a nested score the walk must still find.
 fn workflow_output() -> Value {
     json!({
         "read": {"output": {"rows": [{}, {}]}, "state": "succeeded"},
         "evaluate": {"output": [
             {
-                "runA": {"output": {"text": "p1"}, "state": "succeeded"},
-                "runB": {"output": {"text": "p1x"}, "state": "succeeded"},
+                "taskA": {"output": {"text": "p1"}, "state": "succeeded"},
+                "taskB": {"output": {"text": "p1x"}, "state": "succeeded"},
                 "scoreA": {"output": {"endpoint": "stable", "score": 1.0, "match": true}, "state": "succeeded"},
                 "scoreB": {"output": {"endpoint": "canary", "score": 0.5, "match": false}, "state": "succeeded"}
             },
@@ -417,7 +417,7 @@ async fn chat_api() -> String {
                     async move {
                         Json(json!({
                             "session": session.0,
-                            "run": {
+                            "task": {
                                 "id": "01JA0EXK2CHVARG90P8QW3S7D6", "org": "seven30",
                                 "project": "marrow", "agent": "echo", "operation": "say",
                                 "revision": "r-1", "state": "succeeded",
@@ -435,9 +435,9 @@ async fn chat_api() -> String {
             }),
         )
         .route(
-            "/v1/runs/{id}/events",
+            "/v1/tasks/{id}/events",
             get(|| async {
-                "id: 1\nevent: daimyo.run.state.v1\ndata: {\"sequence\":1,\"type\":\"daimyo.run.state.v1\",\"data\":{\"state\":\"succeeded\"}}\n\n"
+                "id: 1\nevent: daimyo.task.state.v1\ndata: {\"sequence\":1,\"type\":\"daimyo.task.state.v1\",\"data\":{\"state\":\"succeeded\"}}\n\n"
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

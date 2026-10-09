@@ -1,10 +1,10 @@
-//! The shapes [`crate::WorkflowAdmission`] and [`crate::HumanTasks`] return.
+//! The shapes [`crate::WorkflowAdmission`] and [`crate::Approvals`] return.
 
 use chrono::{DateTime, Utc};
-use daimyo_store::human_tasks::HumanTaskRow;
+use daimyo_store::approvals::ApprovalRow;
 use daimyo_store::workflow_runs::WorkflowRunRow;
 use daimyo_types::ids::{OrgName, ProjectName};
-use daimyo_types::run::TriggerInfo;
+use daimyo_types::task::TriggerInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -79,49 +79,49 @@ impl WorkflowRunView {
     }
 }
 
-/// Filters for [`crate::HumanTasks::list`].
+/// Filters for [`crate::Approvals::list`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HumanTaskQuery {
+pub struct ApprovalQuery {
     /// Restrict to one organization; defaults to the principal's org.
     pub org: Option<OrgName>,
-    /// Restrict to tasks assigned to this user `sub` or group id.
+    /// Restrict to approvals assigned to this user `sub` or group id.
     ///
     /// `me` is resolved to the principal's `sub` by the caller.
     pub assignee: Option<String>,
-    /// Maximum number of tasks to return.
+    /// Maximum number of approvals to return.
     pub limit: u32,
     /// Keyset cursor returned by the previous page.
     pub cursor: Option<String>,
 }
 
-/// A decision submitted to [`crate::HumanTasks::resolve`].
+/// A decision submitted to [`crate::Approvals::resolve`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resolution {
-    /// One of the task's allowed decisions.
+    /// One of the approval's allowed decisions.
     pub decision: String,
-    /// Form values, validated against the task's JSON Schema.
+    /// Form values, validated against the approval's JSON Schema.
     pub values: Value,
 }
 
-/// One human task as the API returns it (§11.4).
+/// One approval as the API returns it (§11.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HumanTaskView {
-    /// Task id.
+pub struct ApprovalView {
+    /// Approval id.
     pub id: String,
     /// Owning organization.
     pub org: OrgName,
     /// Project the workflow belongs to.
     pub project: ProjectName,
-    /// The workflow run waiting on this task.
+    /// The workflow run waiting on this approval.
     pub workflow_run_id: String,
-    /// Dotted path of the `humanTask` step.
+    /// Dotted path of the `approval` step.
     pub step_path: String,
     /// The evaluated title.
     pub title: String,
     /// The evaluated description, if any.
     pub description: Option<String>,
-    /// Users and groups that may resolve the task.
+    /// Users and groups that may resolve the approval.
     pub assignees: Vec<String>,
     /// Allowed decision strings.
     pub decisions: Vec<String>,
@@ -131,17 +131,17 @@ pub struct HumanTaskView {
     pub decision: Option<String>,
     /// The resolution values, once resolved.
     pub values: Option<Value>,
-    /// `sub` of the principal that resolved the task.
+    /// `sub` of the principal that resolved the approval.
     pub resolved_by: Option<String>,
-    /// When the task expires.
+    /// When the approval expires.
     pub expires_at: Option<DateTime<Utc>>,
-    /// When the task was created.
+    /// When the approval was created.
     pub created_at: DateTime<Utc>,
 }
 
-impl HumanTaskView {
-    /// Builds the view of a stored human task row.
-    pub fn from_row(row: &HumanTaskRow) -> Result<Self, Problem> {
+impl ApprovalView {
+    /// Builds the view of a stored approval row.
+    pub fn from_row(row: &ApprovalRow) -> Result<Self, Problem> {
         Ok(Self {
             id: row.id.clone(),
             org: row.org_id.parse().map_err(into_problem)?,

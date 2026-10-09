@@ -1,4 +1,4 @@
-//! Failures from inbound authentication and run-token issuing.
+//! Failures from inbound authentication and task-token issuing.
 
 use thiserror::Error;
 
@@ -19,7 +19,7 @@ pub enum AuthError {
     #[error("token signature is invalid")]
     BadSignature,
 
-    /// `aud` does not contain a configured audience (or `daimyo` for run tokens).
+    /// `aud` does not contain a configured audience (or `daimyo` for task tokens).
     #[error("token audience is not accepted")]
     InvalidAudience,
 
@@ -43,12 +43,12 @@ pub enum AuthError {
     #[error("issuer JWKS is unavailable: {0}")]
     JwksUnavailable(String),
 
-    /// A run token's `sub` or context claims do not describe a run.
-    #[error("run token claims do not describe a run")]
-    InvalidRunToken,
+    /// A task token's `sub` or context claims do not describe a task.
+    #[error("task token claims do not describe a task")]
+    InvalidTaskToken,
 }
 
-/// Why a run token could not be issued.
+/// Why a task token could not be issued.
 #[derive(Debug, Error)]
 pub enum IssueError {
     /// The signer refused the request or its JWKS.
@@ -56,7 +56,7 @@ pub enum IssueError {
     Signer(String),
 
     /// Claims could not be serialized into a JWT payload.
-    #[error("run claims could not be encoded")]
+    #[error("task claims could not be encoded")]
     Encode,
 }
 

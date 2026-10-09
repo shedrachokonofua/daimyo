@@ -3,18 +3,18 @@
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgConnection;
 
-use daimyo_types::ids::RunId;
+use daimyo_types::ids::TaskId;
 
 use crate::error::Result;
 use crate::store::parse_id;
 
-/// A credential minted for a run.
+/// A credential minted for a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRow {
     /// Grant id, unique per issued credential.
     pub id: String,
-    /// Run the grant belongs to.
-    pub run_id: String,
+    /// Task the grant belongs to.
+    pub task_id: String,
     /// Grant name from the agent spec.
     pub name: String,
     /// Grant kind, e.g. `model` or `daimyo_api`.
@@ -31,13 +31,13 @@ pub struct GrantRow {
 pub async fn insert(conn: &mut PgConnection, org_id: &str, grant: &GrantRow) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO grants_issued (id, org_id, run_id, name, kind, external_ref, expires_at)
+        INSERT INTO grants_issued (id, org_id, task_id, name, kind, external_ref, expires_at)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (id) DO NOTHING
         "#,
         grant.id,
         org_id,
-        grant.run_id,
+        grant.task_id,
         grant.name,
         grant.kind,
         grant.external_ref,
@@ -63,16 +63,19 @@ pub async fn mark_revoked(conn: &mut PgConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lists the grants of a run that have not been revoked yet.
-pub async fn list_unrevoked_for_run(conn: &mut PgConnection, run: &RunId) -> Result<Vec<GrantRow>> {
+/// Lists the grants of a task that have not been revoked yet.
+pub async fn list_unrevoked_for_task(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Vec<GrantRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, run_id, name, kind, external_ref, expires_at, revoked_at
+        SELECT id, task_id, name, kind, external_ref, expires_at, revoked_at
         FROM grants_issued
-        WHERE run_id = $1 AND revoked_at IS NULL
+        WHERE task_id = $1 AND revoked_at IS NULL
         ORDER BY id
         "#,
-        run.as_str()
+        task.as_str()
     )
     .fetch_all(conn)
     .await?;
@@ -80,7 +83,7 @@ pub async fn list_unrevoked_for_run(conn: &mut PgConnection, run: &RunId) -> Res
         .into_iter()
         .map(|row| GrantRow {
             id: row.id,
-            run_id: row.run_id,
+            task_id: row.task_id,
             name: row.name,
             kind: row.kind,
             external_ref: row.external_ref,
@@ -90,20 +93,20 @@ pub async fn list_unrevoked_for_run(conn: &mut PgConnection, run: &RunId) -> Res
         .collect())
 }
 
-/// Lists every grant of a run, revoked or not, oldest first.
+/// Lists every grant of a task, revoked or not, oldest first.
 ///
 /// The provisional-ledger reconciliation reads the model key ids from here:
 /// by the time it runs the keys are revoked and deleted, but their ids still
 /// name the spend the gateway recorded (§8.4).
-pub async fn list_for_run(conn: &mut PgConnection, run: &RunId) -> Result<Vec<GrantRow>> {
+pub async fn list_for_task(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<GrantRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, run_id, name, kind, external_ref, expires_at, revoked_at
+        SELECT id, task_id, name, kind, external_ref, expires_at, revoked_at
         FROM grants_issued
-        WHERE run_id = $1
+        WHERE task_id = $1
         ORDER BY id
         "#,
-        run.as_str()
+        task.as_str()
     )
     .fetch_all(conn)
     .await?;
@@ -111,7 +114,7 @@ pub async fn list_for_run(conn: &mut PgConnection, run: &RunId) -> Result<Vec<Gr
         .into_iter()
         .map(|row| GrantRow {
             id: row.id,
-            run_id: row.run_id,
+            task_id: row.task_id,
             name: row.name,
             kind: row.kind,
             external_ref: row.external_ref,
@@ -130,16 +133,16 @@ pub struct SweepCandidate {
     pub org_id: String,
 }
 
-/// Lists unrevoked grants whose run is terminal or whose expiry has passed.
+/// Lists unrevoked grants whose task is terminal or whose expiry has passed.
 ///
-/// A grant whose run row is gone counts as terminal: nothing will finish it.
+/// A grant whose task row is gone counts as terminal: nothing will finish it.
 pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepCandidate>> {
     let rows = sqlx::query!(
         r#"
-        SELECT g.id, g.org_id, g.run_id, g.name, g.kind, g.external_ref,
+        SELECT g.id, g.org_id, g.task_id, g.name, g.kind, g.external_ref,
                g.expires_at, g.revoked_at
         FROM grants_issued g
-        LEFT JOIN runs r ON r.id = g.run_id
+        LEFT JOIN tasks r ON r.id = g.task_id
         WHERE g.revoked_at IS NULL
           AND (g.expires_at <= now() OR r.id IS NULL OR r.state = ANY($1::text[]))
         ORDER BY g.id
@@ -154,7 +157,7 @@ pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepC
             org_id: row.org_id,
             grant: GrantRow {
                 id: row.id,
-                run_id: row.run_id,
+                task_id: row.task_id,
                 name: row.name,
                 kind: row.kind,
                 external_ref: row.external_ref,
@@ -165,15 +168,15 @@ pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepC
         .collect())
 }
 
-/// Lists the distinct runs whose finish is still owed (§8.4, §9.3).
+/// Lists the distinct tasks whose finish is still owed (§8.4, §9.3).
 ///
-/// A terminal run with a recorded backend handle has not been finished yet;
+/// A terminal task with a recorded backend handle has not been finished yet;
 /// the sweeper finishes it and the engine clears the handle once it has.
-pub async fn list_unfinished_terminal_runs(conn: &mut PgConnection) -> Result<Vec<RunId>> {
+pub async fn list_unfinished_terminal_tasks(conn: &mut PgConnection) -> Result<Vec<TaskId>> {
     let rows = sqlx::query!(
         r#"
         SELECT id
-        FROM runs
+        FROM tasks
         WHERE state = ANY($1::text[]) AND backend_handle IS NOT NULL
         ORDER BY id
         "#,
@@ -182,13 +185,13 @@ pub async fn list_unfinished_terminal_runs(conn: &mut PgConnection) -> Result<Ve
     .fetch_all(conn)
     .await?;
     rows.into_iter()
-        .map(|row| parse_id("run", row.id))
+        .map(|row| parse_id("task", row.id))
         .collect()
 }
 
-/// The terminal run states, as the text the `runs.state` column stores.
+/// The terminal task states, as the text the `tasks.state` column stores.
 fn terminal_states() -> Vec<String> {
-    daimyo_types::run::RunState::ALL
+    daimyo_types::task::TaskState::ALL
         .iter()
         .filter(|state| state.is_terminal())
         .map(|state| state.to_string())

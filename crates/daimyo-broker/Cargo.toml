@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-broker"
-description = "Per-run grants: minting, delivery and revocation."
+description = "Per-task grants: minting, delivery and revocation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

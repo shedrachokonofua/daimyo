@@ -1,30 +1,30 @@
-//! Snapshot of the run pod and the fake backend against the echo agent.
+//! Snapshot of the task pod and the fake backend against the echo agent.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, StreamItem, Terminal};
-use daimyo_types::contract::{RunContext, RunMessage, env, ports};
+use daimyo_types::contract::{TaskContext, TaskMessage, env, ports};
 use daimyo_types::crd::Resources;
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::manifest::{
-    self, AGENT_CONTAINER, LABEL_AGENT, LABEL_ORG, LABEL_PROJECT, LABEL_RUN, SIDECAR_CONTAINER,
+    self, AGENT_CONTAINER, LABEL_AGENT, LABEL_ORG, LABEL_PROJECT, LABEL_TASK, SIDECAR_CONTAINER,
 };
 use crate::{Backend, FakeBackend, KataConfig, LaunchSpec};
 
-pub(crate) const RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+pub(crate) const TASK: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
 const GRANTS_TOKEN: &str = "sk-live-do-not-log";
 
 fn spec() -> LaunchSpec {
     LaunchSpec {
-        run: RunContext {
-            id: RunId::new(RUN).unwrap(),
+        task: TaskContext {
+            id: TaskId::new(TASK).unwrap(),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
@@ -41,7 +41,7 @@ fn spec() -> LaunchSpec {
             workspace: "4Gi".to_owned(),
         },
         env: BTreeMap::from([
-            (env::RUN_ID.to_owned(), RUN.to_owned()),
+            (env::TASK_ID.to_owned(), TASK.to_owned()),
             (
                 env::MODEL_BASE_URL.to_owned(),
                 format!("http://127.0.0.1:{}/v1", ports::MODEL),
@@ -62,7 +62,7 @@ fn spec() -> LaunchSpec {
             ),
         ]),
         grants: GrantsFile::new(
-            RunId::new(RUN).unwrap(),
+            TaskId::new(TASK).unwrap(),
             vec![IssuedGrant::Model {
                 name: "models".to_owned(),
                 upstream: Url::parse("https://litellm.example").unwrap(),
@@ -72,7 +72,7 @@ fn spec() -> LaunchSpec {
         config_bundle: json!({"model": "marrow-author"}),
         deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
         sidecar_image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210".to_owned(),
-        namespace: "seven30-runs".to_owned(),
+        namespace: "seven30-tasks".to_owned(),
         restore: None,
         workspace_readonly_in_sidecar: false,
     }
@@ -85,22 +85,22 @@ fn config() -> KataConfig {
 /// Renders the pod with a fixed clock so the deadline is stable.
 fn pod_at(now: DateTime<Utc>) -> Value {
     let spec = spec();
-    let mut pod = manifest::run_objects(&spec, &config()).pod;
+    let mut pod = manifest::task_objects(&spec, &config()).pod;
     let seconds = (spec.deadline + chrono::TimeDelta::seconds(300) - now).num_seconds();
     pod.spec.as_mut().unwrap().active_deadline_seconds = Some(seconds);
     serde_json::to_value(pod).unwrap()
 }
 
 #[test]
-fn the_run_pod_matches_the_spec() {
+fn the_task_pod_matches_the_spec() {
     let pod = pod_at("2026-10-06T20:15:00Z".parse().unwrap());
-    insta::assert_yaml_snapshot!("run-pod", pod);
+    insta::assert_yaml_snapshot!("task-pod", pod);
 }
 
 #[test]
 fn the_agent_container_never_sees_the_grants() {
     let spec = spec();
-    let objects = manifest::run_objects(&spec, &config());
+    let objects = manifest::task_objects(&spec, &config());
     let rendered = serde_json::to_value(&objects.pod).unwrap();
     let agent = &rendered["spec"]["containers"][0];
 
@@ -134,7 +134,7 @@ fn the_mcp_servers_env_reaches_the_agent_container() {
         env::MCP_SERVERS.to_owned(),
         env::mcp_servers_json(&["deskplane"]).unwrap(),
     );
-    let objects = manifest::run_objects(&spec, &config());
+    let objects = manifest::task_objects(&spec, &config());
     let rendered = serde_json::to_value(&objects.pod).unwrap();
     let agent = &rendered["spec"]["containers"][0];
     let value = agent["env"]
@@ -154,7 +154,7 @@ fn the_mcp_servers_env_reaches_the_agent_container() {
 #[test]
 fn the_pod_carries_the_spec_invariants() {
     let spec = spec();
-    let objects = manifest::run_objects(&spec, &config());
+    let objects = manifest::task_objects(&spec, &config());
     let pod = objects.pod.spec.unwrap();
 
     assert_eq!(pod.runtime_class_name.as_deref(), Some("kata"));
@@ -169,7 +169,7 @@ fn the_pod_carries_the_spec_invariants() {
         Some("marrow")
     );
     assert_eq!(labels.get(LABEL_AGENT).map(String::as_str), Some("marrow"));
-    assert_eq!(labels.get(LABEL_RUN).map(String::as_str), Some(RUN));
+    assert_eq!(labels.get(LABEL_TASK).map(String::as_str), Some(TASK));
     assert!(objects.pod.metadata.owner_references.is_none());
 
     let agent = &pod.containers[0];
@@ -205,7 +205,7 @@ fn the_pod_carries_the_spec_invariants() {
 }
 #[test]
 fn pull_secrets_land_on_the_pod() {
-    let empty = manifest::run_objects(&spec(), &config());
+    let empty = manifest::task_objects(&spec(), &config());
     assert!(
         empty
             .pod
@@ -217,7 +217,7 @@ fn pull_secrets_land_on_the_pod() {
     );
     let mut cfg = config();
     cfg.image_pull_secrets = vec!["gitlab-registry".to_owned()];
-    let secrets = manifest::run_objects(&spec(), &cfg)
+    let secrets = manifest::task_objects(&spec(), &cfg)
         .pod
         .spec
         .unwrap()
@@ -228,10 +228,10 @@ fn pull_secrets_land_on_the_pod() {
 }
 
 #[test]
-fn the_secret_and_config_map_hold_the_run_inputs() {
-    let objects = manifest::run_objects(&spec(), &config());
-    let grants_name = format!("run-{}-grants", RUN.to_lowercase());
-    let config_name = format!("run-{}-config", RUN.to_lowercase());
+fn the_secret_and_config_map_hold_the_task_inputs() {
+    let objects = manifest::task_objects(&spec(), &config());
+    let grants_name = format!("task-{}-grants", TASK.to_lowercase());
+    let config_name = format!("task-{}-config", TASK.to_lowercase());
     assert_eq!(
         objects.secret.metadata.name.as_deref(),
         Some(grants_name.as_str())
@@ -261,7 +261,7 @@ fn a_session_pod_restores_then_mounts_the_workspace_read_only() {
     );
     spec.workspace_readonly_in_sidecar = true;
     let pod = {
-        let mut rendered = manifest::run_objects(&spec, &config()).pod;
+        let mut rendered = manifest::task_objects(&spec, &config()).pod;
         let seconds = (spec.deadline + chrono::TimeDelta::seconds(300)
             - "2026-10-06T20:15:00Z".parse::<DateTime<Utc>>().unwrap())
         .num_seconds();
@@ -278,10 +278,10 @@ async fn fake_backend_serves_the_echo_agent() {
 
     let client = A2aClient::new(reqwest::Client::new(), url.clone());
     assert!(client.ready().await.unwrap());
-    let message = RunMessage {
+    let message = TaskMessage {
         operation: OperationName::new("say").unwrap(),
         input: json!({"text": "hello"}),
-        run: spec().run,
+        task: spec().task,
     };
     let mut stream = client.message_stream(&message).await.unwrap();
     let mut saw_event = false;

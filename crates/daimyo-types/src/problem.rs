@@ -26,7 +26,7 @@ pub enum ProblemKind {
     /// 429: a quota was exceeded.
     ///
     /// The `limit` extension member says which quota fired: the numeric
-    /// concurrent-run cap (with `scope` set to `org`, `project` or `agent`),
+    /// concurrent-task cap (with `scope` set to `org`, `project` or `agent`),
     /// or the string `"sessions"` for the concurrent-hot-session cap
     /// (§11a.5, `Org.spec.quotas.concurrentSessions`).
     QuotaExceeded,

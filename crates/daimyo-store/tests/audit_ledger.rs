@@ -81,7 +81,7 @@ async fn chain_links_across_appends() {
     let first = audit::append(&mut conn, &record("seven30", "agent::invoke"))
         .await
         .expect("first append");
-    let second = audit::append(&mut conn, &record("seven30", "run::cancel"))
+    let second = audit::append(&mut conn, &record("seven30", "task::cancel"))
         .await
         .expect("second append");
 
@@ -160,7 +160,7 @@ async fn verify_detects_a_modified_row() {
     audit::append(&mut conn, &record("seven30", "agent::invoke"))
         .await
         .expect("append");
-    let second = audit::append(&mut conn, &record("seven30", "run::cancel"))
+    let second = audit::append(&mut conn, &record("seven30", "task::cancel"))
         .await
         .expect("append");
     audit::append(&mut conn, &record("seven30", "artifact::write"))
@@ -199,7 +199,7 @@ async fn append_joins_the_callers_transaction() {
     audit::append(&mut tx, &record("seven30", "agent::invoke"))
         .await
         .expect("append");
-    audit::append(&mut tx, &record("seven30", "run::cancel"))
+    audit::append(&mut tx, &record("seven30", "task::cancel"))
         .await
         .expect("append");
     // Rolled back with the caller's transaction: nothing survives.
@@ -224,10 +224,10 @@ async fn month_total_sums_by_scope() {
     let siege = ProjectName::new("siege").unwrap();
     let month = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
 
-    for (project, agent, run, usd) in [
-        (&marrow, "marrow", "run-1", "1.500000"),
-        (&marrow, "marrow", "run-2", "2.250000"),
-        (&siege, "siege", "run-3", "4.000000"),
+    for (project, agent, task, usd) in [
+        (&marrow, "marrow", "task-1", "1.500000"),
+        (&marrow, "marrow", "task-2", "2.250000"),
+        (&siege, "siege", "task-3", "4.000000"),
     ] {
         ledger::record(
             &mut conn,
@@ -235,7 +235,7 @@ async fn month_total_sums_by_scope() {
                 org: org.clone(),
                 project: project.clone(),
                 agent: agent.to_owned(),
-                run_id: run.to_owned(),
+                task_id: task.to_owned(),
                 month,
                 usd: Decimal::from_str_exact(usd).unwrap(),
                 provisional: false,
@@ -251,7 +251,7 @@ async fn month_total_sums_by_scope() {
             org: org.clone(),
             project: marrow.clone(),
             agent: "marrow".to_owned(),
-            run_id: "run-1".to_owned(),
+            task_id: "task-1".to_owned(),
             month,
             usd: Decimal::from_str_exact("1.750000").unwrap(),
             provisional: true,
@@ -283,7 +283,7 @@ async fn month_total_sums_by_scope() {
         .await
         .expect("provisional");
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].run_id, "run-1");
+    assert_eq!(pending[0].task_id, "task-1");
     assert!(pending[0].provisional);
 
     let none = ledger::provisional(
@@ -305,7 +305,7 @@ async fn verify_from_anchors_a_segment_on_the_previous_record() {
     audit::append(&mut conn, &record("seven30", "agent::invoke"))
         .await
         .expect("append");
-    audit::append(&mut conn, &record("seven30", "run::cancel"))
+    audit::append(&mut conn, &record("seven30", "task::cancel"))
         .await
         .expect("append");
     audit::append(&mut conn, &record("seven30", "artifact::write"))
@@ -352,7 +352,7 @@ async fn rls_confines_audit_and_ledger_to_the_org() {
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: "marrow".to_owned(),
-            run_id: "run-1".to_owned(),
+            task_id: "task-1".to_owned(),
             month: NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(),
             usd: Decimal::ONE,
             provisional: false,

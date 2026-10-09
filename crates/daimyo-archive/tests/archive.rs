@@ -1,9 +1,9 @@
-//! The run archive, its artifacts and the audit export, against the dev stack.
+//! The task archive, its artifacts and the audit export, against the dev stack.
 //!
 //! `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-archive`.
 //!
-//! Every test writes under its own run id, so the tests can run in parallel
+//! Every test writes under its own task id, so the tests can run in parallel
 //! against the shared `daimyo-dev` bucket.
 
 use bytes::Bytes;
@@ -16,15 +16,15 @@ use serde_json::{Value, json};
 
 use daimyo_archive::{
     ArchiveError, ArchivedGrant, ArchivedRevision, ArtifactRef, AuditExporter, Cost, ExportReport,
-    ObjectStores, RunArchive, RunRecord, StorageConfig, Timings,
+    ObjectStores, StorageConfig, TaskArchive, TaskRecord, Timings,
 };
 use daimyo_store::Store;
 use daimyo_store::audit::{self, AuditRecord, ChainBreak, Decision};
 use daimyo_store::grants::GrantRow;
-use daimyo_types::events::{CloudEvent, RUN_EVENT_V1, RUN_STATE_V1};
+use daimyo_types::events::{CloudEvent, TASK_EVENT_V1, TASK_STATE_V1};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::RunState;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::TaskState;
 
 /// The bucket the dev stack exposes.
 const BUCKET: &str = "daimyo-dev";
@@ -45,20 +45,20 @@ fn storage() -> StorageConfig {
 }
 
 /// The archive and its stores, pointed at the dev bucket.
-fn archive() -> RunArchive {
-    RunArchive::new(ObjectStores::new(&storage()))
+fn archive() -> TaskArchive {
+    TaskArchive::new(ObjectStores::new(&storage()))
 }
 
-/// A run record for `run`, created two minutes ago.
-fn record(run: RunId, grants: Vec<ArchivedGrant>) -> RunRecord {
+/// A task record for `task`, created two minutes ago.
+fn record(task: TaskId, grants: Vec<ArchivedGrant>) -> TaskRecord {
     let created_at = Utc::now() - ChronoDuration::minutes(2);
-    RunRecord {
-        run: run.clone(),
+    TaskRecord {
+        task: task.clone(),
         org: OrgName::new("seven30").unwrap(),
         project: ProjectName::new("marrow").unwrap(),
         agent: AgentName::new("marrow").unwrap(),
         operation: "shape".parse().unwrap(),
-        state: RunState::Succeeded,
+        state: TaskState::Succeeded,
         failure_reason: None,
         revision: ArchivedRevision {
             id: RevisionId::new("r-3").unwrap(),
@@ -82,7 +82,7 @@ fn record(run: RunId, grants: Vec<ArchivedGrant>) -> RunRecord {
 fn grant_row(name: &str, kind: &str) -> GrantRow {
     GrantRow {
         id: format!("grant-{name}"),
-        run_id: "run".to_owned(),
+        task_id: "task".to_owned(),
         name: name.to_owned(),
         kind: kind.to_owned(),
         external_ref: Some(format!("key-{name}")),
@@ -91,28 +91,28 @@ fn grant_row(name: &str, kind: &str) -> GrantRow {
     }
 }
 
-/// The run's state and progress events.
-fn events(run: &RunId) -> Vec<CloudEvent> {
-    let subject = format!("agents/marrow/runs/{run}");
+/// The task's state and progress events.
+fn events(task: &TaskId) -> Vec<CloudEvent> {
+    let subject = format!("agents/marrow/tasks/{task}");
     vec![
         CloudEvent::new(
             "/orgs/seven30/projects/marrow",
             subject.clone(),
-            RUN_STATE_V1,
+            TASK_STATE_V1,
             1,
             json!({"state": "running"}),
         ),
         CloudEvent::new(
             "/orgs/seven30/projects/marrow",
             subject.clone(),
-            RUN_EVENT_V1,
+            TASK_EVENT_V1,
             2,
             json!({"text": "shaping"}),
         ),
         CloudEvent::new(
             "/orgs/seven30/projects/marrow",
             subject,
-            RUN_STATE_V1,
+            TASK_STATE_V1,
             3,
             json!({"state": "succeeded"}),
         ),
@@ -168,16 +168,16 @@ fn body(
 }
 
 #[tokio::test]
-async fn write_lays_out_the_run_directory_and_keeps_grant_secrets_out() {
-    let run = RunId::generate();
+async fn write_lays_out_the_task_directory_and_keeps_grant_secrets_out() {
+    let task = TaskId::generate();
     let archive = archive();
     let grants = vec![
         ArchivedGrant::from_row(&grant_row("models", "model")),
         ArchivedGrant::from_row(&grant_row("api", "daimyo_api")),
     ];
-    let record = record(run.clone(), grants.clone());
+    let record = record(task.clone(), grants.clone());
     let reference = archive
-        .write(BUCKET, &record, &events(&run))
+        .write(BUCKET, &record, &events(&task))
         .await
         .expect("write");
 
@@ -189,25 +189,25 @@ async fn write_lays_out_the_run_directory_and_keeps_grant_secrets_out() {
             reference.key("events.jsonl"),
             reference.key("input.json"),
             reference.key("result.json"),
-            reference.key("run.json"),
+            reference.key("task.json"),
         ]
     );
 
-    let run_json = read_json(&reference.key("run.json")).await;
-    assert_eq!(run_json["run"], json!(run.to_string()));
-    assert_eq!(run_json["org"], json!("seven30"));
-    assert_eq!(run_json["operation"], json!("shape"));
-    assert_eq!(run_json["state"], json!("succeeded"));
-    assert_eq!(run_json["revision"]["id"], json!("r-3"));
-    assert_eq!(run_json["revision"]["content_hash"], json!("b".repeat(64)));
+    let task_json = read_json(&reference.key("task.json")).await;
+    assert_eq!(task_json["task"], json!(task.to_string()));
+    assert_eq!(task_json["org"], json!("seven30"));
+    assert_eq!(task_json["operation"], json!("shape"));
+    assert_eq!(task_json["state"], json!("succeeded"));
+    assert_eq!(task_json["revision"]["id"], json!("r-3"));
+    assert_eq!(task_json["revision"]["content_hash"], json!("b".repeat(64)));
     assert_eq!(
-        run_json["config"],
+        task_json["config"],
         json!({"prompt": "shape the opportunity"})
     );
-    assert_eq!(run_json["grants"], json!(grants));
-    assert_eq!(run_json["cost"]["usd"], json!(0.42));
+    assert_eq!(task_json["grants"], json!(grants));
+    assert_eq!(task_json["cost"]["usd"], json!(0.42));
     assert_eq!(
-        run_json["timings"]["created_at"],
+        task_json["timings"]["created_at"],
         json!(record.timings.created_at)
     );
     assert_eq!(
@@ -219,22 +219,22 @@ async fn write_lays_out_the_run_directory_and_keeps_grant_secrets_out() {
         json!({"verdict": "go"})
     );
 
-    // The run was issued grants that carry tokens; the archive must not.
+    // The task was issued grants that carry tokens; the archive must not.
     let issued = GrantsFile::new(
-        run.clone(),
+        task.clone(),
         vec![IssuedGrant::Model {
             name: "models".to_owned(),
             upstream: "https://litellm.example.test".parse().unwrap(),
             token: SecretString::new("sk-do-not-archive"),
         }],
     );
-    let archived = serde_json::to_string(&run_json).expect("json");
+    let archived = serde_json::to_string(&task_json).expect("json");
     let issued_json = serde_json::to_string(&issued).expect("json");
     assert!(
         !archived.contains("sk-do-not-archive"),
-        "run.json must not carry a grant token"
+        "task.json must not carry a grant token"
     );
-    assert!(!archived.contains("token"), "run.json has no token field");
+    assert!(!archived.contains("token"), "task.json has no token field");
     assert!(
         issued_json.contains("sk-do-not-archive"),
         "the issued grant does carry the token the archive must drop"
@@ -243,11 +243,11 @@ async fn write_lays_out_the_run_directory_and_keeps_grant_secrets_out() {
 
 #[tokio::test]
 async fn events_are_one_cloud_event_per_line_in_order() {
-    let run = RunId::generate();
+    let task = TaskId::generate();
     let archive = archive();
-    let record = record(run.clone(), vec![]);
+    let record = record(task.clone(), vec![]);
     let reference = archive
-        .write(BUCKET, &record, &events(&run))
+        .write(BUCKET, &record, &events(&task))
         .await
         .expect("write");
 
@@ -276,12 +276,12 @@ async fn events_are_one_cloud_event_per_line_in_order() {
 }
 
 #[tokio::test]
-async fn artifacts_round_trip_under_the_runs_prefix() {
-    let run = RunId::generate();
+async fn artifacts_round_trip_under_the_tasks_prefix() {
+    let task = TaskId::generate();
     let archive = archive();
-    let record = record(run.clone(), vec![]);
+    let record = record(task.clone(), vec![]);
     let reference = archive
-        .write(BUCKET, &record, &events(&run))
+        .write(BUCKET, &record, &events(&task))
         .await
         .expect("write");
     let key = record.key();
@@ -319,9 +319,9 @@ async fn artifacts_round_trip_under_the_runs_prefix() {
 
 #[tokio::test]
 async fn artifact_names_outside_the_pattern_are_rejected() {
-    let run = RunId::generate();
+    let task = TaskId::generate();
     let archive = archive();
-    let key = record(run, vec![]).key();
+    let key = record(task, vec![]).key();
     for name in ["", "a b", "dir/name", "..", &"x".repeat(129), "unicode-ünï"] {
         let error = archive
             .put_artifact(BUCKET, &key, name, body(vec![b"x".to_vec()]), 1024)
@@ -342,9 +342,9 @@ async fn artifact_names_outside_the_pattern_are_rejected() {
 
 #[tokio::test]
 async fn an_artifact_over_the_cap_leaves_no_object_behind() {
-    let run = RunId::generate();
+    let task = TaskId::generate();
     let archive = archive();
-    let key = record(run.clone(), vec![]).key();
+    let key = record(task.clone(), vec![]).key();
 
     // Small enough to be buffered, large enough to be over a 4-byte cap.
     let error = archive
@@ -385,9 +385,9 @@ async fn an_artifact_over_the_cap_leaves_no_object_behind() {
 
 #[tokio::test]
 async fn a_missing_artifact_is_a_store_error() {
-    let run = RunId::generate();
+    let task = TaskId::generate();
     let archive = archive();
-    let key = record(run, vec![]).key();
+    let key = record(task, vec![]).key();
     let result = archive.get_artifact(BUCKET, &key, "nope.bin").await;
     assert!(
         matches!(result, Err(ArchiveError::Store(_))),
@@ -425,7 +425,7 @@ async fn append_chain(store: &Store, org: &OrgName, count: i64) {
                 principal: "user:shdrch".to_owned(),
                 act: None,
                 action: format!("agent::invoke{index}"),
-                resource: format!("agents/marrow/runs/{index}"),
+                resource: format!("agents/marrow/tasks/{index}"),
                 decision: Decision::Allow,
                 policy_ids: vec![],
                 request_id: None,
@@ -561,7 +561,7 @@ async fn a_key_outside_sessions_is_not_presigned() {
 
     let workspace = SessionWorkspace::new(ObjectStores::new(&storage()));
     let error = workspace
-        .presign_put(BUCKET, "runs/not/a/session", Duration::from_secs(60))
+        .presign_put(BUCKET, "tasks/not/a/session", Duration::from_secs(60))
         .await
         .unwrap_err();
     assert!(matches!(error, ArchiveError::InvalidKey { .. }));

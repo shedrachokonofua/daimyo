@@ -18,8 +18,8 @@ use crate::service::SandboxConfig;
 pub const LABEL_ORG: &str = "daimyo.shdr.ch/org";
 /// Label carrying the sandbox id.
 pub const LABEL_SANDBOX: &str = "daimyo.shdr.ch/sandbox";
-/// Label carrying the owning run id, present only for run-owned sandboxes.
-pub const LABEL_OWNER_RUN: &str = "daimyo.shdr.ch/owner-run";
+/// Label carrying the owning task id, present only for task-owned sandboxes.
+pub const LABEL_OWNER_TASK: &str = "daimyo.shdr.ch/owner-task";
 
 /// The single container of a sandbox pod.
 pub const CONTAINER: &str = "sandbox";
@@ -52,8 +52,8 @@ pub struct PodRequest<'a> {
     pub resources: &'a Resources,
     /// The sandbox's TTL in seconds, used as `activeDeadlineSeconds`.
     pub ttl_seconds: i64,
-    /// The owning run id, when the owner is a run.
-    pub owner_run: Option<&'a str>,
+    /// The owning task id, when the owner is a task.
+    pub owner_task: Option<&'a str>,
 }
 
 /// Builds the sandbox pod (§10.1): the class image, `sleep infinity`, no
@@ -73,7 +73,7 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
     Pod {
         metadata: ObjectMeta {
             name: Some(pod_name(req.id)),
-            namespace: Some(daimyo_types::crd::runs_namespace(req.org)),
+            namespace: Some(daimyo_types::crd::tasks_namespace(req.org)),
             labels: Some(labels(req)),
             ..ObjectMeta::default()
         },
@@ -99,8 +99,8 @@ fn labels(req: &PodRequest<'_>) -> BTreeMap<String, String> {
         (LABEL_ORG.to_owned(), req.org.to_string()),
         (LABEL_SANDBOX.to_owned(), req.id.to_owned()),
     ]);
-    if let Some(run) = req.owner_run {
-        labels.insert(LABEL_OWNER_RUN.to_owned(), run.to_owned());
+    if let Some(task) = req.owner_task {
+        labels.insert(LABEL_OWNER_TASK.to_owned(), task.to_owned());
     }
     labels
 }

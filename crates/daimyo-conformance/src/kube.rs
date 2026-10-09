@@ -555,7 +555,7 @@ mod tests {
 
     fn test_config() -> KubeConformanceConfig {
         KubeConformanceConfig {
-            namespace: "seven30-runs".to_owned(),
+            namespace: "seven30-tasks".to_owned(),
             image_pull_secrets: vec!["gitlab-registry".to_owned()],
             fake_sidecar_image: "registry.example/daimyo/fake-sidecar:latest".to_owned(),
             ..KubeConformanceConfig::default()
@@ -565,7 +565,7 @@ mod tests {
     fn test_env() -> BTreeMap<String, String> {
         BTreeMap::from([
             (
-                "DAIMYO_RUN_ID".to_owned(),
+                "DAIMYO_TASK_ID".to_owned(),
                 "01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned(),
             ),
             (

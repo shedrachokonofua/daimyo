@@ -1,12 +1,12 @@
 //! The resources an authorization request can name (spec §7.4).
 
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId, SessionId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 
 /// The resource an [`crate::Action`] is attempted against.
 ///
 /// Every §7.4 resource kind has a variant, so later milestones authorize
 /// against this enum without extending it. Names and ids are the entity ids
-/// Cedar sees; `owner`, `assignees`, `class` and `run` are the attributes the
+/// Cedar sees; `owner`, `assignees`, `class` and `task` are the attributes the
 /// baseline policies read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resource {
@@ -42,17 +42,17 @@ pub enum Resource {
         /// The operation.
         operation: OperationName,
     },
-    /// A run, as a resource rather than a principal.
-    Run {
+    /// A task, as a resource rather than a principal.
+    Task {
         /// The owning organization.
         org: OrgName,
         /// The owning project.
         project: ProjectName,
-        /// The agent the run executes.
+        /// The agent the task executes.
         agent: AgentName,
-        /// The run.
-        run: RunId,
-        /// The principal `sub` that owns the run.
+        /// The task.
+        task: TaskId,
+        /// The principal `sub` that owns the task.
         owner: String,
     },
     /// A workflow definition inside a project.
@@ -68,15 +68,15 @@ pub enum Resource {
     WorkflowRun {
         /// The owning organization.
         org: OrgName,
-        /// The workflow this run executes.
+        /// The workflow this task executes.
         workflow: String,
         /// The workflow run id.
         id: String,
         /// The principal `sub` that owns the workflow run.
         owner: String,
     },
-    /// A human task waiting on an assignee.
-    HumanTask {
+    /// An approval waiting on an assignee.
+    Approval {
         /// The owning organization.
         org: OrgName,
         /// The workflow run the task belongs to, when it has one.
@@ -104,14 +104,14 @@ pub enum Resource {
         /// The class name.
         class: String,
     },
-    /// An artifact archived for a run.
+    /// An artifact archived for a task.
     Artifact {
         /// The owning organization.
         org: OrgName,
         /// The artifact id.
         id: String,
-        /// The run id the artifact belongs to.
-        run: RunId,
+        /// The task id the artifact belongs to.
+        task: TaskId,
     },
     /// A dataset stored in the org bucket.
     Dataset {
@@ -133,7 +133,7 @@ pub enum Resource {
         /// The principal `sub` that owns the session.
         owner: String,
         /// The turn operation as `<agent>.<operation>`, matching the
-        /// revision-scoped `calls` of a creating `Run` principal.
+        /// revision-scoped `calls` of a creating `Task` principal.
         call: String,
     },
 }

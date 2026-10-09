@@ -8,13 +8,13 @@ use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_engine::{AuthzSource, EngineDeps};
 use daimyo_events::NatsRouter;
-use daimyo_identity::{Authenticator, IssuerConfig, RunTokenIssuer, Signer};
+use daimyo_identity::{Authenticator, IssuerConfig, Signer, TaskTokenIssuer};
 use daimyo_sandbox::PolicySource;
-use daimyo_store::{Store, StoreError, endpoints, human_tasks, orgs, revisions, workflow_runs};
+use daimyo_store::{Store, StoreError, approvals, endpoints, orgs, revisions, workflow_runs};
 use daimyo_types::crd::OrgSpec;
 use daimyo_types::ids::{OrgName, RevisionId};
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_workflow::{HumanTasks, WorkflowAdmission, WorkflowDeps};
+use daimyo_workflow::{Approvals, WorkflowAdmission, WorkflowDeps};
 use serde_json::Value;
 use url::Url;
 
@@ -27,7 +27,7 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 pub struct ApiState {
     /// The engine's admission service and its dependencies.
     pub engine: Arc<EngineDeps>,
-    /// Signs the run tokens the sidecar presents (§7.2, P4).
+    /// Signs the task tokens the sidecar presents (§7.2, P4).
     pub signer: Arc<dyn Signer>,
     /// JetStream contexts the SSE routes tail.
     pub nats: NatsRouter,
@@ -37,16 +37,16 @@ pub struct ApiState {
     pub sandbox: Arc<daimyo_sandbox::SandboxService>,
     /// Starts, reads and cancels workflow runs (§14.1).
     pub workflows: WorkflowAdmission,
-    /// Lists and resolves human tasks (§11.4).
-    pub tasks: HumanTasks,
+    /// Lists and resolves approvals (§11.4).
+    pub approvals: Approvals,
     /// Reads webhook verification secrets (§12.4).
     pub secrets: Arc<dyn daimyo_broker::SecretStore>,
     /// The engine's admission service.
     admission: daimyo_engine::Admission,
-    /// Bearer authentication and run-token verification.
+    /// Bearer authentication and task-token verification.
     authenticator: Authenticator,
-    /// The org run-token issuer.
-    issuer: Arc<RunTokenIssuer>,
+    /// The org task-token issuer.
+    issuer: Arc<TaskTokenIssuer>,
     /// Whether a revision is `Ready` only with a passing attestation (M5, F3).
     ///
     /// True by default; the server sets it from `requireAttestations`. The
@@ -58,11 +58,11 @@ pub struct ApiState {
     /// The workflow admission M4 wires in (§11, §14.1).
     ///
     /// Always `Some` once M4's [`WorkflowSetup`] builds the services: the MCP
-    /// workflow and human-task tools call through these same traits, and
+    /// workflow and approval tools call through these same traits, and
     /// answer `unavailable` when absent.
     workflow: Option<Arc<daimyo_workflow::WorkflowAdmission>>,
-    /// The human-task service M4 wires in (§11.4).
-    humans: Option<Arc<daimyo_workflow::HumanTasks>>,
+    /// The approval service M4 wires in (§11.4).
+    approval: Option<Arc<daimyo_workflow::Approvals>>,
     /// The MCP session manager, shared across requests (§14.3).
     ///
     /// Streamable HTTP sessions span many POSTs (initialize, then one per
@@ -75,12 +75,12 @@ pub struct ApiState {
 /// The workflow services the HTTP layer needs (M4 Task C).
 ///
 /// Bundled so [`ApiState::new`] stays under the argument limit: the workflow
-/// dependencies, the authorizer workflow admission and human tasks share, and
+/// dependencies, the authorizer workflow admission and approvals share, and
 /// the secret store webhook verification reads.
 pub struct WorkflowSetup {
-    /// The workflow engine's dependencies (store + run launcher).
+    /// The workflow engine's dependencies (store + task launcher).
     pub deps: Arc<WorkflowDeps>,
-    /// Authorizes workflow starts, reads, cancels and task resolution.
+    /// Authorizes workflow starts, reads, cancels and approval resolution.
     pub authz: Arc<dyn daimyo_workflow::AuthzSource>,
     /// Reads webhook verification secrets (§12.4).
     pub secrets: Arc<dyn daimyo_broker::SecretStore>,
@@ -98,8 +98,8 @@ impl ApiState {
     /// Builds the shared state from the engine's dependencies and the pieces
     /// only the HTTP layer needs.
     ///
-    /// The run-token verifier is loaded from every org the store knows, so a
-    /// run token is verified by its `kid` and then scoped to the org its `iss`
+    /// The task-token verifier is loaded from every org the store knows, so a
+    /// task token is verified by its `kid` and then scoped to the org its `iss`
     /// names.
     pub async fn new(
         engine: Arc<EngineDeps>,
@@ -109,7 +109,7 @@ impl ApiState {
         sandbox: Arc<daimyo_sandbox::SandboxService>,
         workflow: WorkflowSetup,
     ) -> Result<Self, Problem> {
-        let verifier = run_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
+        let verifier = task_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
         let authenticator = Authenticator::new(
             ::reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -117,14 +117,17 @@ impl ApiState {
                 .expect("reqwest client builds"),
             verifier,
         );
-        let issuer = Arc::new(RunTokenIssuer::new(public_base_url.clone(), signer.clone()));
+        let issuer = Arc::new(TaskTokenIssuer::new(
+            public_base_url.clone(),
+            signer.clone(),
+        ));
         let admission = daimyo_engine::Admission::new(engine.clone());
         // The services are built twice over the same shared dependencies:
         // once owned for the REST routes, once behind `Arc` for the MCP
         // tools' optional hooks. Both constructions are trivial (two `Arc`
         // clones each).
         let workflows = WorkflowAdmission::new(workflow.deps.clone(), workflow.authz.clone());
-        let tasks = HumanTasks::new(workflow.deps.clone(), workflow.authz.clone());
+        let approvals = Approvals::new(workflow.deps.clone(), workflow.authz.clone());
         Ok(Self {
             admission,
             engine: engine.clone(),
@@ -132,7 +135,7 @@ impl ApiState {
             nats,
             sandbox,
             workflows,
-            tasks,
+            approvals,
             secrets: workflow.secrets,
             authenticator,
             issuer,
@@ -142,7 +145,7 @@ impl ApiState {
                 workflow.deps.clone(),
                 workflow.authz.clone(),
             ))),
-            humans: Some(Arc::new(HumanTasks::new(workflow.deps, workflow.authz))),
+            approval: Some(Arc::new(Approvals::new(workflow.deps, workflow.authz))),
             mcp_sessions: Arc::new(
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(
                 ),
@@ -181,19 +184,19 @@ impl ApiState {
         self.workflow.as_deref()
     }
 
-    /// The human-task service the human-task tools call through, when M4 wired it.
-    pub fn human_tasks(&self) -> Option<&daimyo_workflow::HumanTasks> {
-        self.humans.as_deref()
+    /// The approval service the approval tools call through, when M4 wired it.
+    pub fn approvals(&self) -> Option<&daimyo_workflow::Approvals> {
+        self.approval.as_deref()
     }
 
-    /// Wires the workflow admission and human-task service (M4).
+    /// Wires the workflow admission and approval service (M4).
     pub fn with_workflow(
         mut self,
         workflow: Arc<daimyo_workflow::WorkflowAdmission>,
-        humans: Arc<daimyo_workflow::HumanTasks>,
+        approval: Arc<daimyo_workflow::Approvals>,
     ) -> Self {
         self.workflow = Some(workflow);
-        self.humans = Some(humans);
+        self.approval = Some(approval);
         self
     }
 
@@ -262,22 +265,22 @@ impl ApiState {
         Ok(configured)
     }
 
-    /// The org a run belongs to, read from the run row.
+    /// The org a task belongs to, read from the task row.
     ///
-    /// `/v1/runs/{id}` carries no org in its path, so the org comes from the
-    /// run itself; the engine then authorizes against that org. Sandbox,
-    /// workflow run and human task ids are ULID-shaped too, so the auth
+    /// `/v1/tasks/{id}` carries no org in its path, so the org comes from the
+    /// task itself; the engine then authorizes against that org. Sandbox,
+    /// workflow run and approval ids are ULID-shaped too, so the auth
     /// middleware routes `/v1/sandboxes/{id}`, `/v1/workflow-runs/{id}`,
-    /// `/v1/human-tasks/{id}` and `/v1/sessions/{id}` here as well: the first
+    /// `/v1/approvals/{id}` and `/v1/sessions/{id}` here as well: the first
     /// matching row's org is returned (§10.1, §11.4, §14.1).
-    pub async fn run_org(&self, id: &str) -> Result<OrgName, Problem> {
+    pub async fn task_org(&self, id: &str) -> Result<OrgName, Problem> {
         let mut tx = self.store().engine_tx().await.map_err(unavailable_store)?;
-        if let Ok(run) = id.parse::<daimyo_types::ids::RunId>()
-            && let Some(row) = daimyo_store::runs::get(&mut tx, &run)
+        if let Ok(task) = id.parse::<daimyo_types::ids::TaskId>()
+            && let Some(row) = daimyo_store::tasks::get(&mut tx, &task)
                 .await
                 .map_err(unavailable_store)?
         {
-            return row.org().map_err(|_| not_found("run", id));
+            return row.org().map_err(|_| not_found("task", id));
         }
         if let Some(row) = workflow_runs::get(&mut tx, id)
             .await
@@ -288,11 +291,11 @@ impl ApiState {
                 .parse()
                 .map_err(|_| not_found("workflow run", id));
         }
-        if let Some(row) = human_tasks::get(&mut tx, id)
+        if let Some(row) = approvals::get(&mut tx, id)
             .await
             .map_err(unavailable_store)?
         {
-            return row.org_id.parse().map_err(|_| not_found("human task", id));
+            return row.org_id.parse().map_err(|_| not_found("approval", id));
         }
         if let Ok(session) = id.parse::<daimyo_types::ids::SessionId>()
             && let Some(row) = daimyo_store::sessions::get(&mut tx, &session)
@@ -426,7 +429,7 @@ impl daimyo_workflow::AuthzSource for BaselineAuthz {
 ///
 /// The same source serves the engine's [`AuthzSource`] and the workflow's
 /// [`daimyo_workflow::AuthzSource`] (M4 Task C): the server passes one
-/// `StoreAuthz` for both, so workflow admission, human tasks and the trigger
+/// `StoreAuthz` for both, so workflow admission, approvals and the trigger
 /// consumer authorize against the same policies the API uses.
 pub struct StoreAuthz {
     store: Store,
@@ -493,13 +496,13 @@ impl PolicySource for StorePolicies {
     }
 }
 
-/// The verifier holds one key set for every org, because a run token is
+/// The verifier holds one key set for every org, because a task token is
 /// verified by `kid` and then scoped to the org its `iss` names.
-async fn run_token_verifier(
+async fn task_token_verifier(
     store: &Store,
     signer: &Arc<dyn Signer>,
     base_url: Url,
-) -> Result<daimyo_identity::RunTokenVerifier, Problem> {
+) -> Result<daimyo_identity::TaskTokenVerifier, Problem> {
     let mut tx = store.engine_tx().await.map_err(unavailable_store)?;
     let rows = orgs::list(&mut tx).await.map_err(unavailable_store)?;
     let mut keys = Vec::new();
@@ -514,7 +517,7 @@ async fn run_token_verifier(
             keys.extend(jwks.keys);
         }
     }
-    Ok(daimyo_identity::RunTokenVerifier::new(
+    Ok(daimyo_identity::TaskTokenVerifier::new(
         base_url,
         daimyo_identity::Jwks { keys },
     ))

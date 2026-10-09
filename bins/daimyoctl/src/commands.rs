@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, RunsAction, SandboxAction, SessionsAction, TasksAction, WorkflowsAction,
+    AgentsAction, ApprovalsAction, SandboxAction, SessionsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -37,7 +37,7 @@ pub struct RevisionDoc {
     pub id: String,
     /// Whether the revision is ready.
     pub ready: bool,
-    /// The revision's content hash: the run fingerprint (§15.1).
+    /// The revision's content hash: the task fingerprint (§15.1).
     #[serde(default, rename = "contentHash")]
     pub content_hash: String,
 }
@@ -52,32 +52,32 @@ pub struct EndpointDoc {
     /// Canary revision, when the endpoint splits traffic.
     #[serde(default, rename = "canaryRevision")]
     pub canary_revision: Option<String>,
-    /// Share of new runs routed to the canary, 0–100.
+    /// Share of new tasks routed to the canary, 0–100.
     #[serde(default, rename = "canaryWeight")]
     pub canary_weight: Option<i32>,
 }
 
-/// A run as the API returns it.
+/// A task as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
-struct RunDoc {
-    /// Run id.
+struct TaskDoc {
+    /// Task id.
     id: String,
     /// Owning organization.
     org: String,
     /// Project the agent belongs to.
     project: String,
-    /// Agent the run executes.
+    /// Agent the task executes.
     agent: String,
-    /// Operation the run invokes.
+    /// Operation the task invokes.
     operation: String,
-    /// Revision the run pins.
+    /// Revision the task pins.
     revision: String,
     /// Current state.
     state: String,
-    /// Why the run failed, once it has.
+    /// Why the task failed, once it has.
     #[serde(default, rename = "failureReason")]
     failure_reason: Option<String>,
-    /// When the run must be finished by.
+    /// When the task must be finished by.
     deadline: String,
     /// The agent's result, once succeeded.
     #[serde(default)]
@@ -227,7 +227,7 @@ pub async fn agents(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Starts a run and, when asked, follows it to its terminal state.
+/// Starts a task and, when asked, follows it to its terminal state.
 pub async fn run(
     client: &Client,
     target: &str,
@@ -245,10 +245,10 @@ pub async fn run(
     .context("the input file is not valid JSON")?;
     let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
 
-    let run: RunDoc = client
+    let task: TaskDoc = client
         .post_with_key(
             &format!(
-                "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{operation}/runs"
+                "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{operation}/tasks"
             ),
             Some(&json!({ "input": input, "endpoint": endpoint })),
             &key,
@@ -256,45 +256,45 @@ pub async fn run(
         .await?;
 
     if format == Format::Json {
-        print_json(&run, format);
+        print_json(&task, format);
     } else {
-        println!("run {} is {}", run.id, run.state);
+        println!("task {} is {}", task.id, task.state);
     }
 
     if !follow {
         return Ok(ExitCode::SUCCESS);
     }
-    let path = format!("/v1/runs/{}/events", run.id);
-    let mut final_state = run.state.clone();
+    let path = format!("/v1/tasks/{}/events", task.id);
+    let mut final_state = task.state.clone();
     client
         .follow(&path, None, |_sequence, event_type, data| {
             print_event(event_type, data, format);
-            if event_type == daimyo_types::events::RUN_STATE_V1
+            if event_type == daimyo_types::events::TASK_STATE_V1
                 && let Some(state) = client::frame_state(data)
             {
                 final_state = state.to_owned();
             }
-            client::run_frame_is_terminal(event_type, data)
+            client::task_frame_is_terminal(event_type, data)
         })
         .await?;
 
     if final_state == "succeeded" {
         Ok(ExitCode::SUCCESS)
     } else {
-        eprintln!("run {} ended {final_state}", run.id);
-        Err(anyhow::anyhow!("run {} ended {final_state}", run.id))
+        eprintln!("task {} ended {final_state}", task.id);
+        Err(anyhow::anyhow!("task {} ended {final_state}", task.id))
     }
 }
 
-/// Lists, reads, streams or cancels runs.
-pub async fn runs(
+/// Lists, reads, streams or cancels tasks.
+pub async fn tasks(
     client: &Client,
-    action: RunsAction,
+    action: TasksAction,
     org: Option<&str>,
     format: Format,
 ) -> Result<ExitCode> {
     match action {
-        RunsAction::Ls {
+        TasksAction::Ls {
             org: action,
             project,
             agent,
@@ -302,7 +302,7 @@ pub async fn runs(
             limit,
         } => {
             let org = crate::resolve_org(action, org)?;
-            let mut query = format!("/v1/runs?org={org}&limit={limit}");
+            let mut query = format!("/v1/tasks?org={org}&limit={limit}");
             if let Some(project) = project {
                 query.push_str(&format!("&project={project}"));
             }
@@ -312,41 +312,41 @@ pub async fn runs(
             if let Some(state) = state {
                 query.push_str(&format!("&state={state}"));
             }
-            let page: Page<RunDoc> = client.get(&query).await?;
+            let page: Page<TaskDoc> = client.get(&query).await?;
             print(
                 &Page::from_items(page.items),
                 &[
-                    ("ID", |r: &RunDoc| r.id.clone()),
-                    ("AGENT", |r: &RunDoc| r.agent.clone()),
-                    ("OPERATION", |r: &RunDoc| r.operation.clone()),
-                    ("REVISION", |r: &RunDoc| r.revision.clone()),
-                    ("STATE", |r: &RunDoc| r.state.clone()),
+                    ("ID", |r: &TaskDoc| r.id.clone()),
+                    ("AGENT", |r: &TaskDoc| r.agent.clone()),
+                    ("OPERATION", |r: &TaskDoc| r.operation.clone()),
+                    ("REVISION", |r: &TaskDoc| r.revision.clone()),
+                    ("STATE", |r: &TaskDoc| r.state.clone()),
                 ],
                 format,
             );
         }
-        RunsAction::Get { id } => {
-            let run: RunDoc = client.get(&format!("/v1/runs/{id}")).await?;
-            print_json(&run, format);
+        TasksAction::Get { id } => {
+            let task: TaskDoc = client.get(&format!("/v1/tasks/{id}")).await?;
+            print_json(&task, format);
         }
-        RunsAction::Events { id, after } => {
+        TasksAction::Events { id, after } => {
             client
                 .follow(
-                    &format!("/v1/runs/{id}/events"),
+                    &format!("/v1/tasks/{id}/events"),
                     after,
                     |_sequence, event_type, data| {
                         print_event(event_type, data, format);
-                        client::run_frame_is_terminal(event_type, data)
+                        client::task_frame_is_terminal(event_type, data)
                     },
                 )
                 .await?;
         }
-        RunsAction::Cancel { id } => {
-            let run: RunDoc = client.post(&format!("/v1/runs/{id}:cancel"), None).await?;
+        TasksAction::Cancel { id } => {
+            let task: TaskDoc = client.post(&format!("/v1/tasks/{id}:cancel"), None).await?;
             if format == Format::Json {
-                print_json(&run, format);
+                print_json(&task, format);
             } else {
-                println!("run {} is {}", run.id, run.state);
+                println!("task {} is {}", task.id, task.state);
             }
         }
     }
@@ -419,7 +419,7 @@ struct SessionDoc {
 #[derive(Debug, Deserialize, serde::Serialize)]
 struct TurnDoc {
     session: SessionDoc,
-    run: RunDoc,
+    task: TaskDoc,
     turn: u32,
 }
 
@@ -508,7 +508,7 @@ pub async fn chat_from(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Sends one turn and streams its events until the turn's run ends.
+/// Sends one turn and streams its events until the turn's task ends.
 async fn send_turn(
     client: &Client,
     session: &str,
@@ -524,13 +524,13 @@ async fn send_turn(
         )
         .await?;
     if format == Format::Table {
-        println!("turn {} run {}", turn.turn, turn.run.id);
+        println!("turn {} task {}", turn.turn, turn.task.id);
     }
-    let path = format!("/v1/runs/{}/events", turn.run.id);
+    let path = format!("/v1/tasks/{}/events", turn.task.id);
     client
         .follow(&path, None, |_sequence, event_type, data| {
             print_event(event_type, data, format);
-            client::run_frame_is_terminal(event_type, data)
+            client::task_frame_is_terminal(event_type, data)
         })
         .await
 }
@@ -672,18 +672,18 @@ pub async fn workflows(
                 })?)
                 .context("the input file is not valid JSON")?;
             let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
-            let run: WorkflowRunDoc = client
+            let task: WorkflowRunDoc = client
                 .post_with_key(
-                    &format!("/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs"),
+                    &format!("/v1/orgs/{org}/projects/{project}/workflows/{workflow}/tasks"),
                     Some(&json!({ "input": input })),
                     &key,
                 )
                 .await?;
             if format == Format::Json {
-                print_json(&run, format);
+                print_json(&task, format);
             } else {
                 print(
-                    &Page::from_items(vec![run]),
+                    &Page::from_items(vec![task]),
                     &[
                         ("ID", |r: &WorkflowRunDoc| r.id.clone()),
                         ("WORKFLOW", |r: &WorkflowRunDoc| r.workflow.clone()),
@@ -694,8 +694,8 @@ pub async fn workflows(
             }
         }
         WorkflowsAction::Get { id } => {
-            let run: WorkflowRunDoc = client.get(&format!("/v1/workflow-runs/{id}")).await?;
-            print_json(&run, format);
+            let task: WorkflowRunDoc = client.get(&format!("/v1/workflow-runs/{id}")).await?;
+            print_json(&task, format);
         }
         WorkflowsAction::Events { id, after } => {
             // JetStream sequences fit i64 for any realistic stream.
@@ -712,13 +712,13 @@ pub async fn workflows(
                 .await?;
         }
         WorkflowsAction::Cancel { id } => {
-            let run: WorkflowRunDoc = client
+            let task: WorkflowRunDoc = client
                 .post(&format!("/v1/workflow-runs/{id}:cancel"), None)
                 .await?;
             if format == Format::Json {
-                print_json(&run, format);
+                print_json(&task, format);
             } else {
-                println!("workflow run {} is {}", run.id, run.state);
+                println!("workflow run {} is {}", task.id, task.state);
             }
         }
     }
@@ -737,33 +737,33 @@ fn parse_workflow_target(target: &str) -> Result<(String, String, String)> {
     Ok((org.to_owned(), project.to_owned(), workflow.to_owned()))
 }
 
-/// A human task as the API returns it.
+/// An approval as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
-struct HumanTaskDoc {
-    /// Human task id.
+struct ApprovalDoc {
+    /// Approval id.
     id: String,
     /// Owning organization.
     #[serde(default)]
     org: String,
-    /// Project the task belongs to.
+    /// Project the approval belongs to.
     #[serde(default)]
     project: String,
-    /// The workflow run waiting on this task.
+    /// The workflow run waiting on this approval.
     #[serde(default, rename = "workflowRunId")]
     workflow_run_id: Option<String>,
-    /// The step waiting on this task.
+    /// The step waiting on this approval.
     #[serde(default, rename = "stepPath")]
     step_path: Option<String>,
-    /// What the task asks of a human.
+    /// What the approval asks of a human.
     #[serde(default)]
     title: String,
     /// Longer instructions, when any.
     #[serde(default)]
     description: Option<String>,
-    /// Who may resolve the task.
+    /// Who may resolve the approval.
     #[serde(default)]
     assignees: Vec<String>,
-    /// The decisions the task accepts.
+    /// The decisions the approval accepts.
     #[serde(default)]
     decisions: Vec<String>,
     /// Current state.
@@ -775,66 +775,66 @@ struct HumanTaskDoc {
     /// The submitted values, once resolved.
     #[serde(default)]
     values: Option<Value>,
-    /// Who resolved the task, once resolved.
+    /// Who resolved the approval, once resolved.
     #[serde(default, rename = "resolvedBy")]
     resolved_by: Option<String>,
-    /// When the task expires, when it does.
+    /// When the approval expires, when it does.
     #[serde(default, rename = "expiresAt")]
     expires_at: Option<String>,
-    /// When the task was created.
+    /// When the approval was created.
     #[serde(default, rename = "createdAt")]
     created_at: Option<String>,
 }
 
-/// Lists or resolves human tasks.
-pub async fn tasks(
+/// Lists or resolves approvals.
+pub async fn approvals(
     client: &Client,
-    action: TasksAction,
+    action: ApprovalsAction,
     org: Option<&str>,
     format: Format,
 ) -> Result<ExitCode> {
     match action {
-        TasksAction::Ls {
+        ApprovalsAction::Ls {
             org: action,
             assignee,
             state,
             limit,
         } => {
             let org = crate::resolve_org(action, org)?;
-            let mut query = format!("/v1/human-tasks?org={org}&limit={limit}");
+            let mut query = format!("/v1/approvals?org={org}&limit={limit}");
             if let Some(assignee) = assignee {
                 query.push_str(&format!("&assignee={assignee}"));
             }
             if let Some(state) = state {
                 query.push_str(&format!("&state={state}"));
             }
-            let page: Page<HumanTaskDoc> = client.get(&query).await?;
+            let page: Page<ApprovalDoc> = client.get(&query).await?;
             print(
                 &Page::from_items(page.items),
                 &[
-                    ("ID", |t: &HumanTaskDoc| t.id.clone()),
-                    ("TITLE", |t: &HumanTaskDoc| t.title.clone()),
-                    ("STATE", |t: &HumanTaskDoc| t.state.clone()),
+                    ("ID", |t: &ApprovalDoc| t.id.clone()),
+                    ("TITLE", |t: &ApprovalDoc| t.title.clone()),
+                    ("STATE", |t: &ApprovalDoc| t.state.clone()),
                 ],
                 format,
             );
         }
-        TasksAction::Resolve {
+        ApprovalsAction::Resolve {
             id,
             decision,
             values,
         } => {
             let values = read_values(&values)?;
-            let task: HumanTaskDoc = client
+            let approval: ApprovalDoc = client
                 .post(
-                    &format!("/v1/human-tasks/{id}:resolve"),
+                    &format!("/v1/approvals/{id}:resolve"),
                     Some(&json!({ "decision": decision, "values": values })),
                 )
                 .await?;
             if format == Format::Json {
-                print_json(&task, format);
+                print_json(&approval, format);
             } else {
-                println!("task {} is {}", task.id, task.state);
+                println!("approval {} is {}", approval.id, approval.state);
             }
         }
     }
@@ -866,7 +866,7 @@ struct SandboxDoc {
     /// The class the sandbox was created from.
     #[serde(default)]
     class: String,
-    /// The owner: the run id or the principal `sub`.
+    /// The owner: the task id or the principal `sub`.
     #[serde(default)]
     owner: String,
     /// When the sandbox expires.

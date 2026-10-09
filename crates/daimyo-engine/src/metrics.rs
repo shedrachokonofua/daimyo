@@ -2,7 +2,7 @@
 //!
 //! [`Metrics`] registers every §15.4 instrument on one registry (prefix
 //! `daimyo_`) and renders it for `GET /metrics`. Counters and gauges hold
-//! their label values; `run_duration_seconds` and `outbox_lag_seconds` are
+//! their label values; `task_duration_seconds` and `outbox_lag_seconds` are
 //! histograms with the default buckets.
 
 use std::collections::HashMap;
@@ -13,13 +13,13 @@ use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGaugeVec, Registry, Te
 /// Every §15.4 instrument: exposition name, help and type.
 const INSTRUMENTS: [(&str, &str, &str); 12] = [
     (
-        "daimyo_runs_total",
-        "Runs by org, project, agent, state and reason.",
+        "daimyo_tasks_total",
+        "Tasks by org, project, agent, state and reason.",
         "counter",
     ),
     (
-        "daimyo_run_duration_seconds",
-        "Terminal run duration in seconds.",
+        "daimyo_task_duration_seconds",
+        "Terminal task duration in seconds.",
         "histogram",
     ),
     (
@@ -27,7 +27,7 @@ const INSTRUMENTS: [(&str, &str, &str); 12] = [
         "Admission rejections by limit.",
         "counter",
     ),
-    ("daimyo_active_runs", "Non-terminal runs.", "gauge"),
+    ("daimyo_active_tasks", "Non-terminal tasks.", "gauge"),
     ("daimyo_active_sandboxes", "Live sandboxes.", "gauge"),
     ("daimyo_active_sessions", "Hot sessions.", "gauge"),
     (
@@ -55,18 +55,18 @@ const INSTRUMENTS: [(&str, &str, &str); 12] = [
         "Workflow steps by type and state.",
         "counter",
     ),
-    ("daimyo_humantasks_open", "Open human tasks.", "gauge"),
+    ("daimyo_approvals_open", "Open approvals.", "gauge"),
 ];
-/// One terminal run's metric labels and values (§15.4).
+/// One terminal task's metric labels and values (§15.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerminalObservation<'a> {
     /// Owning org.
     pub org: &'a str,
     /// Project the agent belongs to.
     pub project: &'a str,
-    /// Agent that executed the run.
+    /// Agent that executed the task.
     pub agent: &'a str,
-    /// Terminal state the run reached.
+    /// Terminal state the task reached.
     pub state: &'a str,
     /// Failure reason, or `"none"`.
     pub reason: &'a str,
@@ -80,17 +80,17 @@ pub struct TerminalObservation<'a> {
 #[derive(Clone, Debug)]
 pub struct Metrics {
     registry: Registry,
-    runs_total: IntCounterVec,
+    tasks_total: IntCounterVec,
     admission_rejections_total: IntCounterVec,
     spend_usd_total: IntCounterVec,
     lease_adoptions_total: IntCounterVec,
     workflow_steps_total: IntCounterVec,
-    active_runs: IntGaugeVec,
+    active_tasks: IntGaugeVec,
     active_sandboxes: IntGaugeVec,
     active_sessions: IntGaugeVec,
     trigger_consumer_pending: IntGaugeVec,
-    humantasks_open: IntGaugeVec,
-    run_duration_seconds: HistogramVec,
+    approvals_open: IntGaugeVec,
+    task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
     last_values: Arc<Mutex<HashMap<String, f64>>>,
 }
@@ -99,10 +99,10 @@ impl Metrics {
     /// Registers every §15.4 instrument on a fresh registry.
     pub fn new() -> Self {
         let registry = Registry::new();
-        let runs_total = IntCounterVec::new(
+        let tasks_total = IntCounterVec::new(
             prometheus::Opts::new(
-                "daimyo_runs_total",
-                "Runs by org, project, agent, state and reason.",
+                "daimyo_tasks_total",
+                "Tasks by org, project, agent, state and reason.",
             ),
             &["org", "project", "agent", "state", "reason"],
         )
@@ -136,8 +136,8 @@ impl Metrics {
             &["type", "state"],
         )
         .expect("metric names are valid");
-        let active_runs = IntGaugeVec::new(
-            prometheus::Opts::new("daimyo_active_runs", "Non-terminal runs."),
+        let active_tasks = IntGaugeVec::new(
+            prometheus::Opts::new("daimyo_active_tasks", "Non-terminal tasks."),
             &["org"],
         )
         .expect("metric names are valid");
@@ -159,15 +159,15 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
-        let humantasks_open = IntGaugeVec::new(
-            prometheus::Opts::new("daimyo_humantasks_open", "Open human tasks."),
+        let approvals_open = IntGaugeVec::new(
+            prometheus::Opts::new("daimyo_approvals_open", "Open approvals."),
             &["org"],
         )
         .expect("metric names are valid");
-        let run_duration_seconds = HistogramVec::new(
+        let task_duration_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
-                "daimyo_run_duration_seconds",
-                "Terminal run duration in seconds.",
+                "daimyo_task_duration_seconds",
+                "Terminal task duration in seconds.",
             ),
             &["org", "project", "agent"],
         )
@@ -181,7 +181,7 @@ impl Metrics {
         )
         .expect("metric names are valid");
         for collector in [
-            runs_total.clone(),
+            tasks_total.clone(),
             admission_rejections_total.clone(),
             spend_usd_total.clone(),
             lease_adoptions_total.clone(),
@@ -192,40 +192,40 @@ impl Metrics {
                 .expect("metric names are unique");
         }
         for collector in [
-            active_runs.clone(),
+            active_tasks.clone(),
             active_sandboxes.clone(),
             active_sessions.clone(),
             trigger_consumer_pending.clone(),
-            humantasks_open.clone(),
+            approvals_open.clone(),
         ] {
             registry
                 .register(Box::new(collector))
                 .expect("metric names are unique");
         }
-        for collector in [run_duration_seconds.clone(), outbox_lag_seconds.clone()] {
+        for collector in [task_duration_seconds.clone(), outbox_lag_seconds.clone()] {
             registry
                 .register(Box::new(collector))
                 .expect("metric names are unique");
         }
         Self {
             registry,
-            runs_total,
+            tasks_total,
             admission_rejections_total,
             spend_usd_total,
             lease_adoptions_total,
             workflow_steps_total,
-            active_runs,
+            active_tasks,
             active_sandboxes,
             active_sessions,
             trigger_consumer_pending,
-            humantasks_open,
-            run_duration_seconds,
+            approvals_open,
+            task_duration_seconds,
             outbox_lag_seconds,
             last_values: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Records one terminal run: state, duration and spend.
+    /// Records one terminal task: state, duration and spend.
     pub fn observe_terminal(&self, observation: TerminalObservation<'_>) {
         let TerminalObservation {
             org,
@@ -236,10 +236,10 @@ impl Metrics {
             duration_secs,
             spend_usd,
         } = observation;
-        self.runs_total
+        self.tasks_total
             .with_label_values(&[org, project, agent, state, reason])
             .inc();
-        self.run_duration_seconds
+        self.task_duration_seconds
             .with_label_values(&[org, project, agent])
             .observe(duration_secs);
         if let Some(usd) = spend_usd {
@@ -277,9 +277,9 @@ impl Metrics {
             .inc();
     }
 
-    /// Sets the active-run gauge for `org`.
-    pub fn set_active_runs(&self, org: &str, count: i64) {
-        self.active_runs.with_label_values(&[org]).set(count);
+    /// Sets the active-task gauge for `org`.
+    pub fn set_active_tasks(&self, org: &str, count: i64) {
+        self.active_tasks.with_label_values(&[org]).set(count);
     }
 
     /// Sets the active-sandbox gauge for `org`.
@@ -299,9 +299,9 @@ impl Metrics {
             .set(count);
     }
 
-    /// Sets the open-human-task gauge for `org`.
-    pub fn set_humantasks_open(&self, org: &str, count: i64) {
-        self.humantasks_open.with_label_values(&[org]).set(count);
+    /// Sets the open-approval gauge for `org`.
+    pub fn set_approvals_open(&self, org: &str, count: i64) {
+        self.approvals_open.with_label_values(&[org]).set(count);
     }
 
     /// Observes the outbox lag for `org` in seconds.
@@ -377,24 +377,24 @@ mod tests {
         metrics.observe_rejection("org");
         metrics.observe_adoption("adopted");
         metrics.observe_workflow_step("agent", "done");
-        metrics.set_active_runs("o", 3);
+        metrics.set_active_tasks("o", 3);
         metrics.set_active_sandboxes("o", 1);
         metrics.set_trigger_pending("o", 2);
-        metrics.set_humantasks_open("o", 4);
+        metrics.set_approvals_open("o", 4);
         metrics.observe_outbox_lag("o", 0.5);
         let body = metrics.render();
         for name in [
-            "daimyo_runs_total",
-            "daimyo_run_duration_seconds",
+            "daimyo_tasks_total",
+            "daimyo_task_duration_seconds",
             "daimyo_admission_rejections_total",
-            "daimyo_active_runs",
+            "daimyo_active_tasks",
             "daimyo_active_sandboxes",
             "daimyo_spend_usd_total",
             "daimyo_lease_adoptions_total",
             "daimyo_outbox_lag_seconds",
             "daimyo_trigger_consumer_pending",
             "daimyo_workflow_steps_total",
-            "daimyo_humantasks_open",
+            "daimyo_approvals_open",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
         }

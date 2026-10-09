@@ -50,7 +50,7 @@ fn workspace() -> SessionWorkspace {
 fn seed(root: &Path) {
     let nested = root.join("notes").join("drafts");
     std::fs::create_dir_all(&nested).unwrap();
-    let script = root.join("run.sh");
+    let script = root.join("task.sh");
     std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink("notes/drafts", root.join("latest")).unwrap();
@@ -98,7 +98,7 @@ async fn snapshot_then_restore_round_trips_modes_symlink_and_a_large_file() {
         .await
         .unwrap();
 
-    let script = restored.path().join("run.sh");
+    let script = restored.path().join("task.sh");
     assert_eq!(std::fs::metadata(&script).unwrap().mode() & 0o777, 0o755);
     let link = std::fs::read_link(restored.path().join("latest")).unwrap();
     assert_eq!(link, Path::new("notes/drafts"));

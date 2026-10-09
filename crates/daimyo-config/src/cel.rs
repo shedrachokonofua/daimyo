@@ -176,7 +176,7 @@ spec:
         maxConcurrency: 5
         steps:
           - id: review
-            humanTask:
+            approval:
               title: '"Siege finding: " + item.title'
               assignees: ["group:seven30-developer"]
               form: { $ref: "configmap://siege-schemas/triage.form.json" }

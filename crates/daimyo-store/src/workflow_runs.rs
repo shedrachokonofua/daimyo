@@ -216,7 +216,7 @@ pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRun
 
 /// Marks a run as needing advance (W3).
 ///
-/// Step completion sources — run terminal transitions, human task
+/// Step completion sources — run terminal transitions, approval
 /// resolution, timer firing, event-wait matches — set this in the same
 /// transaction that records the completion.
 pub async fn flag_for_advance(conn: &mut PgConnection, id: &str) -> Result<()> {

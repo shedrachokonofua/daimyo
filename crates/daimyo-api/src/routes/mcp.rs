@@ -1,10 +1,10 @@
 //! MCP over Streamable HTTP at `/mcp`, bearer-authenticated like REST (F2).
 //!
 //! Tools are exactly the §14.3 list: `agents_list`, `agent_get`,
-//! `run_create`, `run_get`, `run_cancel`, `run_events_tail`,
+//! `task_create`, `task_get`, `task_cancel`, `task_events_tail`,
 //! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
-//! `session_close`, `workflow_start`, `workflow_run_get`, `humantasks_list`,
-//! `humantask_resolve`, `sandbox_create`, `sandbox_exec`,
+//! `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`,
+//! `approval_resolve`, `sandbox_create`, `sandbox_exec`,
 //! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 //!
 //! Authentication rides the HTTP layer: the axum route checks the bearer
@@ -12,7 +12,7 @@
 //! service clone per request carrying the [`Principal`]. Tools run against
 //! that clone, so no tool ever sees a token.
 //!
-//! The workflow and human-task tools call through the same traits the REST
+//! The workflow and approval tools call through the same traits the REST
 //! layer would use when the admission APIs are wired into [`ApiState`]. Until
 //! M4 lands the workflow routes, the state carries no workflow admission and
 //! those four tools answer `unavailable` with a problem-shaped payload.
@@ -26,7 +26,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RunId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use futures::StreamExt;
@@ -44,10 +44,10 @@ use crate::state::ApiState;
 pub const TOOL_NAMES: &[&str] = &[
     "agents_list",
     "agent_get",
-    "run_create",
-    "run_get",
-    "run_cancel",
-    "run_events_tail",
+    "task_create",
+    "task_get",
+    "task_cancel",
+    "task_events_tail",
     "session_create",
     "session_send",
     "session_events_tail",
@@ -55,8 +55,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_close",
     "workflow_start",
     "workflow_run_get",
-    "humantasks_list",
-    "humantask_resolve",
+    "approvals_list",
+    "approval_resolve",
     "sandbox_create",
     "sandbox_exec",
     "sandbox_read_file",
@@ -64,9 +64,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "sandbox_delete",
 ];
 
-/// Longest `run_events_tail` long-polls when no new event arrives (§14.3).
+/// Longest `task_events_tail` long-polls when no new event arrives (§14.3).
 const MAX_WAIT_SECONDS: u64 = 30;
-/// Page size of one `run_events_tail` answer.
+/// Page size of one `task_events_tail` answer.
 const TAIL_LIMIT: i64 = 200;
 
 /// `POST /mcp` — the Streamable HTTP endpoint (F2).
@@ -162,7 +162,7 @@ async fn axum_response(
 /// Verifies the bearer token exactly like the REST middleware.
 ///
 /// The org comes from the `X-Daimyo-Org` header the client sets (MCP has no
-/// org in its path), falling back to the run-token `iss` like REST. Returns
+/// org in its path), falling back to the task-token `iss` like REST. Returns
 /// the authenticated principal, or `None` when the request is unauthenticated.
 async fn authenticate_header(state: &ApiState, headers: &HeaderMap) -> Option<Principal> {
     let token = headers
@@ -180,7 +180,7 @@ async fn authenticate_header(state: &ApiState, headers: &HeaderMap) -> Option<Pr
         .get("x-daimyo-org")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| OrgName::new(value.trim()).ok())
-        .or_else(|| run_token_org(state, &token))?;
+        .or_else(|| task_token_org(state, &token))?;
     let issuers = state.issuers(&org).await.ok()?;
     state
         .authenticator()
@@ -189,8 +189,8 @@ async fn authenticate_header(state: &ApiState, headers: &HeaderMap) -> Option<Pr
         .ok()
 }
 
-/// The org a Daimyo run token was issued for, from its unverified `iss`.
-fn run_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+/// The org a Daimyo task token was issued for, from its unverified `iss`.
+fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
@@ -353,7 +353,9 @@ impl ServerHandler for DaimyoMcp {
                 .enable_tools()
                 .build(),
         )
-        .with_instructions("Daimyo agent control plane: start runs, tail events, manage sandboxes.")
+        .with_instructions(
+            "Daimyo agent control plane: start tasks, tail events, manage sandboxes.",
+        )
     }
 
     fn list_tools(
@@ -409,18 +411,18 @@ fn handler_for(name: &str) -> Handler {
         "agent_get" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(agent_get(ctx)) as _)
         }
-        "run_create" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_create(ctx)) as _)
+        "task_create" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_create(ctx)) as _)
         }
-        "run_get" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_get(ctx)) as _)
+        "task_get" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_get(ctx)) as _)
         }
-        "run_cancel" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_cancel(ctx)) as _)
+        "task_cancel" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(task_cancel(ctx)) as _)
         }
-        "run_events_tail" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(run_events_tail(ctx)) as _)
-        }
+        "task_events_tail" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(task_events_tail(ctx)) as _
+        }),
         "session_create" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(session_create(ctx)) as _)
         }
@@ -442,11 +444,11 @@ fn handler_for(name: &str) -> Handler {
         "workflow_run_get" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(workflow_run_get(ctx)) as _
         }),
-        "humantasks_list" => {
-            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(humantasks_list(ctx)) as _)
+        "approvals_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(approvals_list(ctx)) as _)
         }
-        "humantask_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
-            Box::pin(humantask_resolve(ctx)) as _
+        "approval_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(approval_resolve(ctx)) as _
         }),
         "sandbox_create" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_create(ctx)) as _)
@@ -501,8 +503,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "required": ["org", "project", "agent"],
             }),
         ),
-        "run_create" => (
-            "Creates a run of an operation; a repeated idempotency key returns the existing run.",
+        "task_create" => (
+            "Creates a task of an operation; a repeated idempotency key returns the existing task.",
             json!({
                 "type": "object",
                 "properties": {
@@ -517,32 +519,32 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "required": ["org", "project", "agent", "operation", "input"],
             }),
         ),
-        "run_get" => (
-            "Reads one run.",
+        "task_get" => (
+            "Reads one task.",
             json!({
                 "type": "object",
-                "properties": { "runId": { "type": "string" } },
-                "required": ["runId"],
+                "properties": { "taskId": { "type": "string" } },
+                "required": ["taskId"],
             }),
         ),
-        "run_cancel" => (
-            "Cancels a running run.",
+        "task_cancel" => (
+            "Cancels a running task.",
             json!({
                 "type": "object",
-                "properties": { "runId": { "type": "string" } },
-                "required": ["runId"],
+                "properties": { "taskId": { "type": "string" } },
+                "required": ["taskId"],
             }),
         ),
-        "run_events_tail" => (
-            "Returns the run's events after a sequence, long-polling up to waitSeconds.",
+        "task_events_tail" => (
+            "Returns the task's events after a sequence, long-polling up to waitSeconds.",
             json!({
                 "type": "object",
                 "properties": {
-                    "runId": { "type": "string" },
+                    "taskId": { "type": "string" },
                     "after": { "type": "number" },
                     "waitSeconds": { "type": "number" },
                 },
-                "required": ["runId"],
+                "required": ["taskId"],
             }),
         ),
         "session_create" => (
@@ -632,8 +634,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "required": ["workflowRunId"],
             }),
         ),
-        "humantasks_list" => (
-            "Lists open human tasks visible to the caller.",
+        "approvals_list" => (
+            "Lists open approvals visible to the caller.",
             json!({
                 "type": "object",
                 "properties": {
@@ -643,8 +645,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 },
             }),
         ),
-        "humantask_resolve" => (
-            "Resolves an open human task with a decision and values.",
+        "approval_resolve" => (
+            "Resolves an open approval with a decision and values.",
             json!({
                 "type": "object",
                 "properties": {
@@ -844,8 +846,8 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
     }))
 }
 
-/// `run_create {org, project, agent, operation, input, endpoint?}`.
-async fn run_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// `task_create {org, project, agent, operation, input, endpoint?}`.
+async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
@@ -859,7 +861,7 @@ async fn run_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, P
     }
     let args: Args = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let request = daimyo_engine::CreateRun {
+    let request = daimyo_engine::CreateTask {
         org: args.org,
         project: args.project,
         agent: args.agent,
@@ -869,57 +871,57 @@ async fn run_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, P
         idempotency_key: args
             .idempotency_key
             .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
-        trigger: daimyo_types::run::TriggerInfo::new(
-            daimyo_types::run::TriggerKind::Mcp,
+        trigger: daimyo_types::task::TriggerInfo::new(
+            daimyo_types::task::TriggerKind::Mcp,
             principal.sub(),
         ),
         deadline: None,
         request_id: None,
     };
-    let view = state.admission().create_run(principal, &request).await?;
+    let view = state.admission().create_task(principal, &request).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
-/// `run_get {run_id}`.
-async fn run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// `task_get {task_id}`.
+async fn task_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
-        run_id: RunId,
+        task_id: TaskId,
     }
     let args: Args = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let view = state.admission().get(principal, &args.run_id).await?;
+    let view = state.admission().get(principal, &args.task_id).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
-/// `run_cancel {run_id}`.
-async fn run_cancel(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// `task_cancel {task_id}`.
+async fn task_cancel(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
-        run_id: RunId,
+        task_id: TaskId,
     }
     let args: Args = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let view = state
         .admission()
-        .cancel(principal, &args.run_id, None)
+        .cancel(principal, &args.task_id, None)
         .await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
-/// `run_events_tail {run_id, after?, wait_seconds≤30}`.
+/// `task_events_tail {task_id, after?, wait_seconds≤30}`.
 ///
-/// Returns the run's events after `after` (exclusive), oldest first. When no
+/// Returns the task's events after `after` (exclusive), oldest first. When no
 /// event is available and `wait_seconds > 0`, long-polls the store until one
 /// arrives or the wait expires. Authorization goes through the engine's read,
-/// so the tool sees exactly what `GET /v1/runs/{id}/events` would show.
-async fn run_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// so the tool sees exactly what `GET /v1/tasks/{id}/events` would show.
+async fn task_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
-        run_id: RunId,
+        task_id: TaskId,
         after: Option<i64>,
         wait_seconds: Option<u64>,
     }
@@ -932,13 +934,13 @@ async fn run_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
             .with_detail(format!("waitSeconds must be at most {MAX_WAIT_SECONDS}")));
     }
     let (state, principal) = ctx.service.parts();
-    state.admission().get(principal, &args.run_id).await?;
+    state.admission().get(principal, &args.task_id).await?;
     let wait = Duration::from_secs(args.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let mut tx = state.store().engine_tx().await.map_err(store_unavailable)?;
         let rows =
-            daimyo_store::run_events::list_after(&mut tx, &args.run_id, args.after, TAIL_LIMIT)
+            daimyo_store::task_events::list_after(&mut tx, &args.task_id, args.after, TAIL_LIMIT)
                 .await
                 .map_err(store_unavailable)?;
         drop(tx);
@@ -995,8 +997,8 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
 
 /// `session_send {sessionId, input, interrupt?, wait?, idempotencyKey?}`.
 ///
-/// `wait` blocks until the turn's run reaches a terminal state and returns
-/// that run alongside the turn (§14.3).
+/// `wait` blocks until the turn's task reaches a terminal state and returns
+/// that task alongside the turn (§14.3).
 async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1026,14 +1028,14 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     if args.wait.unwrap_or(false) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_WAIT_SECONDS);
         loop {
-            if turn.run.state.is_terminal() || tokio::time::Instant::now() >= deadline {
+            if turn.task.state.is_terminal() || tokio::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-            turn.run = state.admission().get(principal, &turn.run.id).await?;
+            turn.task = state.admission().get(principal, &turn.task.id).await?;
         }
     }
-    Ok(json!({ "session": turn.session, "run": turn.run, "turn": turn.turn }))
+    Ok(json!({ "session": turn.session, "task": turn.task, "turn": turn.turn }))
 }
 
 /// `session_events_tail {sessionId, after?, waitSeconds≤30}`.
@@ -1185,8 +1187,8 @@ async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                         workflow: args.workflow,
                         input: args.input,
                         idempotency_key: args.idempotency_key,
-                        trigger: daimyo_types::run::TriggerInfo::new(
-                            daimyo_types::run::TriggerKind::Mcp,
+                        trigger: daimyo_types::task::TriggerInfo::new(
+                            daimyo_types::task::TriggerKind::Mcp,
                             principal.sub(),
                         ),
                     },
@@ -1224,10 +1226,10 @@ async fn workflow_run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     }
 }
 
-/// `humantasks_list {assignee?, limit?, cursor?}`.
+/// `approvals_list {assignee?, limit?, cursor?}`.
 ///
-/// Lists through the human-task service when present, else `unavailable`.
-async fn humantasks_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// Lists through the approval service when present, else `unavailable`.
+async fn approvals_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
@@ -1237,12 +1239,12 @@ async fn humantasks_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
     }
     let args: Args = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    match state.human_tasks() {
-        Some(tasks) => {
-            let page = tasks
+    match state.approvals() {
+        Some(approvals) => {
+            let page = approvals
                 .list(
                     principal,
-                    daimyo_workflow::HumanTaskQuery {
+                    daimyo_workflow::ApprovalQuery {
                         org: None,
                         assignee: args.assignee,
                         limit: args.limit.unwrap_or(50),
@@ -1250,34 +1252,34 @@ async fn humantasks_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
                     },
                 )
                 .await?;
-            Ok(json!({"tasks": page.items, "nextCursor": page.next_cursor}))
+            Ok(json!({"approvals": page.items, "nextCursor": page.next_cursor}))
         }
         None => Err(unavailable_tool(
-            "humantasks_list",
+            "approvals_list",
             "the workflow admission APIs are not on this server yet (M4)",
         )),
     }
 }
 
-/// `humantask_resolve {task_id, decision, values?}`.
+/// `approval_resolve {approval_id, decision, values?}`.
 ///
-/// Resolves through the human-task service when present, else `unavailable`.
-async fn humantask_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+/// Resolves through the approval service when present, else `unavailable`.
+async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
-        task_id: String,
+        approval_id: String,
         decision: String,
         values: Option<Value>,
     }
     let args: Args = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    match state.human_tasks() {
-        Some(tasks) => {
-            let view = tasks
+    match state.approvals() {
+        Some(approvals) => {
+            let view = approvals
                 .resolve(
                     principal,
-                    &args.task_id,
+                    &args.approval_id,
                     daimyo_workflow::Resolution {
                         decision: args.decision,
                         values: args.values.unwrap_or(Value::Null),
@@ -1287,7 +1289,7 @@ async fn humantask_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<V
             Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
         }
         None => Err(unavailable_tool(
-            "humantask_resolve",
+            "approval_resolve",
             "the workflow admission APIs are not on this server yet (M4)",
         )),
     }

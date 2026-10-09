@@ -1,11 +1,11 @@
-//! Server-level workflow tests: webhooks, triggers, human tasks (§11, §12, §14.1).
+//! Server-level workflow tests: webhooks, triggers, approvals (§11, §12, §14.1).
 //!
 //! The fixture serves the same in-process OIDC issuer as `api.rs`, wires the
-//! workflow services with a scripted run launcher, and drives the trigger
+//! workflow services with a scripted task launcher, and drives the trigger
 //! consumer in-process: `POST` a signed CI webhook → the staging-attack
-//! workflow runs → two human tasks → resolve one `accept` and one `reject`
+//! workflow runs → two approvals → resolve one `accept` and one `reject`
 //! through the API → the workflow is `succeeded` with exactly one `file-issue`
-//! run.
+//! task.
 //!
 //! These need the dev stack: `DAIMYO_TEST_DATABASE_URL`,
 //! `DAIMYO_TEST_NATS_URL` and `DAIMYO_TEST_S3_URL`. Each test migrates its own
@@ -24,13 +24,13 @@ use daimyo_api::{ApiState, StoreAuthz, WorkflowSetup, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, ensure_streams};
-use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
-use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::ids::{OrgName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::RunState;
+use daimyo_types::task::TaskState;
 use http_body_util::BodyExt;
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
@@ -161,15 +161,15 @@ async fn jwks(
     }))
 }
 
-/// A scripted launcher: `start_run` is idempotent on the key and completes
-/// the run with the operation's scripted output immediately.
+/// A scripted launcher: `start_task` is idempotent on the key and completes
+/// the task with the operation's scripted output immediately.
 struct ScriptedLauncher {
     inner: Mutex<ScriptedInner>,
 }
 
 struct ScriptedInner {
     outputs: HashMap<String, Value>,
-    runs: HashMap<String, (RunState, Value)>,
+    tasks: HashMap<String, (TaskState, Value)>,
     by_key: HashMap<String, String>,
     starts: Vec<String>,
 }
@@ -182,7 +182,7 @@ impl ScriptedLauncher {
                     .iter()
                     .map(|(key, value)| ((*key).to_owned(), value.clone()))
                     .collect(),
-                runs: HashMap::new(),
+                tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 starts: Vec::new(),
             }),
@@ -195,38 +195,38 @@ impl ScriptedLauncher {
 }
 
 #[async_trait::async_trait]
-impl daimyo_workflow::RunLauncher for ScriptedLauncher {
-    async fn start_run(
+impl daimyo_workflow::TaskLauncher for ScriptedLauncher {
+    async fn start_task(
         &self,
         _principal: &Principal,
-        req: daimyo_workflow::CreateRunRequest,
-    ) -> Result<daimyo_workflow::RunRef, Problem> {
+        req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, Problem> {
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
-            return Ok(daimyo_workflow::RunRef {
-                id: existing.parse().expect("run id"),
+            return Ok(daimyo_workflow::TaskRef {
+                id: existing.parse().expect("task id"),
             });
         }
-        let id = RunId::generate();
+        let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
         let output = inner.outputs.get(&key).cloned().unwrap_or(Value::Null);
         inner
-            .runs
-            .insert(id.to_string(), (RunState::Succeeded, output));
+            .tasks
+            .insert(id.to_string(), (TaskState::Succeeded, output));
         inner
             .by_key
             .insert(req.idempotency_key.clone(), id.to_string());
         inner
             .starts
             .push(format!("{} {}", req.operation, req.idempotency_key));
-        Ok(daimyo_workflow::RunRef { id })
+        Ok(daimyo_workflow::TaskRef { id })
     }
 
-    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
-            .runs
-            .get(run.as_str())
+            .tasks
+            .get(task.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
         Ok((existing.0, Some(existing.1.clone())))
     }
@@ -269,7 +269,7 @@ impl Fixture {
         let issuer = TestIssuer::spawn().await;
         let org = unique_org();
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
-        let run_issuer = Arc::new(RunTokenIssuer::new(
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
         ));
@@ -296,7 +296,7 @@ impl Fixture {
         ]);
         let deps = Arc::new(daimyo_workflow::WorkflowDeps {
             store: store.share(),
-            runs: launcher.clone(),
+            tasks: launcher.clone(),
             replica_id: "test".to_owned(),
         });
 
@@ -305,7 +305,7 @@ impl Fixture {
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 daimyo_types::grants::SecretString::new("sk-dev-placeholder-not-used"),
             )),
-            run_issuer.clone(),
+            task_issuer.clone(),
             BrokerConfig::new(
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 Url::parse(BASE_URL).unwrap(),
@@ -317,7 +317,7 @@ impl Fixture {
             store: store.share(),
             backend: Arc::new(FakeBackend::new()),
             broker,
-            archive: Some(Arc::new(daimyo_archive::RunArchive::new(
+            archive: Some(Arc::new(daimyo_archive::TaskArchive::new(
                 daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
             ))),
             metrics: daimyo_engine::Metrics::new(),
@@ -400,7 +400,7 @@ impl Fixture {
     }
 
     /// Advances the workflow run to the state its inputs determine, without
-    /// waiting for terminality (human tasks may still be open).
+    /// waiting for terminality (approvals may still be open).
     async fn advance(&self, id: &str) {
         daimyo_workflow::advance_until_idle(&self.deps, id)
             .await
@@ -439,8 +439,8 @@ async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
                 "principal": { "claim": "preferred_username", "prefix": "user:" },
                 "groups": { "claim": "groups" },
             }],
-            "namespaces": { "config": format!("org-{org}"), "runs": format!("{org}-runs") },
-            "quotas": { "concurrentRuns": 10 },
+            "namespaces": { "config": format!("org-{org}"), "tasks": format!("{org}-tasks") },
+            "quotas": { "concurrentTasks": 10 },
             "storage": { "bucket": "daimyo-dev" },
             "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
             "webhooks": [{
@@ -468,12 +468,12 @@ async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
             r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
         ),
         (
-            "humantask-read",
-            r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+            "approval-read",
+            r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
         ),
         (
-            "humantask-resolve",
-            r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+            "approval-resolve",
+            r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
         ),
     ] {
         daimyo_store::policies::upsert(&mut tx, org.as_str(), name, None, text, 1)
@@ -508,7 +508,7 @@ async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
                  "map": {"items": "steps.attack.output.findings", "maxConcurrency": 5,
                          "steps": [
                              {"id": "review", "timeout": "72h",
-                              "humanTask": {"title": "\"Siege finding: \" + item.title",
+                              "approval": {"title": "\"Siege finding: \" + item.title",
                                             "assignees": ["group:seven30-developer"],
                                             "form": {"type": "object", "required": ["notes"],
                                                      "properties": {"notes": {"type": "string"}}},
@@ -640,23 +640,23 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
     // The trigger consumer picks the event up and starts the workflow run.
     let consumer = fixture.consumer();
     fixture.drain_triggers(&consumer, 1).await;
-    let runs = workflow_runs(&fixture.store, &fixture.org).await;
-    assert_eq!(runs.len(), 1, "the webhook starts one workflow run");
+    let wfruns = workflow_runs(&fixture.store, &fixture.org).await;
+    assert_eq!(wfruns.len(), 1, "the webhook starts one workflow run");
     assert_eq!(
-        runs[0].input,
+        wfruns[0].input,
         json!({"product": "marrow", "stagingUrl": "https://staging", "sha": "abc"}),
         "the trigger input is evaluated"
     );
-    let id = runs[0].id.clone();
+    let id = wfruns[0].id.clone();
 
-    // The attack runs, then two human tasks open.
+    // The attack task runs, then two approvals open.
     fixture.advance(&id).await;
     let token = fixture.token("shdrch", &["group:seven30-developer"]);
     let page = json_body(
         fixture
             .call(request(
                 "GET",
-                &format!("/v1/human-tasks?org={}&assignee=me&state=open", fixture.org),
+                &format!("/v1/approvals?org={}&assignee=me&state=open", fixture.org),
                 Some(&token),
                 None,
             ))
@@ -680,23 +680,23 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
     let resolve = |id: &str, decision: &str| {
         request(
             "POST",
-            &format!("/v1/human-tasks/{id}:resolve"),
+            &format!("/v1/approvals/{id}:resolve"),
             Some(&token),
             Some(json!({"decision": decision, "values": {"notes": "looked"}})),
         )
     };
-    let accepted_task = json_body(fixture.call(resolve(&first, "accept")).await).await;
+    let accepted_approval = json_body(fixture.call(resolve(&first, "accept")).await).await;
     assert_eq!(
-        accepted_task.get("state").and_then(Value::as_str),
+        accepted_approval.get("state").and_then(Value::as_str),
         Some("resolved")
     );
-    let rejected_task = json_body(fixture.call(resolve(&second, "reject")).await).await;
+    let rejected_approval = json_body(fixture.call(resolve(&second, "reject")).await).await;
     assert_eq!(
-        rejected_task.get("state").and_then(Value::as_str),
+        rejected_approval.get("state").and_then(Value::as_str),
         Some("resolved")
     );
 
-    // The workflow finishes `succeeded` with exactly one `file-issue` run.
+    // The workflow finishes `succeeded` with exactly one `file-issue` task.
     let state = fixture.settle(&id).await;
     assert_eq!(state, "succeeded", "the workflow succeeds");
     let filed = fixture
@@ -705,8 +705,8 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
         .into_iter()
         .filter(|key| key.starts_with("file-issue "))
         .count();
-    assert_eq!(filed, 1, "exactly one file-issue run");
-    let run = json_body(
+    assert_eq!(filed, 1, "exactly one file-issue task");
+    let run_doc = json_body(
         fixture
             .call(request(
                 "GET",
@@ -717,7 +717,10 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
             .await,
     )
     .await;
-    assert_eq!(run.get("state").and_then(Value::as_str), Some("succeeded"));
+    assert_eq!(
+        run_doc.get("state").and_then(Value::as_str),
+        Some("succeeded")
+    );
 }
 
 #[tokio::test]
@@ -755,7 +758,7 @@ async fn the_openapi_document_lists_the_workflow_paths() {
         "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
         "/v1/workflow-runs/{id}",
         "/v1/workflow-runs/{id}/events",
-        "/v1/human-tasks",
+        "/v1/approvals",
         "/v1/orgs/{org}/webhooks/{name}",
     ] {
         assert!(paths.contains_key(path), "the document lists {path}");

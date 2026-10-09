@@ -10,9 +10,9 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
-    AgentView, CreateRunRequest, DatasetDoc, EndpointView, HumanTaskDoc, JsonDoc,
-    ListHumanTasksQuery, ListRunsQuery, Page, ProblemDoc, ResolveTaskRequest, RevisionView,
-    RunView, StartWorkflowRunRequest, WebhookAccepted, WorkflowRunDoc,
+    AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc, EndpointView, JsonDoc,
+    ListApprovalsQuery, ListTasksQuery, Page, ProblemDoc, ResolveApprovalRequest, RevisionView,
+    StartWorkflowRunRequest, TaskView, WebhookAccepted, WorkflowRunDoc,
 };
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
@@ -25,14 +25,14 @@ use crate::state::ApiState;
     info(
         title = "Daimyo API",
         version = "0.1.0",
-        description = "Control plane for Daimyo agent runs."
+        description = "Control plane for Daimyo agent tasks."
     ),
     paths(
-        crate::routes::runs::create_run,
-        crate::routes::runs::list_runs,
-        crate::routes::runs::get_run,
-        crate::routes::runs::cancel_run,
-        crate::routes::runs::run_events,
+        crate::routes::tasks::create_task,
+        crate::routes::tasks::list_tasks,
+        crate::routes::tasks::get_task,
+        crate::routes::tasks::cancel_task,
+        crate::routes::tasks::task_events,
         crate::routes::sessions::create_session,
         crate::routes::sessions::list_sessions,
         crate::routes::sessions::get_session,
@@ -46,8 +46,8 @@ use crate::state::ApiState;
         crate::routes::workflows::get_workflow_run,
         crate::routes::workflows::cancel_workflow_run,
         crate::routes::workflows::workflow_run_events,
-        crate::routes::tasks::list_human_tasks,
-        crate::routes::tasks::resolve_human_task,
+        crate::routes::approvals::list_approvals,
+        crate::routes::approvals::resolve_approval,
         crate::routes::webhooks::receive_webhook,
         crate::routes::agents::list_agents,
         crate::routes::attestations::create_attestation,
@@ -66,15 +66,15 @@ use crate::state::ApiState;
         crate::routes::meta::readyz,
     ),
     components(schemas(
-        RunView,
-        Page<RunView>,
+        TaskView,
+        Page<TaskView>,
         WorkflowRunDoc,
         Page<WorkflowRunDoc>,
         StartWorkflowRunRequest,
-        HumanTaskDoc,
-        Page<HumanTaskDoc>,
-        ListHumanTasksQuery,
-        ResolveTaskRequest,
+        ApprovalDoc,
+        Page<ApprovalDoc>,
+        ListApprovalsQuery,
+        ResolveApprovalRequest,
         WebhookAccepted,
         AgentView,
         Page<AgentView>,
@@ -83,8 +83,8 @@ use crate::state::ApiState;
         AttestationDoc,
         Page<AttestationDoc>,
         CreateAttestationRequest,
-        CreateRunRequest,
-        ListRunsQuery, JsonDoc, ProblemDoc,
+        CreateTaskRequest,
+        ListTasksQuery, JsonDoc, ProblemDoc,
         DatasetDoc,
         SandboxDoc,
         CreateSandboxRequest,
@@ -98,10 +98,10 @@ use crate::state::ApiState;
     )),
     modifiers(&BearerSecurity),
     tags(
-        (name = "runs", description = "Start, read and cancel runs."),
+        (name = "tasks", description = "Start, read and cancel tasks."),
         (name = "sessions", description = "Create sessions and converse with them."),
         (name = "workflows", description = "Start, read and cancel workflow runs."),
-        (name = "human-tasks", description = "List and resolve human tasks."),
+        (name = "approvals", description = "List and resolve approvals."),
         (name = "webhooks", description = "Verified external event ingress."),
         (name = "agents", description = "Read agents, their revisions and endpoints."),
         (name = "attestations", description = "Post and list conformance attestations."),

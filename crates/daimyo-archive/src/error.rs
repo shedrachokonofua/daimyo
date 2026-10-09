@@ -1,4 +1,4 @@
-//! Failures from writing the run archive and exporting the audit log.
+//! Failures from writing the task archive and exporting the audit log.
 
 use std::io;
 

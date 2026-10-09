@@ -1,4 +1,4 @@
-//! The per-run archive: `run.json`, the event log, input, result and artifacts.
+//! The per-task archive: `task.json`, the event log, input, result and artifacts.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{ArchiveError, Result};
 use crate::record::{
-    ArchiveRef, ArtifactRef, RunKey, RunRecord, artifact_key, events_jsonl, run_prefix,
+    ArchiveRef, ArtifactRef, TaskKey, TaskRecord, artifact_key, events_jsonl, task_prefix,
 };
 use crate::store::ObjectStores;
 
@@ -34,12 +34,12 @@ pub const MAX_DATASET_BYTES: u64 = 1024 * 1024 * 1024;
 /// aborting drops the uncommitted parts.
 const ARTIFACT_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
-/// Writes a run's archive into its org bucket (§15.1).
-pub struct RunArchive {
+/// Writes a task's archive into its org bucket (§15.1).
+pub struct TaskArchive {
     stores: ObjectStores,
 }
 
-impl RunArchive {
+impl TaskArchive {
     /// Builds an archive over `stores`.
     pub fn new(stores: ObjectStores) -> Self {
         Self { stores }
@@ -50,20 +50,20 @@ impl RunArchive {
         &self.stores
     }
 
-    /// Writes the run's archive and returns where it landed.
+    /// Writes the task's archive and returns where it landed.
     ///
-    /// Layout: `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/` holding
-    /// `run.json`, `events.jsonl`, `input.json` and `result.json`.
+    /// Layout: `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/` holding
+    /// `task.json`, `events.jsonl`, `input.json` and `result.json`.
     pub async fn write(
         &self,
         bucket: &str,
-        record: &RunRecord,
+        record: &TaskRecord,
         events: &[CloudEvent],
     ) -> Result<ArchiveRef> {
         let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
-        let prefix = run_prefix(&record.key());
+        let prefix = task_prefix(&record.key());
 
-        put_json(&store, &format!("{prefix}/run.json"), record).await?;
+        put_json(&store, &format!("{prefix}/task.json"), record).await?;
         put_bytes(
             &store,
             &format!("{prefix}/events.jsonl"),
@@ -84,7 +84,7 @@ impl RunArchive {
         })
     }
 
-    /// Stores an artifact under the run's `artifacts/` prefix.
+    /// Stores an artifact under the task's `artifacts/` prefix.
     ///
     /// `name` must match `^[A-Za-z0-9._-]{1,128}$` and the body must stay within
     /// `max` (and within [`MAX_ARTIFACT_BYTES`] either way). A body that
@@ -93,14 +93,14 @@ impl RunArchive {
     pub async fn put_artifact(
         &self,
         bucket: &str,
-        run: &RunKey,
+        task: &TaskKey,
         name: &str,
         body: impl futures::Stream<Item = std::io::Result<Bytes>> + Send,
         max: u64,
     ) -> Result<ArtifactRef> {
         validate_name(name)?;
         let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
-        let key = artifact_key(run, name);
+        let key = artifact_key(task, name);
         let size = write_capped(&store, &key, body, max.min(MAX_ARTIFACT_BYTES)).await?;
         Ok(ArtifactRef {
             bucket: bucket.to_owned(),
@@ -113,12 +113,12 @@ impl RunArchive {
     pub async fn get_artifact(
         &self,
         bucket: &str,
-        run: &RunKey,
+        task: &TaskKey,
         name: &str,
     ) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
         validate_name(name)?;
         let store = self.stores.for_bucket(bucket)?;
-        let result = store.get(&Path::from(artifact_key(run, name))).await?;
+        let result = store.get(&Path::from(artifact_key(task, name))).await?;
         Ok(result.into_stream())
     }
 

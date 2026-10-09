@@ -1,4 +1,4 @@
-//! Integration tests for JetStream streams, the outbox publisher and the run
+//! Integration tests for JetStream streams, the outbox publisher and the task
 //! event stream.
 //!
 //! These need the dev stack: `task dev:up`, then
@@ -16,17 +16,17 @@ use tokio_util::sync::CancellationToken;
 
 use daimyo_events::{
     DUPLICATE_WINDOW, LIMITS_MAX_AGE, NatsConfig, NatsConn, NatsRouter, OutboxPublisher,
-    TRIGGERS_MAX_AGE, ensure_streams, publish_batch, run_event_stream,
+    TRIGGERS_MAX_AGE, ensure_streams, publish_batch, task_event_stream,
 };
 use daimyo_store::outbox::{self, OutboxRow};
-use daimyo_store::run_events;
-use daimyo_store::runs::{self, NewRun, RunPatch};
+use daimyo_store::task_events;
+use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::events::{
-    CloudEvent, RUN_EVENT_V1, RUN_STATE_V1, RunSubjectKind, run_subject, source,
+    CloudEvent, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind, source, task_subject,
 };
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::RunState;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::TaskState;
 
 fn base_url() -> String {
     std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
@@ -70,7 +70,7 @@ async fn migrated_store() -> Store {
 
 /// An org name unique to this test, so its streams never collide.
 fn unique_org() -> OrgName {
-    let suffix = RunId::generate().to_string().to_lowercase();
+    let suffix = TaskId::generate().to_string().to_lowercase();
     // Org names are 2-32 chars matching ^[a-z][a-z0-9-]{1,30}$. The ULID's
     // head encodes a timestamp, so slicing `[..8]` gave every test started
     // within the same ~256ms window the same org — and the same NATS stream,
@@ -93,9 +93,9 @@ async fn router() -> NatsRouter {
     NatsRouter::connect(&nats_config()).await.expect("nats")
 }
 
-fn new_run(org: &OrgName, state: RunState) -> NewRun {
-    NewRun {
-        id: RunId::generate(),
+fn new_task(org: &OrgName, state: TaskState) -> NewTask {
+    NewTask {
+        id: TaskId::generate(),
         org: org.clone(),
         project: ProjectName::new("marrow").unwrap(),
         agent: AgentName::new("marrow").unwrap(),
@@ -111,32 +111,32 @@ fn new_run(org: &OrgName, state: RunState) -> NewRun {
     }
 }
 
-fn state_event(org: &OrgName, run: &RunId, state: &str) -> CloudEvent {
+fn state_event(org: &OrgName, task: &TaskId, state: &str) -> CloudEvent {
     CloudEvent::new(
         source(org, &ProjectName::new("marrow").unwrap()),
-        format!("agents/marrow/runs/{run}"),
-        RUN_STATE_V1,
+        format!("agents/marrow/tasks/{task}"),
+        TASK_STATE_V1,
         0,
         json!({"state": state}),
     )
 }
 
-fn progress_event(org: &OrgName, run: &RunId, text: &str) -> CloudEvent {
+fn progress_event(org: &OrgName, task: &TaskId, text: &str) -> CloudEvent {
     CloudEvent::new(
         source(org, &ProjectName::new("marrow").unwrap()),
-        format!("agents/marrow/runs/{run}"),
-        RUN_EVENT_V1,
+        format!("agents/marrow/tasks/{task}"),
+        TASK_EVENT_V1,
         0,
         json!({"type": "text", "text": text}),
     )
 }
 
-fn subject(org: &OrgName, run: &RunId, kind: RunSubjectKind) -> String {
-    run_subject(
+fn subject(org: &OrgName, task: &TaskId, kind: TaskSubjectKind) -> String {
+    task_subject(
         org,
         &ProjectName::new("marrow").unwrap(),
         &AgentName::new("marrow").unwrap(),
-        run,
+        task,
         kind,
     )
 }
@@ -158,13 +158,13 @@ async fn ensure_streams_creates_the_spec_retention() {
         .await
         .expect("ensure is idempotent");
 
-    let runs = js.get_stream(format!("RUNS-{org}")).await.expect("runs");
-    let runs = runs.cached_info();
-    assert_eq!(runs.config.subjects, vec![format!("daimyo.{org}.runs.>")]);
-    assert_eq!(runs.config.max_age, LIMITS_MAX_AGE);
-    assert!(runs.config.duplicate_window >= DUPLICATE_WINDOW);
+    let tasks = js.get_stream(format!("TASKS-{org}")).await.expect("tasks");
+    let tasks = tasks.cached_info();
+    assert_eq!(tasks.config.subjects, vec![format!("daimyo.{org}.tasks.>")]);
+    assert_eq!(tasks.config.max_age, LIMITS_MAX_AGE);
+    assert!(tasks.config.duplicate_window >= DUPLICATE_WINDOW);
     assert_eq!(
-        runs.config.retention,
+        tasks.config.retention,
         async_nats::jetstream::stream::RetentionPolicy::Limits
     );
 
@@ -177,7 +177,7 @@ async fn ensure_streams_creates_the_spec_retention() {
         workflows.config.subjects,
         vec![
             format!("daimyo.{org}.workflows.>"),
-            format!("daimyo.{org}.humantasks.>"),
+            format!("daimyo.{org}.approvals.>"),
         ]
     );
     assert_eq!(workflows.config.max_age, LIMITS_MAX_AGE);
@@ -205,8 +205,8 @@ async fn outbox_row_is_published_once_across_a_crash() {
     let store = migrated_store().await;
     let nats = router().await;
 
-    let event = state_event(&org, &RunId::generate(), "running");
-    let subject = format!("daimyo.{org}.runs.marrow.marrow.test.state");
+    let event = state_event(&org, &TaskId::generate(), "running");
+    let subject = format!("daimyo.{org}.tasks.marrow.marrow.test.state");
     {
         let mut tx = store.engine_tx().await.expect("tx");
         outbox::insert(
@@ -235,7 +235,7 @@ async fn outbox_row_is_published_once_across_a_crash() {
     assert_eq!(republished, 1);
 
     let js = nats.for_org(&org);
-    let mut stream = js.get_stream(format!("RUNS-{org}")).await.expect("stream");
+    let mut stream = js.get_stream(format!("TASKS-{org}")).await.expect("stream");
     let info = stream.info().await.expect("info");
     assert_eq!(
         info.state.messages, 1,
@@ -304,7 +304,7 @@ async fn only_one_publisher_holds_the_outbox_lock() {
         .expect("lock");
     assert!(
         racing.is_none(),
-        "OutboxPublisher::run holds LockKey::Outbox"
+        "OutboxPublisher::task holds LockKey::Outbox"
     );
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(5), handle)
@@ -314,25 +314,25 @@ async fn only_one_publisher_holds_the_outbox_lock() {
 }
 
 #[tokio::test]
-async fn run_event_stream_replays_then_tails_without_a_gap() {
+async fn task_event_stream_replays_then_tails_without_a_gap() {
     let org = unique_org();
     let store = migrated_store().await;
     let nats = router().await;
 
-    let run = new_run(&org, RunState::Pending);
-    let run_id = run.id.clone();
+    let task = new_task(&org, TaskState::Pending);
+    let task_id = task.id.clone();
     {
         let mut tx = store.engine_tx().await.expect("tx");
-        runs::insert(&mut tx, &run).await.expect("insert");
-        runs::transition(
+        tasks::insert(&mut tx, &task).await.expect("insert");
+        tasks::transition(
             &mut tx,
-            &run_id,
-            RunState::Pending,
-            RunState::Running,
+            &task_id,
+            TaskState::Pending,
+            TaskState::Running,
             None,
-            RunPatch::default(),
-            state_event(&org, &run_id, "running"),
-            &subject(&org, &run_id, RunSubjectKind::State),
+            TaskPatch::default(),
+            state_event(&org, &task_id, "running"),
+            &subject(&org, &task_id, TaskSubjectKind::State),
         )
         .await
         .expect("to running");
@@ -341,26 +341,26 @@ async fn run_event_stream_replays_then_tails_without_a_gap() {
     append_progress(
         &store,
         &org,
-        &run_id,
-        &progress_event(&org, &run_id, "hello"),
+        &task_id,
+        &progress_event(&org, &task_id, "hello"),
     )
     .await;
 
-    let mut events = std::pin::pin!(run_event_stream(
+    let mut events = std::pin::pin!(task_event_stream(
         store.share(),
         nats.clone(),
         org.clone(),
-        run_id.clone(),
+        task_id.clone(),
         Some(1),
     ));
 
     let first = next_event(&mut events).await;
     assert_eq!(first.sequence, 2, "after = 1 yields from sequence 2");
-    assert_eq!(first.r#type, RUN_EVENT_V1);
+    assert_eq!(first.r#type, TASK_EVENT_V1);
 
     // A live event committed after the replay must arrive exactly once.
-    let live = progress_event(&org, &run_id, "more");
-    append_progress(&store, &org, &run_id, &live).await;
+    let live = progress_event(&org, &task_id, "more");
+    append_progress(&store, &org, &task_id, &live).await;
     publish_batch(&store, &nats).await.expect("publish live");
 
     let second = next_event(&mut events).await;
@@ -369,18 +369,18 @@ async fn run_event_stream_replays_then_tails_without_a_gap() {
 
     {
         let mut tx = store.engine_tx().await.expect("tx");
-        runs::transition(
+        tasks::transition(
             &mut tx,
-            &run_id,
-            RunState::Running,
-            RunState::Succeeded,
+            &task_id,
+            TaskState::Running,
+            TaskState::Succeeded,
             None,
-            RunPatch {
+            TaskPatch {
                 ended: true,
-                ..RunPatch::default()
+                ..TaskPatch::default()
             },
-            state_event(&org, &run_id, "succeeded"),
-            &subject(&org, &run_id, RunSubjectKind::State),
+            state_event(&org, &task_id, "succeeded"),
+            &subject(&org, &task_id, TaskSubjectKind::State),
         )
         .await
         .expect("to succeeded");
@@ -402,13 +402,13 @@ async fn run_event_stream_replays_then_tails_without_a_gap() {
 }
 
 /// Appends a progress event and publishes nothing; the caller publishes.
-async fn append_progress(store: &Store, org: &OrgName, run: &RunId, event: &CloudEvent) {
+async fn append_progress(store: &Store, org: &OrgName, task: &TaskId, event: &CloudEvent) {
     let mut tx = store.engine_tx().await.expect("tx");
-    run_events::append_progress(
+    task_events::append_progress(
         &mut tx,
-        run,
+        task,
         event.clone(),
-        &subject(org, run, RunSubjectKind::Event),
+        &subject(org, task, TaskSubjectKind::Event),
     )
     .await
     .expect("append");

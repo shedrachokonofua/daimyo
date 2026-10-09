@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE approvals\n        SET state = 'expired', resolved_at = now(), updated_at = now()\n        WHERE id = $1 AND state = 'open'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2fc5132829f247ba130e85d54066b56511f4fcf8d6b42257741db861b1604bba"
+}

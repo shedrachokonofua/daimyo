@@ -1,20 +1,20 @@
-//! The pure run state machine (§8.1).
+//! The pure task state machine (§8.1).
 //!
 //! [`next_state`] is the only place the legal edges live: every transition the
 //! engine persists goes through it, and the tests exhaust it with `proptest`.
 
-use daimyo_types::run::{FailureReason, RunState};
+use daimyo_types::task::{FailureReason, TaskState};
 
-/// What happened to a run, as the state machine sees it (§8.1).
+/// What happened to a task, as the state machine sees it (§8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunInput {
+pub enum TaskInput {
     /// Admission passed: authz, schema, idempotency, quota and budget all held.
     Admit,
-    /// Admission rejected the run for a quota or budget reason.
+    /// Admission rejected the task for a quota or budget reason.
     Reject(FailureReason),
     /// The grants were minted and the backend accepted the launch.
     Launched,
-    /// The backend failed to start the run.
+    /// The backend failed to start the task.
     StartFailed,
     /// The agent acknowledged the stream and the first event is flowing.
     Streamed,
@@ -29,7 +29,7 @@ pub enum RunInput {
     AgentFailed,
     /// A cancel was requested; `deadline` distinguishes the deadline timer.
     Cancel {
-        /// Whether the run's deadline, rather than a caller, triggered it.
+        /// Whether the task's deadline, rather than a caller, triggered it.
         deadline: bool,
     },
     /// The cancellation finished; `deadline` selects `timed_out` over `canceled`.
@@ -39,9 +39,9 @@ pub enum RunInput {
     },
     /// The backend instance is gone and no terminal event was recorded.
     PodGone,
-    /// A run exceeded an output cap (§8.5).
+    /// A task exceeded an output cap (§8.5).
     LimitExceeded,
-    /// The run spent past its budget.
+    /// The task spent past its budget.
     BudgetExceeded,
 }
 
@@ -49,10 +49,10 @@ pub enum RunInput {
 #[derive(Debug, thiserror::Error)]
 #[error("no transition from {from} on {input:?}")]
 pub struct Illegal {
-    /// The state the run was in.
-    pub from: RunState,
+    /// The state the task was in.
+    pub from: TaskState,
     /// The input that does not apply there.
-    pub input: RunInput,
+    pub input: TaskInput,
 }
 
 /// The next state and failure reason for one edge of the §8.1 diagram.
@@ -60,37 +60,37 @@ pub struct Illegal {
 /// `Err(Illegal)` for every pair the diagram does not draw. Terminal states
 /// absorb nothing: they have no outgoing edge at all.
 pub fn next_state(
-    from: RunState,
-    input: RunInput,
-) -> Result<(RunState, Option<FailureReason>), Illegal> {
-    use RunInput::{
+    from: TaskState,
+    input: TaskInput,
+) -> Result<(TaskState, Option<FailureReason>), Illegal> {
+    use TaskInput::{
         Admit, AgentFailed, Blocked, BudgetExceeded, Cancel, CancelDone, Launched, LimitExceeded,
         PodGone, Reject, Result, StartFailed, Streamed,
     };
     let edge = match (from, input) {
-        (RunState::Pending, Admit) => (RunState::Admitted, None),
-        (RunState::Pending, Reject(reason)) => (RunState::Rejected, Some(reason)),
-        (RunState::Admitted, Launched) => (RunState::Starting, None),
-        (RunState::Starting, StartFailed) => (RunState::Failed, Some(FailureReason::Start)),
-        (RunState::Starting, Streamed) => (RunState::Running, None),
-        (RunState::Running, Result { valid: true }) => (RunState::Succeeded, None),
-        (RunState::Running, Result { valid: false }) => {
-            (RunState::Failed, Some(FailureReason::Schema))
+        (TaskState::Pending, Admit) => (TaskState::Admitted, None),
+        (TaskState::Pending, Reject(reason)) => (TaskState::Rejected, Some(reason)),
+        (TaskState::Admitted, Launched) => (TaskState::Starting, None),
+        (TaskState::Starting, StartFailed) => (TaskState::Failed, Some(FailureReason::Start)),
+        (TaskState::Starting, Streamed) => (TaskState::Running, None),
+        (TaskState::Running, Result { valid: true }) => (TaskState::Succeeded, None),
+        (TaskState::Running, Result { valid: false }) => {
+            (TaskState::Failed, Some(FailureReason::Schema))
         }
-        (RunState::Running, Blocked) => (RunState::NeedsReview, None),
-        (RunState::Running, AgentFailed) => (RunState::Failed, Some(FailureReason::AgentError)),
-        (RunState::Running, LimitExceeded) => (RunState::Failed, Some(FailureReason::Limits)),
-        (RunState::Running, BudgetExceeded) => (RunState::Failed, Some(FailureReason::Budget)),
-        (RunState::Running, PodGone) => (RunState::Lost, Some(FailureReason::Lost)),
-        (RunState::Running, Cancel { deadline: false }) => (RunState::Canceling, None),
-        (RunState::Running, Cancel { deadline: true }) => {
-            (RunState::Canceling, Some(FailureReason::Timeout))
+        (TaskState::Running, Blocked) => (TaskState::NeedsReview, None),
+        (TaskState::Running, AgentFailed) => (TaskState::Failed, Some(FailureReason::AgentError)),
+        (TaskState::Running, LimitExceeded) => (TaskState::Failed, Some(FailureReason::Limits)),
+        (TaskState::Running, BudgetExceeded) => (TaskState::Failed, Some(FailureReason::Budget)),
+        (TaskState::Running, PodGone) => (TaskState::Lost, Some(FailureReason::Lost)),
+        (TaskState::Running, Cancel { deadline: false }) => (TaskState::Canceling, None),
+        (TaskState::Running, Cancel { deadline: true }) => {
+            (TaskState::Canceling, Some(FailureReason::Timeout))
         }
-        (RunState::Canceling, CancelDone { deadline: false }) => {
-            (RunState::Canceled, Some(FailureReason::Canceled))
+        (TaskState::Canceling, CancelDone { deadline: false }) => {
+            (TaskState::Canceled, Some(FailureReason::Canceled))
         }
-        (RunState::Canceling, CancelDone { deadline: true }) => {
-            (RunState::TimedOut, Some(FailureReason::Timeout))
+        (TaskState::Canceling, CancelDone { deadline: true }) => {
+            (TaskState::TimedOut, Some(FailureReason::Timeout))
         }
         _ => return Err(Illegal { from, input }),
     };
@@ -99,104 +99,109 @@ pub fn next_state(
 
 #[cfg(test)]
 mod tests {
-    use super::{RunInput, next_state};
-    use daimyo_types::run::{FailureReason, RunState};
+    use super::{TaskInput, next_state};
+    use daimyo_types::task::{FailureReason, TaskState};
 
     /// Every edge the §8.1 diagram draws, plus the failure reasons it implies.
-    fn legal_edges() -> Vec<(RunState, RunInput, RunState, Option<FailureReason>)> {
+    fn legal_edges() -> Vec<(TaskState, TaskInput, TaskState, Option<FailureReason>)> {
         let mut edges = vec![
-            (RunState::Pending, RunInput::Admit, RunState::Admitted, None),
             (
-                RunState::Admitted,
-                RunInput::Launched,
-                RunState::Starting,
+                TaskState::Pending,
+                TaskInput::Admit,
+                TaskState::Admitted,
                 None,
             ),
             (
-                RunState::Starting,
-                RunInput::StartFailed,
-                RunState::Failed,
+                TaskState::Admitted,
+                TaskInput::Launched,
+                TaskState::Starting,
+                None,
+            ),
+            (
+                TaskState::Starting,
+                TaskInput::StartFailed,
+                TaskState::Failed,
                 Some(FailureReason::Start),
             ),
             (
-                RunState::Starting,
-                RunInput::Streamed,
-                RunState::Running,
+                TaskState::Starting,
+                TaskInput::Streamed,
+                TaskState::Running,
                 None,
             ),
             (
-                RunState::Running,
-                RunInput::Result { valid: true },
-                RunState::Succeeded,
+                TaskState::Running,
+                TaskInput::Result { valid: true },
+                TaskState::Succeeded,
                 None,
             ),
             (
-                RunState::Running,
-                RunInput::Result { valid: false },
-                RunState::Failed,
+                TaskState::Running,
+                TaskInput::Result { valid: false },
+                TaskState::Failed,
                 Some(FailureReason::Schema),
             ),
             (
-                RunState::Running,
-                RunInput::Blocked,
-                RunState::NeedsReview,
+                TaskState::Running,
+                TaskInput::Blocked,
+                TaskState::NeedsReview,
                 None,
             ),
             (
-                RunState::Running,
-                RunInput::AgentFailed,
-                RunState::Failed,
+                TaskState::Running,
+                TaskInput::AgentFailed,
+                TaskState::Failed,
                 Some(FailureReason::AgentError),
             ),
             (
-                RunState::Running,
-                RunInput::LimitExceeded,
-                RunState::Failed,
+                TaskState::Running,
+                TaskInput::LimitExceeded,
+                TaskState::Failed,
                 Some(FailureReason::Limits),
             ),
             (
-                RunState::Running,
-                RunInput::BudgetExceeded,
-                RunState::Failed,
+                TaskState::Running,
+                TaskInput::BudgetExceeded,
+                TaskState::Failed,
                 Some(FailureReason::Budget),
             ),
             (
-                RunState::Running,
-                RunInput::PodGone,
-                RunState::Lost,
+                TaskState::Running,
+                TaskInput::PodGone,
+                TaskState::Lost,
                 Some(FailureReason::Lost),
             ),
             (
-                RunState::Running,
-                RunInput::Cancel { deadline: false },
-                RunState::Canceling,
+                TaskState::Running,
+                TaskInput::Cancel { deadline: false },
+                TaskState::Canceling,
                 None,
             ),
             (
-                RunState::Running,
-                RunInput::Cancel { deadline: true },
-                RunState::Canceling,
+                TaskState::Running,
+                TaskInput::Cancel { deadline: true },
+                TaskState::Canceling,
                 Some(FailureReason::Timeout),
             ),
             (
-                RunState::Canceling,
-                RunInput::CancelDone { deadline: false },
-                RunState::Canceled,
+                TaskState::Canceling,
+                TaskInput::CancelDone { deadline: false },
+                TaskState::Canceled,
                 Some(FailureReason::Canceled),
             ),
             (
-                RunState::Canceling,
-                RunInput::CancelDone { deadline: true },
-                RunState::TimedOut,
+                TaskState::Canceling,
+                TaskInput::CancelDone { deadline: true },
+                TaskState::TimedOut,
                 Some(FailureReason::Timeout),
             ),
         ];
         // Admission may reject for any failure reason (§8.2, §8.6).
         edges.extend(FailureReason::ALL.into_iter().map(|reason| {
             (
-                RunState::Pending,
-                RunInput::Reject(reason),
-                RunState::Rejected,
+                TaskState::Pending,
+                TaskInput::Reject(reason),
+                TaskState::Rejected,
                 Some(reason),
             )
         }));
@@ -205,13 +210,13 @@ mod tests {
 
     #[test]
     fn the_diagram_edges_are_exactly_the_legal_ones() {
-        fn rank(state: RunState) -> u8 {
-            RunState::ALL
+        fn rank(state: TaskState) -> u8 {
+            TaskState::ALL
                 .iter()
                 .position(|candidate| *candidate == state)
                 .expect("state is one of ALL") as u8
         }
-        fn input_rank(input: RunInput) -> u8 {
+        fn input_rank(input: TaskInput) -> u8 {
             all_inputs()
                 .iter()
                 .position(|candidate| *candidate == input)
@@ -221,7 +226,7 @@ mod tests {
         edges.sort_by_key(|(from, input, ..)| (rank(*from), input_rank(*input)));
 
         let mut seen = Vec::new();
-        for from in RunState::ALL {
+        for from in TaskState::ALL {
             for input in all_inputs() {
                 match next_state(from, input) {
                     Ok((to, reason)) => seen.push((from, input, to, reason)),
@@ -236,7 +241,7 @@ mod tests {
 
     #[test]
     fn terminal_states_absorb_every_input() {
-        for from in RunState::ALL
+        for from in TaskState::ALL
             .into_iter()
             .filter(|state| state.is_terminal())
         {
@@ -250,26 +255,26 @@ mod tests {
     }
 
     mod proptests {
-        use super::{RunInput, all_inputs, legal_edges, next_state};
-        use daimyo_types::run::{FailureReason, RunState};
+        use super::{TaskInput, all_inputs, legal_edges, next_state};
+        use daimyo_types::task::{FailureReason, TaskState};
         use proptest::prelude::*;
 
-        /// Any run input, including every rejection reason.
-        fn any_input() -> impl Strategy<Value = RunInput> {
+        /// Any task input, including every rejection reason.
+        fn any_input() -> impl Strategy<Value = TaskInput> {
             prop_oneof![
-                Just(RunInput::Admit),
-                Just(RunInput::Launched),
-                Just(RunInput::StartFailed),
-                Just(RunInput::Streamed),
-                any::<bool>().prop_map(|valid| RunInput::Result { valid }),
-                Just(RunInput::Blocked),
-                Just(RunInput::AgentFailed),
-                any::<bool>().prop_map(|deadline| RunInput::Cancel { deadline }),
-                any::<bool>().prop_map(|deadline| RunInput::CancelDone { deadline }),
-                Just(RunInput::PodGone),
-                Just(RunInput::LimitExceeded),
-                Just(RunInput::BudgetExceeded),
-                prop::sample::select(FailureReason::ALL.to_vec()).prop_map(RunInput::Reject),
+                Just(TaskInput::Admit),
+                Just(TaskInput::Launched),
+                Just(TaskInput::StartFailed),
+                Just(TaskInput::Streamed),
+                any::<bool>().prop_map(|valid| TaskInput::Result { valid }),
+                Just(TaskInput::Blocked),
+                Just(TaskInput::AgentFailed),
+                any::<bool>().prop_map(|deadline| TaskInput::Cancel { deadline }),
+                any::<bool>().prop_map(|deadline| TaskInput::CancelDone { deadline }),
+                Just(TaskInput::PodGone),
+                Just(TaskInput::LimitExceeded),
+                Just(TaskInput::BudgetExceeded),
+                prop::sample::select(FailureReason::ALL.to_vec()).prop_map(TaskInput::Reject),
             ]
         }
 
@@ -278,7 +283,7 @@ mod tests {
             #[test]
             fn random_walks_stay_on_the_diagram(inputs in prop::collection::vec(any_input(), 0..64)) {
                 let edges = legal_edges();
-                let mut state = RunState::Pending;
+                let mut state = TaskState::Pending;
                 for input in inputs {
                     if state.is_terminal() {
                         prop_assert!(next_state(state, input).is_err(), "{state} is terminal and must absorb");
@@ -306,7 +311,7 @@ mod tests {
             #[test]
             fn terminal_states_absorb(seed in any::<u64>()) {
                 let _ = seed;
-                for state in RunState::ALL.into_iter().filter(|state| state.is_terminal()) {
+                for state in TaskState::ALL.into_iter().filter(|state| state.is_terminal()) {
                     for input in all_inputs() {
                         prop_assert!(next_state(state, input).is_err());
                     }
@@ -317,17 +322,17 @@ mod tests {
             /// `running` self-loop that carries progress events.
             #[test]
             fn the_walk_never_moves_backwards(inputs in prop::collection::vec(any_input(), 1..64)) {
-                fn rank(state: RunState) -> u8 {
+                fn rank(state: TaskState) -> u8 {
                     match state {
-                        RunState::Pending => 0,
-                        RunState::Admitted => 1,
-                        RunState::Starting => 2,
-                        RunState::Running => 3,
-                        RunState::Canceling => 4,
+                        TaskState::Pending => 0,
+                        TaskState::Admitted => 1,
+                        TaskState::Starting => 2,
+                        TaskState::Running => 3,
+                        TaskState::Canceling => 4,
                         _ => 5,
                     }
                 }
-                let mut state = RunState::Pending;
+                let mut state = TaskState::Pending;
                 for input in inputs {
                     if let Ok((to, _)) = next_state(state, input) {
                         prop_assert!(
@@ -341,27 +346,27 @@ mod tests {
         }
     }
 
-    /// Every `RunInput` variant, with both boolean shapes where it has one.
-    fn all_inputs() -> Vec<RunInput> {
+    /// Every `TaskInput` variant, with both boolean shapes where it has one.
+    fn all_inputs() -> Vec<TaskInput> {
         let mut inputs = vec![
-            RunInput::Admit,
-            RunInput::Launched,
-            RunInput::StartFailed,
-            RunInput::Streamed,
-            RunInput::Result { valid: true },
-            RunInput::Result { valid: false },
-            RunInput::Blocked,
-            RunInput::AgentFailed,
-            RunInput::PodGone,
-            RunInput::LimitExceeded,
-            RunInput::BudgetExceeded,
-            RunInput::Cancel { deadline: false },
-            RunInput::Cancel { deadline: true },
-            RunInput::CancelDone { deadline: false },
-            RunInput::CancelDone { deadline: true },
+            TaskInput::Admit,
+            TaskInput::Launched,
+            TaskInput::StartFailed,
+            TaskInput::Streamed,
+            TaskInput::Result { valid: true },
+            TaskInput::Result { valid: false },
+            TaskInput::Blocked,
+            TaskInput::AgentFailed,
+            TaskInput::PodGone,
+            TaskInput::LimitExceeded,
+            TaskInput::BudgetExceeded,
+            TaskInput::Cancel { deadline: false },
+            TaskInput::Cancel { deadline: true },
+            TaskInput::CancelDone { deadline: false },
+            TaskInput::CancelDone { deadline: true },
         ];
         for reason in FailureReason::ALL {
-            inputs.push(RunInput::Reject(reason));
+            inputs.push(TaskInput::Reject(reason));
         }
         inputs
     }

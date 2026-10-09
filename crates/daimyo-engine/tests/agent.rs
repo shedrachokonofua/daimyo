@@ -2,7 +2,7 @@
 //!
 //! `daimyo-a2a`'s `EchoAgent` only ever completes, so the engine tests that
 //! need a `blocked` or a `failed` terminal event point a backend at this one.
-//! The mode comes from the run input's `mode` field; anything else echoes.
+//! The mode comes from the task input's `mode` field; anything else echoes.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use daimyo_a2a::{
 const KIND_MESSAGE: &str = "message";
 const KIND_STATUS_UPDATE: &str = "status-update";
 const KIND_TASK: &str = "task";
-use daimyo_types::contract::RunMessage;
+use daimyo_types::contract::TaskMessage;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use url::Url;
@@ -51,10 +51,10 @@ impl ScriptedAgent {
             .0
     }
 
-    /// Starts the agent, recording every [`RunMessage`] it receives.
+    /// Starts the agent, recording every [`TaskMessage`] it receives.
     pub async fn spawn_recording(
-        seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>,
-    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -73,7 +73,7 @@ impl ScriptedAgent {
     }
 }
 
-fn router_with(seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) -> Router {
+fn router_with(seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>) -> Router {
     let seen = seen;
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
@@ -84,7 +84,7 @@ fn router_with(seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) -> Route
 }
 
 async fn rpc_recorded(
-    seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -98,7 +98,7 @@ async fn rpc_recorded(
             .iter()
             .find_map(Part::data_value)
             .cloned()
-        && let Ok(message) = serde_json::from_value::<RunMessage>(Value::Object(data))
+        && let Ok(message) = serde_json::from_value::<TaskMessage>(Value::Object(data))
     {
         seen.lock().expect("lock").push(message);
     }
@@ -138,8 +138,8 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     else {
         return failure(request.id.clone(), -32602, "message needs one data part");
     };
-    let Ok(message) = serde_json::from_value::<RunMessage>(Value::Object(data)) else {
-        return failure(request.id.clone(), -32602, "run message did not decode");
+    let Ok(message) = serde_json::from_value::<TaskMessage>(Value::Object(data)) else {
+        return failure(request.id.clone(), -32602, "task message did not decode");
     };
     let mode = match message.input.get("mode").and_then(Value::as_str) {
         Some("blocked") => Mode::Blocked,

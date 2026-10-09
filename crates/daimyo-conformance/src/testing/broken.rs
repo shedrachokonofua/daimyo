@@ -24,7 +24,7 @@ use daimyo_a2a::{
     Message, MessageSendParams, Part, Role, StreamResult, Task, TaskIdParams, TaskQueryParams,
     TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
-use daimyo_types::contract::RunMessage;
+use daimyo_types::contract::TaskMessage;
 use futures::StreamExt;
 use futures::stream::{self, Stream};
 use serde::Serialize;
@@ -198,19 +198,19 @@ async fn message_stream(
         .find_map(Part::data_value)
         .cloned()
         .ok_or_else(|| JsonRpcError::new(CODE_INVALID_PARAMS, "message needs one data part"))?;
-    let run_message: RunMessage = serde_json::from_value(Value::Object(data))
+    let task_message: TaskMessage = serde_json::from_value(Value::Object(data))
         .map_err(|error| JsonRpcError::new(CODE_INVALID_PARAMS, error.to_string()))?;
-    if run_message.operation.as_str() != "say" {
+    if task_message.operation.as_str() != "say" {
         return Err(JsonRpcError::new(
             CODE_INVALID_PARAMS,
-            format!("unknown operation {}", run_message.operation),
+            format!("unknown operation {}", task_message.operation),
         ));
     }
 
     let n = app.ids.fetch_add(1, Ordering::Relaxed);
     let task_id = format!("broken-{n}");
     let context_id = format!("broken-ctx-{n}");
-    let sleep_ms = run_message
+    let sleep_ms = task_message
         .input
         .get("sleepMs")
         .and_then(Value::as_u64)
@@ -233,7 +233,7 @@ async fn message_stream(
         live: live.clone(),
     });
 
-    tokio::spawn(run_broken(Run {
+    tokio::spawn(run_broken(InFlight {
         app: Arc::clone(&app),
         task_id,
         context_id,
@@ -244,7 +244,7 @@ async fn message_stream(
     Ok(RpcReply::Stream(live_stream(subscription)))
 }
 
-struct Run {
+struct InFlight {
     app: Arc<App>,
     task_id: String,
     context_id: String,
@@ -253,32 +253,32 @@ struct Run {
     opening: StreamResult,
 }
 
-async fn run_broken(run: Run) {
+async fn run_broken(task: InFlight) {
     let emit = |result: StreamResult| {
-        let app = Arc::clone(&run.app);
-        let task_id = run.task_id.clone();
-        let live = run.live.clone();
+        let app = Arc::clone(&task.app);
+        let task_id = task.task_id.clone();
+        let live = task.live.clone();
         async move {
             record(&app, &task_id, result.clone()).await;
             live.send(result).ok();
         }
     };
-    emit(run.opening).await;
-    if run.sleep_ms > 0 {
+    emit(task.opening).await;
+    if task.sleep_ms > 0 {
         // Behave, but slowly: a valid event, then a long sleep during which
         // `tasks/cancel` is accepted and ignored.
         emit(status_event(
-            &run.task_id,
-            &run.context_id,
+            &task.task_id,
+            &task.context_id,
             TaskState::Working,
             Some(json!({"type": "text", "text": "slowly"})),
             false,
         ))
         .await;
-        tokio::time::sleep(Duration::from_millis(run.sleep_ms)).await;
+        tokio::time::sleep(Duration::from_millis(task.sleep_ms)).await;
         emit(status_event(
-            &run.task_id,
-            &run.context_id,
+            &task.task_id,
+            &task.context_id,
             TaskState::Completed,
             Some(json!({"result": {"ok": true}})),
             true,
@@ -288,16 +288,16 @@ async fn run_broken(run: Run) {
     }
     // Break: a status update outside the §13.4 vocabulary.
     emit(status_event(
-        &run.task_id,
-        &run.context_id,
+        &task.task_id,
+        &task.context_id,
         TaskState::Working,
         Some(json!({"type": "bogus_event", "x": 1})),
         false,
     ))
     .await;
     emit(status_event(
-        &run.task_id,
-        &run.context_id,
+        &task.task_id,
+        &task.context_id,
         TaskState::Completed,
         Some(json!({"result": {"ok": true}})),
         true,

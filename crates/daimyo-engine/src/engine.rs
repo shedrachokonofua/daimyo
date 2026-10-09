@@ -1,17 +1,17 @@
 //! The engine replica: claim and adoption loops (§8.3–8.5).
 //!
-//! [`Engine::run`] drives two loops until shutdown. The claim loop takes
-//! admitted runs whose deadline is still ahead. The adoption loop, gated by the
-//! `Adoption` advisory lock (D17), takes runs no replica is supervising: a
-//! lease that expired, or an admitted run whose deadline passed while every
-//! replica was down. Both hand the run to a supervisor, which owns the
+//! [`Engine::task`] drives two loops until shutdown. The claim loop takes
+//! admitted tasks whose deadline is still ahead. The adoption loop, gated by the
+//! `Adoption` advisory lock (D17), takes tasks no replica is supervising: a
+//! lease that expired, or an admitted task whose deadline passed while every
+//! replica was down. Both hand the task to a supervisor, which owns the
 //! deadline, the cancellation and the terminal transition.
 
 use std::sync::Arc;
 
 use chrono::Utc;
 use daimyo_store::LockKey;
-use daimyo_types::ids::RunId;
+use daimyo_types::ids::TaskId;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use crate::deps::EngineDeps;
 use crate::supervisor::{self, SuperviseOutcome};
 
-/// How many runs one claim round takes.
+/// How many tasks one claim round takes.
 const CLAIM_BATCH: i64 = 8;
 
 /// One engine replica.
@@ -36,7 +36,7 @@ impl Engine {
 
     /// Runs the claim and adoption loops until `shutdown` is cancelled.
     pub async fn run(self, shutdown: CancellationToken) {
-        let (adopted, mut adopted_runs) = mpsc::channel::<RunId>(CLAIM_BATCH as usize);
+        let (adopted, mut adopted_tasks) = mpsc::channel::<TaskId>(CLAIM_BATCH as usize);
         // The adoption loop lives in a `JoinSet` so that dropping this future —
         // on shutdown or on a hard kill of the replica — aborts it and releases
         // the advisory lock with it, instead of leaving the lock held.
@@ -51,14 +51,14 @@ impl Engine {
                     // The adoption loop reports through the same channel, so
                     // drain it on every claim round without waiting for it.
                     let mut batch = claimed;
-                    while let Ok(run) = adopted_runs.try_recv() {
-                        batch.push(run);
+                    while let Ok(task) = adopted_tasks.try_recv() {
+                        batch.push(task);
                     }
                     spawn(&mut supervisors, self.deps.clone(), shutdown.clone(), batch);
                 }
             }
         }
-        // Releasing the leases lets another replica adopt the runs at once
+        // Releasing the leases lets another replica adopt the tasks at once
         // instead of waiting out the lease TTL. Dropping `loops` aborts the
         // adoption loop, which drops its advisory-lock guard.
         supervisors.abort_all();
@@ -66,14 +66,14 @@ impl Engine {
         info!(replica = %self.deps.cfg.replica_id, "engine stopped");
     }
 
-    /// One round: wait out the poll interval, then claim admitted runs.
-    async fn claim_round(&self) -> Vec<RunId> {
+    /// One round: wait out the poll interval, then claim admitted tasks.
+    async fn claim_round(&self) -> Vec<TaskId> {
         tokio::time::sleep(self.deps.cfg.poll_interval).await;
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return Vec::new();
         };
         let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
-        let Ok(rows) = daimyo_store::runs::claim_admitted(
+        let Ok(rows) = daimyo_store::tasks::claim_admitted(
             &mut tx,
             &self.deps.cfg.replica_id,
             expires,
@@ -87,12 +87,12 @@ impl Engine {
             return Vec::new();
         }
         rows.into_iter()
-            .filter_map(|row| row.run_id().ok())
+            .filter_map(|row| row.task_id().ok())
             .collect()
     }
 }
 
-/// Takes the `Adoption` lock and keeps adopting unsupervised runs (D17, §8.5).
+/// Takes the `Adoption` lock and keeps adopting unsupervised tasks (D17, §8.5).
 ///
 /// The lock is taken once and held for the life of the loop, so a second
 /// replica neither scans nor opens a lock connection per round. If another
@@ -100,7 +100,7 @@ impl Engine {
 async fn adoption_loop(
     deps: Arc<EngineDeps>,
     shutdown: CancellationToken,
-    adopted: mpsc::Sender<RunId>,
+    adopted: mpsc::Sender<TaskId>,
 ) {
     let guard = loop {
         if shutdown.is_cancelled() {
@@ -118,7 +118,7 @@ async fn adoption_loop(
     };
     info!(replica = %deps.cfg.replica_id, "holding the adoption lock");
 
-    // The first scan runs immediately: a run whose lease already expired
+    // The first scan runs immediately: a task whose lease already expired
     // must not wait out a full interval before it is adopted.
     let mut first = true;
     loop {
@@ -139,7 +139,7 @@ async fn adoption_loop(
         };
         let replica = deps.cfg.replica_id.clone();
         let ttl = deps.cfg.lease_ttl;
-        match daimyo_store::runs::expired_unleased(&mut tx, &replica).await {
+        match daimyo_store::tasks::expired_unleased(&mut tx, &replica).await {
             Ok(candidates) => {
                 info!(
                     replica = %replica,
@@ -153,23 +153,24 @@ async fn adoption_loop(
                 let expires = Utc::now() + chrono_duration(ttl);
                 let mut claimed = Vec::new();
                 for row in &candidates {
-                    let Ok(run) = row.run_id() else { continue };
-                    match daimyo_store::runs::claim_expired(&mut tx, &run, &replica, expires).await
+                    let Ok(task) = row.task_id() else { continue };
+                    match daimyo_store::tasks::claim_expired(&mut tx, &task, &replica, expires)
+                        .await
                     {
                         Ok(true) => {
-                            info!(%run, state = ?row.state, lease_owner = ?row.lease_owner, "adopted run");
-                            claimed.push(run);
+                            info!(%task, state = ?row.state, lease_owner = ?row.lease_owner, "adopted task");
+                            claimed.push(task);
                         }
-                        Ok(false) => warn!(%run, "adoption claim did not apply"),
-                        Err(err) => warn!(%run, error = %err, "adoption claim failed"),
+                        Ok(false) => warn!(%task, "adoption claim did not apply"),
+                        Err(err) => warn!(%task, error = %err, "adoption claim failed"),
                     }
                 }
                 if tx.commit().await.is_err() {
                     warn!("adoption claim did not commit");
                     continue;
                 }
-                for run in claimed {
-                    if adopted.send(run).await.is_err() {
+                for task in claimed {
+                    if adopted.send(task).await.is_err() {
                         break;
                     }
                 }
@@ -180,19 +181,19 @@ async fn adoption_loop(
     let _ = guard.release().await;
 }
 
-/// Spawns a supervisor per claimed run.
+/// Spawns a supervisor per claimed task.
 fn spawn(
     supervisors: &mut JoinSet<()>,
     deps: Arc<EngineDeps>,
     shutdown: CancellationToken,
-    runs: Vec<RunId>,
+    tasks: Vec<TaskId>,
 ) {
-    for run in runs {
+    for task in tasks {
         let deps = deps.clone();
         let token = shutdown.clone();
         supervisors.spawn(async move {
-            let outcome = supervisor::supervise(deps, run.clone(), token).await;
-            info!(%run, terminal = ?outcome.terminal_state(), "supervision ended");
+            let outcome = supervisor::supervise(deps, task.clone(), token).await;
+            info!(%task, terminal = ?outcome.terminal_state(), "supervision ended");
         });
     }
 }

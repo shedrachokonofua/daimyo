@@ -1,14 +1,14 @@
 //! Session admission and supervision (§11a, plan X1–X6).
 //!
 //! [`Sessions`] is the API the REST, A2A and MCP surfaces call: it creates a
-//! session, queues its turns as runs, and reads, closes and upgrades it.
+//! session, queues its turns as tasks, and reads, closes and upgrades it.
 //! [`SessionEngine`] supervises the hot sessions: one replica holds a lease
 //! per session (X3), drains its pending turns in order against the one pod
 //! the session launched (X2), and takes the session cold when it idles.
 //!
-//! A turn reuses run admission unchanged — Cedar `agent::invoke`, the input
-//! schema, idempotency, the concurrent-run quota and the budget — and is
-//! inserted `pending` with `session_id` set. The run engine never claims it:
+//! A turn reuses task admission unchanged — Cedar `agent::invoke`, the input
+//! schema, idempotency, the concurrent-task quota and the budget — and is
+//! inserted `pending` with `session_id` set. The task engine never claims it:
 //! `claim_admitted` only sees `admitted` rows, and a session turn stays
 //! `pending` until its session supervisor moves it.
 
@@ -24,16 +24,16 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
-use daimyo_store::{agents, idempotency, orgs, revisions, runs, sessions};
+use daimyo_store::{agents, idempotency, orgs, revisions, sessions, tasks};
 use daimyo_types::crd::{AgentSpec, OrgSpec};
 use daimyo_types::events::{CloudEvent, SESSION_V1, session_subject, source};
 use daimyo_types::ids::{
-    AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId, SessionId,
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
 use daimyo_types::session::SessionState;
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
@@ -45,14 +45,14 @@ use tracing::warn;
 use crate::admission;
 use crate::audit::{self, AuditRecord};
 use crate::deps::EngineDeps;
-use crate::view::{Page, RunView};
+use crate::view::{Page, TaskView};
 
 pub use supervise::SessionEngine;
 
 /// Scope of the idempotency keys a session create records.
 const SESSION_SCOPE: &str = "sessions";
-/// Scope of the idempotency keys a turn records, shared with runs (§8.2).
-const RUN_SCOPE: &str = "runs";
+/// Scope of the idempotency keys a turn records, shared with tasks (§8.2).
+const TASK_SCOPE: &str = "tasks";
 /// How soon a quota rejection tells the caller to try again (§11a.5).
 const QUOTA_RETRY_AFTER_SECS: u64 = 30;
 /// The longest a session grant stays valid before renewal (X5).
@@ -162,13 +162,13 @@ impl SessionView {
     }
 }
 
-/// The turn [`Sessions::send`] queued, with the run it created.
+/// The turn [`Sessions::send`] queued, with the task it created.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnView {
     /// The session after the turn was queued.
     pub session: SessionView,
-    /// The turn's run.
-    pub run: RunView,
+    /// The turn's task.
+    pub task: TaskView,
     /// The turn number, from the session's `next_turn`.
     pub turn: u32,
 }
@@ -563,7 +563,7 @@ impl Sessions {
 
 /// Replays a session's events across every turn, then tails them live (§14.1).
 ///
-/// Each turn keeps its own per-run sequence. The events yielded here carry a
+/// Each turn keeps its own per-task sequence. The events yielded here carry a
 /// session-wide sequence instead — turns in `created_at` order, events inside
 /// a turn in their own order — and that sequence is the SSE `id`. `after`
 /// resumes after it. The stream stays open while the session does: a session
@@ -587,8 +587,8 @@ pub fn session_event_stream(
 /// Pages the session's turns and renumbers their events, then tails the subject.
 ///
 /// The stream carries two event families in session order. Every queued turn
-/// contributes a synthetic `daimyo.run.state.v1` (`pending`, sequence 0 of
-/// its run) the moment its row exists, so a session whose turns never left
+/// contributes a synthetic `daimyo.task.state.v1` (`pending`, sequence 0 of
+/// its task) the moment its row exists, so a session whose turns never left
 /// the queue still opens at sequence 1. Stored turn events follow in turn
 /// order, renumbered to the session-wide sequence the SSE `id` carries.
 /// `daimyo.session.v1` rows (create, resume, close) are synthesized from the
@@ -634,27 +634,27 @@ async fn drive_events(
         ));
         let turns = session_turns(&mut db, &session).await?;
         for turn in &turns {
-            let run = turn.run_id().map_err(row_unreadable)?;
+            let task = turn.task_id().map_err(row_unreadable)?;
             entries.push((
                 format!(
                     "turn:{}:{}",
                     turn.created_at.timestamp_nanos_opt().unwrap_or(0),
-                    run
+                    task
                 ),
                 CloudEvent::new(
                     source(&org_name, &project),
                     subject.clone(),
-                    daimyo_types::events::RUN_STATE_V1,
+                    daimyo_types::events::TASK_STATE_V1,
                     0,
                     json!({
                         "state": turn.state.to_string(),
                         "reason": turn.failure_reason.map(|reason| reason.to_string()),
-                        "run": run.to_string(),
+                        "task": task.to_string(),
                         "turn": turn.session_id.clone(),
                     }),
                 ),
             ));
-            let stored = daimyo_store::run_events::list_after(&mut db, &run, None, 10_000)
+            let stored = daimyo_store::task_events::list_after(&mut db, &task, None, 10_000)
                 .await
                 .map_err(unavailable)?;
             for event in stored {
@@ -662,7 +662,7 @@ async fn drive_events(
                     format!(
                         "event:{}:{}:{}",
                         turn.created_at.timestamp_nanos_opt().unwrap_or(0),
-                        run,
+                        task,
                         event.sequence
                     ),
                     event.event,
@@ -733,13 +733,13 @@ async fn tail_once(
 async fn session_turns(
     conn: &mut PgConnection,
     session: &SessionId,
-) -> Result<Vec<runs::RunRow>, Problem> {
+) -> Result<Vec<tasks::TaskRow>, Problem> {
     sessions::turns(conn, session).await.map_err(unavailable)
 }
 
 /// Queues one turn inside the caller's transaction and returns it.
 ///
-/// A cold session is warmed first. The turn is a `pending` run pinned to the
+/// A cold session is warmed first. The turn is a `pending` task pinned to the
 /// session's revision, so admission's endpoint resolution never moves it.
 async fn queue_turn(
     deps: &EngineDeps,
@@ -756,13 +756,13 @@ async fn queue_turn(
     let operation = parse::<OperationName>("operation", &row.turn_operation)?;
     let session = row.session_id().map_err(row_unreadable)?;
 
-    if let Some(existing) = idempotency::get(conn, org.as_str(), RUN_SCOPE, key)
+    if let Some(existing) = idempotency::get(conn, org.as_str(), TASK_SCOPE, key)
         .await
         .map_err(unavailable)?
     {
-        let run = parse::<RunId>("run", &existing)?;
+        let task = parse::<TaskId>("task", &existing)?;
         let view =
-            RunView::from_row(&admission::load_row(conn, &run).await?).map_err(row_unreadable)?;
+            TaskView::from_row(&admission::load_row(conn, &task).await?).map_err(row_unreadable)?;
         let current = sessions::get(conn, &session)
             .await
             .map_err(unavailable)?
@@ -770,7 +770,7 @@ async fn queue_turn(
         return Ok(TurnView {
             session: SessionView::from_row(&current)?,
             turn: current.next_turn.saturating_sub(1).max(1) as u32,
-            run: view,
+            task: view,
         });
     }
 
@@ -799,17 +799,17 @@ async fn queue_turn(
     }
 
     let deadline = row.expires_at;
-    let run = RunId::generate();
-    runs::insert(
+    let task = TaskId::generate();
+    tasks::insert(
         conn,
-        &runs::NewRun {
-            id: run.clone(),
+        &tasks::NewTask {
+            id: task.clone(),
             org: org.clone(),
             project: project.clone(),
             agent: agent.clone(),
             operation: operation.clone(),
             revision,
-            state: RunState::Pending,
+            state: TaskState::Pending,
             input: input.clone(),
             trigger: serde_json::to_value(TriggerInfo::new(TriggerKind::Api, principal.sub()))
                 .expect("trigger serializes"),
@@ -821,7 +821,7 @@ async fn queue_turn(
     )
     .await
     .map_err(unavailable)?;
-    idempotency::insert(conn, org.as_str(), RUN_SCOPE, key, run.as_str())
+    idempotency::insert(conn, org.as_str(), TASK_SCOPE, key, task.as_str())
         .await
         .map_err(unavailable)?;
     let turn = sessions::bump_next_turn(conn, &session)
@@ -836,10 +836,10 @@ async fn queue_turn(
         .map_err(unavailable)?
         .ok_or_else(|| not_found(&session))?;
     let view =
-        RunView::from_row(&admission::load_row(conn, &run).await?).map_err(row_unreadable)?;
+        TaskView::from_row(&admission::load_row(conn, &task).await?).map_err(row_unreadable)?;
     Ok(TurnView {
         session: SessionView::from_row(&current)?,
-        run: view,
+        task: view,
         turn: u32::try_from(turn).unwrap_or(0),
     })
 }
@@ -900,7 +900,7 @@ async fn hot_limit(
 /// Asks the running turn to stop, so the interrupting message runs next.
 async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<(), Problem> {
     let row = sqlx::query!(
-        "SELECT id FROM runs WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running') \
+        "SELECT id FROM tasks WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running') \
          ORDER BY created_at LIMIT 1",
         session.as_str()
     )
@@ -908,8 +908,8 @@ async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<
     .await
     .map_err(unavailable)?;
     if let Some(row) = row {
-        let run = parse::<RunId>("run", &row.id)?;
-        runs::request_cancel(conn, &run)
+        let task = parse::<TaskId>("task", &row.id)?;
+        tasks::request_cancel(conn, &task)
             .await
             .map_err(unavailable)?;
     }

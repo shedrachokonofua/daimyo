@@ -1,4 +1,4 @@
-//! Acceptance tests for inbound authentication and run-token issuing.
+//! Acceptance tests for inbound authentication and task-token issuing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,9 +6,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer as _;
 use p256::elliptic_curve::Generate;
@@ -19,9 +19,9 @@ use url::Url;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::authenticator::{Authenticator, IssuerConfig, RunTokenVerifier};
+use crate::authenticator::{Authenticator, IssuerConfig, TaskTokenVerifier};
 use crate::error::AuthError;
-use crate::issuer::{RunClaims, RunTokenIssuer};
+use crate::issuer::{TaskClaims, TaskTokenIssuer};
 use crate::jwk::{Es256PublicJwk, Jwks};
 use crate::jwt;
 use crate::signer::{LocalSigner, Signer, TransitSigner};
@@ -96,7 +96,7 @@ fn authenticator(keys: Jwks) -> Authenticator {
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let verifier = RunTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
+    let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
     Authenticator::new(http, verifier)
 }
 
@@ -519,22 +519,22 @@ async fn unknown_kid_fetches_jwks_when_the_cache_is_cold() {
 }
 
 #[tokio::test]
-async fn issued_run_token_verifies_as_run_principal_with_deadline_grace() {
+async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
     let signer = Arc::new(LocalSigner::generate([org()]));
-    let issuer = RunTokenIssuer::new(
+    let issuer = TaskTokenIssuer::new(
         Url::parse("https://daimyo.example").unwrap(),
         signer.clone(),
     );
     let deadline = Utc::now() + TimeDelta::minutes(30);
     let exp = deadline + TimeDelta::minutes(5);
-    let run = RunId::generate();
+    let task = TaskId::generate();
     let act = Actor::new("user:shdrch", None);
     let token = issuer
-        .issue(RunClaims {
+        .issue(TaskClaims {
             org: org(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
-            run: run.clone(),
+            task: task.clone(),
             revision: RevisionId::new("r-1").unwrap(),
             operation: OperationName::new("say").unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
@@ -546,31 +546,34 @@ async fn issued_run_token_verifies_as_run_principal_with_deadline_grace() {
         .unwrap();
 
     let keys = Jwks::from_value(&signer.jwks(&org()).await.unwrap()).unwrap();
-    let verifier = RunTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
+    let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
     let principal = Authenticator::new(reqwest::Client::new(), verifier)
         .authenticate(&org(), &[], &token)
         .await
         .unwrap();
 
     match &principal {
-        Principal::Run {
+        Principal::Task {
             org: got_org,
             project,
             agent,
-            run: got_run,
+            task: got_task,
             revision,
             act: got_act,
         } => {
             assert_eq!(got_org, &org());
             assert_eq!(project.as_str(), "marrow");
             assert_eq!(agent.as_str(), "marrow");
-            assert_eq!(got_run, &run);
+            assert_eq!(got_task, &task);
             assert_eq!(revision.as_str(), "r-1");
             assert_eq!(got_act, &Some(act));
         }
-        other => panic!("expected a run principal, got {other:?}"),
+        other => panic!("expected a task principal, got {other:?}"),
     }
-    assert_eq!(principal.sub(), format!("run:seven30/marrow/marrow/{run}"));
+    assert_eq!(
+        principal.sub(),
+        format!("task:seven30/marrow/marrow/{task}")
+    );
 
     let claims = jwt::unverified_claims(&token).unwrap();
     assert_eq!(claims["exp"].as_i64().unwrap(), exp.timestamp());
@@ -652,7 +655,7 @@ async fn local_signer_loads_pem_files_by_org_name() {
     let pem = key
         .to_pkcs8_pem(p256::elliptic_curve::pkcs8::LineEnding::LF)
         .unwrap();
-    let dir = std::env::temp_dir().join(format!("daimyo-identity-{}", RunId::generate()));
+    let dir = std::env::temp_dir().join(format!("daimyo-identity-{}", TaskId::generate()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("seven30.pem"), pem.as_str()).unwrap();
 

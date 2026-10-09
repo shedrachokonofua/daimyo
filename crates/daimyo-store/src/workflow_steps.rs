@@ -87,10 +87,10 @@ pub struct WorkflowStepRow {
     pub output: Option<Value>,
     /// Why the step failed, when it did.
     pub error: Option<String>,
-    /// The agent run created by an `agent` step, if any.
-    pub run_id: Option<String>,
-    /// The human task created by a `humanTask` step, if any.
-    pub human_task_id: Option<String>,
+    /// The agent task created by an `agent` step, if any.
+    pub task_id: Option<String>,
+    /// The approval created by an `approval` step, if any.
+    pub approval_id: Option<String>,
     /// The timer created by a `timer` step, if any.
     pub timer_id: Option<String>,
     /// When the attempt started.
@@ -116,8 +116,8 @@ macro_rules! workflow_step_row {
             input: row.input,
             output: row.output,
             error: row.error,
-            run_id: row.run_id,
-            human_task_id: row.human_task_id,
+            task_id: row.task_id,
+            approval_id: row.approval_id,
             timer_id: row.timer_id,
             started_at: row.started_at,
             ended_at: row.ended_at,
@@ -141,10 +141,10 @@ pub struct NewWorkflowStep {
     pub step_type: String,
     /// The evaluated step input.
     pub input: Option<Value>,
-    /// The agent run created by an `agent` step, if any.
-    pub run_id: Option<String>,
-    /// The human task created by a `humanTask` step, if any.
-    pub human_task_id: Option<String>,
+    /// The agent task created by an `agent` step, if any.
+    pub task_id: Option<String>,
+    /// The approval created by an `approval` step, if any.
+    pub approval_id: Option<String>,
     /// The timer created by a `timer` step, if any.
     pub timer_id: Option<String>,
 }
@@ -158,7 +158,7 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         r#"
         INSERT INTO workflow_steps (
             workflow_run_id, org_id, step_path, step_id, step_type, state,
-            attempt, input, run_id, human_task_id, timer_id
+            attempt, input, task_id, approval_id, timer_id
         )
         VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10)
         "#,
@@ -169,8 +169,8 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         step.step_type,
         attempt,
         step.input,
-        step.run_id,
-        step.human_task_id,
+        step.task_id,
+        step.approval_id,
         step.timer_id
     )
     .execute(conn)
@@ -188,7 +188,7 @@ pub async fn get(
     let row = sqlx::query!(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
-               attempt, input, output, error, run_id, human_task_id, timer_id,
+               attempt, input, output, error, task_id, approval_id, timer_id,
                started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
@@ -202,7 +202,7 @@ pub async fn get(
     row.map(|row| workflow_step_row!(row)).transpose()
 }
 
-/// Lists every attempt of a run's steps, ordered by path and attempt.
+/// Lists every attempt of a workflow run's steps, ordered by path and attempt.
 pub async fn list_by_run(
     conn: &mut PgConnection,
     workflow_run_id: &str,
@@ -210,7 +210,7 @@ pub async fn list_by_run(
     let rows = sqlx::query!(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
-               attempt, input, output, error, run_id, human_task_id, timer_id,
+               attempt, input, output, error, task_id, approval_id, timer_id,
                started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE workflow_run_id = $1
@@ -282,52 +282,55 @@ pub async fn fail(
     Ok(result.rows_affected() > 0)
 }
 
-/// Records the agent run an `agent` step attempt created, for crash resume
-/// (§11.3): a reconciled step reattaches to this run instead of starting
+/// Records the agent task an `agent` step attempt created, for crash resume
+/// (§11.3): a reconciled step reattaches to this task instead of starting
 /// another.
-pub async fn set_run(
+pub async fn set_task(
     conn: &mut PgConnection,
     workflow_run_id: &str,
     step_path: &str,
     attempt: i32,
-    run_id: &str,
+    task_id: &str,
 ) -> Result<()> {
     sqlx::query!(
         r#"
         UPDATE workflow_steps
-        SET run_id = $4::text, updated_at = now()
+        SET task_id = $4::text, updated_at = now()
         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
         "#,
         workflow_run_id,
         step_path,
         attempt,
-        run_id
+        task_id
     )
     .execute(conn)
     .await?;
     Ok(())
 }
 
-/// Finds the running step attempt that created agent run `run_id`.
-pub async fn find_by_run(conn: &mut PgConnection, run_id: &str) -> Result<Option<WorkflowStepRow>> {
+/// Finds the running step attempt that created agent task `task_id`.
+pub async fn find_by_task(
+    conn: &mut PgConnection,
+    task_id: &str,
+) -> Result<Option<WorkflowStepRow>> {
     let row = sqlx::query!(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
-               attempt, input, output, error, run_id, human_task_id, timer_id,
+               attempt, input, output, error, task_id, approval_id, timer_id,
                started_at, ended_at, updated_at
         FROM workflow_steps
-        WHERE run_id = $1 AND state = 'running'
+        WHERE task_id = $1 AND state = 'running'
         ORDER BY attempt DESC
         LIMIT 1
         "#,
-        run_id
+        task_id
     )
     .fetch_optional(conn)
     .await?;
     row.map(|row| workflow_step_row!(row)).transpose()
 }
 
-/// Finds the running `workflow` step whose input records child run `child_id`.
+/// Finds the running `workflow` step whose input records child workflow run `child_id`.
 pub async fn find_child_workflow(
     conn: &mut PgConnection,
     child_id: &str,
@@ -335,7 +338,7 @@ pub async fn find_child_workflow(
     let row = sqlx::query!(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
-               attempt, input, output, error, run_id, human_task_id, timer_id,
+               attempt, input, output, error, task_id, approval_id, timer_id,
                started_at, ended_at, updated_at
         FROM workflow_steps
         WHERE step_type = 'workflow' AND state = 'running'
@@ -349,20 +352,20 @@ pub async fn find_child_workflow(
     row.map(|row| workflow_step_row!(row)).transpose()
 }
 
-/// Lists every running `agent` step attempt that already created its run.
+/// Lists every running `agent` step attempt that already created its task.
 ///
-/// The periodic reconciliation scans these rows: a step whose run already
+/// The periodic reconciliation scans these rows: a step whose task already
 /// reached a terminal state flags its workflow run for advance (§11.3).
 /// Cross-org by nature (a singleton loop drains every org), so callers pass
 /// an engine-pool connection.
-pub async fn list_running_with_runs(conn: &mut PgConnection) -> Result<Vec<WorkflowStepRow>> {
+pub async fn list_running_with_tasks(conn: &mut PgConnection) -> Result<Vec<WorkflowStepRow>> {
     let rows = sqlx::query!(
         r#"
         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
-               attempt, input, output, error, run_id, human_task_id, timer_id,
+               attempt, input, output, error, task_id, approval_id, timer_id,
                started_at, ended_at, updated_at
         FROM workflow_steps
-        WHERE step_type = 'agent' AND state = 'running' AND run_id IS NOT NULL
+        WHERE step_type = 'agent' AND state = 'running' AND task_id IS NOT NULL
         "#
     )
     .fetch_all(conn)

@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn a_key_outside_the_pattern_is_rejected() {
         for key in [
-            "runs/marrow/notes/01J/run.json",
+            "tasks/marrow/notes/01J/task.json",
             "sessions/../notes/01J/workspace-1.tar.zst",
             "sessions/marrow/notes/01J/workspace-01.tar.zst",
             "sessions/marrow/notes/01J/workspace-.tar.zst",

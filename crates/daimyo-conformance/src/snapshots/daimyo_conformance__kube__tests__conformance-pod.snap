@@ -8,14 +8,14 @@ metadata:
   labels:
     app: daimyo-conformance
   name: daimyo-conformance-01j9z8
-  namespace: seven30-runs
+  namespace: seven30-tasks
 spec:
   automountServiceAccountToken: false
   containers:
     - env:
         - name: DAIMYO_MODEL_BASE_URL
           value: "http://127.0.0.1:15001/v1"
-        - name: DAIMYO_RUN_ID
+        - name: DAIMYO_TASK_ID
           value: 01J9Z8GYB2M3N4P5Q6R7S8T9V0
       image: "registry.example/seven30/echo@sha256:0123456789abcdef"
       imagePullPolicy: IfNotPresent

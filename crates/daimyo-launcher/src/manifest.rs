@@ -1,4 +1,4 @@
-//! The Kubernetes objects one run is made of (§8.3).
+//! The Kubernetes objects one task is made of (§8.3).
 
 use std::collections::BTreeMap;
 
@@ -21,8 +21,8 @@ pub const LABEL_ORG: &str = "daimyo.shdr.ch/org";
 pub const LABEL_PROJECT: &str = "daimyo.shdr.ch/project";
 /// Label carrying the agent name.
 pub const LABEL_AGENT: &str = "daimyo.shdr.ch/agent";
-/// Label carrying the run id.
-pub const LABEL_RUN: &str = "daimyo.shdr.ch/run";
+/// Label carrying the task id.
+pub const LABEL_TASK: &str = "daimyo.shdr.ch/task";
 
 /// Name of the native sidecar container.
 pub const SIDECAR_CONTAINER: &str = "daimyo-sidecar";
@@ -55,51 +55,51 @@ const SPOOL_MOUNT: &str = "/sidecar-spool";
 /// Name of the restore init container, ahead of the native sidecar.
 const RESTORE_CONTAINER: &str = "restore-workspace";
 
-/// Grace added to the run deadline for `activeDeadlineSeconds` (§8.3).
+/// Grace added to the task deadline for `activeDeadlineSeconds` (§8.3).
 const DEADLINE_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(300);
 
 /// uid/gid the containers run as; outside the root range.
 const RUN_AS: i64 = 65534;
 
-/// The three objects a run creates, named `run-<id>`, `run-<id>-grants`,
-/// `run-<id>-config`.
-pub(crate) struct RunObjects {
+/// The three objects a task creates, named `task-<id>`, `task-<id>-grants`,
+/// `task-<id>-config`.
+pub(crate) struct TaskObjects {
     /// The grants Secret.
     pub secret: Secret,
     /// The config bundle ConfigMap.
     pub config_map: ConfigMap,
-    /// The run pod.
+    /// The task pod.
     pub pod: Pod,
 }
 
-/// Builds the Secret, ConfigMap, and Pod for one run (§8.3).
-pub(crate) fn run_objects(spec: &LaunchSpec, cfg: &KataConfig) -> RunObjects {
+/// Builds the Secret, ConfigMap, and Pod for one task (§8.3).
+pub(crate) fn task_objects(spec: &LaunchSpec, cfg: &KataConfig) -> TaskObjects {
     let labels = labels(spec);
     let meta = |suffix: &str| ObjectMeta {
-        name: Some(object_name(&spec.run.id, suffix)),
+        name: Some(object_name(&spec.task.id, suffix)),
         namespace: Some(spec.namespace.clone()),
         labels: Some(labels.clone()),
         ..ObjectMeta::default()
     };
-    RunObjects {
+    TaskObjects {
         secret: secret(&meta("-grants"), spec),
         config_map: config_map(&meta("-config"), spec),
         pod: pod(&meta(""), spec, cfg),
     }
 }
 
-/// `run-<id>[-grants|-config]`, lowercase: ULIDs render uppercase, but
+/// `task-<id>[-grants|-config]`, lowercase: ULIDs render uppercase, but
 /// object names must be lowercase RFC 1123.
-pub(crate) fn object_name(id: &daimyo_types::ids::RunId, suffix: &str) -> String {
-    format!("run-{id}{suffix}").to_lowercase()
+pub(crate) fn object_name(id: &daimyo_types::ids::TaskId, suffix: &str) -> String {
+    format!("task-{id}{suffix}").to_lowercase()
 }
 
 fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
     BTreeMap::from([
-        (LABEL_ORG.to_owned(), spec.run.org.to_string()),
-        (LABEL_PROJECT.to_owned(), spec.run.project.to_string()),
-        (LABEL_AGENT.to_owned(), spec.run.agent.to_string()),
-        (LABEL_RUN.to_owned(), spec.run.id.to_string()),
+        (LABEL_ORG.to_owned(), spec.task.org.to_string()),
+        (LABEL_PROJECT.to_owned(), spec.task.project.to_string()),
+        (LABEL_AGENT.to_owned(), spec.task.agent.to_string()),
+        (LABEL_TASK.to_owned(), spec.task.id.to_string()),
     ])
 }
 
@@ -415,7 +415,7 @@ fn grants_volume(spec: &LaunchSpec) -> Volume {
     Volume {
         name: GRANTS_VOLUME.to_owned(),
         secret: Some(SecretVolumeSource {
-            secret_name: Some(object_name(&spec.run.id, "-grants")),
+            secret_name: Some(object_name(&spec.task.id, "-grants")),
             items: Some(vec![KeyToPath {
                 key: GRANTS_KEY.to_owned(),
                 path: GRANTS_KEY.to_owned(),
@@ -431,7 +431,7 @@ fn config_volume(spec: &LaunchSpec) -> Volume {
     Volume {
         name: CONFIG_VOLUME.to_owned(),
         config_map: Some(ConfigMapVolumeSource {
-            name: object_name(&spec.run.id, "-config"),
+            name: object_name(&spec.task.id, "-config"),
             items: Some(vec![KeyToPath {
                 key: CONFIG_KEY.to_owned(),
                 path: CONFIG_KEY.to_owned(),

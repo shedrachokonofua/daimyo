@@ -1,12 +1,12 @@
-//! Outbox events for workflow runs, steps and human tasks (§12.1, §12.2).
+//! Outbox events for workflow runs, steps and approvals (§12.1, §12.2).
 //!
 //! Every state change inserts one CloudEvent into `outbox` in the same
 //! transaction. Subjects follow §12.2: workflow events live under
-//! `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` and human tasks
-//! under `daimyo.<org>.humantasks.>`.
+//! `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` and approvals
+//! under `daimyo.<org>.approvals.>`.
 
 use daimyo_store::outbox;
-use daimyo_types::events::{CloudEvent, HUMANTASK_V1, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1};
+use daimyo_types::events::{APPROVAL_V1, CloudEvent, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1};
 use daimyo_types::ids::{OrgName, ProjectName};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -14,7 +14,7 @@ use sqlx::PgConnection;
 use crate::error::into_problem;
 use daimyo_types::problem::Problem;
 
-/// Inserts one workflow or human-task event into the outbox.
+/// Inserts one workflow or approval event into the outbox.
 pub async fn emit(
     conn: &mut PgConnection,
     org: &OrgName,
@@ -53,9 +53,9 @@ pub fn step_subject(
     format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.step.{step_path}")
 }
 
-/// Subject of a human task event (§12.2).
-pub fn human_task_subject(org: &str, task: &str) -> String {
-    format!("daimyo.{org}.humantasks.{task}")
+/// Subject of an approval event (§12.2).
+pub fn approval_subject(org: &str, approval: &str) -> String {
+    format!("daimyo.{org}.approvals.{approval}")
 }
 
 /// Payload of a `daimyo.workflow.run.v1` event.
@@ -89,8 +89,8 @@ pub fn step_data(
     })
 }
 
-/// Payload of a `daimyo.humantask.v1` event.
-pub fn human_task_data(
+/// Payload of a `daimyo.approval.v1` event.
+pub fn approval_data(
     id: &str,
     workflow_run_id: &str,
     step_path: &str,
@@ -152,7 +152,7 @@ pub(crate) async fn emit_step(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn emit_human_task(
+pub(crate) async fn emit_approval(
     conn: &mut PgConnection,
     org: &OrgName,
     project: &ProjectName,
@@ -166,9 +166,9 @@ pub(crate) async fn emit_human_task(
         conn,
         org,
         project,
-        &human_task_subject(org.as_str(), id),
-        HUMANTASK_V1,
-        human_task_data(id, workflow_run_id, step_path, state, decision),
+        &approval_subject(org.as_str(), id),
+        APPROVAL_V1,
+        approval_data(id, workflow_run_id, step_path, state, decision),
     )
     .await
 }

@@ -1,7 +1,7 @@
 //! The HTTP API: REST routes, SSE event streams and OpenAPI (§14.1).
 //!
 //! [`router`] builds the axum application. Requests are authenticated by the
-//! bearer middleware, which resolves the org from the path or from the run row
+//! bearer middleware, which resolves the org from the path or from the task row
 //! and verifies the token against the org's issuers; every answer is either
 //! JSON or an RFC 9457 problem document (§16).
 #![warn(missing_docs)]
@@ -20,8 +20,8 @@ pub use daimyo_engine::session::{
     CreateSession, ListSessions, SendMessage, SessionView, Sessions, TurnView,
 };
 pub use dto::{
-    AgentView, CreateRunRequest, EndpointView, ListRunsQuery, Page, ProblemDoc, RevisionView,
-    RunView,
+    AgentView, CreateTaskRequest, EndpointView, ListTasksQuery, Page, ProblemDoc, RevisionView,
+    TaskView,
 };
 pub use routes::router;
 pub use state::{ApiState, BaselineAuthz, StoreAuthz, StorePolicies, WorkflowSetup};
@@ -55,7 +55,7 @@ pub fn request_id(headers: &axum::http::HeaderMap) -> String {
 /// Assigns a request id, logs the request as JSON and echoes the id back.
 ///
 /// The log line carries the request id, method, path, status and latency, and
-/// the org and run when the route resolved them; never a token or a header
+/// the org and task (or workflow run) when the route resolved them; never a token or a header
 /// value (§15.4).
 pub async fn request_context(request: Request, next: Next) -> Response {
     use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -63,7 +63,7 @@ pub async fn request_context(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     // The server span per request (§15.4): follows the inbound `traceparent`
-    // when the caller sent one, so agent calls chain onto the run's root span.
+    // when the caller sent one, so agent calls chain onto the task's root span.
     let span = tracing::info_span!(
         "http.request",
         request_id = %request_id,

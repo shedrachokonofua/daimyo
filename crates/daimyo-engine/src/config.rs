@@ -2,14 +2,14 @@
 
 use std::time::Duration;
 
-/// Output caps of one run (§8.5, §17).
+/// Output caps of one task (§8.5, §17).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     /// Largest serialized event the engine relays, in bytes.
     pub max_event_bytes: usize,
     /// Largest serialized result the engine accepts, in bytes.
     pub max_result_bytes: usize,
-    /// Most events one run may emit.
+    /// Most events one task may emit.
     pub max_events: u64,
 }
 
@@ -26,7 +26,7 @@ impl Default for Caps {
 /// How one engine replica behaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
-    /// Lease owner written into `runs.lease_owner`.
+    /// Lease owner written into `tasks.lease_owner`.
     pub replica_id: String,
     /// How long a lease stays valid without renewal (§8.5).
     pub lease_ttl: Duration,
@@ -34,19 +34,19 @@ pub struct EngineConfig {
     pub lease_renew: Duration,
     /// How long a cancellation waits for the agent's terminal event (§8.5).
     pub cancel_grace: Duration,
-    /// Deadline of a run that names none, and whose operation names none (§17).
+    /// Deadline of a task that names none, and whose operation names none (§17).
     pub deadline_default: Duration,
-    /// The longest deadline a run may have (§17).
+    /// The longest deadline a task may have (§17).
     pub deadline_max: Duration,
     /// Output caps (§8.5).
     pub caps: Caps,
-    /// How often the claim loop looks for admitted runs.
+    /// How often the claim loop looks for admitted tasks.
     pub poll_interval: Duration,
     /// How often the adoption loop looks for expired leases.
     pub adoption_interval: Duration,
-    /// Concurrent runs assumed when the org row carries no quota (§17).
-    pub quota_default_concurrent_runs: u32,
-    /// Image of the `daimyo-sidecar` injected into every run pod (§8.3).
+    /// Concurrent tasks assumed when the org row carries no quota (§17).
+    pub quota_default_concurrent_tasks: u32,
+    /// Image of the `daimyo-sidecar` injected into every task pod (§8.3).
     pub sidecar_image: String,
 }
 
@@ -62,7 +62,7 @@ impl Default for EngineConfig {
             caps: Caps::default(),
             poll_interval: Duration::from_millis(250),
             adoption_interval: Duration::from_secs(1),
-            quota_default_concurrent_runs: 10,
+            quota_default_concurrent_tasks: 10,
             sidecar_image: String::new(),
         }
     }

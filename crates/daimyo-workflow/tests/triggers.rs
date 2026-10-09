@@ -13,12 +13,12 @@ use daimyo_authz::Authorizer;
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, ensure_streams};
 use daimyo_store::{Store, agents, workflow_runs, workflows};
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::ids::{OrgName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use daimyo_workflow::{
-    CreateRunRequest, RunLauncher, RunRef, StartWorkflow, TriggerConsumer, WorkflowAdmission,
+    CreateTaskRequest, StartWorkflow, TaskLauncher, TaskRef, TriggerConsumer, WorkflowAdmission,
     WorkflowDeps,
 };
 use serde_json::{Value, json};
@@ -73,18 +73,18 @@ async fn router() -> NatsRouter {
     .expect("nats connects")
 }
 
-/// An in-memory launcher. `start_run` is idempotent on the key and completes
-/// the run with the scripted output immediately.
+/// An in-memory launcher. `start_task` is idempotent on the key and completes
+/// the task with the scripted output immediately.
 struct FakeLauncher {
     inner: Mutex<FakeInner>,
 }
 
 struct FakeInner {
     outputs: HashMap<String, Value>,
-    runs: HashMap<String, (RunState, Value)>,
+    tasks: HashMap<String, (TaskState, Value)>,
     by_key: HashMap<String, String>,
     starts: usize,
-    /// Operations whose runs stay `Running` until [`FakeLauncher::complete_all`].
+    /// Operations whose tasks stay `Running` until [`FakeLauncher::complete_all`].
     held: HashMap<String, bool>,
 }
 
@@ -96,7 +96,7 @@ impl FakeLauncher {
                     .iter()
                     .map(|(key, value)| ((*key).to_owned(), value.clone()))
                     .collect(),
-                runs: HashMap::new(),
+                tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 starts: 0,
                 held: HashMap::new(),
@@ -108,7 +108,7 @@ impl FakeLauncher {
         Arc::clone(self).inner.lock().expect("lock").starts
     }
 
-    /// Holds `agent/operation` runs in `Running` until [`FakeLauncher::complete_all`].
+    /// Holds `agent/operation` tasks in `Running` until [`FakeLauncher::complete_all`].
     fn hold(&self, key: &str) {
         self.inner
             .lock()
@@ -117,41 +117,41 @@ impl FakeLauncher {
             .insert(key.to_owned(), true);
     }
 
-    /// Completes every held run with its scripted output, as the run engine
+    /// Completes every held task with its scripted output, as the task engine
     /// would — without calling the workflow hook.
     fn complete_all(&self) {
         let mut inner = self.inner.lock().expect("lock");
-        for (state, _) in inner.runs.values_mut() {
-            *state = RunState::Succeeded;
+        for (state, _) in inner.tasks.values_mut() {
+            *state = TaskState::Succeeded;
         }
     }
 }
 
 #[async_trait]
-impl RunLauncher for FakeLauncher {
-    async fn start_run(
+impl TaskLauncher for FakeLauncher {
+    async fn start_task(
         &self,
         _principal: &Principal,
-        req: CreateRunRequest,
-    ) -> Result<RunRef, Problem> {
+        req: CreateTaskRequest,
+    ) -> Result<TaskRef, Problem> {
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
-            return Ok(RunRef {
-                id: existing.parse().expect("run id"),
+            return Ok(TaskRef {
+                id: existing.parse().expect("task id"),
             });
         }
-        let id = RunId::generate();
+        let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
         let output = inner.outputs.get(&key).cloned().unwrap_or(Value::Null);
         inner.starts += 1;
         let held = inner.held.get(&key).copied().unwrap_or(false);
-        inner.runs.insert(
+        inner.tasks.insert(
             id.to_string(),
             (
                 if held {
-                    RunState::Running
+                    TaskState::Running
                 } else {
-                    RunState::Succeeded
+                    TaskState::Succeeded
                 },
                 output,
             ),
@@ -159,20 +159,20 @@ impl RunLauncher for FakeLauncher {
         inner
             .by_key
             .insert(req.idempotency_key.clone(), id.to_string());
-        Ok(RunRef { id })
+        Ok(TaskRef { id })
     }
 
-    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
-            .runs
-            .get(run.as_str())
+            .tasks
+            .get(task.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
         Ok((existing.0, Some(existing.1.clone())))
     }
 }
 
-/// Permits every workflow and human-task action for the fixture org.
+/// Permits every workflow and approval action for the fixture org.
 struct BaselineAuthz;
 
 #[async_trait]
@@ -192,12 +192,12 @@ impl daimyo_workflow::AuthzSource for BaselineAuthz {
                 r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
             ),
             (
-                "org-task-read",
-                r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+                "org-approval-read",
+                r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
             ),
             (
-                "org-task-resolve",
-                r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+                "org-approval-resolve",
+                r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
             ),
             (
                 "org-invoke",
@@ -241,7 +241,7 @@ impl World {
         let launcher = FakeLauncher::new(scripts);
         let deps = Arc::new(WorkflowDeps {
             store: store.share(),
-            runs: launcher.clone(),
+            tasks: launcher.clone(),
             replica_id: "test".to_owned(),
         });
         let js = nats.for_org(&org);
@@ -349,7 +349,7 @@ impl World {
     }
 }
 
-/// The principal the trigger consumer starts runs as (mirrors the consumer).
+/// The principal the trigger consumer starts tasks and workflow runs as (mirrors the consumer).
 fn trigger_principal(org: &OrgName, subject: &str) -> Principal {
     Principal::Service {
         org: org.clone(),
@@ -358,7 +358,7 @@ fn trigger_principal(org: &OrgName, subject: &str) -> Principal {
 }
 
 #[tokio::test]
-async fn agent_trigger_with_a_cel_filter_starts_a_run() {
+async fn agent_trigger_with_a_cel_filter_starts_a_task() {
     let world = World::new(&[("siege/revise", json!({"ok": true}))]).await;
     let subject = format!("daimyo.{}.ext.gitlab", world.org);
     world
@@ -386,7 +386,7 @@ async fn agent_trigger_with_a_cel_filter_starts_a_run() {
     assert_eq!(
         world.launcher.starts(),
         1,
-        "the matching event starts a run"
+        "the matching event starts a task"
     );
 
     // A non-matching payload on the same subject starts nothing.
@@ -402,12 +402,12 @@ async fn agent_trigger_with_a_cel_filter_starts_a_run() {
     assert_eq!(
         world.launcher.starts(),
         1,
-        "a filtered-out event starts no run"
+        "a filtered-out event starts no task"
     );
 }
 
 #[tokio::test]
-async fn duplicate_trigger_delivery_creates_one_run() {
+async fn duplicate_trigger_delivery_creates_one_task() {
     let world = World::new(&[("siege/revise", json!({"ok": true}))]).await;
     let subject = format!("daimyo.{}.ext.gitlab", world.org);
     world
@@ -422,7 +422,7 @@ async fn duplicate_trigger_delivery_creates_one_run() {
         .await;
     let consumer = world.consumer();
     // The same CloudEvent id is published twice (raw, so JetStream keeps both
-    // messages): the redelivery must not start a second run (§20 recovery).
+    // messages): the redelivery must not start a second task (§20 recovery).
     let mut event = CloudEvent::new(
         format!("/orgs/{}/webhooks/gitlab", world.org),
         subject.clone(),
@@ -437,7 +437,7 @@ async fn duplicate_trigger_delivery_creates_one_run() {
     assert_eq!(
         world.launcher.starts(),
         1,
-        "the same event delivered twice starts one run"
+        "the same event delivered twice starts one task"
     );
 }
 
@@ -584,18 +584,18 @@ async fn crashed_hook_still_advances_through_reconciliation() {
         )
         .await
         .expect("start");
-    // The step starts its run and the run stays `Running` (the hook never
-    // fires because the engine is down); the run then finishes while the
+    // The step starts its task and the task stays `Running` (the hook never
+    // fires because the engine is down); the task then finishes while the
     // hook is still lost. Reconciliation flags the workflow run instead.
     world.launcher.hold("siege/attack");
     daimyo_workflow::advance_until_idle(&world.deps, &view.id)
         .await
         .expect("step starts");
     world.launcher.complete_all();
-    let flagged = daimyo_workflow::reconcile_terminal_runs(&world.deps)
+    let flagged = daimyo_workflow::reconcile_terminal_tasks(&world.deps)
         .await
         .expect("reconcile");
-    assert_eq!(flagged, 1, "the finished step's run is flagged");
+    assert_eq!(flagged, 1, "the finished step's task is flagged");
     world.settle(&view.id).await;
     let mut tx = world.store.engine_tx().await.expect("tx");
     let row = workflow_runs::get(&mut tx, &view.id)

@@ -399,7 +399,7 @@ mod tests {
             "daimyo-conformance-x",
             "registry.example/echo@sha256:abc",
             &BTreeMap::from([
-                ("DAIMYO_RUN_ID".to_owned(), "01J9Z8".to_owned()),
+                ("DAIMYO_TASK_ID".to_owned(), "01J9Z8".to_owned()),
                 (
                     "DAIMYO_MODEL_BASE_URL".to_owned(),
                     "http://host.docker.internal:15001/v1".to_owned(),
@@ -426,7 +426,7 @@ mod tests {
                 "-e",
                 "DAIMYO_MODEL_BASE_URL=http://host.docker.internal:15001/v1",
                 "-e",
-                "DAIMYO_RUN_ID=01J9Z8",
+                "DAIMYO_TASK_ID=01J9Z8",
                 "--mount",
                 "type=bind,source=/tmp/bundle.json,target=/run/config/bundle.json,readonly",
                 "registry.example/echo@sha256:abc",

@@ -3,16 +3,16 @@
 //! A session row is the durable half of a conversation: who owns it, which
 //! operation every turn invokes, whether it is `hot` (a pod exists),
 //! `cold` (only the saved workspace, checkpoint and transcript do) or
-//! `closed`, and where to find its workspace and checkpoint. Turn runs live
-//! on the `runs` table with `session_id` set; the queue is their
+//! `closed`, and where to find its workspace and checkpoint. Turn tasks live
+//! on the `tasks` table with `session_id` set; the queue is their
 //! `created_at` order, not a column here.
 //!
 //! The engine's session supervisor holds a lease on each hot row it drives
-//! (X3, same mechanics as runs, §8.5): [`claim_hot`] claims unleased or
+//! (X3, same mechanics as tasks, §8.5): [`claim_hot`] claims unleased or
 //! expired hot rows, [`renew_lease`] keeps the claim warm, and
 //! [`release_lease`] drops it on graceful shutdown. [`expired_idle`] lists
 //! the hot rows whose idle window passed before `now`; they go `cold`.
-//! [`next_pending_turn`] is the oldest `pending` run of a session — the turn
+//! [`next_pending_turn`] is the oldest `pending` task of a session — the turn
 //! the supervisor must admit next.
 
 use chrono::{DateTime, Utc};
@@ -23,8 +23,8 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, Revision
 use daimyo_types::session::SessionState;
 
 use crate::error::{Result, StoreError};
-use crate::runs::RunRow;
 use crate::store::{parse_enum, parse_id};
+use crate::tasks::TaskRow;
 
 /// The states a session supervisor claims: everything that is `hot`.
 pub const HOT: SessionState = SessionState::Hot;
@@ -476,43 +476,43 @@ pub async fn count_hot_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<
     Ok(count)
 }
 
-/// The next pending turn of a session: its oldest `pending` run, queued
+/// The next pending turn of a session: its oldest `pending` task, queued
 /// messages ordered by `created_at` (§11a.3, X1).
 ///
-/// `id` breaks `created_at` ties; the turn-run ids are time-ordered ULIDs.
+/// `id` breaks `created_at` ties; the turn-task ids are time-ordered ULIDs.
 pub async fn next_pending_turn(
     conn: &mut PgConnection,
     session: &SessionId,
-) -> Result<Option<RunRow>> {
+) -> Result<Option<TaskRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
                 ended_at, next_sequence, a2a_task_id \
-         FROM runs \
+         FROM tasks \
          WHERE session_id = $1 AND state = 'pending' \
          ORDER BY created_at, id LIMIT 1",
         session.as_str()
     )
     .fetch_optional(conn)
     .await?;
-    row.map(|row| crate::run_row!(row)).transpose()
+    row.map(|row| crate::task_row!(row)).transpose()
 }
 
 /// Every turn of a session, oldest first (§11a.3).
 ///
 /// The session event stream and the resume history both read a session's
 /// turns in the order they were queued.
-pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<RunRow>> {
+pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<TaskRow>> {
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
                 ended_at, next_sequence, a2a_task_id \
-         FROM runs WHERE session_id = $1 ORDER BY created_at, id",
+         FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
         session.as_str()
     )
     .fetch_all(conn)
     .await?;
-    rows.into_iter().map(|row| crate::run_row!(row)).collect()
+    rows.into_iter().map(|row| crate::task_row!(row)).collect()
 }

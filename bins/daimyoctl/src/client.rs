@@ -124,7 +124,7 @@ impl Client {
     /// `on_event` reports a terminal frame.
     ///
     /// A server restart (rolling update, a killed replica) severs the SSE
-    /// stream while the run carries on under another replica (§8.4), so a
+    /// stream while the task carries on under another replica (§8.4), so a
     /// stream that ends or fails before the terminal frame is resumed with
     /// `?after=<last id>`: no event is lost or printed twice. Connection
     /// failures and 5xx responses are retried; any other status fails at
@@ -264,12 +264,12 @@ impl Client {
     }
 }
 
-/// Whether a run event frame is the run's terminal state (§8.1).
-pub fn run_frame_is_terminal(event_type: &str, data: &Value) -> bool {
-    event_type == daimyo_types::events::RUN_STATE_V1
+/// Whether a task event frame is the task's terminal state (§8.1).
+pub fn task_frame_is_terminal(event_type: &str, data: &Value) -> bool {
+    event_type == daimyo_types::events::TASK_STATE_V1
         && frame_state(data)
-            .and_then(|state| state.parse::<daimyo_types::run::RunState>().ok())
-            .is_some_and(daimyo_types::run::RunState::is_terminal)
+            .and_then(|state| state.parse::<daimyo_types::task::TaskState>().ok())
+            .is_some_and(daimyo_types::task::TaskState::is_terminal)
 }
 
 /// Whether a workflow event frame is the workflow run's terminal state (§11.4).

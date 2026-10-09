@@ -1,13 +1,13 @@
-//! Trace context for a run's root span (§15.4).
+//! Trace context for a task's root span (§15.4).
 //!
-//! [`TraceContext`] carries the W3C `traceparent` of the run: it is read from
+//! [`TraceContext`] carries the W3C `traceparent` of the task: it is read from
 //! the `TRACEPARENT` environment at admission (or generated when absent),
-//! stored on the run's launch environment, and forwarded on the A2A request
+//! stored on the task's launch environment, and forwarded on the A2A request
 //! headers and in [`crate::deps::EngineDeps`]-driven spans.
 
 use daimyo_types::contract::env;
 
-/// The traceparent of one run's root span.
+/// The traceparent of one task's root span.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceContext {
     traceparent: String,

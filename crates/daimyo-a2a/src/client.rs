@@ -7,7 +7,7 @@
 
 use std::pin::Pin;
 
-use daimyo_types::contract::{AgentEvent, Blocked, RunMessage};
+use daimyo_types::contract::{AgentEvent, Blocked, TaskMessage};
 use futures::{Stream, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
@@ -106,10 +106,10 @@ impl A2aClient {
             .is_success())
     }
 
-    /// Opens `message/stream` for one run (§13.2).
+    /// Opens `message/stream` for one task (§13.2).
     ///
-    /// The message carries a single data part: the [`RunMessage`].
-    pub async fn message_stream(&self, msg: &RunMessage) -> Result<A2aStream, A2aError> {
+    /// The message carries a single data part: the [`TaskMessage`].
+    pub async fn message_stream(&self, msg: &TaskMessage) -> Result<A2aStream, A2aError> {
         let message = Message::user_data(self.request_id(), msg)?;
         self.stream(
             METHOD_MESSAGE_STREAM,
@@ -206,7 +206,7 @@ impl A2aClient {
         Ok(Box::pin(map_stream(Box::pin(sse::decode_responses(body)))))
     }
 
-    /// A POST to the agent endpoint carrying the run's `traceparent` (§15.4).
+    /// A POST to the agent endpoint carrying the task's `traceparent` (§15.4).
     fn post<P: Serialize>(&self, request: &JsonRpcRequest<P>) -> reqwest::RequestBuilder {
         let mut builder = self.http.post(self.base.clone()).json(request);
         if let Some(traceparent) = &self.traceparent {

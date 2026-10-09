@@ -27,7 +27,7 @@ pub async fn openid_configuration(
     json_response(state.discovery(&org).await)
 }
 
-/// `GET /orgs/{org}/jwks.json` — the keys run tokens are signed with (§7.2).
+/// `GET /orgs/{org}/jwks.json` — the keys task tokens are signed with (§7.2).
 #[utoipa::path(
     get,
     path = "/orgs/{org}/jwks.json",

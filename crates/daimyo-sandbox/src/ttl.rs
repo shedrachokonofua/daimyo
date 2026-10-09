@@ -6,19 +6,19 @@ use daimyo_types::principal::Principal;
 /// Clamps `requested` for a principal creating a sandbox of `class`.
 ///
 /// The class default fills in an absent request; the class maximum and — for a
-/// run owner — the time left until the run's deadline cap it. `None` means the
-/// run has no time left, so no sandbox can be created for it.
+/// task owner — the time left until the task's deadline cap it. `None` means the
+/// task has no time left, so no sandbox can be created for it.
 pub fn clamp_ttl(
     requested: Option<chrono::TimeDelta>,
     class: &daimyo_types::crd::SandboxClassSpec,
     principal: &Principal,
     now: DateTime<Utc>,
-    run_deadline: Option<DateTime<Utc>>,
+    task_deadline: Option<DateTime<Utc>>,
 ) -> Option<TimeDelta> {
     let wanted = requested.unwrap_or_else(|| class.default_ttl.to_time_delta());
     let mut ttl = wanted.min(class.max_ttl.to_time_delta());
-    if let Principal::Run { .. } = principal {
-        let deadline = run_deadline?;
+    if let Principal::Task { .. } = principal {
+        let deadline = task_deadline?;
         let remaining = deadline - now;
         if remaining <= TimeDelta::zero() {
             return None;
@@ -55,7 +55,7 @@ pub fn clamp_exec_timeout(
 mod tests {
     use super::*;
     use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
-    use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+    use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 
     fn class() -> SandboxClassSpec {
         SandboxClassSpec {
@@ -70,12 +70,12 @@ mod tests {
         }
     }
 
-    fn run_principal() -> Principal {
-        Principal::Run {
+    fn task_principal() -> Principal {
+        Principal::Task {
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("siege").unwrap(),
             agent: AgentName::new("siege").unwrap(),
-            run: RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            task: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             revision: RevisionId::new("r-1").unwrap(),
             act: None,
         }
@@ -109,12 +109,12 @@ mod tests {
     }
 
     #[test]
-    fn a_run_owner_is_capped_by_its_deadline() {
+    fn a_task_owner_is_capped_by_its_deadline() {
         let now = Utc::now();
         let ttl = clamp_ttl(
             Some(TimeDelta::hours(48)),
             &class(),
-            &run_principal(),
+            &task_principal(),
             now,
             Some(now + TimeDelta::minutes(30)),
         )
@@ -123,13 +123,13 @@ mod tests {
     }
 
     #[test]
-    fn a_run_owner_with_no_time_left_gets_nothing() {
+    fn a_task_owner_with_no_time_left_gets_nothing() {
         let now = Utc::now();
         assert!(
             clamp_ttl(
                 Some(TimeDelta::hours(1)),
                 &class(),
-                &run_principal(),
+                &task_principal(),
                 now,
                 Some(now - TimeDelta::seconds(1))
             )

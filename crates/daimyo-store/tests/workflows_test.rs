@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 
+use daimyo_store::approvals::NewApproval;
 use daimyo_store::create_test_database;
-use daimyo_store::human_tasks::NewHumanTask;
 use daimyo_store::workflow_runs::{NewWorkflowRun, WorkflowRunState};
 use daimyo_store::workflow_steps::{NewWorkflowStep, WorkflowStepState};
 use daimyo_store::{
-    Store, event_waits, human_tasks, policies, timers, workflow_runs, workflow_steps, workflows,
+    Store, approvals, event_waits, policies, timers, workflow_runs, workflow_steps, workflows,
 };
 
 /// The maintenance database URL; tests create their own database inside it.
@@ -113,16 +113,16 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
 
     workflow_runs::insert(&mut conn, &new_run("01J9Z8GYB2M3N4P5Q6R7S8T9V0"))
         .await
-        .expect("insert run");
-    let run = workflow_runs::get(&mut conn, "01J9Z8GYB2M3N4P5Q6R7S8T9V0")
+        .expect("insert workflow run");
+    let wfrun = workflow_runs::get(&mut conn, "01J9Z8GYB2M3N4P5Q6R7S8T9V0")
         .await
         .expect("get")
         .expect("row");
-    assert_eq!(run.state, WorkflowRunState::Pending);
-    assert!(run.needs_advance);
-    assert_eq!(run.generation, 3);
+    assert_eq!(wfrun.state, WorkflowRunState::Pending);
+    assert!(wfrun.needs_advance);
+    assert_eq!(wfrun.generation, 3);
 
-    // Claim the run for advance: the flag clears and the lease is taken.
+    // Claim the workflow run for advance: the flag clears and the lease is taken.
     let claimed = workflow_runs::claim_for_advance(
         &mut conn,
         "engine-a",
@@ -146,7 +146,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
     .expect("claim");
     assert!(again.is_empty());
 
-    // A step completion re-flags the run; the transition is conditional.
+    // A step completion re-flags the workflow run; the transition is conditional.
     workflow_runs::flag_for_advance(&mut conn, "01J9Z8GYB2M3N4P5Q6R7S8T9V0")
         .await
         .expect("flag");
@@ -177,7 +177,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         .expect("stale transition")
     );
 
-    // Steps: insert, complete, fail, and record the agent run for resume.
+    // Steps: insert, complete, fail, and record the agent task for resume.
     let step = NewWorkflowStep {
         workflow_run_id: "01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned(),
         org: "seven30".to_owned(),
@@ -185,14 +185,14 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         step_id: "attack".to_owned(),
         step_type: "agent".to_owned(),
         input: Some(json!({"sha": "abc"})),
-        run_id: None,
-        human_task_id: None,
+        task_id: None,
+        approval_id: None,
         timer_id: None,
     };
     workflow_steps::insert(&mut conn, &step, 1)
         .await
         .expect("insert step");
-    workflow_steps::set_run(
+    workflow_steps::set_task(
         &mut conn,
         "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
         "attack",
@@ -200,7 +200,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         "01J9Z8GYB2M3N4P5Q6R7S8T9W1",
     )
     .await
-    .expect("set run");
+    .expect("set task");
     assert!(
         workflow_steps::complete(
             &mut conn,
@@ -218,7 +218,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         .expect("row");
     assert_eq!(completed.state, WorkflowStepState::Succeeded);
     assert_eq!(
-        completed.run_id.as_deref(),
+        completed.task_id.as_deref(),
         Some("01J9Z8GYB2M3N4P5Q6R7S8T9W1")
     );
 
@@ -242,10 +242,10 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         .expect("list");
     assert_eq!(attempts.len(), 2);
 
-    // Human tasks: insert, list by assignee, claim, resolve.
-    human_tasks::insert(
+    // Approvals: insert, list by assignee, claim, resolve.
+    approvals::insert(
         &mut conn,
-        &NewHumanTask {
+        &NewApproval {
             id: "01J9Z8GYB2M3N4P5Q6R7S8T9V1".to_owned(),
             org: "seven30".to_owned(),
             project: "siege".to_owned(),
@@ -260,18 +260,18 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         },
     )
     .await
-    .expect("insert task");
-    let open = human_tasks::list_open_by_assignee(&mut conn, "group:seven30-developer")
+    .expect("insert approval");
+    let open = approvals::list_open_by_assignee(&mut conn, "group:seven30-developer")
         .await
         .expect("list");
     assert_eq!(open.len(), 1);
-    let claimed_task = human_tasks::claim_open(&mut conn, "01J9Z8GYB2M3N4P5Q6R7S8T9V1")
+    let claimed_approval = approvals::claim_open(&mut conn, "01J9Z8GYB2M3N4P5Q6R7S8T9V1")
         .await
         .expect("claim")
         .expect("row");
-    assert_eq!(claimed_task.title, "Siege finding: xss");
+    assert_eq!(claimed_approval.title, "Siege finding: xss");
     assert!(
-        human_tasks::resolve(
+        approvals::resolve(
             &mut conn,
             "01J9Z8GYB2M3N4P5Q6R7S8T9V1",
             "accept",
@@ -283,7 +283,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
     );
     // A second resolution is refused.
     assert!(
-        !human_tasks::resolve(
+        !approvals::resolve(
             &mut conn,
             "01J9Z8GYB2M3N4P5Q6R7S8T9V1",
             "reject",
@@ -411,10 +411,10 @@ async fn rls_denies_cross_org_access_to_workflow_tables() {
         },
     )
     .await
-    .expect("seed run");
-    human_tasks::insert(
+    .expect("seed workflow run");
+    approvals::insert(
         &mut owner,
-        &NewHumanTask {
+        &NewApproval {
             id: "01J9Z8GYB2M3N4P5Q6R7S8T9V1".to_owned(),
             org: "orga".to_owned(),
             project: "siege".to_owned(),
@@ -429,7 +429,7 @@ async fn rls_denies_cross_org_access_to_workflow_tables() {
         },
     )
     .await
-    .expect("seed task");
+    .expect("seed approval");
 
     // As the API role in another org, none of those rows are visible, and
     // inserts into another org are refused.
@@ -451,7 +451,7 @@ async fn rls_denies_cross_org_access_to_workflow_tables() {
             .is_none()
     );
     assert!(
-        human_tasks::get(&mut tx, "01J9Z8GYB2M3N4P5Q6R7S8T9V1")
+        approvals::get(&mut tx, "01J9Z8GYB2M3N4P5Q6R7S8T9V1")
             .await
             .expect("get")
             .is_none()

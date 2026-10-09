@@ -1,18 +1,18 @@
 //! The workflow engine: advance loop, timers and crash resume (§11.3, W3).
 //!
 //! [`WorkflowEngine::run`] claims workflow runs flagged `needs_advance` and
-//! re-evaluates each one inside a transaction. Agent steps start runs through
-//! [`crate::RunLauncher`]; completion arrives later via
-//! [`WorkflowEngine::on_run_terminal`]. Timers fire under [`LockKey::Timers`].
+//! re-evaluates each one inside a transaction. Agent steps start tasks through
+//! [`crate::TaskLauncher`]; completion arrives later via
+//! [`WorkflowEngine::on_task_terminal`]. Timers fire under [`LockKey::Timers`].
 //! A crash resumes from the last committed step: a step that already has a
-//! run, human task or timer is reconciled instead of started again.
+//! task, approval or timer is reconciled instead of started again.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use daimyo_store::approvals::{self, ApprovalState, NewApproval};
 use daimyo_store::event_waits::{self, EventWaitRow};
-use daimyo_store::human_tasks::{self, HumanTaskState, NewHumanTask};
 use daimyo_store::timers::{self, KIND_WORKFLOW_STEP};
 use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunRow, WorkflowRunState};
 use daimyo_store::workflow_steps::{self, NewWorkflowStep, WorkflowStepRow, WorkflowStepState};
@@ -23,16 +23,16 @@ use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::error::into_problem;
-use crate::events::{emit_human_task, emit_run, emit_step};
+use crate::events::{emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
-use crate::launcher::{self, CreateRunRequest, RunLauncher};
+use crate::launcher::{self, CreateTaskRequest, TaskLauncher};
 
 /// How many workflow runs one advance round claims.
 const ADVANCE_BATCH: i64 = 8;
@@ -47,8 +47,8 @@ const POLL: Duration = Duration::from_millis(200);
 pub struct WorkflowDeps {
     /// Engine pool: the loops span orgs and filter `org_id` themselves.
     pub store: Store,
-    /// Creates the agent runs `agent` steps wait on.
-    pub runs: Arc<dyn RunLauncher>,
+    /// Creates the agent tasks `agent` steps wait on.
+    pub tasks: Arc<dyn TaskLauncher>,
     /// Replica id recorded on advance leases.
     pub replica_id: String,
 }
@@ -67,7 +67,7 @@ impl WorkflowEngine {
     /// Runs the advance, timer and reconciliation loops until `shutdown`.
     ///
     /// The reconciliation loop periodically flags workflow runs whose agent
-    /// step already finished (a crash between the run's terminal commit and
+    /// step already finished (a crash between the task's terminal commit and
     /// the hook still advances the workflow), so `run` also owns that timer.
     pub async fn run(self, shutdown: CancellationToken) {
         let deps = self.deps.clone();
@@ -88,14 +88,14 @@ impl WorkflowEngine {
         info!(replica = %self.deps.replica_id, "workflow engine stopped");
     }
 
-    /// Flags the workflow run that owns `run_id` so the advance loop reconciles
+    /// Flags the workflow run that owns `task_id` so the advance loop reconciles
     /// the agent step (W3).
     ///
-    /// The run engine calls this in the same transaction as the terminal
-    /// transition; tests call it directly. A run no step references is ignored.
-    pub async fn on_run_terminal(&self, run_id: &str) -> Result<(), Problem> {
+    /// The task engine calls this in the same transaction as the terminal
+    /// transition; tests call it directly. A task no step references is ignored.
+    pub async fn on_task_terminal(&self, task_id: &str) -> Result<(), Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        if let Some(step) = workflow_steps::find_by_run(&mut tx, run_id)
+        if let Some(step) = workflow_steps::find_by_task(&mut tx, task_id)
             .await
             .map_err(into_problem)?
         {
@@ -236,7 +236,7 @@ async fn reconcile_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
         if shutdown.is_cancelled() {
             break;
         }
-        if let Err(err) = reconcile_terminal_runs(&deps).await {
+        if let Err(err) = reconcile_terminal_tasks(&deps).await {
             warn!(error = %err.detail.unwrap_or(err.title), "workflow reconcile failed");
         }
     }
@@ -244,22 +244,22 @@ async fn reconcile_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
 
 /// Flags workflow runs whose `agent` steps already finished (M4 Task C).
 ///
-/// A crash between the run engine's terminal commit and the `on_run_terminal`
+/// A crash between the task engine's terminal commit and the `on_task_terminal`
 /// hook would leave such a step running forever; this scan wakes the advance
 /// loop instead. Returns how many workflow runs were flagged. Flagging is
 /// idempotent and read-only otherwise, so replicas may run it concurrently.
-pub async fn reconcile_terminal_runs(deps: &WorkflowDeps) -> Result<usize, Problem> {
+pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
-    let rows = workflow_steps::list_running_with_runs(&mut tx)
+    let rows = workflow_steps::list_running_with_tasks(&mut tx)
         .await
         .map_err(into_problem)?;
     let mut flagged = std::collections::BTreeSet::new();
     for row in &rows {
-        let Some(run) = &row.run_id else {
+        let Some(task) = &row.task_id else {
             continue;
         };
-        let id = run.parse().map_err(into_problem)?;
-        let (state, _) = deps.runs.run_state(&id).await?;
+        let id = task.parse().map_err(into_problem)?;
+        let (state, _) = deps.tasks.task_state(&id).await?;
         if state.is_terminal() {
             flagged.insert(row.workflow_run_id.clone());
         }
@@ -424,7 +424,7 @@ async fn close_open_containers(
     }
     Ok(())
 }
-/// Completes running steps whose run, task, timer or event wait already finished.
+/// Completes running steps whose task, approval, timer or event wait already finished.
 async fn reconcile(
     conn: &mut PgConnection,
     deps: &WorkflowDeps,
@@ -446,57 +446,64 @@ async fn reconcile(
         };
         match &step.kind {
             StepKind::Agent(_) => {
-                if let Some(run_id) = &row.run_id {
-                    let id = run_id.parse().map_err(into_problem)?;
-                    let (state, value) = deps.runs.run_state(&id).await?;
+                if let Some(task_id) = &row.task_id {
+                    let id = task_id.parse().map_err(into_problem)?;
+                    let (state, value) = deps.tasks.task_state(&id).await?;
                     if !state.is_terminal() {
                         continue;
                     }
-                    if state == RunState::Succeeded {
+                    if state == TaskState::Succeeded {
                         let output = value.unwrap_or(Value::Null);
                         complete_step(conn, run, row, &output).await?;
                     } else {
-                        let error = format!("agent run {run_id} {state}");
+                        let error = format!("agent task {task_id} {state}");
                         fail_step(conn, run, row, &error).await?;
                     }
                     changed = true;
                 }
             }
-            StepKind::HumanTask(_) => {
-                if let Some(task_id) = &row.human_task_id {
-                    let Some(task) = human_tasks::get(conn, task_id)
+            StepKind::Approval(_) => {
+                if let Some(approval_id) = &row.approval_id {
+                    let Some(approval) = approvals::get(conn, approval_id)
                         .await
                         .map_err(into_problem)?
                     else {
                         continue;
                     };
-                    match task.state {
-                        HumanTaskState::Open => {
-                            if task.expires_at.is_some_and(|at| Utc::now() >= at)
-                                && human_tasks::expire(conn, task_id)
+                    match approval.state {
+                        ApprovalState::Open => {
+                            if approval.expires_at.is_some_and(|at| Utc::now() >= at)
+                                && approvals::expire(conn, approval_id)
                                     .await
                                     .map_err(into_problem)?
                             {
-                                emit_task(conn, run, &task.id, &task.step_path, "expired", None)
-                                    .await?;
+                                emit_approval_state(
+                                    conn,
+                                    run,
+                                    &approval.id,
+                                    &approval.step_path,
+                                    "expired",
+                                    None,
+                                )
+                                .await?;
                                 fail_step(conn, run, row, graph::EXPIRED_ERROR).await?;
                                 changed = true;
                             }
                         }
-                        HumanTaskState::Resolved => {
+                        ApprovalState::Resolved => {
                             let output = json!({
-                                "decision": task.decision,
-                                "values": task.values,
-                                "resolvedBy": task.resolved_by,
+                                "decision": approval.decision,
+                                "values": approval.values,
+                                "resolvedBy": approval.resolved_by,
                             });
                             complete_step(conn, run, row, &output).await?;
                             changed = true;
                         }
-                        HumanTaskState::Expired => {
+                        ApprovalState::Expired => {
                             fail_step(conn, run, row, graph::EXPIRED_ERROR).await?;
                             changed = true;
                         }
-                        HumanTaskState::Canceled => {
+                        ApprovalState::Canceled => {
                             fail_step(conn, run, row, graph::CANCELED_ERROR).await?;
                             changed = true;
                         }
@@ -588,12 +595,12 @@ async fn step_timed_out(
     if Utc::now() < deadline {
         return Ok(false);
     }
-    if let Some(task_id) = &row.human_task_id
-        && human_tasks::expire(conn, task_id)
+    if let Some(approval_id) = &row.approval_id
+        && approvals::expire(conn, approval_id)
             .await
             .map_err(into_problem)?
     {
-        emit_task(conn, run, task_id, &row.step_path, "expired", None).await?;
+        emit_approval_state(conn, run, approval_id, &row.step_path, "expired", None).await?;
     }
     fail_step(conn, run, row, graph::TIMEOUT_ERROR).await?;
     Ok(true)
@@ -643,10 +650,10 @@ async fn start_step(
             let key = launcher::idempotency_key(&run.id, path, attempt);
             let principal = workflow_principal(run)?;
             let started = deps
-                .runs
-                .start_run(
+                .tasks
+                .start_task(
                     &principal,
-                    CreateRunRequest {
+                    CreateTaskRequest {
                         org: org.clone(),
                         project: project.clone(),
                         agent: agent.agent.parse().map_err(into_problem)?,
@@ -672,12 +679,13 @@ async fn start_step(
             )
             .await?;
         }
-        StepKind::HumanTask(task) => {
-            let title = graph::eval_string(&task.title, &scope, &format!("{path}.humanTask.title"))
-                .map_err(into_problem)?;
-            let description = match &task.description {
+        StepKind::Approval(approval) => {
+            let title =
+                graph::eval_string(&approval.title, &scope, &format!("{path}.approval.title"))
+                    .map_err(into_problem)?;
+            let description = match &approval.description {
                 Some(source) => Some(
-                    graph::eval_string(source, &scope, &format!("{path}.humanTask.description"))
+                    graph::eval_string(source, &scope, &format!("{path}.approval.description"))
                         .map_err(into_problem)?,
                 ),
                 None => None,
@@ -686,9 +694,9 @@ async fn start_step(
             let expires_at = step
                 .timeout
                 .map(|timeout| Utc::now() + timeout.to_time_delta());
-            human_tasks::insert(
+            approvals::insert(
                 conn,
-                &NewHumanTask {
+                &NewApproval {
                     id: id.clone(),
                     org: run.org_id.clone(),
                     project: run.project.clone(),
@@ -696,9 +704,9 @@ async fn start_step(
                     step_path: path.to_owned(),
                     title,
                     description,
-                    assignees: task.assignees.clone(),
-                    form: task.form.clone().into(),
-                    decisions: task.decisions.clone(),
+                    assignees: approval.assignees.clone(),
+                    form: approval.form.clone().into(),
+                    decisions: approval.decisions.clone(),
                     expires_at,
                 },
             )
@@ -709,7 +717,7 @@ async fn start_step(
                 run,
                 path,
                 &step.id,
-                "humanTask",
+                "approval",
                 attempt,
                 None,
                 None,
@@ -717,7 +725,7 @@ async fn start_step(
                 None,
             )
             .await?;
-            emit_task(conn, run, &id, path, "open", None).await?;
+            emit_approval_state(conn, run, &id, path, "open", None).await?;
         }
         StepKind::WaitEvent(wait) => {
             let id = ulid::Ulid::generate().to_string();
@@ -950,8 +958,8 @@ async fn insert_step(
     step_type: &str,
     attempt: i32,
     input: Option<Value>,
-    run_id: Option<String>,
-    human_task_id: Option<String>,
+    task_id: Option<String>,
+    approval_id: Option<String>,
     timer_id: Option<String>,
 ) -> Result<(), Problem> {
     workflow_steps::insert(
@@ -963,8 +971,8 @@ async fn insert_step(
             step_id: id.to_owned(),
             step_type: step_type.to_owned(),
             input,
-            run_id,
-            human_task_id,
+            task_id,
+            approval_id,
             timer_id,
         },
         attempt,
@@ -1049,7 +1057,7 @@ async fn fail_step(
     .await
 }
 
-async fn emit_task(
+async fn emit_approval_state(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     id: &str,
@@ -1059,7 +1067,7 @@ async fn emit_task(
 ) -> Result<(), Problem> {
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
-    emit_human_task(
+    emit_approval(
         conn, &org, &project, id, &run.id, step_path, state, decision,
     )
     .await
@@ -1112,21 +1120,29 @@ async fn cancel_children(conn: &mut PgConnection, run: &WorkflowRunRow) -> Resul
     event_waits::delete_open_for_run(conn, &run.id)
         .await
         .map_err(into_problem)?;
-    let tasks = human_tasks::list_open_by_run(conn, &run.id)
+    let approvals = approvals::list_open_by_run(conn, &run.id)
         .await
         .map_err(into_problem)?;
-    for task in tasks {
-        if human_tasks::cancel(conn, &task.id)
+    for approval in approvals {
+        if approvals::cancel(conn, &approval.id)
             .await
             .map_err(into_problem)?
         {
-            emit_task(conn, run, &task.id, &task.step_path, "canceled", None).await?;
+            emit_approval_state(
+                conn,
+                run,
+                &approval.id,
+                &approval.step_path,
+                "canceled",
+                None,
+            )
+            .await?;
         }
     }
     Ok(())
 }
 
-/// Cancels a running workflow: steps stop, open human tasks are canceled.
+/// Cancels a running workflow: steps stop, open approvals are canceled.
 pub async fn cancel_run(store: &Store, id: &str) -> Result<WorkflowRunRow, Problem> {
     let mut tx = store.engine_tx().await.map_err(into_problem)?;
     let Some(run) = workflow_runs::get_for_update(&mut tx, id)

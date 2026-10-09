@@ -411,7 +411,7 @@ mod tests {
 
     fn grant_file(kind: &str, upstream: &str) -> GrantsFile {
         let json = format!(
-            r#"{{"run":"01ARZ3NDEKTSV4RRFFQ69G5FAV","grants":[{{"kind":"{kind}","name":"primary","upstream":"{upstream}","token":"sekrit"}}]}}"#
+            r#"{{"task":"01ARZ3NDEKTSV4RRFFQ69G5FAV","grants":[{{"kind":"{kind}","name":"primary","upstream":"{upstream}","token":"sekrit"}}]}}"#
         );
         serde_json::from_str(&json).unwrap()
     }
@@ -545,7 +545,7 @@ mod tests {
             "token": "glpat-secret"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "run": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "grants": listed,
         }))
         .unwrap();
@@ -574,7 +574,7 @@ mod tests {
             "token": "issues-token"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "run": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "grants": listed,
         }))
         .unwrap();
@@ -604,7 +604,7 @@ mod tests {
             "token": "issues-token"
         }]);
         let file: GrantsFile = serde_json::from_value(serde_json::json!({
-            "run": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "grants": listed,
         }))
         .unwrap();

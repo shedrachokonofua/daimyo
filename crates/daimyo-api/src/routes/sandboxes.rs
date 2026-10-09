@@ -125,7 +125,7 @@ pub struct SandboxDoc {
     pub state: String,
     /// The class the sandbox was created from.
     pub class: String,
-    /// The owner: the run id for a run-owned sandbox, else the principal `sub`.
+    /// The owner: the task id for a task-owned sandbox, else the principal `sub`.
     pub owner: String,
     /// When the sandbox expires.
     #[schema(value_type = String, format = DateTime)]
@@ -557,7 +557,7 @@ fn idempotency_key(headers: &HeaderMap) -> Option<String> {
 /// Parses an optional Kubernetes-style duration (e.g. `30m`, `2h`, `300s`).
 ///
 /// `None` is a valid absence; `Some` of an unparsable value is the failure the
-/// caller reports as `invalid-input` (mirroring `runs::parse_deadline`).
+/// caller reports as `invalid-input` (mirroring `tasks::parse_deadline`).
 fn parse_ttl(value: Option<&str>) -> Option<Option<chrono::TimeDelta>> {
     match value {
         None => Some(None),
@@ -651,7 +651,7 @@ fn request_stream(body: Body) -> daimyo_sandbox::BoxStream<Result<bytes::Bytes, 
 
 /// An SSE stream of [`ExecEvent`] frames.
 ///
-/// Framing mirrors the runs routes: `event: <type>\ndata: <json>\n\n`, with
+/// Framing mirrors the tasks routes: `event: <type>\ndata: <json>\n\n`, with
 /// `stdout`, `stderr` and `exit` event types.
 fn sse_response(stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError>>) -> Response {
     let frames = stream.map(|item| {

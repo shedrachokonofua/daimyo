@@ -1,15 +1,15 @@
-//! Minting and revoking the grants a run's sidecar holds (§9.1, §9.3).
+//! Minting and revoking the grants a task's sidecar holds (§9.1, §9.3).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use daimyo_identity::{RunClaims, RunTokenIssuer};
+use daimyo_identity::{TaskClaims, TaskTokenIssuer};
 use daimyo_store::grants::{self, GrantRow};
-use daimyo_types::contract::RunContext;
+use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-use daimyo_types::ids::{OperationName, OrgName, RunId};
+use daimyo_types::ids::{OperationName, OrgName, TaskId};
 use daimyo_types::principal::Actor;
 use sqlx::postgres::PgConnection;
 use url::Url;
@@ -18,10 +18,10 @@ use crate::error::{BrokerError, Result};
 use crate::model::{ModelKeyRequest, ModelKeys};
 use crate::secrets::SecretStore;
 
-/// How long a credential outlives the run deadline (§7.2, §9.1).
+/// How long a credential outlives the task deadline (§7.2, §9.1).
 const GRACE: Duration = Duration::minutes(5);
 
-/// Audience of the implicit Daimyo API run token (§9.1).
+/// Audience of the implicit Daimyo API task token (§9.1).
 const DAIMYO_AUDIENCE: &str = "daimyo";
 
 /// `grants_issued.kind` for a LiteLLM virtual key.
@@ -65,20 +65,20 @@ impl BrokerConfig {
     }
 }
 
-/// Mints per-run grants and revokes them when the run ends (§9).
+/// Mints per-task grants and revokes them when the task ends (§9).
 pub struct Broker {
     models: Arc<dyn ModelKeys>,
     secrets: Arc<dyn SecretStore>,
-    issuer: Arc<RunTokenIssuer>,
+    issuer: Arc<TaskTokenIssuer>,
     cfg: BrokerConfig,
 }
 
 impl Broker {
     /// Builds a broker that mints model keys through `models`, reads grant
-    /// secrets through `secrets`, and signs run tokens through `issuer`.
+    /// secrets through `secrets`, and signs task tokens through `issuer`.
     pub fn new(
         models: Arc<dyn ModelKeys>,
-        issuer: Arc<RunTokenIssuer>,
+        issuer: Arc<TaskTokenIssuer>,
         cfg: BrokerConfig,
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
@@ -108,16 +108,16 @@ impl Broker {
     /// records every credential in `grants_issued`.
     ///
     /// Git and http grants are not minted in M1. `act` is the delegation chain
-    /// carried into the run token (§7.3).
+    /// carried into the task token (§7.3).
     pub async fn mint(
         &self,
         conn: &mut PgConnection,
-        run: &RunContext,
+        task: &TaskContext,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
     ) -> Result<GrantsFile> {
-        let expires_at = run.deadline + GRACE;
+        let expires_at = task.deadline + GRACE;
         let mut issued = Vec::with_capacity(grants.len() + 1);
 
         for spec in grants {
@@ -127,15 +127,15 @@ impl Broker {
                         .models
                         .create(ModelKeyRequest::new(
                             model.budget_usd,
-                            duration_seconds(run.deadline),
+                            duration_seconds(task.deadline),
                             model.models.clone(),
-                            run_metadata(run),
+                            task_metadata(task),
                         ))
                         .await?;
                     grants::insert(
                         conn,
-                        run.org.as_str(),
-                        &grant_row(&spec.name, KIND_MODEL, Some(key_id), run, expires_at),
+                        task.org.as_str(),
+                        &grant_row(&spec.name, KIND_MODEL, Some(key_id), task, expires_at),
                     )
                     .await?;
                     issued.push(IssuedGrant::Model {
@@ -147,17 +147,17 @@ impl Broker {
                 (None, Some(git_grant), None, None) => {
                     let token = self
                         .secrets
-                        .read(&gitlab_secret_path(&run.org), GITLAB_TOKEN_KEY)
+                        .read(&gitlab_secret_path(&task.org), GITLAB_TOKEN_KEY)
                         .await?;
                     grants::insert(
                         conn,
-                        run.org.as_str(),
-                        &grant_row(&spec.name, KIND_GIT, None, run, expires_at),
+                        task.org.as_str(),
+                        &grant_row(&spec.name, KIND_GIT, None, task, expires_at),
                     )
                     .await?;
                     issued.push(IssuedGrant::Git {
                         name: spec.name.clone(),
-                        upstream: self.git_upstream(conn, &run.org).await?,
+                        upstream: self.git_upstream(conn, &task.org).await?,
                         repo: git_grant.repo.clone(),
                         access: git_grant.access,
                         token,
@@ -170,8 +170,8 @@ impl Broker {
                         .await?;
                     grants::insert(
                         conn,
-                        run.org.as_str(),
-                        &grant_row(&spec.name, KIND_HTTP, None, run, expires_at),
+                        task.org.as_str(),
+                        &grant_row(&spec.name, KIND_HTTP, None, task, expires_at),
                     )
                     .await?;
                     issued.push(IssuedGrant::Http {
@@ -184,12 +184,12 @@ impl Broker {
                 }
                 (None, None, None, Some(mcp)) => {
                     let (header, token) = self
-                        .mcp_credential(run, mcp, operation, act.clone())
+                        .mcp_credential(task, mcp, operation, act.clone())
                         .await?;
                     grants::insert(
                         conn,
-                        run.org.as_str(),
-                        &grant_row(&spec.name, KIND_MCP, None, run, expires_at),
+                        task.org.as_str(),
+                        &grant_row(&spec.name, KIND_MCP, None, task, expires_at),
                     )
                     .await?;
                     issued.push(IssuedGrant::Mcp {
@@ -210,14 +210,14 @@ impl Broker {
 
         let token = self
             .issuer
-            .issue(RunClaims {
-                org: run.org.clone(),
-                project: run.project.clone(),
-                agent: run.agent.clone(),
-                run: run.id.clone(),
-                revision: run.revision.clone(),
+            .issue(TaskClaims {
+                org: task.org.clone(),
+                project: task.project.clone(),
+                agent: task.agent.clone(),
+                task: task.id.clone(),
+                revision: task.revision.clone(),
                 operation: operation.clone(),
-                trigger: run.trigger.clone(),
+                trigger: task.trigger.clone(),
                 aud: DAIMYO_AUDIENCE.to_owned(),
                 exp: expires_at,
                 act,
@@ -225,8 +225,8 @@ impl Broker {
             .await?;
         grants::insert(
             conn,
-            run.org.as_str(),
-            &grant_row(KIND_DAIMYO_API, KIND_DAIMYO_API, None, run, expires_at),
+            task.org.as_str(),
+            &grant_row(KIND_DAIMYO_API, KIND_DAIMYO_API, None, task, expires_at),
         )
         .await?;
         issued.push(IssuedGrant::DaimyoApi {
@@ -235,14 +235,14 @@ impl Broker {
             token: SecretString::new(token),
         });
 
-        Ok(GrantsFile::new(run.id.clone(), issued))
+        Ok(GrantsFile::new(task.id.clone(), issued))
     }
 
-    /// Deletes every external key of the run and marks its grants revoked.
+    /// Deletes every external key of the task and marks its grants revoked.
     ///
-    /// Calling it again, or on a run that never had grants, does nothing.
-    pub async fn revoke(&self, conn: &mut PgConnection, run: &RunId) -> Result<()> {
-        let rows = grants::list_unrevoked_for_run(conn, run).await?;
+    /// Calling it again, or on a task that never had grants, does nothing.
+    pub async fn revoke(&self, conn: &mut PgConnection, task: &TaskId) -> Result<()> {
+        let rows = grants::list_unrevoked_for_task(conn, task).await?;
         for row in rows {
             if row.kind == KIND_MODEL
                 && let Some(key_id) = &row.external_ref
@@ -257,11 +257,11 @@ impl Broker {
     /// The header name and value an `mcp` grant's sidecar route injects (§9.1).
     ///
     /// `secret` auth reads the OpenBao secret and applies the optional
-    /// prefix (`Bearer`); `runToken` auth mints a run token whose `aud` is
+    /// prefix (`Bearer`); `taskToken` auth mints a task token whose `aud` is
     /// the configured audience, sent as `Authorization: Bearer <token>`.
     async fn mcp_credential(
         &self,
-        run: &RunContext,
+        task: &TaskContext,
         grant: &McpGrant,
         operation: &OperationName,
         act: Option<Actor>,
@@ -279,19 +279,19 @@ impl Broker {
                 };
                 Ok((header.name.clone(), value))
             }
-            McpAuth::RunToken { audience } => {
+            McpAuth::TaskToken { audience } => {
                 let token = self
                     .issuer
-                    .issue(RunClaims {
-                        org: run.org.clone(),
-                        project: run.project.clone(),
-                        agent: run.agent.clone(),
-                        run: run.id.clone(),
-                        revision: run.revision.clone(),
+                    .issue(TaskClaims {
+                        org: task.org.clone(),
+                        project: task.project.clone(),
+                        agent: task.agent.clone(),
+                        task: task.id.clone(),
+                        revision: task.revision.clone(),
                         operation: operation.clone(),
-                        trigger: run.trigger.clone(),
+                        trigger: task.trigger.clone(),
                         aud: audience.clone(),
-                        exp: run.deadline + GRACE,
+                        exp: task.deadline + GRACE,
                         act,
                     })
                     .await?;
@@ -311,12 +311,12 @@ fn duration_seconds(deadline: DateTime<Utc>) -> String {
 }
 
 /// Metadata LiteLLM stores on the key (§9.1).
-fn run_metadata(run: &RunContext) -> BTreeMap<String, String> {
+fn task_metadata(task: &TaskContext) -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("org".to_owned(), run.org.to_string()),
-        ("project".to_owned(), run.project.to_string()),
-        ("agent".to_owned(), run.agent.to_string()),
-        ("run".to_owned(), run.id.to_string()),
+        ("org".to_owned(), task.org.to_string()),
+        ("project".to_owned(), task.project.to_string()),
+        ("agent".to_owned(), task.agent.to_string()),
+        ("task".to_owned(), task.id.to_string()),
     ])
 }
 
@@ -349,12 +349,12 @@ fn grant_row(
     name: &str,
     kind: &str,
     external_ref: Option<String>,
-    run: &RunContext,
+    task: &TaskContext,
     expires_at: DateTime<Utc>,
 ) -> GrantRow {
     GrantRow {
-        id: format!("{run_id}:{name}", run_id = run.id),
-        run_id: run.id.to_string(),
+        id: format!("{task_id}:{name}", task_id = task.id),
+        task_id: task.id.to_string(),
         name: name.to_owned(),
         kind: kind.to_owned(),
         external_ref,

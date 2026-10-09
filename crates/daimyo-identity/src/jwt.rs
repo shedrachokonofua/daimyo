@@ -1,4 +1,4 @@
-//! Compact JWS verification: ES256 for Daimyo's own run tokens, and any
+//! Compact JWS verification: ES256 for Daimyo's own task tokens, and any
 //! asymmetric JWK algorithm for external issuers (Keycloak signs RS256).
 
 use std::time::Duration;

@@ -9,11 +9,11 @@ use async_trait::async_trait;
 use chrono::{Duration, TimeZone, Utc};
 use daimyo_identity::{IssueError, Signer, SignerError};
 use daimyo_store::Store;
-use daimyo_types::contract::RunContext;
+use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GitAccess, GitGrant, GrantSpec, ModelGrant};
 use daimyo_types::grants::IssuedGrant;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -91,7 +91,7 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
 /// Creates an empty migrated database and returns a connection as the owner.
 async fn fresh_connection() -> PgConnection {
     let base = base_url();
-    let name = format!("daimyo_test_{}", RunId::generate().as_str().to_lowercase());
+    let name = format!("daimyo_test_{}", TaskId::generate().as_str().to_lowercase());
     let mut conn = PgConnection::connect(&base).await.expect("connect");
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut conn)
@@ -112,10 +112,10 @@ where
     value.parse().expect("valid name")
 }
 
-/// A run whose deadline is a fixed instant, so the key duration is predictable.
-fn context() -> RunContext {
-    RunContext {
-        id: RunId::generate(),
+/// A task whose deadline is a fixed instant, so the key duration is predictable.
+fn context() -> TaskContext {
+    TaskContext {
+        id: TaskId::generate(),
         org: parse::<OrgName>("seven30"),
         project: parse::<ProjectName>("marrow"),
         agent: parse::<AgentName>("marrow"),
@@ -209,7 +209,7 @@ async fn fixture() -> Fixture {
         .and(path("/key/generate"))
         .and(header("authorization", "Bearer sk-admin"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "key": "sk-run-secret",
+            "key": "sk-task-secret",
             "token_id": "hashed-key-id"
         })))
         .mount(&litellm)
@@ -227,7 +227,7 @@ async fn fixture() -> Fixture {
         Url::parse(&litellm.uri()).unwrap(),
         daimyo_types::grants::SecretString::new("sk-admin"),
     ));
-    let issuer = Arc::new(daimyo_identity::RunTokenIssuer::new(
+    let issuer = Arc::new(daimyo_identity::TaskTokenIssuer::new(
         Url::parse("https://daimyo.home.shdr.ch").unwrap(),
         Arc::new(RecordingSigner),
     ));
@@ -247,8 +247,8 @@ async fn fixture() -> Fixture {
 #[tokio::test]
 async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_grant() {
     let fix = fixture().await;
-    let run = context();
-    let expected_seconds = (run.deadline + Duration::minutes(5) - Utc::now())
+    let task = context();
+    let expected_seconds = (task.deadline + Duration::minutes(5) - Utc::now())
         .num_seconds()
         .max(0);
     let mut conn = fresh_connection().await;
@@ -257,7 +257,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         .broker
         .mint(
             &mut conn,
-            &run,
+            &task,
             &[model_grant(), git_grant()],
             &operation(),
             None,
@@ -283,7 +283,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
             "org": "seven30",
             "project": "marrow",
             "agent": "marrow",
-            "run": run.id.to_string(),
+            "task": task.id.to_string(),
         })
     );
     let duration = body["duration"].as_str().expect("duration string");
@@ -306,7 +306,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         } => {
             assert_eq!(name, "models");
             assert_eq!(upstream.as_str(), "https://litellm.home.shdr.ch/");
-            assert_eq!(token.expose(), "sk-run-secret");
+            assert_eq!(token.expose(), "sk-task-secret");
         }
         other => panic!("first grant is the model key, got {other:?}"),
     }
@@ -339,16 +339,16 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
             assert_eq!(claims["operation"], json!("shape"));
             assert_eq!(
                 claims["exp"],
-                json!((run.deadline + Duration::minutes(5)).timestamp())
+                json!((task.deadline + Duration::minutes(5)).timestamp())
             );
         }
         other => panic!("third grant is the daimyo api token, got {other:?}"),
     }
 
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT name, kind, external_ref FROM grants_issued WHERE run_id = $1 ORDER BY name",
+        "SELECT name, kind, external_ref FROM grants_issued WHERE task_id = $1 ORDER BY name",
     )
-    .bind(run.id.as_str())
+    .bind(task.id.as_str())
     .fetch_all(&mut conn)
     .await
     .expect("rows");
@@ -369,14 +369,17 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
 #[tokio::test]
 async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     let fix = fixture().await;
-    let run = context();
+    let task = context();
     let mut conn = fresh_connection().await;
     fix.broker
-        .mint(&mut conn, &run, &[model_grant()], &operation(), None)
+        .mint(&mut conn, &task, &[model_grant()], &operation(), None)
         .await
         .expect("mint");
 
-    fix.broker.revoke(&mut conn, &run.id).await.expect("revoke");
+    fix.broker
+        .revoke(&mut conn, &task.id)
+        .await
+        .expect("revoke");
 
     let requests = fix.litellm.received_requests().await.expect("requests");
     let deletes: Vec<&wiremock::Request> = requests
@@ -390,16 +393,16 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     );
 
     let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM grants_issued WHERE run_id = $1 AND revoked_at IS NULL",
+        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
     )
-    .bind(run.id.as_str())
+    .bind(task.id.as_str())
     .fetch_one(&mut conn)
     .await
     .expect("count");
     assert_eq!(open, 0);
 
     fix.broker
-        .revoke(&mut conn, &run.id)
+        .revoke(&mut conn, &task.id)
         .await
         .expect("second revoke");
     let after = fix.litellm.received_requests().await.expect("requests");
@@ -416,7 +419,7 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
 #[tokio::test]
 async fn mint_rejects_a_grant_that_sets_two_kinds() {
     let fix = fixture().await;
-    let run = context();
+    let task = context();
     let mut conn = fresh_connection().await;
     let mut grant = model_grant();
     grant.git = Some(GitGrant {
@@ -426,7 +429,7 @@ async fn mint_rejects_a_grant_that_sets_two_kinds() {
 
     let err = fix
         .broker
-        .mint(&mut conn, &run, &[grant], &operation(), None)
+        .mint(&mut conn, &task, &[grant], &operation(), None)
         .await
         .expect_err("ambiguous grant");
     assert!(err.to_string().contains("models"), "{err}");

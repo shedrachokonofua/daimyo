@@ -5,48 +5,48 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId, SessionId};
-use crate::run::TriggerInfo;
+use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
+use crate::task::TriggerInfo;
 
-/// The message Daimyo sends once per run on `message/stream` (§13.2).
+/// The message Daimyo sends once per task on `message/stream` (§13.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RunMessage {
+pub struct TaskMessage {
     /// The operation to execute.
     pub operation: OperationName,
-    /// The validated run input.
+    /// The validated task input.
     pub input: Value,
-    /// The run context.
-    pub run: RunContext,
+    /// The task context.
+    pub task: TaskContext,
 }
 
-/// The per-run context the agent receives (§13.2).
+/// The per-task context the agent receives (§13.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RunContext {
-    /// The run's ID.
-    pub id: RunId,
-    /// Organization that owns the run.
+pub struct TaskContext {
+    /// The task's ID.
+    pub id: TaskId,
+    /// Organization that owns the task.
     pub org: OrgName,
     /// Project the agent belongs to.
     pub project: ProjectName,
-    /// Agent executing the run.
+    /// Agent executing the task.
     pub agent: AgentName,
-    /// Revision the run pins.
+    /// Revision the task pins.
     pub revision: RevisionId,
-    /// Config bundle version the run uses (`configVersion`).
+    /// Config bundle version the task uses (`configVersion`).
     #[serde(rename = "configVersion")]
     pub config_version: u32,
-    /// When the run must be finished by.
+    /// When the task must be finished by.
     pub deadline: DateTime<Utc>,
-    /// How the run was started.
+    /// How the task was started.
     pub trigger: TriggerInfo,
     /// The session the turn belongs to, for turns of a session-enabled
-    /// agent (§11a.4). One-shot runs never see `session`: the key is absent
+    /// agent (§11a.4). One-shot tasks never see `session`: the key is absent
     /// rather than null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionContext>,
 }
 
-/// The `session` object of a session turn's `RunContext` (§11a.4).
+/// The `session` object of a session turn's `TaskContext` (§11a.4).
 ///
 /// It carries the turn number, whether the turn resumes a `cold` session,
 /// the agent's last `checkpoint` event, and the transcript `history` (the
@@ -181,7 +181,7 @@ pub enum AgentEvent {
 pub struct Blocked {
     /// Short machine-readable reason.
     pub reason: String,
-    /// Free-form details for the human reviewing the run.
+    /// Free-form details for the human reviewing the task.
     pub details: Value,
 }
 
@@ -189,8 +189,8 @@ pub struct Blocked {
 ///
 /// No variable holds a secret.
 pub mod env {
-    /// The run ID.
-    pub const RUN_ID: &str = "DAIMYO_RUN_ID";
+    /// The task ID.
+    pub const TASK_ID: &str = "DAIMYO_TASK_ID";
     /// OpenAI-compatible model endpoint, `http://127.0.0.1:15001/v1`.
     pub const MODEL_BASE_URL: &str = "DAIMYO_MODEL_BASE_URL";
     /// Git endpoint, `http://127.0.0.1:15002`.
@@ -201,7 +201,7 @@ pub mod env {
     pub const WORKSPACE: &str = "DAIMYO_WORKSPACE";
     /// Path of the resolved config bundle, `/run/config/bundle.json`.
     pub const CONFIG: &str = "DAIMYO_CONFIG";
-    /// W3C trace context of the run's root span.
+    /// W3C trace context of the task's root span.
     pub const TRACEPARENT: &str = "TRACEPARENT";
 
     /// Environment variable name for an `http` grant (`DAIMYO_HTTP_<GRANT>_URL`).
@@ -209,13 +209,13 @@ pub mod env {
         format!("DAIMYO_HTTP_{}_URL", name.to_uppercase().replace('-', "_"))
     }
 
-    /// `DAIMYO_MCP_SERVERS`: JSON list of the run's local MCP endpoints (§13.3).
+    /// `DAIMYO_MCP_SERVERS`: JSON list of the task's local MCP endpoints (§13.3).
     pub const MCP_SERVERS: &str = "DAIMYO_MCP_SERVERS";
 
-    /// The `DAIMYO_MCP_SERVERS` value for the run's `mcp` grants (§13.3):
+    /// The `DAIMYO_MCP_SERVERS` value for the task's `mcp` grants (§13.3):
     /// `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]`,
     /// one entry per grant in spec order. Empty yields `None` so the
-    /// variable is absent when a run has no `mcp` grants.
+    /// variable is absent when a task has no `mcp` grants.
     pub fn mcp_servers_json<S: AsRef<str>>(names: &[S]) -> Option<String> {
         if names.is_empty() {
             return None;
@@ -255,12 +255,12 @@ pub mod ports {
 mod tests {
     use super::*;
     use crate::ids::RevisionId;
-    use crate::run::TriggerKind;
+    use crate::task::TriggerKind;
     use serde_json::json;
 
-    fn context() -> RunContext {
-        RunContext {
-            id: RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+    fn context() -> TaskContext {
+        TaskContext {
+            id: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
             org: OrgName::new("seven30").unwrap(),
             project: ProjectName::new("marrow").unwrap(),
             agent: AgentName::new("marrow").unwrap(),
@@ -273,19 +273,19 @@ mod tests {
     }
 
     #[test]
-    fn run_message_matches_the_spec_shape() {
-        let message = RunMessage {
+    fn task_message_matches_the_spec_shape() {
+        let message = TaskMessage {
             operation: OperationName::new("shape").unwrap(),
             input: json!({"opportunity": "0550-renewal-command-center"}),
-            run: context(),
+            task: context(),
         };
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["operation"], "shape");
         assert_eq!(json["input"]["opportunity"], "0550-renewal-command-center");
-        assert_eq!(json["run"]["configVersion"], 7);
-        assert_eq!(json["run"]["deadline"], "2026-10-06T21:15:00Z");
-        assert_eq!(json["run"]["trigger"]["kind"], "api");
-        assert_eq!(json["run"]["revision"], "r-12");
+        assert_eq!(json["task"]["configVersion"], 7);
+        assert_eq!(json["task"]["deadline"], "2026-10-06T21:15:00Z");
+        assert_eq!(json["task"]["trigger"]["kind"], "api");
+        assert_eq!(json["task"]["revision"], "r-12");
     }
 
     #[test]
@@ -417,31 +417,31 @@ mod tests {
     }
 
     #[test]
-    fn session_context_is_absent_for_one_shot_runs() {
+    fn session_context_is_absent_for_one_shot_tasks() {
         let json = serde_json::to_value(context()).unwrap();
         assert!(
             json.get("session").is_none(),
-            "one-shot runs carry no session key"
+            "one-shot tasks carry no session key"
         );
-        let message = RunMessage {
+        let message = TaskMessage {
             operation: OperationName::new("shape").unwrap(),
             input: json!({}),
-            run: RunContext {
+            task: TaskContext {
                 session: Some(session_context()),
                 ..context()
             },
         };
         let json = serde_json::to_value(&message).unwrap();
-        assert_eq!(json["run"]["session"]["turn"], 7);
-        assert_eq!(json["run"]["session"]["resumed"], true);
-        assert_eq!(json["run"]["session"]["history"][0]["role"], "user");
-        let back: RunMessage = serde_json::from_value(json).unwrap();
-        assert_eq!(back.run.session, Some(session_context()));
+        assert_eq!(json["task"]["session"]["turn"], 7);
+        assert_eq!(json["task"]["session"]["resumed"], true);
+        assert_eq!(json["task"]["session"]["history"][0]["role"], "user");
+        let back: TaskMessage = serde_json::from_value(json).unwrap();
+        assert_eq!(back.task.session, Some(session_context()));
     }
 
     #[test]
     fn env_and_ports_match_the_spec() {
-        assert_eq!(env::RUN_ID, "DAIMYO_RUN_ID");
+        assert_eq!(env::TASK_ID, "DAIMYO_TASK_ID");
         assert_eq!(env::MODEL_BASE_URL, "DAIMYO_MODEL_BASE_URL");
         assert_eq!(env::GIT_BASE_URL, "DAIMYO_GIT_BASE_URL");
         assert_eq!(env::API_URL, "DAIMYO_API_URL");

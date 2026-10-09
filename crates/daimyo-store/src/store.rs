@@ -143,7 +143,7 @@ where
 /// template itself. A session-level advisory lock serializes template builds
 /// across parallel tests, so two processes never create or replace it at once.
 ///
-/// Databases left behind by a killed test run are dropped first, once their
+/// Databases left behind by a killed test task are dropped first, once their
 /// ULID timestamp is older than [`TEST_DATABASE_MAX_AGE`], so a long-lived dev
 /// server does not accumulate them.
 pub async fn create_test_database(admin_url: &str) -> Result<String> {
@@ -240,7 +240,7 @@ pub async fn create_test_database(admin_url: &str) -> Result<String> {
     }
     .await;
     // The lock lives on its own connection, which was never closed or reused
-    // mid-build: closing it releases the session lock. This runs even when
+    // mid-build: closing it releases the session lock. This tasks even when
     // the build failed, so a dead holder never blocks every later test.
     let _ = lock.close().await;
     build
@@ -257,7 +257,7 @@ pub struct TestDatabase {
     admin_url: String,
     name: String,
     /// A clone of the test's pools: closing it on drop drains the test's own
-    /// pooled connections before `DROP DATABASE` runs. Set with
+    /// pooled connections before `DROP DATABASE` tasks. Set with
     /// [`TestDatabase::with_pools`]; without it the drop still terminates
     /// backends first, which covers tests that never held pools.
     pools: Option<Store>,

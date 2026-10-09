@@ -14,12 +14,12 @@ use daimyo_store::workflow_steps::WorkflowStepState;
 use daimyo_store::{Store, outbox, workflow_runs, workflow_steps, workflows};
 use daimyo_types::crd::WorkflowSpec;
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::ids::{OrgName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use daimyo_workflow::{
-    CreateRunRequest, HumanTaskQuery, HumanTasks, Resolution, RunLauncher, RunRef, StartWorkflow,
+    ApprovalQuery, Approvals, CreateTaskRequest, Resolution, StartWorkflow, TaskLauncher, TaskRef,
     WorkflowAdmission, WorkflowDeps, WorkflowEngine,
 };
 use serde_json::{Value, json};
@@ -66,8 +66,8 @@ async fn fresh_store() -> TestStore {
     TestStore { _db: db, store }
 }
 
-/// An in-memory launcher. `start_run` is idempotent on the key and, unless
-/// `hold` is set, completes the run with the scripted output immediately.
+/// An in-memory launcher. `start_task` is idempotent on the key and, unless
+/// `hold` is set, completes the task with the scripted output immediately.
 struct FakeLauncher {
     inner: Mutex<FakeInner>,
 }
@@ -75,15 +75,15 @@ struct FakeLauncher {
 struct FakeInner {
     /// Outputs keyed by `agent/operation`.
     scripts: HashMap<String, Value>,
-    /// Runs that stay non-terminal until [`FakeLauncher::complete`].
+    /// Tasks that stay non-terminal until [`FakeLauncher::complete`].
     held: HashMap<String, bool>,
-    runs: HashMap<String, FakeRun>,
+    tasks: HashMap<String, FakeTask>,
     by_key: HashMap<String, String>,
     starts: Vec<String>,
 }
 
-struct FakeRun {
-    state: RunState,
+struct FakeTask {
+    state: TaskState,
     output: Value,
 }
 
@@ -96,7 +96,7 @@ impl FakeLauncher {
                     .map(|(key, value)| ((*key).to_owned(), value.clone()))
                     .collect(),
                 held: HashMap::new(),
-                runs: HashMap::new(),
+                tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 starts: Vec::new(),
             }),
@@ -111,18 +111,18 @@ impl FakeLauncher {
             .insert(key.to_owned(), true);
     }
 
-    fn complete(&self, run: &str, output: Value) {
+    fn complete(&self, task: &str, output: Value) {
         let mut inner = self.inner.lock().expect("lock");
-        if let Some(existing) = inner.runs.get_mut(run) {
-            existing.state = RunState::Succeeded;
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Succeeded;
             existing.output = output;
         }
     }
 
-    fn fail(&self, run: &str) {
+    fn fail(&self, task: &str) {
         let mut inner = self.inner.lock().expect("lock");
-        if let Some(existing) = inner.runs.get_mut(run) {
-            existing.state = RunState::Failed;
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Failed;
         }
     }
 
@@ -141,29 +141,29 @@ impl FakeLauncher {
 }
 
 #[async_trait]
-impl RunLauncher for FakeLauncher {
-    async fn start_run(
+impl TaskLauncher for FakeLauncher {
+    async fn start_task(
         &self,
         _principal: &Principal,
-        req: CreateRunRequest,
-    ) -> Result<RunRef, Problem> {
+        req: CreateTaskRequest,
+    ) -> Result<TaskRef, Problem> {
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
-            return Ok(RunRef {
-                id: existing.parse().expect("run id"),
+            return Ok(TaskRef {
+                id: existing.parse().expect("task id"),
             });
         }
-        let id = RunId::generate();
+        let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
         let output = inner.scripts.get(&key).cloned().unwrap_or(Value::Null);
         let held = inner.held.get(&key).copied().unwrap_or(false);
-        inner.runs.insert(
+        inner.tasks.insert(
             id.to_string(),
-            FakeRun {
+            FakeTask {
                 state: if held {
-                    RunState::Running
+                    TaskState::Running
                 } else {
-                    RunState::Succeeded
+                    TaskState::Succeeded
                 },
                 output,
             },
@@ -174,14 +174,14 @@ impl RunLauncher for FakeLauncher {
         inner
             .starts
             .push(format!("{} {}", req.operation, req.idempotency_key));
-        Ok(RunRef { id })
+        Ok(TaskRef { id })
     }
 
-    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
-            .runs
-            .get(run.as_str())
+            .tasks
+            .get(task.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
         let value = existing
             .state
@@ -214,12 +214,12 @@ fn permit_workflows() -> Authorizer {
             r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
         ),
         (
-            "org-task-read",
-            r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+            "org-approval-read",
+            r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
         ),
         (
-            "org-task-resolve",
-            r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+            "org-approval-resolve",
+            r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
         ),
     ];
     let owned: Vec<(String, String)> = permits
@@ -251,7 +251,7 @@ impl World {
         let launcher = FakeLauncher::new(scripts);
         let deps = Arc::new(WorkflowDeps {
             store: store.share(),
-            runs: launcher.clone(),
+            tasks: launcher.clone(),
             replica_id: "test".to_owned(),
         });
         Self {
@@ -274,8 +274,8 @@ impl World {
         WorkflowAdmission::new(self.deps.clone(), Arc::new(BaselineAuthz))
     }
 
-    fn tasks(&self) -> HumanTasks {
-        HumanTasks::new(self.deps.clone(), Arc::new(BaselineAuthz))
+    fn approvals(&self) -> Approvals {
+        Approvals::new(self.deps.clone(), Arc::new(BaselineAuthz))
     }
 
     fn engine(&self) -> WorkflowEngine {
@@ -301,7 +301,7 @@ impl World {
         view.id
     }
 
-    /// Advances until the run is terminal or `limit` rounds pass.
+    /// Advances until the workflow run is terminal or `limit` rounds pass.
     async fn drain(&self, id: &str, limit: usize) -> WorkflowRunState {
         for _ in 0..limit {
             daimyo_workflow::advance_until_idle(&self.deps, id)
@@ -340,9 +340,9 @@ fn agent(id: &str, operation: &str, input: &str) -> Value {
     })
 }
 
-async fn step_state(store: &Store, run: &str, path: &str) -> Option<WorkflowStepState> {
+async fn step_state(store: &Store, wfrun: &str, path: &str) -> Option<WorkflowStepState> {
     let mut tx = store.engine_tx().await.expect("tx");
-    let rows = workflow_steps::list_by_run(&mut tx, run)
+    let rows = workflow_steps::list_by_run(&mut tx, wfrun)
         .await
         .expect("steps");
     rows.into_iter()
@@ -351,9 +351,9 @@ async fn step_state(store: &Store, run: &str, path: &str) -> Option<WorkflowStep
         .map(|row| row.state)
 }
 
-async fn step_output(store: &Store, run: &str, path: &str) -> Option<Value> {
+async fn step_output(store: &Store, wfrun: &str, path: &str) -> Option<Value> {
     let mut tx = store.engine_tx().await.expect("tx");
-    let rows = workflow_steps::list_by_run(&mut tx, run)
+    let rows = workflow_steps::list_by_run(&mut tx, wfrun)
         .await
         .expect("steps");
     rows.into_iter()
@@ -416,14 +416,14 @@ async fn retry_backs_off_then_succeeds() {
     daimyo_workflow::advance_until_idle(&world.deps, &id)
         .await
         .expect("first");
-    let run_id = {
+    let task_id = {
         let mut tx = world.store.engine_tx().await.expect("tx");
         let rows = workflow_steps::list_by_run(&mut tx, &id)
             .await
             .expect("steps");
-        rows[0].run_id.clone().expect("run")
+        rows[0].task_id.clone().expect("task")
     };
-    world.launcher.fail(&run_id);
+    world.launcher.fail(&task_id);
     daimyo_workflow::advance_until_idle(&world.deps, &id)
         .await
         .expect("failed attempt");
@@ -483,16 +483,16 @@ async fn on_failure_runs_compensation() {
     daimyo_workflow::advance_until_idle(&world.deps, &id)
         .await
         .expect("start");
-    let run_id = {
+    let task_id = {
         let mut tx = world.store.engine_tx().await.expect("tx");
         workflow_steps::list_by_run(&mut tx, &id)
             .await
             .expect("steps")[0]
-            .run_id
+            .task_id
             .clone()
-            .expect("run")
+            .expect("task")
     };
-    world.launcher.fail(&run_id);
+    world.launcher.fail(&task_id);
     let state = world.drain(&id, 8).await;
     assert_eq!(state, WorkflowRunState::Succeeded);
     assert_eq!(
@@ -554,7 +554,7 @@ async fn step_timeout_fails_the_step() {
 }
 
 #[tokio::test]
-async fn crash_between_start_and_commit_does_not_duplicate_the_run() {
+async fn crash_between_start_and_commit_does_not_duplicate_the_task() {
     let world = World::new(&[("siege/attack", json!({"ok": true}))]).await;
     world.launcher.hold("siege/attack");
     world
@@ -567,7 +567,7 @@ async fn crash_between_start_and_commit_does_not_duplicate_the_run() {
     assert_eq!(world.launcher.starts().len(), 1);
     let key = world.launcher.starts()[0].clone();
     assert_eq!(key, format!("attack {id}/steps.attack/1"));
-    // Simulate the crash: the agent run exists (idempotency key recorded by
+    // Simulate the crash: the agent task exists (idempotency key recorded by
     // the launcher) but the step row was rolled back.
     let mut tx = world.store.engine_tx().await.expect("tx");
     sqlx::query("DELETE FROM workflow_steps WHERE workflow_run_id = $1")
@@ -592,11 +592,11 @@ async fn crash_between_start_and_commit_does_not_duplicate_the_run() {
         .await
         .expect("steps");
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].run_id.is_some());
+    assert!(rows[0].task_id.is_some());
 }
 
 #[tokio::test]
-async fn human_task_resolve_checks_authz_validation_and_expiry() {
+async fn approval_resolve_checks_authz_validation_and_expiry() {
     let world = World::new(&[]).await;
     world
         .mirror(
@@ -604,7 +604,7 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
             spec(json!([{
                 "id": "review",
                 "timeout": "72h",
-                "humanTask": {
+                "approval": {
                     "title": "\"review\"",
                     "assignees": ["user:shdrch"],
                     "form": {"type": "object", "required": ["notes"], "properties": {"notes": {"type": "string"}}},
@@ -616,16 +616,16 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     let id = world.start("triage", json!({})).await;
     daimyo_workflow::advance_until_idle(&world.deps, &id)
         .await
-        .expect("task created");
-    let task_id = {
+        .expect("approval created");
+    let approval_id = {
         let page = world
-            .tasks()
+            .approvals()
             .list(
                 &user(),
-                HumanTaskQuery {
+                ApprovalQuery {
                     assignee: Some("me".to_owned()),
                     limit: 10,
-                    ..HumanTaskQuery::default()
+                    ..ApprovalQuery::default()
                 },
             )
             .await
@@ -639,10 +639,10 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
         groups: Vec::new(),
     };
     let denied = world
-        .tasks()
+        .approvals()
         .resolve(
             &stranger,
-            &task_id,
+            &approval_id,
             Resolution {
                 decision: "accept".to_owned(),
                 values: json!({"notes": "ok"}),
@@ -661,7 +661,7 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     let invalid = resolve_settled(
         &world,
         &user(),
-        &task_id,
+        &approval_id,
         Resolution {
             decision: "accept".to_owned(),
             values: json!({}),
@@ -674,7 +674,7 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     let bad_decision = resolve_settled(
         &world,
         &user(),
-        &task_id,
+        &approval_id,
         Resolution {
             decision: "defer".to_owned(),
             values: json!({"notes": "later"}),
@@ -690,7 +690,7 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     let resolved = resolve_settled(
         &world,
         &user(),
-        &task_id,
+        &approval_id,
         Resolution {
             decision: "accept".to_owned(),
             values: json!({"notes": "real"}),
@@ -703,14 +703,14 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     let state = world.drain(&id, 4).await;
     assert_eq!(state, WorkflowRunState::Succeeded);
 
-    // Expiry: a second task past its deadline becomes `expired` and the step fails.
+    // Expiry: a second approval past its deadline becomes `expired` and the step fails.
     world
         .mirror(
             "expiring",
             spec(json!([{
                 "id": "review",
                 "timeout": "1s",
-                "humanTask": {
+                "approval": {
                     "title": "\"review\"",
                     "assignees": ["user:shdrch"],
                     "form": {"type": "object"},
@@ -724,11 +724,13 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
         .await
         .expect("created");
     let mut tx = world.store.engine_tx().await.expect("tx");
-    sqlx::query("UPDATE human_tasks SET expires_at = now() - interval '1 second' WHERE workflow_run_id = $1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .expect("expire");
+    sqlx::query(
+        "UPDATE approvals SET expires_at = now() - interval '1 second' WHERE workflow_run_id = $1",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .expect("expire");
     workflow_runs::flag_for_advance(&mut tx, &id)
         .await
         .expect("flag");
@@ -737,21 +739,21 @@ async fn human_task_resolve_checks_authz_validation_and_expiry() {
     assert_eq!(state, WorkflowRunState::Failed);
 }
 
-/// Resolves `task_id`, retrying the transient `Conflict` a contended
+/// Resolves `approval_id`, retrying the transient `Conflict` a contended
 /// `claim_open` (`FOR UPDATE SKIP LOCKED`) reports while a previous attempt's
 /// ROLLBACK is still in flight. Deterministic verdicts (deny, invalid input,
 /// success) return at once; only the lock-skipped transient is retried.
 async fn resolve_settled(
     world: &World,
     principal: &Principal,
-    task_id: &str,
+    approval_id: &str,
     resolution: Resolution,
-) -> Result<daimyo_workflow::HumanTaskView, Problem> {
+) -> Result<daimyo_workflow::ApprovalView, Problem> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match world
-            .tasks()
-            .resolve(principal, task_id, resolution.clone())
+            .approvals()
+            .resolve(principal, approval_id, resolution.clone())
             .await
         {
             Err(problem) if problem.kind == ProblemKind::Conflict => {
@@ -809,15 +811,15 @@ async fn parallel_and_map_converge_across_completion_orders() {
         .await
         .expect("steps");
     drop(tx);
-    let mut pending: Vec<String> = rows.iter().filter_map(|row| row.run_id.clone()).collect();
+    let mut pending: Vec<String> = rows.iter().filter_map(|row| row.task_id.clone()).collect();
     // Complete in reverse order of creation; the final state must not depend on it.
     pending.reverse();
     world.launcher.release("siege/left");
     world.launcher.release("siege/right");
     world.launcher.release("siege/item");
-    for run in &pending {
-        world.launcher.complete(run, json!({"n": 1, "seen": true}));
-        world.engine().on_run_terminal(run).await.expect("flag");
+    for task in &pending {
+        world.launcher.complete(task, json!({"n": 1, "seen": true}));
+        world.engine().on_task_terminal(task).await.expect("flag");
         daimyo_workflow::advance_until_idle(&world.deps, &id)
             .await
             .expect("advance");
@@ -833,14 +835,14 @@ async fn parallel_and_map_converge_across_completion_orders() {
         let running: Vec<String> = rows
             .iter()
             .filter(|row| row.state == WorkflowStepState::Running)
-            .filter_map(|row| row.run_id.clone())
+            .filter_map(|row| row.task_id.clone())
             .collect();
         if running.is_empty() {
             break;
         }
-        for run in &running {
-            world.launcher.complete(run, json!({"n": 1, "seen": true}));
-            world.engine().on_run_terminal(run).await.expect("flag");
+        for task in &running {
+            world.launcher.complete(task, json!({"n": 1, "seen": true}));
+            world.engine().on_task_terminal(task).await.expect("flag");
         }
         daimyo_workflow::advance_until_idle(&world.deps, &id)
             .await
@@ -885,7 +887,7 @@ async fn staging_attack_files_one_issue() {
                      "map": {"items": "steps.attack.output.findings", "maxConcurrency": 5,
                              "steps": [
                                  {"id": "review", "timeout": "72h",
-                                  "humanTask": {"title": "\"Siege finding: \" + item.title",
+                                  "approval": {"title": "\"Siege finding: \" + item.title",
                                                 "assignees": ["user:shdrch"],
                                                 "form": {"type": "object", "properties": {"notes": {"type": "string"}}},
                                                 "decisions": ["accept", "reject"]}},
@@ -911,19 +913,19 @@ async fn staging_attack_files_one_issue() {
         .await;
     daimyo_workflow::advance_until_idle(&world.deps, &id)
         .await
-        .expect("attack and tasks");
+        .expect("attack and approvals");
     let page = world
-        .tasks()
+        .approvals()
         .list(
             &user(),
-            HumanTaskQuery {
+            ApprovalQuery {
                 assignee: Some("me".to_owned()),
                 limit: 10,
-                ..HumanTaskQuery::default()
+                ..ApprovalQuery::default()
             },
         )
         .await
-        .expect("tasks");
+        .expect("approvals");
     let mut tx = world.store.engine_tx().await.expect("tx");
     let rows = workflow_steps::list_by_run(&mut tx, &id)
         .await
@@ -936,7 +938,7 @@ async fn staging_attack_files_one_issue() {
     let accept = &page.items[0].id;
     let reject = &page.items[1].id;
     world
-        .tasks()
+        .approvals()
         .resolve(
             &user(),
             accept,
@@ -948,7 +950,7 @@ async fn staging_attack_files_one_issue() {
         .await
         .expect("accept");
     world
-        .tasks()
+        .approvals()
         .resolve(
             &user(),
             reject,
@@ -969,8 +971,8 @@ async fn staging_attack_files_one_issue() {
             .iter()
             .map(|row| {
                 format!(
-                    "{} {:?} task={:?}",
-                    row.step_path, row.state, row.human_task_id
+                    "{} {:?} approval={:?}",
+                    row.step_path, row.state, row.approval_id
                 )
             })
             .collect();
@@ -982,7 +984,7 @@ async fn staging_attack_files_one_issue() {
         .into_iter()
         .filter(|key| key.starts_with("file-issue "))
         .count();
-    assert_eq!(filed, 1, "exactly one file-issue run");
+    assert_eq!(filed, 1, "exactly one file-issue task");
 }
 
 #[tokio::test]

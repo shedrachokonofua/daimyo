@@ -3,37 +3,37 @@
 use chrono::{DateTime, Utc};
 use daimyo_types::contract::Blocked;
 use daimyo_types::crd::Condition;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{FailureReason, RunState};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{FailureReason, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A run as the API returns it.
+/// A task as the API returns it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct RunView {
-    /// Run id: a 26-character ULID.
+pub struct TaskView {
+    /// Task id: a 26-character ULID.
     #[schema(value_type = String)]
-    pub id: RunId,
+    pub id: TaskId,
     /// Owning organization.
     #[schema(value_type = String)]
     pub org: OrgName,
     /// Project the agent belongs to.
     #[schema(value_type = String)]
     pub project: ProjectName,
-    /// Agent the run executes.
+    /// Agent the task executes.
     #[schema(value_type = String)]
     pub agent: AgentName,
-    /// Operation the run invokes.
+    /// Operation the task invokes.
     #[schema(value_type = String)]
     pub operation: OperationName,
-    /// Revision the run pins.
+    /// Revision the task pins.
     #[schema(value_type = String)]
     pub revision: RevisionId,
     /// Current state.
     #[schema(value_type = String)]
-    pub state: RunState,
-    /// Why the run failed, once it has.
+    pub state: TaskState,
+    /// Why the task failed, once it has.
     #[schema(value_type = Option<String>)]
     pub failure_reason: Option<FailureReason>,
     /// The agent's result, once succeeded.
@@ -42,16 +42,16 @@ pub struct RunView {
     /// The agent's blocked report, once `needs_review`.
     #[schema(value_type = Option<Object>)]
     pub blocked: Option<Blocked>,
-    /// When the run was created.
+    /// When the task was created.
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
-    /// When the run row was last written.
+    /// When the task row was last written.
     #[schema(value_type = String, format = DateTime)]
     pub updated_at: DateTime<Utc>,
-    /// When the run reached a terminal state.
+    /// When the task reached a terminal state.
     #[schema(value_type = Option<String>, format = DateTime)]
     pub ended_at: Option<DateTime<Utc>>,
-    /// When the run must be finished by.
+    /// When the task must be finished by.
     #[schema(value_type = String, format = DateTime)]
     pub deadline: DateTime<Utc>,
 }
@@ -129,14 +129,14 @@ pub struct RevisionView {
 pub struct EndpointView {
     /// Endpoint name, e.g. `stable`.
     pub name: String,
-    /// Revision new runs are routed to.
+    /// Revision new tasks are routed to.
     #[schema(value_type = String)]
     pub revision: RevisionId,
     /// Canary revision, when the endpoint splits traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub canary_revision: Option<RevisionId>,
-    /// Share of new runs routed to the canary, 0–100.
+    /// Share of new tasks routed to the canary, 0–100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary_weight: Option<i32>,
 }
@@ -160,10 +160,10 @@ pub struct AgentView {
     pub endpoints: Vec<EndpointView>,
 }
 
-/// The body of `POST …/runs`.
+/// The body of `POST …/tasks`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateRunRequest {
+pub struct CreateTaskRequest {
     /// The operation input.
     #[schema(value_type = Object)]
     pub input: Value,
@@ -175,10 +175,10 @@ pub struct CreateRunRequest {
     pub deadline: Option<String>,
 }
 
-/// Query parameters of `GET /v1/runs`.
+/// Query parameters of `GET /v1/tasks`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ListRunsQuery {
+pub struct ListTasksQuery {
     /// Restrict to one organization.
     #[serde(default)]
     #[param(value_type = Option<String>)]
@@ -198,7 +198,7 @@ pub struct ListRunsQuery {
     #[serde(default)]
     #[param(value_type = Option<String>)]
     #[schema(value_type = Option<String>)]
-    pub state: Option<RunState>,
+    pub state: Option<TaskState>,
     /// Maximum number of rows.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -219,11 +219,11 @@ pub struct WorkflowRunDoc {
     pub project: String,
     /// Workflow that was started.
     pub workflow: String,
-    /// The `Workflow` generation the run pinned.
+    /// The `Workflow` generation the task pinned.
     pub generation: i64,
     /// Current state (`pending`, `running`, `succeeded`, `failed`, `canceled`, `timed_out`).
     pub state: String,
-    /// Why the run failed, when it did.
+    /// Why the task failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub failure: Option<String>,
@@ -234,19 +234,19 @@ pub struct WorkflowRunDoc {
     /// The validated input.
     #[schema(value_type = Object)]
     pub input: Value,
-    /// When the run was created.
+    /// When the task was created.
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
-    /// When the run row was last written.
+    /// When the task row was last written.
     #[schema(value_type = String, format = DateTime)]
     pub updated_at: DateTime<Utc>,
-    /// When the run reached a terminal state.
+    /// When the task reached a terminal state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub ended_at: Option<DateTime<Utc>>,
 }
 
-/// The body of `POST …/workflows/{workflow}/runs`.
+/// The body of `POST …/workflows/{workflow}/tasks`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StartWorkflowRunRequest {
@@ -261,26 +261,26 @@ fn empty_object() -> Value {
     Value::Object(Default::default())
 }
 
-/// One human task as the API returns it (§11.4).
+/// One approval as the API returns it (§11.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct HumanTaskDoc {
-    /// Task id.
+pub struct ApprovalDoc {
+    /// Approval id.
     pub id: String,
     /// Owning organization.
     pub org: String,
     /// Project the workflow belongs to.
     pub project: String,
-    /// The workflow run waiting on this task.
+    /// The workflow run waiting on this approval.
     pub workflow_run_id: String,
-    /// Dotted path of the `humanTask` step.
+    /// Dotted path of the `approval` step.
     pub step_path: String,
     /// The evaluated title.
     pub title: String,
     /// The evaluated description, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Users and groups that may resolve the task.
+    /// Users and groups that may resolve the approval.
     pub assignees: Vec<String>,
     /// Allowed decision strings.
     pub decisions: Vec<String>,
@@ -293,28 +293,28 @@ pub struct HumanTaskDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub values: Option<Value>,
-    /// `sub` of the principal that resolved the task.
+    /// `sub` of the principal that resolved the approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<String>,
-    /// When the task expires.
+    /// When the approval expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub expires_at: Option<DateTime<Utc>>,
-    /// When the task was created.
+    /// When the approval was created.
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
 }
 
-/// Query parameters of `GET /v1/human-tasks`.
+/// Query parameters of `GET /v1/approvals`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ListHumanTasksQuery {
-    /// The organization to list tasks in (required for bearer auth).
+pub struct ListApprovalsQuery {
+    /// The organization to list approvals in (required for bearer auth).
     #[serde(default)]
     #[param(value_type = Option<String>)]
     #[schema(value_type = Option<String>)]
     pub org: Option<OrgName>,
-    /// Restrict to tasks assigned to this `sub` or group; `me` is the caller.
+    /// Restrict to approvals assigned to this `sub` or group; `me` is the caller.
     #[serde(default)]
     pub assignee: Option<String>,
     /// Only `open` is listed (§11.4).
@@ -328,13 +328,13 @@ pub struct ListHumanTasksQuery {
     pub cursor: Option<String>,
 }
 
-/// The body of `POST /v1/human-tasks/{id}:resolve`.
+/// The body of `POST /v1/approvals/{id}:resolve`.
 #[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ResolveTaskRequest {
-    /// One of the task's allowed decisions.
+pub struct ResolveApprovalRequest {
+    /// One of the approval's allowed decisions.
     pub decision: String,
-    /// Form values, validated against the task's JSON Schema.
+    /// Form values, validated against the approval's JSON Schema.
     #[serde(default = "empty_object")]
     #[schema(value_type = Object)]
     pub values: Value,

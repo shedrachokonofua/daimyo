@@ -1,5 +1,5 @@
 //! Service tests that need PostgreSQL but no cluster: idempotency, the quota,
-//! Cedar denial, run-owned deletion and the outbox events.
+//! Cedar denial, task-owned deletion and the outbox events.
 //!
 //! These need the dev stack: `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
@@ -17,16 +17,16 @@ use daimyo_store::Store;
 use daimyo_store::sandboxes::{self, SandboxState};
 use daimyo_types::crd::{Duration as CrdDuration, Resources, SandboxClassSpec};
 use daimyo_types::events::SANDBOX_V1;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 
 /// The org the tests run in.
 const ORG: &str = "seven30";
-/// A run the run-principal tests own.
-const RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
-/// A run the run-principal tests do not own.
-const OTHER_RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V1";
+/// A task the task-principal tests own.
+const TASK: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+/// A task the task-principal tests do not own.
+const OTHER_TASK: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V1";
 /// The class every test creates from.
 const CLASS: &str = "shell";
 
@@ -63,12 +63,12 @@ fn user() -> Principal {
     }
 }
 
-fn run_principal(run: &str) -> Principal {
-    Principal::Run {
+fn task_principal(task: &str) -> Principal {
+    Principal::Task {
         org: OrgName::new(ORG).unwrap(),
         project: ProjectName::new("siege").unwrap(),
         agent: AgentName::new("siege").unwrap(),
-        run: RunId::new(run).unwrap(),
+        task: TaskId::new(task).unwrap(),
         revision: RevisionId::new("r-1").unwrap(),
         act: None,
     }
@@ -130,8 +130,8 @@ async fn seed(store: &Store, ready: bool) {
     tx.commit().await.expect("commit");
 }
 
-/// The run a run principal owns, with a deadline one hour out.
-async fn seed_run(store: &Store, run: &str) {
+/// The task a task principal owns, with a deadline one hour out.
+async fn seed_task(store: &Store, task: &str) {
     let mut tx = store.engine_tx().await.expect("tx");
     daimyo_store::revisions::insert(
         &mut tx,
@@ -146,16 +146,16 @@ async fn seed_run(store: &Store, run: &str) {
     )
     .await
     .expect("revision");
-    daimyo_store::runs::insert(
+    daimyo_store::tasks::insert(
         &mut tx,
-        &daimyo_store::runs::NewRun {
-            id: RunId::new(run).unwrap(),
+        &daimyo_store::tasks::NewTask {
+            id: TaskId::new(task).unwrap(),
             org: OrgName::new(ORG).unwrap(),
             project: ProjectName::new("siege").unwrap(),
             agent: AgentName::new("siege").unwrap(),
             operation: daimyo_types::ids::OperationName::new("attack").unwrap(),
             revision: RevisionId::new("r-1").unwrap(),
-            state: daimyo_types::run::RunState::Running,
+            state: daimyo_types::task::TaskState::Running,
             input: json!({}),
             trigger: json!({"kind": "api", "by": "user:shdrch"}),
             principal: "user:shdrch".to_owned(),
@@ -165,7 +165,7 @@ async fn seed_run(store: &Store, run: &str) {
         },
     )
     .await
-    .expect("run");
+    .expect("task");
     tx.commit().await.expect("commit");
 }
 
@@ -328,22 +328,22 @@ async fn a_deleted_sandbox_stops_counting_against_the_quota() {
 }
 
 #[tokio::test]
-async fn a_run_principal_may_not_use_another_runs_sandbox() {
+async fn a_task_principal_may_not_use_another_tasks_sandbox() {
     let store = store().await;
     seed(&store, true).await;
-    seed_run(&store, RUN).await;
+    seed_task(&store, TASK).await;
     let service = permitting_service(store.share());
 
-    // The sandbox exists and belongs to another run.
+    // The sandbox exists and belongs to another task.
     let mut tx = store.engine_tx().await.expect("tx");
     sandboxes::insert(
         &mut tx,
         &sandboxes::NewSandbox {
-            id: RUN.to_owned(),
+            id: TASK.to_owned(),
             org: OrgName::new(ORG).unwrap(),
             class: CLASS.to_owned(),
-            owner_kind: sandboxes::OwnerKind::Run,
-            owner: OTHER_RUN.to_owned(),
+            owner_kind: sandboxes::OwnerKind::Task,
+            owner: OTHER_TASK.to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({}),
         },
@@ -352,7 +352,7 @@ async fn a_run_principal_may_not_use_another_runs_sandbox() {
     .expect("insert");
     sandboxes::transition(
         &mut tx,
-        RUN,
+        TASK,
         SandboxState::Creating,
         SandboxState::Ready,
         None,
@@ -362,32 +362,32 @@ async fn a_run_principal_may_not_use_another_runs_sandbox() {
     tx.commit().await.expect("commit");
 
     let problem = service
-        .get(&run_principal(RUN), RUN)
+        .get(&task_principal(TASK), TASK)
         .await
-        .expect_err("another run's sandbox must be refused");
+        .expect_err("another task's sandbox must be refused");
     assert_eq!(problem.kind, ProblemKind::PolicyDenied);
     assert!(
         problem.extra["policies"]
             .as_array()
             .is_some_and(|policies| policies
                 .iter()
-                .any(|policy| policy == "baseline-run-sandbox-owner")),
+                .any(|policy| policy == "baseline-task-sandbox-owner")),
         "the determining policy must be named: {:?}",
         problem.extra
     );
 }
 
 #[tokio::test]
-async fn a_run_principal_may_only_create_classes_its_revision_lists() {
+async fn a_task_principal_may_only_create_classes_its_revision_lists() {
     let store = store().await;
     seed(&store, true).await;
-    seed_run(&store, RUN).await;
+    seed_task(&store, TASK).await;
     let service = permitting_service(store.share());
 
     // The revision lists `shell`, so `browser` is refused before anything else.
     let problem = service
         .create(
-            &run_principal(RUN),
+            &task_principal(TASK),
             CreateSandbox {
                 class: "browser".to_owned(),
                 ttl: Some(TimeDelta::minutes(30)),
@@ -403,7 +403,7 @@ async fn a_run_principal_may_only_create_classes_its_revision_lists() {
             .as_array()
             .is_some_and(|policies| policies
                 .iter()
-                .any(|policy| policy == "baseline-run-sandboxes")),
+                .any(|policy| policy == "baseline-task-sandboxes")),
         "the determining policy must be named: {:?}",
         problem.extra
     );
@@ -458,20 +458,20 @@ async fn state_changes_are_emitted_to_the_outbox() {
 }
 
 #[tokio::test]
-async fn a_run_ending_deletes_its_sandboxes() {
+async fn a_task_ending_deletes_its_sandboxes() {
     let store = store().await;
     seed(&store, true).await;
-    seed_run(&store, RUN).await;
+    seed_task(&store, TASK).await;
 
     let mut tx = store.engine_tx().await.expect("tx");
-    for (index, owner) in [RUN, OTHER_RUN].iter().enumerate() {
+    for (index, owner) in [TASK, OTHER_TASK].iter().enumerate() {
         sandboxes::insert(
             &mut tx,
             &sandboxes::NewSandbox {
                 id: format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{index}"),
                 org: OrgName::new(ORG).unwrap(),
                 class: CLASS.to_owned(),
-                owner_kind: sandboxes::OwnerKind::Run,
+                owner_kind: sandboxes::OwnerKind::Task,
                 owner: (*owner).to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
@@ -493,20 +493,20 @@ async fn a_run_ending_deletes_its_sandboxes() {
 
     // The pod does not exist, so deleting it is a no-op the reaper tolerates.
     service(store.share())
-        .delete_owned_by_run(&RunId::new(RUN).unwrap())
+        .delete_owned_by_task(&TaskId::new(TASK).unwrap())
         .await
-        .expect("the run's sandboxes are gone");
+        .expect("the task's sandboxes are gone");
 
     let mut tx = store.engine_tx().await.expect("tx");
-    let mine = sandboxes::list_owned_by_run(&mut tx, RUN)
+    let mine = sandboxes::list_owned_by_task(&mut tx, TASK)
         .await
         .expect("list");
-    let theirs = sandboxes::list_owned_by_run(&mut tx, OTHER_RUN)
+    let theirs = sandboxes::list_owned_by_task(&mut tx, OTHER_TASK)
         .await
         .expect("list");
     drop(tx);
-    assert!(mine.is_empty(), "the run's own sandboxes are deleted");
-    assert_eq!(theirs.len(), 1, "another run's sandbox is untouched");
+    assert!(mine.is_empty(), "the task's own sandboxes are deleted");
+    assert_eq!(theirs.len(), 1, "another task's sandbox is untouched");
 }
 
 #[tokio::test]

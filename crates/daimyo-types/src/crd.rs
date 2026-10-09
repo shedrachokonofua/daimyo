@@ -209,17 +209,17 @@ pub struct Issuer {
 pub struct Namespaces {
     /// Namespace holding the org's CRDs and schema ConfigMaps.
     pub config: String,
-    /// Namespace run pods are created in.
-    pub runs: String,
+    /// Namespace task pods are created in.
+    pub tasks: String,
 }
 
 /// Concurrency quotas (§17).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Quotas {
-    /// Concurrent runs allowed; defaults to 10 (§17).
+    /// Concurrent tasks allowed; defaults to 10 (§17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub concurrent_runs: Option<u32>,
+    pub concurrent_tasks: Option<u32>,
     /// Concurrent sandboxes allowed; defaults to 10 (§17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrent_sandboxes: Option<u32>,
@@ -229,9 +229,9 @@ pub struct Quotas {
 }
 
 impl Quotas {
-    /// The concurrent-run quota, defaulting to 10 (§17).
-    pub fn concurrent_runs(&self) -> u32 {
-        self.concurrent_runs.unwrap_or(10)
+    /// The concurrent-task quota, defaulting to 10 (§17).
+    pub fn concurrent_tasks(&self) -> u32 {
+        self.concurrent_tasks.unwrap_or(10)
     }
 
     /// The concurrent-sandbox quota, defaulting to 10 (§17).
@@ -318,7 +318,7 @@ pub struct Webhook {
 pub struct OrgSpec {
     /// Trusted OIDC issuers.
     pub issuers: Vec<Issuer>,
-    /// Config and run namespaces.
+    /// Config and task namespaces.
     pub namespaces: Namespaces,
     /// Org-wide quotas.
     #[serde(default)]
@@ -363,7 +363,7 @@ pub struct ProjectSpec {
     pub budget: Option<Budget>,
 }
 
-/// Container resources for a run pod (§6.1).
+/// Container resources for a task pod (§6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Resources {
     /// CPU request/limit, e.g. `1`.
@@ -518,9 +518,9 @@ pub struct HttpGrant {
 }
 
 /// How an mcp grant authenticates to its server (§9.1): a static secret
-/// from OpenBao, or a run token with the server as `aud`.
+/// from OpenBao, or a task token with the server as `aud`.
 ///
-/// Externally tagged (`auth: {secret: {...}}` or `auth: {runToken: {...}}`)
+/// Externally tagged (`auth: {secret: {...}}` or `auth: {taskToken: {...}}`)
 /// so the CRD schema stays structural.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -535,10 +535,10 @@ pub enum McpAuth {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
     },
-    /// A run token with the configured `aud`, for MCP servers that trust
+    /// A task token with the configured `aud`, for MCP servers that trust
     /// Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
-    RunToken {
-        /// Audience the run token is minted for.
+    TaskToken {
+        /// Audience the task token is minted for.
         audience: String,
     },
 }
@@ -575,17 +575,17 @@ pub struct GrantSpec {
     pub mcp: Option<McpGrant>,
 }
 
-/// A trigger starting runs from NATS events (§6.1).
+/// A trigger starting tasks from NATS events (§6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TriggerSpec {
     /// NATS subject to listen on.
     pub subject: String,
-    /// CEL filter deciding whether to start a run.
+    /// CEL filter deciding whether to start a task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// Operation to run.
     pub operation: OperationName,
-    /// CEL expression building the run input.
+    /// CEL expression building the task input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
 }
@@ -606,7 +606,7 @@ pub enum RevisionRef {
 pub struct EndpointSpec {
     /// Revision to route to.
     pub revision: RevisionRef,
-    /// Share of new runs routed here (0–100), for canaries (§15.3).
+    /// Share of new tasks routed here (0–100), for canaries (§15.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u8>,
 }
@@ -614,7 +614,7 @@ pub struct EndpointSpec {
 /// Sessions opt-in and bounds for an agent (§11a.1).
 ///
 /// Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl,
-/// maxLifetime}`; agents without it only ever serve one-shot runs. The
+/// maxLifetime}`; agents without it only ever serve one-shot tasks. The
 /// defaults come from §17 (idle TTL 10 min, max lifetime 7 d), the bounds
 /// (24 h, 30 d) are enforced at session creation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -693,7 +693,7 @@ pub struct AgentSpec {
     /// Named endpoints.
     #[serde(default)]
     pub endpoints: BTreeMap<String, EndpointSpec>,
-    /// Session support (§11a.1); absent means one-shot runs only.
+    /// Session support (§11a.1); absent means one-shot tasks only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<SessionsSpec>,
 }
@@ -760,9 +760,9 @@ pub fn config_namespace(org: &OrgName) -> String {
     format!("org-{org}")
 }
 
-/// Returns the `<org>-runs` namespace run pods are created in (§6.1).
-pub fn runs_namespace(org: &OrgName) -> String {
-    format!("{org}-runs")
+/// Returns the `<org>-tasks` namespace task pods are created in (§6.1).
+pub fn tasks_namespace(org: &OrgName) -> String {
+    format!("{org}-tasks")
 }
 
 /// Returns the resource labels Daimyo applies to every object it creates.
@@ -938,8 +938,8 @@ mod tests {
                     "requiredClaims": { "namespace_path": "seven30*" }
                 }
             ],
-            "namespaces": { "config": "org-seven30", "runs": "seven30-runs" },
-            "quotas": { "concurrentRuns": 10, "concurrentSandboxes": 10 },
+            "namespaces": { "config": "org-seven30", "tasks": "seven30-tasks" },
+            "quotas": { "concurrentTasks": 10, "concurrentSandboxes": 10 },
             "budget": { "monthlyUsd": 500.0 },
             "storage": { "bucket": "daimyo-seven30" },
             "secrets": { "openbaoPath": "orgs/seven30" },
@@ -960,7 +960,7 @@ mod tests {
             Some(&"seven30*".to_owned()),
             "the GitLab issuer carries requiredClaims"
         );
-        assert_eq!(spec.quotas.concurrent_runs(), 10);
+        assert_eq!(spec.quotas.concurrent_tasks(), 10);
         assert_eq!(spec.budget.monthly_usd, Some(500.0));
         assert_eq!(
             spec.git.as_ref().unwrap().base_url.as_str(),
@@ -976,7 +976,7 @@ mod tests {
     fn org_spec_git_is_optional() {
         let spec: OrgSpec = serde_json::from_value(json!({
             "issuers": [],
-            "namespaces": { "config": "org-seven30", "runs": "seven30-runs" },
+            "namespaces": { "config": "org-seven30", "tasks": "seven30-tasks" },
             "storage": { "bucket": "daimyo-seven30" },
             "secrets": { "openbaoPath": "orgs/seven30" }
         }))
@@ -1005,7 +1005,7 @@ mod tests {
         let project = ProjectName::new("marrow").unwrap();
         let agent = AgentName::new("marrow").unwrap();
         assert_eq!(config_namespace(&org), "org-seven30");
-        assert_eq!(runs_namespace(&org), "seven30-runs");
+        assert_eq!(tasks_namespace(&org), "seven30-tasks");
         let labels = labels(&org, Some(&project), Some(&agent));
         assert_eq!(labels["daimyo.shdr.ch/org"], "seven30");
         assert_eq!(labels["daimyo.shdr.ch/project"], "marrow");
@@ -1083,7 +1083,7 @@ mod tests {
     #[test]
     fn concurrent_sessions_quota_defaults_to_five() {
         let quotas = Quotas::default();
-        assert_eq!(quotas.concurrent_runs(), 10);
+        assert_eq!(quotas.concurrent_tasks(), 10);
         assert_eq!(quotas.concurrent_sessions(), 5);
         let quotas = Quotas {
             concurrent_sessions: Some(2),
@@ -1160,7 +1160,7 @@ impl WorkflowSpec {
 /// The workflow's input declaration (§11.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkflowInput {
-    /// JSON Schema the run input is validated against.
+    /// JSON Schema the task input is validated against.
     pub schema: FreeformJson,
 }
 
@@ -1169,7 +1169,7 @@ pub struct WorkflowInput {
 pub struct WorkflowTrigger {
     /// NATS subject to listen on.
     pub subject: String,
-    /// CEL filter deciding whether to start a run.
+    /// CEL filter deciding whether to start a task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// CEL expression building the workflow input.
@@ -1219,7 +1219,7 @@ impl schemars::JsonSchema for WorkflowStep {
                 "retry": {"type": "object"},
                 "onFailure": {"type": "object"},
                 "agent": {"type": "object"},
-                "humanTask": {"type": "object"},
+                "approval": {"type": "object"},
                 "waitEvent": {"type": "object"},
                 "timer": {"type": "object"},
                 "parallel": {"type": "object"},
@@ -1235,13 +1235,10 @@ impl schemars::JsonSchema for WorkflowStep {
 }
 impl WorkflowStep {
     fn collect_cel<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a str)>) {
-        if let StepKind::HumanTask(task) = &self.kind {
-            out.push((format!("{path}.humanTask.title"), task.title.as_str()));
-            if let Some(description) = &task.description {
-                out.push((
-                    format!("{path}.humanTask.description"),
-                    description.as_str(),
-                ));
+        if let StepKind::Approval(approval) = &self.kind {
+            out.push((format!("{path}.approval.title"), approval.title.as_str()));
+            if let Some(description) = &approval.description {
+                out.push((format!("{path}.approval.description"), description.as_str()));
             }
         }
         self.kind.collect_cel(path, out);
@@ -1279,10 +1276,10 @@ pub struct StepBackoff {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepKind {
-    /// Create a run of an agent's operation.
+    /// Create a task of an agent's operation.
     Agent(AgentStep),
-    /// Create a human task and wait for it to be resolved.
-    HumanTask(HumanTaskStep),
+    /// Create an approval and wait for it to be resolved.
+    Approval(ApprovalStep),
     /// Wait for a CloudEvent on a subject.
     WaitEvent(WaitEventStep),
     /// Wait for a duration or until a timestamp.
@@ -1323,7 +1320,7 @@ impl StepKind {
                     out.push((format!("{path}.agent.endpoint"), endpoint.as_str()));
                 }
             }
-            Self::HumanTask(_) => {}
+            Self::Approval(_) => {}
             Self::WaitEvent(step) => {
                 if let Some(filter) = &step.filter {
                     out.push((format!("{path}.waitEvent.filter"), filter.as_str()));
@@ -1430,39 +1427,39 @@ fn validate_kind(path: &str, kind: &StepKind) -> Result<(), String> {
             Ok(())
         }
         StepKind::Agent(_)
-        | StepKind::HumanTask(_)
+        | StepKind::Approval(_)
         | StepKind::WaitEvent(_)
         | StepKind::Timer(_)
         | StepKind::Workflow(_) => Ok(()),
     }
 }
 
-/// An `agent` step: one run of an operation (§11.1).
+/// An `agent` step: one task of an operation (§11.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentStep {
     /// Agent to run.
     pub agent: String,
     /// Operation of that agent.
     pub operation: String,
-    /// CEL expression building the run input.
+    /// CEL expression building the task input.
     pub input: String,
-    /// CEL expression naming the endpoint the run resolves; absent means `stable` (§14.1).
+    /// CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
 }
 
-/// A `humanTask` step (§11.1, §11.4).
+/// A `approval` step (§11.1, §11.4).
 ///
-/// `title` and `description` are CEL expressions evaluated when the task is
+/// `title` and `description` are CEL expressions evaluated when the approval is
 /// created; `form` is a JSON Schema (inline or a `configmap://` reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct HumanTaskStep {
-    /// CEL expression producing the task title.
+pub struct ApprovalStep {
+    /// CEL expression producing the approval title.
     pub title: String,
-    /// CEL expression producing the task description.
+    /// CEL expression producing the approval description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Users or groups allowed to resolve the task.
+    /// Users or groups allowed to resolve the approval.
     pub assignees: Vec<String>,
     /// JSON Schema form the resolution values validate against.
     pub form: FreeformJson,
@@ -1633,7 +1630,7 @@ spec:
         maxConcurrency: 5
         steps:
           - id: review
-            humanTask:
+            approval:
               title: '"Siege finding: " + item.title'
               assignees: ["group:seven30-developer"]
               form: { $ref: "configmap://siege-schemas/triage.form.json" }
@@ -1665,7 +1662,7 @@ spec:
         };
         assert_eq!(map.items, "steps.attack.output.findings");
         assert_eq!(map.max_concurrency, 5);
-        assert!(matches!(map.steps[0].kind, StepKind::HumanTask(_)));
+        assert!(matches!(map.steps[0].kind, StepKind::Approval(_)));
         assert_eq!(map.steps[0].timeout.unwrap().as_secs(), 72 * 3600);
         let StepKind::Condition {
             condition, then, ..
@@ -1695,7 +1692,7 @@ spec:
                 "triggers[0].input",
                 "steps.attack.agent.input",
                 "steps.triage.map.items",
-                "steps.triage.map.steps.review.humanTask.title",
+                "steps.triage.map.steps.review.approval.title",
                 "steps.triage.map.steps.file.condition",
                 "steps.triage.map.steps.file.then.issue.agent.input",
             ]

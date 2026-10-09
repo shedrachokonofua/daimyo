@@ -62,14 +62,14 @@ pub enum Command {
         #[command(subcommand)]
         action: AgentsAction,
     },
-    /// Start a run.
+    /// Start a task.
     Run {
         /// `<org>/<project>/<agent>.<operation>`.
         target: String,
         /// File holding the operation input as JSON.
         #[arg(short, long)]
         file: PathBuf,
-        /// Follow the run's events until it reaches a terminal state.
+        /// Follow the task's events until it reaches a terminal state.
         #[arg(long)]
         follow: bool,
         /// Endpoint to resolve the revision from; absent means `stable`.
@@ -99,11 +99,11 @@ pub enum Command {
         #[command(subcommand)]
         action: SessionsAction,
     },
-    /// Read, follow or cancel runs.
-    Runs {
+    /// Read, follow or cancel tasks.
+    Tasks {
         /// The subcommand.
         #[command(subcommand)]
-        action: RunsAction,
+        action: TasksAction,
     },
     /// Create, use or delete sandboxes (§14.4).
     Sandbox {
@@ -117,11 +117,11 @@ pub enum Command {
         #[command(subcommand)]
         action: WorkflowsAction,
     },
-    /// List or resolve human tasks.
-    Tasks {
+    /// List or resolve approvals.
+    Approvals {
         /// The subcommand.
         #[command(subcommand)]
-        action: TasksAction,
+        action: ApprovalsAction,
     },
     /// Compare per-fingerprint evaluation scores (M5 F6).
     Eval {
@@ -200,10 +200,10 @@ pub enum EvalAction {
     },
 }
 
-/// The `runs` subcommands.
+/// The `tasks` subcommands.
 #[derive(Debug, Subcommand)]
-pub enum RunsAction {
-    /// List runs.
+pub enum TasksAction {
+    /// List tasks.
     Ls {
         /// The organization (defaults to `--org`).
         #[arg(long)]
@@ -221,22 +221,22 @@ pub enum RunsAction {
         #[arg(long, default_value = "50")]
         limit: u32,
     },
-    /// Read one run.
+    /// Read one task.
     Get {
-        /// The run id.
+        /// The task id.
         id: String,
     },
-    /// Stream a run's events.
+    /// Stream a task's events.
     Events {
-        /// The run id.
+        /// The task id.
         id: String,
         /// Resume after this sequence.
         #[arg(long)]
         after: Option<i64>,
     },
-    /// Cancel a run.
+    /// Cancel a task.
     Cancel {
-        /// The run id.
+        /// The task id.
         id: String,
     },
 }
@@ -368,10 +368,10 @@ pub enum WorkflowsAction {
     },
 }
 
-/// The `tasks` subcommands.
+/// The `approvals` subcommands.
 #[derive(Debug, Subcommand)]
-pub enum TasksAction {
-    /// List human tasks.
+pub enum ApprovalsAction {
+    /// List approvals.
     Ls {
         /// The organization (defaults to `--org`).
         #[arg(long)]
@@ -386,9 +386,9 @@ pub enum TasksAction {
         #[arg(long, default_value = "50")]
         limit: u32,
     },
-    /// Resolve a human task.
+    /// Resolve an approval.
     Resolve {
-        /// The human task id.
+        /// The approval id.
         id: String,
         /// The decision.
         #[arg(long)]

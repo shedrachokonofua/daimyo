@@ -8,12 +8,12 @@ use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{TriggerInfo, TriggerKind};
+use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::json;
 
 use crate::dto::{StartWorkflowRunRequest, WorkflowRunDoc};
-use crate::routes::runs::AfterQuery;
+use crate::routes::tasks::AfterQuery;
 use crate::state::{ApiState, not_found};
 
 /// Path parameters of the workflow-run creation route.
@@ -32,7 +32,7 @@ pub struct WorkflowRunPath {
 
 /// `POST /v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs`.
 ///
-/// A repeated `Idempotency-Key` header returns the run the first call created.
+/// A repeated `Idempotency-Key` header returns the workflow run the first call created.
 #[utoipa::path(
     post,
     path = "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
@@ -97,7 +97,7 @@ pub async fn get_workflow_run(
 /// `POST /v1/workflow-runs/{id}:cancel`.
 ///
 /// The `:cancel` suffix is part of the `{id}` path segment, so it is stripped
-/// here before the run is resolved.
+/// here before the workflow run is resolved.
 #[utoipa::path(
     post,
     path = "/v1/workflow-runs/{id}:cancel",
@@ -151,7 +151,7 @@ pub async fn workflow_run_events(
     Query(query): Query<AfterQuery>,
 ) -> Response {
     // Reads are authorized through the workflow admission, which checks the
-    // run's own org.
+    // workflow run's own org.
     let view = match state.workflows.get(&principal, &id).await {
         Ok(view) => view,
         Err(problem) => return crate::problem_response(problem),
@@ -233,10 +233,10 @@ fn workflow_doc(view: &daimyo_workflow::WorkflowRunView) -> WorkflowRunDoc {
     }
 }
 
-/// A 422 for a human-tasks `state` other than `open`.
+/// A 422 for an approvals `state` other than `open`.
 pub fn state_not_open(state: &str) -> Problem {
     Problem::new(ProblemKind::InvalidInput)
-        .with_detail(format!("only open human tasks are listed, not {state:?}"))
+        .with_detail(format!("only open approvals are listed, not {state:?}"))
         .with_extra(
             "errors",
             json!([{ "field": "state", "message": "must be open" }]),

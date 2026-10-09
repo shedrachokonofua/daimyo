@@ -112,7 +112,7 @@ mod tempfile_path {
         pub fn new() -> std::io::Result<Self> {
             let path = std::env::temp_dir().join(format!(
                 "daimyo-bao-{}",
-                daimyo_types::ids::RunId::generate()
+                daimyo_types::ids::TaskId::generate()
             ));
             let file = std::fs::File::create(&path)?;
             Ok(Self { path, file })

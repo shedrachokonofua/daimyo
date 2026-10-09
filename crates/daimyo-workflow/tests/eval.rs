@@ -17,12 +17,12 @@ use daimyo_authz::Authorizer;
 use daimyo_store::workflow_runs::WorkflowRunState;
 use daimyo_store::{Store, workflow_runs, workflows};
 use daimyo_types::crd::WorkflowSpec;
-use daimyo_types::ids::{OrgName, RunId};
+use daimyo_types::ids::{OrgName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use daimyo_workflow::{
-    CreateRunRequest, RunLauncher, RunRef, StartWorkflow, WorkflowAdmission, WorkflowDeps,
+    CreateTaskRequest, StartWorkflow, TaskLauncher, TaskRef, WorkflowAdmission, WorkflowDeps,
     WorkflowEngine,
 };
 use serde_json::{Value, json};
@@ -78,13 +78,13 @@ fn five_rows() -> Value {
 }
 
 /// An in-memory launcher keyed on `(agent, operation)`, idempotent on the
-/// run's idempotency key like the production launcher.
+/// task's idempotency key like the production launcher.
 struct EvalLauncher {
     inner: Mutex<EvalInner>,
 }
 
 struct EvalInner {
-    runs: HashMap<String, (RunState, Value)>,
+    tasks: HashMap<String, (TaskState, Value)>,
     by_key: HashMap<String, String>,
     /// `(endpoint, input)` of every `marrow/shape` start.
     marrow_starts: Vec<(Option<String>, Value)>,
@@ -96,7 +96,7 @@ impl EvalLauncher {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(EvalInner {
-                runs: HashMap::new(),
+                tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 marrow_starts: Vec::new(),
                 reads: 0,
@@ -124,16 +124,16 @@ impl EvalLauncher {
 }
 
 #[async_trait]
-impl RunLauncher for EvalLauncher {
-    async fn start_run(
+impl TaskLauncher for EvalLauncher {
+    async fn start_task(
         &self,
         _principal: &Principal,
-        req: CreateRunRequest,
-    ) -> Result<RunRef, Problem> {
+        req: CreateTaskRequest,
+    ) -> Result<TaskRef, Problem> {
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
-            return Ok(RunRef {
-                id: existing.parse().expect("run id"),
+            return Ok(TaskRef {
+                id: existing.parse().expect("task id"),
             });
         }
         let key = format!("{}/{}", req.agent, req.operation);
@@ -180,21 +180,21 @@ impl RunLauncher for EvalLauncher {
                     .with_detail(format!("no script for {other}")));
             }
         };
-        let id = RunId::generate();
+        let id = TaskId::generate();
         inner
-            .runs
-            .insert(id.to_string(), (RunState::Succeeded, output));
+            .tasks
+            .insert(id.to_string(), (TaskState::Succeeded, output));
         inner
             .by_key
             .insert(req.idempotency_key.clone(), id.to_string());
-        Ok(RunRef { id })
+        Ok(TaskRef { id })
     }
 
-    async fn run_state(&self, run: &RunId) -> Result<(RunState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
-            .runs
-            .get(run.as_str())
+            .tasks
+            .get(task.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
         let value = existing.0.is_terminal().then(|| existing.1.clone());
         Ok((existing.0, value))
@@ -224,12 +224,12 @@ fn permit_workflows() -> Authorizer {
             r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
         ),
         (
-            "org-task-read",
-            r#"permit(principal, action == Action::"humantask::read", resource is HumanTask);"#,
+            "org-approval-read",
+            r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
         ),
         (
-            "org-task-resolve",
-            r#"permit(principal, action == Action::"humantask::resolve", resource is HumanTask);"#,
+            "org-approval-resolve",
+            r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
         ),
     ];
     let owned: Vec<(String, String)> = permits
@@ -259,7 +259,7 @@ impl World {
         let launcher = EvalLauncher::new();
         let deps = Arc::new(WorkflowDeps {
             store: store.share(),
-            runs: launcher.clone(),
+            tasks: launcher.clone(),
             replica_id: "test".to_owned(),
         });
         Self {
@@ -304,7 +304,7 @@ impl World {
         view.id
     }
 
-    /// Advances until the run is terminal or `limit` rounds pass.
+    /// Advances until the workflow run is terminal or `limit` rounds pass.
     async fn drain(&self, id: &str, limit: usize) -> WorkflowRunState {
         for _ in 0..limit {
             daimyo_workflow::advance_until_idle(&self.deps, id)
@@ -361,7 +361,11 @@ async fn evaluate_workflow_scores_both_endpoints() {
         )
         .await;
     let state = world.drain(&id, 20).await;
-    assert_eq!(state, WorkflowRunState::Succeeded, "run {id} {state:?}");
+    assert_eq!(
+        state,
+        WorkflowRunState::Succeeded,
+        "workflow run {id} {state:?}"
+    );
 
     let endpoints = world.launcher.marrow_endpoints();
     assert_eq!(
@@ -370,7 +374,7 @@ async fn evaluate_workflow_scores_both_endpoints() {
             .filter(|endpoint| endpoint.as_deref() == Some("stable"))
             .count(),
         5,
-        "five A-side runs resolve stable"
+        "five A-side tasks resolve stable"
     );
     assert_eq!(
         endpoints
@@ -378,7 +382,7 @@ async fn evaluate_workflow_scores_both_endpoints() {
             .filter(|endpoint| endpoint.as_deref() == Some("canary"))
             .count(),
         5,
-        "five B-side runs resolve canary"
+        "five B-side tasks resolve canary"
     );
     assert_eq!(world.launcher.reads(), 1, "the read step runs once");
     assert_eq!(world.launcher.scores(), 10, "two scores per row");
@@ -388,7 +392,7 @@ async fn evaluate_workflow_scores_both_endpoints() {
         .await
         .expect("get")
         .expect("row");
-    let output = row.output.expect("succeeded runs carry output");
+    let output = row.output.expect("succeeded workflow runs carry output");
     let rows = output
         .get("evaluate")
         .and_then(|evaluate| evaluate.get("output"))

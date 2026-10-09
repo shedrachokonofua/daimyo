@@ -29,7 +29,7 @@ pub struct DatasetPath {
 
 /// `PUT /v1/orgs/{org}/datasets/{name}`.
 ///
-/// Requires `dataset::write` on the dataset; runs may never write org
+/// Requires `dataset::write` on the dataset; tasks may never write org
 /// datasets. The engine audits the write.
 #[utoipa::path(
     put,
@@ -79,7 +79,7 @@ pub async fn put_dataset(
 
 /// `GET /v1/orgs/{org}/datasets/{name}`.
 ///
-/// Requires `dataset::read` on the dataset (users, services and runs of the
+/// Requires `dataset::read` on the dataset (users, services and tasks of the
 /// org may read).
 #[utoipa::path(
     get,

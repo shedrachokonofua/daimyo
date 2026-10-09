@@ -1,4 +1,4 @@
-//! Integration tests for the store: migrations, row-level security, the run
+//! Integration tests for the store: migrations, row-level security, the task
 //! transition contract and advisory locks.
 //!
 //! These need the dev stack: `task dev:up`, then
@@ -11,11 +11,11 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
-use daimyo_types::events::{CloudEvent, RUN_STATE_V1, RunSubjectKind, run_subject, source};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
-use daimyo_types::run::{FailureReason, RunState};
+use daimyo_types::events::{CloudEvent, TASK_STATE_V1, TaskSubjectKind, source, task_subject};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{FailureReason, TaskState};
 
-use daimyo_store::runs::{self, NewRun, RunPatch};
+use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{LockKey, Store};
 
 /// The maintenance database URL; tests create their own database inside it.
@@ -53,10 +53,10 @@ async fn fresh_database() -> String {
     url_for(&base, "daimyo", &name)
 }
 
-/// Builds a run row ready to insert.
-fn new_run(state: RunState) -> NewRun {
-    NewRun {
-        id: RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+/// Builds a task row ready to insert.
+fn new_task(state: TaskState) -> NewTask {
+    NewTask {
+        id: TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
         org: OrgName::new("seven30").unwrap(),
         project: ProjectName::new("marrow").unwrap(),
         agent: AgentName::new("marrow").unwrap(),
@@ -72,28 +72,28 @@ fn new_run(state: RunState) -> NewRun {
     }
 }
 
-/// A state event for the given run.
-fn state_event(run: &RunId, sequence: i64, state: &str) -> CloudEvent {
+/// A state event for the given task.
+fn state_event(task: &TaskId, sequence: i64, state: &str) -> CloudEvent {
     CloudEvent::new(
         source(
             &OrgName::new("seven30").unwrap(),
             &ProjectName::new("marrow").unwrap(),
         ),
-        format!("agents/marrow/runs/{run}"),
-        RUN_STATE_V1,
+        format!("agents/marrow/tasks/{task}"),
+        TASK_STATE_V1,
         sequence,
         json!({"state": state}),
     )
 }
 
-/// The subject a run's state events are published on.
-fn subject(run: &RunId) -> String {
-    run_subject(
+/// The subject a task's state events are published on.
+fn subject(task: &TaskId) -> String {
+    task_subject(
         &OrgName::new("seven30").unwrap(),
         &ProjectName::new("marrow").unwrap(),
         &AgentName::new("marrow").unwrap(),
-        run,
-        RunSubjectKind::State,
+        task,
+        TaskSubjectKind::State,
     )
 }
 
@@ -109,10 +109,10 @@ async fn migrations_apply_to_an_empty_database() {
     .await
     .expect("connect");
     let mut tx = store.engine_tx().await.expect("tx");
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
         .fetch_one(&mut *tx)
         .await
-        .expect("runs table exists");
+        .expect("tasks table exists");
     assert_eq!(count, 0);
 }
 
@@ -189,41 +189,41 @@ async fn transition_rejects_stale_state_and_writes_event_and_outbox_atomically()
     Store::migrate(&owner_url).await.expect("migrate");
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
 
-    let run = new_run(RunState::Pending);
-    runs::insert(&mut conn, &run).await.expect("insert run");
+    let task = new_task(TaskState::Pending);
+    tasks::insert(&mut conn, &task).await.expect("insert task");
 
-    let event = state_event(&run.id, 0, "running");
-    let transitioned = runs::transition(
+    let event = state_event(&task.id, 0, "running");
+    let transitioned = tasks::transition(
         &mut conn,
-        &run.id,
-        RunState::Pending,
-        RunState::Running,
+        &task.id,
+        TaskState::Pending,
+        TaskState::Running,
         None,
-        RunPatch::default(),
+        TaskPatch::default(),
         event,
-        &subject(&run.id),
+        &subject(&task.id),
     )
     .await
     .expect("transition");
     assert_eq!(transitioned.sequence, 1);
-    assert_eq!(transitioned.run.state, RunState::Running);
+    assert_eq!(transitioned.task.state, TaskState::Running);
 
     // A second transition from the same `from` is stale.
-    let stale = runs::transition(
+    let stale = tasks::transition(
         &mut conn,
-        &run.id,
-        RunState::Pending,
-        RunState::Running,
+        &task.id,
+        TaskState::Pending,
+        TaskState::Running,
         None,
-        RunPatch::default(),
-        state_event(&run.id, 0, "running"),
-        &subject(&run.id),
+        TaskPatch::default(),
+        state_event(&task.id, 0, "running"),
+        &subject(&task.id),
     )
     .await;
     assert!(matches!(stale, Err(daimyo_store::StoreError::StaleState)));
 
     // Exactly one event and one outbox row exist, and they carry the sequence.
-    let events = sqlx::query("SELECT sequence, event FROM run_events")
+    let events = sqlx::query("SELECT sequence, event FROM task_events")
         .fetch_all(&mut conn)
         .await
         .expect("events");
@@ -231,14 +231,14 @@ async fn transition_rejects_stale_state_and_writes_event_and_outbox_atomically()
     let event_json: Value = events[0].get("event");
     assert_eq!(events[0].get::<i64, _>("sequence"), 1);
     assert_eq!(event_json["sequence"], 1);
-    assert_eq!(event_json["type"], RUN_STATE_V1);
+    assert_eq!(event_json["type"], TASK_STATE_V1);
 
     let outbox = sqlx::query("SELECT subject, event, published_at FROM outbox")
         .fetch_all(&mut conn)
         .await
         .expect("outbox");
     assert_eq!(outbox.len(), 1);
-    assert_eq!(outbox[0].get::<String, _>("subject"), subject(&run.id));
+    assert_eq!(outbox[0].get::<String, _>("subject"), subject(&task.id));
     assert!(
         outbox[0]
             .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("published_at")
@@ -248,24 +248,24 @@ async fn transition_rejects_stale_state_and_writes_event_and_outbox_atomically()
 }
 
 #[tokio::test]
-async fn sequences_are_gapless_per_run() {
+async fn sequences_are_gapless_per_task() {
     let owner_url = fresh_database().await;
     Store::migrate(&owner_url).await.expect("migrate");
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
 
-    let run = new_run(RunState::Pending);
-    runs::insert(&mut conn, &run).await.expect("insert run");
+    let task = new_task(TaskState::Pending);
+    tasks::insert(&mut conn, &task).await.expect("insert task");
 
     let steps = [
-        (RunState::Pending, RunState::Admitted),
-        (RunState::Admitted, RunState::Starting),
-        (RunState::Starting, RunState::Running),
-        (RunState::Running, RunState::Succeeded),
+        (TaskState::Pending, TaskState::Admitted),
+        (TaskState::Admitted, TaskState::Starting),
+        (TaskState::Starting, TaskState::Running),
+        (TaskState::Running, TaskState::Succeeded),
     ];
     for (index, (from, to)) in steps.iter().enumerate() {
-        let transitioned = runs::transition(
+        let transitioned = tasks::transition(
             &mut conn,
-            &run.id,
+            &task.id,
             *from,
             *to,
             if to.is_terminal() {
@@ -273,30 +273,30 @@ async fn sequences_are_gapless_per_run() {
             } else {
                 None
             },
-            RunPatch {
+            TaskPatch {
                 ended: to.is_terminal(),
-                ..RunPatch::default()
+                ..TaskPatch::default()
             },
-            state_event(&run.id, 0, &to.to_string()),
-            &subject(&run.id),
+            state_event(&task.id, 0, &to.to_string()),
+            &subject(&task.id),
         )
         .await
         .expect("transition");
         assert_eq!(transitioned.sequence, index as i64 + 1);
-        assert_eq!(transitioned.run.state, *to);
+        assert_eq!(transitioned.task.state, *to);
     }
 
     let sequences: Vec<i64> =
-        sqlx::query_scalar("SELECT sequence FROM run_events ORDER BY sequence")
+        sqlx::query_scalar("SELECT sequence FROM task_events ORDER BY sequence")
             .fetch_all(&mut conn)
             .await
             .expect("sequences");
     assert_eq!(sequences, vec![1, 2, 3, 4]);
-    let row = runs::get(&mut conn, &run.id)
+    let row = tasks::get(&mut conn, &task.id)
         .await
         .expect("get")
         .expect("row");
-    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded);
     assert_eq!(row.failure_reason, Some(FailureReason::Limits));
     assert!(row.ended_at.is_some());
 }

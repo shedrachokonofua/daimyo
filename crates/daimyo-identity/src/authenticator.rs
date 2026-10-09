@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
 use serde::Deserialize;
@@ -46,16 +46,16 @@ impl IssuerConfig {
     }
 }
 
-/// Verifies run tokens against Daimyo's own JWKS, without an HTTP fetch.
+/// Verifies task tokens against Daimyo's own JWKS, without an HTTP fetch.
 #[derive(Clone, Debug)]
-pub struct RunTokenVerifier {
+pub struct TaskTokenVerifier {
     /// Issuer base URL; an org's issuer is `<base>/orgs/<org>`.
     pub base_url: Url,
     keys: Jwks,
 }
 
-impl RunTokenVerifier {
-    /// Verifies run tokens against an already-fetched JWKS for every org under `base_url`.
+impl TaskTokenVerifier {
+    /// Verifies task tokens against an already-fetched JWKS for every org under `base_url`.
     pub fn new(base_url: Url, keys: Jwks) -> Self {
         Self { base_url, keys }
     }
@@ -66,13 +66,13 @@ impl RunTokenVerifier {
     }
 }
 
-/// JWKS cache plus run-token verification (§7.1).
+/// JWKS cache plus task-token verification (§7.1).
 ///
 /// Each external issuer keeps one JWKS document. An unknown `kid` refreshes it,
 /// but never more often than [`MIN_JWKS_REFRESH`].
 pub struct Authenticator {
     http: reqwest::Client,
-    run_issuer: RunTokenVerifier,
+    task_issuer: TaskTokenVerifier,
     cache: Mutex<HashMap<String, CachedJwks>>,
     now: fn() -> DateTime<Utc>,
 }
@@ -85,17 +85,17 @@ struct CachedJwks {
 }
 
 impl Authenticator {
-    /// Builds an authenticator. `run_issuer` verifies Daimyo-issued run tokens locally.
-    pub fn new(http: reqwest::Client, run_issuer: RunTokenVerifier) -> Self {
+    /// Builds an authenticator. `task_issuer` verifies Daimyo-issued task tokens locally.
+    pub fn new(http: reqwest::Client, task_issuer: TaskTokenVerifier) -> Self {
         Self {
             http,
-            run_issuer,
+            task_issuer,
             cache: Mutex::new(HashMap::new()),
             now: Utc::now,
         }
     }
 
-    /// Authenticates `bearer` for `org` against `issuers`, or as a run token.
+    /// Authenticates `bearer` for `org` against `issuers`, or as a task token.
     ///
     /// `issuers` is the org's configured list (`Org.spec.issuers`); this method
     /// does not read the database itself. Issuer URLs compare equal ignoring a
@@ -112,8 +112,8 @@ impl Authenticator {
             .get("iss")
             .and_then(Value::as_str)
             .ok_or(AuthError::InvalidClaims)?;
-        if issuer_eq(iss, self.run_issuer.issuer_url(org).as_str()) {
-            return self.verify_run(org, bearer);
+        if issuer_eq(iss, self.task_issuer.issuer_url(org).as_str()) {
+            return self.verify_task(org, bearer);
         }
         let mut matching = issuers
             .iter()
@@ -154,10 +154,10 @@ impl Authenticator {
         map_external(org, issuer, &claims)
     }
 
-    fn verify_run(&self, org: &OrgName, bearer: &str) -> Result<Principal, AuthError> {
+    fn verify_task(&self, org: &OrgName, bearer: &str) -> Result<Principal, AuthError> {
         let kid = jwt::unverified_kid(bearer)?.ok_or(AuthError::UnknownKey)?;
         let key = self
-            .run_issuer
+            .task_issuer
             .keys
             .find(&kid)
             .ok_or(AuthError::UnknownKey)?;
@@ -165,11 +165,11 @@ impl Authenticator {
             bearer,
             key,
             &["daimyo".to_owned()],
-            Some(self.run_issuer.issuer_url(org).as_str()),
+            Some(self.task_issuer.issuer_url(org).as_str()),
         )?;
-        let claims: RunTokenClaims =
-            serde_json::from_value(claims).map_err(|_| AuthError::InvalidRunToken)?;
-        map_run(org, claims)
+        let claims: TaskTokenClaims =
+            serde_json::from_value(claims).map_err(|_| AuthError::InvalidTaskToken)?;
+        map_task(org, claims)
     }
 
     async fn keys_for(&self, issuer: &IssuerConfig, kid: &str) -> Result<JwkSet, AuthError> {
@@ -210,13 +210,13 @@ impl Authenticator {
 impl std::fmt::Debug for Authenticator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Authenticator")
-            .field("run_issuer", &self.run_issuer.base_url.as_str())
+            .field("task_issuer", &self.task_issuer.base_url.as_str())
             .finish()
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct RunTokenClaims {
+struct TaskTokenClaims {
     sub: String,
     org: String,
     project: String,
@@ -263,7 +263,7 @@ fn map_external(
 
 /// Every `required_claims` entry must match the token's claim value.
 ///
-/// A pattern without wildcards requires an exact match; `*` matches any run
+/// A pattern without wildcards requires an exact match; `*` matches any task
 /// of characters and `?` any single character, so one shared issuer (e.g.
 /// GitLab) can be scoped per org (`namespace_path: "seven30*"`). A missing
 /// or non-string claim, or a value the pattern does not match, rejects the
@@ -281,7 +281,7 @@ fn check_required_claims(claims: &Value, required: &[(String, String)]) -> Resul
     Ok(())
 }
 
-/// `*` matches any (possibly empty) run, `?` any single character.
+/// `*` matches any (possibly empty) task, `?` any single character.
 fn glob_match(pattern: &str, value: &str) -> bool {
     fn go(pat: &[u8], val: &[u8]) -> bool {
         if pat.is_empty() {
@@ -289,7 +289,7 @@ fn glob_match(pattern: &str, value: &str) -> bool {
         }
         match pat[0] {
             b'*' => {
-                // Collapse runs of `*`: one star already matches everything.
+                // Collapse tasks of `*`: one star already matches everything.
                 let mut rest = &pat[1..];
                 while rest.first() == Some(&b'*') {
                     rest = &rest[1..];
@@ -325,21 +325,21 @@ fn groups(claims: &Value, claim: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn map_run(org: &OrgName, claims: RunTokenClaims) -> Result<Principal, AuthError> {
+fn map_task(org: &OrgName, claims: TaskTokenClaims) -> Result<Principal, AuthError> {
     if claims.org != org.as_str() {
-        return Err(AuthError::InvalidRunToken);
+        return Err(AuthError::InvalidTaskToken);
     }
-    let expected = format!("run:{}/{}/{}/", claims.org, claims.project, claims.agent);
-    let run_id = claims
+    let expected = format!("task:{}/{}/{}/", claims.org, claims.project, claims.agent);
+    let task_id = claims
         .sub
         .strip_prefix(&expected)
-        .ok_or(AuthError::InvalidRunToken)?;
-    Ok(Principal::Run {
+        .ok_or(AuthError::InvalidTaskToken)?;
+    Ok(Principal::Task {
         org: org.clone(),
-        project: ProjectName::new(&claims.project).map_err(|_| AuthError::InvalidRunToken)?,
-        agent: AgentName::new(&claims.agent).map_err(|_| AuthError::InvalidRunToken)?,
-        run: RunId::new(run_id).map_err(|_| AuthError::InvalidRunToken)?,
-        revision: RevisionId::new(&claims.revision).map_err(|_| AuthError::InvalidRunToken)?,
+        project: ProjectName::new(&claims.project).map_err(|_| AuthError::InvalidTaskToken)?,
+        agent: AgentName::new(&claims.agent).map_err(|_| AuthError::InvalidTaskToken)?,
+        task: TaskId::new(task_id).map_err(|_| AuthError::InvalidTaskToken)?,
+        revision: RevisionId::new(&claims.revision).map_err(|_| AuthError::InvalidTaskToken)?,
         act: claims.act,
     })
 }

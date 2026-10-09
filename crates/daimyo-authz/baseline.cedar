@@ -1,8 +1,8 @@
 // Baseline policies (spec §7.4). Always loaded, ahead of any org policy.
 //
 // A forbid anywhere denies the request, so the org-boundary forbid beats every
-// default permit and every org permit. The run and human-task forbids are
-// scoped to `Run` principals and `humantask::resolve` respectively, so they do
+// default permit and every org permit. The task and approval forbids are
+// scoped to `Task` principals and `approval::resolve` respectively, so they do
 // not disturb the default permits for users and services.
 
 // Rule 1: a principal may only act within the org whose issuer authenticated it.
@@ -16,11 +16,11 @@ unless {
   resource.org == principal.org
 };
 
-// Rule 2: a Run principal may invoke only operations listed in its revision's
+// Rule 2: a Task principal may invoke only operations listed in its revision's
 // `calls` (context.calls holds "<agent>.<operation>").
-@id("baseline-run-calls")
+@id("baseline-task-calls")
 forbid (
-  principal is Run,
+  principal is Task,
   action == Action::"agent::invoke",
   resource is Operation
 )
@@ -28,11 +28,11 @@ unless {
   context.calls.contains(resource.call)
 };
 
-// Rule 2: a Run principal may create only sandbox classes listed in its
+// Rule 2: a Task principal may create only sandbox classes listed in its
 // revision's `sandboxes`.
-@id("baseline-run-sandboxes")
+@id("baseline-task-sandboxes")
 forbid (
-  principal is Run,
+  principal is Task,
   action == Action::"sandbox::create",
   resource is SandboxClass
 )
@@ -40,10 +40,10 @@ unless {
   context.sandboxes.contains(resource.name)
 };
 
-// Rule 2: a Run principal may use and delete only sandboxes it owns.
-@id("baseline-run-sandbox-owner")
+// Rule 2: a Task principal may use and delete only sandboxes it owns.
+@id("baseline-task-sandbox-owner")
 forbid (
-  principal is Run,
+  principal is Task,
   action in [Action::"sandbox::use", Action::"sandbox::delete"],
   resource is Sandbox
 )
@@ -51,21 +51,21 @@ unless {
   resource.owner == principal.sub
 };
 
-// Rule 2: a Run principal may write artifacts only for itself.
-@id("baseline-run-artifacts")
+// Rule 2: a Task principal may write artifacts only for itself.
+@id("baseline-task-artifacts")
 forbid (
-  principal is Run,
+  principal is Task,
   action == Action::"artifact::write",
   resource is Artifact
 )
 unless {
-  resource.run == principal.name
+  resource.task == principal.name
 };
 
-// Users and services that may read a run may attach artifacts to it (the
+// Users and services that may read a task may attach artifacts to it (the
 // owner rule of §7.4): the engine authorizes user writes through the same
-// `run::read`-shaped check the reads use, so the artifact actions need
-// default permits mirroring the run ones.
+// `task::read`-shaped check the reads use, so the artifact actions need
+// default permits mirroring the task ones.
 @id("baseline-default-artifact-write")
 permit (
   principal is User,
@@ -96,7 +96,7 @@ permit (
 
 // Datasets (M5): org datasets upload through `dataset::write` and read back
 // through `dataset::read`. Rule 1 still confines them to their own org, and
-// runs may read org datasets but never write them.
+// tasks may read org datasets but never write them.
 @id("baseline-default-dataset-read")
 permit (
   principal is User,
@@ -111,9 +111,9 @@ permit (
   resource is Dataset
 );
 
-@id("baseline-default-dataset-read-run")
+@id("baseline-default-dataset-read-task")
 permit (
-  principal is Run,
+  principal is Task,
   action == Action::"dataset::read",
   resource is Dataset
 );
@@ -132,13 +132,13 @@ permit (
   resource is Dataset
 );
 
-// Rule 3: humantask::resolve requires the principal to match an assignee,
+// Rule 3: approval::resolve requires the principal to match an assignee,
 // either by user id or by one of the user's groups.
-@id("baseline-humantask-assignee")
+@id("baseline-approval-assignee")
 forbid (
   principal,
-  action == Action::"humantask::resolve",
-  resource is HumanTask
+  action == Action::"approval::resolve",
+  resource is Approval
 )
 unless {
   (principal is User && resource.assignees.contains(principal.name))
@@ -146,7 +146,7 @@ unless {
 };
 
 // Default permits: users and services of an org may invoke and read agents and
-// read and cancel runs within their org. Rule 1 still confines them to their
+// read and cancel tasks within their org. Rule 1 still confines them to their
 // own org, and any org `forbid` overrides these permits.
 @id("baseline-default-agent-invoke")
 permit (
@@ -176,32 +176,32 @@ permit (
   resource is Agent
 );
 
-@id("baseline-default-run-read")
+@id("baseline-default-task-read")
 permit (
   principal is User,
-  action == Action::"run::read",
-  resource is Run
+  action == Action::"task::read",
+  resource is Task
 );
 
-@id("baseline-default-run-read-service")
+@id("baseline-default-task-read-service")
 permit (
   principal is Service,
-  action == Action::"run::read",
-  resource is Run
+  action == Action::"task::read",
+  resource is Task
 );
 
-@id("baseline-default-run-cancel")
+@id("baseline-default-task-cancel")
 permit (
   principal is User,
-  action == Action::"run::cancel",
-  resource is Run
+  action == Action::"task::cancel",
+  resource is Task
 );
 
-@id("baseline-default-run-cancel-service")
+@id("baseline-default-task-cancel-service")
 permit (
   principal is Service,
-  action == Action::"run::cancel",
-  resource is Run
+  action == Action::"task::cancel",
+  resource is Task
 );
 
 // Attestations (M5): org users and services (CI) may post them; rule 1 still
@@ -221,13 +221,13 @@ permit (
 );
 // Sessions (§11a.5, X6). `session::create` is authorized against the turn
 // `Operation`, exactly like `agent::invoke`: users and services of the org
-// may create sessions, and a `Run` principal may create sessions only on
+// may create sessions, and a `Task` principal may create sessions only on
 // operations listed in its revision's `calls` (the `Session.call`
 // attribute carries the same `<agent>.<operation>` shape as
 // `Operation.call`).
-@id("baseline-run-session-create")
+@id("baseline-task-session-create")
 forbid (
-  principal is Run,
+  principal is Task,
   action == Action::"session::create",
   resource is Operation
 )

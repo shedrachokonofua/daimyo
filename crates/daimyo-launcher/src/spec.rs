@@ -1,37 +1,37 @@
-//! What the engine hands a backend to start one run.
+//! What the engine hands a backend to start one task.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use daimyo_types::contract::RunContext;
+use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::Resources;
 use daimyo_types::grants::GrantsFile;
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
-/// Everything a backend needs to start one run (§8.3).
+/// Everything a backend needs to start one task (§8.3).
 ///
 /// `grants` holds secrets, so this type's `Debug` output redacts it.
 #[derive(Clone, PartialEq, Serialize)]
 pub struct LaunchSpec {
-    /// The run context the agent receives.
-    pub run: RunContext,
+    /// The task context the agent receives.
+    pub task: TaskContext,
     /// The revision image, addressed by digest.
     pub image: String,
     /// CPU, memory, and workspace size for the agent container.
     pub resources: Resources,
     /// Non-secret environment for the agent container (§13.3).
     pub env: BTreeMap<String, String>,
-    /// The grants file written into the per-run Secret.
+    /// The grants file written into the per-task Secret.
     pub grants: GrantsFile,
     /// The resolved config bundle written to `/run/config/bundle.json`.
     pub config_bundle: Value,
-    /// When the run must be finished by; the pod deadline is this plus 300 s.
+    /// When the task must be finished by; the pod deadline is this plus 300 s.
     pub deadline: DateTime<Utc>,
     /// Image of the `daimyo-sidecar` native sidecar.
     pub sidecar_image: String,
-    /// The `<org>-runs` namespace the run lands in.
+    /// The `<org>-tasks` namespace the task lands in.
     pub namespace: String,
     /// Presigned GET of a saved workspace. When set, an init container runs
     /// `daimyo-sidecar restore` into `/workspace` before the agent starts (§11a.2).
@@ -39,7 +39,7 @@ pub struct LaunchSpec {
     pub restore: Option<Url>,
     /// Mount `/workspace` read-only into the sidecar so it can snapshot it.
     ///
-    /// Session pods set this; one-shot runs leave the sidecar off the workspace.
+    /// Session pods set this; one-shot tasks leave the sidecar off the workspace.
     #[serde(default)]
     pub workspace_readonly_in_sidecar: bool,
 }
@@ -47,7 +47,7 @@ pub struct LaunchSpec {
 impl std::fmt::Debug for LaunchSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchSpec")
-            .field("run", &self.run)
+            .field("task", &self.task)
             .field("image", &self.image)
             .field("resources", &self.resources)
             .field("env", &self.env)
@@ -65,16 +65,16 @@ impl std::fmt::Debug for LaunchSpec {
     }
 }
 
-/// How [`crate::KataPodBackend`] places run pods.
+/// How [`crate::KataPodBackend`] places task pods.
 #[derive(Clone, Debug)]
 pub struct KataConfig {
-    /// `runtimeClassName` for run pods.
+    /// `runtimeClassName` for task pods.
     pub runtime_class: String,
     /// Default image of the `daimyo-sidecar` native sidecar.
     pub sidecar_image: String,
     /// `imagePullPolicy` applied to the sidecar and the agent.
     pub image_pull_policy: String,
-    /// `imagePullSecrets` set on the run pod so private registries resolve.
+    /// `imagePullSecrets` set on the task pod so private registries resolve.
     pub image_pull_secrets: Vec<String>,
     /// Port the agent serves `/readyz` and A2A on.
     pub agent_port: u16,

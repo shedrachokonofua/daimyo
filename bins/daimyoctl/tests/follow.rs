@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
 
-use daimyoctl::client::{Client, ClientConfig, run_frame_is_terminal};
+use daimyoctl::client::{Client, ClientConfig, task_frame_is_terminal};
 
 #[derive(Deserialize)]
 struct After {
@@ -25,8 +25,8 @@ struct After {
 type Requests = Arc<Mutex<Vec<Option<i64>>>>;
 
 fn frame(id: i64, state: &str) -> String {
-    let data = json!({"type": "daimyo.run.state.v1", "data": {"state": state}});
-    format!("id: {id}\nevent: daimyo.run.state.v1\ndata: {data}\n\n")
+    let data = json!({"type": "daimyo.task.state.v1", "data": {"state": state}});
+    format!("id: {id}\nevent: daimyo.task.state.v1\ndata: {data}\n\n")
 }
 
 /// First request: two frames, then the stream ends as if the replica died.
@@ -65,15 +65,15 @@ fn client(server: String) -> Client {
 async fn follow_resumes_after_a_severed_stream_and_a_5xx_without_repeating_events() {
     let requests = Requests::default();
     let app = Router::new()
-        .route("/v1/runs/{id}/events", get(events))
+        .route("/v1/tasks/{id}/events", get(events))
         .with_state(requests.clone());
     let client = client(serve(app).await);
 
     let mut seen = Vec::new();
     client
-        .follow("/v1/runs/r1/events", None, |id, event_type, data| {
+        .follow("/v1/tasks/r1/events", None, |id, event_type, data| {
             seen.push(id);
-            run_frame_is_terminal(event_type, data)
+            task_frame_is_terminal(event_type, data)
         })
         .await
         .unwrap();
@@ -85,13 +85,13 @@ async fn follow_resumes_after_a_severed_stream_and_a_5xx_without_repeating_event
 #[tokio::test]
 async fn follow_fails_at_once_on_a_client_error() {
     let app = Router::new().route(
-        "/v1/runs/{id}/events",
-        get(|| async { (StatusCode::NOT_FOUND, "no such run") }),
+        "/v1/tasks/{id}/events",
+        get(|| async { (StatusCode::NOT_FOUND, "no such task") }),
     );
     let client = client(serve(app).await);
 
     let error = client
-        .follow("/v1/runs/missing/events", None, |_, _, _| false)
+        .follow("/v1/tasks/missing/events", None, |_, _, _| false)
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("404"), "{error:#}");
