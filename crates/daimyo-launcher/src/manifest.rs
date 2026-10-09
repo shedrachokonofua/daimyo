@@ -67,10 +67,9 @@ pub(crate) struct RunObjects {
 
 /// Builds the Secret, ConfigMap, and Pod for one run (§8.3).
 pub(crate) fn run_objects(spec: &LaunchSpec, cfg: &KataConfig) -> RunObjects {
-    let name = format!("run-{}", spec.run.id);
     let labels = labels(spec);
     let meta = |suffix: &str| ObjectMeta {
-        name: Some(format!("{name}{suffix}")),
+        name: Some(object_name(&spec.run.id, suffix)),
         namespace: Some(spec.namespace.clone()),
         labels: Some(labels.clone()),
         ..ObjectMeta::default()
@@ -80,6 +79,12 @@ pub(crate) fn run_objects(spec: &LaunchSpec, cfg: &KataConfig) -> RunObjects {
         config_map: config_map(&meta("-config"), spec),
         pod: pod(&meta(""), spec, cfg),
     }
+}
+
+/// `run-<id>[-grants|-config]`, lowercase: ULIDs render uppercase, but
+/// object names must be lowercase RFC 1123.
+pub(crate) fn object_name(id: &daimyo_types::ids::RunId, suffix: &str) -> String {
+    format!("run-{id}{suffix}").to_lowercase()
 }
 
 fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
@@ -316,7 +321,7 @@ fn grants_volume(spec: &LaunchSpec) -> Volume {
     Volume {
         name: GRANTS_VOLUME.to_owned(),
         secret: Some(SecretVolumeSource {
-            secret_name: Some(format!("run-{}-grants", spec.run.id)),
+            secret_name: Some(object_name(&spec.run.id, "-grants")),
             items: Some(vec![KeyToPath {
                 key: GRANTS_KEY.to_owned(),
                 path: GRANTS_KEY.to_owned(),
@@ -332,7 +337,7 @@ fn config_volume(spec: &LaunchSpec) -> Volume {
     Volume {
         name: CONFIG_VOLUME.to_owned(),
         config_map: Some(ConfigMapVolumeSource {
-            name: format!("run-{}-config", spec.run.id),
+            name: object_name(&spec.run.id, "-config"),
             items: Some(vec![KeyToPath {
                 key: CONFIG_KEY.to_owned(),
                 path: CONFIG_KEY.to_owned(),

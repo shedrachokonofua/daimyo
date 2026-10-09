@@ -18,7 +18,7 @@ use crate::manifest::{
 };
 use crate::{Backend, FakeBackend, KataConfig, LaunchSpec};
 
-const RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+pub(crate) const RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
 const GRANTS_TOKEN: &str = "sk-live-do-not-log";
 
 fn spec() -> LaunchSpec {
@@ -201,8 +201,8 @@ fn pull_secrets_land_on_the_pod() {
 #[test]
 fn the_secret_and_config_map_hold_the_run_inputs() {
     let objects = manifest::run_objects(&spec(), &config());
-    let grants_name = format!("run-{RUN}-grants");
-    let config_name = format!("run-{RUN}-config");
+    let grants_name = format!("run-{}-grants", RUN.to_lowercase());
+    let config_name = format!("run-{}-config", RUN.to_lowercase());
     assert_eq!(
         objects.secret.metadata.name.as_deref(),
         Some(grants_name.as_str())

@@ -10,7 +10,7 @@ metadata:
     daimyo.shdr.ch/org: seven30
     daimyo.shdr.ch/project: marrow
     daimyo.shdr.ch/run: 01J9Z8GYB2M3N4P5Q6R7S8T9V0
-  name: run-01J9Z8GYB2M3N4P5Q6R7S8T9V0
+  name: run-01j9z8gyb2m3n4p5q6r7s8t9v0
   namespace: seven30-runs
 spec:
   activeDeadlineSeconds: 3900
@@ -125,12 +125,12 @@ spec:
         items:
           - key: grants.json
             path: grants.json
-        secretName: run-01J9Z8GYB2M3N4P5Q6R7S8T9V0-grants
+        secretName: run-01j9z8gyb2m3n4p5q6r7s8t9v0-grants
     - configMap:
         items:
           - key: bundle.json
             path: bundle.json
-        name: run-01J9Z8GYB2M3N4P5Q6R7S8T9V0-config
+        name: run-01j9z8gyb2m3n4p5q6r7s8t9v0-config
       name: config
     - emptyDir:
         sizeLimit: 4Gi

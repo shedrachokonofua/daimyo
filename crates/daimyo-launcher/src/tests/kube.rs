@@ -187,7 +187,8 @@ async fn start_creates_the_secret_the_config_map_and_the_pod_then_polls() {
         "{seen:?}"
     );
     assert!(
-        seen[3].starts_with("GET") && seen[3].contains(&format!("/pods/run-{RUN}")),
+        seen[3].starts_with("GET")
+            && seen[3].contains(&format!("/pods/run-{}", RUN.to_lowercase())),
         "{seen:?}"
     );
 }
@@ -319,9 +320,9 @@ async fn finish_is_idempotent_when_everything_is_already_gone() {
 fn handle() -> Handle {
     Handle(json!({
         "namespace": "seven30-runs",
-        "pod": format!("run-{RUN}"),
-        "secret": format!("run-{RUN}-grants"),
-        "config_map": format!("run-{RUN}-config"),
+        "pod": format!("run-{}", RUN.to_lowercase()),
+        "secret": format!("run-{}-grants", RUN.to_lowercase()),
+        "config_map": format!("run-{}-config", RUN.to_lowercase()),
         "agent_port": 8080,
         "deadline": "2026-10-06T21:15:00Z",
     }))
