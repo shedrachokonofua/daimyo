@@ -40,6 +40,14 @@ kind = "local"
 upstream = "http://127.0.0.1:4000"
 adminKeyFile = "deploy/dev/litellm-admin-key"
 
+# Dev serves secrets from a fixed map; nothing here is real (§9.1).
+[secrets]
+kind = "static"
+
+# The Git host git grants point at when the org sets no `spec.git.baseUrl`.
+[git]
+defaultBaseUrl = "https://gitlab.home.shdr.ch"
+
 # The in-process backend: each run spawns an echo agent on 127.0.0.1.
 [launcher]
 kind = "fake"

@@ -118,10 +118,17 @@ async fn adoption_loop(
     };
     info!(replica = %deps.cfg.replica_id, "holding the adoption lock");
 
+    // The first scan runs immediately: a run whose lease already expired
+    // must not wait out a full interval before it is adopted.
+    let mut first = true;
     loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
+        if first {
+            first = false;
+        } else {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
+            }
         }
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
@@ -130,16 +137,20 @@ async fn adoption_loop(
                 continue;
             }
         };
-        let now = Utc::now();
         let replica = deps.cfg.replica_id.clone();
         let ttl = deps.cfg.lease_ttl;
-        match daimyo_store::runs::expired_unleased(&mut tx, &replica, now).await {
+        match daimyo_store::runs::expired_unleased(&mut tx, &replica).await {
             Ok(candidates) => {
+                info!(
+                    replica = %replica,
+                    candidates = candidates.len(),
+                    "adoption scan"
+                );
                 if candidates.is_empty() {
                     let _ = tx.commit().await;
                     continue;
                 }
-                let expires = now + chrono_duration(ttl);
+                let expires = Utc::now() + chrono_duration(ttl);
                 let mut claimed = Vec::new();
                 for row in &candidates {
                     let Ok(run) = row.run_id() else { continue };
@@ -164,7 +175,7 @@ async fn adoption_loop(
                 }
             }
             Err(err) => warn!(error = %err, "adoption scan failed"),
-        }
+        };
     }
     let _ = guard.release().await;
 }

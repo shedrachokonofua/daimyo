@@ -275,12 +275,13 @@ impl Harness {
         ));
         let broker = Arc::new(Broker::new(
             self.keys.clone(),
-            Arc::new(StaticSecrets::new()),
             issuer,
             BrokerConfig::new(
                 Url::parse("http://litellm.test").expect("url"),
                 Url::parse("http://daimyo.test").expect("url"),
+                Url::parse("http://git.test").expect("url"),
             ),
+            Arc::new(StaticSecrets::new()),
         ));
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         Arc::new(daimyo_engine::EngineDeps {
@@ -314,12 +315,13 @@ impl Harness {
         ));
         let broker = Arc::new(Broker::new(
             self.keys.clone(),
-            Arc::new(StaticSecrets::new()),
             issuer,
             BrokerConfig::new(
                 Url::parse("http://litellm.test").expect("url"),
                 Url::parse("http://daimyo.test").expect("url"),
+                Url::parse("http://git.test").expect("url"),
             ),
+            Arc::new(StaticSecrets::new()),
         ));
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         let deps = Arc::new(daimyo_engine::EngineDeps {
@@ -396,7 +398,9 @@ impl Harness {
     ///
     /// The engine commits the terminal transition and only then revokes the
     /// grants and finishes the backend instance, so a test that asserts on the
-    /// cleanup must wait for the revocation to land, not just the state.
+    /// cleanup must wait for the revocation to land, not just the state. The
+    /// row's lease columns are printed on failure: they say which replica held
+    /// the run and whether adoption could see it.
     async fn terminal(&self, run: &RunId) -> RunRow {
         for _ in 0..600 {
             let row = self.row(run).await;
@@ -405,7 +409,16 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("run {run} never reached a terminal state");
+        let row = self.row(run).await;
+        panic!(
+            "run {run} never reached a terminal state: state={:?} lease_owner={:?} lease_expires_at={:?} deadline={:?} handle={} task={:?}",
+            row.state,
+            row.lease_owner,
+            row.lease_expires_at,
+            row.deadline,
+            row.backend_handle.is_some(),
+            row.a2a_task_id
+        );
     }
 
     /// Whether every grant the run was issued has been revoked.

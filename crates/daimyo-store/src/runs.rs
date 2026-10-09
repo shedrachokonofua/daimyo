@@ -57,6 +57,7 @@ macro_rules! run_row {
             updated_at: row.updated_at,
             ended_at: row.ended_at,
             next_sequence: row.next_sequence,
+            a2a_task_id: row.a2a_task_id,
         })
     }};
 }
@@ -110,6 +111,8 @@ pub struct RunRow {
     pub ended_at: Option<DateTime<Utc>>,
     /// Next event sequence to hand out.
     pub next_sequence: i64,
+    /// The agent-side A2A task id, once the stream was acknowledged (§8.5).
+    pub a2a_task_id: Option<String>,
 }
 
 impl RunRow {
@@ -238,7 +241,7 @@ pub async fn get(conn: &mut PgConnection, run: &RunId) -> Result<Option<RunRow>>
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence
+               ended_at, next_sequence, a2a_task_id
         FROM runs
         WHERE id = $1
         "#,
@@ -256,7 +259,7 @@ pub async fn list(conn: &mut PgConnection, filter: &RunFilter<'_>) -> Result<Vec
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence
+               ended_at, next_sequence, a2a_task_id
         FROM runs
         WHERE ($1::text IS NULL OR org_id = $1)
           AND ($2::text IS NULL OR project = $2)
@@ -315,7 +318,7 @@ pub async fn transition(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, next_sequence - 1 AS "sequence!"
+                  ended_at, next_sequence, a2a_task_id, next_sequence - 1 AS "sequence!"
         "#,
         run.as_str(),
         to.to_string(),
@@ -393,7 +396,13 @@ pub async fn set_lease(
     Ok(())
 }
 
-/// Renews a lease, returning `false` when `owner` no longer holds it.
+/// Renews a lease, returning `false` when it no longer belongs to the claim
+/// the caller read.
+///
+/// `old_owner` is the owner the caller saw when it decided to renew, and the
+/// row is only extended while it still names that owner. The renewal is also
+/// refused once the run left its active states, so a finished run's lease can
+/// never be kept warm by a supervisor that already lost it.
 pub async fn renew_lease(
     conn: &mut PgConnection,
     run: &RunId,
@@ -423,7 +432,7 @@ pub async fn expired_leases(conn: &mut PgConnection, now: DateTime<Utc>) -> Resu
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence
+               ended_at, next_sequence, a2a_task_id
         FROM runs
         WHERE lease_expires_at IS NOT NULL
           AND lease_expires_at < $1
@@ -465,7 +474,7 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
         r#"
         SELECT count(*) AS "count!"
         FROM runs
-        WHERE org_id = $1 AND state <> ALL($2::text[])
+        WHERE org_id = $1 AND state = ANY($2::text[])
         "#,
         org.as_str(),
         &states
@@ -473,4 +482,199 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
     .fetch_one(conn)
     .await?;
     Ok(count)
+}
+
+/// Claims up to `limit` admitted runs whose deadline is still ahead and that
+/// nobody holds a live lease on, taking the lease for `owner` until
+/// `expires_at` (`FOR UPDATE SKIP LOCKED`, so two replicas never claim the
+/// same run).
+///
+/// The claim is a lease, not a state change, so it writes no run event. Runs
+/// whose deadline already passed are left to the adoption loop, which ends
+/// them instead of starting a pod that cannot finish.
+pub async fn claim_admitted(
+    conn: &mut PgConnection,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<RunRow>> {
+    let rows = sqlx::query!(
+        r#"
+        UPDATE runs
+        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()
+        WHERE id IN (
+            SELECT id
+            FROM runs
+            WHERE state = $3 AND deadline > now()
+              AND (lease_expires_at IS NULL OR lease_expires_at < now())
+            ORDER BY id
+            FOR UPDATE SKIP LOCKED
+            LIMIT $4
+        )
+        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
+                  input, result, blocked, trigger, principal, act, deadline, lease_owner,
+                  lease_expires_at, backend_handle, session_id, created_at, updated_at,
+                  ended_at, next_sequence, a2a_task_id
+        "#,
+        owner,
+        expires_at,
+        RunState::Admitted.to_string(),
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| run_row!(row)).collect()
+}
+
+/// Takes the lease of an unleased or expired run for `owner`.
+///
+/// Returns `false` when the run does not exist, is terminal, or another
+/// replica renewed the lease first.
+pub async fn claim_expired(
+    conn: &mut PgConnection,
+    run: &RunId,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<bool> {
+    let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
+    let result = sqlx::query!(
+        r#"
+        UPDATE runs
+        SET lease_owner = $2, lease_expires_at = $3, updated_at = now()
+        WHERE id = $1
+          AND state = ANY($4::text[])
+          AND (lease_owner IS NULL OR lease_owner <> $2)
+          AND (lease_expires_at IS NULL OR lease_expires_at < now())
+        "#,
+        run.as_str(),
+        owner,
+        expires_at,
+        &states
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Lists non-terminal runs no replica is supervising: their lease expired
+/// before `now`, or they were never leased and their deadline has passed.
+///
+/// The second arm is what keeps a run from being stranded in `admitted` when
+/// every engine replica was down for longer than its deadline.
+pub async fn expired_unleased(conn: &mut PgConnection, owner: &str) -> Result<Vec<RunRow>> {
+    let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
+               input, result, blocked, trigger, principal, act, deadline, lease_owner,
+               lease_expires_at, backend_handle, session_id, created_at, updated_at,
+               ended_at, next_sequence, a2a_task_id
+        FROM runs
+        WHERE state = ANY($1::text[])
+          AND (
+                (lease_expires_at IS NOT NULL AND lease_expires_at < now())
+             OR (lease_expires_at IS NULL AND deadline < now())
+          )
+          AND (lease_owner IS NULL OR lease_owner <> $2)
+        ORDER BY lease_expires_at NULLS LAST
+        "#,
+        &states,
+        owner
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| run_row!(row)).collect()
+}
+
+/// Records the agent-side A2A task id of a run (§8.5).
+///
+/// Written before the `running` transition, so an adoption that lands between
+/// the two still finds it.
+pub async fn set_a2a_task_id(conn: &mut PgConnection, run: &RunId, task_id: &str) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE runs
+        SET a2a_task_id = $2, updated_at = now()
+        WHERE id = $1
+        "#,
+        run.as_str(),
+        task_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Stamps the failure reason and end time of a run inserted already terminal.
+///
+/// Quota and budget rejections are terminal from birth (§8.2), so they never
+/// pass through [`transition`], which requires a prior state.
+pub async fn mark_rejected(
+    conn: &mut PgConnection,
+    run: &RunId,
+    reason: FailureReason,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE runs
+        SET failure_reason = $2, ended_at = now(), updated_at = now()
+        WHERE id = $1 AND ended_at IS NULL
+        "#,
+        run.as_str(),
+        reason.to_string()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records that a caller asked for the run to be cancelled (§8.5).
+///
+/// The replica holding the lease observes it and performs the cancellation;
+/// requesting twice is a no-op.
+pub async fn request_cancel(conn: &mut PgConnection, run: &RunId) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE runs
+        SET cancel_requested = true, updated_at = now()
+        WHERE id = $1
+        "#,
+        run.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether a caller has asked for the run to be cancelled.
+pub async fn cancel_requested(conn: &mut PgConnection, run: &RunId) -> Result<bool> {
+    let requested = sqlx::query_scalar!(
+        r#"
+        SELECT cancel_requested AS "cancel_requested!"
+        FROM runs
+        WHERE id = $1
+        "#,
+        run.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(requested.unwrap_or(false))
+}
+
+/// Drops the lease `owner` holds, so another replica adopts the run at once.
+///
+/// Used on graceful shutdown: the alternative is waiting out the TTL.
+pub async fn release_lease(conn: &mut PgConnection, run: &RunId, owner: &str) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE runs
+        SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+        WHERE id = $1 AND lease_owner = $2
+        "#,
+        run.as_str(),
+        owner
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }

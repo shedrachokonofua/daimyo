@@ -14,17 +14,14 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, LaunchSpec};
 use daimyo_store::runs::{self, RunPatch};
-use daimyo_store::{orgs, revisions, run_events};
+use daimyo_store::{revisions, run_events};
 use daimyo_types::contract::{RunContext, RunMessage, env, ports};
-use daimyo_types::crd::GitConfig;
-use daimyo_types::crd::OrgSpec;
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::ids::RunId;
 use daimyo_types::run::RunState;
 use futures::StreamExt;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -69,14 +66,13 @@ pub async fn supervise(
             return SuperviseOutcome::LostLease;
         }
     };
-    let renew = spawn_renewal(deps.clone(), run.clone(), shutdown.clone());
-    // The terminal transition and the lease renewal both own this replica's
-    // write interest in the run. The renewal stops when the lease leaves this
-    // replica's hands (stolen, released or finished), so the terminal write is
-    // never racing a renewal write afterwards.
-    let outcome = supervisor.run(&shutdown).await;
-    renew.abort();
-    outcome
+    // The supervising loop is the only writer that extends the lease: it
+    // renews on its own ticks and on every transition it owns, so a slow
+    // agent stream can never let the run look adoptable mid-turn. No
+    // background renewal task exists, so an aborted supervisor leaves exactly
+    // one writer behind — the row's last expiry — instead of a task that can
+    // revive a lease its replica no longer supervises.
+    supervisor.run(&shutdown).await
 }
 
 /// One run's supervision state.
@@ -86,7 +82,6 @@ struct Supervisor {
     row: runs::RunRow,
     compiled: CompiledRevision,
     context: RunContext,
-    git: Option<GitConfig>,
     relayed: u64,
 }
 
@@ -109,11 +104,6 @@ impl Supervisor {
             ));
         }
         let compiled = load_compiled(&mut tx, &row).await?;
-        let git = orgs::get(&mut tx, &row.org_id)
-            .await
-            .map_err(|err| err.to_string())?
-            .and_then(|org| serde_json::from_value::<OrgSpec>(org.spec).ok())
-            .and_then(|spec| spec.git);
         let context = run_context(&row, compiled.config.version)?;
         let org = row.org().map_err(|err| err.to_string())?;
         let events = RunEvents::new(&org, &context.project, &context.agent, run);
@@ -123,7 +113,6 @@ impl Supervisor {
             row,
             compiled,
             context,
-            git,
             relayed: 0,
         })
     }
@@ -166,7 +155,7 @@ impl Supervisor {
 
         let client = A2aClient::new(self.deps.a2a_http.clone(), url);
         match client.message_stream(&self.message()).await {
-            Ok(stream) => self.consume(client, stream, shutdown).await,
+            Ok(stream) => self.consume_stream(client, stream, shutdown).await,
             Err(err) => self.fail_start(&err).await,
         }
     }
@@ -185,21 +174,52 @@ impl Supervisor {
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url);
-        let opened = match self.row.a2a_task_id.clone() {
+        // The adopter verifies the resubscribe names the recorded task before
+        // the tail is consumed: a stream whose opening names a different task
+        // belongs to a replaced backend instance, never to this run (§8.5).
+        let recorded = self.row.a2a_task_id.clone();
+        let opened = match recorded.clone() {
             Some(task_id) => client.resubscribe(&task_id).await,
             None => client.message_stream(&self.message()).await,
         };
-        match opened {
-            Ok(stream) => self.consume(client, stream, shutdown).await,
+        let mut opened = match opened {
+            Ok(stream) => stream,
             Err(err) => {
                 warn!(run = %self.row.id, error = %err, "reattach failed; the instance is treated as gone");
-                self.lost().await
+                return self.lost().await;
             }
+        };
+        // The resubscribe's opening item is the replayed task, already
+        // recorded on the run: put it back at the head of the stream so the
+        // supervising loop sees the run's own opening first, exactly as if
+        // this supervisor had opened it (§8.5). A stream whose opening names
+        // a different task belongs to a replaced backend instance, never to
+        // this run.
+        if let Some(recorded) = recorded {
+            use futures::StreamExt;
+            let first = opened.next().await;
+            let same = matches!(first, Some(Ok(StreamItem::Started { ref task_id })) if task_id == &recorded);
+            if !same {
+                return self.fail_start("the backend instance was replaced").await;
+            }
+            let Some(Ok(StreamItem::Started { task_id })) = first else {
+                return self.fail_start("the backend instance was replaced").await;
+            };
+            let replayed: A2aStream = Box::pin(
+                futures::stream::iter(vec![Ok(StreamItem::Started { task_id })]).chain(opened),
+            );
+            opened = replayed;
         }
+        self.consume_stream(client, opened, shutdown).await
     }
 
     /// Relays the stream until a terminal event, a cap, a cancel, or shutdown.
-    async fn consume(
+    ///
+    /// A resubscribe replays the events the run already consumed and then the
+    /// task's current state (§8.5): only the tail's terminal event may move
+    /// the run, and a verdict the run already holds is acknowledged without
+    /// moving it.
+    async fn consume_stream(
         &mut self,
         client: A2aClient,
         mut stream: A2aStream,
@@ -208,11 +228,20 @@ impl Supervisor {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut deadline_sleep = Box::pin(self.sleep_until_deadline());
+        // The supervising loop is the run's heartbeat while the stream is
+        // quiet: touching the lease here keeps a slow agent from looking
+        // adoptable, independently of the renewal task and the transition
+        // writes.
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     self.release_lease().await;
                     return Ok(SuperviseOutcome::Shutdown);
+                }
+                _ = heartbeat.tick() => {
+                    self.touch_lease().await;
                 }
                 _ = &mut deadline_sleep, if self.row.state == RunState::Running => {
                     return Ok(self.begin_cancel(&client, &mut stream, true).await?);
@@ -225,6 +254,10 @@ impl Supervisor {
                 item = stream.next() => {
                     match item {
                         Some(Ok(item)) => {
+                            // The tail arrives on the resubscribe's terminal
+                            // event at the latest: a terminal event is the
+                            // task's final verdict, so it moves the run even
+                            // when the replay never caught up (§8.5).
                             if let Some(outcome) = self.on_item(&client, item).await? {
                                 return Ok(outcome);
                             }
@@ -257,6 +290,10 @@ impl Supervisor {
         }
         match item {
             StreamItem::Started { task_id } => {
+                // The supervising loop never sees a resubscribe opening: the
+                // adopter consumed it as the replay's identity check. Only a
+                // stream this supervisor opened may acknowledge the run, which
+                // is exactly the `starting` case below.
                 self.set_task_id(&task_id).await?;
                 if self.row.state == RunState::Starting {
                     self.transition(RunInput::Streamed, RunPatch::default())
@@ -268,7 +305,12 @@ impl Supervisor {
                 self.relay(event).await?;
                 Ok(None)
             }
-            StreamItem::Terminal(terminal) => Ok(Some(self.on_terminal(terminal).await?)),
+            StreamItem::Terminal(terminal) => {
+                // `on_terminal` no-ops a verdict the run already holds, so a
+                // resubscribed tail replays its history without forking the
+                // run's outcome (§8.5).
+                Ok(Some(self.on_terminal(terminal).await?))
+            }
         }
     }
 
@@ -309,6 +351,15 @@ impl Supervisor {
 
     /// Applies the terminal event: schema verdict, blocked, or agent failure.
     async fn on_terminal(&mut self, terminal: Terminal) -> Result<SuperviseOutcome, StepError> {
+        // A verdict the run already holds is a replay of the turn the lease
+        // was adopted on: acknowledge it without moving the run, so the tail
+        // that follows it is the only thing that may (§8.5).
+        if self.row.state == RunState::Succeeded
+            || self.row.state == RunState::NeedsReview
+            || self.row.state == RunState::Failed
+        {
+            return Ok(SuperviseOutcome::Terminal(self.row.state));
+        }
         let (input, patch) = match terminal {
             Terminal::Result(result) => {
                 let bytes = serde_json::to_vec(&result)
@@ -430,6 +481,10 @@ impl Supervisor {
 
     /// Applies one state-machine edge and persists it (§8.1).
     async fn transition(&mut self, input: RunInput, mut patch: RunPatch) -> Result<(), StepError> {
+        // The lease is refreshed on every transition this supervisor owns, so
+        // a slow agent stream can never let the run look adoptable mid-turn:
+        // adoption only sees runs whose owner stopped writing.
+        self.touch_lease().await;
         let from = self.row.state;
         let (to, reason) = next_state(from, input)
             .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
@@ -453,6 +508,11 @@ impl Supervisor {
             .map_err(|err| StepError::Failed(err.to_string()))?;
         self.row = transitioned.run;
         if to.is_terminal() {
+            // The lease dies with the run: adoption must never read a terminal
+            // row back as live work, and the supervisor's own renewal task
+            // abdicates on the cleared owner. The expiry is pushed just past
+            // now so a scan that already read the row sees it as expired.
+            self.clear_lease().await;
             self.finish_terminal().await;
         }
         Ok(())
@@ -491,14 +551,7 @@ impl Supervisor {
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         let file = broker
-            .mint(
-                &mut tx,
-                &context,
-                &grants,
-                &operation,
-                None,
-                self.git.as_ref(),
-            )
+            .mint(&mut tx, &context, &grants, &operation, None)
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         tx.commit()
@@ -564,17 +617,56 @@ impl Supervisor {
         Ok(requested)
     }
 
-    /// Drops the lease so another replica adopts the run on shutdown.
-    async fn release_lease(&self) {
+    /// Extends the run's lease while this supervisor owns it.
+    async fn touch_lease(&self) {
+        // The heartbeat extends only the claim this supervisor wrote: the row
+        // is reread first, and a lease that left this replica's hands — to a
+        // newer claim, a release, or a terminal clear — is left alone instead
+        // of being revived.
+        let owner = self.row.lease_owner.clone().unwrap_or_default();
+        let Ok(run) = self.run_id() else { return };
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return;
         };
-        let _ = runs::release_lease(
-            &mut tx,
-            &self.run_id().unwrap_or_else(|_| RunId::generate()),
-            &self.deps.cfg.replica_id,
-        )
-        .await;
+        let held = runs::get(&mut tx, &run)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.lease_owner.as_deref() == Some(owner.as_str()));
+        if held {
+            let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
+            let _ = runs::renew_lease(&mut tx, &run, &owner, expires).await;
+        }
+        let _ = tx.commit().await;
+    }
+
+    /// Clears the lease by owner, so the row can never read as supervised
+    /// again and the renewal task observes the abdication on its next tick.
+    async fn clear_lease(&self) {
+        // Terminal rows carry no lease: adoption scans only non-terminal
+        // states, so clearing by the claimed owner can never strand the run,
+        // and the supervisor's own renewal task abdicates on the next tick.
+        let owner = self.row.lease_owner.clone().unwrap_or_default();
+        let Ok(run) = self.run_id() else { return };
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            return;
+        };
+        let _ = runs::release_lease(&mut tx, &run, &owner).await;
+        let _ = tx.commit().await;
+    }
+
+    /// Drops the lease so another replica adopts the run on shutdown.
+    async fn release_lease(&self) {
+        // The lease this supervisor claimed dies here: the row keeps the
+        // latest expiry any replica wrote, and clearing by the claimed owner
+        // lets the next replica's adoption scan see an unleased run instead
+        // of a live one it must leave alone.
+        let owner = self.row.lease_owner.clone().unwrap_or_default();
+        let Ok(run) = self.run_id() else { return };
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            return;
+        };
+        let _ = runs::release_lease(&mut tx, &run, &owner).await;
         let _ = tx.commit().await;
     }
 
@@ -646,38 +738,6 @@ impl Supervisor {
             namespace: daimyo_types::crd::runs_namespace(&self.context.org),
         }
     }
-}
-
-/// Renews the lease until aborted, and stops when it was lost.
-fn spawn_renewal(deps: Arc<EngineDeps>, run: RunId, shutdown: CancellationToken) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let renew = deps.cfg.lease_renew;
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(renew) => {}
-            }
-            let mut tx = match deps.store.engine_tx().await {
-                Ok(tx) => tx,
-                Err(err) => {
-                    warn!(%run, error = %err, "lease renewal could not start");
-                    continue;
-                }
-            };
-            let expires = Utc::now() + chrono_duration(deps.cfg.lease_ttl);
-            match runs::renew_lease(&mut tx, &run, &deps.cfg.replica_id, expires).await {
-                Ok(true) => {
-                    if tx.commit().await.is_err() {
-                        warn!(%run, "lease renewal did not commit");
-                    }
-                }
-                Ok(false) => {
-                    return;
-                }
-                Err(err) => warn!(%run, error = %err, "lease renewal failed"),
-            }
-        }
-    })
 }
 
 /// Loads and parses the revision a run pins.

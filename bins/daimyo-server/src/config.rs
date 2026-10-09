@@ -19,7 +19,10 @@ pub struct Config {
     pub signer: SignerSection,
     /// The LiteLLM gateway model grants point at (§9.1).
     pub litellm: LiteLlmSection,
-    /// The socket address the API role binds.
+    /// Where the broker reads grant secrets from (§9.1).
+    pub secrets: SecretsSection,
+    /// The default Git host git grants point at (§9.1, Q2).
+    pub git: GitSection,
     #[serde(default = "default_listen")]
     pub listen: String,
     /// The Daimyo API URL the sidecar's API grant points at (§9.1).
@@ -105,6 +108,49 @@ pub struct LiteLlmSection {
     pub upstream: Url,
     /// File holding the admin key.
     pub admin_key_file: PathBuf,
+}
+
+/// Where the broker reads grant secrets from (§9.1).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SecretsSection {
+    /// `openbao` reads OpenBao KV v2; `static` serves a fixed map (dev only).
+    pub kind: SecretsKind,
+    /// OpenBao address, for `openbao`.
+    #[serde(default)]
+    pub address: Option<Url>,
+    /// KV mount inside OpenBao, for `openbao`.
+    #[serde(default = "default_secret_mount")]
+    pub mount: String,
+    /// File holding the OpenBao token, for `openbao`.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Fixed secrets for `static`, as `path -> key -> value` (dev only).
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+/// Which secret store the config selects (§9.1).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretsKind {
+    /// OpenBao KV v2.
+    Openbao,
+    /// A fixed in-memory map (dev only).
+    Static,
+}
+
+/// The default Git host git grants point at (§9.1, Q2).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct GitSection {
+    /// Base URL used when the org sets no `spec.git.baseUrl`.
+    pub default_base_url: Url,
+}
+
+/// The default OpenBao KV mount.
+fn default_secret_mount() -> String {
+    "secret".to_owned()
 }
 
 /// Where run pods come from.
@@ -227,11 +273,6 @@ pub struct Roles {
 }
 
 impl Roles {
-    /// Whether any role is enabled.
-    pub fn any(&self) -> bool {
-        self.api || self.engine || self.controller || self.outbox
-    }
-
     /// Parses a comma-separated role list, e.g. `api,engine`.
     ///
     /// # Errors
@@ -245,11 +286,11 @@ impl Roles {
                 "engine" => roles.engine = true,
                 "controller" => roles.controller = true,
                 "outbox" => roles.outbox = true,
+                // Migrate-only: apply pending migrations and exit. The Helm
+                // migrate Job relies on this, so it is a valid selection.
+                "none" => {}
                 other => return Err(format!("unknown role {other:?}")),
             }
-        }
-        if !roles.any() {
-            return Err("no roles selected".to_owned());
         }
         Ok(roles)
     }

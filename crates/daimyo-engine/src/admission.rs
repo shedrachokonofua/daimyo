@@ -256,19 +256,31 @@ impl Admission {
         authorize_run(&self.deps, principal, Action::RunRead, &row).await
     }
 
-    /// Lists runs, newest first, authorized against the requested org.
+    /// Lists runs, newest first, authorized against the requested scope.
     ///
-    /// A request naming an org the principal may not read is `policy-denied`,
-    /// not an empty page. A listing has no single resource, so rule 1 is
-    /// evaluated as a `run::read` on the requested org's run collection: the
-    /// run id is the collection marker, which Cedar's baseline never inspects.
+    /// A request naming an org, project or agent the principal may not read is
+    /// `policy-denied`, not an empty page. A listing has no single run, so the
+    /// check is `agent::read` on the agent scope it reads from: agents that may
+    /// not be read have no runs to list, and the baseline permits cover users
+    /// and services inside their own org exactly.
     pub async fn list(
         &self,
         principal: &Principal,
         query: &ListRuns,
     ) -> Result<Page<RunView>, Problem> {
         let org = query.org.clone().unwrap_or_else(|| principal.org().clone());
-        self.authorize_collection(principal, &org).await?;
+        authorize(
+            &self.deps,
+            principal,
+            Action::AgentRead,
+            Resource::Agent {
+                org: org.clone(),
+                project: scope_project(principal, &query.project),
+                agent: scope_agent(&query.agent),
+            },
+        )
+        .await?
+        .or_deny()?;
 
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let filter = runs::RunFilter {
@@ -294,14 +306,24 @@ impl Admission {
     }
 }
 
-/// The project a principal names, or a placeholder when it names none.
+/// The project a listing reads: the requested one, the run principal's own,
+/// or the agents' scope marker when neither names one.
 ///
-/// Only used to build a Cedar resource for a listing; no baseline policy reads it.
-fn principal_project(principal: &Principal) -> ProjectName {
-    match principal {
-        Principal::Run { project, .. } => project.clone(),
-        _ => ProjectName::new("collection").expect("project name is valid"),
+/// No baseline permit reads these attributes for the listing check; only
+/// `org` participates in rule 1, so the marker is safe for unscoped callers.
+fn scope_project(principal: &Principal, project: &Option<ProjectName>) -> ProjectName {
+    match (project, principal) {
+        (Some(project), _) => project.clone(),
+        (None, Principal::Run { project, .. }) => project.clone(),
+        (None, _) => ProjectName::new("agents").expect("project name is valid"),
     }
+}
+
+/// The agent a listing reads: the requested one, or the scope marker.
+fn scope_agent(agent: &Option<AgentName>) -> AgentName {
+    agent
+        .clone()
+        .unwrap_or_else(|| AgentName::new("agents").expect("agent name is valid"))
 }
 
 /// Authorizes `action` on the run the row describes, against the row's org.

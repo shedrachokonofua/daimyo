@@ -89,7 +89,7 @@ pub async fn latest_ready(
         SELECT id, content_hash, compiled, ready, conditions, created_at
         FROM revisions
         WHERE org_id = $1 AND agent = $2 AND ready
-        ORDER BY id DESC
+        ORDER BY revision_number(id) DESC, id DESC
         LIMIT 1
         "#,
         org_id,
@@ -105,6 +105,33 @@ pub async fn latest_ready(
         conditions: row.conditions,
         created_at: row.created_at,
     }))
+}
+
+/// Lists every revision of an agent, newest revision number first.
+pub async fn list(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<Vec<RevisionRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, content_hash, compiled, ready, conditions, created_at
+        FROM revisions
+        WHERE org_id = $1 AND agent = $2
+        ORDER BY revision_number(id) DESC, id DESC
+        "#,
+        org_id,
+        agent
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| RevisionRow {
+            id: row.id,
+            content_hash: row.content_hash,
+            compiled: row.compiled,
+            ready: row.ready,
+            conditions: row.conditions,
+            created_at: row.created_at,
+        })
+        .collect())
 }
 
 /// Marks a revision ready (or not) and records its conditions.

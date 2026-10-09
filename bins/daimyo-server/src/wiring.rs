@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daimyo_api::{ApiState, BaselineAuthz};
-use daimyo_broker::{Broker, BrokerConfig, LiteLlm};
+use daimyo_broker::{Broker, BrokerConfig, LiteLlm, OpenBaoKv, SecretStore, StaticSecrets};
 use daimyo_config::Controller;
 use daimyo_engine::{AuthzSource, Engine, EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_streams};
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::Error;
-use crate::config::{Config, LauncherKind, Roles, SignerKind};
+use crate::config::{Config, LauncherKind, Roles, SecretsKind, SignerKind};
 
 /// Starts every selected role and returns when they have all stopped.
 pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) -> Result<(), Error> {
@@ -41,7 +41,12 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
         )),
         issuer.clone(),
-        BrokerConfig::new(config.litellm.upstream.clone(), config.api_upstream.clone()),
+        BrokerConfig::new(
+            config.litellm.upstream.clone(),
+            config.api_upstream.clone(),
+            config.git.default_base_url.clone(),
+        ),
+        secrets(&config)?,
     ));
 
     let engine_cfg = EngineConfig {
@@ -256,6 +261,34 @@ async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
 /// The baseline-only authorizer; M1 stores no `Policy` resources.
 fn authz_source() -> Arc<dyn AuthzSource> {
     Arc::new(BaselineAuthz)
+}
+
+/// The secret store the broker mints git and http grants from (§9.1).
+fn secrets(config: &Config) -> Result<Arc<dyn SecretStore>, Error> {
+    match config.secrets.kind {
+        SecretsKind::Openbao => {
+            let address = config.secrets.address.clone().ok_or_else(|| {
+                Error::Usage("secrets.kind = openbao needs secrets.address".to_owned())
+            })?;
+            let token_file = config.secrets.token_file.clone().ok_or_else(|| {
+                Error::Usage("secrets.kind = openbao needs secrets.tokenFile".to_owned())
+            })?;
+            Ok(Arc::new(OpenBaoKv::new(
+                address,
+                config.secrets.mount.clone(),
+                token_file,
+            )))
+        }
+        SecretsKind::Static => {
+            let mut store = StaticSecrets::new();
+            for (path, keys) in &config.secrets.values {
+                for (key, value) in keys {
+                    store = store.insert(path.clone(), key.clone(), value.clone());
+                }
+            }
+            Ok(Arc::new(store))
+        }
+    }
 }
 
 /// Creates the JetStream streams of every org the store knows (§12.2).

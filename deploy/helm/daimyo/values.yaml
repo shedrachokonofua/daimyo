@@ -117,6 +117,20 @@ config:
     upstream: http://litellm.home.shdr.ch
     # -- File holding the admin key (mounted from `secretFiles.litellmAdminKey`).
     adminKeyFile: /etc/daimyo/secrets/litellm-admin-key
+  secrets:
+    # -- `openbao` (OpenBao KV v2) or `static` (fixed map, dev only).
+    kind: openbao
+    # -- OpenBao address, for `openbao`.
+    address: https://openbao.home.shdr.ch
+    # -- KV mount inside OpenBao, for `openbao`.
+    mount: secret
+    # -- File holding the OpenBao token (mounted from `secretFiles.openbaoToken`).
+    tokenFile: /etc/daimyo/secrets/openbao-token
+    # -- Fixed secrets for `static`, as `path -> key -> value` (dev only).
+    values: {}
+  git:
+    # -- Git host git grants point at when the org sets no `spec.git.baseUrl` (spec §9.1).
+    defaultBaseUrl: https://gitlab.home.shdr.ch
   launcher:
     # -- `kata` creates pods (spec §8.3); `fake` runs the in-process echo agent (dev only).
     kind: kata

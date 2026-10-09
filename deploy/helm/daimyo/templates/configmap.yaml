@@ -52,6 +52,30 @@ data:
     upstream = {{ .Values.config.litellm.upstream | quote }}
     adminKeyFile = {{ .Values.config.litellm.adminKeyFile | quote }}
 
+    [secrets]
+    kind = {{ .Values.config.secrets.kind | quote }}
+    {{- with .Values.config.secrets.address }}
+    address = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.secrets.mount }}
+    mount = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.secrets.tokenFile }}
+    tokenFile = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.secrets.values }}
+    [secrets.values]
+    {{- range $path, $keys := . }}
+    [secrets.values.{{ $path | quote }}]
+    {{- range $key, $value := $keys }}
+    {{ $key | quote }} = {{ $value | quote }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+
+    [git]
+    defaultBaseUrl = {{ .Values.config.git.defaultBaseUrl | quote }}
+
     [launcher]
     kind = {{ .Values.config.launcher.kind | quote }}
     runtimeClass = {{ .Values.config.launcher.runtimeClass | quote }}

@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use sqlx::Connection;
 use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
@@ -121,17 +122,63 @@ where
 /// points at and returns a URL for it as the same role.
 ///
 /// Tests use this so each one migrates its own database and can run in parallel.
+/// Databases left behind by a killed test run are dropped first, once their
+/// ULID timestamp is older than [`TEST_DATABASE_MAX_AGE`], so a long-lived dev
+/// server does not accumulate them.
 pub async fn create_test_database(admin_url: &str) -> Result<String> {
     let name = format!(
         "daimyo_test_{}",
         ulid::Ulid::generate().to_string().to_lowercase()
     );
     let mut conn = PgConnection::connect(admin_url).await?;
+    drop_stale_test_databases(&mut conn).await;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut conn)
         .await?;
     conn.close().await?;
     Ok(replace_database(admin_url, &name))
+}
+
+/// How long a leftover test database survives before the next test reaps it.
+pub const TEST_DATABASE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+/// Drops `daimyo_test_<ulid>` databases whose ULID timestamp is older than
+/// [`TEST_DATABASE_MAX_AGE`].
+///
+/// A database whose name does not carry a ULID, or whose ULID is in the future,
+/// is left alone: it may belong to a test that is running right now.
+async fn drop_stale_test_databases(conn: &mut PgConnection) {
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE 'daimyo_test_%'")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap_or_default();
+    let cutoff = std::time::SystemTime::now() - TEST_DATABASE_MAX_AGE;
+    for name in names {
+        let Some(stamp) = name.strip_prefix("daimyo_test_") else {
+            continue;
+        };
+        let Ok(ulid) = ulid::Ulid::from_string(stamp) else {
+            continue;
+        };
+        if ulid.datetime() > cutoff {
+            continue;
+        }
+        // Terminate whatever still holds the database open before dropping it.
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'"
+        )))
+        .execute(&mut *conn)
+        .await;
+        if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name}"
+        )))
+        .execute(&mut *conn)
+        .await
+        {
+            tracing::warn!(database = %name, error = %err, "could not drop a stale test database");
+        }
+    }
 }
 
 fn replace_database(url: &str, database: &str) -> String {
