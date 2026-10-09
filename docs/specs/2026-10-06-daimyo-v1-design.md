@@ -416,6 +416,7 @@ The engine relays each A2A event into `run_events` and the outbox. On the termin
 | `git` | The org's GitLab bot token from OpenBao `orgs/<org>/gitlab` | Reverse proxy `http://localhost:15002/` → GitLab over HTTPS, adding the token; **only paths under the granted repository** (`/<repo>.git/…`) are forwarded; `access: read` additionally rejects `git-receive-pack` |
 | `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
 | `mcp` | Per server: a secret from OpenBao (`secret: {path, key}` + header), or a run token with the server as `aud` (`auth: runToken`) for MCP servers that trust Daimyo's org issuer (§7.2) | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url`, adding the credential and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
+| `s3` | The org bucket's server-held S3 credential (never in the VM) | S3-compatible endpoint `http://localhost:15007` (agent env `AWS_ENDPOINT_URL`, dummy keys, `AWS_REGION`); the sidecar validates each request's bucket/key against the grant's `prefixes` (`read` or `write` per prefix, placeholders `self` = this agent/session/task, `owner` = the caller), re-signs with SigV4, and streams bodies; anything outside → 403 S3 `AccessDenied` |
 | Daimyo API (implicit) | The run token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <run token>` |
 
 Example `http` grant (Siege filing issues):
@@ -438,6 +439,14 @@ The agent container never has the grants Secret mounted, never receives credenti
 ### 9.3 Revocation
 
 On every terminal state: delete the LiteLLM key, delete the grants Secret, delete the pod, and record `revoked_at` in `grants_issued`. A periodic sweep (every 5 minutes) revokes any grant whose run is terminal or whose expiry has passed.
+
+### 9.4 Tool permission policies (M7)
+
+Every tool an agent can call through Daimyo has a policy: `allow` (runs), `deny` (refused, and hidden from tool lists), `ask` (paused for a person), or `auto` (rules decide allow/deny/ask per call). Policies are set per tool name or glob on `mcp` grants (`tools: [{name, policy, when?}]`) and on harness built-ins (`harness.tools: {bash: {policy, when?}, …}`). Defaults: MCP tools `ask`, harness built-ins `allow`, unlisted tools on an allowlisted grant `deny`. `when` is CEL over `{tool, args, agent, task, session, principal}` and makes `auto` rules, e.g. `args.command.matches("rm -rf|curl .*\\| *sh") ? "deny" : "allow"`.
+
+- **Enforcement.** MCP calls are enforced by the sidecar before forwarding (the agent cannot bypass it: the credential lives there). Harness built-ins are enforced by the harness's native permission hook (Claude Code `--permission-prompt-tool`, Codex approval policy, omp permissions) pointed at the sidecar's decision endpoint, which applies the same policy engine.
+- **Approvals.** An `ask` decision creates an **approval** (the same resource as workflow approvals, §11.4) with the tool, arguments (secrets redacted), task/session, and requesting agent; emits `daimyo.approval.v1`; and holds the call. Resolution: `allow once`, `allow for this session`, or `deny` with an optional note returned to the agent, via REST, `daimyoctl approvals`, or MCP (`approvals_list`, `approval_resolve`, so from a phone). Unresolved approvals deny after `approvalTimeout` (default 10 min; the task keeps running and the agent sees the denial).
+- **Audit.** Every decision (rule or person) is an audit record with the policy or approver.
 
 ## 10. Sandboxes
 
@@ -628,6 +637,37 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 
 REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-runs`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, and `<org>-runs` egress to each MCP server an org grants.
 
+
+## 11c. Files and memory (M7)
+
+### 11c.1 Org storage layout
+
+Each org bucket (`daimyo-<org>`) has fixed prefixes; Daimyo never proxies file bytes through its API (presigned URLs and the `s3` grant instead):
+
+| Prefix | Contents | Lifetime |
+|---|---|---|
+| `agents/<agent>/home/` | The agent's persistent home, shared by all its tasks and sessions | until deleted |
+| `memory/<store>/` | Memory stores (§11c.3) | until deleted |
+| `sessions/<id>/` | Session workspaces (§11a) and scratch | session + retention |
+| `tasks/<id>/` | Task archive and artifacts (§15.1) | §17 retention |
+| `projects/<project>/` | Project-shared files | until deleted |
+| `users/<sub>/` | A person's files, e.g. phone uploads | until deleted or `expiresAt` |
+| `datasets/` | Evaluation datasets (§15.3) | until deleted |
+
+### 11c.2 Files
+
+`POST /v1/orgs/{org}/files` returns a presigned upload for a key under a prefix the caller may write (default `users/<sub>/`), with optional metadata `{project, expiresAt, contentType}` recorded in `files`; `GET /v1/orgs/{org}/files?prefix=` lists; `GET …/files/{key}` returns a presigned download; `DELETE` removes. Expiry is an S3 lifecycle rule plus a sweeper. Tasks, sessions, and machines accept `files: [{key | prefix, path}]`, copied into `/workspace/inputs/<path>` before the agent starts (presigned GETs, same mechanism as session restore). MCP: `files_upload` (inline ≤ 10 MiB, else returns a presigned URL), `files_list`, `files_get`; `session_send` and `task_create` accept `files`. Cedar actions `file::read|write|delete`; baseline: owner and project members.
+
+### 11c.3 Memory
+
+A **memory store** is a named, versioned directory of text documents (markdown by convention) that agents read and write with ordinary file tools.
+
+- **Definition.** `Agent.spec.memory: [{store, scope: shared | perUser, access: read | write, description}]`. `shared` maps to `memory/<store>/`; `perUser` maps to `memory/<store>/users/<caller sub>/`, so an agent used by several people keeps their memories apart. Stores are created on first use or with `POST /v1/orgs/{org}/memory-stores`.
+- **Mount and sync.** Before the agent starts, each attached store is copied into `/memory/<store>/` (read-only stores mounted read-only). Changes are written back at the end of every task or turn, and every 60 s while a session is hot, by the sidecar (diff-only, `s3` re-signing path). A note is appended to harness agents' system prompts naming each mount and its description; SDK agents read `DAIMYO_MEMORY` (JSON list of mounts).
+- **Versions.** Every written document is a new immutable version (`memory_versions` rows: store, path, version, sha256, size, task/session, author principal, created_at; bodies in S3 under a versioned key). `GET /v1/memory-stores/{id}/memories?path_prefix=&depth=`, `…/memories/{path}` (`?version=`), `PUT` (edit), `DELETE`, `…/versions`, `:restore {version}`; `daimyoctl memory ls|cat|edit|log|restore`; MCP `memory_*`.
+- **Search.** Optional per store (`search: true`): an indexer embeds changed documents (chunked, via the LiteLLM embedding alias) into `memory_chunks` (pgvector + PostgreSQL full-text). The sidecar serves `memory_search` as a built-in MCP tool (hybrid BM25 + vector, reciprocal rank fusion, top-k with paths and snippets), so large stores don't need to be read whole.
+- **Dreams.** A built-in `dreamer` harness agent consolidates a store: input = the store plus up to 100 archived transcripts of its agent's tasks/sessions (filters: time window, `instructions`); output = a new **candidate** version set (merged duplicates, stale entries replaced, new insights) that is applied only on approval (`daimyoctl memory dream <store> [--since 7d] [--apply]`, or an approval in the phone inbox). Run on demand or as a schedule (§12.6).
+- **External memory.** Any other memory system (mem0, Letta, Graphiti, a personal mnemo) can be attached as an `mcp` grant; Daimyo's memory stores are the built-in default, not a requirement.
 ## 12. Triggers and events
 
 ### 12.1 CloudEvents
@@ -958,7 +998,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
-| **M7 — Machines, MCP grants, declarative agents** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; generic `mcp` grants (§9.1) with tool allowlists, wired into the SDKs and the TS adapters; declarative harness agents (§6.3) on built-in Claude Code/Codex/omp images; outcomes with rubric graders (§6.4) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with an `mcp` grant for Deskplane's MCP server opens a browser session and scrapes a page through it, and a tool outside the grant's allowlist is refused; a `researcher` harness agent defined only by `kubectl apply` of an Agent CR answers over MCP from the phone in a session, and a run with an outcome rubric iterates until the grader passes |
+| **M7 — Machines, MCP grants, declarative agents, files, memory, tool policies** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt`; generic `mcp` grants (§9.1) with tool allowlists; declarative harness agents (§6.3); outcomes (§6.4); tool permission policies with phone approvals (§9.4); `s3` grant, files, and mounts (§11c.1–2); memory stores with versions, search, and dreams (§11c.3) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent with an `mcp` grant for Deskplane opens a browser session and scrapes a page, a disallowed tool is refused, and an `ask` tool pauses until approved from the phone; a `researcher` harness agent defined only by `kubectl apply` answers over MCP from the phone in a session with an attached PDF, uses `aws s3 cp` on its home prefix, writes a memory note that a later session finds via `memory_search`, and a dream proposes a consolidated store applied after approval; a run with an outcome rubric iterates until the grader passes |
 | **M8 — Script workflows and schedules** | Script workflows (§11.5) with the `workflow-runner` agent, deterministic call keys, save/rerun, `workflows watch`; schedules (§12.6) on agents and workflows | On aether: an agent submits a script over MCP that fans out 20 echo runs in two phases with an adversarial-review phase, the runner VM is killed mid-run and the workflow completes without re-running finished calls; the script is saved and rerun with new input; a `*/5 * * * *` schedule fires on time across a server restart with no duplicate run |
 
 **v1 is done** when M1–M8 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
