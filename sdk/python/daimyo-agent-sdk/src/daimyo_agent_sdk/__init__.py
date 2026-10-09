@@ -1,15 +1,15 @@
 """Daimyo agent contract v1 for Python agents.
 
 An :class:`Agent` is a Starlette application serving the A2A 0.3.0 JSON-RPC
-surface of spec §13.1. Operation handlers receive a :class:`RunContext` and
+surface of spec §13.1. Operation handlers receive a :class:`TaskContext` and
 return a result, or raise :class:`Blocked`.
 """
 
 from daimyo_agent_sdk.agent import Agent, Operation, ResumeHook
 from daimyo_agent_sdk.client import TERMINAL_STATES, AgentCallError, AgentClient, SandboxClient
 from daimyo_agent_sdk.context import (
-    RunContext,
-    RunScope,
+    TaskContext,
+    TaskScope,
     SessionCheckpoint,
     SessionHistoryEntry,
     SessionScope,
@@ -20,7 +20,7 @@ from daimyo_agent_sdk.env import (
     GIT_BASE_URL,
     MCP_SERVERS,
     MODEL_BASE_URL,
-    RUN_ID,
+    TASK_ID,
     TRACEPARENT,
     WORKSPACE,
     api_url,
@@ -29,7 +29,7 @@ from daimyo_agent_sdk.env import (
     http_grant_url,
     mcp_servers,
     model_base_url,
-    run_id,
+    task_id,
     traceparent,
     workspace,
 )
@@ -66,8 +66,8 @@ __all__ = [
     "Operation",
     "Reasoning",
     "ResumeHook",
-    "RunContext",
-    "RunScope",
+    "TaskContext",
+    "TaskScope",
     "SandboxClient",
     "SessionCheckpoint",
     "SessionHistoryEntry",
@@ -82,7 +82,7 @@ __all__ = [
     "http_grant_url",
     "mcp_servers",
     "model_base_url",
-    "run_id",
+    "task_id",
     "traceparent",
     "workspace",
 ]

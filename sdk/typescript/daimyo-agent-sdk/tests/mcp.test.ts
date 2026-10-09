@@ -1,8 +1,8 @@
 /** Harness MCP config writers (§13.7): Claude Code, Codex, pi/omp. */
 
 import { describe, expect, test } from "bun:test";
-import { RunContext, parseRunScope } from "../src/context.ts";
-import { runId } from "../src/env.ts";
+import { TaskContext, parseTaskScope } from "../src/context.ts";
+import { taskId } from "../src/env.ts";
 import { claudeMcpConfig, codexMcpToml, mcpServersFromEnv, piOmpMcpJson } from "../src/mcp.ts";
 
 const SERVERS = [
@@ -70,7 +70,7 @@ describe("piOmpMcpJson", () => {
 describe("mcpServers context", () => {
   test("ctx.mcpServers reads the env", () => {
     process.env["DAIMYO_MCP_SERVERS"] = JSON.stringify(SERVERS);
-    const run = parseRunScope({
+    const task = parseTaskScope({
       id: "01J",
       org: "seven30",
       project: "marrow",
@@ -81,8 +81,8 @@ describe("mcpServers context", () => {
       trigger: { kind: "api", by: "user:shdrch" },
     });
     const { promise, resolve } = Promise.withResolvers<void>();
-    const ctx = new RunContext({
-      run,
+    const ctx = new TaskContext({
+      task,
       config: {},
       job: false,
       taskId: "t",
@@ -94,6 +94,6 @@ describe("mcpServers context", () => {
     expect(ctx.mcpServers).toEqual(SERVERS);
     delete process.env["DAIMYO_MCP_SERVERS"];
     expect(ctx.mcpServers).toBeUndefined();
-    expect(runId()).toBeUndefined();
+    expect(taskId()).toBeUndefined();
   });
 });

@@ -7,12 +7,12 @@ const SBX = {
   id: "01J9Z8ABCDEFGHJKMNPQRSTVW",
   state: "ready",
   class: "shell",
-  owner: "run:seven30/marrow/echo/01J9Z8ABCDEFGHJKMNPQRSTVW",
+  owner: "task:seven30/marrow/echo/01J9Z8ABCDEFGHJKMNPQRSTVW",
   expiresAt: "2026-10-09T21:15:00Z",
   labels: { suite: "probe" },
 };
 
-const RUN_RUNNING = {
+const TASK_RUNNING = {
   id: "01KABCDEFGHJKMNPQRSTVWXYZ",
   org: "seven30",
   project: "marrow",
@@ -26,9 +26,9 @@ const RUN_RUNNING = {
   deadline: "2026-10-09T21:00:00Z",
 };
 
-const RUN_SUCCEEDED = { ...RUN_RUNNING, state: "succeeded", result: { echo: { text: "hi" } } };
-const RUN_BLOCKED = {
-  ...RUN_RUNNING,
+const TASK_SUCCEEDED = { ...TASK_RUNNING, state: "succeeded", result: { echo: { text: "hi" } } };
+const TASK_BLOCKED = {
+  ...TASK_RUNNING,
   state: "needs_review",
   blocked: { reason: "approval", details: { ticket: "T-1" } },
 };
@@ -38,15 +38,15 @@ const EXEC_SSE =
   'data: {"type": "exit", "exitCode": 0, "timedOut": false}\n\n';
 
 const STATE_SSE =
-  "id: 1\nevent: daimyo.run.state.v1\n" +
-  'data: {"id": "e1", "type": "daimyo.run.state.v1", "subject": "agents/echo/runs/01KABCDEFGHJKMNPQRSTVWXYZ", "sequence": 1, "data": {"state": "running"}}\n\n' +
-  "id: 2\nevent: daimyo.run.state.v1\n" +
-  'data: {"id": "e2", "type": "daimyo.run.state.v1", "subject": "agents/echo/runs/01KABCDEFGHJKMNPQRSTVWXYZ", "sequence": 2, "data": {"state": "succeeded"}}\n\n';
+  "id: 1\nevent: daimyo.task.state.v1\n" +
+  'data: {"id": "e1", "type": "daimyo.task.state.v1", "subject": "agents/echo/tasks/01KABCDEFGHJKMNPQRSTVWXYZ", "sequence": 1, "data": {"state": "running"}}\n\n' +
+  "id: 2\nevent: daimyo.task.state.v1\n" +
+  'data: {"id": "e2", "type": "daimyo.task.state.v1", "subject": "agents/echo/tasks/01KABCDEFGHJKMNPQRSTVWXYZ", "sequence": 2, "data": {"state": "succeeded"}}\n\n';
 
 type Seen = { method: string; path: string; query: string; headers: Headers; body: Uint8Array };
 
 function serve(
-  terminal: Record<string, unknown> = RUN_SUCCEEDED,
+  terminal: Record<string, unknown> = TASK_SUCCEEDED,
   opts: { seen?: Seen[] } = {},
 ): { baseUrl: string; seen: Seen[]; close: () => void } {
   const seen = opts.seen ?? [];
@@ -78,14 +78,14 @@ function serve(
       }
       if (
         req.method === "POST" &&
-        url.pathname === "/v1/orgs/seven30/projects/marrow/agents/echo/operations/say/runs"
+        url.pathname === "/v1/orgs/seven30/projects/marrow/agents/echo/operations/say/tasks"
       ) {
-        return Response.json(RUN_RUNNING);
+        return Response.json(TASK_RUNNING);
       }
-      if (req.method === "GET" && url.pathname === `/v1/runs/${RUN_RUNNING.id}/events`) {
+      if (req.method === "GET" && url.pathname === `/v1/tasks/${TASK_RUNNING.id}/events`) {
         return new Response(STATE_SSE, { headers: { "content-type": "text/event-stream" } });
       }
-      if (req.method === "GET" && url.pathname === `/v1/runs/${RUN_RUNNING.id}`) {
+      if (req.method === "GET" && url.pathname === `/v1/tasks/${TASK_RUNNING.id}`) {
         return Response.json(terminal);
       }
       return new Response(JSON.stringify({ title: "not found" }), { status: 404 });
@@ -209,8 +209,8 @@ describe("AgentClient", () => {
       const client = new AgentClient({ baseUrl: fake.baseUrl });
       const result = await client.call("seven30/marrow/echo", "say", { text: "hi" });
       expect(result).toEqual({ echo: { text: "hi" } });
-      const create = fake.seen.find((s) => s.method === "POST" && s.path.endsWith("/runs"));
-      if (create === undefined) throw new Error("expected a run-create request");
+      const create = fake.seen.find((s) => s.method === "POST" && s.path.endsWith("/tasks"));
+      if (create === undefined) throw new Error("expected a task-create request");
       expect(create.headers.get("Idempotency-Key")).toBeTruthy();
       expect(decode(create)).toEqual({ input: { text: "hi" } });
     } finally {
@@ -218,29 +218,29 @@ describe("AgentClient", () => {
     }
   });
 
-  test("call with wait=false returns the running run", async () => {
+  test("call with wait=false returns the running task", async () => {
     const fake = serve();
     try {
       const client = new AgentClient({ baseUrl: fake.baseUrl });
-      const run: unknown = await client.call("seven30/marrow/echo", "say", { text: "hi" }, false);
-      if (!run || typeof run !== "object" || !("state" in run)) {
-        throw new Error("expected a run document");
+      const task: unknown = await client.call("seven30/marrow/echo", "say", { text: "hi" }, false);
+      if (!task || typeof task !== "object" || !("state" in task)) {
+        throw new Error("expected a task document");
       }
-      expect(run.state).toBe("running");
+      expect(task.state).toBe("running");
     } finally {
       fake.close();
     }
   });
 
-  test("call rejects blocked runs with AgentCallError", async () => {
-    const fake = serve(RUN_BLOCKED);
+  test("call rejects blocked tasks with AgentCallError", async () => {
+    const fake = serve(TASK_BLOCKED);
     try {
       const client = new AgentClient({ baseUrl: fake.baseUrl });
       const err: unknown = await client.call("seven30/marrow/echo", "say", { text: "hi" }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(AgentCallError);
       if (!(err instanceof AgentCallError)) throw new Error("expected an AgentCallError");
       expect(err.state).toBe("needs_review");
-      expect(err.run.blocked).toEqual(RUN_BLOCKED.blocked);
+      expect(err.task.blocked).toEqual(TASK_BLOCKED.blocked);
     } finally {
       fake.close();
     }

@@ -14,12 +14,12 @@ SBX = {
     "id": "01J9Z8ABCDEFGHJKMNPQRSTVW",
     "state": "ready",
     "class": "shell",
-    "owner": "run:seven30/marrow/echo/01J9Z8ABCDEFGHJKMNPQRSTVW",
+    "owner": "task:seven30/marrow/echo/01J9Z8ABCDEFGHJKMNPQRSTVW",
     "expiresAt": "2026-10-09T21:15:00Z",
     "labels": {"suite": "probe"},
 }
 
-RUN_RUNNING = {
+TASK_RUNNING = {
     "id": "01KABCDEFGHJKMNPQRSTVWXYZ",
     "org": "seven30",
     "project": "marrow",
@@ -33,10 +33,10 @@ RUN_RUNNING = {
     "deadline": "2026-10-09T21:00:00Z",
 }
 
-RUN_SUCCEEDED = {**RUN_RUNNING, "state": "succeeded", "result": {"echo": {"text": "hi"}}}
+TASK_SUCCEEDED = {**TASK_RUNNING, "state": "succeeded", "result": {"echo": {"text": "hi"}}}
 
-RUN_NEEDS_REVIEW = {
-    **RUN_RUNNING,
+TASK_NEEDS_REVIEW = {
+    **TASK_RUNNING,
     "state": "needs_review",
     "blocked": {"reason": "approval", "details": {"ticket": "T-1"}},
 }
@@ -49,14 +49,14 @@ EXEC_SSE = (
 )
 
 STATE_SSE = (
-    "id: 1\nevent: daimyo.run.state.v1\n"
-    'data: {"id": "e1", "type": "daimyo.run.state.v1", '
-    '"subject": "agents/echo/runs/01KABCDEFGHJKMNPQRSTVWXYZ", '
+    "id: 1\nevent: daimyo.task.state.v1\n"
+    'data: {"id": "e1", "type": "daimyo.task.state.v1", '
+    '"subject": "agents/echo/tasks/01KABCDEFGHJKMNPQRSTVWXYZ", '
     '"sequence": 1, "data": {"state": "running"}}\n'
     "\n"
-    "id: 2\nevent: daimyo.run.state.v1\n"
-    'data: {"id": "e2", "type": "daimyo.run.state.v1", '
-    '"subject": "agents/echo/runs/01KABCDEFGHJKMNPQRSTVWXYZ", '
+    "id: 2\nevent: daimyo.task.state.v1\n"
+    'data: {"id": "e2", "type": "daimyo.task.state.v1", '
+    '"subject": "agents/echo/tasks/01KABCDEFGHJKMNPQRSTVWXYZ", '
     '"sequence": 2, "data": {"state": "succeeded"}}\n'
     "\n"
 )
@@ -84,7 +84,7 @@ def sandbox_client(
 def make_transport(
     routes: dict[tuple[str, str], httpx.Response],
     seen: list[httpx.Request],
-    run_doc: dict[str, Any] = RUN_SUCCEEDED,
+    task_doc: dict[str, Any] = TASK_SUCCEEDED,
     state_events: str = STATE_SSE,
 ) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
@@ -92,16 +92,16 @@ def make_transport(
         key = (request.method, request.url.path)
         if key == ("POST", "/v1/sandboxes/01J9Z8ABCDEFGHJKMNPQRSTVW/exec"):
             return sse()
-        if key == ("POST", "/v1/orgs/seven30/projects/marrow/agents/echo/operations/say/runs"):
-            return json_response(RUN_RUNNING)
-        if key == ("GET", f"/v1/runs/{RUN_RUNNING['id']}/events"):
+        if key == ("POST", "/v1/orgs/seven30/projects/marrow/agents/echo/operations/say/tasks"):
+            return json_response(TASK_RUNNING)
+        if key == ("GET", f"/v1/tasks/{TASK_RUNNING['id']}/events"):
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
                 content=state_events.encode(),
             )
-        if key == ("GET", f"/v1/runs/{RUN_RUNNING['id']}"):
-            return json_response(run_doc)
+        if key == ("GET", f"/v1/tasks/{TASK_RUNNING['id']}"):
+            return json_response(task_doc)
         if key in routes:
             return routes[key]
         return httpx.Response(404, json={"title": "not found"})
@@ -147,7 +147,7 @@ def test_sandbox_create_explicit_idempotency_key() -> None:
 
 def test_sandbox_create_requires_org() -> None:
     client = SandboxClient(
-        base_url="http://api", transport=make_transport({}, [], RUN_SUCCEEDED)
+        base_url="http://api", transport=make_transport({}, [], TASK_SUCCEEDED)
     )
     try:
         with pytest.raises(RuntimeError, match="org"):
@@ -228,43 +228,43 @@ def test_agent_call_follows_to_terminal() -> None:
     try:
         result = client.call("seven30/marrow/echo", "say", {"text": "hi"})
         assert result == {"echo": {"text": "hi"}}
-        create = next(r for r in seen if r.method == "POST" and r.url.path.endswith("/runs"))
+        create = next(r for r in seen if r.method == "POST" and r.url.path.endswith("/tasks"))
         assert create.headers["Idempotency-Key"]
         assert json.loads(create.content) == {"input": {"text": "hi"}}
     finally:
         client.close()
 
 
-def test_agent_call_nowait_returns_run() -> None:
+def test_agent_call_nowait_returns_task() -> None:
     seen: list[httpx.Request] = []
     client = AgentClient(base_url="http://api", transport=make_transport({}, seen))
     try:
-        run = client.call("seven30/marrow/echo", "say", {"text": "hi"}, wait=False)
-        assert run["state"] == "running"
+        task = client.call("seven30/marrow/echo", "say", {"text": "hi"}, wait=False)
+        assert task["state"] == "running"
     finally:
         client.close()
 
 
 def test_agent_call_blocked_raises() -> None:
     seen: list[httpx.Request] = []
-    transport = make_transport({}, seen, run_doc=RUN_NEEDS_REVIEW)
+    transport = make_transport({}, seen, task_doc=TASK_NEEDS_REVIEW)
     client = AgentClient(base_url="http://api", transport=transport)
     try:
         with pytest.raises(AgentCallError) as excinfo:
             client.call("seven30/marrow/echo", "say", {"text": "hi"})
         assert excinfo.value.state == "needs_review"
-        assert excinfo.value.run["blocked"]["reason"] == "approval"
+        assert excinfo.value.task["blocked"]["reason"] == "approval"
     finally:
         client.close()
 
 
 def test_agent_call_rejects_bad_path() -> None:
     client = AgentClient(
-        base_url="http://api", transport=make_transport({}, [], RUN_SUCCEEDED)
+        base_url="http://api", transport=make_transport({}, [], TASK_SUCCEEDED)
     )
     try:
         with pytest.raises(ValueError, match="org/project/name"):
-            client.start_run("echo", "say", {})
+            client.start_task("echo", "say", {})
     finally:
         client.close()
 
@@ -280,9 +280,9 @@ def test_client_requires_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_client_reads_base_url_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMYO_API_URL", "http://sidecar:15003/")
     sandbox = SandboxClient(
-        org="seven30", transport=make_transport({}, [], RUN_SUCCEEDED)
+        org="seven30", transport=make_transport({}, [], TASK_SUCCEEDED)
     )
-    agent = AgentClient(transport=make_transport({}, [], RUN_SUCCEEDED))
+    agent = AgentClient(transport=make_transport({}, [], TASK_SUCCEEDED))
     try:
         assert sandbox._base == "http://sidecar:15003"
         assert agent._base == "http://sidecar:15003"

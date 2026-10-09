@@ -4,7 +4,7 @@
  * (spec §14.1).
  */
 
-import { apiUrl, runId } from "./env.ts";
+import { apiUrl, taskId } from "./env.ts";
 
 function baseUrl(explicit?: string): string {
   const base = explicit ?? apiUrl();
@@ -47,7 +47,7 @@ export type ExecEvent = {
   timedOut?: boolean;
 };
 
-export type RunDoc = {
+export type TaskDoc = {
   id: string;
   state: string;
   result?: unknown;
@@ -55,7 +55,7 @@ export type RunDoc = {
   [key: string]: unknown;
 };
 
-/** Run states after which no further transition is legal (spec §8.1). */
+/** Task states after which no further transition is legal (spec §8.1). */
 export const TERMINAL_STATES: Record<string, true> = {
   succeeded: true,
   needs_review: true,
@@ -210,31 +210,31 @@ function encodePath(path: string): string {
     .join("/");
 }
 
-/** Artifacts for the current run (spec §13.4). */
+/** Artifacts for the current task (spec §13.4). */
 export class ArtifactClient {
   private readonly base: string;
-  private readonly run: string;
+  private readonly task: string;
 
-  constructor(opts: { baseUrl?: string; runId?: string } = {}) {
+  constructor(opts: { baseUrl?: string; taskId?: string } = {}) {
     this.base = baseUrl(opts.baseUrl);
-    const id = opts.runId ?? runId();
-    if (!id) throw new Error("DAIMYO_RUN_ID is not set");
-    this.run = id;
+    const id = opts.taskId ?? taskId();
+    if (!id) throw new Error("DAIMYO_TASK_ID is not set");
+    this.task = id;
   }
 
-  /** `PUT /v1/runs/{id}/artifacts/{name}` (use for bodies over 256 KiB). */
+  /** `PUT /v1/tasks/{id}/artifacts/{name}` (use for bodies over 256 KiB). */
   async put(name: string, content: string | Uint8Array): Promise<void> {
     const res = await fetch(
-      `${this.base}/v1/runs/${encodeURIComponent(this.run)}/artifacts/${encodeURIComponent(name)}`,
+      `${this.base}/v1/tasks/${encodeURIComponent(this.task)}/artifacts/${encodeURIComponent(name)}`,
       { method: "PUT", body: content },
     );
     await raiseForStatus(res, "artifact put");
   }
 
-  /** `GET /v1/runs/{id}/artifacts/{name}`. */
+  /** `GET /v1/tasks/{id}/artifacts/{name}`. */
   async get(name: string): Promise<string> {
     const res = await fetch(
-      `${this.base}/v1/runs/${encodeURIComponent(this.run)}/artifacts/${encodeURIComponent(name)}`,
+      `${this.base}/v1/tasks/${encodeURIComponent(this.task)}/artifacts/${encodeURIComponent(name)}`,
     );
     await raiseForStatus(res, "artifact get");
     return res.text();
@@ -250,10 +250,10 @@ export class AgentClient {
   }
 
   /**
-   * `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs`.
+   * `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks`.
    * The API requires `Idempotency-Key`; one is generated when omitted.
    */
-  async startRun(opts: {
+  async startTask(opts: {
     org: string;
     project: string;
     agent: string;
@@ -261,10 +261,10 @@ export class AgentClient {
     input: unknown;
     endpoint?: string;
     idempotencyKey?: string;
-  }): Promise<RunDoc> {
+  }): Promise<TaskDoc> {
     const path =
       `/v1/orgs/${encodeURIComponent(opts.org)}/projects/${encodeURIComponent(opts.project)}` +
-      `/agents/${encodeURIComponent(opts.agent)}/operations/${encodeURIComponent(opts.operation)}/runs`;
+      `/agents/${encodeURIComponent(opts.agent)}/operations/${encodeURIComponent(opts.operation)}/tasks`;
     const res = await fetch(`${this.base}${path}`, {
       method: "POST",
       headers: {
@@ -273,14 +273,14 @@ export class AgentClient {
       },
       body: JSON.stringify({ input: opts.input, endpoint: opts.endpoint }),
     });
-    await raiseForStatus(res, "agent run create");
-    return (await res.json()) as RunDoc;
+    await raiseForStatus(res, "agent task create");
+    return (await res.json()) as TaskDoc;
   }
 
   /**
-   * Starts a child run for `agent` (`"org/project/name"`) and, with `wait`,
-   * follows `GET /v1/runs/{id}/events` to a terminal state, returning the
-   * terminal run's `result`. Rejects with an `AgentCallError` when the
+   * Starts a child task for `agent` (`"org/project/name"`) and, with `wait`,
+   * follows `GET /v1/tasks/{id}/events` to a terminal state, returning the
+   * terminal task's `result`. Rejects with an `AgentCallError` when the
    * terminal state is anything but `succeeded`.
    */
   async call(
@@ -295,25 +295,25 @@ export class AgentClient {
     if (parts.length !== 3 || !org || !project || !name) {
       throw new Error(`agent must look like 'org/project/name', got ${JSON.stringify(agent)}`);
     }
-    let run = await this.startRun({ org, project, agent: name, operation, input, ...opts });
-    if (!wait) return run;
-    if (TERMINAL_STATES[run.state] === undefined) run = await this.followToTerminal(run.id);
-    if (run.state === "succeeded") return run.result;
-    throw new AgentCallError(run.state, run);
+    let task = await this.startTask({ org, project, agent: name, operation, input, ...opts });
+    if (!wait) return task;
+    if (TERMINAL_STATES[task.state] === undefined) task = await this.followToTerminal(task.id);
+    if (task.state === "succeeded") return task.result;
+    throw new AgentCallError(task.state, task);
   }
 
-  /** Follows `GET /v1/runs/{id}/events` SSE to a terminal state, then re-reads the run. */
-  async followToTerminal(id: string): Promise<RunDoc> {
-    const res = await fetch(`${this.base}/v1/runs/${encodeURIComponent(id)}/events`, {
+  /** Follows `GET /v1/tasks/{id}/events` SSE to a terminal state, then re-reads the task. */
+  async followToTerminal(id: string): Promise<TaskDoc> {
+    const res = await fetch(`${this.base}/v1/tasks/${encodeURIComponent(id)}/events`, {
       headers: { accept: "text/event-stream" },
     });
-    await raiseForStatus(res, "agent run events");
-    const finish = async (): Promise<RunDoc> => {
-      const run = await this.getRun(id);
-      if (TERMINAL_STATES[run.state] === undefined) {
-        throw new Error(`event stream for run ${id} ended in state ${JSON.stringify(run.state)}`);
+    await raiseForStatus(res, "agent task events");
+    const finish = async (): Promise<TaskDoc> => {
+      const task = await this.getTask(id);
+      if (TERMINAL_STATES[task.state] === undefined) {
+        throw new Error(`event stream for task ${id} ended in state ${JSON.stringify(task.state)}`);
       }
-      return run;
+      return task;
     };
     if (res.body) {
       const reader = res.body.getReader();
@@ -336,7 +336,7 @@ export class AgentClient {
             continue;
           }
           let state: string | undefined;
-          if (eventType === "daimyo.run.state.v1" && data) {
+          if (eventType === "daimyo.task.state.v1" && data) {
             try {
               const payload: unknown = JSON.parse(data);
               if (payload && typeof payload === "object" && "data" in payload) {
@@ -362,30 +362,30 @@ export class AgentClient {
     return finish();
   }
 
-  /** `GET /v1/runs/{id}`. */
-  async getRun(id: string): Promise<RunDoc> {
-    const res = await fetch(`${this.base}/v1/runs/${encodeURIComponent(id)}`);
-    await raiseForStatus(res, "agent run get");
-    return (await res.json()) as RunDoc;
+  /** `GET /v1/tasks/{id}`. */
+  async getTask(id: string): Promise<TaskDoc> {
+    const res = await fetch(`${this.base}/v1/tasks/${encodeURIComponent(id)}`);
+    await raiseForStatus(res, "agent task get");
+    return (await res.json()) as TaskDoc;
   }
 
-  /** `POST /v1/runs/{id}:cancel` — returns the run document. */
-  async cancelRun(id: string): Promise<RunDoc> {
-    const res = await fetch(`${this.base}/v1/runs/${encodeURIComponent(id)}:cancel`, { method: "POST" });
-    await raiseForStatus(res, "agent run cancel");
-    return (await res.json()) as RunDoc;
+  /** `POST /v1/tasks/{id}:cancel` — returns the task document. */
+  async cancelTask(id: string): Promise<TaskDoc> {
+    const res = await fetch(`${this.base}/v1/tasks/${encodeURIComponent(id)}:cancel`, { method: "POST" });
+    await raiseForStatus(res, "agent task cancel");
+    return (await res.json()) as TaskDoc;
   }
 }
 
 /** A waited-for agent call that ended in a non-success terminal state. */
 export class AgentCallError extends Error {
   readonly state: string;
-  readonly run: RunDoc;
+  readonly task: TaskDoc;
 
-  constructor(state: string, run: RunDoc) {
+  constructor(state: string, task: TaskDoc) {
     super(`agent call ended in state ${JSON.stringify(state)}`);
     this.name = "AgentCallError";
     this.state = state;
-    this.run = run;
+    this.task = task;
   }
 }

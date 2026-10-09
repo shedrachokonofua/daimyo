@@ -1,7 +1,7 @@
 """Echo agent: operation ``say`` emits one text event and returns the input.
 
 ``sleepMs`` in the input delays completion so cancellation and adoption tests
-can observe a run that is still going.
+can observe a task that is still going.
 """
 
 from __future__ import annotations

@@ -9,8 +9,8 @@ from __future__ import annotations
 import json
 import os
 
-#: The run ID.
-RUN_ID = "DAIMYO_RUN_ID"
+#: The task ID.
+TASK_ID = "DAIMYO_TASK_ID"
 #: OpenAI-compatible model endpoint, ``http://127.0.0.1:15001/v1``.
 MODEL_BASE_URL = "DAIMYO_MODEL_BASE_URL"
 #: Git endpoint, ``http://127.0.0.1:15002``.
@@ -21,17 +21,17 @@ API_URL = "DAIMYO_API_URL"
 WORKSPACE = "DAIMYO_WORKSPACE"
 #: Path of the resolved config bundle, ``/run/config/bundle.json``.
 CONFIG = "DAIMYO_CONFIG"
-#: W3C trace context of the run's root span.
+#: W3C trace context of the task's root span.
 TRACEPARENT = "TRACEPARENT"
-#: The run's local MCP endpoints, JSON ``[{"name": "<grant>", "url":
-#: "http://127.0.0.1:15006/<grant>/mcp"}]`` for the run's ``mcp`` grants;
-#: absent when the run has none (spec §13.3).
+#: The task's local MCP endpoints, JSON ``[{"name": "<grant>", "url":
+#: "http://127.0.0.1:15006/<grant>/mcp"}]`` for the task's ``mcp`` grants;
+#: absent when the task has none (spec §13.3).
 MCP_SERVERS = "DAIMYO_MCP_SERVERS"
 
 
-def run_id() -> str | None:
-    """The current run's ID, or ``None`` outside a run."""
-    return os.environ.get(RUN_ID)
+def task_id() -> str | None:
+    """The current task's ID, or ``None`` outside a task."""
+    return os.environ.get(TASK_ID)
 
 
 def model_base_url() -> str | None:
@@ -60,7 +60,7 @@ def config_path() -> str | None:
 
 
 def traceparent() -> str | None:
-    """W3C trace context of the run's root span."""
+    """W3C trace context of the task's root span."""
     return os.environ.get(TRACEPARENT)
 
 
@@ -75,7 +75,7 @@ def http_grant_url(name: str) -> str | None:
 
 
 def mcp_servers() -> list[dict[str, str]] | None:
-    """The run's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3).
+    """The task's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3).
 
     Each entry is ``{"name": "<grant>", "url":
     "http://127.0.0.1:15006/<grant>/mcp"}``. Returns ``None`` when the

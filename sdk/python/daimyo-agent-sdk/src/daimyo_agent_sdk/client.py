@@ -2,7 +2,7 @@
 
 :class:`SandboxClient` covers sandboxes (spec §10.1): create, exec, single-file
 and archive transfer, delete. :class:`AgentClient` calls another agent's
-operation (spec §14.1) and optionally follows the child run to its terminal
+operation (spec §14.1) and optionally follows the child task to its terminal
 state. Both are synchronous ``httpx`` clients; call them from
 :func:`asyncio.to_thread` inside async handlers.
 """
@@ -19,7 +19,7 @@ import httpx
 
 from daimyo_agent_sdk.env import api_url
 
-#: Run states after which no further transition is legal (spec §8.1).
+#: Task states after which no further transition is legal (spec §8.1).
 TERMINAL_STATES = frozenset(
     {
         "succeeded",
@@ -32,7 +32,7 @@ TERMINAL_STATES = frozenset(
     }
 )
 
-_RUN_STATE_EVENT = "daimyo.run.state.v1"
+_TASK_STATE_EVENT = "daimyo.task.state.v1"
 
 
 def _base_url(explicit: str | None) -> str:
@@ -60,14 +60,14 @@ def _parse_agent(agent: str) -> tuple[str, str, str]:
 class AgentCallError(RuntimeError):
     """A waited-for agent call ended in a non-success terminal state.
 
-    :attr:`state` is the terminal run state; :attr:`run` is the terminal run
-    document, which carries ``blocked`` for ``needs_review`` runs.
+    :attr:`state` is the terminal task state; :attr:`task` is the terminal task
+    document, which carries ``blocked`` for ``needs_review`` tasks.
     """
 
-    def __init__(self, state: str, run: dict[str, Any]) -> None:
+    def __init__(self, state: str, task: dict[str, Any]) -> None:
         super().__init__(f"agent call ended in state {state!r}")
         self.state = state
-        self.run = run
+        self.task = task
 
 
 class SandboxClient:
@@ -231,7 +231,7 @@ class AgentClient:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def start_run(
+    def start_task(
         self,
         agent: str,
         operation: str,
@@ -240,7 +240,7 @@ class AgentClient:
         endpoint: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """``POST .../operations/{op}/runs``; ``agent`` is ``org/project/name``.
+        """``POST .../operations/{op}/tasks``; ``agent`` is ``org/project/name``.
 
         A key is generated when ``idempotency_key`` is absent because the API
         requires the header.
@@ -252,22 +252,22 @@ class AgentClient:
         headers = {"Idempotency-Key": idempotency_key or str(uuid.uuid4())}
         response = self._client.post(
             f"/v1/orgs/{_quote(org)}/projects/{_quote(project)}"
-            f"/agents/{_quote(name)}/operations/{_quote(operation)}/runs",
+            f"/agents/{_quote(name)}/operations/{_quote(operation)}/tasks",
             json=body,
             headers=headers,
         )
         response.raise_for_status()
         return response.json()
 
-    def get_run(self, id: str) -> dict[str, Any]:
-        """``GET /v1/runs/{id}``."""
-        response = self._client.get(f"/v1/runs/{_quote(id)}")
+    def get_task(self, id: str) -> dict[str, Any]:
+        """``GET /v1/tasks/{id}``."""
+        response = self._client.get(f"/v1/tasks/{_quote(id)}")
         response.raise_for_status()
         return response.json()
 
-    def cancel_run(self, id: str) -> dict[str, Any]:
-        """``POST /v1/runs/{id}:cancel`` — returns the run document."""
-        response = self._client.post(f"/v1/runs/{_quote(id)}:cancel")
+    def cancel_task(self, id: str) -> dict[str, Any]:
+        """``POST /v1/tasks/{id}:cancel`` — returns the task document."""
+        response = self._client.post(f"/v1/tasks/{_quote(id)}:cancel")
         response.raise_for_status()
         return response.json()
 
@@ -281,31 +281,31 @@ class AgentClient:
         endpoint: str | None = None,
         idempotency_key: str | None = None,
     ) -> Any:
-        """Starts a child run; with ``wait`` follows its events to a terminal state.
+        """Starts a child task; with ``wait`` follows its events to a terminal state.
 
-        Returns the run document when ``wait`` is false, else the terminal
-        run's ``result``. Raises :class:`AgentCallError` when the terminal
+        Returns the task document when ``wait`` is false, else the terminal
+        task's ``result``. Raises :class:`AgentCallError` when the terminal
         state is anything but ``succeeded``.
         """
-        run = self.start_run(
+        task = self.start_task(
             agent, operation, input, endpoint=endpoint, idempotency_key=idempotency_key
         )
         if not wait:
-            return run
-        if run.get("state") not in TERMINAL_STATES:
-            run = self._follow_to_terminal(run["id"])
-        if run.get("state") == "succeeded":
-            return run.get("result")
-        raise AgentCallError(run.get("state", "unknown"), run)
+            return task
+        if task.get("state") not in TERMINAL_STATES:
+            task = self._follow_to_terminal(task["id"])
+        if task.get("state") == "succeeded":
+            return task.get("result")
+        raise AgentCallError(task.get("state", "unknown"), task)
 
-    def _follow_to_terminal(self, run_id: str) -> dict[str, Any]:
-        with self._client.stream("GET", f"/v1/runs/{_quote(run_id)}/events") as response:
+    def _follow_to_terminal(self, task_id: str) -> dict[str, Any]:
+        with self._client.stream("GET", f"/v1/tasks/{_quote(task_id)}/events") as response:
             response.raise_for_status()
             event_type = ""
             data_lines: list[str] = []
             for line in response.iter_lines():
                 if not line:
-                    if event_type == _RUN_STATE_EVENT and data_lines:
+                    if event_type == _TASK_STATE_EVENT and data_lines:
                         payload = json.loads("\n".join(data_lines))
                         data = payload.get("data") if isinstance(payload, dict) else None
                         state = data.get("state") if isinstance(data, dict) else None
@@ -317,9 +317,9 @@ class AgentClient:
                     event_type = line[6:].strip()
                 elif line.startswith("data:"):
                     data_lines.append(line[5:].strip())
-        run = self.get_run(run_id)
-        if run.get("state") not in TERMINAL_STATES:
+        task = self.get_task(task_id)
+        if task.get("state") not in TERMINAL_STATES:
             raise RuntimeError(
-                f"event stream for run {run_id} ended in state {run.get('state')!r}"
+                f"event stream for task {task_id} ended in state {task.get('state')!r}"
             )
-        return run
+        return task

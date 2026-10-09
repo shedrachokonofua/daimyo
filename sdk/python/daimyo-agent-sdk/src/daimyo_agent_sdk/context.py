@@ -1,4 +1,4 @@
-"""The per-run context an operation handler receives (spec §13.2, §13.4)."""
+"""The per-task context an operation handler receives (spec §13.2, §13.4)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class SessionHistoryEntry(BaseModel):
 class SessionScope(BaseModel):
     """The ``session`` object of a session turn (spec §11a.4).
 
-    The ``run`` object of the message data part carries this exactly
+    The ``task`` object of the message data part carries this exactly
     as §11a.4 writes it: ``id``, ``turn``, ``resumed``, an optional
     ``checkpoint`` and the transcript ``history`` (sent only when
     ``resumed`` is true).
@@ -49,11 +49,11 @@ class SessionScope(BaseModel):
     history: list[SessionHistoryEntry] = Field(default_factory=list)
 
 
-class RunScope(BaseModel):
-    """The ``run`` object of the message data part (spec §13.2).
+class TaskScope(BaseModel):
+    """The ``task`` object of the message data part (spec §13.2).
 
     ``session`` is present only for turns of a session-enabled agent
-    (spec §11a.4); one-shot runs never carry it.
+    (spec §11a.4); one-shot tasks never carry it.
     """
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
@@ -69,11 +69,11 @@ class RunScope(BaseModel):
     session: SessionScope | None = None
 
 
-class RunContext:
+class TaskContext:
     """What one operation invocation can see and do.
 
     ``task_id`` is the A2A task id. ``session`` is the session scope when
-    this invocation is a session turn, or ``None`` for one-shot runs
+    this invocation is a session turn, or ``None`` for one-shot tasks
     (spec §11a.4). ``emit`` publishes one vocabulary event
     as an A2A status update. ``cancelled`` is set when ``tasks/cancel``
     arrives; handlers should stop
@@ -84,7 +84,7 @@ class RunContext:
 
     def __init__(
         self,
-        run: RunScope,
+        task: TaskScope,
         config: Any,
         *,
         job: bool,
@@ -92,8 +92,8 @@ class RunContext:
         cancel: asyncio.Event,
         task_id: str,
     ) -> None:
-        self.run = run
-        self.session = run.session
+        self.task = task
+        self.session = task.session
         self.config = config
         self.task_id = task_id
         self._job = job
@@ -114,7 +114,7 @@ class RunContext:
 
     @property
     def mcp_servers(self) -> list[dict[str, str]] | None:
-        """The run's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3)."""
+        """The task's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3)."""
         return mcp_servers()
 
     async def emit(self, event: AgentEvent | dict[str, Any]) -> None:

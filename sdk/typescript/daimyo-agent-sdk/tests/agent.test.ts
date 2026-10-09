@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { Agent, loadConfig } from "../src/agent.ts";
-import { parseRunScope, parseSessionScope, type RunContext } from "../src/context.ts";
+import { parseTaskScope, parseSessionScope, type TaskContext } from "../src/context.ts";
 import type { SessionHistoryEntry, SessionScope } from "../src/context.ts";
 import * as env from "../src/env.ts";
 import { Blocked } from "../src/events.ts";
@@ -10,7 +10,7 @@ import type { AgentEvent, FileChangeEvent } from "../src/events.ts";
 import { Artifact, Checkpoint, Done, FileChange, Reasoning, Text, ToolCall, ToolResult } from "../src/events.ts";
 import { artifactDataOf, errorOf, statusDataOf, statusOf, successOf, type Frame } from "./frames.ts";
 
-const RUN = {
+const TASK = {
   id: "01J9Z8ABCDEFGHJKMNPQRSTVW",
   org: "seven30",
   project: "marrow",
@@ -31,7 +31,7 @@ function streamRequest(input: unknown, opts: { operation?: string; requestId?: u
         kind: "message",
         role: "user",
         messageId: "msg-1",
-        parts: [{ kind: "data", data: { operation: opts.operation ?? "say", input, run: RUN } }],
+        parts: [{ kind: "data", data: { operation: opts.operation ?? "say", input, task: TASK } }],
       },
     },
   };
@@ -51,7 +51,7 @@ function buildAgent(opts: { cancelGrace?: number; config?: unknown } = {}): Agen
       description: "Echo the input.",
     },
   )(async (ctx, payload) => {
-    expect(ctx.run.configVersion).toBe(7);
+    expect(ctx.task.configVersion).toBe(7);
     expect(ctx.config).toEqual({ voice: "plain" });
     await ctx.emit(Text({ text: JSON.stringify(payload) }));
     const input = payload as { sleepMs?: unknown };
@@ -320,9 +320,9 @@ describe("errors", () => {
   });
 });
 
-describe("run scope", () => {
+describe("task scope", () => {
   test("uses camelCase configVersion", () => {
-    expect(parseRunScope(RUN).configVersion).toBe(7);
+    expect(parseTaskScope(TASK).configVersion).toBe(7);
   });
 
   test("rejects done events from handlers", async () => {
@@ -373,12 +373,12 @@ describe("environment", () => {
   test("accessors read the process environment", async () => {
     await withEnv(
       {
-        DAIMYO_RUN_ID: "01J",
+        DAIMYO_TASK_ID: "01J",
         DAIMYO_MODEL_BASE_URL: "http://127.0.0.1:15001/v1",
         DAIMYO_HTTP_PLAN_ARTIFACTS_URL: "http://127.0.0.1:15004/plan-artifacts",
       },
       () => {
-        expect(env.runId()).toBe("01J");
+        expect(env.taskId()).toBe("01J");
         expect(env.modelBaseUrl()).toBe("http://127.0.0.1:15001/v1");
         expect(env.httpGrantUrl("plan-artifacts")).toBe("http://127.0.0.1:15004/plan-artifacts");
       },
@@ -423,11 +423,11 @@ describe("config", () => {
   });
 });
 
-describe("run context", () => {
+describe("task context", () => {
   test("waitCancelled resolves on cancel", async () => {
     const agent = new Agent("echo");
     let observed = false;
-    agent.operation("say")(async (ctx: RunContext, _payload) => {
+    agent.operation("say")(async (ctx: TaskContext, _payload) => {
       const cancel = post(agent, {
         jsonrpc: "2.0",
         id: 7,
@@ -444,17 +444,17 @@ describe("run context", () => {
     expect(statusOf(last(frames))["state"]).toBe("canceled");
   });
 
-  test("RunContext exposes run, config, taskId", async () => {
+  test("TaskContext exposes task, config, taskId", async () => {
     const agent = new Agent("echo", { config: { voice: "plain" } });
-    const seen: { runId?: string; taskId?: string; config?: unknown } = {};
-    agent.operation("say")(async (ctx: RunContext, payload) => {
-      seen.runId = ctx.run.id;
+    const seen: { task?: string; taskId?: string; config?: unknown } = {};
+    agent.operation("say")(async (ctx: TaskContext, payload) => {
+      seen.task = ctx.task.id;
       seen.taskId = ctx.taskId;
       seen.config = ctx.config;
       return { echo: payload };
     });
     await stream(agent, streamRequest({ text: "hi" }));
-    expect(seen.runId).toBe(RUN.id);
+    expect(seen.task).toBe(TASK.id);
     expect(typeof seen.taskId).toBe("string");
     expect(seen.config).toEqual({ voice: "plain" });
   });
@@ -481,8 +481,8 @@ function sessionRequest(opts: { resumed?: boolean; session?: unknown } = {}) {
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
     throw new Error("expected a data object");
   }
-  (data as Record<string, unknown>)["run"] = {
-    ...RUN,
+  (data as Record<string, unknown>)["task"] = {
+    ...TASK,
     session: opts.session === undefined ? { ...SESSION, resumed: opts.resumed ?? true } : opts.session,
   };
   return body;
@@ -495,10 +495,10 @@ describe("session", () => {
     expect(() => parseSessionScope({ ...SESSION, resumed: "yes" })).toThrow("boolean");
   });
 
-  test("ctx.session is undefined for one-shot runs", async () => {
+  test("ctx.session is undefined for one-shot tasks", async () => {
     const agent = new Agent("echo");
     let seen: "unset" | SessionScope | undefined = "unset";
-    agent.operation("say")(async (ctx: RunContext, payload) => {
+    agent.operation("say")(async (ctx: TaskContext, payload) => {
       seen = ctx.session;
       return { echo: payload };
     });
@@ -513,7 +513,7 @@ describe("session", () => {
     agent.onResume((checkpoint, history) => {
       calls.push({ checkpoint, history });
     });
-    agent.operation("say")(async (ctx: RunContext, payload) => {
+    agent.operation("say")(async (ctx: TaskContext, payload) => {
       seen.push(ctx.session);
       return { echo: payload };
     });
@@ -532,7 +532,7 @@ describe("session", () => {
   test("history stays available without a hook", async () => {
     const agent = new Agent("echo");
     let history: SessionHistoryEntry[] | undefined;
-    agent.operation("say")(async (ctx: RunContext, payload) => {
+    agent.operation("say")(async (ctx: TaskContext, payload) => {
       history = ctx.session?.history;
       return { echo: payload };
     });

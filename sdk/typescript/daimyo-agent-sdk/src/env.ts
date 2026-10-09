@@ -1,20 +1,20 @@
 /** Environment variables every agent container receives (spec §13.3). */
 
-export const RUN_ID = "DAIMYO_RUN_ID";
+export const TASK_ID = "DAIMYO_TASK_ID";
 export const MODEL_BASE_URL = "DAIMYO_MODEL_BASE_URL";
 export const GIT_BASE_URL = "DAIMYO_GIT_BASE_URL";
 export const API_URL = "DAIMYO_API_URL";
 export const WORKSPACE = "DAIMYO_WORKSPACE";
 export const CONFIG = "DAIMYO_CONFIG";
 export const TRACEPARENT = "TRACEPARENT";
-/** The run's local MCP endpoints (spec §13.3). */
+/** The task's local MCP endpoints (spec §13.3). */
 export const MCP_SERVERS = "DAIMYO_MCP_SERVERS";
 
 /** One entry of `DAIMYO_MCP_SERVERS`: `{"name", "url"}`. */
 export type McpServer = { name: string; url: string };
-/** The current run's ID, or `undefined` outside a run. */
-export function runId(): string | undefined {
-  return process.env[RUN_ID];
+/** The current task's ID, or `undefined` outside a task. */
+export function taskId(): string | undefined {
+  return process.env[TASK_ID];
 }
 
 /** The sidecar model endpoint (`DAIMYO_MODEL_BASE_URL`). */
@@ -42,7 +42,7 @@ export function configPath(): string | undefined {
   return process.env[CONFIG];
 }
 
-/** W3C trace context of the run's root span. */
+/** W3C trace context of the task's root span. */
 export function traceparent(): string | undefined {
   return process.env[TRACEPARENT];
 }
@@ -58,7 +58,7 @@ export function httpGrantUrl(name: string): string | undefined {
 }
 
 /**
- * The run's MCP servers from `DAIMYO_MCP_SERVERS` (spec §13.3).
+ * The task's MCP servers from `DAIMYO_MCP_SERVERS` (spec §13.3).
  *
  * Returns `undefined` when the variable is absent, and throws when it is
  * present but not a JSON list of `{"name", "url"}` objects.

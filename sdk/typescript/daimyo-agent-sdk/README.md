@@ -22,14 +22,14 @@ await agent.serve("0.0.0.0", 8080);
 ```
 
 Handlers receive `(ctx, input)` and return the result, or raise `Blocked`
-(run state `needs_review`). `ctx.emit` publishes one §13.4 vocabulary
+(task state `needs_review`). `ctx.emit` publishes one §13.4 vocabulary
 event; `ctx.cancelled` / `ctx.waitCancelled()` observe `tasks/cancel`
 (terminal event within 60 s); `ctx.modelBaseUrl` is `undefined` in job
 mode. `loadConfig()` reads the `DAIMYO_CONFIG` bundle.
 
 `SandboxClient`, `ArtifactClient`, and `AgentClient` talk to the sidecar
 Daimyo API (`DAIMYO_API_URL`): sandboxes (spec §10.1), artifacts
-(spec §13.4), and agent-call runs (spec §14.1).
+(spec §13.4), and agent-call tasks (spec §14.1).
 
 `fromPiOmp`, `fromCodexExecJson`, and `fromClaudeStreamJson` take an async
 iterable of JSON lines from those CLIs (`pi --mode json` / omp RPC

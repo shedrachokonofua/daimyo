@@ -95,7 +95,7 @@ AgentEvent = Annotated[
 
 
 class Trigger(BaseModel):
-    """How a run was started (spec §13.2)."""
+    """How a task was started (spec §13.2)."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -104,7 +104,7 @@ class Trigger(BaseModel):
 
 
 class Blocked(Exception):
-    """The operation cannot finish; maps to run state ``needs_review`` (spec §13.4).
+    """The operation cannot finish; maps to task state ``needs_review`` (spec §13.4).
 
     Raising it ends the task with a terminal data part
     ``{"blocked": {"reason": ..., "details": ...}}``. It is an exception, not

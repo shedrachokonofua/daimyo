@@ -16,12 +16,12 @@ from daimyo_agent_sdk import (
     http_grant_url,
     mcp_servers,
     model_base_url,
-    run_id,
+    task_id,
 )
 from daimyo_agent_sdk.agent import load_config
 from daimyo_agent_sdk.context import (
-    RunContext,
-    RunScope,
+    TaskContext,
+    TaskScope,
     SessionCheckpoint,
     SessionHistoryEntry,
     SessionScope,
@@ -36,7 +36,7 @@ from daimyo_agent_sdk.events import (
     ToolResult,
 )
 
-RUN = {
+TASK = {
     "id": "01J9Z8ABCDEFGHJKMNPQRSTVW",
     "org": "seven30",
     "project": "marrow",
@@ -61,7 +61,7 @@ def stream_request(input_data: Any, *, operation: str = "say", request_id: Any =
                 "parts": [
                     {
                         "kind": "data",
-                        "data": {"operation": operation, "input": input_data, "run": RUN},
+                        "data": {"operation": operation, "input": input_data, "task": TASK},
                     }
                 ],
             }
@@ -83,7 +83,7 @@ def build_agent(**kwargs: Any) -> Agent:
         description="Echo the input.",
     )
     async def say(ctx, payload):  # noqa: ANN001
-        assert ctx.run.config_version == 7
+        assert ctx.task.config_version == 7
         assert ctx.config == {"voice": "plain"}
         await ctx.emit(Text(text=json.dumps(payload)))
         delay = payload.get("sleepMs") if isinstance(payload, dict) else None
@@ -264,8 +264,8 @@ async def test_unknown_task_and_method(client: httpx.AsyncClient) -> None:
     assert bad.json()["error"]["code"] == -32700
 
 
-def test_run_scope_uses_camel_case_config_version() -> None:
-    scope = RunScope.model_validate(RUN)
+def test_task_scope_uses_camel_case_config_version() -> None:
+    scope = TaskScope.model_validate(TASK)
     assert scope.config_version == 7
     assert scope.model_dump(by_alias=True)["configVersion"] == 7
 
@@ -295,14 +295,14 @@ def test_event_vocabulary_shapes() -> None:
 
 
 def test_environment_accessors(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DAIMYO_RUN_ID", "01J")
+    monkeypatch.setenv("DAIMYO_TASK_ID", "01J")
     monkeypatch.setenv("DAIMYO_MODEL_BASE_URL", "http://127.0.0.1:15001/v1")
     monkeypatch.setenv("DAIMYO_HTTP_PLAN_ARTIFACTS_URL", "http://127.0.0.1:15004/plan-artifacts")
     monkeypatch.setenv(
         "DAIMYO_MCP_SERVERS",
         '[{"name": "deskplane", "url": "http://127.0.0.1:15006/deskplane/mcp"}]',
     )
-    assert run_id() == "01J"
+    assert task_id() == "01J"
     assert model_base_url() == "http://127.0.0.1:15001/v1"
     assert http_grant_url("plan-artifacts") == "http://127.0.0.1:15004/plan-artifacts"
     assert mcp_servers() == [
@@ -363,11 +363,11 @@ SESSION = {
 
 def session_request(*, resumed: bool = True, session: dict[str, Any] | None = None) -> dict[str, Any]:
     body = stream_request({"text": "hi"})
-    run = dict(body["params"]["message"]["parts"][0]["data"]["run"])
-    run["session"] = SESSION if session is None else session
-    run["session"] = dict(run["session"])
-    run["session"]["resumed"] = resumed
-    body["params"]["message"]["parts"][0]["data"]["run"] = run
+    task = dict(body["params"]["message"]["parts"][0]["data"]["task"])
+    task["session"] = SESSION if session is None else session
+    task["session"] = dict(task["session"])
+    task["session"]["resumed"] = resumed
+    body["params"]["message"]["parts"][0]["data"]["task"] = task
     return body
 
 
@@ -385,12 +385,12 @@ def test_session_scope_matches_11a4_exactly() -> None:
     assert scope.model_dump(exclude_none=True) == SESSION
 
 
-async def test_ctx_session_is_none_for_one_shot_runs() -> None:
+async def test_ctx_session_is_none_for_one_shot_tasks() -> None:
     seen: dict[str, Any] = {}
     agent = Agent("echo")
 
     @agent.operation("say")
-    async def say(ctx: RunContext, payload: Any) -> Any:
+    async def say(ctx: TaskContext, payload: Any) -> Any:
         seen["session"] = ctx.session
         return {"echo": payload}
 
@@ -414,7 +414,7 @@ async def test_on_resume_runs_only_when_resumed() -> None:
         seen["history"] = history
 
     @agent.operation("say")
-    async def say(ctx: RunContext, payload: Any) -> Any:
+    async def say(ctx: TaskContext, payload: Any) -> Any:
         seen.setdefault("sessions", []).append(ctx.session)
         return {"echo": payload}
 
@@ -444,7 +444,7 @@ async def test_history_stays_available_without_a_hook() -> None:
     agent = Agent("echo")
 
     @agent.operation("say")
-    async def say(ctx: RunContext, payload: Any) -> Any:
+    async def say(ctx: TaskContext, payload: Any) -> Any:
         seen["history"] = ctx.session.history if ctx.session else None
         return {"echo": payload}
 

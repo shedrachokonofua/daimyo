@@ -1,7 +1,7 @@
 """Caller agent: operation ``relay`` calls ``echo.say`` and returns it.
 
 The agent spec declares ``calls: [echo.say]`` so Cedar rule 2 admits the
-delegation; the child run's token carries the caller's ``act`` chain.
+delegation; the child task's token carries the caller's ``act`` chain.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ async def relay(ctx, payload: dict) -> dict:
     text = str(payload["text"])
     await ctx.emit(Text(text=f"relaying {text!r}"))
     client = AgentClient()
-    target = f"{ctx.run.org}/{ctx.run.project}/echo"
+    target = f"{ctx.task.org}/{ctx.task.project}/echo"
     result = await asyncio.to_thread(client.call, target, "say", {"text": text}, True)
     if not isinstance(result, dict) or "echo" not in result:
         raise RuntimeError(f"echo.say returned an unexpected result: {result!r}")

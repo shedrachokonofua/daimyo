@@ -24,7 +24,7 @@ agent.serve()  # 0.0.0.0:8080
 
 The handler receives `(ctx, input)`. `ctx.emit` publishes one vocabulary event
 (`text`, `reasoning`, `tool_call`, `tool_result`, `file_change`, `artifact`,
-`checkpoint`). `ctx.cancelled` reports `tasks/cancel`. `ctx.run` is the run
+`checkpoint`). `ctx.cancelled` reports `tasks/cancel`. `ctx.task` is the task
 context (`configVersion` on the wire). `ctx.config` is the loaded bundle.
 `ctx.model_base_url` is the sidecar model endpoint, or `None` in job mode
 (`Agent(..., job=True)`). The return value becomes the final status data part `{"result": ...}`;
@@ -36,7 +36,7 @@ dict with a `type` field so that provider can forward events unchanged.
 
 `SandboxClient` and `AgentClient` (in `daimyo_agent_sdk.client`) talk to the
 sidecar Daimyo API (`DAIMYO_API_URL`): sandboxes (spec §10.1) and agent-call
-runs (spec §14.1).
+tasks (spec §14.1).
 
 ```python
 from daimyo_agent_sdk import AgentClient, SandboxClient

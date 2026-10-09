@@ -47,7 +47,7 @@ function summarizeToolResult(content: unknown, isError: boolean): string {
  * `turn_start`, `message_start`/`message_update`/`message_end`, `turn_end`,
  * `tool_execution_*`, `agent_end`, `agent_settled`). Only authoritative
  * records are mapped — `message_end` carries the full message, so deltas in
- * `message_update` are skipped — and the run ends at `agent_settled` with
+ * `message_update` are skipped — and the task ends at `agent_settled` with
  * the last assistant text as the result.
  */
 export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
@@ -240,7 +240,7 @@ function codexFileKind(kind: string | undefined): "create" | "modify" | "delete"
  *
  * Assistant `tool_use` blocks map to `tool_call`; the matching user-side
  * `tool_result` blocks map to `tool_result`. The final `result` message
- * (subtype `success`) carries the run's result text.
+ * (subtype `success`) carries the task's result text.
  */
 export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let finalResult: unknown = "";

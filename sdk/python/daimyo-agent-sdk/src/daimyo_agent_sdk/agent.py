@@ -24,15 +24,15 @@ from starlette.routing import Route
 
 from daimyo_agent_sdk import a2a
 from daimyo_agent_sdk.context import (
-    RunContext,
-    RunScope,
+    TaskContext,
+    TaskScope,
     SessionCheckpoint,
     SessionHistoryEntry,
     terminal_data,
 )
 from daimyo_agent_sdk.events import Blocked
 
-Handler = Callable[[RunContext, Any], Awaitable[Any]]
+Handler = Callable[[TaskContext, Any], Awaitable[Any]]
 
 CANCEL_GRACE_SECONDS = 60.0
 
@@ -245,7 +245,7 @@ class Agent:
 
     async def _message_stream(self, request_id: Any, params: dict[str, Any]) -> Response:
         try:
-            incoming, run, payload = self._parse_message(params)
+            incoming, scope, payload = self._parse_message(params)
         except _ParamError as exc:
             return JSONResponse(a2a.failure(request_id, a2a.CODE_INVALID_PARAMS, str(exc)))
         operation = self._operations.get(payload["operation"])
@@ -271,10 +271,10 @@ class Agent:
         )
         async with self._lock:
             self._tasks[task_id] = task
-        task.worker = asyncio.create_task(self._run(task, operation, run, payload["input"]))
+        task.worker = asyncio.create_task(self._run(task, operation, scope, payload["input"]))
         return self._stream(task, replay=True)
 
-    def _parse_message(self, params: dict[str, Any]) -> tuple[dict[str, Any], RunScope, dict[str, Any]]:
+    def _parse_message(self, params: dict[str, Any]) -> tuple[dict[str, Any], TaskScope, dict[str, Any]]:
         message = params.get("message")
         if not isinstance(message, dict) or message.get("kind") not in (None, a2a.KIND_MESSAGE):
             raise _ParamError("message/stream requires a message")
@@ -285,16 +285,16 @@ class Agent:
         if part.get("kind") != "data" or not isinstance(part.get("data"), dict):
             raise _ParamError("the message must have a single data part")
         data = part["data"]
-        for key in ("operation", "input", "run"):
+        for key in ("operation", "input", "task"):
             if key not in data:
                 raise _ParamError(f"the data part is missing {key!r}")
         if not isinstance(data["operation"], str):
             raise _ParamError("operation must be a string")
         try:
-            run = RunScope.model_validate(data["run"])
+            scope = TaskScope.model_validate(data["task"])
         except ValidationError as exc:
-            raise _ParamError(f"run is not a valid run context: {exc.errors()[0]['msg']}") from exc
-        return message, run, data
+            raise _ParamError(f"task is not a valid task context: {exc.errors()[0]['msg']}") from exc
+        return message, scope, data
 
     def _stream(self, task: _Task, *, replay: bool) -> Response:
         queue: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -342,16 +342,16 @@ class Agent:
             ),
         )
 
-    async def _run(self, task: _Task, operation: Operation, run: RunScope, payload: Any) -> None:
+    async def _run(self, task: _Task, operation: Operation, scope: TaskScope, payload: Any) -> None:
         events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        ctx = RunContext(run, self._config, job=operation.job, events=events, cancel=task.cancel, task_id=task.id)
+        ctx = TaskContext(scope, self._config, job=operation.job, events=events, cancel=task.cancel, task_id=task.id)
         await self._publish(task, task.snapshot())
         await self._set_status(task, a2a.STATE_WORKING, None, final=False)
         outcome: dict[str, Any] = {}
 
         async def drive() -> None:
             try:
-                session = run.session
+                session = scope.session
                 if session is not None and session.resumed and self._on_resume is not None:
                     await self._on_resume(session.checkpoint, session.history)
                 result = await operation.handler(ctx, payload)

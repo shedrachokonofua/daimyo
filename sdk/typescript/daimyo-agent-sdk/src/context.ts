@@ -1,4 +1,4 @@
-/** The per-run context an operation handler receives (spec §13.2, §13.4). */
+/** The per-task context an operation handler receives (spec §13.2, §13.4). */
 
 import { mcpServers, modelBaseUrl } from "./env.ts";
 import type { McpServer } from "./env.ts";
@@ -26,8 +26,8 @@ export type SessionScope = {
   history: SessionHistoryEntry[];
 };
 
-/** The `run` object of the message data part (spec §13.2). */
-export type RunScope = {
+/** The `task` object of the message data part (spec §13.2). */
+export type TaskScope = {
   id: string;
   org: string;
   project: string;
@@ -41,19 +41,19 @@ export type RunScope = {
   session?: SessionScope;
 };
 
-/** Validate the `run` object of a message data part; throws on mismatch. */
-export function parseRunScope(data: unknown): RunScope {
+/** Validate the `task` object of a message data part; throws on mismatch. */
+export function parseTaskScope(data: unknown): TaskScope {
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
-    throw new Error("run is not a valid run context: must be an object");
+    throw new Error("task is not a valid task context: must be an object");
   }
   const rec = data as Record<string, unknown>;
   for (const key of ["id", "org", "project", "agent", "revision", "deadline"]) {
     if (typeof rec[key] !== "string") {
-      throw new Error(`run is not a valid run context: ${key} must be a string`);
+      throw new Error(`task is not a valid task context: ${key} must be a string`);
     }
   }
   if (typeof rec["configVersion"] !== "number") {
-    throw new Error("run is not a valid run context: configVersion must be a number");
+    throw new Error("task is not a valid task context: configVersion must be a number");
   }
   const trigger = rec["trigger"] as Record<string, unknown> | null;
   if (
@@ -62,7 +62,7 @@ export function parseRunScope(data: unknown): RunScope {
     typeof trigger["kind"] !== "string" ||
     typeof trigger["by"] !== "string"
   ) {
-    throw new Error("run is not a valid run context: trigger needs kind and by");
+    throw new Error("task is not a valid task context: trigger needs kind and by");
   }
   return {
     id: rec["id"] as string,
@@ -137,9 +137,9 @@ export function parseSessionScope(data: unknown): SessionScope {
  * (spec §13.5). `config` is the loaded bundle, and `modelBaseUrl` is
  * `undefined` in job mode.
  */
-export class RunContext {
-  readonly run: RunScope;
-  /** The session this turn belongs to, or `undefined` for one-shot runs (§11a.4). */
+export class TaskContext {
+  readonly task: TaskScope;
+  /** The session this turn belongs to, or `undefined` for one-shot tasks (§11a.4). */
   readonly session: SessionScope | undefined;
   readonly config: unknown;
   readonly taskId: string;
@@ -149,7 +149,7 @@ export class RunContext {
   private readonly cancelWaiter: Promise<void>;
 
   constructor(opts: {
-    run: RunScope;
+    task: TaskScope;
     config: unknown;
     job: boolean;
     taskId: string;
@@ -157,8 +157,8 @@ export class RunContext {
     isCancelled: () => boolean;
     waitCancelled: Promise<void>;
   }) {
-    this.run = opts.run;
-    this.session = opts.run.session;
+    this.task = opts.task;
+    this.session = opts.task.session;
     this.config = opts.config;
     this.job = opts.job;
     this.taskId = opts.taskId;
@@ -178,7 +178,7 @@ export class RunContext {
     return modelBaseUrl();
   }
 
-  /** The run's MCP servers, or `undefined` when the run has none (spec §13.3). */
+  /** The task's MCP servers, or `undefined` when the task has none (spec §13.3). */
   get mcpServers(): McpServer[] | undefined {
     return mcpServers();
   }

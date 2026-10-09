@@ -50,7 +50,7 @@ async def read(ctx, payload: dict) -> dict:
     base = api_url()
     if not base:
         raise RuntimeError("DAIMYO_API_URL is not set and no dataset rows were given")
-    url = f"{base.rstrip('/')}/v1/orgs/{ctx.run.org}/datasets/{payload['dataset']}"
+    url = f"{base.rstrip('/')}/v1/orgs/{ctx.task.org}/datasets/{payload['dataset']}"
 
     def fetch() -> httpx.Response:
         with httpx.Client() as client:

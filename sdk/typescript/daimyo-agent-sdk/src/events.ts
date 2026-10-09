@@ -61,7 +61,7 @@ export function Done(init: { result?: unknown; blocked?: { reason: string; detai
   return { type: "done", result: init.result, blocked: init.blocked };
 }
 
-/** How a run was started (spec §13.2). */
+/** How a task was started (spec §13.2). */
 export type Trigger = { kind: string; by: string };
 
 export class Blocked extends Error {

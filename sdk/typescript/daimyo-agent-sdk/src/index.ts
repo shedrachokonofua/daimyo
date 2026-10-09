@@ -2,7 +2,7 @@
  * Daimyo agent contract v1 for TypeScript agents.
  *
  * An {@link Agent} serves the A2A 0.3.0 JSON-RPC surface of spec §13.1.
- * Operation handlers receive a {@link RunContext} and return a result,
+ * Operation handlers receive a {@link TaskContext} and return a result,
  * or raise {@link Blocked}.
  */
 
@@ -18,9 +18,9 @@ export {
   CODE_TASK_NOT_CANCELABLE,
 } from "./a2a.ts";
 export { AgentCallError, AgentClient, ArtifactClient, SandboxClient, TERMINAL_STATES } from "./clients.ts";
-export type { ExecEvent, ExecSpec, RunDoc, SandboxInfo, SandboxSpec } from "./clients.ts";
-export { RunContext, parseRunScope, parseSessionScope } from "./context.ts";
-export type { RunScope, SessionCheckpoint, SessionHistoryEntry, SessionScope } from "./context.ts";
+export type { ExecEvent, ExecSpec, TaskDoc, SandboxInfo, SandboxSpec } from "./clients.ts";
+export { TaskContext, parseTaskScope, parseSessionScope } from "./context.ts";
+export type { TaskScope, SessionCheckpoint, SessionHistoryEntry, SessionScope } from "./context.ts";
 export { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp } from "./adapters.ts";
 export type { AdapterOutput } from "./adapters.ts";
 export { claudeMcpConfig, codexMcpToml, mcpServersFromEnv, piOmpMcpJson } from "./mcp.ts";
@@ -30,7 +30,7 @@ export {
   GIT_BASE_URL,
   MCP_SERVERS,
   MODEL_BASE_URL,
-  RUN_ID,
+  TASK_ID,
   TRACEPARENT,
   WORKSPACE,
   apiUrl,
@@ -39,7 +39,7 @@ export {
   httpGrantUrl,
   mcpServers,
   modelBaseUrl,
-  runId,
+  taskId,
   traceparent,
   workspace,
 } from "./env.ts";

@@ -6,13 +6,13 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as a2a from "./a2a.ts";
 import type { Json } from "./a2a.ts";
-import { parseRunScope, RunContext, type RunScope } from "./context.ts";
+import { parseTaskScope, TaskContext, type TaskScope } from "./context.ts";
 import type { SessionCheckpoint, SessionHistoryEntry } from "./context.ts";
 import { CONFIG } from "./env.ts";
 import { Blocked } from "./events.ts";
 
 /** An operation handler receives `(ctx, input)` and returns the result. */
-export type Handler = (ctx: RunContext, input: unknown) => Promise<unknown>;
+export type Handler = (ctx: TaskContext, input: unknown) => Promise<unknown>;
 
 /**
  * A resume hook: `onResume(checkpoint, history)` runs before the handler
@@ -83,7 +83,7 @@ type Task = {
 
 type ParsedMessage = {
   incoming: Record<string, unknown>;
-  run: RunScope;
+  task: TaskScope;
   operation: string;
   input: unknown;
 };
@@ -305,7 +305,7 @@ export class Agent {
       events: [],
     };
     this.tasks.set(taskId, task);
-    void this.runTask(task, operation, parsed.run, parsed.input).catch(() => {
+    void this.runTask(task, operation, parsed.task, parsed.input).catch(() => {
       if (!task.closed) void this.close(task, { kind: "failed", message: "internal error" });
     });
     return this.streamResponse(task);
@@ -333,14 +333,14 @@ export class Agent {
       throw new ParamError("the message must have a single data part");
     }
     const data = part["data"] as Record<string, unknown>;
-    for (const key of ["operation", "input", "run"]) {
+    for (const key of ["operation", "input", "task"]) {
       if (!(key in data)) throw new ParamError(`the data part is missing ${JSON.stringify(key)}`);
     }
     if (typeof data["operation"] !== "string") throw new ParamError("operation must be a string");
     try {
-      return { incoming: msg, run: parseRunScope(data["run"]), operation: data["operation"], input: data["input"] };
+      return { incoming: msg, task: parseTaskScope(data["task"]), operation: data["operation"], input: data["input"] };
     } catch (err) {
-      throw new ParamError(err instanceof Error ? err.message : "run is not a valid run context");
+      throw new ParamError(err instanceof Error ? err.message : "task is not a valid task context");
     }
   }
 
@@ -436,19 +436,19 @@ export class Agent {
     }
   }
 
-  private async runTask(task: Task, operation: Operation, run: RunScope, input: unknown): Promise<void> {
+  private async runTask(task: Task, operation: Operation, scope: TaskScope, input: unknown): Promise<void> {
     await this.publish(task, this.snapshot(task));
     await this.setStatus(task, a2a.STATE_WORKING, null, false);
-    const outcome = await this.drive(task, operation, run, input);
+    const outcome = await this.drive(task, operation, scope, input);
     if (!task.closed) await this.close(task, outcome);
   }
 
-  private async drive(task: Task, operation: Operation, run: RunScope, input: unknown): Promise<Outcome> {
+  private async drive(task: Task, operation: Operation, scope: TaskScope, input: unknown): Promise<Outcome> {
     const cancelSignal = Promise.withResolvers<void>();
     if (task.cancelled) cancelSignal.resolve();
     task.cancelWaiters.push(cancelSignal.resolve);
-    const ctx = new RunContext({
-      run,
+    const ctx = new TaskContext({
+      task: scope,
       config: this.config,
       job: operation.job,
       taskId: task.id,
@@ -463,8 +463,8 @@ export class Agent {
     let outcome: Outcome | null = null;
     const finished = (async (): Promise<void> => {
       try {
-        if (run.session?.resumed === true && this.onResumeHook !== undefined) {
-          await this.onResumeHook(run.session.checkpoint, run.session.history);
+        if (scope.session?.resumed === true && this.onResumeHook !== undefined) {
+          await this.onResumeHook(scope.session.checkpoint, scope.session.history);
         }
         const result = await operation.handler(ctx, input);
         if (task.cancelled) outcome = { kind: "canceled" };

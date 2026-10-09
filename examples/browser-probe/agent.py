@@ -74,7 +74,7 @@ print(json.dumps({"findings": findings}))
 async def probe(ctx, payload: dict) -> dict:
     url = str(payload["url"])
     await ctx.emit(Text(text=f"probing {url}"))
-    sandbox = SandboxClient(org=ctx.run.org)
+    sandbox = SandboxClient(org=ctx.task.org)
     created = await asyncio.to_thread(
         sandbox.create,
         "browser",
