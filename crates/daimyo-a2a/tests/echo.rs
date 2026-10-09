@@ -1,0 +1,141 @@
+//! Round-trips against the in-process echo agent.
+
+use std::time::Duration;
+
+use daimyo_a2a::testing::EchoAgent;
+use daimyo_a2a::{A2aClient, A2aError, StreamItem, Terminal};
+use daimyo_types::contract::{AgentEvent, RunContext, RunMessage};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::run::{TriggerInfo, TriggerKind};
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+fn message(input: Value) -> RunMessage {
+    RunMessage {
+        operation: OperationName::new("say").unwrap(),
+        input,
+        run: RunContext {
+            id: RunId::generate(),
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("echo").unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            config_version: 1,
+            deadline: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+            trigger: TriggerInfo { kind: TriggerKind::Api, by: "user:test".to_owned() },
+        },
+    }
+}
+
+fn client(base: &url::Url) -> A2aClient {
+    A2aClient::new(reqwest::Client::new(), base.clone())
+}
+
+async fn collect(mut stream: daimyo_a2a::A2aStream) -> Result<Vec<StreamItem>, A2aError> {
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item?);
+    }
+    Ok(items)
+}
+
+#[tokio::test]
+async fn stream_yields_started_event_and_result() {
+    let base = EchoAgent::spawn().await.unwrap();
+    let agent = client(&base);
+    assert!(agent.ready().await.unwrap());
+    let card = agent.card().await.unwrap();
+    assert_eq!(card.protocol_version, "0.3.0");
+    assert!(card.skills.iter().any(|skill| skill.id == "say"));
+
+    let input = json!({"opportunity": "0550"});
+    let items = collect(agent.message_stream(&message(input.clone())).await.unwrap()).await.unwrap();
+
+    assert!(matches!(&items[0], StreamItem::Started { task_id } if !task_id.is_empty()));
+    assert!(items.iter().any(|item| matches!(item, StreamItem::Event(AgentEvent::Text { text }) if text == "echo")));
+    match items.last() {
+        Some(StreamItem::Terminal(Terminal::Result(result))) => assert_eq!(result, &json!({"echo": input})),
+        other => panic!("expected a result terminal, got {other:?}"),
+    }
+
+    let StreamItem::Started { task_id } = &items[0] else { unreachable!() };
+    let task = agent.get(task_id).await.unwrap();
+    assert_eq!(task.status.state, daimyo_a2a::TaskState::Completed);
+}
+
+#[tokio::test]
+async fn cancel_mid_stream_yields_canceled() {
+    let base = EchoAgent::spawn().await.unwrap();
+    let agent = client(&base);
+    let mut stream = agent.message_stream(&message(json!({"sleepMs": 5_000}))).await.unwrap();
+
+    let StreamItem::Started { task_id } = stream.next().await.unwrap().unwrap() else {
+        panic!("first item must be Started");
+    };
+    let _ = stream.next().await.unwrap().unwrap();
+    agent.cancel(&task_id).await.unwrap();
+
+    let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut terminal = None;
+        while let Some(item) = stream.next().await {
+            if let StreamItem::Terminal(value) = item.unwrap() {
+                terminal = Some(value);
+            }
+        }
+        terminal
+    })
+    .await
+    .expect("cancel did not finish the stream");
+    assert_eq!(terminal, Some(Terminal::Canceled));
+    assert_eq!(agent.get(&task_id).await.unwrap().status.state, daimyo_a2a::TaskState::Canceled);
+}
+
+#[tokio::test]
+async fn resubscribe_after_disconnect_resumes() {
+    let base = EchoAgent::spawn().await.unwrap();
+    let agent = client(&base);
+    let mut stream = agent.message_stream(&message(json!({"sleepMs": 600}))).await.unwrap();
+
+    let StreamItem::Started { task_id } = stream.next().await.unwrap().unwrap() else {
+        panic!("first item must be Started");
+    };
+    assert!(matches!(stream.next().await.unwrap().unwrap(), StreamItem::Event(_)));
+    drop(stream);
+
+    let items = collect(agent.resubscribe(&task_id).await.unwrap()).await.unwrap();
+    assert!(matches!(&items[0], StreamItem::Started { task_id: id } if id == &task_id));
+    match items.last() {
+        Some(StreamItem::Terminal(Terminal::Result(result))) => {
+            assert_eq!(result["echo"]["sleepMs"], 600);
+        }
+        other => panic!("expected the result after resubscribe, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn malformed_event_is_an_error() {
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::post;
+    use axum::Router;
+    use futures::stream;
+
+    let app = Router::new().route(
+        "/",
+        post(|| async {
+            let frames = stream::iter([
+                Ok::<_, std::convert::Infallible>(Event::default().data("{\"not\": \"json-rpc\"}")),
+            ]);
+            Sse::new(frames)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+
+    let agent = client(&format!("http://127.0.0.1:{port}").parse().unwrap());
+    let items: Vec<_> = agent.message_stream(&message(json!({}))).await.unwrap().collect().await;
+    assert_eq!(items.len(), 1);
+    assert!(matches!(&items[0], Err(A2aError::Malformed(_))), "got {:?}", items[0]);
+}
