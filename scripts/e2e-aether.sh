@@ -342,12 +342,16 @@ ISSUER_POD=$("${KUBECTL[@]}" -n "$SYS_NS" get pod -l app.kubernetes.io/component
   -o jsonpath='{.items[0].metadata.name}')
 "${KUBECTL[@]}" -n "$SYS_NS" port-forward "pod/${ISSUER_POD}" 18081:8080 >/dev/null 2>&1 &
 ISSUER_PF=$!
-sleep 2
-CLI_TOKEN=$(curl -fsS -X POST http://127.0.0.1:18081/token \
-  -H 'content-type: application/json' -d '{"sub":"e2e","aud":"daimyo"}' \
-  | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
+CLI_TOKEN=""
+for _ in $(seq 1 30); do
+  CLI_TOKEN=$(curl -fsS -X POST http://127.0.0.1:18081/token \
+    -H 'content-type: application/json' -d '{"sub":"e2e","aud":"daimyo"}' 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])" 2>/dev/null || true)
+  [ -n "$CLI_TOKEN" ] && break
+  sleep 2
+done
 kill "$ISSUER_PF" 2>/dev/null || true
-[ -n "$CLI_TOKEN" ] || fail "empty CLI token"
+[ -n "$CLI_TOKEN" ] || fail "empty CLI token after 60s of port-forward"
 
 # --- 9. daimyoctl run ------------------------------------------------------------
 # `daimyoctl` runs from its image as a Job in the system ns (per the task
