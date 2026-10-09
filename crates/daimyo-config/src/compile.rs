@@ -26,6 +26,8 @@ pub mod reason {
     pub const DUPLICATE_OPERATION: &str = "DuplicateOperation";
     /// A `configmap://` schema reference could not be resolved.
     pub const SCHEMA_REF_MISSING: &str = "SchemaRefMissing";
+    /// No passing attestation exists for the revision's image digest and contract.
+    pub const ATTESTATION_MISSING: &str = "AttestationMissing";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -43,6 +45,8 @@ pub enum ConditionReason {
     DuplicateOperation,
     /// A ConfigMap schema reference resolved to nothing.
     SchemaRefMissing,
+    /// No passing attestation exists for the revision's image digest and contract.
+    AttestationMissing,
 }
 
 impl ConditionReason {
@@ -54,6 +58,7 @@ impl ConditionReason {
             Self::BundleVersionMissing => reason::BUNDLE_VERSION_MISSING,
             Self::DuplicateOperation => reason::DUPLICATE_OPERATION,
             Self::SchemaRefMissing => reason::SCHEMA_REF_MISSING,
+            Self::AttestationMissing => reason::ATTESTATION_MISSING,
         }
     }
 }

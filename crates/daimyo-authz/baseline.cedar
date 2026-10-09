@@ -165,3 +165,19 @@ permit (
   action == Action::"run::cancel",
   resource is Run
 );
+
+// Attestations (M5): org users and services (CI) may post them; rule 1 still
+// confines them to their own org, and any org `forbid` overrides these permits.
+@id("baseline-default-attestation-write")
+permit (
+  principal is User,
+  action == Action::"attestation::write",
+  resource is Org
+);
+
+@id("baseline-default-attestation-write-service")
+permit (
+  principal is Service,
+  action == Action::"attestation::write",
+  resource is Org
+);

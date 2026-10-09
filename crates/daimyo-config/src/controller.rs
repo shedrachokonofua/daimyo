@@ -43,6 +43,29 @@ pub enum ReconcileOutcome {
     },
 }
 
+/// The controller's gating behavior (M5, F3).
+#[derive(Clone, Debug)]
+pub struct ControllerConfig {
+    /// When true (the default), a revision is `Ready` only if a passing
+    /// attestation exists for its image digest and contract; otherwise it
+    /// carries `Ready=False` with reason `AttestationMissing`.
+    pub require_attestations: bool,
+    /// How often the controller re-evaluates revisions against newly arrived
+    /// attestations, so revisions compiled before their attestation landed
+    /// still become `Ready` without a spec change.
+    pub attestation_recheck_interval: std::time::Duration,
+}
+
+impl Default for ControllerConfig {
+    /// Attestations required; recheck every five minutes.
+    fn default() -> Self {
+        Self {
+            require_attestations: true,
+            attestation_recheck_interval: std::time::Duration::from_secs(300),
+        }
+    }
+}
+
 /// Failures of the controller loop and of [`reconcile_agent`].
 #[derive(Debug, thiserror::Error)]
 pub enum ControllerError {
@@ -70,6 +93,7 @@ pub enum ControllerError {
 /// visible here. A content hash equal to a stored revision creates nothing.
 /// The returned conditions are what the caller writes back onto the `Agent`
 /// (`Ready` and `Compiled`).
+#[allow(clippy::too_many_arguments)]
 pub async fn reconcile_agent(
     store: &Store,
     schemas: &dyn SchemaResolver,
@@ -78,6 +102,7 @@ pub async fn reconcile_agent(
     generation: i64,
     agent: &AgentSpec,
     bundle: Option<&ConfigBundleSpec>,
+    config: &ControllerConfig,
 ) -> Result<(ReconcileOutcome, Vec<Condition>), ControllerError> {
     let mut tx = store.engine_tx().await?;
     daimyo_store::agents::upsert(
@@ -106,19 +131,69 @@ pub async fn reconcile_agent(
         }
     };
     let (ready, document, conditions) = match &compiled {
-        Ok(revision) => (
-            true,
-            serde_json::to_value(revision).expect("compiled revision is JSON"),
-            vec![
-                Condition::new(
-                    "Compiled",
-                    "True",
-                    compile::reason::VALID,
-                    "revision compiled",
-                ),
-                Condition::new("Ready", "True", compile::reason::VALID, "revision is ready"),
-            ],
-        ),
+        Ok(revision) => {
+            // Compilation passed; the attestation gate (M5, F3) still holds
+            // the revision out of `Ready` until a passing attestation for its
+            // image digest and contract arrives. The stored document is the
+            // full compiled revision, so a later attestation flips the row
+            // ready without recompiling.
+            let digest = image_digest(&revision.image);
+            let attested = match digest.as_deref() {
+                Some(digest) => {
+                    daimyo_store::attestations::has_passing(
+                        &mut tx,
+                        org.as_str(),
+                        digest,
+                        &revision.contract,
+                    )
+                    .await?
+                }
+                None => false,
+            };
+            if config.require_attestations && !attested {
+                (
+                    false,
+                    serde_json::to_value(revision).expect("compiled revision is JSON"),
+                    vec![
+                        Condition::new(
+                            "Compiled",
+                            "True",
+                            compile::reason::VALID,
+                            "revision compiled",
+                        ),
+                        Condition::new(
+                            "Ready",
+                            "False",
+                            compile::reason::ATTESTATION_MISSING,
+                            format!(
+                                "no passing attestation for image digest {} and contract {}",
+                                digest.as_deref().unwrap_or("unknown"),
+                                revision.contract,
+                            ),
+                        ),
+                    ],
+                )
+            } else {
+                (
+                    true,
+                    serde_json::to_value(revision).expect("compiled revision is JSON"),
+                    vec![
+                        Condition::new(
+                            "Compiled",
+                            "True",
+                            compile::reason::VALID,
+                            "revision compiled",
+                        ),
+                        Condition::new(
+                            "Ready",
+                            "True",
+                            compile::reason::VALID,
+                            "revision is ready",
+                        ),
+                    ],
+                )
+            }
+        }
         Err(failed) => {
             let bare = serde_json::json!({
                 "image": agent.image,
@@ -152,9 +227,34 @@ pub async fn reconcile_agent(
         .expect("compiled document carries contentHash")
         .to_owned();
     let outcome = match find_by_hash(&mut tx, org.as_str(), agent_name.as_str(), &hash).await? {
-        Some(existing) => ReconcileOutcome::Unchanged {
-            revision: parse_revision(existing)?,
-        },
+        Some(existing) => {
+            // The content did not change, but the attestation gate may have:
+            // an attestation that arrived after compilation flips the stored
+            // row ready here, so a reconcile re-evaluates the gate.
+            let id = parse_revision(existing)?;
+            let stored = daimyo_store::revisions::get(
+                &mut tx,
+                org.as_str(),
+                agent_name.as_str(),
+                id.as_str(),
+            )
+            .await?;
+            let fresh = serde_json::to_value(&conditions).expect("conditions are JSON");
+            if stored.as_ref().map(|row| row.ready) != Some(ready)
+                || stored.as_ref().map(|row| &row.conditions) != Some(&fresh)
+            {
+                daimyo_store::revisions::set_ready(
+                    &mut tx,
+                    org.as_str(),
+                    agent_name.as_str(),
+                    id.as_str(),
+                    ready,
+                    &fresh,
+                )
+                .await?;
+            }
+            ReconcileOutcome::Unchanged { revision: id }
+        }
         None => {
             let id = alloc_revision(&mut tx, org.as_str(), agent_name.as_str()).await?;
             daimyo_store::revisions::insert(
@@ -185,6 +285,129 @@ pub async fn reconcile_agent(
     upsert_endpoints(&mut tx, org.as_str(), agent_name.as_str(), &agent.endpoints).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok((outcome, conditions))
+}
+
+/// The `sha256:<hex>` digest of an image reference, when it is pinned.
+///
+/// Compiled revisions always carry a digest (§6.2), so `None` only means the
+/// document did not come from a successful compile.
+pub fn image_digest(image: &str) -> Option<String> {
+    let (_, hex) = image.rsplit_once("@sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("sha256:{hex}"))
+}
+
+/// Re-evaluates the attestation gate for one agent's revisions (M5, F3).
+///
+/// Revisions that compiled before their attestation arrived carry
+/// `Ready=False` with reason `AttestationMissing`; once a passing
+/// attestation for their image digest and contract exists they flip to
+/// `Ready`. When `require` is false every compiled revision is ready.
+/// Returns how many rows changed.
+pub async fn recheck_attestations(
+    store: &Store,
+    org: &OrgName,
+    agent_name: &AgentName,
+    require: bool,
+) -> Result<usize, ControllerError> {
+    let mut tx = store.engine_tx().await?;
+    let rows = daimyo_store::revisions::list(&mut tx, org.as_str(), agent_name.as_str()).await?;
+    let mut changed = 0;
+    for row in &rows {
+        let Ok(compiled): Result<compile::CompiledRevision, _> =
+            serde_json::from_value(row.compiled.clone())
+        else {
+            // A failed-compile document, not a gated revision.
+            continue;
+        };
+        let Some(digest) = image_digest(&compiled.image) else {
+            continue;
+        };
+        let attested = daimyo_store::attestations::has_passing(
+            &mut tx,
+            org.as_str(),
+            &digest,
+            &compiled.contract,
+        )
+        .await?;
+        let ready = !require || attested;
+        if ready == row.ready {
+            continue;
+        }
+        let conditions = if ready {
+            vec![
+                Condition::new(
+                    "Compiled",
+                    "True",
+                    compile::reason::VALID,
+                    "revision compiled",
+                ),
+                Condition::new("Ready", "True", compile::reason::VALID, "revision is ready"),
+            ]
+        } else {
+            vec![
+                Condition::new(
+                    "Compiled",
+                    "True",
+                    compile::reason::VALID,
+                    "revision compiled",
+                ),
+                Condition::new(
+                    "Ready",
+                    "False",
+                    compile::reason::ATTESTATION_MISSING,
+                    format!(
+                        "no passing attestation for image digest {digest} and contract {}",
+                        compiled.contract,
+                    ),
+                ),
+            ]
+        };
+        daimyo_store::revisions::set_ready(
+            &mut tx,
+            org.as_str(),
+            agent_name.as_str(),
+            &row.id,
+            ready,
+            &serde_json::to_value(&conditions).expect("conditions are JSON"),
+        )
+        .await?;
+        changed += 1;
+    }
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(changed)
+}
+
+/// Re-evaluates the attestation gate for every agent of every org (M5, F3).
+///
+/// The controller runs this on an interval so revisions compiled before
+/// their attestation landed still become `Ready` without a spec change;
+/// the attestation `POST` route calls [`recheck_attestations`] directly for
+/// immediacy. Returns how many rows changed.
+pub async fn recheck_all_attestations(
+    store: &Store,
+    require: bool,
+) -> Result<usize, ControllerError> {
+    let mut tx = store.engine_tx().await?;
+    let orgs = daimyo_store::orgs::list(&mut tx).await?;
+    let mut agents = Vec::new();
+    for org in &orgs {
+        for agent in daimyo_store::agents::list(&mut tx, &org.org_id).await? {
+            agents.push((org.org_id.clone(), agent.name.clone()));
+        }
+    }
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    let mut changed = 0;
+    for (org_id, agent) in agents {
+        let Ok(org) = OrgName::new(&org_id) else {
+            continue;
+        };
+        let Ok(name) = AgentName::new(&agent) else {
+            continue;
+        };
+        changed += recheck_attestations(store, &org, &name, require).await?;
+    }
+    Ok(changed)
 }
 
 async fn mirror_versions(
@@ -325,14 +548,16 @@ async fn upsert_endpoints(
 pub struct Controller {
     client: kube::Client,
     store: Store,
+    config: ControllerConfig,
 }
 
 impl Controller {
     /// Builds a controller from an existing client and store.
-    pub fn new(kube: kube::Client, store: Store) -> Self {
+    pub fn new(kube: kube::Client, store: Store, config: ControllerConfig) -> Self {
         Self {
             client: kube,
             store,
+            config,
         }
     }
 
@@ -368,37 +593,50 @@ impl Controller {
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
             apply_project_owned,
         ));
         tasks.spawn(watch_namespaced(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
             apply_bundle_owned,
         ));
         tasks.spawn(watch_namespaced(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
             apply_agent_owned,
         ));
         tasks.spawn(watch_namespaced(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
             apply_sandbox_class_owned,
         ));
         tasks.spawn(watch_namespaced(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
             apply_workflow_owned,
         ));
         tasks.spawn(watch_namespaced(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
             apply_policy_owned,
+        ));
+        // The attestation recheck (M5, F3): revisions compiled before their
+        // attestation arrived become `Ready` without a spec change.
+        tasks.spawn(attestation_recheck_loop(
+            self.store.share(),
+            self.config.clone(),
+            shutdown.clone(),
         ));
 
         let mut first_error = None;
@@ -430,28 +668,83 @@ impl Controller {
     }
 }
 
+/// Re-evaluates the attestation gate on an interval until shutdown (M5, F3).
+///
+/// Failures are logged and retried on the next tick: a missed tick only
+/// delays `Ready`, and the attestation `POST` route rechecks immediately.
+async fn attestation_recheck_loop(
+    store: Store,
+    config: ControllerConfig,
+    shutdown: CancellationToken,
+) -> Result<(), ControllerError> {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = tokio::time::sleep(config.attestation_recheck_interval) => {}
+        }
+        match recheck_all_attestations(&store, config.require_attestations).await {
+            Ok(changed) => {
+                if changed > 0 {
+                    tracing::info!(changed, "attestation recheck flipped revisions");
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "attestation recheck failed"),
+        }
+    }
+}
+
 type WatchFut = Pin<Box<dyn Future<Output = Result<(), ControllerError>> + Send>>;
 
-fn apply_project_owned(store: Store, client: kube::Client, project: Project) -> WatchFut {
+fn apply_project_owned(
+    store: Store,
+    client: kube::Client,
+    project: Project,
+    _config: ControllerConfig,
+) -> WatchFut {
     Box::pin(async move { apply_project(&store, client, &project).await })
 }
 
-fn apply_bundle_owned(store: Store, client: kube::Client, bundle: ConfigBundle) -> WatchFut {
-    Box::pin(async move { apply_bundle(&store, client, &bundle).await })
+fn apply_bundle_owned(
+    store: Store,
+    client: kube::Client,
+    bundle: ConfigBundle,
+    config: ControllerConfig,
+) -> WatchFut {
+    Box::pin(async move { apply_bundle(&store, client, &bundle, &config).await })
 }
 
-fn apply_agent_owned(store: Store, client: kube::Client, agent: Agent) -> WatchFut {
-    Box::pin(async move { apply_agent(&store, client, &agent).await })
+fn apply_agent_owned(
+    store: Store,
+    client: kube::Client,
+    agent: Agent,
+    config: ControllerConfig,
+) -> WatchFut {
+    Box::pin(async move { apply_agent(&store, client, &agent, &config).await })
 }
 
-fn apply_sandbox_class_owned(store: Store, client: kube::Client, class: SandboxClass) -> WatchFut {
+fn apply_sandbox_class_owned(
+    store: Store,
+    client: kube::Client,
+    class: SandboxClass,
+    _config: ControllerConfig,
+) -> WatchFut {
     Box::pin(async move { apply_sandbox_class(&store, client, &class).await })
 }
-fn apply_workflow_owned(store: Store, client: kube::Client, workflow: Workflow) -> WatchFut {
+fn apply_workflow_owned(
+    store: Store,
+    client: kube::Client,
+    workflow: Workflow,
+    _config: ControllerConfig,
+) -> WatchFut {
     Box::pin(async move { apply_workflow(&store, client, &workflow).await })
 }
 
-fn apply_policy_owned(store: Store, client: kube::Client, policy: Policy) -> WatchFut {
+fn apply_policy_owned(
+    store: Store,
+    client: kube::Client,
+    policy: Policy,
+    _config: ControllerConfig,
+) -> WatchFut {
     Box::pin(async move { apply_policy(&store, client, &policy).await })
 }
 
@@ -509,7 +802,8 @@ async fn watch_namespaced<K>(
     client: kube::Client,
     store: Store,
     shutdown: CancellationToken,
-    on_apply: fn(Store, kube::Client, K) -> WatchFut,
+    config: ControllerConfig,
+    on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
 ) -> Result<(), ControllerError>
 where
     K: kube::Resource<DynamicType = ()>
@@ -532,7 +826,7 @@ where
                         if !namespace.starts_with("org-") {
                             continue;
                         }
-                        if let Err(err) = on_apply(store.share(), client.clone(), object).await {
+                        if let Err(err) = on_apply(store.share(), client.clone(), object, config.clone()).await {
                             tracing::warn!(error = %err, namespace, "reconcile failed");
                         }
                     }
@@ -584,6 +878,7 @@ pub async fn apply_bundle(
     store: &Store,
     client: kube::Client,
     bundle: &ConfigBundle,
+    config: &ControllerConfig,
 ) -> Result<(), ControllerError> {
     let namespace = bundle.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
@@ -617,6 +912,7 @@ pub async fn apply_bundle(
             row.generation,
             &spec,
             Some(&bundle.spec),
+            config,
         )
         .await?;
         tracing::info!(agent = %agent_name, ?outcome, "recompiled after bundle change");
@@ -634,6 +930,7 @@ pub async fn apply_agent(
     store: &Store,
     client: kube::Client,
     agent: &Agent,
+    config: &ControllerConfig,
 ) -> Result<(), ControllerError> {
     let namespace = agent.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
@@ -653,6 +950,7 @@ pub async fn apply_agent(
         generation,
         &agent.spec,
         None,
+        config,
     )
     .await?;
     let api: Api<Agent> = Api::namespaced(client, &namespace);

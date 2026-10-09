@@ -4,16 +4,16 @@
 //! OIDC device flow, lists agents, starts runs and follows their events.
 #![warn(missing_docs)]
 
-mod client;
-mod commands;
-mod output;
-
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use client::{Client, ClientConfig, cached_token};
+use daimyoctl::client::{Client, ClientConfig, cached_token};
+use daimyoctl::{
+    AgentsAction, RunsAction, SandboxAction, TasksAction, WorkflowsAction, commands, conformance,
+    output,
+};
 
 /// The Daimyo command line client.
 #[derive(Debug, Parser)]
@@ -100,185 +100,34 @@ enum Command {
         #[command(subcommand)]
         action: TasksAction,
     },
-}
-
-/// The `agents` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum AgentsAction {
-    /// List the org's agents.
-    Ls {
-        /// The organization.
-        org: String,
-    },
-    /// Read one agent.
-    Get {
-        /// The organization.
-        org: String,
-        /// The agent.
-        agent: String,
-    },
-}
-
-/// The `runs` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum RunsAction {
-    /// List runs.
-    Ls {
-        /// The organization.
-        org: String,
-        /// Restrict to a project.
+    /// Check an agent image against the agent contract (M5).
+    Conformance {
+        /// The agent image to check.
+        image: String,
+        /// An Agent CR document (YAML) the card and schemas are read from.
         #[arg(long)]
-        project: Option<String>,
-        /// Restrict to an agent.
+        agent: Option<PathBuf>,
+        /// How the kit starts the image.
+        #[arg(long, value_enum, default_value = "docker")]
+        runtime: conformance::ConformanceRuntime,
+        /// The running agent's base URL (with `--runtime url`).
         #[arg(long)]
-        agent: Option<String>,
-        /// Restrict to a state.
+        url: Option<String>,
+        /// The namespace conformance pods land in (with `--runtime kubernetes`).
         #[arg(long)]
-        state: Option<String>,
-        /// Maximum number of rows.
-        #[arg(long, default_value = "50")]
-        limit: u32,
-    },
-    /// Read one run.
-    Get {
-        /// The run id.
-        id: String,
-    },
-    /// Stream a run's events.
-    Events {
-        /// The run id.
-        id: String,
-        /// Resume after this sequence.
+        namespace: Option<String>,
+        /// The `runtimeClassName` of conformance pods.
         #[arg(long)]
-        after: Option<i64>,
-    },
-    /// Cancel a run.
-    Cancel {
-        /// The run id.
-        id: String,
-    },
-}
-
-/// The `sandbox` subcommands (§14.4).
-#[derive(Debug, Subcommand)]
-pub enum SandboxAction {
-    /// Create a sandbox.
-    Create {
-        /// The organization owning the sandbox.
+        runtime_class: Option<String>,
+        /// An `imagePullSecret` for the pod, repeatable.
         #[arg(long)]
-        org: String,
-        /// The sandbox class (`shell` or `browser`).
+        pull_secret: Vec<String>,
+        /// Post the report as an attestation for `--org`.
         #[arg(long)]
-        class: String,
-        /// Time to live, e.g. `30m`, `2h`.
+        attest: bool,
+        /// The organization the attestation belongs to (with `--attest`).
         #[arg(long)]
-        ttl: Option<String>,
-        /// Labels as `key=value`, repeatable.
-        #[arg(long)]
-        label: Vec<String>,
-        /// Idempotency key; a ULID is generated when absent.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Run a command in a sandbox, streaming stdout/stderr.
-    Exec {
-        /// The sandbox id.
-        id: String,
-        /// Working directory relative to `/workspace`.
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Environment variables as `KEY=value`, repeatable.
-        #[arg(long)]
-        env: Vec<String>,
-        /// Timeout in seconds.
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// The command and its arguments, after `--`.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
-    /// Copy files between the local machine and a sandbox.
-    ///
-    /// Either side may be `<id>:/workspace/path`; use `--recursive` for
-    /// directories (tar streaming over the archive routes).
-    Cp {
-        /// Copy directories as tar archives.
-        #[arg(long)]
-        recursive: bool,
-        /// Source path or `<id>:/workspace/path`.
-        src: String,
-        /// Destination path or `<id>:/workspace/path`.
-        dst: String,
-    },
-    /// Delete a sandbox.
-    Rm {
-        /// The sandbox id.
-        id: String,
-    },
-}
-
-/// The `workflows` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum WorkflowsAction {
-    /// Start a workflow run.
-    Start {
-        /// `<org>/<project>/<workflow>`.
-        target: String,
-        /// File holding the workflow input as JSON.
-        #[arg(short, long)]
-        file: PathBuf,
-        /// Idempotency key; a ULID is generated when absent.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Read one workflow run.
-    Get {
-        /// The workflow run id.
-        id: String,
-    },
-    /// Stream a workflow run's events.
-    Events {
-        /// The workflow run id.
-        id: String,
-        /// Resume after this sequence.
-        #[arg(long)]
-        after: Option<u64>,
-    },
-    /// Cancel a workflow run.
-    Cancel {
-        /// The workflow run id.
-        id: String,
-    },
-}
-
-/// The `tasks` subcommands.
-#[derive(Debug, Subcommand)]
-pub enum TasksAction {
-    /// List human tasks.
-    Ls {
-        /// The organization.
-        #[arg(long)]
-        org: String,
-        /// Restrict to an assignee.
-        #[arg(long)]
-        assignee: Option<String>,
-        /// Restrict to a state.
-        #[arg(long)]
-        state: Option<String>,
-        /// Maximum number of rows.
-        #[arg(long, default_value = "50")]
-        limit: u32,
-    },
-    /// Resolve a human task.
-    Resolve {
-        /// The human task id.
-        id: String,
-        /// The decision.
-        #[arg(long)]
-        decision: String,
-        /// The values: `@path.json` or inline JSON.
-        #[arg(long)]
-        values: String,
+        org: Option<String>,
     },
 }
 
@@ -340,6 +189,33 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         Command::Sandbox { action } => commands::sandbox(&client, action, format).await,
         Command::Workflows { action } => commands::workflows(&client, action, format).await,
         Command::Tasks { action } => commands::tasks(&client, action, format).await,
+        Command::Conformance {
+            image,
+            agent,
+            runtime,
+            url,
+            namespace,
+            runtime_class,
+            pull_secret,
+            attest,
+            org,
+        } => {
+            conformance::conformance(
+                &client,
+                &image,
+                agent,
+                runtime,
+                url,
+                namespace,
+                runtime_class,
+                pull_secret,
+                format,
+                attest,
+                &cli.server,
+                org,
+            )
+            .await
+        }
     }
 }
 

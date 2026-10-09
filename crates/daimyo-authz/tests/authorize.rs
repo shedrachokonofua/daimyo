@@ -394,3 +394,49 @@ fn a_policy_that_does_not_match_the_schema_is_rejected() {
         "an unknown principal type must fail validation"
     );
 }
+
+#[test]
+fn org_services_may_write_attestations_but_runs_may_not() {
+    let authz = authorizer(&[]);
+    let org_resource = Resource::Org {
+        org: org("seven30"),
+    };
+    let user_decision = authz.authorize(&request(
+        user("seven30", "shdrch", &[]),
+        Action::AttestationWrite,
+        org_resource.clone(),
+    ));
+    assert!(
+        user_decision.allowed,
+        "users may attest, got {user_decision:?}"
+    );
+    let service_decision = authz.authorize(&request(
+        service("seven30", "ci:seven30/marrow"),
+        Action::AttestationWrite,
+        org_resource.clone(),
+    ));
+    assert!(
+        service_decision.allowed,
+        "services may attest, got {service_decision:?}"
+    );
+    let run_decision = authz.authorize(&request(
+        run_principal("seven30"),
+        Action::AttestationWrite,
+        org_resource,
+    ));
+    assert!(
+        !run_decision.allowed,
+        "runs may not attest, got {run_decision:?}"
+    );
+    let cross_org = authz.authorize(&request(
+        user("seven30", "shdrch", &[]),
+        Action::AttestationWrite,
+        Resource::Org {
+            org: org("attaining"),
+        },
+    ));
+    assert!(
+        !cross_org.allowed,
+        "attestations stay in-org, got {cross_org:?}"
+    );
+}

@@ -131,7 +131,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             },
         )
         .await
-        .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?;
+        .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?
+        .with_attestation_gating(config.require_attestations);
         let router = daimyo_api::router_with_logging(api_state);
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await
@@ -257,7 +258,14 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     if roles.controller {
         match kube::Client::try_default().await {
             Ok(client) => {
-                let controller = Controller::new(client, store.share());
+                let controller = Controller::new(
+                    client,
+                    store.share(),
+                    daimyo_config::ControllerConfig {
+                        require_attestations: config.require_attestations,
+                        ..daimyo_config::ControllerConfig::default()
+                    },
+                );
                 let controller_shutdown = shutdown.clone();
                 tasks.spawn(async move {
                     controller

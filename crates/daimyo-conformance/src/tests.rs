@@ -1,8 +1,6 @@
 //! The full suite against the in-process echo agent (all HTTP checks pass)
 //! and the deliberately broken agent (the specific failures are named).
 
-mod broken;
-
 use std::collections::BTreeMap;
 
 use daimyo_a2a::testing::EchoAgent;
@@ -12,7 +10,7 @@ use crate::run::{Conformance, Timeouts};
 use crate::runtime::UrlRuntime;
 use crate::spec::ConformanceSpec;
 
-use self::broken::BrokenAgent;
+use crate::testing::BrokenAgent;
 
 /// The spec the echo suites check against.
 fn echo_spec() -> ConformanceSpec {

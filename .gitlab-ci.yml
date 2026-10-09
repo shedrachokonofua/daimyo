@@ -192,6 +192,50 @@ rust-test:
   script:
     - cargo test --workspace
 
+# Conformance template (M5): agent repos include this job to check their image
+# against the agent contract and post the report as an attestation.
+#
+# The kubernetes runtime is not possible from CI without cluster credentials,
+# so the template checks over HTTP (`--runtime url`) against a CI service
+# container running the agent image: HTTP checks (card, stream, cancel,
+# vocabulary, status) run, while the secret checks (env scan, file scan) need
+# the kubernetes or docker runtime and report `skip`. Agent repos that need
+# the secret checks run `daimyoctl conformance` with `--runtime docker`
+# (docker-in-docker service) or `--runtime kubernetes` from a deployment job.
+#
+# Required variables: `CONFORMANCE_AGENT_IMAGE` (the image under test),
+# `DAIMYO_SERVER` (the Daimyo API base URL), `DAIMYO_TOKEN` (a CI/service
+# token for the org), `CONFORMANCE_ORG` (the org to attest in),
+# `CONFORMANCE_AGENT_SERVICE` (the CI service alias serving the agent).
+# The job posts the report (`--attest`); it fails when any check fails.
+.conformance:
+  stage: test
+  extends: .cargo-job
+  script:
+    - cargo run -q -p daimyoctl -- conformance "$CONFORMANCE_AGENT_IMAGE" --runtime url --url "http://$CONFORMANCE_AGENT_SERVICE:8080" --attest --org "$CONFORMANCE_ORG" -o json
+
+# The echo agent's own conformance: it runs as a CI service next to the job
+# and the workspace daimyoctl checks it over HTTP. The job needs a Daimyo
+# server to attest to (`DAIMYO_SERVER`, `DAIMYO_TOKEN`, `CONFORMANCE_ORG`;
+# unset on MR pipelines, so the job only runs where they exist).
+conformance:echo-agent:
+  extends: .conformance
+  needs:
+    - job: build:ci
+      optional: true
+    - job: build:echo-agent
+  services:
+    - name: $CI_REGISTRY_IMAGE/echo-agent:$CI_COMMIT_SHA
+      alias: echo-agent
+  variables:
+    CONFORMANCE_AGENT_IMAGE: $CI_REGISTRY_IMAGE/echo-agent:$CI_COMMIT_SHA
+    CONFORMANCE_AGENT_SERVICE: echo-agent
+  rules:
+    - if: $CONFORMANCE_ORG == null
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 python-test:
   stage: test
   needs:

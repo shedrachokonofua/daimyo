@@ -34,6 +34,8 @@ pub enum Action {
     SandboxDelete,
     /// `artifact::read` — read an archived artifact.
     ArtifactRead,
+    /// `attestation::write` — post a conformance attestation for the org.
+    AttestationWrite,
     /// `artifact::write` — write an artifact for a run.
     ArtifactWrite,
 }
@@ -55,6 +57,7 @@ impl Action {
             Self::SandboxUse => "sandbox::use",
             Self::SandboxDelete => "sandbox::delete",
             Self::ArtifactRead => "artifact::read",
+            Self::AttestationWrite => "attestation::write",
             Self::ArtifactWrite => "artifact::write",
         }
     }

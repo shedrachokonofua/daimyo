@@ -47,6 +47,12 @@ pub struct ApiState {
     authenticator: Authenticator,
     /// The org run-token issuer.
     issuer: Arc<RunTokenIssuer>,
+    /// Whether a revision is `Ready` only with a passing attestation (M5, F3).
+    ///
+    /// True by default; the server sets it from `requireAttestations`. The
+    /// attestation `POST` route re-evaluates the gate with this flag when a
+    /// report arrives.
+    require_attestations: bool,
     /// Cached OIDC discovery documents, keyed by issuer URL.
     discovery: Mutex<HashMap<String, DiscoveredIssuer>>,
     /// The workflow admission M4 wires in (§11, §14.1).
@@ -139,7 +145,22 @@ impl ApiState {
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(
                 ),
             ),
+            require_attestations: true,
         })
+    }
+
+    /// Sets whether revisions need a passing attestation to be `Ready`.
+    ///
+    /// The server calls this from `requireAttestations`; tests keep the
+    /// default.
+    pub fn with_attestation_gating(mut self, require: bool) -> Self {
+        self.require_attestations = require;
+        self
+    }
+
+    /// Whether revisions need a passing attestation to be `Ready`.
+    pub fn require_attestations(&self) -> bool {
+        self.require_attestations
     }
 
     /// The admission service of the engine.

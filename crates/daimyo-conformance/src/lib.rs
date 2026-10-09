@@ -13,6 +13,7 @@ pub mod report;
 pub mod run;
 pub mod runtime;
 pub mod spec;
+pub mod testing;
 
 #[cfg(test)]
 mod tests;
@@ -28,3 +29,4 @@ pub use runtime::{
     UrlRuntime,
 };
 pub use spec::{ConformanceSpec, ExpectedOperation, spec_from_agent_yaml};
+pub use testing::BrokenAgent;

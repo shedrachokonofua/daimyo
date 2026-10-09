@@ -44,6 +44,11 @@ pub struct Config {
     /// Roles this process serves.
     #[serde(default)]
     pub roles: RolesSection,
+    /// When true (the default), a revision is `Ready` only if a passing
+    /// attestation exists for its image digest and contract (M5, F3).
+    /// The dev and e2e configs set this false.
+    #[serde(default = "default_true")]
+    pub require_attestations: bool,
 }
 /// PostgreSQL connection URLs.
 #[derive(Clone, Debug, Deserialize)]

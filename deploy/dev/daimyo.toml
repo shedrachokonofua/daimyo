@@ -18,6 +18,10 @@ listen = "127.0.0.1:8080"
 # The URL the sidecar's Daimyo API grant points at (§9.1).
 apiUpstream = "http://127.0.0.1:8080"
 
+# Revisions are Ready without a passing conformance attestation here; the
+# cluster deployments keep the default (true).
+requireAttestations = false
+
 # Owner runs migrations; the api role is RLS-enforced and the engine role
 # bypasses it (P6).
 [database]

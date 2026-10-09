@@ -18,7 +18,10 @@ pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,
     SchemaResolver, compile_revision, content_hash, reason,
 };
-pub use controller::{Controller, ControllerError, ReconcileOutcome, reconcile_agent};
+pub use controller::{
+    Controller, ControllerConfig, ControllerError, ReconcileOutcome, image_digest,
+    recheck_all_attestations, recheck_attestations, reconcile_agent,
+};
 pub use forms::resolve_workflow_forms;
 pub use resolve::{ResolveError, resolve_endpoint};
 

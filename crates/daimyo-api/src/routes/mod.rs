@@ -3,6 +3,7 @@
 pub mod a2a_facade;
 pub mod agents;
 pub mod artifacts;
+pub mod attestations;
 pub mod mcp;
 pub mod meta;
 pub mod metrics;
@@ -63,6 +64,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::list_agents))
+        .route(
+            "/v1/orgs/{org}/attestations",
+            post(attestations::create_attestation).get(attestations::list_attestations),
+        )
         .route("/v1/orgs/{org}/sandboxes", post(sandboxes::create_sandbox))
         .route("/v1/sandboxes/{id}", get(sandboxes::get_sandbox))
         .route("/v1/sandboxes/{id}", delete(sandboxes::delete_sandbox))

@@ -89,6 +89,9 @@ config:
   listen: 0.0.0.0:8080
   # -- URL the sidecar's Daimyo API grant points at (spec §9.1).
   apiUpstream: http://daimyo-api.daimyo-system.svc:8080
+  # -- Require a passing conformance attestation before a revision is Ready
+  # (M5); the server defaults to true when unset.
+  requireAttestations: true
   database:
     # -- Schema owner URL. `__DB_PASSWORD_owner__` is substituted from the
     # `secrets.postgres` Secret at pod start; never commit a real password here.

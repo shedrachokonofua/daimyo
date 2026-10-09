@@ -28,6 +28,9 @@ config:
   publicBaseUrl: http://127.0.0.1:8080
   listen: 0.0.0.0:8080
   apiUpstream: http://daimyo-api.daimyo-system.svc:8080
+  # Revisions are Ready without a passing conformance attestation on kind;
+  # production keeps the default (true).
+  requireAttestations: false
   database:
     ownerUrl: postgres://daimyo:__DB_PASSWORD_owner__@daimyo-dev-postgres:5432/daimyo
     apiUrl: postgres://daimyo_api:__DB_PASSWORD_api__@daimyo-dev-postgres:5432/daimyo

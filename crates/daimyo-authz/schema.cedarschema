@@ -83,7 +83,8 @@ action
   "sandbox::use",
   "sandbox::delete",
   "artifact::read",
-  "artifact::write"
+  "artifact::write",
+  "attestation::write"
 appliesTo {
   principal: [User, Service, Run],
   resource: [Org, Project, Agent, Operation, Run, Workflow, WorkflowRun, HumanTask, Sandbox, SandboxClass, Artifact],

@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 pub mod agents;
+pub mod attestations;
 pub mod audit;
 pub mod config_bundles;
 pub mod endpoints;

@@ -1293,3 +1293,141 @@ fn run_context() -> RunContext {
 fn failure_reasons() -> Vec<FailureReason> {
     vec![FailureReason::Schema, FailureReason::Limits]
 }
+
+/// An attestation body for `digest`/`contract`.
+fn attestation_body(digest: &str) -> Value {
+    json!({
+        "imageDigest": digest,
+        "contract": "v1",
+        "result": "pass",
+        "kitVersion": "0.1.0",
+        "report": { "contract": "v1", "kitVersion": "0.1.0", "checks": [] },
+    })
+}
+
+#[tokio::test]
+async fn attestations_round_trip_and_gate_revisions() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // No attestation yet: the listing is empty.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/attestations"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["items"], json!([]));
+
+    // Post one as a user; the seeded revision has a different image so it is untouched.
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/attestations"),
+            Some(&token),
+            Some(attestation_body(digest)),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let posted = json_body(response).await;
+    assert_eq!(posted["imageDigest"], json!(digest));
+    assert_eq!(posted["result"], json!("pass"));
+    assert_eq!(posted["principal"], json!("user:alice"));
+
+    // Filtered listing finds it.
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/attestations?image={digest}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+    // Attestations are org-scoped: the other org's listing does not see this
+    // org's row.
+    let other_token = fixture.token("mallory");
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{OTHER}/attestations"),
+            Some(&other_token),
+            Some(attestation_body(digest)),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "own org is allowed");
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/attestations"),
+            Some(&other_token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["items"].as_array().unwrap().len(),
+        1,
+        "mallory reads seven30's listing (same test issuer), but the other org's row is not here"
+    );
+    // A run token from another org is denied by the org boundary.
+    let run = RunId::generate();
+    let foreign = fixture.run_token(OTHER, &run).await;
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/attestations"),
+            Some(&foreign),
+            Some(attestation_body(digest)),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_ci_service_token_may_post_attestations() {
+    let fixture = Fixture::new().await;
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.expect("org tx");
+    let row = daimyo_store::orgs::get(&mut tx, ORG)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    spec.get_mut("issuers")
+        .and_then(Value::as_array_mut)
+        .expect("issuers")
+        .push(json!({
+            "issuer": fixture.issuer_url().as_str(),
+            "audiences": ["daimyo"],
+            "principal": { "claim": "project_path", "prefix": "ci:" },
+            "requiredClaims": { "namespace_path": "seven30*" },
+        }));
+    daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
+        .await
+        .expect("issuer added");
+    tx.commit().await.expect("commit");
+
+    let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ci = fixture.ci_token("seven30/marrow", "seven30");
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/attestations"),
+            Some(&ci),
+            Some(attestation_body(digest)),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let posted = json_body(response).await;
+    assert_eq!(posted["principal"], json!("ci:seven30/marrow"));
+}

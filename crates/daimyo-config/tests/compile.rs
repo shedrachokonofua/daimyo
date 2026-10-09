@@ -19,7 +19,8 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, Revision
 
 use daimyo_config::reason;
 use daimyo_config::{
-    InMemorySchemas, ReconcileOutcome, compile_revision, reconcile_agent, resolve_endpoint,
+    ControllerConfig, InMemorySchemas, ReconcileOutcome, compile_revision, reconcile_agent,
+    resolve_endpoint,
 };
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -100,6 +101,14 @@ fn agent_name() -> AgentName {
     AgentName::new("echo").unwrap()
 }
 
+/// Attestation gating off: the pre-M5 tests predate attestations.
+fn open_config() -> ControllerConfig {
+    ControllerConfig {
+        require_attestations: false,
+        ..ControllerConfig::default()
+    }
+}
+
 #[tokio::test]
 async fn tag_only_image_is_not_ready_with_image_not_digest() {
     let failure = compile_revision(
@@ -147,6 +156,7 @@ async fn same_inputs_keep_the_revision() {
         1,
         &spec,
         Some(&pinned),
+        &open_config(),
     )
     .await
     .expect("first compile");
@@ -164,6 +174,7 @@ async fn same_inputs_keep_the_revision() {
         2,
         &spec,
         Some(&pinned),
+        &open_config(),
     )
     .await
     .expect("second compile");
@@ -193,6 +204,7 @@ async fn bundle_version_bump_allocates_the_next_revision() {
         1,
         &first,
         Some(&bundle(&[(1, json!({"prompt": "one"}))])),
+        &open_config(),
     )
     .await
     .expect("version 1");
@@ -216,6 +228,7 @@ async fn bundle_version_bump_allocates_the_next_revision() {
             (1, json!({"prompt": "one"})),
             (2, json!({"prompt": "two"})),
         ])),
+        &open_config(),
     )
     .await
     .expect("version 2");
@@ -241,6 +254,7 @@ async fn latest_resolves_to_the_newest_ready_revision() {
         1,
         &agent(&image, 1),
         Some(&bundle(&[(1, json!({"n": 1}))])),
+        &open_config(),
     )
     .await
     .unwrap();
@@ -252,6 +266,7 @@ async fn latest_resolves_to_the_newest_ready_revision() {
         2,
         &agent(&image, 2),
         Some(&bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))])),
+        &open_config(),
     )
     .await
     .unwrap();
@@ -282,6 +297,7 @@ async fn canary_weight_boundaries_are_exact() {
         1,
         &agent(&image, 1),
         Some(&bundle(&[(1, json!({"n": 1}))])),
+        &open_config(),
     )
     .await
     .unwrap();
@@ -308,6 +324,7 @@ async fn canary_weight_boundaries_are_exact() {
         2,
         &canary,
         Some(&bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))])),
+        &open_config(),
     )
     .await
     .unwrap();
@@ -339,6 +356,7 @@ async fn canary_weight_boundaries_are_exact() {
         3,
         &canary,
         Some(&bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))])),
+        &open_config(),
     )
     .await
     .unwrap();
@@ -358,4 +376,109 @@ async fn canary_weight_boundaries_are_exact() {
             "weight 100 always selects the canary"
         );
     }
+}
+
+#[tokio::test]
+async fn gated_revision_is_not_ready_without_an_attestation() {
+    let store = fresh_store().await;
+    let image = format!("registry.example/echo@{DIGEST}");
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &agent(&image, 1),
+        Some(&bundle(&[(1, json!({"n": 1}))])),
+        &ControllerConfig::default(),
+    )
+    .await
+    .expect("reconcile");
+    let ReconcileOutcome::Compiled { revision, ready } = outcome else {
+        panic!("must compile, got {outcome:?}");
+    };
+    assert!(!ready, "no attestation exists yet");
+    assert!(
+        conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status == "False"
+                && condition.reason == reason::ATTESTATION_MISSING
+        }),
+        "{conditions:?}"
+    );
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::revisions::get(&mut tx, "seven30", "echo", revision.as_str())
+        .await
+        .unwrap()
+        .expect("revision stored");
+    assert!(!row.ready);
+}
+
+#[tokio::test]
+async fn attestation_flips_the_revision_ready() {
+    let store = fresh_store().await;
+    let image = format!("registry.example/echo@{DIGEST}");
+    let (outcome, _) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &agent(&image, 1),
+        Some(&bundle(&[(1, json!({"n": 1}))])),
+        &ControllerConfig::default(),
+    )
+    .await
+    .expect("reconcile");
+    let ReconcileOutcome::Compiled { revision, ready } = outcome else {
+        panic!("must compile, got {outcome:?}");
+    };
+    assert!(!ready);
+
+    let digest = DIGEST.trim_start_matches("sha256:");
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::attestations::insert(
+        &mut tx,
+        "seven30",
+        &format!("sha256:{digest}"),
+        "v1",
+        daimyo_store::attestations::AttestationResult::Pass,
+        "0.1.0",
+        "ci:seven30/marrow",
+        &serde_json::json!({}),
+    )
+    .await
+    .expect("attestation inserts");
+    tx.commit().await.expect("commit");
+
+    let changed = daimyo_config::recheck_attestations(&store, &org(), &agent_name(), true)
+        .await
+        .expect("recheck");
+    assert_eq!(changed, 1);
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::revisions::get(&mut tx, "seven30", "echo", revision.as_str())
+        .await
+        .unwrap()
+        .expect("revision stored");
+    assert!(row.ready, "the attestation flips the revision ready");
+
+    // A reconcile after the attestation reports the stored row unchanged and ready.
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        2,
+        &agent(&image, 1),
+        Some(&bundle(&[(1, json!({"n": 1}))])),
+        &ControllerConfig::default(),
+    )
+    .await
+    .expect("second reconcile");
+    assert_eq!(outcome, ReconcileOutcome::Unchanged { revision });
+    assert!(
+        conditions
+            .iter()
+            .any(|condition| { condition.r#type == "Ready" && condition.status == "True" })
+    );
 }

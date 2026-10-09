@@ -14,6 +14,9 @@ data:
     listen = {{ .Values.config.listen | quote }}
     apiUpstream = {{ .Values.config.apiUpstream | quote }}
     metricsListen = {{ .Values.config.metricsListen | quote }}
+    {{- if hasKey .Values.config "requireAttestations" }}
+    requireAttestations = {{ .Values.config.requireAttestations }}
+    {{- end }}
     [database]
     ownerUrl = {{ .Values.config.database.ownerUrl | quote }}
     apiUrl = {{ .Values.config.database.apiUrl | quote }}

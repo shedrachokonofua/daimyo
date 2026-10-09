@@ -54,6 +54,9 @@ config:
   listen: 0.0.0.0:8080
   # Overridden per run (--set config.apiUpstream): the in-cluster API Service.
   apiUpstream: http://daimyo-api:8080
+  # Revisions are Ready without a passing conformance attestation in e2e;
+  # production keeps the default (true).
+  requireAttestations: false
   database:
     # Hosts overridden per run (--set config.database.*Url): the release is
     # part of the Service name, so values-e2e.yaml cannot name it statically.
