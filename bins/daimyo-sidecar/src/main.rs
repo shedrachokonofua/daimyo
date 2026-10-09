@@ -31,6 +31,12 @@ mod test_support;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `daimyo-sidecar probe` is the exec readiness probe: kubelet httpGet
+    // probes target the pod IP, which a loopback-only listener never
+    // answers, so readiness is checked from inside the pod instead.
+    if std::env::args().nth(1).as_deref() == Some("probe") {
+        return probe();
+    }
     install_crypto_provider();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -38,6 +44,40 @@ async fn main() -> ExitCode {
             tracing::error!(error = %error, "sidecar failed");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `GET http://127.0.0.1:15000/readyz`: exit 0 on 2xx, 1 otherwise.
+fn probe() -> ExitCode {
+    use std::io::{Read, Write};
+    let addr: std::net::SocketAddr = "127.0.0.1:15000"
+        .parse()
+        .expect("loopback readiness addr parses");
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1))
+    else {
+        return ExitCode::FAILURE;
+    };
+    if write!(
+        stream,
+        "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+    let mut body = String::new();
+    if stream.read_to_string(&mut body).is_err() {
+        return ExitCode::FAILURE;
+    }
+    if body
+        .lines()
+        .next()
+        .is_some_and(|status| status.starts_with("HTTP/1.1 2") || status.starts_with("HTTP/1.0 2"))
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

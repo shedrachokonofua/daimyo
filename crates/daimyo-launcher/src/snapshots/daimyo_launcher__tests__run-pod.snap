@@ -78,11 +78,11 @@ spec:
         - containerPort: 15000
           protocol: TCP
       readinessProbe:
+        exec:
+          command:
+            - /daimyo-sidecar
+            - probe
         failureThreshold: 3
-        httpGet:
-          path: /readyz
-          port: 15000
-          scheme: HTTP
         periodSeconds: 2
         timeoutSeconds: 1
       resources:

@@ -17,7 +17,7 @@ use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
 use crate::spec::{KataConfig, LaunchSpec, agent_url};
 
 /// How long `start` waits for the sidecar and the agent to answer `/readyz`.
-pub const START_TIMEOUT: Duration = Duration::from_secs(120);
+pub const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often the pod is read while waiting for readiness.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -36,11 +36,12 @@ pub struct KataPodBackend {
 impl KataPodBackend {
     /// A backend talking to `client`'s cluster with `cfg`.
     pub fn new(client: Client, cfg: KataConfig) -> Self {
+        let start_timeout = Duration::from_secs(cfg.start_timeout_secs.max(1));
         Self {
             client,
             http: reqwest::Client::new(),
             cfg,
-            start_timeout: START_TIMEOUT,
+            start_timeout,
         }
     }
 

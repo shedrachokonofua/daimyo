@@ -64,6 +64,9 @@ pub struct KataConfig {
     pub image_pull_secrets: Vec<String>,
     /// Port the agent serves `/readyz` and A2A on.
     pub agent_port: u16,
+    /// How long `start` waits for sidecar + agent `/readyz` (default 300 s:
+    /// first-pull + Kata VM boot can exceed two minutes).
+    pub start_timeout_secs: u64,
 }
 
 impl Default for KataConfig {
@@ -74,6 +77,7 @@ impl Default for KataConfig {
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
             agent_port: daimyo_types::contract::ports::AGENT,
+            start_timeout_secs: 300,
         }
     }
 }

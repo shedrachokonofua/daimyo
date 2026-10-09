@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
-    HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe,
-    ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume,
-    VolumeMount,
+    ExecAction, HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec,
+    Probe, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource, SecurityContext,
+    Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -188,10 +188,13 @@ fn sidecar(cfg: &KataConfig, image: &str) -> Container {
         ports: Some(vec![container_port(
             daimyo_types::contract::ports::READINESS,
         )]),
-        readiness_probe: Some(http_probe(
-            "/readyz",
-            daimyo_types::contract::ports::READINESS,
-        )),
+        // Exec, not httpGet: kubelet httpGet targets the pod IP, which the
+        // loopback-only sidecar never answers. `daimyo-sidecar probe` GETs
+        // http://127.0.0.1:15000/readyz from inside the pod.
+        readiness_probe: Some(exec_probe(vec![
+            "/daimyo-sidecar".to_owned(),
+            "probe".to_owned(),
+        ])),
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(vec![VolumeMount {
             name: GRANTS_VOLUME.to_owned(),
@@ -260,6 +263,19 @@ fn http_probe(path: &str, port: u16) -> Probe {
             port: IntOrString::Int(i32::from(port)),
             scheme: Some("HTTP".to_owned()),
             ..HTTPGetAction::default()
+        }),
+        period_seconds: Some(2),
+        timeout_seconds: Some(1),
+        failure_threshold: Some(3),
+        ..Probe::default()
+    }
+}
+
+/// An exec probe running `command` inside the container.
+fn exec_probe(command: Vec<String>) -> Probe {
+    Probe {
+        exec: Some(ExecAction {
+            command: Some(command),
         }),
         period_seconds: Some(2),
         timeout_seconds: Some(1),
