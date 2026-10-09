@@ -41,6 +41,11 @@ pub enum SuperviseOutcome {
     LostLease,
     /// The replica is shutting down; the lease is released for adoption.
     Shutdown,
+    /// An adoption stream was severed while the retry is still unspent.
+    ///
+    /// Internal to [`Supervisor::reattach`]: the loop re-locates the instance
+    /// and opens a fresh resubscribe. Never escapes a single supervision.
+    RetryReattach,
 }
 
 impl SuperviseOutcome {
@@ -48,7 +53,7 @@ impl SuperviseOutcome {
     pub fn terminal_state(&self) -> Option<RunState> {
         match self {
             Self::Terminal(state) => Some(*state),
-            Self::LostLease | Self::Shutdown => None,
+            Self::LostLease | Self::Shutdown | Self::RetryReattach => None,
         }
     }
 }
@@ -83,6 +88,12 @@ struct Supervisor {
     compiled: CompiledRevision,
     context: RunContext,
     relayed: u64,
+    /// Reattach attempts already spent on this supervision (§8.5).
+    ///
+    /// The adopter retries a severed resubscribe stream exactly once when the
+    /// backend still reports the instance alive; steady-state consumption
+    /// never retries and treats a break as the instance being gone.
+    reattached: u8,
 }
 
 impl Supervisor {
@@ -114,6 +125,7 @@ impl Supervisor {
             compiled,
             context,
             relayed: 0,
+            reattached: 0,
         })
     }
 
@@ -162,7 +174,31 @@ impl Supervisor {
     }
 
     /// Adopts a run whose instance is still there (§8.5).
+    ///
+    /// A resubscribe stream severed while the backend still reports the
+    /// instance alive is retried exactly once with a fresh resubscribe: the
+    /// identity check below guards against split-brain replay, so reopening
+    /// distinguishes a transient RST from a dead agent. Steady-state
+    /// consumption never retries and treats a break as the instance being
+    /// gone. `consume_stream` reports a severed tail back here through the
+    /// [`SuperviseOutcome`]-adjacent `Ok` path only when the retry is still
+    /// unspent; otherwise the break means `lost` as before.
     async fn reattach(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        // The counter survives across the retry: a second severing means the
+        // instance is really gone, not flapping.
+        loop {
+            let outcome = self.reattach_once(shutdown).await?;
+            if !matches!(outcome, SuperviseOutcome::RetryReattach) {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// One reattach attempt: open, identity-check, then consume.
+    async fn reattach_once(
         &mut self,
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
@@ -212,7 +248,7 @@ impl Supervisor {
             );
             opened = replayed;
         }
-        self.consume_stream(client, opened, shutdown).await
+        self.consume_adoption_stream(client, opened, shutdown).await
     }
 
     /// Relays the stream until a terminal event, a cap, a cancel, or shutdown.
@@ -224,8 +260,35 @@ impl Supervisor {
     async fn consume_stream(
         &mut self,
         client: A2aClient,
+        stream: A2aStream,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        self.consume_stream_inner(client, stream, shutdown, false)
+            .await
+    }
+
+    /// Consumes an adoption stream, retrying a severed tail exactly once.
+    ///
+    /// The retry only fires when the backend still reports the instance
+    /// alive: a second severing, or a missing instance, means `lost` as
+    /// before. Every break logs how many replay events were relayed, so the
+    /// gate transcript shows whether the handshake and replay worked.
+    async fn consume_adoption_stream(
+        &mut self,
+        client: A2aClient,
+        stream: A2aStream,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        self.consume_stream_inner(client, stream, shutdown, true)
+            .await
+    }
+
+    async fn consume_stream_inner(
+        &mut self,
+        client: A2aClient,
         mut stream: A2aStream,
         shutdown: &CancellationToken,
+        adopting: bool,
     ) -> Result<SuperviseOutcome, StepError> {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -265,13 +328,48 @@ impl Supervisor {
                             }
                         }
                         Some(Err(err)) => {
-                            warn!(run = %self.row.id, error = %err, "stream failed; the instance is treated as gone");
-                            return self.lost().await;
+                            return self.stream_severed(err, adopting).await;
                         }
                         None => return self.lost().await,
                     }
                 }
             }
+        }
+    }
+
+    /// Handles a severed tail: retry once when adopting against a live
+    /// instance, else `lost` as before.
+    ///
+    /// `relayed` counts the replay events already persisted, so the log shows
+    /// whether the resubscribe handshake and replay worked before the break:
+    /// a nonzero count means the open, identity check and replay all
+    /// succeeded and the severing is mid-tail (pod restart or network RST),
+    /// not a bad resubscribe.
+    async fn stream_severed(
+        &mut self,
+        err: daimyo_a2a::A2aError,
+        adopting: bool,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let relayed = self.relayed;
+        if !adopting || self.reattached > 0 {
+            warn!(run = %self.row.id, error = %err, relayed, "stream failed; the instance is treated as gone");
+            return self.lost().await;
+        }
+        let alive = match self.row.backend_handle.clone().map(Handle) {
+            Some(handle) => self.deps.backend.locate(&handle).await,
+            None => return self.lost().await,
+        };
+        match alive {
+            Ok(Some(_)) => {
+                self.reattached += 1;
+                warn!(run = %self.row.id, error = %err, relayed, attempt = self.reattached, "adoption stream severed but the instance is alive; reopening the resubscribe once");
+                Ok(SuperviseOutcome::RetryReattach)
+            }
+            Ok(None) => {
+                warn!(run = %self.row.id, error = %err, relayed, "stream failed and the instance is gone");
+                self.lost().await
+            }
+            Err(locate_err) => Err(StepError::Failed(locate_err.to_string())),
         }
     }
 
