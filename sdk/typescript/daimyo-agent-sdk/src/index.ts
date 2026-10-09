@@ -23,6 +23,8 @@ export { TaskContext, parseTaskScope, parseSessionScope } from "./context.ts";
 export type { TaskScope, SessionCheckpoint, SessionHistoryEntry, SessionScope } from "./context.ts";
 export { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp } from "./adapters.ts";
 export type { AdapterOutput } from "./adapters.ts";
+export { createHarnessAgent, parseHarnessConfig } from "./harness/index.ts";
+export type { HarnessConfig, HarnessKind, HarnessOperation, HarnessRunnerOptions } from "./harness/index.ts";
 export { claudeMcpConfig, codexMcpToml, mcpServersFromEnv, piOmpMcpJson } from "./mcp.ts";
 export {
   API_URL,

@@ -1,0 +1,240 @@
+/**
+ * The harness runner: a Daimyo agent whose operations drive a coding-agent
+ * CLI headless (spec §6.3).
+ *
+ * Each task (or session turn) renders its prompt, spawns the CLI through
+ * its {@link HarnessDriver}, maps the CLI's JSON stream to §13.4 events with
+ * the existing adapters, and returns `{text}` — or, for an operation with a
+ * declared output schema, the JSON object the CLI produced. The engine
+ * validates that result against the operation's output schema, so an
+ * invalid answer fails the task with `schema`.
+ *
+ * Sessions (§11a): the CLI's native session id is stored per Daimyo session
+ * in `<stateDir>/sessions.json` and the next turn resumes it natively. The
+ * state dir defaults to `<workspace>/.daimyo/harness`, so the CLI's
+ * transcripts and the id map are saved with the workspace when the session
+ * goes cold and restored with it; a cold-resumed turn with no stored id
+ * (e.g. a session started before the runner kept state) replays the
+ * transcript `history` in the prompt instead.
+ */
+
+import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Agent } from "../agent.ts";
+import type { TaskContext } from "../context.ts";
+import { modelBaseUrl, workspace } from "../env.ts";
+import { mcpServersFromEnv } from "../mcp.ts";
+import type { McpServer } from "../env.ts";
+import type { HarnessConfig, HarnessOperation } from "./config.ts";
+import { createDriver, type HarnessDriver, type Observation } from "./drivers.ts";
+import { parseStructured, renderPrompt } from "./prompt.ts";
+
+/** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
+const KILL_GRACE_MS = 10_000;
+
+/** How the runner is set up; every field but `config` defaults from the environment. */
+export type HarnessRunnerOptions = {
+  config: HarnessConfig;
+  /** Agent card name; defaults to `daimyo-harness-<kind>`. */
+  name?: string;
+  /** `DAIMYO_WORKSPACE`, else the current directory. */
+  workspace?: string;
+  /** `<workspace>/.daimyo/harness`. */
+  stateDir?: string;
+  /** `DAIMYO_MODEL_BASE_URL`. */
+  modelBaseUrl?: string;
+  /** `DAIMYO_MCP_SERVERS`. */
+  mcpServers?: McpServer[];
+  /** The CLI's environment; `process.env`. */
+  env?: Record<string, string | undefined>;
+  /** The CLI executable; `DAIMYO_HARNESS_BINARY`, else the kind's default name. */
+  binary?: string;
+};
+
+/** A minimal async queue: the line reader pushes, the adapter pulls. */
+class LineQueue implements AsyncIterable<unknown> {
+  private readonly items: unknown[] = [];
+  private waiter: (() => void) | null = null;
+  private closed = false;
+
+  push(item: unknown): void {
+    this.items.push(item);
+    this.wake();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.wake();
+  }
+
+  private wake(): void {
+    const waiter = this.waiter;
+    this.waiter = null;
+    waiter?.();
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<unknown> {
+    for (;;) {
+      if (this.items.length > 0) {
+        yield this.items.shift();
+        continue;
+      }
+      if (this.closed) return;
+      const next = Promise.withResolvers<void>();
+      this.waiter = next.resolve;
+      await next.promise;
+    }
+  }
+}
+
+/** Daimyo session id → the CLI's native session id, persisted as JSON. */
+class SessionMap {
+  private readonly ids: Record<string, string>;
+
+  constructor(private readonly path: string) {
+    try {
+      this.ids = JSON.parse(readFileSync(path, "utf-8")) as Record<string, string>;
+    } catch {
+      this.ids = {};
+    }
+  }
+
+  get(session: string): string | undefined {
+    return this.ids[session];
+  }
+
+  set(session: string, native: string): void {
+    if (this.ids[session] === native) return;
+    this.ids[session] = native;
+    writeFileSync(this.path, JSON.stringify(this.ids, null, 2));
+  }
+}
+
+/** Builds the agent serving `options.config`'s operations (§6.3). */
+export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
+  const { config } = options;
+  const env = options.env ?? process.env;
+  const cwd = options.workspace ?? workspace() ?? process.cwd();
+  const stateDir = options.stateDir ?? join(cwd, ".daimyo", "harness");
+  const baseUrl = options.modelBaseUrl ?? modelBaseUrl();
+  if (baseUrl === undefined) throw new Error("DAIMYO_MODEL_BASE_URL is not set: a harness agent needs a model grant");
+  // Task pods run with a read-only root filesystem (§8.3): only the
+  // workspace is writable, so the CLI's home and temp dirs live in the
+  // state dir too.
+  const home = join(stateDir, "home");
+  const tmp = join(stateDir, "tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(tmp, { recursive: true });
+  const driver = createDriver({
+    config,
+    stateDir,
+    workspace: cwd,
+    modelBaseUrl: baseUrl,
+    mcpServers: options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]),
+    env: { ...env, HOME: home, TMPDIR: tmp },
+    binary: options.binary ?? env["DAIMYO_HARNESS_BINARY"],
+  });
+  driver.prepare();
+  const sessions = new SessionMap(join(stateDir, "sessions.json"));
+
+  const agent = new Agent(options.name ?? `daimyo-harness-${config.kind}`, {
+    description: `A declarative ${config.kind} agent (${config.model}).`,
+  });
+  for (const operation of config.operations) {
+    // The output schema is left to the engine (§6.3: an invalid answer
+    // fails with `schema`), so the SDK validates only the input.
+    agent.operation(operation.name, {
+      inputSchema: operation.inputSchema,
+      description: `Runs ${config.kind} on the operation's prompt.`,
+    })((ctx, input) => runTurn(driver, sessions, operation, ctx, input));
+  }
+  return agent;
+}
+
+/** Runs one task or session turn through the CLI. */
+async function runTurn(
+  driver: HarnessDriver,
+  sessions: SessionMap,
+  operation: HarnessOperation,
+  ctx: TaskContext,
+  input: unknown,
+): Promise<unknown> {
+  const session = ctx.session;
+  const resume = session === undefined ? undefined : sessions.get(session.id);
+  const prompt = renderPrompt(operation, input, {
+    history: session?.resumed === true && resume === undefined ? session.history : undefined,
+    schemaInstructions: !driver.nativeSchema,
+  });
+  const invocation = driver.invocation({
+    prompt,
+    resume,
+    persist: session !== undefined,
+    outputSchema: operation.structured ? operation.outputSchema : undefined,
+  });
+
+  const [command, ...args] = invocation.argv;
+  if (command === undefined) throw new Error("the driver produced an empty command line");
+  const child = spawn(command, args, { cwd: invocation.cwd, env: invocation.env, stdio: ["pipe", "pipe", "pipe"] });
+  const { promise: exited, resolve: settle } = Promise.withResolvers<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    error?: Error;
+  }>();
+  child.once("error", (error) => settle({ code: null, signal: null, error }));
+  child.once("close", (code, signal) => settle({ code, signal }));
+  child.stdin.on("error", () => {
+    // A CLI that exits before reading its prompt reports through its exit status.
+  });
+  child.stdin.end(invocation.stdin);
+
+  let stderr = "";
+  child.stderr.setEncoding("utf-8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-4096);
+  });
+
+  const observation: Observation = {};
+  const lines = new LineQueue();
+  const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  reader.on("line", (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return;
+    let line: unknown;
+    try {
+      line = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    driver.observe(line as Record<string, unknown>, observation);
+    lines.push(line);
+  });
+  reader.once("close", () => lines.close());
+
+  void ctx.waitCancelled().then(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGTERM");
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }, KILL_GRACE_MS).unref();
+  });
+
+  let text = "";
+  for await (const output of driver.adapt(lines)) {
+    if (output.frame === "event") await ctx.emit(output.event);
+    else text = typeof output.result === "string" ? output.result : JSON.stringify(output.result);
+  }
+  const exit = await exited;
+
+  if (session !== undefined && observation.sessionId !== undefined) sessions.set(session.id, observation.sessionId);
+  if (ctx.cancelled) return { text };
+  if (exit.error !== undefined) throw new Error(`${driver.kind}: cannot start ${command}: ${exit.error.message}`);
+  if (observation.error !== undefined) throw new Error(observation.error);
+  if (exit.code !== 0) {
+    const how = exit.signal !== null ? `signal ${exit.signal}` : `status ${exit.code}`;
+    throw new Error(`${driver.kind} exited with ${how}: ${stderr.trim().slice(-1024)}`);
+  }
+  if (!operation.structured) return { text };
+  return observation.structured ?? parseStructured(text);
+}

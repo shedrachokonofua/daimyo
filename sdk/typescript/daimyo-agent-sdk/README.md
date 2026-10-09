@@ -36,7 +36,21 @@ iterable of JSON lines from those CLIs (`pi --mode json` / omp RPC
 session events, `codex exec --json` thread/item events, Claude Code
 `--output-format stream-json`) and yield §13.4 events plus a final result.
 
+`src/harness/` is the runner of the built-in harness images for
+declarative agents (spec §6.3, `harness/<kind>/Dockerfile`):
+`createHarnessAgent({ config: parseHarnessConfig(loadConfig()) })` serves
+the revision's operations and drives Claude Code
+(`claude -p --output-format stream-json`), Codex (`codex exec --json`), or
+omp (`omp -p --mode json`) headless per task: model calls go to the
+sidecar's model grant (`DAIMYO_MODEL_BASE_URL`) with a placeholder key, MCP
+servers come from `DAIMYO_MCP_SERVERS`, only the declared built-in tools
+are enabled, and session turns resume the CLI's own session. CLI state
+lives under `<workspace>/.daimyo/harness`, so it survives a session going
+cold. `src/harness/main.ts` is the image entrypoint.
+
 ```sh
-bun test            # contract + adapter tests
+bun test            # contract, adapter, and harness runner tests
+                    # (tests/harness-claude.test.ts drives the real `claude`
+                    # against a fake Anthropic endpoint when it is on PATH)
 bunx tsc --noEmit   # typecheck
 ```

@@ -1,0 +1,107 @@
+/**
+ * Turns a task's `input` into the prompt the harness CLI receives (§6.3).
+ */
+
+import { evaluate } from "@marcbachmann/cel-js";
+import type { SessionHistoryEntry } from "../context.ts";
+import type { HarnessOperation } from "./config.ts";
+
+/**
+ * The prompt for one task or session turn.
+ *
+ * - A `promptTemplate` (CEL over `input`) must produce a string.
+ * - Otherwise `input.prompt` is the prompt; a non-`ask` operation without
+ *   one gets its input as JSON.
+ * - `input.files` (paths, or `{path}` objects) are listed after the prompt.
+ * - `history` (a cold-resumed session turn without a native session to
+ *   resume) is replayed before the new message.
+ * - A structured operation asks for a JSON object matching its output
+ *   schema when the CLI has no native schema flag.
+ */
+export function renderPrompt(
+  operation: HarnessOperation,
+  input: unknown,
+  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean } = {},
+): string {
+  const record = typeof input === "object" && input !== null && !Array.isArray(input)
+    ? (input as Record<string, unknown>)
+    : {};
+  let prompt: string;
+  if (operation.promptTemplate !== undefined) {
+    const rendered: unknown = evaluate(operation.promptTemplate, { input });
+    if (typeof rendered !== "string") {
+      throw new Error(`promptTemplate of ${operation.name} must produce a string, got ${typeof rendered}`);
+    }
+    prompt = rendered;
+  } else if (typeof record["prompt"] === "string") {
+    prompt = record["prompt"];
+  } else {
+    prompt = JSON.stringify(input);
+  }
+
+  const files = Array.isArray(record["files"]) ? record["files"] : [];
+  const paths = files
+    .map((file) => {
+      if (typeof file === "string") return file;
+      if (typeof file === "object" && file !== null && typeof (file as Record<string, unknown>)["path"] === "string") {
+        return (file as Record<string, unknown>)["path"] as string;
+      }
+      return undefined;
+    })
+    .filter((path): path is string => path !== undefined);
+  if (paths.length > 0) {
+    prompt += `\n\nFiles for this request (paths relative to the working directory):\n${paths.map((p) => `- ${p}`).join("\n")}`;
+  }
+
+  if (operation.structured && opts.schemaInstructions === true) {
+    prompt +=
+      "\n\nWhen you are done, reply with only a JSON object (no prose, no code fence) matching this JSON Schema:\n" +
+      JSON.stringify(operation.outputSchema);
+  }
+
+  const history = opts.history ?? [];
+  if (history.length === 0) return prompt;
+  const transcript = history
+    .map((entry) => {
+      const body = entry.role === "user" ? entry.input : entry.result;
+      return `[turn ${entry.turn}] ${entry.role === "user" ? "User" : "You"}: ${turnText(body)}`;
+    })
+    .join("\n\n");
+  return (
+    "This conversation was restored after a restart; your earlier turns are below.\n\n" +
+    `${transcript}\n\n[new message] User: ${prompt}`
+  );
+}
+
+/** The readable text of one history entry: a prompt or result `text`, else JSON. */
+function turnText(body: unknown): string {
+  if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+    const record = body as Record<string, unknown>;
+    if (typeof record["prompt"] === "string") return record["prompt"];
+    if (typeof record["text"] === "string") return record["text"];
+  }
+  return JSON.stringify(body ?? null);
+}
+
+/**
+ * Parses a structured answer: the whole text as JSON, else the last fenced
+ * or bare `{...}` block. Returns the text itself when nothing parses, so the
+ * engine's output-schema check fails the task with `schema` (§6.3).
+ */
+export function parseStructured(text: string): unknown {
+  const candidates = [text.trim()];
+  const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((match) => match[1] ?? "");
+  candidates.push(...fenced.reverse());
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start !== -1 && end > start) candidates.push(text.slice(start, end + 1));
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (typeof parsed === "object" && parsed !== null) return parsed;
+    } catch {
+      // try the next candidate
+    }
+  }
+  return text;
+}

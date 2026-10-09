@@ -6,7 +6,8 @@
 #   test    — cargo test --workspace against postgres:17 + nats:2.11 (-js) +
 #             rustfs S3 services; pytest for the Python SDK; bun test + tsc
 #             for the TypeScript SDK.
-#   images  — buildah builds of the nine deployable images, on main and tags.
+#   images  — buildah builds of the deployable images (server, sidecar, CLI,
+#             sandboxes, harnesses, example agents), on main and tags.
 #
 # The runner tags, the .buildah template, registry login and image naming are
 # copied from the colony repo's .gitlab-ci.yml, which proves them on this
@@ -47,6 +48,7 @@ workflow:
           - crates/**/*
           - bins/**/*
           - sdk/**/*
+          - harness/**/*
           - examples/**/*
           - deploy/**/*
           - Dockerfile
@@ -393,6 +395,42 @@ build:echo-agent-ts:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, examples/echo-agent-ts/**/*] }
 
+# Declarative harness images (spec §6.3, M7 Y5): the TypeScript SDK harness
+# runner plus one coding-agent CLI each. A harness rebuilds when the SDK or
+# its own directory changes; its `verify` stage runs the runner tests (the
+# claude-code one against the real CLI). Deploy by pinning the pushed
+# digests in the Helm values `config.harness.images`.
+.harness-image:
+  extends: .buildah-image
+  variables:
+    DOCKERFILE: harness/$HARNESS/Dockerfile
+    CONTEXT: .
+    IMAGE: $CI_REGISTRY_IMAGE/daimyo-harness-$HARNESS
+
+build:harness-claude-code:
+  extends: .harness-image
+  variables: { HARNESS: claude-code }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/typescript/**/*, harness/claude-code/**/*] }
+
+build:harness-codex:
+  extends: .harness-image
+  variables: { HARNESS: codex }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/typescript/**/*, harness/codex/**/*] }
+
+build:harness-omp:
+  extends: .harness-image
+  variables: { HARNESS: omp }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/typescript/**/*, harness/omp/**/*] }
+
 # Shell and browser always rebuild together: the browser builds FROM the
 # shell image this same pipeline pushes.
 .sandbox-image-rules:
@@ -433,7 +471,7 @@ tag-unchanged:
   script:
     - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
     - |
-      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller echo-agent-ts sandbox-shell sandbox-browser; do
+      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-codex daimyo-harness-omp; do
         ref="$CI_REGISTRY_IMAGE/$n"
         if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
           echo "$n: built in this pipeline"
