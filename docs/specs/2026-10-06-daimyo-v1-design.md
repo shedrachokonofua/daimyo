@@ -27,10 +27,11 @@ v1 runs on Kubernetes with Kata pods, stores declarative configuration as CRDs, 
 8. Event-native: every state change is a CloudEvent on JetStream; triggers start runs and workflows from events and webhooks.
 9. Every run archived and fingerprinted so results are reproducible and comparable.
 10. Interfaces: REST + SSE, A2A, MCP, and `daimyoctl`.
+11. Sessions: hold a multi-turn conversation with an instance of an agent that keeps its state between messages and across restarts (§11a).
 
 ### v1 non-goals
 
-Listed with their target version in §23. Most important: no Substrate backend, no network isolation or egress allowlists built into Daimyo, no long-lived sessions API, no product event bridge, no delegated OAuth or consent portal, no web console, no Slack.
+Listed with their target version in §23. Most important: no Substrate backend, no network isolation or egress allowlists built into Daimyo, no product event bridge, no delegated OAuth or consent portal, no web console, no Slack.
 
 ## 3. Context and constraints
 
@@ -67,7 +68,7 @@ Listed with their target version in §23. Most important: no Substrate backend, 
 | D15 | Daimyo runs on the aether host, not in a vcluster | It serves several orgs; it needs pod and exec rights in run namespaces |
 | D16 | Dedicated NATS cluster for Daimyo, one NATS account per org | Hard subject isolation between orgs; product NATS bridging is v2 |
 | D17 | Singleton loops (controllers, timers, outbox) are gated by PostgreSQL advisory locks | One coordination mechanism; no extra leader-election dependency |
-| D18 | Sessions are modelled in the schema in v1 but have no API or lifecycle code | v2 adds features, not migrations |
+| D18 | Sessions ship in v1 as warm instances with durable state (§11a): a VM while the conversation is active, a stored workspace + checkpoint + transcript while idle | Talking to a running agent is a v1 requirement; holding VMs and credentials for idle conversations is not acceptable |
 | D19 | Operator surfaces in v1 are `daimyoctl`, MCP, and Grafana | A console is v2 |
 
 ## 5. Architecture
@@ -233,7 +234,7 @@ All tables carry `org_id`; row-level security restricts every query to the org o
 | `ledger` | Spend per run, aggregated per agent, project, org, month |
 | `outbox` | Committed events awaiting publication |
 | `audit` | Append-only, hash-chained audit records (§15.2) |
-| `sessions` | v2 table; created in v1 with no code paths (D18). `runs.session_id` is nullable |
+| `sessions` | Session rows (§11a); each turn is a `runs` row with `session_id` set |
 
 Migrations are forward-only (`sqlx migrate`). API request handlers run queries under a database role subject to RLS, with `app.org_id` set per transaction from the authenticated principal; engine loops that span orgs (timers, outbox, adoption, sweeps) use a separate role and always filter by `org_id` explicitly.
 
@@ -498,6 +499,55 @@ The workflow engine advances a workflow run only inside PostgreSQL transactions:
 
 Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assignee=me`, `POST /v1/human-tasks/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `humantask::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
 
+## 11a. Sessions
+
+### 11a.1 Model
+
+A **session** is one long-lived instance of an agent that a principal converses with. A run is a one-shot instance (one input, one result); a session spans many **turns**, and every turn is a run with `runs.session_id` set, so turns reuse admission, authorization, quotas, budgets, events, the ledger, the archive, and idempotency unchanged. An agent can have many sessions; sessions never share state.
+
+Session fields: `id` (ULID), org, project, agent, `revision` (pinned at creation), owner principal, `state` (`hot`, `cold`, `closed`), `idle_ttl`, `max_lifetime`, `expires_at`, `workspace_ref` (S3 key of the latest saved workspace), `checkpoint` (the agent's last `checkpoint` event state), `next_turn`, timestamps.
+
+Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl, maxLifetime}`; operations stay one-shot runs. A session is created against one operation (its *turn operation*), and every turn invokes that operation.
+
+A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade` moves it to the endpoint's current revision, effective at its next cold start.
+
+### 11a.2 Lifecycle
+
+| State | What exists | Entered when |
+|---|---|---|
+| `hot` | One Kata pod (same shape as a run pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar | A turn arrives for a `cold` session, or the session is created |
+| `cold` | Saved `/workspace` in the org bucket, `checkpoint`, transcript (the turns' events); no pod, no grants | No turn for `idle_ttl` while `hot` |
+| `closed` | Transcript and last workspace retained per §17 archive retention | `:close`, `max_lifetime` reached, or owner deleted |
+
+- **Hot turns** are A2A `message/stream` calls to the session's pod with `contextId` = session id. The agent keeps in-memory state between turns.
+- **Going cold**: the engine asks the sidecar (`POST 127.0.0.1:15000/snapshot` with a presigned PUT URL valid for 10 minutes) to tar `/workspace` and upload it to `sessions/<project>/<agent>/<session_id>/workspace-<n>.tar.zst`; then it deletes the pod and revokes the session's grants. No standing credential is involved; the sidecar mounts `/workspace` read-only for this purpose.
+- **Cold resume**: the launcher adds an init container (the sidecar image, `daimyo-sidecar restore`) that downloads the latest workspace through a presigned GET URL into `/workspace` before the agent starts. The first turn after a resume carries `session.resumed = true`, the last `checkpoint`, and the transcript `history`.
+- **Crash during a turn**: the turn ends `failed` (`crash`) or `lost`; the session becomes `cold` and the next message resumes from the last saved workspace. Work since the last save is lost; saves happen on going cold and on close.
+- Grants are minted per hot period with expiry = min(`expires_at`, now + 8 h) and renewed while hot; the model grant's `budgetUsd` applies per turn.
+
+### 11a.3 Turns and steering
+
+- Messages for a session are queued and run in order; the next turn starts when the current one ends.
+- A message with `interrupt: true` cancels the running turn (A2A `tasks/cancel`, §8.5) and runs next.
+- An agent may end a turn with A2A state `input-required`; the turn ends in run state `needs_review` with `blocked.reason = "awaiting_input"`, and the user's reply is the next turn.
+- Turn idempotency key: the client's `Idempotency-Key`, else the message id.
+
+### 11a.4 Contract additions (§13)
+
+`RunMessage.run` gains an optional `session` object for session turns:
+
+```json
+"session": { "id": "01JA…", "turn": 7, "resumed": true,
+             "checkpoint": { "label": "plan-drafted", "state": { } },
+             "history": [ { "turn": 6, "role": "user", "input": { } }, { "turn": 6, "role": "agent", "result": { } } ] }
+```
+
+`history` is sent only when `resumed` is true and is capped at 256 KiB (oldest turns dropped first). Agents that do not opt in never see `session`. Both SDKs expose `ctx.session` and an `on_resume(checkpoint, history)` hook; the default hook keeps `history` available to the handler.
+
+### 11a.5 Authorization and limits
+
+Cedar actions `session::create`, `session::use` (send messages), `session::read`, `session::close`. Baseline: only the creating principal may use, read, or close a session; org policies may widen this. A `Run` principal may create sessions only on agents in its revision's `calls`. Concurrent `hot` sessions per org are capped by `Org.spec.quotas.concurrentSessions`; a turn that would make a session hot beyond the cap is rejected with `quota-exceeded` (`limit: "sessions"`).
+
 ## 12. Triggers and events
 
 ### 12.1 CloudEvents
@@ -642,20 +692,25 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | `POST` | `/v1/orgs/{org}/attestations` |
 | `GET` | `/v1/orgs/{org}/agents`, `/v1/orgs/{org}/agents/{agent}` (with revisions and endpoints) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
+| `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
+| `GET` | `/v1/sessions?org=&agent=&state=`, `/v1/sessions/{id}` |
+| `POST` | `/v1/sessions/{id}/messages` (body `{input, interrupt?}`; returns the turn's run) |
+| `GET` | `/v1/sessions/{id}/events` (SSE across all turns; `id` = session-wide sequence) |
+| `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade` |
 
 An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`.
 
 ### 14.2 A2A
 
-Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated from its `stable` revision (one A2A skill per operation). `message/send` and `message/stream` create a run (the message data part must carry `operation` and `input`); `tasks/get`, `tasks/cancel`, and `tasks/resubscribe` map to the run. The A2A task ID is the run ID.
+Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated from its `stable` revision (one A2A skill per operation). `message/send` and `message/stream` create a run (the message data part must carry `operation` and `input`); `tasks/get`, `tasks/cancel`, and `tasks/resubscribe` map to the run. The A2A task ID is the run ID. For agents with sessions enabled, a message carrying a `contextId` is a turn of the session with that id (a new `contextId` creates the session), so any A2A client gets sessions without extensions.
 
 ### 14.3 MCP
 
-Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `run_create`, `run_get`, `run_cancel`, `run_events_tail`, `workflow_start`, `workflow_run_get`, `humantasks_list`, `humantask_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
+Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `run_create`, `run_get`, `run_cancel`, `run_events_tail`, `session_create`, `session_send` (optionally waits for the turn's result), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `humantasks_list`, `humantask_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 
 ### 14.4 `daimyoctl`
 
-`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl runs ls|get|events|cancel`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl tasks ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.
+`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl runs ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl tasks ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.
 
 ## 15. Observability, audit, archive, quality loop
 
@@ -702,6 +757,11 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Run deadline | 1 h | 8 h |
 | Concurrent runs per org | 10 | `Org.spec.quotas` |
 | Concurrent sandboxes per org | 10 | `Org.spec.quotas` |
+| Concurrent hot sessions per org | 5 | `Org.spec.quotas.concurrentSessions` |
+| Session idle TTL | 10 min | 24 h |
+| Session max lifetime | 7 d | 30 d |
+| Saved session workspace | — | 5 GiB |
+| Session history sent on resume | — | 256 KiB |
 | Sandbox TTL | 1 h | 24 h |
 | Inline result size | — | 1 MiB |
 | Event size / count per run | — | 64 KiB / 50,000 |
@@ -812,8 +872,9 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M3 — Sandboxes and Siege** | sandbox service, `shell` and `browser` classes, run-owned sandboxes, `calls` delegation | Siege `attack` creates a `browser` sandbox, runs a Playwright reproduction against a staging URL, and returns schema-valid findings |
 | **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
+| **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
 
-**v1 is done** when M1–M5 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
+**v1 is done** when M1–M6 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
 
 ## 22. Risks and verification items
 
@@ -832,7 +893,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | Version | Scope |
 |---|---|
 | v1.1 | OpenBao JWT auth and other external federation on run tokens; RFC 8693 token-exchange endpoint for third parties; Codex and Claude Code adapters in the TypeScript SDK |
-| v2 — product tier | Sessions API and lifecycle (idle TTL, max lifetime, busy-aware suspension); per-customer scoping; interactive streaming to product frontends (AG-UI); product event bridge from product NATS via leafnodes; delegated OAuth with a consent flow; Slack human-task interface; web console |
+| v2 — product tier | Per-customer scoping; interactive streaming to product frontends (AG-UI); product event bridge from product NATS via leafnodes; delegated OAuth with a consent flow; Slack human-task interface; web console; session snapshots of process memory (resume without replay) |
 | v2 — runtime | Substrate backend (gVisor and microVM classes, snapshots, egress gateway with credential injection, egress allowlists); Colony sandbox engine on the Sandbox API |
 | v2 — quality | Online evaluation of live runs, statistically tested A/B experiments, prompt and tool-description recommendations from archived traces |
 | Open source | License, public repository, generic defaults for every pluggable interface (issuer, secrets, model gateway, git provider, object store, runtime backend) |
