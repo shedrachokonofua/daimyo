@@ -93,6 +93,7 @@ pub async fn create_run(
         idempotency_key: key,
         trigger: daimyo_types::run::TriggerInfo::new(TriggerKind::Api, principal.sub()),
         deadline,
+        request_id: Some(crate::request_id(&headers)),
     };
     match state.admission().create_run(&principal, &request).await {
         Ok(run) => (StatusCode::OK, Json(run_doc(&run))).into_response(),
@@ -182,11 +183,17 @@ pub async fn cancel_run(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(run): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(run) = cancel_target(&run) else {
         return crate::problem_response(not_found("run", run));
     };
-    match state.admission().cancel(&principal, &run).await {
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .cancel(&principal, &run, Some(request_id.as_str()))
+        .await
+    {
         Ok(view) => Json(run_doc(&view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }

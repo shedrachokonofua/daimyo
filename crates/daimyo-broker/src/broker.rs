@@ -87,10 +87,18 @@ impl Broker {
         }
     }
 
+    /// The model gateway the completion path reads spend from.
+    pub fn models(&self) -> &Arc<dyn ModelKeys> {
+        &self.models
+    }
+
     /// The Git host a `git` grant points at: the org's `spec.git.baseUrl`, else
     /// the configured default (Q2).
-    fn git_upstream(&self, org: &OrgName) -> Result<Url> {
-        Ok(org_git_base_url(org).unwrap_or_else(|| self.cfg.git_upstream.clone()))
+    async fn git_upstream(&self, conn: &mut PgConnection, org: &OrgName) -> Result<Url> {
+        if let Some(base) = org_git_base_url(conn, org).await? {
+            return Ok(base);
+        }
+        Ok(self.cfg.git_upstream.clone())
     }
 
     /// Mints one key per `model` grant, always adds the Daimyo API grant, and
@@ -146,7 +154,7 @@ impl Broker {
                     .await?;
                     issued.push(IssuedGrant::Git {
                         name: spec.name.clone(),
-                        upstream: self.git_upstream(&run.org)?,
+                        upstream: self.git_upstream(conn, &run.org).await?,
                         repo: git_grant.repo.clone(),
                         access: git_grant.access,
                         token,
@@ -246,9 +254,19 @@ fn run_metadata(run: &RunContext) -> BTreeMap<String, String> {
 ///
 /// Falls back to `None` when the org row or the field is missing; callers use
 /// the configured default then (Q2).
-fn org_git_base_url(org: &OrgName) -> Option<Url> {
-    let _ = org;
-    None
+async fn org_git_base_url(conn: &mut PgConnection, org: &OrgName) -> Result<Option<Url>> {
+    let Some(row) = daimyo_store::orgs::get(conn, org.as_str()).await? else {
+        return Ok(None);
+    };
+    let base = row
+        .spec
+        .get("git")
+        .and_then(|git| git.get("baseUrl"))
+        .and_then(serde_json::Value::as_str)
+        .map(Url::parse)
+        .transpose()
+        .map_err(|err| BrokerError::Model(format!("org git baseUrl does not parse: {err}")))?;
+    Ok(base)
 }
 
 /// OpenBao path of the org's GitLab bot token (Q1).

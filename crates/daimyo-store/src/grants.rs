@@ -90,6 +90,37 @@ pub async fn list_unrevoked_for_run(conn: &mut PgConnection, run: &RunId) -> Res
         .collect())
 }
 
+/// Lists every grant of a run, revoked or not, oldest first.
+///
+/// The provisional-ledger reconciliation reads the model key ids from here:
+/// by the time it runs the keys are revoked and deleted, but their ids still
+/// name the spend the gateway recorded (§8.4).
+pub async fn list_for_run(conn: &mut PgConnection, run: &RunId) -> Result<Vec<GrantRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, run_id, name, kind, external_ref, expires_at, revoked_at
+        FROM grants_issued
+        WHERE run_id = $1
+        ORDER BY id
+        "#,
+        run.as_str()
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| GrantRow {
+            id: row.id,
+            run_id: row.run_id,
+            name: row.name,
+            kind: row.kind,
+            external_ref: row.external_ref,
+            expires_at: row.expires_at,
+            revoked_at: row.revoked_at,
+        })
+        .collect())
+}
+
 /// A grant the sweep must still revoke (§9.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepCandidate {

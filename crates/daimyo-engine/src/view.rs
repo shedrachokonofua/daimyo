@@ -33,6 +33,8 @@ pub struct CreateRun {
     pub trigger: TriggerInfo,
     /// Requested deadline, bounded by the operation's and by the 8 h maximum (§17).
     pub deadline: Option<Duration>,
+    /// Request id for audit correlation, when the run came from a request.
+    pub request_id: Option<String>,
 }
 
 /// One run as the API returns it (§14.1).

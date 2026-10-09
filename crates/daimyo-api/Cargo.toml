@@ -35,6 +35,11 @@ sqlx.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
+daimyo-archive.workspace = true
+bytes.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+tracing-opentelemetry.workspace = true
 
 [dev-dependencies]
 daimyo-broker.workspace = true

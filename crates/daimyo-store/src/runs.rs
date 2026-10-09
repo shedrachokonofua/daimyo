@@ -467,6 +467,24 @@ pub async fn set_backend_handle(
     Ok(())
 }
 
+/// Clears the backend handle of a finished run.
+///
+/// A terminal run with no handle is settled: the sweeper's unfinished list
+/// only names runs that still carry one, so clearing stops the retries (§8.4).
+pub async fn clear_backend_handle(conn: &mut PgConnection, run: &RunId) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE runs
+        SET backend_handle = NULL, updated_at = now()
+        WHERE id = $1
+        "#,
+        run.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Counts the non-terminal runs of an org (§8.2 quota check).
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
@@ -477,6 +495,50 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
         WHERE org_id = $1 AND state = ANY($2::text[])
         "#,
         org.as_str(),
+        &states
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// Counts the non-terminal runs of an org's project (§8.2 quota check, Q4).
+pub async fn count_active_by_project(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+) -> Result<i64> {
+    let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!"
+        FROM runs
+        WHERE org_id = $1 AND project = $2 AND state = ANY($3::text[])
+        "#,
+        org.as_str(),
+        project.as_str(),
+        &states
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// Counts the non-terminal runs of an agent (§8.2 quota check, Q4).
+pub async fn count_active_by_agent(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    agent: &AgentName,
+) -> Result<i64> {
+    let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!"
+        FROM runs
+        WHERE org_id = $1 AND agent = $2 AND state = ANY($3::text[])
+        "#,
+        org.as_str(),
+        agent.as_str(),
         &states
     )
     .fetch_one(conn)

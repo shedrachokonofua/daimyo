@@ -62,6 +62,38 @@ unless {
   resource.run == principal.name
 };
 
+// Users and services that may read a run may attach artifacts to it (the
+// owner rule of §7.4): the engine authorizes user writes through the same
+// `run::read`-shaped check the reads use, so the artifact actions need
+// default permits mirroring the run ones.
+@id("baseline-default-artifact-write")
+permit (
+  principal is User,
+  action == Action::"artifact::write",
+  resource is Artifact
+);
+
+@id("baseline-default-artifact-write-service")
+permit (
+  principal is Service,
+  action == Action::"artifact::write",
+  resource is Artifact
+);
+
+@id("baseline-default-artifact-read")
+permit (
+  principal is User,
+  action == Action::"artifact::read",
+  resource is Artifact
+);
+
+@id("baseline-default-artifact-read-service")
+permit (
+  principal is Service,
+  action == Action::"artifact::read",
+  resource is Artifact
+);
+
 // Rule 3: humantask::resolve requires the principal to match an assignee,
 // either by user id or by one of the user's groups.
 @id("baseline-humantask-assignee")

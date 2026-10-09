@@ -30,6 +30,10 @@ pub struct EngineDeps {
     pub backend: Arc<dyn Backend>,
     /// Mints and revokes the run's grants.
     pub broker: Arc<Broker>,
+    /// Writes finished runs to the org bucket (§15.1).
+    pub archive: Option<Arc<daimyo_archive::RunArchive>>,
+    /// Prometheus instruments (§15.4).
+    pub metrics: crate::metrics::Metrics,
     /// HTTP client for the A2A streams.
     pub a2a_http: reqwest::Client,
     /// Cedar policies per org.

@@ -153,7 +153,8 @@ impl Supervisor {
         self.transition(RunInput::Launched, RunPatch::default())
             .await?;
 
-        let client = A2aClient::new(self.deps.a2a_http.clone(), url);
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url)
+            .with_traceparent(crate::TraceContext::from_env().traceparent().to_owned());
         match client.message_stream(&self.message()).await {
             Ok(stream) => self.consume_stream(client, stream, shutdown).await,
             Err(err) => self.fail_start(&err).await,
@@ -173,7 +174,8 @@ impl Supervisor {
             Ok(None) => return self.lost().await,
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
-        let client = A2aClient::new(self.deps.a2a_http.clone(), url);
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url)
+            .with_traceparent(crate::TraceContext::from_env().traceparent().to_owned());
         // The adopter verifies the resubscribe names the recorded task before
         // the tail is consumed: a stream whose opening names a different task
         // belongs to a replaced backend instance, never to this run (§8.5).
@@ -518,24 +520,13 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Revokes the grants and finishes the backend instance (§9.3).
+    /// Settles a terminal run: spend, ledger, revocation, finish, archive (§8.4).
+    ///
+    /// Every step is idempotent and the broker sweeper retries what did not
+    /// complete, so this never fails supervision: it logs and returns.
     async fn finish_terminal(&self) {
         let Ok(run) = self.run_id() else { return };
-        if let Some(handle) = self.row.backend_handle.clone().map(Handle)
-            && let Err(err) = self.deps.backend.finish(&handle).await
-        {
-            warn!(%run, error = %err, "backend finish failed");
-        }
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            warn!(%run, "grant revocation could not start");
-            return;
-        };
-        if let Err(err) = self.deps.broker.revoke(&mut tx, &run).await {
-            warn!(%run, error = %err, "grant revocation failed");
-        }
-        if let Err(err) = tx.commit().await {
-            warn!(%run, error = %err, "grant revocation did not commit");
-        }
+        crate::completion::settle_terminal(&self.deps, &run).await;
     }
 
     /// Mints the run's grants (§9.1).
@@ -793,9 +784,14 @@ fn agent_env(context: &RunContext) -> BTreeMap<String, String> {
     );
     vars.insert(env::WORKSPACE.to_owned(), "/workspace".to_owned());
     vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
+    // The run's root-span context (§15.4): read from `TRACEPARENT` at
+    // admission, generated when absent.
+    vars.insert(
+        env::TRACEPARENT.to_owned(),
+        crate::TraceContext::from_env().traceparent().to_owned(),
+    );
     vars
 }
-
 fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
 }

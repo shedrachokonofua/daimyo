@@ -1,0 +1,124 @@
+//! Run artifact routes: store and fetch (`PUT`/`GET`) (§14.1, §13.4).
+//!
+//! `PUT /v1/runs/{id}/artifacts/{name}` streams the request body into the
+//! org bucket through the engine (which authorizes, emits the
+//! `daimyo.run.artifact.v1` event and audits the write);
+//! `GET /v1/runs/{id}/artifacts/{name}` streams it back.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use daimyo_types::ids::RunId;
+use futures::{StreamExt, TryStreamExt};
+use serde::Serialize;
+
+/// Path parameters of the artifact routes.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+pub struct ArtifactPath {
+    /// The run the artifact belongs to.
+    #[param(value_type = String)]
+    pub id: RunId,
+    /// Artifact name (`^[A-Za-z0-9._-]{1,128}$`).
+    pub name: String,
+}
+
+/// What a `PUT` returns: where the artifact landed and its size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDoc {
+    /// Object key in the org bucket.
+    pub key: String,
+    /// Bytes stored.
+    pub size: u64,
+}
+
+/// `PUT /v1/runs/{id}/artifacts/{name}`.
+///
+/// The run itself (through the sidecar) or users with `run::read`/owner rule
+/// per §7.4 may write; the engine emits the `daimyo.run.artifact.v1` event
+/// and audits the write.
+#[utoipa::path(
+    put,
+    path = "/v1/runs/{id}/artifacts/{name}",
+    tag = "runs",
+    params(("id" = String, Path, description = "Run id"), ("name" = String, Path, description = "Artifact name")),
+    responses(
+        (status = 200, description = "The stored artifact.", body = ArtifactDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such run.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_artifact(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<ArtifactPath>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let stream = body.into_data_stream().map(|result| {
+        result.map_err(|err| std::io::Error::other(format!("request body failed: {err}")))
+    });
+    let request_id = crate::request_id(&headers);
+    match daimyo_engine::write_artifact(
+        &state.engine,
+        &principal,
+        &path.id,
+        &path.name,
+        stream,
+        Some(&request_id),
+    )
+    .await
+    {
+        Ok(written) => (
+            StatusCode::OK,
+            Json(ArtifactDoc {
+                key: written.key,
+                size: written.size,
+            }),
+        )
+            .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/runs/{id}/artifacts/{name}`.
+///
+/// Requires `artifact::read` on the artifact (or the run's own token).
+#[utoipa::path(
+    get,
+    path = "/v1/runs/{id}/artifacts/{name}",
+    tag = "runs",
+    params(("id" = String, Path, description = "Run id"), ("name" = String, Path, description = "Artifact name")),
+    responses(
+        (status = 200, description = "The artifact bytes.", body = Vec<u8>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such run or artifact.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_artifact(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<ArtifactPath>,
+) -> Response {
+    match daimyo_engine::read_artifact(&state.engine, &principal, &path.id, &path.name).await {
+        Ok(stream) => {
+            let stream =
+                stream.map_err(|err| std::io::Error::other(format!("artifact read failed: {err}")));
+            let body = Body::from_stream(stream);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(body)
+                .expect("static response builds")
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}

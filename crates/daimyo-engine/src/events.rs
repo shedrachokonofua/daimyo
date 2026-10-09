@@ -1,7 +1,7 @@
 //! The CloudEvents a run emits (§12.1).
 
 use daimyo_types::events::{
-    CloudEvent, RUN_EVENT_V1, RUN_STATE_V1, RunSubjectKind, run_subject, source,
+    CloudEvent, RUN_ARTIFACT_V1, RUN_EVENT_V1, RUN_STATE_V1, RunSubjectKind, run_subject, source,
 };
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RunId};
 use daimyo_types::run::{FailureReason, RunState};
@@ -49,6 +49,17 @@ impl RunEvents {
             RUN_EVENT_V1,
             0,
             data.clone(),
+        )
+    }
+
+    /// A `daimyo.run.artifact.v1` event naming a stored artifact (§12.1).
+    pub fn artifact(&self, name: &str, size: u64) -> CloudEvent {
+        CloudEvent::new(
+            source(&self.org, &self.project),
+            self.subject(),
+            RUN_ARTIFACT_V1,
+            0,
+            json!({"name": name, "size": size}),
         )
     }
 

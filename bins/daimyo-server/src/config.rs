@@ -25,6 +25,15 @@ pub struct Config {
     pub git: GitSection,
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Socket address of the cluster-internal metrics listener (`GET /metrics`, Q7).
+    #[serde(default = "default_metrics_listen")]
+    pub metrics_listen: String,
+    /// S3-compatible object storage holding archives, artifacts and audit exports (Q5).
+    #[serde(default)]
+    pub storage: StorageSection,
+    /// OpenTelemetry OTLP export (§15.4).
+    #[serde(default)]
+    pub otel: OtelSection,
     /// The Daimyo API URL the sidecar's API grant points at (§9.1).
     pub api_upstream: Url,
     /// Where run pods come from.
@@ -33,7 +42,6 @@ pub struct Config {
     #[serde(default)]
     pub roles: RolesSection,
 }
-
 /// PostgreSQL connection URLs.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -148,6 +156,78 @@ pub struct GitSection {
     pub default_base_url: Url,
 }
 
+/// S3-compatible object storage holding archives, artifacts and audit exports (Q5).
+///
+/// The bucket itself comes from `Org.spec.storage.bucket`; this section only
+/// carries what is the same for every org. All fields default to the dev
+/// stack (`DAIMYO_TEST_S3_URL` / `minioadmin`), so the section may be omitted.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StorageSection {
+    /// S3 API endpoint, e.g. `http://localhost:9000`.
+    #[serde(default = "default_storage_endpoint")]
+    pub endpoint: String,
+    /// Access key id.
+    #[serde(default = "default_storage_access_key")]
+    pub access_key_id: String,
+    /// Secret access key.
+    #[serde(default = "default_storage_secret_key")]
+    pub secret_access_key: String,
+    /// Signing region.
+    #[serde(default = "default_storage_region")]
+    pub region: String,
+}
+
+impl Default for StorageSection {
+    /// The dev-stack storage: `DAIMYO_TEST_S3_URL` / `minioadmin` / `us-east-1`.
+    fn default() -> Self {
+        Self {
+            endpoint: default_storage_endpoint(),
+            access_key_id: default_storage_access_key(),
+            secret_access_key: default_storage_secret_key(),
+            region: default_storage_region(),
+        }
+    }
+}
+
+/// OpenTelemetry OTLP export (§15.4).
+///
+/// When `endpoint` is set, the server installs an OTLP/HTTP exporter and a
+/// root span per run; when absent, tracing stays local-only. The section may
+/// be omitted entirely.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OtelSection {
+    /// OTLP/HTTP endpoint, e.g. `http://otel-collector:4318/v1/traces`.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+/// The default S3 endpoint: `DAIMYO_TEST_S3_URL`, else the dev stack.
+fn default_storage_endpoint() -> String {
+    std::env::var("DAIMYO_TEST_S3_URL").unwrap_or_else(|_| "http://localhost:9000".to_owned())
+}
+
+/// The default S3 access key: `AWS_ACCESS_KEY_ID`, else the dev stack's.
+fn default_storage_access_key() -> String {
+    std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_else(|_| "minioadmin".to_owned())
+}
+
+/// The default S3 secret key: `AWS_SECRET_ACCESS_KEY`, else the dev stack's.
+fn default_storage_secret_key() -> String {
+    std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".to_owned())
+}
+
+/// The default S3 region: `AWS_DEFAULT_REGION`, else `us-east-1`.
+fn default_storage_region() -> String {
+    std::env::var("AWS_DEFAULT_REGION").unwrap_or_else(|_| "us-east-1".to_owned())
+}
+
+/// The default metrics listener: cluster-internal port 9090 (Q7).
+fn default_metrics_listen() -> String {
+    "0.0.0.0:9090".to_owned()
+}
+
 /// The default OpenBao KV mount.
 fn default_secret_mount() -> String {
     "secret".to_owned()
@@ -164,6 +244,9 @@ pub struct LauncherSection {
     pub runtime_class: String,
     /// Image of the `daimyo-sidecar` native sidecar.
     pub sidecar_image: String,
+    /// `imagePullSecrets` set on every run pod (private registries).
+    #[serde(default)]
+    pub image_pull_secrets: Vec<String>,
 }
 
 /// Which launcher the config selects.

@@ -49,6 +49,12 @@ pub trait ModelKeys: Send + Sync {
     ///
     /// Deleting a key that is already gone succeeds.
     async fn delete(&self, key_id: &str) -> Result<()>;
+
+    /// Reads the final spend of `key_id` in USD (`GET /key/info?key=`).
+    ///
+    /// `None` means the gateway reports no spend yet; the caller records a
+    /// provisional ledger row that the sweeper reconciles (§8.4).
+    async fn spend(&self, key_id: &str) -> Result<Option<f64>>;
 }
 
 /// Body of `POST /key/generate` (§9.1).
@@ -168,5 +174,55 @@ impl ModelKeys for LiteLlm {
         } else {
             Err(BrokerError::Model(format!("key/delete returned {status}")))
         }
+    }
+
+    async fn spend(&self, key_id: &str) -> Result<Option<f64>> {
+        let mut url = self.endpoint("key/info")?;
+        url.query_pairs_mut().append_pair("key", key_id);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(self.admin_key.expose())
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        // A deleted or unknown key reports no spend; the caller records a
+        // provisional row the sweeper reconciles (§8.4).
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("key/info returned {status}")));
+        }
+        let info: KeyInfoResponse = response
+            .json()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        Ok(info.spend_usd())
+    }
+}
+
+/// The fields of a `GET /key/info` response the broker reads spend from.
+#[derive(Deserialize)]
+struct KeyInfoResponse {
+    #[serde(default)]
+    info: Option<KeyInfo>,
+}
+
+/// One key's reported usage, in the shapes LiteLLM returns.
+#[derive(Deserialize)]
+struct KeyInfo {
+    #[serde(default)]
+    spend: Option<f64>,
+    #[serde(default)]
+    total_spend: Option<f64>,
+}
+
+impl KeyInfoResponse {
+    /// The reported spend in USD, or `None` when the gateway knows none yet.
+    fn spend_usd(&self) -> Option<f64> {
+        let info = self.info.as_ref()?;
+        info.spend.or(info.total_spend)
     }
 }

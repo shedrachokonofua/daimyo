@@ -12,7 +12,7 @@
 
 mod auth;
 mod dto;
-mod routes;
+pub mod routes;
 mod state;
 
 pub use auth::PRINCIPAL;
@@ -36,23 +36,51 @@ use daimyo_types::problem::Problem;
 /// The header carrying the request id.
 const REQUEST_ID: &str = "x-request-id";
 
+/// The request id of `headers`: the caller's value, or a fresh ULID.
+///
+/// The middleware echoes the same value back, so the id the handler records
+/// in audit rows matches the id the caller sees on the response.
+pub fn request_id(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get(REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| ulid::Ulid::generate().to_string())
+}
+
 /// Assigns a request id, logs the request as JSON and echoes the id back.
 ///
 /// The log line carries the request id, method, path, status and latency, and
 /// the org and run when the route resolved them; never a token or a header
 /// value (§15.4).
 pub async fn request_context(request: Request, next: Next) -> Response {
-    let request_id = request
-        .headers()
-        .get(REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .unwrap_or_else(|| ulid::Ulid::generate().to_string());
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    let request_id = request_id(request.headers());
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    // The server span per request (§15.4): follows the inbound `traceparent`
+    // when the caller sent one, so agent calls chain onto the run's root span.
+    let span = tracing::info_span!(
+        "http.request",
+        request_id = %request_id,
+        method = %method,
+        path = %path,
+    );
+    if let Some(context) = request
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_traceparent)
+    {
+        let _ = span.set_parent(context);
+    }
     let started = Instant::now();
-
-    let mut response = next.run(request).await;
+    use tracing::Instrument;
+    let mut response = async move { next.run(request).await }
+        .instrument(span)
+        .await;
 
     let status = response.status().as_u16();
     let elapsed = started.elapsed();
@@ -76,6 +104,24 @@ pub async fn request_context(request: Request, next: Next) -> Response {
     response
 }
 
+/// The OpenTelemetry parent context of an inbound W3C `traceparent`.
+fn parse_traceparent(value: &str) -> Option<opentelemetry::Context> {
+    use opentelemetry::propagation::Extractor;
+    struct Headers<'a> {
+        value: &'a str,
+    }
+    impl Extractor for Headers<'_> {
+        fn get(&self, key: &str) -> Option<&str> {
+            (key == "traceparent").then_some(self.value)
+        }
+        fn keys(&self) -> Vec<&str> {
+            vec!["traceparent"]
+        }
+    }
+    let propagator = opentelemetry_sdk::propagation::TraceContextPropagator::new();
+    use opentelemetry::propagation::TextMapPropagator;
+    Some(propagator.extract(&Headers { value }))
+}
 /// Renders a [`Problem`] as `application/problem+json` (§16).
 ///
 /// The engine returns `Problem` directly, so this is the single place the

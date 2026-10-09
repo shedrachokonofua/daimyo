@@ -132,6 +132,31 @@ impl TestIssuer {
             URL_SAFE_NO_PAD.encode(signature.to_bytes())
         )
     }
+
+    /// Mints a GitLab-style CI token carrying `project_path` and `namespace_path`.
+    fn ci_token(&self, project_path: &str, namespace_path: &str) -> String {
+        let header = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": "test"})).unwrap(),
+        );
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": self.base.as_str(),
+                "aud": "daimyo",
+                "sub": format!("project_path:{project_path}"),
+                "project_path": project_path,
+                "namespace_path": namespace_path,
+                "exp": chrono::Utc::now().timestamp() + 600,
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&self.key, signing_input.as_bytes());
+        format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        )
+    }
 }
 
 /// The state the test issuer's handlers share.
@@ -229,6 +254,10 @@ impl Fixture {
             store: store.share(),
             backend: Arc::new(FakeBackend::new()),
             broker,
+            archive: Some(Arc::new(daimyo_archive::RunArchive::new(
+                daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+            ))),
+            metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz),
             cfg: EngineConfig::default(),
@@ -256,6 +285,16 @@ impl Fixture {
     /// A user token for `user`.
     fn token(&self, user: &str) -> String {
         self.issuer.token(user, &[])
+    }
+
+    /// A GitLab-style CI token for `project_path` in `namespace_path`.
+    fn ci_token(&self, project_path: &str, namespace_path: &str) -> String {
+        self.issuer.ci_token(project_path, namespace_path)
+    }
+
+    /// The fixture issuer's URL, for org specs that trust it.
+    fn issuer_url(&self) -> Url {
+        self.issuer.url().clone()
     }
 
     /// A run token for `org` naming `run`.
@@ -664,6 +703,249 @@ async fn the_openid_configuration_is_served_without_a_token() {
         body.get("issuer").and_then(Value::as_str),
         Some(format!("{BASE_URL}/orgs/{ORG}").as_str())
     );
+}
+
+/// Builds a raw-bytes request (artifacts are not JSON).
+fn raw_request(method: &str, path: &str, token: &str, body: Vec<u8>) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// Reads a response body as bytes.
+async fn raw_body(response: axum::response::Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .expect("the body is collected")
+        .to_bytes()
+        .to_vec()
+}
+
+/// The seeded running run's id.
+async fn seeded_run(fixture: &Fixture) -> RunId {
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    let rows = daimyo_store::runs::list(
+        &mut tx,
+        &daimyo_store::runs::RunFilter {
+            org: Some(&org),
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the seeded run is listed");
+    rows.first()
+        .expect("the fixture seeded a run")
+        .run_id()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn artifacts_round_trip_through_the_api() {
+    let fixture = Fixture::new().await;
+    let run = seeded_run(&fixture).await;
+    let token = fixture.token("alice");
+    let path = format!("/v1/runs/{run}/artifacts/report.json");
+
+    let put = fixture
+        .call(raw_request("PUT", &path, &token, b"{\"ok\":true}".to_vec()))
+        .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let stored = json_body(put).await;
+    assert_eq!(stored.get("size").and_then(Value::as_u64), Some(11));
+
+    let get = fixture
+        .call(request("GET", &path, Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(raw_body(get).await, b"{\"ok\":true}");
+
+    // The write emitted a `daimyo.run.artifact.v1` event on the run.
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    let events = daimyo_store::run_events::list_after(&mut tx, &run, None, 100)
+        .await
+        .expect("events");
+    let _ = tx.commit().await;
+    assert!(
+        events
+            .iter()
+            .any(|row| row.event.r#type == "daimyo.run.artifact.v1"),
+        "the artifact write emits daimyo.run.artifact.v1"
+    );
+}
+
+#[tokio::test]
+async fn a_run_token_writes_only_its_own_artifacts() {
+    let fixture = Fixture::new().await;
+    let run = seeded_run(&fixture).await;
+    let own = fixture.run_token(ORG, &run).await;
+    let other = fixture.run_token(ORG, &RunId::generate()).await;
+
+    let path = format!("/v1/runs/{run}/artifacts/own.txt");
+    let put = fixture
+        .call(raw_request("PUT", &path, &own, b"mine".to_vec()))
+        .await;
+    assert_eq!(put.status(), StatusCode::OK);
+
+    let denied = fixture
+        .call(raw_request("PUT", &path, &other, b"yours".to_vec()))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn metrics_expose_every_section_15_4_name() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    // Admit a run so the counters have something to count.
+    let mut created = request(
+        "POST",
+        &runs_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    created
+        .headers_mut()
+        .insert("idempotency-key", "k-metrics".parse().unwrap());
+    assert_eq!(fixture.call(created).await.status(), StatusCode::OK);
+
+    let response = fixture.call(request("GET", "/metrics", None, None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(raw_body(response).await).expect("metrics are text");
+    for name in [
+        "daimyo_runs_total",
+        "daimyo_run_duration_seconds",
+        "daimyo_admission_rejections_total",
+        "daimyo_active_runs",
+        "daimyo_active_sandboxes",
+        "daimyo_spend_usd_total",
+        "daimyo_lease_adoptions_total",
+        "daimyo_outbox_lag_seconds",
+        "daimyo_trigger_consumer_pending",
+        "daimyo_workflow_steps_total",
+        "daimyo_humantasks_open",
+    ] {
+        assert!(body.contains(name), "metrics expose {name}");
+    }
+}
+
+#[tokio::test]
+async fn run_creation_and_denial_append_audit_rows() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+
+    let mut created = request(
+        "POST",
+        &runs_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    created
+        .headers_mut()
+        .insert("idempotency-key", "k-audit".parse().unwrap());
+    assert_eq!(fixture.call(created).await.status(), StatusCode::OK);
+
+    // Force a denial by shrinking the org quota to zero.
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.expect("org tx");
+    let row = daimyo_store::orgs::get(&mut tx, ORG)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    spec["quotas"] = json!({"concurrentRuns": 0});
+    daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
+        .await
+        .expect("quota zeroed");
+    tx.commit().await.expect("commit");
+
+    let mut denied = request(
+        "POST",
+        &runs_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    denied
+        .headers_mut()
+        .insert("idempotency-key", "k-audit-deny".parse().unwrap());
+    let response = fixture.call(denied).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, decision FROM audit ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("audit rows");
+    let _ = conn.commit().await;
+    assert_eq!(
+        rows,
+        vec![
+            ("agent::invoke".to_owned(), "allow".to_owned()),
+            ("agent::invoke".to_owned(), "deny".to_owned()),
+        ],
+        "create and deny both append audit rows"
+    );
+}
+
+#[tokio::test]
+async fn a_ci_token_from_another_namespace_is_rejected_for_seven30() {
+    let fixture = Fixture::new().await;
+    // seven30's GitLab issuer only accepts its own namespace.
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.expect("org tx");
+    let row = daimyo_store::orgs::get(&mut tx, ORG)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    let issuers = spec
+        .get_mut("issuers")
+        .and_then(Value::as_array_mut)
+        .expect("issuers");
+    issuers.push(json!({
+        "issuer": fixture.issuer_url().as_str(),
+        "audiences": ["daimyo"],
+        "principal": { "claim": "project_path", "prefix": "ci:" },
+        "requiredClaims": { "namespace_path": "seven30*" },
+    }));
+    daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
+        .await
+        .expect("issuer added");
+    tx.commit().await.expect("commit");
+
+    let own = fixture.ci_token("seven30/marrow", "seven30");
+    let own_response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/agents"),
+            Some(&own),
+            None,
+        ))
+        .await;
+    assert_eq!(own_response.status(), StatusCode::OK);
+
+    let other = fixture.ci_token("attaining/siege", "attaining/siege");
+    let other_response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/agents"),
+            Some(&other),
+            None,
+        ))
+        .await;
+    assert_eq!(other_response.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Keeps the run context type referenced for readers of the fixture.

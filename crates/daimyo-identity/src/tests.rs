@@ -66,6 +66,7 @@ fn user_issuer(server: &MockServer) -> IssuerConfig {
         audiences: vec!["daimyo".to_owned()],
         principal_claim: "preferred_username".to_owned(),
         principal_prefix: "user:".to_owned(),
+        required_claims: Vec::new(),
         groups_claim: Some("groups".to_owned()),
     }
 }
@@ -77,6 +78,7 @@ fn service_issuer(server: &MockServer) -> IssuerConfig {
         audiences: vec!["daimyo".to_owned()],
         principal_claim: "project_path".to_owned(),
         principal_prefix: "ci:".to_owned(),
+        required_claims: Vec::new(),
         groups_claim: None,
     }
 }
@@ -193,6 +195,7 @@ async fn issuer_without_a_trailing_slash_still_matches() {
         audiences: vec!["daimyo".to_owned()],
         principal_claim: "preferred_username".to_owned(),
         principal_prefix: "user:".to_owned(),
+        required_claims: Vec::new(),
         groups_claim: None,
     };
     let token = compact(
@@ -218,6 +221,107 @@ async fn issuer_without_a_trailing_slash_still_matches() {
             groups: vec![],
         }
     );
+}
+
+/// A shared issuer scoped per org by `requiredClaims`.
+fn ci_issuer(server: &MockServer, required: Vec<(&str, &str)>) -> IssuerConfig {
+    IssuerConfig {
+        issuer: Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+        jwks_uri: Url::parse(&format!("{}/jwks.json", server.uri())).unwrap(),
+        audiences: vec!["daimyo".to_owned()],
+        principal_claim: "project_path".to_owned(),
+        principal_prefix: "ci:".to_owned(),
+        required_claims: required
+            .into_iter()
+            .map(|(claim, pattern)| (claim.to_owned(), pattern.to_owned()))
+            .collect(),
+        groups_claim: None,
+    }
+}
+
+/// A GitLab CI token carrying `project_path` and `namespace_path`.
+fn ci_claims(namespace_path: &str) -> Value {
+    json!({
+        "iss": "https://gitlab.home.shdr.ch",
+        "aud": "daimyo",
+        "exp": Utc::now().timestamp() + 600,
+        "project_path": "seven30/marrow",
+        "namespace_path": namespace_path,
+    })
+}
+
+#[tokio::test]
+async fn required_claims_scope_a_shared_issuer_to_one_namespace() {
+    let minted = mint_key("gitlab-key");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = ci_issuer(&server, vec![("namespace_path", "seven30*")]);
+    let auth = authenticator(Jwks::empty());
+
+    let own = compact(&minted.key, "gitlab-key", &ci_claims("seven30"));
+    let nested = compact(&minted.key, "gitlab-key", &ci_claims("seven30/marrow"));
+    let other = compact(&minted.key, "gitlab-key", &ci_claims("attaining/siege"));
+
+    let principal = auth
+        .authenticate(&org(), std::slice::from_ref(&issuer), &own)
+        .await
+        .expect("seven30 namespace");
+    assert_eq!(
+        principal,
+        Principal::Service {
+            org: org(),
+            id: "ci:seven30/marrow".to_owned(),
+        }
+    );
+    auth.authenticate(&org(), std::slice::from_ref(&issuer), &nested)
+        .await
+        .expect("nested seven30 path");
+    // A CI token from another namespace is rejected for seven30.
+    assert!(matches!(
+        auth.authenticate(&org(), &[issuer], &other).await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+}
+
+#[tokio::test]
+async fn required_claims_reject_a_missing_claim_and_exact_values_match() {
+    let minted = mint_key("gitlab-key");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
+    let auth = authenticator(Jwks::empty());
+
+    let exact = ci_issuer(&server, vec![("namespace_path", "seven30")]);
+    let scoped = compact(&minted.key, "gitlab-key", &ci_claims("seven30"));
+    auth.authenticate(&org(), std::slice::from_ref(&exact), &scoped)
+        .await
+        .expect("exact value matches");
+    let nested = compact(&minted.key, "gitlab-key", &ci_claims("seven30/marrow"));
+    // An exact pattern does not match a longer value.
+    assert!(matches!(
+        auth.authenticate(&org(), &[exact], &nested).await,
+        Err(AuthError::UntrustedIssuer)
+    ));
+
+    let missing = ci_issuer(&server, vec![("team", "platform")]);
+    // A missing claim rejects the token.
+    assert!(matches!(
+        auth.authenticate(&org(), &[missing], &scoped).await,
+        Err(AuthError::UntrustedIssuer)
+    ));
 }
 
 #[tokio::test]

@@ -63,6 +63,7 @@ pub struct A2aClient {
     http: Client,
     base: Url,
     next_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    traceparent: Option<String>,
 }
 
 impl A2aClient {
@@ -72,7 +73,14 @@ impl A2aClient {
             http,
             base,
             next_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            traceparent: None,
         }
+    }
+
+    /// Sends `traceparent` on every A2A request (§15.4).
+    pub fn with_traceparent(mut self, traceparent: impl Into<String>) -> Self {
+        self.traceparent = Some(traceparent.into());
+        self
     }
 
     /// Fetches `/.well-known/agent-card.json`.
@@ -159,9 +167,7 @@ impl A2aClient {
     ) -> Result<T, A2aError> {
         let request = JsonRpcRequest::new(self.request_id(), method, params);
         let response = self
-            .http
-            .post(self.base.clone())
-            .json(&request)
+            .post(&request)
             .send()
             .await?
             .error_for_status()?
@@ -178,12 +184,7 @@ impl A2aClient {
 
     async fn stream<P: Serialize>(&self, method: &str, params: &P) -> Result<A2aStream, A2aError> {
         let request = JsonRpcRequest::new(self.request_id(), method, params);
-        let response = self
-            .http
-            .post(self.base.clone())
-            .json(&request)
-            .send()
-            .await?;
+        let response = self.post(&request).send().await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -203,6 +204,15 @@ impl A2aClient {
         }
         let body = response.bytes_stream();
         Ok(Box::pin(map_stream(Box::pin(sse::decode_responses(body)))))
+    }
+
+    /// A POST to the agent endpoint carrying the run's `traceparent` (§15.4).
+    fn post<P: Serialize>(&self, request: &JsonRpcRequest<P>) -> reqwest::RequestBuilder {
+        let mut builder = self.http.post(self.base.clone()).json(request);
+        if let Some(traceparent) = &self.traceparent {
+            builder = builder.header("traceparent", traceparent.clone());
+        }
+        builder
     }
 
     fn request_id(&self) -> String {

@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
-    HTTPGetAction, KeyToPath, Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements,
-    SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume, VolumeMount,
+    HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe,
+    ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource, SecurityContext, Volume,
+    VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -121,6 +122,16 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     } else {
         spec.sidecar_image.clone()
     };
+    let pull_secrets = if cfg.image_pull_secrets.is_empty() {
+        None
+    } else {
+        Some(
+            cfg.image_pull_secrets
+                .iter()
+                .map(|name| LocalObjectReference { name: name.clone() })
+                .collect(),
+        )
+    };
     Pod {
         metadata: meta.clone(),
         spec: Some(PodSpec {
@@ -130,6 +141,7 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
             active_deadline_seconds: Some(active_deadline(spec)),
             // No service account at all: the sandbox tier forbids standing credentials.
             service_account_name: Some("".to_owned()),
+            image_pull_secrets: pull_secrets,
             security_context: Some(pod_security_context()),
             init_containers: Some(vec![sidecar(cfg, &sidecar_image)]),
             containers: vec![agent(spec, cfg)],

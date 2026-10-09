@@ -1,7 +1,9 @@
 //! The axum router and its route table (§14.1).
 
 pub mod agents;
+pub mod artifacts;
 pub mod meta;
+pub mod metrics;
 pub mod openapi;
 pub mod runs;
 
@@ -34,6 +36,10 @@ pub fn router(state: ApiState) -> Router {
         // and the handler strips it.
         .route("/v1/runs/{id}", get(runs::get_run).post(runs::cancel_run))
         .route("/v1/runs/{id}/events", get(runs::run_events))
+        .route(
+            "/v1/runs/{id}/artifacts/{name}",
+            get(artifacts::get_artifact).put(artifacts::put_artifact),
+        )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::list_agents))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -50,6 +56,6 @@ pub fn router(state: ApiState) -> Router {
         .route("/orgs/{org}/jwks.json", get(meta::jwks))
         .route("/healthz", get(meta::healthz))
         .route("/readyz", get(meta::readyz))
-        .route("/v1/openapi.json", get(openapi::openapi))
+        .route("/metrics", get(metrics::metrics))
         .with_state(shared)
 }

@@ -1,0 +1,125 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT id, org_id, subject, filter, workflow_run_id, step_path,\n               deadline, matched_at, created_at\n        FROM event_waits\n        WHERE workflow_run_id = $1 AND step_path = $2 AND matched_at IS NULL\n        FOR UPDATE\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "filter",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "filter"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "workflow_run_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "workflow_run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "step_path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "step_path"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "matched_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "matched_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "event_waits",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "1622f57362988a6bfcce6dba47554ae6837ca83123a1852a886e651ada1362b7"
+}

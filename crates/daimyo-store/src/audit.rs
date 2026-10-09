@@ -122,6 +122,15 @@ pub async fn append(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditR
     Ok(row)
 }
 
+/// Appends a record inside the caller's transaction, joining it.
+///
+/// The chain serialization still holds: [`append_locked`] takes the org's
+/// transaction-scoped advisory lock, which lives until the caller commits or
+/// rolls back, so a rolled-back caller leaves no row behind.
+pub async fn append_in(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
+    append_locked(conn, rec).await
+}
+
 /// The body of [`append`], running inside an open transaction.
 async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
     // Serialize appends of this org until this transaction commits.

@@ -12,12 +12,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
 use daimyo_store::runs::{self, NewRun, RunPatch};
-use daimyo_store::{idempotency, orgs, revisions};
-use daimyo_types::crd::OrgSpec;
+use daimyo_store::{agents, idempotency, ledger, orgs, projects, revisions};
+use daimyo_types::crd::{OrgSpec, ProjectSpec};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -154,20 +154,9 @@ impl Admission {
         let deadline_at =
             Utc::now() + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
 
-        // 5. Quota: concurrent non-terminal runs against the org's quota.
-        let org_row = orgs::get(&mut tx, req.org.as_str())
-            .await
-            .map_err(unavailable)?;
-        let limit = org_row
-            .as_ref()
-            .map(|row| quota_of(&row.spec))
-            .transpose()?
-            .flatten()
-            .unwrap_or(self.deps.cfg.quota_default_concurrent_runs);
-        let active = runs::count_active_by_org(&mut tx, &req.org)
-            .await
-            .map_err(unavailable)?;
-        if active >= i64::from(limit) {
+        // 5. Quotas: org, then project, then agent; the first exceeded scope
+        // is reported (Q4).
+        if let Some((scope, limit, active)) = quota_exceeded(&mut tx, req, &self.deps.cfg).await? {
             // A rejected row is terminal from birth: it is inserted with its
             // failure reason, and the rejection event rides the same transaction.
             let run = insert_run(
@@ -180,25 +169,78 @@ impl Admission {
             )
             .await?;
             let events = RunEvents::new(&req.org, &req.project, &req.agent, &run);
-            record_rejection(&mut tx, &run, &events).await?;
+            record_rejection(&mut tx, &run, &events, FailureReason::Limits).await?;
+            audit_admission(
+                &mut tx,
+                AdmissionAudit {
+                    principal,
+                    action: "agent::invoke",
+                    resource: format!(
+                        "agents/{}/{}/operations/{}",
+                        req.agent.as_str(),
+                        req.project.as_str(),
+                        req.operation.as_str()
+                    ),
+                    decision: crate::audit::Decision::Deny,
+                    policy_ids: decision.policy_ids,
+                    run: &run,
+                    detail: json!({"limit": limit, "scope": scope}),
+                    request_id: req.request_id.as_deref(),
+                },
+            )
+            .await?;
             tx.commit().await.map_err(unavailable)?;
             return Err(Problem::new(ProblemKind::QuotaExceeded)
-                .with_detail(format!("{active} runs are active, the limit is {limit}"))
+                .with_detail(format!(
+                    "{active} {scope} runs are active, the limit is {limit}"
+                ))
                 .with_extra("limit", json!(limit))
+                .with_extra("scope", json!(scope))
                 .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
         }
 
-        // 6. Budget. M2 fills this in; until then nothing is rejected for it.
-        match budget_check(&compiled, &req.operation) {
-            BudgetCheck::Deferred => {}
-            BudgetCheck::Exceeded {
-                scope,
-                remaining_usd,
-            } => {
-                return Err(Problem::new(ProblemKind::BudgetExceeded)
-                    .with_extra("scope", json!(scope))
-                    .with_extra("remainingUsd", json!(remaining_usd)));
-            }
+        // 6. Budget: the projected spend must fit the project and org monthly
+        // remainder (Q3, §8.2 step 6).
+        if let Some((scope, remaining_usd)) =
+            budget_exceeded(&mut tx, req, &compiled, &req.operation).await?
+        {
+            let run = insert_run(
+                &mut tx,
+                req,
+                principal,
+                &revision,
+                RunState::Rejected,
+                deadline_at,
+            )
+            .await?;
+            let events = RunEvents::new(&req.org, &req.project, &req.agent, &run);
+            record_rejection(&mut tx, &run, &events, FailureReason::Budget).await?;
+            audit_admission(
+                &mut tx,
+                AdmissionAudit {
+                    principal,
+                    action: "agent::invoke",
+                    resource: format!(
+                        "agents/{}/{}/operations/{}",
+                        req.agent.as_str(),
+                        req.project.as_str(),
+                        req.operation.as_str()
+                    ),
+                    decision: crate::audit::Decision::Deny,
+                    policy_ids: decision.policy_ids,
+                    run: &run,
+                    detail: json!({"scope": scope, "remainingUsd": remaining_usd}),
+                    request_id: req.request_id.as_deref(),
+                },
+            )
+            .await?;
+            tx.commit().await.map_err(unavailable)?;
+            return Err(Problem::new(ProblemKind::BudgetExceeded)
+                .with_detail(format!(
+                    "the {scope} budget remainder is {remaining_usd} USD"
+                ))
+                .with_extra("scope", json!(scope))
+                .with_extra("remainingUsd", json!(remaining_usd)));
         }
 
         // Admitted: the row is inserted `pending` and moved to `admitted` in
@@ -228,6 +270,25 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         debug_assert_eq!(transitioned.run.state, RunState::Admitted);
+        audit_admission(
+            &mut tx,
+            AdmissionAudit {
+                principal,
+                action: "agent::invoke",
+                resource: format!(
+                    "agents/{}/{}/operations/{}",
+                    req.agent.as_str(),
+                    req.project.as_str(),
+                    req.operation.as_str()
+                ),
+                decision: crate::audit::Decision::Allow,
+                policy_ids: decision.policy_ids,
+                run: &run,
+                detail: json!({"revision": revision.to_string()}),
+                request_id: req.request_id.as_deref(),
+            },
+        )
+        .await?;
         tx.commit().await.map_err(unavailable)?;
         RunView::from_row(&transitioned.run).map_err(row_unreadable)
     }
@@ -235,8 +296,14 @@ impl Admission {
     /// Cancels a run (§8.5).
     ///
     /// The cancel is recorded on the row; the engine replica holding the lease
-    /// performs the A2A `tasks/cancel` and the `canceling` transition.
-    pub async fn cancel(&self, principal: &Principal, run: &RunId) -> Result<RunView, Problem> {
+    /// performs the A2A `tasks/cancel` and the `canceling` transition. The
+    /// mutation is audited in the same transaction.
+    pub async fn cancel(
+        &self,
+        principal: &Principal,
+        run: &RunId,
+        request_id: Option<&str>,
+    ) -> Result<RunView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, run).await?;
         let view = authorize_run(&self.deps, principal, Action::RunCancel, &row).await?;
@@ -249,6 +316,22 @@ impl Admission {
         runs::request_cancel(&mut tx, run)
             .await
             .map_err(unavailable)?;
+        crate::audit::append_in(
+            &mut tx,
+            &crate::audit::AuditRecord {
+                org: view.org.clone(),
+                principal: principal.sub(),
+                act: principal_act(principal),
+                action: "run::cancel".to_owned(),
+                resource: format!("agents/{}/runs/{run}", view.agent.as_str()),
+                decision: crate::audit::Decision::Allow,
+                policy_ids: Vec::new(),
+                request_id: request_id.map(str::to_owned),
+                detail: json!({"run": run.to_string()}),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
     }
@@ -449,7 +532,7 @@ async fn insert_run(
 }
 
 /// The delegation chain a `Run` principal carries into the new run (§7.3).
-fn principal_act(principal: &Principal) -> Option<Value> {
+pub(crate) fn principal_act(principal: &Principal) -> Option<Value> {
     match principal {
         Principal::Run { act, .. } => act
             .as_ref()
@@ -464,19 +547,72 @@ async fn record_rejection(
     conn: &mut PgConnection,
     run: &RunId,
     events: &RunEvents,
+    reason: FailureReason,
 ) -> Result<(), Problem> {
-    runs::mark_rejected(conn, run, FailureReason::Limits)
+    runs::mark_rejected(conn, run, reason)
         .await
         .map_err(unavailable)?;
     daimyo_store::run_events::append_progress(
         conn,
         run,
-        events.state(RunState::Rejected, Some(FailureReason::Limits)),
+        events.state(RunState::Rejected, Some(reason)),
         &events.state_subject(),
     )
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+/// The first quota scope whose concurrent runs are at their limit, in
+/// org → project → agent order: `(scope, limit, active)` (Q4).
+async fn quota_exceeded(
+    conn: &mut PgConnection,
+    req: &CreateRun,
+    cfg: &crate::config::EngineConfig,
+) -> Result<Option<(String, u32, i64)>, Problem> {
+    let org_row = orgs::get(conn, req.org.as_str())
+        .await
+        .map_err(unavailable)?;
+    let org_limit = org_row
+        .as_ref()
+        .map(|row| quota_of(&row.spec))
+        .transpose()?
+        .flatten()
+        .unwrap_or(cfg.quota_default_concurrent_runs);
+    let active = runs::count_active_by_org(conn, &req.org)
+        .await
+        .map_err(unavailable)?;
+    if active >= i64::from(org_limit) {
+        return Ok(Some(("org".to_owned(), org_limit, active)));
+    }
+
+    if let Some(project_row) = projects::get(conn, req.org.as_str(), req.project.as_str())
+        .await
+        .map_err(unavailable)?
+        && let Some(limit) = project_quota_of(&project_row.spec)?
+    {
+        let active = runs::count_active_by_project(conn, &req.org, &req.project)
+            .await
+            .map_err(unavailable)?;
+        if active >= i64::from(limit) {
+            return Ok(Some(("project".to_owned(), limit, active)));
+        }
+    }
+
+    if let Some(agent_row) = agents::get(conn, req.org.as_str(), req.agent.as_str())
+        .await
+        .map_err(unavailable)?
+        && let Some(limit) = agent_quota_of(&agent_row.spec)?
+    {
+        let active = runs::count_active_by_agent(conn, &req.org, &req.agent)
+            .await
+            .map_err(unavailable)?;
+        if active >= i64::from(limit) {
+            return Ok(Some(("agent".to_owned(), limit, active)));
+        }
+    }
+
+    Ok(None)
 }
 
 /// The org's concurrent-run quota, or `None` when the spec names none.
@@ -485,6 +621,164 @@ fn quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
         Problem::new(ProblemKind::Unavailable).with_detail(format!("org spec did not parse: {err}"))
     })?;
     Ok(spec.quotas.concurrent_runs)
+}
+
+/// The project's concurrent-run quota, or `None` when the spec names none (Q4).
+fn project_quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
+    let spec: ProjectSpec = serde_json::from_value(spec.clone()).map_err(|err| {
+        Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!("project spec did not parse: {err}"))
+    })?;
+    Ok(spec.quotas.and_then(|quotas| quotas.concurrent_runs))
+}
+
+/// The agent's concurrent-run quota, or `None` when the spec names none (Q4).
+///
+/// `Agent.spec.limits.concurrentRuns` is additive: the mirrored agent row
+/// carries the full CRD spec, so an unknown shape is stored-but-unset, never
+/// a rejection.
+fn agent_quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
+    Ok(spec
+        .get("limits")
+        .and_then(|limits| limits.get("concurrentRuns"))
+        .and_then(Value::as_u64)
+        .and_then(|limit| u32::try_from(limit).ok()))
+}
+
+/// The first budget scope whose remainder cannot cover the projected spend:
+/// `(scope, remaining_usd)` (Q3).
+///
+/// The projection is the sum of the run's model-grant `budgetUsd`; a run with
+/// no model budget spends nothing and is always admitted. The project scope
+/// is checked before the org scope, so the tighter remainder reports first.
+async fn budget_exceeded(
+    conn: &mut PgConnection,
+    req: &CreateRun,
+    revision: &CompiledRevision,
+    operation: &OperationName,
+) -> Result<Option<(String, f64)>, Problem> {
+    let _ = operation;
+    let projected = projected_spend(revision);
+    if projected <= 0.0 {
+        return Ok(None);
+    }
+    let month = current_month();
+
+    if let Some(project_row) = projects::get(conn, req.org.as_str(), req.project.as_str())
+        .await
+        .map_err(unavailable)?
+        && let Some(monthly) = project_budget_of(&project_row.spec)?
+    {
+        let spent = ledger::month_total(conn, &req.org, Some(&req.project), month)
+            .await
+            .map_err(unavailable)?;
+        let remaining = monthly - decimal_to_f64(spent);
+        if projected > remaining {
+            return Ok(Some(("project".to_owned(), remaining.max(0.0))));
+        }
+    }
+
+    let org_monthly = orgs::get(conn, req.org.as_str())
+        .await
+        .map_err(unavailable)?
+        .map(|row| org_budget_of(&row.spec))
+        .transpose()?
+        .flatten();
+    if let Some(monthly) = org_monthly {
+        let spent = ledger::month_total(conn, &req.org, None, month)
+            .await
+            .map_err(unavailable)?;
+        let remaining = monthly - decimal_to_f64(spent);
+        if projected > remaining {
+            return Ok(Some(("org".to_owned(), remaining.max(0.0))));
+        }
+    }
+
+    Ok(None)
+}
+
+/// The run's projected spend: the sum of its model-grant `budgetUsd` (Q3).
+fn projected_spend(revision: &CompiledRevision) -> f64 {
+    revision
+        .grants
+        .iter()
+        .filter_map(|grant| grant.model.as_ref())
+        .filter_map(|model| model.budget_usd)
+        .sum()
+}
+
+/// The project's monthly budget in USD, or `None` when it sets none (Q3).
+fn project_budget_of(spec: &Value) -> Result<Option<f64>, Problem> {
+    let spec: ProjectSpec = serde_json::from_value(spec.clone()).map_err(|err| {
+        Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!("project spec did not parse: {err}"))
+    })?;
+    Ok(spec.budget.and_then(|budget| budget.monthly_usd))
+}
+
+/// The org's monthly budget in USD, or `None` when it sets none (Q3).
+fn org_budget_of(spec: &Value) -> Result<Option<f64>, Problem> {
+    let spec: OrgSpec = serde_json::from_value(spec.clone()).map_err(|err| {
+        Problem::new(ProblemKind::Unavailable).with_detail(format!("org spec did not parse: {err}"))
+    })?;
+    Ok(spec.budget.monthly_usd)
+}
+
+/// The first day of the current UTC month, which ledger months are keyed by.
+fn current_month() -> chrono::NaiveDate {
+    let today = Utc::now().date_naive();
+    chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+        .expect("the first of a month exists")
+}
+
+/// A ledger total as `f64`; totals are small and the comparison needs no
+/// decimal precision beyond cents.
+fn decimal_to_f64(total: rust_decimal::Decimal) -> f64 {
+    total.to_string().parse().unwrap_or(0.0)
+}
+
+/// Appends one admission audit record inside the caller's transaction.
+///
+/// The record joins the admission transaction (rather than committing on its
+/// own) so a rolled-back admission leaves no audit row behind, and a denied
+/// request still records who was refused, for what, and under which policies.
+struct AdmissionAudit<'a> {
+    principal: &'a Principal,
+    action: &'a str,
+    resource: String,
+    decision: crate::audit::Decision,
+    policy_ids: Vec<String>,
+    run: &'a RunId,
+    detail: Value,
+    request_id: Option<&'a str>,
+}
+
+async fn audit_admission(
+    conn: &mut PgConnection,
+    audit: AdmissionAudit<'_>,
+) -> Result<(), Problem> {
+    let principal = audit.principal;
+    let mut detail = audit.detail.clone();
+    if let Some(object) = detail.as_object_mut() {
+        object.insert("run".to_owned(), json!(audit.run.to_string()));
+    }
+    crate::audit::append_in(
+        conn,
+        &crate::audit::AuditRecord {
+            org: principal.org().clone(),
+            principal: principal.sub(),
+            act: principal_act(principal),
+            action: audit.action.to_owned(),
+            resource: audit.resource,
+            decision: audit.decision,
+            policy_ids: audit.policy_ids,
+            request_id: audit.request_id.map(str::to_owned),
+            detail,
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
 }
 
 async fn load_revision(
@@ -506,7 +800,10 @@ async fn load_revision(
     })
 }
 
-async fn load_row(conn: &mut PgConnection, run: &RunId) -> Result<runs::RunRow, Problem> {
+pub(crate) async fn load_row(
+    conn: &mut PgConnection,
+    run: &RunId,
+) -> Result<runs::RunRow, Problem> {
     runs::get(conn, run)
         .await
         .map_err(unavailable)?
@@ -534,25 +831,4 @@ fn unavailable(err: impl std::fmt::Display) -> Problem {
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Unavailable)
         .with_detail(format!("stored run could not be read: {err}"))
-}
-
-/// The verdict of the budget check (§8.2 step 6).
-///
-/// M2 implements the ledger comparison. Until then the only constructor is
-/// [`BudgetCheck::Deferred`], so nothing is rejected for budget and the call
-/// site still names the step.
-enum BudgetCheck {
-    /// No budget verdict is available yet.
-    Deferred,
-    /// The projected spend does not fit `scope`'s remainder.
-    #[allow(dead_code)]
-    Exceeded { scope: String, remaining_usd: f64 },
-}
-
-/// Whether `operation`'s projected spend fits the project and org remainder.
-///
-/// M2 reads `ledger` here. The seam is named so the admission order keeps the
-/// step; it deliberately decides nothing.
-fn budget_check(_revision: &CompiledRevision, _operation: &OperationName) -> BudgetCheck {
-    BudgetCheck::Deferred
 }

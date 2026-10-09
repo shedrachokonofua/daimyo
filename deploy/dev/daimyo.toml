@@ -48,11 +48,16 @@ kind = "static"
 [git]
 defaultBaseUrl = "https://gitlab.home.shdr.ch"
 
-# The in-process backend: each run spawns an echo agent on 127.0.0.1.
-[launcher]
-kind = "fake"
-runtimeClass = "kata"
-sidecarImage = "ghcr.io/shdrch/daimyo-sidecar:dev"
+# S3-compatible storage for archives, artifacts and audit exports (Q5). The
+# dev stack's RustFS speaks the S3 API on :9000 with minioadmin credentials.
+[storage]
+endpoint = "http://localhost:9000"
+accessKeyId = "minioadmin"
+secretAccessKey = "minioadmin"
+region = "us-east-1"
+
+# No OTLP endpoint in dev: tracing stays local-only (§15.4).
+[otel]
 
 # Every role, as a single-process deployment.
 [roles]

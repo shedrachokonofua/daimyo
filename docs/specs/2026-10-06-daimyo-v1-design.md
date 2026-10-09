@@ -156,7 +156,10 @@ spec:
     - issuer: https://gitlab.home.shdr.ch
       audiences: [daimyo]
       principal: { claim: project_path, prefix: "ci:" }
-  namespaces: { config: org-seven30, runs: seven30-runs }
+      # Shared issuers are scoped per org: every entry must match, where `*`
+      # and `?` are wildcards. seven30's GitLab issuer only accepts tokens
+      # from its own namespace.
+      requiredClaims: { namespace_path: "seven30*" }
   quotas: { concurrentRuns: 10, concurrentSandboxes: 10 }
   budget: { monthlyUsd: 500 }
   storage: { bucket: daimyo-seven30 }
@@ -238,7 +241,7 @@ Migrations are forward-only (`sqlx migrate`). API request handlers run queries u
 
 ### 7.1 Inbound authentication
 
-Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. Principals:
+Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. When the matched issuer entry sets `requiredClaims`, every entry must match the token's claim value — an exact value, or a glob where `*` matches any run of characters and `?` any single character — so one shared issuer (e.g. GitLab) is scoped per org. Principals:
 
 | Principal type | Source | Example |
 |---|---|---|

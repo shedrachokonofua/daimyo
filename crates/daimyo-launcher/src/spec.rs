@@ -60,6 +60,8 @@ pub struct KataConfig {
     pub sidecar_image: String,
     /// `imagePullPolicy` applied to the sidecar and the agent.
     pub image_pull_policy: String,
+    /// `imagePullSecrets` set on the run pod so private registries resolve.
+    pub image_pull_secrets: Vec<String>,
     /// Port the agent serves `/readyz` and A2A on.
     pub agent_port: u16,
 }
@@ -70,6 +72,7 @@ impl Default for KataConfig {
             runtime_class: "kata".to_owned(),
             sidecar_image: String::new(),
             image_pull_policy: "IfNotPresent".to_owned(),
+            image_pull_secrets: Vec::new(),
             agent_port: daimyo_types::contract::ports::AGENT,
         }
     }

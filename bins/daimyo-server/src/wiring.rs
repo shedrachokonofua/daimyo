@@ -52,6 +52,18 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         secrets(&config)?,
     ));
 
+    init_tracing(&config.otel);
+
+    let storage = daimyo_archive::StorageConfig {
+        endpoint: config.storage.endpoint.clone(),
+        access_key_id: config.storage.access_key_id.clone(),
+        secret_access_key: config.storage.secret_access_key.clone(),
+        region: config.storage.region.clone(),
+    };
+    let archive = Arc::new(daimyo_archive::RunArchive::new(
+        daimyo_archive::ObjectStores::new(&storage),
+    ));
+
     let engine_cfg = EngineConfig {
         sidecar_image: config.launcher.sidecar_image.clone(),
         ..EngineConfig::default()
@@ -60,6 +72,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         store: store.share(),
         backend,
         broker,
+        archive: Some(archive),
+        metrics: daimyo_engine::Metrics::new(),
         a2a_http: reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -99,6 +113,38 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     source: std::io::Error::other(err),
                 })
         });
+
+        // `GET /metrics` on the separate cluster-internal port (Q7).
+        let metrics_state = ApiState::new(
+            deps.clone(),
+            signer.clone(),
+            nats.clone(),
+            config.public_base_url.clone(),
+        )
+        .await
+        .map_err(|err| {
+            Error::Messaging(format!("the metrics state could not be built: {err:?}"))
+        })?;
+        let metrics_listener = tokio::net::TcpListener::bind(&config.metrics_listen)
+            .await
+            .map_err(|source| Error::Listen {
+                addr: config.metrics_listen.clone(),
+                source,
+            })?;
+        tracing::info!(addr = %config.metrics_listen, "metrics listening");
+        let metrics_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            axum::serve(
+                metrics_listener,
+                daimyo_api::routes::metrics::metrics_router(metrics_state),
+            )
+            .with_graceful_shutdown(async move { metrics_shutdown.cancelled().await })
+            .await
+            .map_err(|err| Error::Listen {
+                addr: String::new(),
+                source: std::io::Error::other(err),
+            })
+        });
     }
 
     if roles.engine {
@@ -106,6 +152,34 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let engine_shutdown = shutdown.clone();
         tasks.spawn(async move {
             engine.run(engine_shutdown).await;
+            Ok(())
+        });
+
+        // The broker sweeper (§9.3) under `LockKey::Sweeps`: revokes
+        // expired/terminal grants, finishes backend resources of terminal runs
+        // whose finish did not complete, and reconciles provisional ledger
+        // rows older than 5 minutes — all idempotent and retried every sweep.
+        let sweeper_deps = deps.clone();
+        let sweeper_broker = deps.broker.clone();
+        let sweeper_store = store.share();
+        let sweeper_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            sweep_loop(
+                sweeper_deps,
+                sweeper_broker,
+                sweeper_store,
+                sweeper_shutdown,
+            )
+            .await
+        });
+
+        // Daily audit export at 00:15 UTC for the previous day (§15.2).
+        let export_deps = deps.clone();
+        let export_store = store.share();
+        let export_storage = storage.clone();
+        let export_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            audit_export_loop(export_deps, export_store, export_storage, export_shutdown).await;
             Ok(())
         });
     }
@@ -249,11 +323,12 @@ async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
     match config.launcher.kind {
         LauncherKind::Fake => Ok(Arc::new(FakeBackend::new())),
         LauncherKind::Kata => {
-            let cfg = KataConfig {
+            let mut cfg = KataConfig {
                 runtime_class: config.launcher.runtime_class.clone(),
                 sidecar_image: config.launcher.sidecar_image.clone(),
                 ..KataConfig::default()
             };
+            cfg.image_pull_secrets = config.launcher.image_pull_secrets.clone();
             Ok(Arc::new(KataPodBackend::new(
                 kube::Client::try_default().await.map_err(|err| {
                     Error::Usage(format!("launcher.kind = kata needs a cluster: {err}"))
@@ -327,6 +402,209 @@ fn read_secret(path: &std::path::Path) -> Result<String, Error> {
         source,
     })?;
     Ok(text.trim().to_owned())
+}
+
+/// The `FinishRuns` callback the sweeper finishes terminal runs with (§9.3).
+///
+/// Finishing deletes the pod, the grants Secret and the config ConfigMap
+/// through the backend, then clears `runs.backend_handle` so the sweep
+/// finishes each run exactly once. Failures are logged for the next sweep.
+fn finish_runs(deps: Arc<EngineDeps>) -> daimyo_broker::FinishRuns {
+    Arc::new(move |run: &daimyo_types::ids::RunId| {
+        let deps = deps.clone();
+        let run = run.clone();
+        Box::pin(async move {
+            let mut tx = match deps.store.engine_tx().await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    tracing::warn!(%run, error = %err, "sweep finish skipped: no transaction");
+                    return;
+                }
+            };
+            let Some(row) = daimyo_store::runs::get(&mut tx, &run).await.unwrap_or(None) else {
+                return;
+            };
+            let _ = tx.commit().await;
+            if let Some(handle) = row.backend_handle.clone() {
+                let handle = daimyo_launcher::Handle(handle);
+                if let Err(err) = deps.backend.finish(&handle).await {
+                    tracing::warn!(%run, error = %err, "sweep finish failed");
+                    return;
+                }
+            }
+            let Ok(mut tx) = deps.store.engine_tx().await else {
+                return;
+            };
+            if let Err(err) = daimyo_store::runs::clear_backend_handle(&mut tx, &run).await {
+                tracing::warn!(%run, error = %err, "sweep handle clear failed");
+                return;
+            }
+            if let Err(err) = tx.commit().await {
+                tracing::warn!(%run, error = %err, "sweep handle clear did not commit");
+            }
+        })
+    })
+}
+
+/// Runs the broker sweep plus provisional-ledger reconciliation until shutdown.
+///
+/// The sweep itself holds `LockKey::Sweeps`, so only one replica sweeps;
+/// reconciliation runs on every replica but is idempotent per row.
+async fn sweep_loop(
+    deps: Arc<EngineDeps>,
+    broker: Arc<Broker>,
+    store: Store,
+    shutdown: CancellationToken,
+) -> Result<(), Error> {
+    let finish = finish_runs(deps.clone());
+    // The sweep future owns the lock discipline; reconciliation rides along
+    // on the same interval without holding any lock.
+    let reconcile_deps = deps;
+    let reconcile_shutdown = shutdown.clone();
+    let mut reconcile = tokio::task::JoinSet::new();
+    reconcile.spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = reconcile_shutdown.cancelled() => break,
+                _ = tokio::time::sleep(daimyo_broker::DEFAULT_SWEEP_INTERVAL) => {}
+            }
+            if reconcile_shutdown.is_cancelled() {
+                break;
+            }
+            daimyo_engine::reconcile_provisional(&reconcile_deps, 5).await;
+        }
+    });
+    broker
+        .run_sweeper(
+            store,
+            daimyo_broker::DEFAULT_SWEEP_INTERVAL,
+            finish,
+            shutdown,
+        )
+        .await
+        .map_err(Error::Broker)?;
+    reconcile.abort_all();
+    Ok(())
+}
+
+/// Exports the previous UTC day's audit chain for every org at 00:15 UTC (§15.2).
+async fn audit_export_loop(
+    deps: Arc<EngineDeps>,
+    store: Store,
+    storage: daimyo_archive::StorageConfig,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let now = chrono::Utc::now();
+        let next = next_0015_utc(now);
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep((next - now).to_std().unwrap_or(std::time::Duration::ZERO)) => {}
+        }
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let day = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
+        export_day(&deps, &store, &storage, day).await;
+    }
+}
+
+/// Exports `day` for every known org, logging per-org failures.
+async fn export_day(
+    deps: &Arc<EngineDeps>,
+    store: &Store,
+    storage: &daimyo_archive::StorageConfig,
+    day: chrono::NaiveDate,
+) {
+    let mut tx = match store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "audit export skipped: orgs unreadable");
+            return;
+        }
+    };
+    let orgs = match orgs::list(&mut tx).await {
+        Ok(orgs) => orgs,
+        Err(err) => {
+            tracing::warn!(error = %err, "audit export skipped: orgs unreadable");
+            return;
+        }
+    };
+    let _ = tx.commit().await;
+    for row in orgs {
+        let Ok(org) = OrgName::new(row.org_id.clone()) else {
+            continue;
+        };
+        let bucket = row
+            .spec
+            .get("storage")
+            .and_then(|storage| storage.get("bucket"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("daimyo-dev")
+            .to_owned();
+        let exporter =
+            daimyo_archive::AuditExporter::new(daimyo_archive::ObjectStores::new(storage), bucket);
+        // Settle first so the export covers spend recorded just before midnight.
+        daimyo_engine::reconcile_provisional(deps, 5).await;
+        match exporter.export_day(store, &org, day).await {
+            Ok(report) => tracing::info!(
+                %org, day = %day, records = report.records, key = %report.key,
+                broken = ?report.broken, "audit day exported"
+            ),
+            Err(err) => tracing::warn!(%org, day = %day, error = %err, "audit export failed"),
+        }
+    }
+}
+
+/// Next 00:15 UTC after `now`.
+fn next_0015_utc(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    let midnight = now
+        .date_naive()
+        .and_hms_opt(0, 15, 0)
+        .expect("00:15 exists")
+        .and_utc();
+    if midnight > now {
+        midnight
+    } else {
+        midnight + chrono::Duration::days(1)
+    }
+}
+
+/// Installs the OTLP/HTTP exporter when `otel.endpoint` is set (§15.4).
+///
+/// When absent, tracing stays local-only (the JSON stderr subscriber from
+/// `main`). Failures log and continue: telemetry must never prevent serving.
+fn init_tracing(otel: &crate::config::OtelSection) {
+    use opentelemetry::trace::TracerProvider;
+    use opentelemetry_otlp::WithExportConfig;
+    use tracing_subscriber::layer::SubscriberExt;
+    let Some(endpoint) = otel.endpoint.clone() else {
+        return;
+    };
+    let exporter = match opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint.clone())
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(err) => {
+            tracing::warn!(%endpoint, error = %err, "otlp exporter not installed");
+            return;
+        }
+    };
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("daimyo-server"));
+    if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer)).is_err()
+    {
+        tracing::warn!("global tracing subscriber already installed; otlp layer skipped");
+    } else {
+        tracing::info!(%endpoint, "otlp exporter installed");
+    }
 }
 
 /// The namespaces a CRD lives in, kept for the `crds` subcommand's callers.

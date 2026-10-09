@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE human_tasks\n        SET state = 'canceled', resolved_at = now(), updated_at = now()\n        WHERE id = $1 AND state = 'open'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a56fba288e7002c832912af18359b818afeb46a83e65fe1e31e8fc413187997"
+}

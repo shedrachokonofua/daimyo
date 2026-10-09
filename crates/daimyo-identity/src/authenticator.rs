@@ -32,6 +32,8 @@ pub struct IssuerConfig {
     pub principal_claim: String,
     /// Prefix applied to the principal claim. `user:` yields [`Principal::User`].
     pub principal_prefix: String,
+    /// Exact or glob claim values the token must carry (`*` and `?` wildcards).
+    pub required_claims: Vec<(String, String)>,
     /// Optional claim carrying group names. Absent or non-array claims yield no groups.
     pub groups_claim: Option<String>,
 }
@@ -110,11 +112,28 @@ impl Authenticator {
         if issuer_eq(iss, self.run_issuer.issuer_url(org).as_str()) {
             return self.verify_run(org, bearer);
         }
-        let issuer = issuers
+        let mut matching = issuers
             .iter()
-            .find(|issuer| issuer_eq(issuer.issuer.as_str(), iss))
-            .ok_or(AuthError::UntrustedIssuer)?;
-        self.verify_external(org, issuer, bearer).await
+            .filter(|issuer| issuer_eq(issuer.issuer.as_str(), iss));
+        let first = matching.next().ok_or(AuthError::UntrustedIssuer)?;
+        // One issuer URL may appear several times with different claim
+        // mappings (e.g. a shared GitLab issuer scoped per namespace by
+        // `requiredClaims`): the token authenticates when ANY entry accepts
+        // it. Failures fall through to the next entry; when none accepts,
+        // the first error reports.
+        let mut error = match self.verify_external(org, first, bearer).await {
+            Ok(principal) => return Ok(principal),
+            Err(error) => error,
+        };
+        for issuer in matching {
+            match self.verify_external(org, issuer, bearer).await {
+                Ok(principal) => return Ok(principal),
+                Err(next) => error = next,
+            }
+        }
+        // The last entry's error reports: later entries override earlier ones,
+        // so their verdict describes the token best.
+        Err(error)
     }
 
     async fn verify_external(
@@ -128,6 +147,7 @@ impl Authenticator {
         let key = keys.find(&kid).ok_or(AuthError::UnknownKey)?;
         let claims: Value =
             jwt::verify_es256(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))?;
+        check_required_claims(&claims, &issuer.required_claims)?;
         map_external(org, issuer, &claims)
     }
 
@@ -236,6 +256,53 @@ fn map_external(
         org: org.clone(),
         id: prefixed,
     })
+}
+
+/// Every `required_claims` entry must match the token's claim value.
+///
+/// A pattern without wildcards requires an exact match; `*` matches any run
+/// of characters and `?` any single character, so one shared issuer (e.g.
+/// GitLab) can be scoped per org (`namespace_path: "seven30*"`). A missing
+/// or non-string claim, or a value the pattern does not match, rejects the
+/// token as if the issuer were untrusted.
+fn check_required_claims(claims: &Value, required: &[(String, String)]) -> Result<(), AuthError> {
+    for (claim, pattern) in required {
+        let value = claims
+            .get(claim)
+            .and_then(Value::as_str)
+            .ok_or(AuthError::UntrustedIssuer)?;
+        if !glob_match(pattern, value) {
+            return Err(AuthError::UntrustedIssuer);
+        }
+    }
+    Ok(())
+}
+
+/// `*` matches any (possibly empty) run, `?` any single character.
+fn glob_match(pattern: &str, value: &str) -> bool {
+    fn go(pat: &[u8], val: &[u8]) -> bool {
+        if pat.is_empty() {
+            return val.is_empty();
+        }
+        match pat[0] {
+            b'*' => {
+                // Collapse runs of `*`: one star already matches everything.
+                let mut rest = &pat[1..];
+                while rest.first() == Some(&b'*') {
+                    rest = &rest[1..];
+                }
+                (0..=val.len()).any(|i| go(rest, &val[i..]))
+            }
+            b'?' => !val.is_empty() && go(&pat[1..], &val[1..]),
+            _ => {
+                if val.is_empty() || pat[0] != val[0] {
+                    return false;
+                }
+                go(&pat[1..], &val[1..])
+            }
+        }
+    }
+    go(pattern.as_bytes(), value.as_bytes())
 }
 
 fn groups(claims: &Value, claim: Option<&str>) -> Vec<String> {

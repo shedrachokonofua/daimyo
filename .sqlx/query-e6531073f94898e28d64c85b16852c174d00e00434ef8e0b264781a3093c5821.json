@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE workflow_runs\n        SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6531073f94898e28d64c85b16852c174d00e00434ef8e0b264781a3093c5821"
+}

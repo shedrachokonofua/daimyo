@@ -34,6 +34,13 @@ reqwest.workspace = true
 url.workspace = true
 rand.workspace = true
 bytes.workspace = true
+prometheus.workspace = true
+hex.workspace = true
+rust_decimal.workspace = true
+daimyo-archive.workspace = true
+opentelemetry.workspace = true
+tracing-opentelemetry.workspace = true
+object_store.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

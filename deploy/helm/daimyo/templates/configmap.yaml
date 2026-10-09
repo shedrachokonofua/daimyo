@@ -75,8 +75,23 @@ data:
 
     [git]
     defaultBaseUrl = {{ .Values.config.git.defaultBaseUrl | quote }}
+    metricsListen = {{ .Values.config.metricsListen | quote }}
+
+    [storage]
+    endpoint = {{ .Values.config.storage.endpoint | quote }}
+    accessKeyId = {{ .Values.config.storage.accessKeyId | quote }}
+    secretAccessKey = {{ .Values.config.storage.secretAccessKey | quote }}
+    region = {{ .Values.config.storage.region | quote }}
+
+    [otel]
+    {{- with .Values.config.otel.endpoint }}
+    endpoint = {{ . | quote }}
+    {{- end }}
 
     [launcher]
     kind = {{ .Values.config.launcher.kind | quote }}
     runtimeClass = {{ .Values.config.launcher.runtimeClass | quote }}
     sidecarImage = {{ default (include "daimyo.sidecarImage" .) .Values.config.launcher.sidecarImage | quote }}
+    {{- with .Values.config.launcher.imagePullSecrets }}
+    imagePullSecrets = {{ . | toJson }}
+    {{- end }}

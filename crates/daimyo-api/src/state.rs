@@ -129,6 +129,12 @@ impl ApiState {
                 audiences: issuer.audiences.clone(),
                 principal_claim: issuer.principal.claim.clone(),
                 principal_prefix: issuer.principal.prefix.clone(),
+                required_claims: issuer
+                    .required_claims
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
                 groups_claim: issuer.groups.as_ref().map(|groups| groups.claim.clone()),
             });
         }

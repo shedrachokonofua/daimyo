@@ -26,6 +26,7 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::run::{FailureReason, RunState, TriggerInfo, TriggerKind};
+use object_store::ObjectStoreExt;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -119,6 +120,10 @@ impl ModelKeys for RecordingKeys {
     async fn delete(&self, key_id: &str) -> daimyo_broker::Result<()> {
         self.deleted.lock().expect("lock").push(key_id.to_owned());
         Ok(())
+    }
+
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(Some(0.01))
     }
 }
 
@@ -268,45 +273,20 @@ impl Harness {
 
     /// Engine dependencies with a fast lease so adoption is quick to test.
     fn deps(&self, lease_ttl: Duration) -> Arc<daimyo_engine::EngineDeps> {
-        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
-        let issuer = Arc::new(RunTokenIssuer::new(
-            Url::parse("https://daimyo.test").expect("url"),
-            signer,
-        ));
-        let broker = Arc::new(Broker::new(
-            self.keys.clone(),
-            issuer,
-            BrokerConfig::new(
-                Url::parse("http://litellm.test").expect("url"),
-                Url::parse("http://daimyo.test").expect("url"),
-                Url::parse("http://git.test").expect("url"),
-            ),
-            Arc::new(StaticSecrets::new()),
-        ));
-        let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
-        Arc::new(daimyo_engine::EngineDeps {
-            store: self.store.share(),
-            backend: self.backend.clone(),
-            broker,
-            a2a_http: reqwest::Client::new(),
-            authz: Arc::new(BaselineAuthz(authorizer)),
-            cfg: EngineConfig {
-                replica_id: format!("test-{}", ulid::Ulid::generate()),
-                lease_ttl,
-                lease_renew: lease_ttl / 4,
-                cancel_grace: Duration::from_millis(500),
-                poll_interval: Duration::from_millis(20),
-                adoption_interval: Duration::from_millis(20),
-                ..EngineConfig::default()
-            },
-        })
+        self.deps_with_options(lease_ttl, self.backend.clone(), None)
     }
 
-    /// Engine dependencies with a caller-supplied backend.
-    fn deps_with_backend(
+    /// Admission over the harness's engine dependencies.
+    fn admission(&self, lease_ttl: Duration) -> Admission {
+        Admission::new(self.deps(lease_ttl))
+    }
+
+    /// Engine dependencies with every option the tests vary.
+    fn deps_with_options(
         &self,
         lease_ttl: Duration,
         backend: Arc<dyn Backend>,
+        archive: Option<Arc<daimyo_archive::RunArchive>>,
     ) -> Arc<daimyo_engine::EngineDeps> {
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
         let issuer = Arc::new(RunTokenIssuer::new(
@@ -328,6 +308,8 @@ impl Harness {
             store: self.store.share(),
             backend,
             broker,
+            archive,
+            metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz(authorizer)),
             cfg: EngineConfig {
@@ -342,9 +324,27 @@ impl Harness {
         })
     }
 
-    /// Admission over the harness's engine dependencies.
-    fn admission(&self, lease_ttl: Duration) -> Admission {
-        Admission::new(self.deps(lease_ttl))
+    /// Engine dependencies with a caller-supplied backend.
+    fn deps_with_backend(
+        &self,
+        lease_ttl: Duration,
+        backend: Arc<dyn Backend>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
+        self.deps_with_options(lease_ttl, backend, None)
+    }
+
+    /// Engine dependencies with the archive pointed at the dev stack (Q5).
+    ///
+    /// The org bucket is `daimyo-seven30`; the test ensures it exists first
+    /// (the dev stack only creates `daimyo-dev`).
+    fn deps_with_archive(&self, lease_ttl: Duration) -> Arc<daimyo_engine::EngineDeps> {
+        self.deps_with_options(
+            lease_ttl,
+            self.backend.clone(),
+            Some(Arc::new(daimyo_archive::RunArchive::new(
+                daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+            ))),
+        )
     }
 
     /// The principal every test acts as.
@@ -368,6 +368,7 @@ impl Harness {
             idempotency_key: ulid::Ulid::generate().to_string(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             deadline: None,
+            request_id: None,
         }
     }
 
@@ -568,6 +569,145 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
 }
 
 #[tokio::test]
+async fn completed_run_records_a_ledger_row() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, RunState::Succeeded);
+
+    // The fake gateway reports $0.01 of spend for the run's model key.
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let (usd, provisional): (rust_decimal::Decimal, bool) =
+        sqlx::query_as("SELECT usd, provisional FROM ledger WHERE run_id = $1")
+            .bind(created.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .expect("ledger row");
+    conn.close().await.expect("close");
+    assert!(!provisional, "spend was known, so the row is final");
+    assert_eq!(usd.to_string(), "0.010000");
+}
+
+#[tokio::test]
+async fn admission_decisions_are_audited() {
+    let harness = Harness::new(Some(1)).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+
+    admission
+        .create_run(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .await
+        .expect("first admitted");
+    admission
+        .create_run(&principal, &harness.request(AGENT, json!({"n": 2})))
+        .await
+        .expect_err("quota exceeded");
+
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, decision FROM audit ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .expect("audit rows");
+    conn.close().await.expect("close");
+    assert_eq!(
+        rows,
+        vec![
+            ("agent::invoke".to_owned(), "allow".to_owned()),
+            ("agent::invoke".to_owned(), "deny".to_owned()),
+        ],
+        "create and deny both append audit rows"
+    );
+}
+
+#[tokio::test]
+async fn completed_run_writes_archive_objects_to_the_org_bucket() {
+    let harness = Harness::new(None).await;
+    // The dev stack creates the `daimyo-dev` bucket; point the org at it.
+    // Archive prefixes are per-run, so parallel tests never collide.
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let row = daimyo_store::orgs::get(&mut conn, ORG)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    spec["storage"] = json!({"bucket": "daimyo-dev"});
+    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+        .await
+        .expect("bucket set");
+    conn.close().await.expect("close");
+
+    let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(harness.deps_with_archive(Duration::from_secs(30)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, RunState::Succeeded);
+
+    // `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/run.json` exists and
+    // carries no grant token.
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let store = stores.for_bucket("daimyo-dev").expect("bucket");
+    let prefix = format!(
+        "runs/{PROJECT}/{AGENT}/{}/{}/{}",
+        row.created_at.format("%Y"),
+        row.created_at.format("%m"),
+        created.id
+    );
+    let run_json = poll_object(&store, &format!("{prefix}/run.json")).await;
+    let run_json: Value = serde_json::from_slice(&run_json).expect("run.json is JSON");
+    assert_eq!(
+        run_json.get("run").and_then(Value::as_str),
+        Some(created.id.as_str())
+    );
+    assert!(
+        !serde_json::to_vec(&run_json)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains("sk-test"))
+            .unwrap_or(true),
+        "run.json contains no grant token"
+    );
+}
+
+/// Polls S3 for `key` until it appears: settlement writes the archive after
+/// the terminal transition (and the grant revocation the `terminal` helper
+/// waits on) commits.
+async fn poll_object(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> bytes::Bytes {
+    let path = object_store::path::Path::from(key);
+    for _ in 0..100 {
+        match store.get(&path).await {
+            Ok(object) => return object.bytes().await.expect("bytes"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    panic!("object {key} never appeared");
+}
+
+#[tokio::test]
 async fn schema_invalid_result_fails_with_reason_schema() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
@@ -732,6 +872,89 @@ async fn quota_rejection_records_a_rejected_run() {
 }
 
 #[tokio::test]
+async fn project_quota_rejection_names_the_project_scope() {
+    let harness = Harness::new(Some(10)).await;
+    // The org allows 10, but the project allows only 1.
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    daimyo_store::projects::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        &json!({"quotas": {"concurrentRuns": 1}}),
+        1,
+    )
+    .await
+    .expect("project quota");
+    conn.close().await.expect("close");
+
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    admission
+        .create_run(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .await
+        .expect("first admitted");
+    let problem = admission
+        .create_run(&principal, &harness.request(AGENT, json!({"n": 2})))
+        .await
+        .expect_err("project quota exceeded");
+    assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
+    assert_eq!(problem.status(), 429);
+    assert_eq!(extra(&problem, "scope"), json!("project"));
+    assert_eq!(extra(&problem, "limit"), json!(1));
+}
+
+#[tokio::test]
+async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
+    let harness = Harness::new(Some(10)).await;
+    // The seeded revision projects $5 of model spend; the org budget is $4.
+    // Rewrite the org spec with a $4 monthly budget.
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let row = daimyo_store::orgs::get(&mut conn, ORG)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    spec["budget"] = json!({"monthlyUsd": 4.0});
+    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+        .await
+        .expect("budget set");
+    conn.close().await.expect("close");
+
+    let admission = harness.admission(Duration::from_secs(30));
+    let problem = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"n": 1})),
+        )
+        .await
+        .expect_err("budget exceeded");
+    assert_eq!(problem.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(problem.status(), 402);
+    assert_eq!(extra(&problem, "scope"), json!("org"));
+    assert!(extra(&problem, "remainingUsd").is_number());
+
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE state = 'rejected'")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    let reason: String =
+        sqlx::query_scalar("SELECT failure_reason FROM runs WHERE state = 'rejected'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("reason");
+    conn.close().await.expect("close");
+    assert_eq!(rejected, 1);
+    assert_eq!(reason, "budget");
+}
+
+#[tokio::test]
 async fn policy_denial_creates_no_row() {
     let harness = Harness::new(None).await;
     let admission = harness.admission(Duration::from_secs(30));
@@ -789,7 +1012,7 @@ async fn cross_org_reads_are_policy_denied() {
     );
     assert_eq!(
         admission
-            .cancel(&outsider, &created.id)
+            .cancel(&outsider, &created.id, None)
             .await
             .expect_err("denied")
             .kind,
@@ -1002,7 +1225,7 @@ async fn cancelling_a_running_run_ends_in_canceled() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let canceled = admission
-        .cancel(&harness.principal(), &created.id)
+        .cancel(&harness.principal(), &created.id, None)
         .await
         .expect("cancel");
     assert_eq!(canceled.state, RunState::Running);

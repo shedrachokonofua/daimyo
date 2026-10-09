@@ -17,6 +17,10 @@ image:
   # -- Image pull policy.
   pullPolicy: IfNotPresent
 
+# -- `imagePullSecrets` for the server + migrate pods (private registries).
+# Run pods get theirs from `config.launcher.imagePullSecrets` instead.
+imagePullSecrets: []
+
 # -- `daimyo-sidecar` image injected into every run pod (`launcher.sidecarImage`).
 sidecarImage:
   repository: ghcr.io/shdrch/daimyo-sidecar
@@ -131,6 +135,22 @@ config:
   git:
     # -- Git host git grants point at when the org sets no `spec.git.baseUrl` (spec §9.1).
     defaultBaseUrl: https://gitlab.home.shdr.ch
+  # -- Socket address of the cluster-internal metrics listener (`GET /metrics`, Q7).
+  metricsListen: 0.0.0.0:9090
+  # -- S3-compatible object storage for archives, artifacts and audit exports (Q5).
+  storage:
+    # -- S3 API endpoint.
+    endpoint: https://s3.home.shdr.ch
+    # -- Access key id (value comes from the `daimyo-s3` Secret; never commit it here).
+    accessKeyId: daimyo
+    # -- Secret access key (same; the chart never renders credential values).
+    secretAccessKey: ""
+    # -- Signing region.
+    region: us-east-1
+  # -- OpenTelemetry OTLP/HTTP export (§15.4); null stays local-only.
+  otel:
+    # -- OTLP/HTTP endpoint, e.g. `http://otel-collector:4318/v1/traces`.
+    endpoint: null
   launcher:
     # -- `kata` creates pods (spec §8.3); `fake` runs the in-process echo agent (dev only).
     kind: kata
@@ -138,6 +158,8 @@ config:
     runtimeClass: kata
     # -- `daimyo-sidecar` image; defaults to `sidecarImage.*` when empty.
     sidecarImage: ""
+    # -- `imagePullSecrets` set on every run pod (private registries).
+    imagePullSecrets: []
   # -- `roles.*` is intentionally not set here: roles come from `--roles`
   # (`.Values.roles`), so CLI and config cannot disagree.
 

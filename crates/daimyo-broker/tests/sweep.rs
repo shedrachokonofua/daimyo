@@ -68,6 +68,10 @@ impl ModelKeys for RecordingModels {
         self.deleted.lock().push(key_id.to_owned());
         Ok(())
     }
+
+    async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        Ok(None)
+    }
 }
 
 struct StubSigner;

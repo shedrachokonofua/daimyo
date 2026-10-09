@@ -174,6 +174,29 @@ fn the_pod_carries_the_spec_invariants() {
         ["ALL"]
     );
 }
+#[test]
+fn pull_secrets_land_on_the_pod() {
+    let empty = manifest::run_objects(&spec(), &config());
+    assert!(
+        empty
+            .pod
+            .spec
+            .as_ref()
+            .unwrap()
+            .image_pull_secrets
+            .is_none()
+    );
+    let mut cfg = config();
+    cfg.image_pull_secrets = vec!["gitlab-registry".to_owned()];
+    let secrets = manifest::run_objects(&spec(), &cfg)
+        .pod
+        .spec
+        .unwrap()
+        .image_pull_secrets
+        .unwrap();
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].name, "gitlab-registry");
+}
 
 #[test]
 fn the_secret_and_config_map_hold_the_run_inputs() {
