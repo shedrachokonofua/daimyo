@@ -20,6 +20,9 @@ rsync -a --delete \
 # flake.lock. Evaluating the checkout itself (no .git after rsync) would copy
 # the whole tree, target/ included, into /nix/store on every change.
 SHELL_DIR=.daimyo-shell
+# Disk guard: below 20 GiB free, drop target/ of mirrors untouched for 6 h
+# (finished agents' trees) before building. Never touches the active mirror.
+ssh "$HOST" "avail=\$(df --output=avail -k ~ | tail -1); if [ \"\$avail\" -lt 20971520 ]; then for d in ~/daimyo*/; do [ \"\$d\" = ~/$DIR/ ] && continue; [ -d \"\$d/target\" ] && [ -z \"\$(find \"\$d\" -maxdepth 1 -mmin -360 -print -quit)\" ] && rm -rf \"\$d/target\"; done; fi" || true
 ssh "$HOST" "mkdir -p ~/$SHELL_DIR"
 rsync -a --checksum "$ROOT/flake.nix" "$ROOT/flake.lock" "$HOST:$SHELL_DIR/"
 
