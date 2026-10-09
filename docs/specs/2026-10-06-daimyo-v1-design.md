@@ -550,14 +550,14 @@ Cedar actions `session::create`, `session::use` (send messages), `session::read`
 
 ## 11b. Machines (M7)
 
-A **machine** is a persistent, full Linux computer for an agent or a person: an Ubuntu Kata VM whose disk outlives its VM. Sandboxes (§10) stay as they are — disposable command runners. Machines add stop/resume, fork, SSH, a desktop, Docker inside, and port URLs, at homelab scale (tens of concurrent machines on aether's Kata nodes).
+A **machine** is a persistent, full Linux computer for an agent or a person: an Ubuntu Kata VM whose disk outlives its VM. Sandboxes (§10) stay as they are — disposable command runners. Machines add stop/resume, fork, SSH, Docker inside, and port URLs, at homelab scale (tens of concurrent machines on aether's Kata nodes). Desktops and browsers come from Deskplane (§11b.3), not from machines.
 
 ### 11b.1 Model and lifecycle
 
 | Field | Meaning |
 |---|---|
 | `id`, org, project, owner | as for sessions; `name` unique per org |
-| `class` | a `MachineClass` (`ubuntu`, `desktop`, …): image by digest, resources, disk size, capabilities (`docker`, `desktop`, `cdp`) |
+| `class` | a `MachineClass` (`ubuntu`, …): image by digest, resources, disk size, capabilities (`docker`) |
 | `state` | `provisioning` → `running` ⇄ `stopped` → `deleted`; `failed` on unrecoverable errors |
 | `disk` | a Ceph RBD PVC `machine-<id>-disk` (StorageClass `ceph-rbd`) holding the upper layer of an overlay root: the machine entrypoint (privileged inside the Kata guest) mounts `overlay(lower = class image root, upper = PVC)` and `pivot_root`s into it before exec'ing systemd, so everything written anywhere — packages, `/etc`, `/home`, Docker images — persists across stop/resume and is captured by snapshots |
 | `snapshots` | named `VolumeSnapshot`s (class `ceph-rbd`) |
@@ -572,16 +572,22 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 
 - **SSH/SCP**: `daimyoctl machine ssh <name>` and `scp` via `ProxyCommand daimyoctl machine tunnel <name> 22`. The tunnel is a WebSocket on the Daimyo API that authenticates the caller (Cedar `machine::connect`) and forwards bytes to the pod's sshd through the Kubernetes port-forward API. The owner's SSH public keys are injected at create time and on `machine keys add`.
 - **Port URLs**: `machine expose <name> <port> [--public]` serves `https://<name>-<port>.m.daimyo.home.shdr.ch` through one wildcard route to the Daimyo API, which reverse-proxies (HTTP + WebSocket) to the pod. Private by default (OIDC session cookie or bearer token with `machine::connect`); `--public` needs an org policy permit.
-- **Desktop**: classes with the `desktop` capability run KasmVNC (Deskplane's desktop images); `daimyoctl machine desktop <name>` opens `https://<name>-desktop.m.daimyo.home.shdr.ch`. Classes with `cdp` expose Chrome DevTools at `wss://…/v1/machines/{id}/cdp` (owner only).
+- **Desktop and browser**: provided by Deskplane through a grant (§11b.3), for runs, sessions, and machines alike.
 - **Agents inside, steered from outside**: `machine prompt <name> --agent claude-code|codex|omp "<task>"` runs the harness inside the machine through the TypeScript SDK adapters (§13.7) as a Daimyo run whose backend is the machine (no new pod); events, cancellation, and sessions (§11a) work unchanged. Model access goes through the machine's sidecar model grant; no key ever enters the VM.
 
-### 11b.3 Deskplane integration
+### 11b.3 Deskplane: the agents' desktop and browser
 
-Daimyo owns machine lifecycle, identity, grants, and quotas; Deskplane contributes (1) its KasmVNC/Chrome images as the `desktop` class base, and (2) its web engine as an MCP server Daimyo agents may use through an `mcp` grant (§9, new kind: the sidecar proxies to Deskplane's MCP endpoint with a per-run token). Deskplane's browser agent can target a machine's CDP endpoint. Deskplane's own session broker remains for its standalone users.
+Deskplane is how an agent gets a desktop or a browser; Daimyo builds no desktop or browser runtime of its own. A new grant kind `deskplane` (§9) gives a run, session, or machine scoped access to the Deskplane API through its sidecar (`DAIMYO_DESKPLANE_URL` = `http://127.0.0.1:15005`), with a short-lived Deskplane token minted per run (Deskplane trusts Daimyo's per-org OIDC issuer, §7.2, so the run token's `sub` is the Deskplane owner). Through it the agent can:
+
+- start, use, and stop Deskplane sessions from the catalog (`chrome`, `chrome-cdp`, `headless-chromium`, full desktops) and drive them over CDP (`/api/sessions/{name}/cdp`) or screenshots;
+- call Deskplane's web engine (`/api/web/*`: scrape, crawl, map, search, extract, interact) and its MCP tools;
+- hand a live view (`/s/{session}`) to a person, e.g. in a human task (§11.4) for login or CAPTCHA help.
+
+Sessions an agent starts are owned by the run's principal and stopped when the run, session, or machine ends (the sweeper also stops them). The grant declares limits: allowed catalog images, max concurrent Deskplane sessions, and whether web-engine jobs are allowed.
 
 ### 11b.4 Interfaces, authorization, limits
 
-REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket), `/cdp`; MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|desktop|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-runs`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`.
+REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-runs`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, egress from `<org>-runs` sidecars to Deskplane, and Deskplane trusting Daimyo's org issuers.
 
 ## 12. Triggers and events
 
@@ -908,7 +914,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
-| **M7 — Machines and Deskplane** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` (systemd + Docker) and `desktop` (Deskplane KasmVNC + CDP) classes, `machine prompt` for Claude Code/Codex/omp, Deskplane MCP grant | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, open a `desktop` machine in the browser, and run `machine prompt --agent claude-code` streaming events to `daimyoctl` |
+| **M7 — Machines and Deskplane** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt` for Claude Code/Codex/omp; `deskplane` grant giving agents Deskplane desktops, browsers (CDP), and web tools | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent run with a `deskplane` grant opens a `chrome-cdp` session, navigates a page over CDP, scrapes it through the web engine, and the session is stopped when the run ends |
 
 **v1 is done** when M1–M7 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
 
