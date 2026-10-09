@@ -252,10 +252,14 @@ impl Sessions {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
 
-        if let Some(existing) =
-            idempotency::get(&mut tx, req.org.as_str(), SESSION_SCOPE, &req.idempotency_key)
-                .await
-                .map_err(unavailable)?
+        if let Some(existing) = idempotency::get(
+            &mut tx,
+            req.org.as_str(),
+            SESSION_SCOPE,
+            &req.idempotency_key,
+        )
+        .await
+        .map_err(unavailable)?
         {
             let id = parse("session", &existing)?;
             return load_view(&mut tx, &id).await;
@@ -267,10 +271,8 @@ impl Sessions {
         let spec = agent_spec(&mut tx, req).await?;
         let sessions_spec = spec.sessions.clone().filter(|sessions| sessions.enabled);
         let Some(sessions_spec) = sessions_spec else {
-            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
-                "agent {} does not serve sessions",
-                req.agent
-            )));
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("agent {} does not serve sessions", req.agent)));
         };
 
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -296,16 +298,21 @@ impl Sessions {
             Duration::from_secs(24 * 60 * 60),
         );
         let lifetime = bounded(
-            req.max_lifetime.unwrap_or_else(|| sessions_spec.max_lifetime()),
+            req.max_lifetime
+                .unwrap_or_else(|| sessions_spec.max_lifetime()),
             Duration::from_secs(30 * 24 * 60 * 60),
         );
         let id = id.clone();
         let limit = hot_limit(&mut tx, &req.org, &self.deps).await?;
-        let active = sessions::count_hot_by_org(&mut tx, &req.org).await.map_err(unavailable)?;
+        let active = sessions::count_hot_by_org(&mut tx, &req.org)
+            .await
+            .map_err(unavailable)?;
         if active >= i64::from(limit) {
             self.deps.metrics.observe_rejection("sessions");
             return Err(Problem::new(ProblemKind::QuotaExceeded)
-                .with_detail(format!("{active} hot sessions are active, the limit is {limit}"))
+                .with_detail(format!(
+                    "{active} hot sessions are active, the limit is {limit}"
+                ))
                 .with_extra("limit", json!("sessions"))
                 .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
         }
@@ -338,8 +345,16 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
-        emit_state(&mut tx, &req.org, &req.project, &req.agent, &id, SessionState::Hot, 1)
-            .await?;
+        emit_state(
+            &mut tx,
+            &req.org,
+            &req.project,
+            &req.agent,
+            &id,
+            SessionState::Hot,
+            1,
+        )
+        .await?;
         audit::append_in(
             &mut tx,
             &AuditRecord {
@@ -359,8 +374,16 @@ impl Sessions {
 
         if let Some(input) = &req.message {
             let row = load_row(&mut tx, &id).await?;
-            queue_turn(&self.deps, &mut tx, principal, &row, input, false, &req.idempotency_key)
-                .await?;
+            queue_turn(
+                &self.deps,
+                &mut tx,
+                principal,
+                &row,
+                input,
+                false,
+                &req.idempotency_key,
+            )
+            .await?;
         }
         let view = load_view(&mut tx, &id).await?;
         tx.commit().await.map_err(unavailable)?;
@@ -456,7 +479,9 @@ impl Sessions {
             items.push(SessionView::from_row(row)?);
         }
         let full = rows.len() == limit as usize;
-        let next_cursor = full.then(|| rows.last().map(|row| row.id.clone())).flatten();
+        let next_cursor = full
+            .then(|| rows.last().map(|row| row.id.clone()))
+            .flatten();
         Ok(Page { items, next_cursor })
     }
 
@@ -659,7 +684,8 @@ async fn queue_turn(
         .map_err(unavailable)?
     {
         let run = parse::<RunId>("run", &existing)?;
-        let view = RunView::from_row(&admission::load_row(conn, &run).await?).map_err(row_unreadable)?;
+        let view =
+            RunView::from_row(&admission::load_row(conn, &run).await?).map_err(row_unreadable)?;
         let current = sessions::get(conn, &session)
             .await
             .map_err(unavailable)?
@@ -681,8 +707,9 @@ async fn queue_turn(
     let compiled = load_revision(conn, &org, &agent, &revision).await?;
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
     let validator = jsonschema::validator_for(&operation_spec.input_schema).map_err(|err| {
-        Problem::new(ProblemKind::Unavailable)
-            .with_detail(format!("input schema of {operation} failed to compile: {err}"))
+        Problem::new(ProblemKind::Unavailable).with_detail(format!(
+            "input schema of {operation} failed to compile: {err}"
+        ))
     })?;
     let errors: Vec<Value> = validator
         .iter_errors(input)
@@ -731,7 +758,8 @@ async fn queue_turn(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| not_found(&session))?;
-    let view = RunView::from_row(&admission::load_row(conn, &run).await?).map_err(row_unreadable)?;
+    let view =
+        RunView::from_row(&admission::load_row(conn, &run).await?).map_err(row_unreadable)?;
     Ok(TurnView {
         session: SessionView::from_row(&current)?,
         run: view,
@@ -754,7 +782,9 @@ async fn warm(
     if active >= i64::from(limit) {
         deps.metrics.observe_rejection("sessions");
         return Err(Problem::new(ProblemKind::QuotaExceeded)
-            .with_detail(format!("{active} hot sessions are active, the limit is {limit}"))
+            .with_detail(format!(
+                "{active} hot sessions are active, the limit is {limit}"
+            ))
             .with_extra("limit", json!("sessions"))
             .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
     }
@@ -774,7 +804,11 @@ async fn warm(
 }
 
 /// The org's concurrent hot-session cap (§17, §11a.5).
-async fn hot_limit(conn: &mut PgConnection, org: &OrgName, deps: &EngineDeps) -> Result<u32, Problem> {
+async fn hot_limit(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    deps: &EngineDeps,
+) -> Result<u32, Problem> {
     let _ = deps;
     let row = orgs::get(conn, org.as_str()).await.map_err(unavailable)?;
     let Some(row) = row else {
@@ -798,7 +832,9 @@ async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<
     .map_err(unavailable)?;
     if let Some(row) = row {
         let run = parse::<RunId>("run", &row.id)?;
-        runs::request_cancel(conn, &run).await.map_err(unavailable)?;
+        runs::request_cancel(conn, &run)
+            .await
+            .map_err(unavailable)?;
     }
     Ok(())
 }
@@ -868,7 +904,9 @@ fn resolve_problem(err: ResolveError, agent: &str, endpoint: &str) -> Problem {
     match err {
         ResolveError::NotFound { .. } | ResolveError::NotReady { .. } => {
             Problem::new(ProblemKind::RevisionNotReady)
-                .with_detail(format!("endpoint {endpoint} of {agent} has no ready revision"))
+                .with_detail(format!(
+                    "endpoint {endpoint} of {agent} has no ready revision"
+                ))
                 .with_extra("agent", json!(agent))
                 .with_extra("endpoint", json!(endpoint))
         }
@@ -886,7 +924,8 @@ async fn agent_spec(conn: &mut PgConnection, req: &CreateSession) -> Result<Agen
                 .with_detail(format!("agent {} not found", req.agent))
         })?;
     serde_json::from_value(row.spec).map_err(|err| {
-        Problem::new(ProblemKind::Unavailable).with_detail(format!("agent spec did not parse: {err}"))
+        Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!("agent spec did not parse: {err}"))
     })
 }
 
@@ -925,7 +964,10 @@ async fn load_revision(
     })
 }
 
-async fn load_row(conn: &mut PgConnection, id: &SessionId) -> Result<sessions::SessionRow, Problem> {
+async fn load_row(
+    conn: &mut PgConnection,
+    id: &SessionId,
+) -> Result<sessions::SessionRow, Problem> {
     sessions::get(conn, id)
         .await
         .map_err(unavailable)?
@@ -1034,12 +1076,19 @@ fn unavailable(err: impl std::fmt::Display) -> Problem {
 }
 
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
-    Problem::new(ProblemKind::Unavailable).with_detail(format!("stored session could not be read: {err}"))
+    Problem::new(ProblemKind::Unavailable)
+        .with_detail(format!("stored session could not be read: {err}"))
 }
 
 /// Sets the hot-session gauge from the org's current count (§11a).
-async fn refresh_hot(deps: &EngineDeps, conn: &mut PgConnection, org: &OrgName) -> Result<(), Problem> {
-    let count = sessions::count_hot_by_org(conn, org).await.map_err(unavailable)?;
+async fn refresh_hot(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    org: &OrgName,
+) -> Result<(), Problem> {
+    let count = sessions::count_hot_by_org(conn, org)
+        .await
+        .map_err(unavailable)?;
     deps.metrics.set_active_sessions(org.as_str(), count);
     Ok(())
 }
@@ -1048,5 +1097,3 @@ async fn refresh_hot(deps: &EngineDeps, conn: &mut PgConnection, org: &OrgName) 
 pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
     SessionEngine::new(deps).run(shutdown).await
 }
-
-

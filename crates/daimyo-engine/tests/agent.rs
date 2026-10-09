@@ -46,14 +46,15 @@ pub struct ScriptedAgent {
 impl ScriptedAgent {
     /// Starts the agent and returns its handle.
     pub async fn spawn() -> Self {
-        Self::spawn_recording(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))).await.0
+        Self::spawn_recording(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+            .await
+            .0
     }
 
     /// Starts the agent, recording every [`RunMessage`] it receives.
     pub async fn spawn_recording(
         seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>,
     ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) {
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -76,7 +77,10 @@ fn router_with(seen: std::sync::Arc<std::sync::Mutex<Vec<RunMessage>>>) -> Route
     let seen = seen;
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
-        .route("/", post(move |headers: HeaderMap, body: String| rpc_recorded(seen, headers, body)))
+        .route(
+            "/",
+            post(move |headers: HeaderMap, body: String| rpc_recorded(seen, headers, body)),
+        )
 }
 
 async fn rpc_recorded(
@@ -88,15 +92,18 @@ async fn rpc_recorded(
     if let Ok(request) = serde_json::from_str::<JsonRpcRequest<Value>>(&body)
         && let Some(params) = request.params.clone()
         && let Ok(params) = serde_json::from_value::<MessageSendParams>(params)
-        && let Some(data) = params.message.parts.iter().find_map(Part::data_value).cloned()
+        && let Some(data) = params
+            .message
+            .parts
+            .iter()
+            .find_map(Part::data_value)
+            .cloned()
         && let Ok(message) = serde_json::from_value::<RunMessage>(Value::Object(data))
     {
         seen.lock().expect("lock").push(message);
     }
     rpc(headers, body).await
 }
-
-
 
 #[allow(dead_code)]
 fn router() -> Router {

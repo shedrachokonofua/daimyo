@@ -17,11 +17,11 @@ mod engine;
 mod events;
 mod machine;
 mod metrics;
+pub mod session;
 mod store_rows;
 mod supervisor;
 mod trace;
 mod view;
-pub mod session;
 
 pub use admission::Admission;
 pub use artifacts::{ArtifactWritten, read_artifact, write_artifact};

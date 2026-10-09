@@ -15,7 +15,9 @@ use daimyo_engine::{AuthzSource, EngineConfig, EngineDeps, Metrics};
 use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
 use daimyo_launcher::{Backend, FakeBackend, Handle, LaunchError, LaunchSpec};
 use daimyo_store::Store;
-use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, SessionsSpec};
+use daimyo_types::crd::{
+    ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, SessionsSpec,
+};
 use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId};
 use daimyo_types::principal::Principal;
@@ -47,7 +49,10 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
 
 async fn fresh_database() -> String {
     let base = base_url();
-    let name = format!("daimyo_test_{}", ulid::Ulid::generate().to_string().to_lowercase());
+    let name = format!(
+        "daimyo_test_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
     let mut conn = PgConnection::connect(&base).await.expect("connect");
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut conn)
@@ -76,7 +81,10 @@ struct Baseline(Arc<Authorizer>);
 
 #[async_trait]
 impl AuthzSource for Baseline {
-    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
         Ok(self.0.clone())
     }
 }
@@ -93,7 +101,11 @@ impl Harness {
         let owner_url = fresh_database().await;
         Store::migrate(&owner_url).await.expect("migrate");
         let store = Store::connect(
-            &url_for(&owner_url, "daimyo_api", owner_url.rsplit('/').next().unwrap()),
+            &url_for(
+                &owner_url,
+                "daimyo_api",
+                owner_url.rsplit('/').next().unwrap(),
+            ),
             &owner_url,
         )
         .await
@@ -107,10 +119,18 @@ impl Harness {
                 config: "org-seven30".to_owned(),
                 runs: "seven30-runs".to_owned(),
             },
-            quotas: Quotas { concurrent_runs: Some(10), concurrent_sandboxes: None, concurrent_sessions: Some(quota) },
+            quotas: Quotas {
+                concurrent_runs: Some(10),
+                concurrent_sandboxes: None,
+                concurrent_sessions: Some(quota),
+            },
             budget: Default::default(),
-            storage: daimyo_types::crd::Storage { bucket: "daimyo-seven30".to_owned() },
-            secrets: daimyo_types::crd::Secrets { openbao_path: "orgs/seven30".to_owned() },
+            storage: daimyo_types::crd::Storage {
+                bucket: "daimyo-seven30".to_owned(),
+            },
+            secrets: daimyo_types::crd::Secrets {
+                openbao_path: "orgs/seven30".to_owned(),
+            },
             webhooks: Vec::new(),
             git: None,
         })
@@ -119,12 +139,17 @@ impl Harness {
             object.remove("git");
         }
         let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
-        daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 1).await.expect("org");
+        daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 1)
+            .await
+            .expect("org");
         seed(&mut conn, &org, &project, idle, lifetime).await;
         conn.close().await.expect("close");
 
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
-        let issuer = Arc::new(RunTokenIssuer::new(Url::parse("https://daimyo.test").unwrap(), signer));
+        let issuer = Arc::new(RunTokenIssuer::new(
+            Url::parse("https://daimyo.test").unwrap(),
+            signer,
+        ));
         let broker = Arc::new(Broker::new(
             Arc::new(Keys),
             issuer,
@@ -153,7 +178,11 @@ impl Harness {
             sandbox: None,
             workflow: None,
         });
-        Self { owner_url, deps, org }
+        Self {
+            owner_url,
+            deps,
+            org,
+        }
     }
 
     fn sessions(&self) -> Sessions {
@@ -161,7 +190,11 @@ impl Harness {
     }
 
     fn principal(&self) -> Principal {
-        Principal::User { org: self.org.clone(), id: "shdrch".to_owned(), groups: Vec::new() }
+        Principal::User {
+            org: self.org.clone(),
+            id: "shdrch".to_owned(),
+            groups: Vec::new(),
+        }
     }
 
     fn create(&self, message: Option<Value>) -> CreateSession {
@@ -179,13 +212,22 @@ impl Harness {
     }
 
     async fn row(&self, id: &SessionId) -> daimyo_store::sessions::SessionRow {
-        let mut conn = PgConnection::connect(&self.owner_url).await.expect("connect");
-        let row = daimyo_store::sessions::get(&mut conn, id).await.expect("get").expect("row");
+        let mut conn = PgConnection::connect(&self.owner_url)
+            .await
+            .expect("connect");
+        let row = daimyo_store::sessions::get(&mut conn, id)
+            .await
+            .expect("get")
+            .expect("row");
         conn.close().await.expect("close");
         row
     }
 
-    async fn until(&self, id: &SessionId, state: SessionState) -> daimyo_store::sessions::SessionRow {
+    async fn until(
+        &self,
+        id: &SessionId,
+        state: SessionState,
+    ) -> daimyo_store::sessions::SessionRow {
         for _ in 0..200 {
             let row = self.row(id).await;
             if row.state == state {
@@ -193,11 +235,20 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("session {id} never reached {state:?}: {:?}", self.row(id).await.state)
+        panic!(
+            "session {id} never reached {state:?}: {:?}",
+            self.row(id).await.state
+        )
     }
 }
 
-async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName, idle: Duration, lifetime: Duration) {
+async fn seed(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    idle: Duration,
+    lifetime: Duration,
+) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/marrow@sha256:4f".to_owned(),
         contract: "v1".to_owned(),
@@ -207,16 +258,26 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName, idl
             output_schema: json!({"type": "object"}),
             deadline: None,
         }],
-        resources: Resources { cpu: "1".into(), memory: "2Gi".into(), workspace: "4Gi".into() },
+        resources: Resources {
+            cpu: "1".into(),
+            memory: "2Gi".into(),
+            workspace: "4Gi".into(),
+        },
         grants: vec![GrantSpec {
             name: "models".into(),
-            model: Some(ModelGrant { models: vec!["marrow-author".into()], budget_usd: Some(5.0) }),
+            model: Some(ModelGrant {
+                models: vec!["marrow-author".into()],
+                budget_usd: Some(5.0),
+            }),
             git: None,
             http: None,
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),
-        config: ConfigRef { bundle: "marrow".into(), version: 7 },
+        config: ConfigRef {
+            bundle: "marrow".into(),
+            version: 7,
+        },
         config_contents: json!({}),
         content_hash: "hash".into(),
     };
@@ -240,8 +301,13 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName, idl
             endpoints: Default::default(),
             sessions: Some(SessionsSpec {
                 enabled: true,
-                idle_ttl: Some(daimyo_types::crd::Duration::parse(&format!("{}s", idle.as_secs())).unwrap()),
-                max_lifetime: Some(daimyo_types::crd::Duration::parse(&format!("{}s", lifetime.as_secs())).unwrap()),
+                idle_ttl: Some(
+                    daimyo_types::crd::Duration::parse(&format!("{}s", idle.as_secs())).unwrap(),
+                ),
+                max_lifetime: Some(
+                    daimyo_types::crd::Duration::parse(&format!("{}s", lifetime.as_secs()))
+                        .unwrap(),
+                ),
             }),
         })
         .unwrap(),
@@ -249,11 +315,22 @@ async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName, idl
     )
     .await
     .expect("agent");
-    daimyo_store::revisions::insert(conn, org.as_str(), AGENT, "r-1", "hash", &serde_json::to_value(&compiled).unwrap())
+    daimyo_store::revisions::insert(
+        conn,
+        org.as_str(),
+        AGENT,
+        "r-1",
+        "hash",
+        &serde_json::to_value(&compiled).unwrap(),
+    )
+    .await
+    .expect("revision");
+    daimyo_store::revisions::set_ready(conn, org.as_str(), AGENT, "r-1", true, &json!([]))
         .await
-        .expect("revision");
-    daimyo_store::revisions::set_ready(conn, org.as_str(), AGENT, "r-1", true, &json!([])).await.expect("ready");
-    daimyo_store::endpoints::upsert(conn, org.as_str(), AGENT, "stable", "r-1", None, None).await.expect("endpoint");
+        .expect("ready");
+    daimyo_store::endpoints::upsert(conn, org.as_str(), AGENT, "stable", "r-1", None, None)
+        .await
+        .expect("endpoint");
 }
 
 fn start(deps: Arc<EngineDeps>) -> (tokio::task::JoinHandle<()>, CancellationToken) {
@@ -278,7 +355,15 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
     let (engine, shutdown) = start(harness.deps.clone());
     for n in [2, 3] {
         sessions
-            .send(&principal, &created.id, &SendMessage { input: json!({"n": n}), interrupt: false, idempotency_key: n.to_string() })
+            .send(
+                &principal,
+                &created.id,
+                &SendMessage {
+                    input: json!({"n": n}),
+                    interrupt: false,
+                    idempotency_key: n.to_string(),
+                },
+            )
             .await
             .expect("queued");
     }
@@ -286,12 +371,18 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let turns = {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-        let rows = daimyo_store::sessions::turns(&mut conn, &created.id).await.unwrap();
+        let rows = daimyo_store::sessions::turns(&mut conn, &created.id)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
         rows
     };
     assert_eq!(turns.len(), 3, "three turns were queued");
-    assert!(turns.iter().all(|turn| turn.session_id.as_deref() == Some(created.id.as_str())));
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.session_id.as_deref() == Some(created.id.as_str()))
+    );
     shutdown.cancel();
     engine.await.expect("stops");
 }
@@ -301,10 +392,19 @@ async fn a_second_hot_session_past_the_quota_is_rejected() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 1).await;
     let sessions = harness.sessions();
     let principal = harness.principal();
-    sessions.create(&principal, &harness.create(None)).await.expect("first");
-    let error = sessions.create(&principal, &harness.create(None)).await.expect_err("capped");
+    sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("first");
+    let error = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect_err("capped");
     assert_eq!(error.kind, ProblemKind::QuotaExceeded);
-    assert_eq!(error.extra.get("limit").and_then(|value| value.as_str()), Some("sessions"));
+    assert_eq!(
+        error.extra.get("limit").and_then(|value| value.as_str()),
+        Some("sessions")
+    );
 }
 
 #[tokio::test]
@@ -312,11 +412,25 @@ async fn closing_a_session_ends_it() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
     let principal = harness.principal();
-    let created = sessions.create(&principal, &harness.create(None)).await.expect("created");
-    let closed = sessions.close(&principal, &created.id).await.expect("closed");
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    let closed = sessions
+        .close(&principal, &created.id)
+        .await
+        .expect("closed");
     assert_eq!(closed.state, SessionState::Closed);
     let error = sessions
-        .send(&principal, &created.id, &SendMessage { input: json!({}), interrupt: false, idempotency_key: "x".into() })
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({}),
+                interrupt: false,
+                idempotency_key: "x".into(),
+            },
+        )
         .await
         .expect_err("closed");
     assert_eq!(error.kind, ProblemKind::Conflict);
@@ -327,9 +441,15 @@ async fn upgrade_pins_the_current_revision_for_the_next_cold_start() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
     let principal = harness.principal();
-    let created = sessions.create(&principal, &harness.create(None)).await.expect("created");
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
     assert_eq!(created.revision.to_string(), "r-1");
-    let upgraded = sessions.upgrade(&principal, &created.id).await.expect("upgraded");
+    let upgraded = sessions
+        .upgrade(&principal, &created.id)
+        .await
+        .expect("upgraded");
     // No newer revision exists, so the pin stays; the call is still allowed.
     assert_eq!(upgraded.revision.to_string(), "r-1");
 }
@@ -338,7 +458,10 @@ async fn upgrade_pins_the_current_revision_for_the_next_cold_start() {
 async fn an_idle_session_goes_cold() {
     let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
-    let created = sessions.create(&harness.principal(), &harness.create(None)).await.expect("created");
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
     let row = harness.until(&created.id, SessionState::Cold).await;
     assert!(row.pod_handle.is_none(), "the pod is finished");
@@ -349,7 +472,11 @@ async fn an_idle_session_goes_cold() {
 #[tokio::test]
 async fn a_session_past_its_lifetime_closes() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(1), 5).await;
-    let created = harness.sessions().create(&harness.principal(), &harness.create(None)).await.expect("created");
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
     harness.until(&created.id, SessionState::Closed).await;
     shutdown.cancel();
@@ -368,22 +495,42 @@ async fn an_interrupt_cancels_the_running_turn() {
     let (engine, shutdown) = start(harness.deps.clone());
     for _ in 0..40 {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-        let turns = daimyo_store::sessions::turns(&mut conn, &created.id).await.unwrap();
+        let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
-        if turns.iter().any(|turn| turn.state == daimyo_types::run::RunState::Running) {
+        if turns
+            .iter()
+            .any(|turn| turn.state == daimyo_types::run::RunState::Running)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     sessions
-        .send(&principal, &created.id, &SendMessage { input: json!({"n": 2}), interrupt: true, idempotency_key: "next".into() })
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: true,
+                idempotency_key: "next".into(),
+            },
+        )
         .await
         .expect("interrupts");
     tokio::time::sleep(Duration::from_secs(3)).await;
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    let turns = daimyo_store::sessions::turns(&mut conn, &created.id).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
     conn.close().await.unwrap();
-    assert!(turns.iter().any(|turn| turn.state == daimyo_types::run::RunState::Canceled), "the running turn was canceled: {turns:?}");
+    assert!(
+        turns
+            .iter()
+            .any(|turn| turn.state == daimyo_types::run::RunState::Canceled),
+        "the running turn was canceled: {turns:?}"
+    );
     shutdown.cancel();
     engine.await.expect("stops");
 }
@@ -391,7 +538,11 @@ async fn an_interrupt_cancels_the_running_turn() {
 #[tokio::test]
 async fn a_crashed_engine_is_adopted() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
-    let created = harness.sessions().create(&harness.principal(), &harness.create(None)).await.expect("created");
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
     tokio::time::sleep(Duration::from_millis(300)).await;
     shutdown.cancel();
@@ -451,7 +602,8 @@ impl RecordingBackend {
 impl Backend for RecordingBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.specs.lock().expect("lock").push(spec.clone());
-        let (agent, seen) = agent::ScriptedAgent::spawn_recording(std::sync::Arc::clone(&self.seen)).await;
+        let (agent, seen) =
+            agent::ScriptedAgent::spawn_recording(std::sync::Arc::clone(&self.seen)).await;
         let _ = seen;
         let (handle, _url) = self.inner.start(spec).await?;
         Ok((handle, agent.url().clone()))
@@ -524,13 +676,27 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
     let sessions = harness.sessions();
     let principal = harness.principal();
     let created = sessions
-        .create(&principal, &harness.create(Some(json!({"sleepMs": 1500, "n": 1}))))
+        .create(
+            &principal,
+            &harness.create(Some(json!({"sleepMs": 1500, "n": 1}))),
+        )
         .await
         .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
-    until_turn(&harness, &created.id, |turn| turn.state == daimyo_types::run::RunState::Running).await;
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == daimyo_types::run::RunState::Running
+    })
+    .await;
     sessions
-        .send(&principal, &created.id, &SendMessage { input: json!({"n": 2}), interrupt: false, idempotency_key: "second".into() })
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                idempotency_key: "second".into(),
+            },
+        )
         .await
         .expect("queued");
     let turns = until_turn(&harness, &created.id, |turn| {
@@ -554,7 +720,9 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
     cfg.replica_id = format!("blocked-{}", ulid::Ulid::generate());
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
-        backend: Arc::new(BlockingBackend { url: agent.url().clone() }),
+        backend: Arc::new(BlockingBackend {
+            url: agent.url().clone(),
+        }),
         broker: harness.deps.broker.clone(),
         archive: None,
         metrics: Metrics::new(),
@@ -567,18 +735,33 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
     let sessions = Sessions::new(deps.clone());
     let principal = harness.principal();
     let created = sessions
-        .create(&principal, &harness.create(Some(json!({"mode": "blocked"}))))
+        .create(
+            &principal,
+            &harness.create(Some(json!({"mode": "blocked"}))),
+        )
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
     let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
     assert_eq!(turns[0].state, daimyo_types::run::RunState::NeedsReview);
     assert_eq!(
-        turns[0].blocked.as_ref().and_then(|b| b.get("reason")).and_then(Value::as_str),
+        turns[0]
+            .blocked
+            .as_ref()
+            .and_then(|b| b.get("reason"))
+            .and_then(Value::as_str),
         Some("awaiting_input")
     );
     sessions
-        .send(&principal, &created.id, &SendMessage { input: json!({"mode": "echo"}), interrupt: false, idempotency_key: "reply".into() })
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"mode": "echo"}),
+                interrupt: false,
+                idempotency_key: "reply".into(),
+            },
+        )
         .await
         .expect("the reply is the next turn");
     let turns = until_turn(&harness, &created.id, |turn| {
@@ -610,10 +793,15 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
         workflow: None,
     });
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    let row = daimyo_store::orgs::get(&mut conn, ORG).await.unwrap().unwrap();
+    let row = daimyo_store::orgs::get(&mut conn, ORG)
+        .await
+        .unwrap()
+        .unwrap();
     let mut spec = row.spec.clone();
     spec["storage"] = json!({"bucket": "daimyo-dev"});
-    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2).await.unwrap();
+    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+        .await
+        .unwrap();
     conn.close().await.unwrap();
 
     let sessions = Sessions::new(deps.clone());
@@ -656,7 +844,15 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
     engine.await.expect("stops");
 
     sessions
-        .send(&principal, &created.id, &SendMessage { input: json!({"n": 2}), interrupt: false, idempotency_key: "resume".into() })
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                idempotency_key: "resume".into(),
+            },
+        )
         .await
         .expect("resumed");
     let (engine, shutdown) = start(deps);
@@ -667,7 +863,11 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
     shutdown.cancel();
     engine.await.expect("stops");
 
-    let launches: Vec<_> = backend.specs().into_iter().filter(|spec| spec.restore.is_some()).collect();
+    let launches: Vec<_> = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.restore.is_some())
+        .collect();
     assert_eq!(launches.len(), 1, "the resume launch carried a restore URL");
     let resumed: Vec<_> = backend
         .messages()
@@ -675,17 +875,38 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
         .filter_map(|message| message.run.session)
         .filter(|session| session.resumed)
         .collect();
-    assert_eq!(resumed.len(), 1, "one turn after the resume carries resumed=true");
-    assert_eq!(resumed[0].checkpoint.as_ref().map(|c| c.label.as_str()), Some("noted"));
-    assert!(resumed[0].history.is_some(), "a resume carries the transcript");
+    assert_eq!(
+        resumed.len(),
+        1,
+        "one turn after the resume carries resumed=true"
+    );
+    assert_eq!(
+        resumed[0].checkpoint.as_ref().map(|c| c.label.as_str()),
+        Some("noted")
+    );
+    assert!(
+        resumed[0].history.is_some(),
+        "a resume carries the transcript"
+    );
     let history = resumed[0].history.clone().unwrap();
     let bytes = serde_json::to_vec(&history).unwrap().len();
-    assert!(bytes <= 256 * 1024, "history is capped at 256 KiB, got {bytes}");
+    assert!(
+        bytes <= 256 * 1024,
+        "history is capped at 256 KiB, got {bytes}"
+    );
     let kept_bulk = history
         .iter()
-        .filter(|entry| entry.input.as_ref().is_some_and(|input| input.get("pad").is_some()))
+        .filter(|entry| {
+            entry
+                .input
+                .as_ref()
+                .is_some_and(|input| input.get("pad").is_some())
+        })
         .count();
-    assert!(kept_bulk < 300, "the oldest bulk turns were dropped first, kept {kept_bulk}");
+    assert!(
+        kept_bulk < 300,
+        "the oldest bulk turns were dropped first, kept {kept_bulk}"
+    );
 }
 
 struct Spendthrift;
@@ -707,7 +928,10 @@ impl ModelKeys for Spendthrift {
 async fn a_turn_past_its_model_budget_fails() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
-    let issuer = Arc::new(RunTokenIssuer::new(Url::parse("https://daimyo.test").unwrap(), signer));
+    let issuer = Arc::new(RunTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
     let broker = Arc::new(Broker::new(
         Arc::new(Spendthrift),
         issuer,
@@ -741,7 +965,10 @@ async fn a_turn_past_its_model_budget_fails() {
     let (engine, shutdown) = start(deps);
     let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
     assert_eq!(turns[0].state, daimyo_types::run::RunState::Failed);
-    assert_eq!(turns[0].failure_reason, Some(daimyo_types::run::FailureReason::Budget));
+    assert_eq!(
+        turns[0].failure_reason,
+        Some(daimyo_types::run::FailureReason::Budget)
+    );
     shutdown.cancel();
     engine.await.expect("stops");
 }
