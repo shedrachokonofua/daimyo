@@ -21,8 +21,8 @@ spec:
         agent: { const: marrow, description: "The agent under test; the workflow steps are pinned to it." }
         operation: { const: shape, description: "The operation of the agent under test." }
         evaluator: { const: score-evaluator, description: "The scoring job." }
-        endpointA: { type: string, description: "Endpoint name the A-side runs resolve." }
-        endpointB: { type: string, description: "Endpoint name the B-side runs resolve." }
+        endpointA: { type: string, description: "Endpoint name the A-side tasks resolve." }
+        endpointB: { type: string, description: "Endpoint name the B-side tasks resolve." }
   steps:
     - id: read
       agent: { agent: dataset-reader, operation: read, input: '{"dataset": input.dataset}' }
@@ -31,7 +31,7 @@ spec:
         items: 'steps.read.output.rows'
         maxConcurrency: 5
         steps:
-          - id: runA
+          - id: taskA
             agent:
               {
                 agent: marrow,
@@ -39,7 +39,7 @@ spec:
                 endpoint: 'input.endpointA',
                 input: '{"prompt": item.prompt}',
               }
-          - id: runB
+          - id: taskB
             agent:
               {
                 agent: marrow,
@@ -52,12 +52,12 @@ spec:
               {
                 agent: score-evaluator,
                 operation: score,
-                input: '{"output": steps.runA.output, "expected": item.expected, "endpoint": input.endpointA}',
+                input: '{"output": steps.taskA.output, "expected": item.expected, "endpoint": input.endpointA}',
               }
           - id: scoreB
             agent:
               {
                 agent: score-evaluator,
                 operation: score,
-                input: '{"output": steps.runB.output, "expected": item.expected, "endpoint": input.endpointB}',
+                input: '{"output": steps.taskB.output, "expected": item.expected, "endpoint": input.endpointB}',
               }

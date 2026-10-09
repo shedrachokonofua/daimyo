@@ -37,7 +37,7 @@
 
 ## Task E — Tool permission policies and approvals (§9.4)
 
-**Owns:** `daimyo-types` (policy types on `mcp` grants and `harness.tools`), sidecar policy engine (CEL `when` via a small embedded evaluator or a decision call to the API) + MCP `tools/call` hold, sidecar decision endpoint for harness permission hooks, harness runner wiring (Claude Code `--permission-prompt-tool` as a local MCP tool served by the sidecar, Codex approval policy, omp permissions), approvals generalization (workflow human tasks and tool approvals share the `approvals` table, routes, MCP tools, CLI), `daimyo.approval.v1` events, audit.
+**Owns:** `daimyo-types` (policy types on `mcp` grants and `harness.tools`), sidecar policy engine (CEL `when` via a small embedded evaluator or a decision call to the API) + MCP `tools/call` hold, sidecar decision endpoint for harness permission hooks, harness runner wiring (Claude Code `--permission-prompt-tool` as a local MCP tool served by the sidecar, Codex approval policy, omp permissions), approvals generalization (workflow approvals and tool approvals share the `approvals` table, routes, MCP tools, CLI), `daimyo.approval.v1` events, audit.
 **Tests:** allow/deny/ask/auto per tool and glob; `ask` holds the call until resolved (once/session/deny) and denies at timeout; harness bash call gated through the hook; deny hides the tool from `tools/list`; audit rows per decision.
 
 ## Task F — `s3` grant, files, mounts (§11c.1–2)

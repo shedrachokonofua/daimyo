@@ -63,7 +63,7 @@ spec:
                       description: Revision to route to.
                       type: string
                     weight:
-                      description: Share of new runs routed here (0–100), for canaries (§15.3).
+                      description: Share of new tasks routed here (0–100), for canaries (§15.3).
                       format: uint8
                       maximum: 255.0
                       minimum: 0.0
@@ -149,15 +149,15 @@ spec:
                           - required:
                             - secret
                           - required:
-                            - runToken
+                            - taskToken
                           properties:
-                            runToken:
+                            taskToken:
                               description: |-
-                                A run token with the configured `aud`, for MCP servers that trust
+                                A task token with the configured `aud`, for MCP servers that trust
                                 Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
                               properties:
                                 audience:
-                                  description: Audience the run token is minted for.
+                                  description: Audience the task token is minted for.
                                   type: string
                               required:
                               - audience
@@ -301,7 +301,7 @@ spec:
                   type: string
                 type: array
               sessions:
-                description: Session support (§11a.1); absent means one-shot runs only.
+                description: Session support (§11a.1); absent means one-shot tasks only.
                 nullable: true
                 properties:
                   enabled:
@@ -324,14 +324,14 @@ spec:
                 default: []
                 description: Event triggers.
                 items:
-                  description: A trigger starting runs from NATS events (§6.1).
+                  description: A trigger starting tasks from NATS events (§6.1).
                   properties:
                     filter:
-                      description: CEL filter deciding whether to start a run.
+                      description: CEL filter deciding whether to start a task.
                       nullable: true
                       type: string
                     input:
-                      description: CEL expression building the run input.
+                      description: CEL expression building the task input.
                       nullable: true
                       type: string
                     operation:

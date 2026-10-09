@@ -2,7 +2,7 @@
 # Daimyo M1 end-to-end gate on the real aether cluster (Task 13).
 #
 # Creates a disposable install in namespaces `daimyo-e2e-<id>` (system),
-# `org-<org>` (config), `<org>-runs` (runs), runs the acceptance probes, and
+# `org-<org>` (config), `<org>-tasks` (tasks), runs the acceptance probes, and
 # tears everything down, including the registry deploy token. The daimyo
 # CRDs are cluster-wide and shared with the production install: the gate
 # creates only the ones that are missing and deletes only those it created
@@ -20,10 +20,10 @@
 #
 # What it verifies (spec §21 M1 row + §22):
 #   1. `daimyoctl run <org>/marrow/echo.say --follow` ends `succeeded`.
-#   2. The run pod used `runtimeClassName: kata` and actually runs under Kata.
+#   2. The task pod used `runtimeClassName: kata` and actually runs under Kata.
 #   3. The agent container's env + files contain no grant token; the grants
-#      Secret and pod are deleted after the run.
-#   4. Killing the server pod mid-run of a slow echo still ends `succeeded`
+#      Secret and pod are deleted after the task.
+#   4. Killing the server pod mid-task of a slow echo still ends `succeeded`
 #      (lease adoption by the replacement replica... here: the single
 #      replica restarts and readopts; with 1 replica the Deployment
 #      recreates the pod and the engine reattaches).
@@ -52,7 +52,7 @@ fi
 ORG="e2e${ID:0:5}"
 SYS_NS="daimyo-e2e-${ID}"
 CFG_NS="org-${ORG}"
-RUNS_NS="${ORG}-runs"
+TASKS_NS="${ORG}-tasks"
 RELEASE="daimyo-e2e-${ID}"
 if [[ "$RELEASE" == *daimyo* ]]; then FULLNAME="$RELEASE"; else FULLNAME="$RELEASE-daimyo"; fi
 
@@ -72,17 +72,17 @@ teardown() {
   local code=$?
   if [ "$KEEP" -eq 1 ]; then
     printf '\n--keep: leaving namespaces %s %s %s, CRDs, and deploy token %s behind.\n' \
-      "$SYS_NS" "$CFG_NS" "$RUNS_NS" "${TOKEN_ID:-?}" >&2
+      "$SYS_NS" "$CFG_NS" "$TASKS_NS" "${TOKEN_ID:-?}" >&2
     printf 'workdir: %s\n' "$WORK" >&2
     exit "$code"
   fi
   set +e
-  log "teardown: deleting namespaces $SYS_NS $CFG_NS $RUNS_NS"
-  "${KUBECTL[@]}" delete ns "$SYS_NS" "$CFG_NS" "$RUNS_NS" --wait=false >/dev/null 2>&1
+  log "teardown: deleting namespaces $SYS_NS $CFG_NS $TASKS_NS"
+  "${KUBECTL[@]}" delete ns "$SYS_NS" "$CFG_NS" "$TASKS_NS" --wait=false >/dev/null 2>&1
   # The Org is cluster-scoped, so the namespace deletes above miss it.
   "${KUBECTL[@]}" delete org.daimyo.shdr.ch "$ORG" --wait=false >/dev/null 2>&1
   for crd in ${CREATED_CRDS[@]+"${CREATED_CRDS[@]}"}; do
-    log "teardown: deleting CRD $crd (created by this run)"
+    log "teardown: deleting CRD $crd (created by this task)"
     "${KUBECTL[@]}" delete crd "$crd" --wait=false >/dev/null 2>&1
   done
   # ClusterRole/Binding names contain the release: delete by label-free names.
@@ -165,7 +165,7 @@ log "deploy token id: $TOKEN_ID ($TOKEN_USER)"
 # --- 2. namespaces -----------------------------------------------------------
 # NOTE: aether's admission stamps every new namespace with default labels
 # (`tier=unclassified`, `owner=unknown`, ...), so our labels need --overwrite.
-log "creating namespaces $SYS_NS (platform) $CFG_NS (guest) $RUNS_NS (sandbox)"
+log "creating namespaces $SYS_NS (platform) $CFG_NS (guest) $TASKS_NS (sandbox)"
 "${KUBECTL[@]}" create ns "$SYS_NS" >/dev/null
 "${KUBECTL[@]}" label ns "$SYS_NS" --overwrite \
   aether.shdr.ch/tier=platform aether.shdr.ch/owner=daimyo-e2e \
@@ -176,13 +176,13 @@ log "creating namespaces $SYS_NS (platform) $CFG_NS (guest) $RUNS_NS (sandbox)"
   aether.shdr.ch/tier=guest aether.shdr.ch/owner=daimyo-e2e \
   aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
   app.kubernetes.io/part-of=daimyo-e2e >/dev/null
-"${KUBECTL[@]}" create ns "$RUNS_NS" >/dev/null
-"${KUBECTL[@]}" label ns "$RUNS_NS" --overwrite \
+"${KUBECTL[@]}" create ns "$TASKS_NS" >/dev/null
+"${KUBECTL[@]}" label ns "$TASKS_NS" --overwrite \
   aether.shdr.ch/tier=sandbox aether.shdr.ch/owner=daimyo-e2e \
   aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
   app.kubernetes.io/part-of=daimyo-e2e >/dev/null
 
-for ns in "$SYS_NS" "$CFG_NS" "$RUNS_NS"; do
+for ns in "$SYS_NS" "$CFG_NS" "$TASKS_NS"; do
   "${KUBECTL[@]}" -n "$ns" create secret docker-registry daimyo-e2e-registry \
     --docker-server="$REGISTRY" --docker-username="$TOKEN_USER" \
     --docker-password="$TOKEN_PASS" >/dev/null
@@ -273,23 +273,23 @@ log "rendering chart (release $RELEASE, fullname $FULLNAME)"
   --set config.nats.default.url="nats://${NATS_SVC}:4222" \
   > "$WORK/chart.yaml"
 
-log "applying chart (release-ns objects to $SYS_NS, runs-ns RBAC to $RUNS_NS)"
-python3 - "$WORK/chart.yaml" "$SYS_NS" "$RUNS_NS" <<'EOF'
+log "applying chart (release-ns objects to $SYS_NS, tasks-ns RBAC to $TASKS_NS)"
+python3 - "$WORK/chart.yaml" "$SYS_NS" "$TASKS_NS" <<'EOF'
 import sys
 import yaml
-path, sys_ns, runs_ns = sys.argv[1], sys.argv[2], sys.argv[3]
+path, sys_ns, tasks_ns = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path) as fh:
     docs = [d for d in yaml.safe_load_all(fh) if d]
-sys_docs = [d for d in docs if d.get("metadata", {}).get("namespace", sys_ns) != runs_ns]
-runs_docs = [d for d in docs if d.get("metadata", {}).get("namespace") == runs_ns]
+sys_docs = [d for d in docs if d.get("metadata", {}).get("namespace", sys_ns) != tasks_ns]
+tasks_docs = [d for d in docs if d.get("metadata", {}).get("namespace") == tasks_ns]
 with open(path + ".sys", "w") as fh:
     yaml.safe_dump_all(sys_docs, fh, default_flow_style=False)
-with open(path + ".runs", "w") as fh:
-    yaml.safe_dump_all(runs_docs, fh, default_flow_style=False)
-print(f"sys={len(sys_docs)} runs={len(runs_docs)}")
+with open(path + ".tasks", "w") as fh:
+    yaml.safe_dump_all(tasks_docs, fh, default_flow_style=False)
+print(f"sys={len(sys_docs)} tasks={len(tasks_docs)}")
 EOF
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml.sys" >/dev/null
-"${KUBECTL[@]}" -n "$RUNS_NS" apply -f "$WORK/chart.yaml.runs" >/dev/null
+"${KUBECTL[@]}" -n "$TASKS_NS" apply -f "$WORK/chart.yaml.tasks" >/dev/null
 # Guard: every namespaced object must land in a disposable e2e namespace —
 # never `default` (an early revision applied the whole chart without `-n`).
 leaked=$("${KUBECTL[@]}" -n default get pods,sts,deploy,svc,cm,jobs,secrets,configmaps,netpol \
@@ -334,9 +334,9 @@ EOF
 echo "$MIGRATE_PATCH" | sed "s/MIGRATE_NAME/${RELEASE}-migrate/" > "$WORK/migrate.yaml"
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/migrate.yaml" >/dev/null
 # --- 6. network policies -------------------------------------------------------
-log "applying NetworkPolicies in $RUNS_NS"
+log "applying NetworkPolicies in $TASKS_NS"
 sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WORK/netpol.yaml"
-"${KUBECTL[@]}" -n "$RUNS_NS" apply -f "$WORK/netpol.yaml" >/dev/null
+"${KUBECTL[@]}" -n "$TASKS_NS" apply -f "$WORK/netpol.yaml" >/dev/null
 
 # --- 7. org/project/agent ------------------------------------------------------
 ISSUER_URL="http://test-issuer.${SYS_NS}.svc:8080"
@@ -386,7 +386,7 @@ done
 # --- 9. daimyoctl run ------------------------------------------------------------
 # `daimyoctl` runs from its image as a Job in the system ns (per the task
 # brief). The Job YAML carries the input ConfigMap mount directly, so no
-# `kubectl create job` + patch dance: one file per run, applied and waited on.
+# `kubectl create job` + patch dance: one file per task, applied and waited on.
 ctl_job_yaml() { # <job-name> <cm-name>
   cat > "$WORK/$1.yaml" <<EOF
 apiVersion: batch/v1
@@ -448,57 +448,57 @@ EOF
 echo '{"text":"hello e2e"}' > "$IN_JSON"
 echo '{"text":"slow e2e","sleepMs":30000}' > "$SLOW_JSON"
 
-log "=== RUN 1 (fast): daimyoctl output follows ==="
+log "=== TASK 1 (fast): daimyoctl output follows ==="
 "${KUBECTL[@]}" -n "$SYS_NS" create configmap "e2e-in-${ID}" \
   --from-file=in.json="$IN_JSON" >/dev/null
-ctl_job_yaml e2e-ctl-run1 "e2e-in-${ID}"
+ctl_job_yaml e2e-ctl-task1 "e2e-in-${ID}"
 # The sweeper deletes the pod + grants Secret within seconds of terminal
-# state, so a watcher snapshots them (pod JSON, secret JSON) while the run
+# state, so a watcher snapshots them (pod JSON, secret JSON) while the task
 # is live; the kata/no-secret evidence below reads the snapshots.
 (
   for _ in $(seq 1 300); do
-    pod=$("${KUBECTL[@]}" -n "$RUNS_NS" get pod \
+    pod=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod \
       -l "daimyo.shdr.ch/agent=echo" -o json 2>/dev/null || true)
     name=$(echo "$pod" | python3 -c \
       "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
     if [ -n "$name" ]; then
-      echo "$pod" > "$WORK/runpod.json"
-      echo "$name" > "$WORK/runpod.name"
-      if gjson=$("${KUBECTL[@]}" -n "$RUNS_NS" get secret "${name}-grants" -o json 2>/dev/null); then
+      echo "$pod" > "$WORK/taskpod.json"
+      echo "$name" > "$WORK/taskpod.name"
+      if gjson=$("${KUBECTL[@]}" -n "$TASKS_NS" get secret "${name}-grants" -o json 2>/dev/null); then
         printf '%s' "$gjson" > "$WORK/grants.json"
         echo "snapshotted ${name}-grants" > "$WORK/grants.ok"
       fi
       # Keep refreshing while live; stop once both objects are gone.
       sleep 2
-      "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$name" >/dev/null 2>&1 || break
+      "${KUBECTL[@]}" -n "$TASKS_NS" get pod "$name" >/dev/null 2>&1 || break
     else
       sleep 2
     fi
   done
 ) &
 WATCHER=$!
-"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-run1.yaml" >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run1 --timeout=600s >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run1 | tee "$WORK/run1.log"
-grep -q "succeeded" "$WORK/run1.log" || { kill "$WATCHER" 2>/dev/null; fail "run 1 did not end succeeded"; }
-RUN1_ID=$(grep -oE 'run [A-Z0-9]{26} is' "$WORK/run1.log" | head -n 1 | cut -d' ' -f2 || true)
-[ -n "$RUN1_ID" ] || { kill "$WATCHER" 2>/dev/null; fail "could not parse run 1 id from daimyoctl output"; }
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-task1.yaml" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-task1 --timeout=600s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-task1 | tee "$WORK/task1.log"
+grep -q "succeeded" "$WORK/task1.log" || { kill "$WATCHER" 2>/dev/null; fail "task 1 did not end succeeded"; }
+TASK1_ID=$(grep -oE 'task [A-Z0-9]{26} is' "$WORK/task1.log" | head -n 1 | cut -d' ' -f2 || true)
+[ -n "$TASK1_ID" ] || { kill "$WATCHER" 2>/dev/null; fail "could not parse task 1 id from daimyoctl output"; }
 sleep 5  # let the watcher grab a final snapshot, then stop it
 kill "$WATCHER" 2>/dev/null || true
 wait "$WATCHER" 2>/dev/null || true
-[ -f "$WORK/runpod.name" ] || fail "watcher never saw the run pod"
-RUN_POD=$(cat "$WORK/runpod.name")
-log "run 1 id: ${RUN1_ID} — pod ${RUN_POD} — ended succeeded"
+[ -f "$WORK/taskpod.name" ] || fail "watcher never saw the task pod"
+TASK_POD=$(cat "$WORK/taskpod.name")
+log "task 1 id: ${TASK1_ID} — pod ${TASK_POD} — ended succeeded"
 
 # --- 10. kata + no-secret + cleanup checks ---------------------------------------
-# Everything here reads the watcher's snapshots ($WORK/runpod.json,
+# Everything here reads the watcher's snapshots ($WORK/taskpod.json,
 # $WORK/grants.json): the live objects are usually swept by now, and their
 # absence below is itself asserted.
-RUN_POD=$(cat "$WORK/runpod.name")
-GRANTS_SECRET="${RUN_POD}-grants"
+TASK_POD=$(cat "$WORK/taskpod.name")
+GRANTS_SECRET="${TASK_POD}-grants"
 
 log "=== KATA EVIDENCE ==="
-python3 - "$WORK/runpod.json" <<'EOF' | tee "$WORK/kata.log"
+python3 - "$WORK/taskpod.json" <<'EOF' | tee "$WORK/kata.log"
 import json, sys
 pod = json.load(open(sys.argv[1]))["items"][0]
 print("runtimeClassName:", pod["spec"].get("runtimeClassName"))
@@ -507,10 +507,10 @@ print("agent image:", [c.get("image") for c in pod["spec"]["containers"] if c["n
 print("sidecar image:", [c.get("image") for c in pod["spec"].get("initContainers", []) if c["name"] == "daimyo-sidecar"])
 EOF
 grep -q "runtimeClassName: kata" "$WORK/kata.log" || fail "runtimeClassName is not kata"
-NODE=$(python3 -c "import json,sys; print(json.load(open('$WORK/runpod.json'))['items'][0]['spec'].get('nodeName'))")
+NODE=$(python3 -c "import json,sys; print(json.load(open('$WORK/taskpod.json'))['items'][0]['spec'].get('nodeName'))")
 "${KUBECTL[@]}" get node "$NODE" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}{"\n"}' | tee -a "$WORK/kata.log"
 # Kata execution (not just scheduling): the pod ran on an amd64 node under
-# the kata RuntimeClass, and the run streamed events to completion.
+# the kata RuntimeClass, and the task streamed events to completion.
 
 log "=== NO-SECRET CHECK (agent container env + files) ==="
 TOKEN_VALUE=$(python3 - "$WORK/grants.json" <<'EOF' 2>/dev/null || true
@@ -521,7 +521,7 @@ EOF
 )
 [ -n "$TOKEN_VALUE" ] || fail "watcher never snapshotted the grants Secret"
 log "grants token snapshotted (${#TOKEN_VALUE} chars)"
-python3 - "$WORK/runpod.json" <<'EOF' | tee "$WORK/env.log"
+python3 - "$WORK/taskpod.json" <<'EOF' | tee "$WORK/env.log"
 import json, sys
 pod = json.load(open(sys.argv[1]))["items"][0]
 agent = [c for c in pod["spec"]["containers"] if c["name"] == "agent"][0]
@@ -533,75 +533,75 @@ print("agent mounts:", mounts)
 print("agent env:", sorted(v["name"] for v in agent.get("env", [])))
 EOF
 log "agent container neither mounts the grants Secret nor uses valueFrom env"
-if "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" >/dev/null 2>&1; then
-  "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- env | tee "$WORK/env-live.log"
+if "${KUBECTL[@]}" -n "$TASKS_NS" get pod "$TASK_POD" >/dev/null 2>&1; then
+  "${KUBECTL[@]}" -n "$TASKS_NS" exec "$TASK_POD" -c agent -- env | tee "$WORK/env-live.log"
   grep -q "$TOKEN_VALUE" "$WORK/env-live.log" && fail "grant token found in agent env" || true
   log "agent live env contains no grant token"
-  "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c \
+  "${KUBECTL[@]}" -n "$TASKS_NS" exec "$TASK_POD" -c agent -- sh -c \
     'find / -xdev -type f \( -path /proc -o -path /sys \) -prune -o -type f -print 2>/dev/null | head -n 200' \
     | tee "$WORK/files.log"
   while IFS= read -r f; do
-    "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c "cat '$f' 2>/dev/null" \
+    "${KUBECTL[@]}" -n "$TASKS_NS" exec "$TASK_POD" -c agent -- sh -c "cat '$f' 2>/dev/null" \
       | grep -q "$TOKEN_VALUE" && fail "grant token found in agent file $f" || true
   done < "$WORK/files.log"
   log "agent files contain no grant token"
 else
-  log "(run pod already swept; spec assertions + deletion assertions stand)"
+  log "(task pod already swept; spec assertions + deletion assertions stand)"
 fi
 
-log "waiting for post-run sweep (Secret + pod deleted)"
+log "waiting for post-task sweep (Secret + pod deleted)"
 for _ in $(seq 1 60); do
-  "${KUBECTL[@]}" -n "$RUNS_NS" get secret "$GRANTS_SECRET" >/dev/null 2>&1 || break
+  "${KUBECTL[@]}" -n "$TASKS_NS" get secret "$GRANTS_SECRET" >/dev/null 2>&1 || break
   sleep 5
 done
-"${KUBECTL[@]}" -n "$RUNS_NS" get secret "$GRANTS_SECRET" >/dev/null 2>&1 \
+"${KUBECTL[@]}" -n "$TASKS_NS" get secret "$GRANTS_SECRET" >/dev/null 2>&1 \
   && fail "grants Secret $GRANTS_SECRET still exists" || log "grants Secret deleted"
 for _ in $(seq 1 60); do
-  "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" >/dev/null 2>&1 || break
+  "${KUBECTL[@]}" -n "$TASKS_NS" get pod "$TASK_POD" >/dev/null 2>&1 || break
   sleep 5
 done
-"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" >/dev/null 2>&1 \
-  && fail "run pod $RUN_POD still exists" || log "run pod deleted"
+"${KUBECTL[@]}" -n "$TASKS_NS" get pod "$TASK_POD" >/dev/null 2>&1 \
+  && fail "task pod $TASK_POD still exists" || log "task pod deleted"
 
 # --- 11. adoption -----------------------------------------------------------------
-log "=== RUN 2 (slow, kill server mid-run): daimyoctl output follows ==="
+log "=== TASK 2 (slow, kill server mid-task): daimyoctl output follows ==="
 "${KUBECTL[@]}" -n "$SYS_NS" create configmap "e2e-slow-${ID}" \
   --from-file=in.json="$SLOW_JSON" >/dev/null
-ctl_job_yaml e2e-ctl-run2 "e2e-slow-${ID}"
-"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-run2.yaml" >/dev/null
-# Evidence capture for the adoption run: sample the run-namespace pod list
+ctl_job_yaml e2e-ctl-task2 "e2e-slow-${ID}"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-task2.yaml" >/dev/null
+# Evidence capture for the adoption task: sample the task-namespace pod list
 # every 5s (duplicate-launch detection) and keep the server log around the
 # kill (transition ordering), so a failed adoption is diagnosable afterwards.
-: > "$WORK/run2-pods.log"
+: > "$WORK/task2-pods.log"
 (
   while :; do
-    printf '%s ' "$(date -u +%H:%M:%S)" >> "$WORK/run2-pods.log"
-    "${KUBECTL[@]}" -n "$RUNS_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name}={.status.phase}{" "}{end}' >> "$WORK/run2-pods.log" 2>/dev/null
-    printf '\n' >> "$WORK/run2-pods.log"
+    printf '%s ' "$(date -u +%H:%M:%S)" >> "$WORK/task2-pods.log"
+    "${KUBECTL[@]}" -n "$TASKS_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name}={.status.phase}{" "}{end}' >> "$WORK/task2-pods.log" 2>/dev/null
+    printf '\n' >> "$WORK/task2-pods.log"
     sleep 5
   done
 ) &
 POD_WATCHER=$!
-: > "$WORK/server-run2.log"
-( "${KUBECTL[@]}" -n "$SYS_NS" logs -f "deploy/${FULLNAME}-server" >> "$WORK/server-run2.log" 2>&1 ) &
+: > "$WORK/server-task2.log"
+( "${KUBECTL[@]}" -n "$SYS_NS" logs -f "deploy/${FULLNAME}-server" >> "$WORK/server-task2.log" 2>&1 ) &
 SERVER_TAIL=$!
 sleep 10
-log "deleting server pod mid-run"
+log "deleting server pod mid-task"
 "${KUBECTL[@]}" -n "$SYS_NS" delete pod -l "app.kubernetes.io/name=daimyo,app.kubernetes.io/component=server" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
-log "server back; waiting for run 2 to complete"
-"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run2 --timeout=600s >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run2 | tee "$WORK/run2.log"
+log "server back; waiting for task 2 to complete"
+"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-task2 --timeout=600s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-task2 | tee "$WORK/task2.log"
 kill "$POD_WATCHER" "$SERVER_TAIL" >/dev/null 2>&1
 wait "$POD_WATCHER" "$SERVER_TAIL" >/dev/null 2>&1
-log "=== RUN 2 EVIDENCE: run-ns pods over time ==="
-awk '{print}' "$WORK/run2-pods.log" | sort -u -k2 | tee "$WORK/run2-pods-uniq.log" >&2
-RUN2_ID="$(awk '/^run /{print $2; exit}' "$WORK/run2.log" 2>/dev/null)"
-log "=== RUN 2 EVIDENCE: server log lines for the run ==="
-grep -E "${RUN2_ID:-}" "$WORK/server-run2.log" | tail -n 40 | tee "$WORK/run2-server.log" >&2 || true
-grep -q "succeeded" "$WORK/run2.log" || fail "run 2 (adoption) did not end succeeded"
-log "run 2 ended succeeded after server kill (adoption)"
+log "=== TASK 2 EVIDENCE: task-ns pods over time ==="
+awk '{print}' "$WORK/task2-pods.log" | sort -u -k2 | tee "$WORK/task2-pods-uniq.log" >&2
+TASK2_ID="$(awk '/^task /{print $2; exit}' "$WORK/task2.log" 2>/dev/null)"
+log "=== TASK 2 EVIDENCE: server log lines for the task ==="
+grep -E "${TASK2_ID:-}" "$WORK/server-task2.log" | tail -n 40 | tee "$WORK/task2-server.log" >&2 || true
+grep -q "succeeded" "$WORK/task2.log" || fail "task 2 (adoption) did not end succeeded"
+log "task 2 ended succeeded after server kill (adoption)"
 
 
 log ""
-log "E2E GREEN: run1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded."
+log "E2E GREEN: task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded."

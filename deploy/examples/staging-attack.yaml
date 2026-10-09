@@ -3,7 +3,7 @@
 # Applied to the org's configuration namespace:
 #   kubectl --context <host> apply -n org-seven30 -f deploy/examples/staging-attack.yaml
 #
-# The ConfigMap carries the triage form the workflow's humanTask steps load
+# The ConfigMap carries the triage form the workflow's approval steps load
 # via `configmap://siege-schemas/triage.form.json`. The Workflow is the
 # §11.2 example verbatim: a CI webhook starts it, the fake Siege agent
 # (`examples/fake-siege`) attacks staging, each finding goes through human
@@ -40,7 +40,7 @@ spec:
         maxConcurrency: 5
         steps:
           - id: review
-            humanTask:
+            approval:
               title: '"Siege finding: " + item.title'
               assignees: ["group:seven30-developer"]
               form: { $ref: "configmap://siege-schemas/triage.form.json" }

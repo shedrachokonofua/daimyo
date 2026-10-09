@@ -1,10 +1,10 @@
 # NetworkPolicies for the e2e gate (plan P5 + Facts).
 #
 # The harness writes its own policies (aether generates none for ad-hoc
-# namespaces): the runs namespace default-denies and admits only DNS, egress
+# namespaces): the tasks namespace default-denies and admits only DNS, egress
 # to the daimyo API Service in the e2e system namespace, and — for image
 # pulls and the python-slim `pip install` at pod start — broad 80/443 egress;
-# ingress to run pods on 8080 comes only from the daimyo-server pods. The
+# ingress to task pods on 8080 comes only from the daimyo-server pods. The
 # system namespace needs no policies (the cluster baseline only restricts
 # what it explicitly selects).
 #
@@ -13,7 +13,7 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: daimyo-e2e-runs
+  name: daimyo-e2e-tasks
   labels:
     app.kubernetes.io/part-of: daimyo-e2e
 spec:
@@ -50,8 +50,8 @@ spec:
     # `<release>-daimyo-api` Service on 80, plus 8080 directly), and the
     # support Services the server itself dials: the fake LiteLLM admin API
     # (4000) and the test-issuer discovery/JWKS (8080). This policy selects
-    # every pod in the runs ns (only run pods live there); the system ns has
-    # no default-deny, so server→support traffic needs no rule — but run
+    # every pod in the tasks ns (only task pods live there); the system ns has
+    # no default-deny, so server→support traffic needs no rule — but task
     # pods' sidecars need API egress, which the first rule covers.
     - to:
         - namespaceSelector:
@@ -80,7 +80,7 @@ spec:
           protocol: TCP
     # Registry + proxy pulls (GitLab registry, public images, pip): the
     # sandbox tier would declare these per org; the disposable gate allows
-    # them broadly because run images are pinned by digest and the grant
+    # them broadly because task images are pinned by digest and the grant
     # token never enters the agent container.
     - to:
         - namespaceSelector: {}

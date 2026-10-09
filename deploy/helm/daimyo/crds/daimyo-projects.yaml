@@ -45,8 +45,8 @@ spec:
                 description: Project quotas, overriding the org's.
                 nullable: true
                 properties:
-                  concurrentRuns:
-                    description: Concurrent runs allowed; defaults to 10 (§17).
+                  concurrentTasks:
+                    description: Concurrent tasks allowed; defaults to 10 (§17).
                     format: uint32
                     minimum: 0.0
                     nullable: true

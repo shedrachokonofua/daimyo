@@ -1,14 +1,14 @@
 {{- /* NetworkPolicy (plan decision P5): the engine reaches agent pods by pod
-       IP on port 8080, so every `<org>-runs` namespace allows ingress on
+       IP on port 8080, so every `<org>-tasks` namespace allows ingress on
        8080 from `daimyo-system`. One policy per org from values.orgs[]. */ -}}
 {{- if .Values.networkPolicy.create }}
 {{- range $org := .Values.orgs }}
-{{- $runs := $org.runsNamespace | default (printf "%s-runs" $org.name) }}
+{{- $tasks := $org.tasksNamespace | default (printf "%s-tasks" $org.name) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-daimyo-engine
-  namespace: {{ $runs }}
+  namespace: {{ $tasks }}
   labels:
     {{- include "daimyo.labels" $ | nindent 4 }}
 spec:

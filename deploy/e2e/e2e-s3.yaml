@@ -1,7 +1,7 @@
 # In-namespace S3 (rustfs, like the dev stack) for the e2e gate.
 #
 # The server's `storage` config points at this Service and the archive path
-# (run.json on completion) is exercised instead of 403-warning against the
+# (task.json on completion) is exercised instead of 403-warning against the
 # real `s3.home.shdr.ch`. One replica, emptyDir data (disposable). Bucket
 # `daimyo-e2e` is created by the `e2e-s3-init` Job after the server is up
 # (an initContainer would deadlock: it gates the server it needs to talk

@@ -39,14 +39,14 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- end }}
 ---
-{{- /* Per-org Roles in `<org>-runs`: pods, exec, logs, grants Secrets and config ConfigMaps only. */ -}}
+{{- /* Per-org Roles in `<org>-tasks`: pods, exec, logs, grants Secrets and config ConfigMaps only. */ -}}
 {{- range $org := .Values.orgs }}
-{{- $runs := $org.runsNamespace | default (printf "%s-runs" $org.name) }}
+{{- $tasks := $org.tasksNamespace | default (printf "%s-tasks" $org.name) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "daimyo.fullname" $ }}-runs
-  namespace: {{ $runs }}
+  name: {{ include "daimyo.fullname" $ }}-tasks
+  namespace: {{ $tasks }}
   labels:
     {{- include "daimyo.labels" $ | nindent 4 }}
 rules:
@@ -70,13 +70,13 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "daimyo.fullname" $ }}-server
-  namespace: {{ $runs }}
+  namespace: {{ $tasks }}
   labels:
     {{- include "daimyo.labels" $ | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "daimyo.fullname" $ }}-runs
+  name: {{ include "daimyo.fullname" $ }}-tasks
 subjects:
   - kind: ServiceAccount
     name: {{ include "daimyo.serviceAccountName" $ }}

@@ -31,7 +31,7 @@ spec:
                 description: Input schema the workflow run validates against (§11.1).
                 properties:
                   schema:
-                    description: JSON Schema the run input is validated against.
+                    description: JSON Schema the task input is validated against.
                     type: object
                     x-kubernetes-preserve-unknown-fields: true
                 required:
@@ -54,7 +54,7 @@ spec:
                       items:
                         type: object
                       type: array
-                    humanTask:
+                    approval:
                       type: object
                     id:
                       type: string
@@ -93,7 +93,7 @@ spec:
                   description: A trigger starting a workflow run from a NATS event (§11.2).
                   properties:
                     filter:
-                      description: CEL filter deciding whether to start a run.
+                      description: CEL filter deciding whether to start a task.
                       nullable: true
                       type: string
                     input:

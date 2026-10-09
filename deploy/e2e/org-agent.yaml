@@ -4,8 +4,8 @@
 # (the test-issuer URL), `E2E_AGENT_IMAGE` (echo-agent by digest),
 # substituted by the e2e script. The controller derives the config namespace
 # as `org-<org>` from the CR name (`org_from_namespace`), so the namespaced
-# CRs must live in `org-E2E_ORG`; the run namespace is `<org>-runs`
-# (`runs_namespace`), created by the script with the sandbox-tier labels.
+# CRs must live in `org-E2E_ORG`; the task namespace is `<org>-tasks`
+# (`tasks_namespace`), created by the script with the sandbox-tier labels.
 #
 # The agent declares one `model` grant (budget 1 USD on the fake model
 # `e2e-fake`, which the fake LiteLLM accepts) plus the implicit Daimyo API
@@ -22,8 +22,8 @@ spec:
     - issuer: E2E_ISSUER
       audiences: [daimyo]
       principal: {claim: sub, prefix: "user:"}
-  namespaces: {config: org-E2E_ORG, runs: E2E_ORG-runs}
-  quotas: {concurrentRuns: 10}
+  namespaces: {config: org-E2E_ORG, tasks: E2E_ORG-tasks}
+  quotas: {concurrentTasks: 10}
   budget: {monthlyUsd: 500}
   storage: {bucket: daimyo-e2e}
   secrets: {openbaoPath: orgs/e2e}

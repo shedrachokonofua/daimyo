@@ -9,7 +9,7 @@ updated: 2026-10-06
 
 ## 1. Summary
 
-A self-hosted agent control plane that runs agents for every organization hosted on aether (Seven30, Attaining, personal projects) and, from v2, the agent-driven tier of their products. It is the layer AWS sells as Bedrock AgentCore: a registry, isolated execution, per-run identity and credentials, workflows with human steps, events, and an archive of every run. It is designed to be open-sourced.
+A self-hosted agent control plane that runs agents for every organization hosted on aether (Seven30, Attaining, personal projects) and, from v2, the agent-driven tier of their products. It is the layer AWS sells as Bedrock AgentCore: a registry, isolated execution, per-task identity and credentials, workflows with human steps, events, and an archive of every task. It is designed to be open-sourced.
 
 v1 runs on Kubernetes with Kata pods, stores declarative configuration as CRDs, runtime state in PostgreSQL, and events in NATS JetStream. Agents are any container that implements a small A2A-based contract. v1 is done when **Marrow** (product-kit author) and **Siege** (bug and vulnerability agent) run on it in production, including a workflow with a human approval step.
 
@@ -17,15 +17,15 @@ v1 runs on Kubernetes with Kata pods, stores declarative configuration as CRDs, 
 
 ### v1 goals
 
-1. Run any containerized agent, of any framework, behind one contract (§13), one Kata VM per run.
+1. Task any containerized agent, of any framework, behind one contract (§13), one Kata VM per task.
 2. Multi-tenant from day one: org → project → agent, with org isolation enforced in at least two independent layers.
-3. OIDC everywhere: humans and machines authenticate with OIDC; every run gets its own signed workload identity; no static secrets.
-4. No credential ever enters an agent container: per-run grants are held by a localhost sidecar that the agent calls.
-5. Durable, crash-safe run lifecycle with deadlines, budgets, quotas, and no silent loss of state or events.
-6. Workflows across agents and people: agent steps, human tasks, event waits, timers, CEL conditions, parallel/map, loops, sub-workflows.
-7. Sandboxes as a service, owned by a run (Siege) or by an external principal (Colony, later).
-8. Event-native: every state change is a CloudEvent on JetStream; triggers start runs and workflows from events and webhooks.
-9. Every run archived and fingerprinted so results are reproducible and comparable.
+3. OIDC everywhere: humans and machines authenticate with OIDC; every task gets its own signed workload identity; no static secrets.
+4. No credential ever enters an agent container: per-task grants are held by a localhost sidecar that the agent calls.
+5. Durable, crash-safe task lifecycle with deadlines, budgets, quotas, and no silent loss of state or events.
+6. Workflows across agents and people: agent steps, approvals, event waits, timers, CEL conditions, parallel/map, loops, sub-workflows.
+7. Sandboxes as a service, owned by a task (Siege) or by an external principal (Colony, later).
+8. Event-native: every state change is a CloudEvent on JetStream; triggers start tasks and workflows from events and webhooks.
+9. Every task archived and fingerprinted so results are reproducible and comparable.
 10. Interfaces: REST + SSE, A2A, MCP, and `daimyoctl`.
 11. Sessions: hold a multi-turn conversation with an instance of an agent that keeps its state between messages and across restarts (§11a).
 
@@ -55,17 +55,17 @@ Listed with their target version in §23. Most important: no Substrate backend, 
 | D2 | Rust for the control plane | Operator preference; mature crates for every concern (§19) |
 | D3 | CRDs for configuration, PostgreSQL for runtime state, JetStream for events | etcd is wrong for high-churn runtime state; transactional invariants (budgets, leases) need SQL; events need replay. kagent v1 and Colony converged on the same split |
 | D4 | Kata pods are the only runtime backend in v1 | Proven on aether; Substrate is alpha and needs host components. The launcher keeps a backend trait so Substrate can be added later without changing agents |
-| D5 | No network isolation built into Daimyo in v1 | Not needed for v1 tenants; credential safety comes from D6, not from egress control. Run namespaces still inherit aether's `sandbox` tier policy (§18) |
-| D6 | Per-run credentials live only in a localhost sidecar | A hijacked agent can call anywhere but has nothing to send. No TLS interception or CA distribution needed |
+| D5 | No network isolation built into Daimyo in v1 | Not needed for v1 tenants; credential safety comes from D6, not from egress control. Task namespaces still inherit aether's `sandbox` tier policy (§18) |
+| D6 | Per-task credentials live only in a localhost sidecar | A hijacked agent can call anywhere but has nothing to send. No TLS interception or CA distribution needed |
 | D7 | The agent contract is A2A 0.3.0 over HTTP (JSON-RPC binding) | Widest support today: Strands, Agno, LiteLLM default. Pinned per contract version |
 | D8 | Agents run their loop inside their own pod; external loops use the Sandbox service | Colony keeps its in-process loop and uses sandboxes; Marrow and Siege run inside their pods |
 | D9 | Workflows ship in v1 with the full step set | Cross-agent pipelines and human approvals are core to every tenant |
 | D10 | CEL for all expressions (filters, conditions, input mapping) | Same language Kubernetes uses; safe, non-Turing-complete, mature Rust implementation |
 | D11 | Cedar for authorization | Shared with Palisade; official Rust crate |
-| D12 | Daimyo is an OIDC issuer for run identities, one issuer per org | Lets any OIDC-trusting system (OpenBao, clouds, other services) federate on runs without stored credentials |
+| D12 | Daimyo is an OIDC issuer for task identities, one issuer per org | Lets any OIDC-trusting system (OpenBao, clouds, other services) federate on tasks without stored credentials |
 | D13 | CloudEvents 1.0 is the only event envelope | Same shape on JetStream, SSE, and webhooks |
-| D14 | Runs execute at most once; retries belong to workflow steps | Re-running an agent spends money twice and can duplicate side effects |
-| D15 | Daimyo runs on the aether host, not in a vcluster | It serves several orgs; it needs pod and exec rights in run namespaces |
+| D14 | Tasks execute at most once; retries belong to workflow steps | Re-running an agent spends money twice and can duplicate side effects |
+| D15 | Daimyo runs on the aether host, not in a vcluster | It serves several orgs; it needs pod and exec rights in task namespaces |
 | D16 | Dedicated NATS cluster for Daimyo, one NATS account per org | Hard subject isolation between orgs; product NATS bridging is v2 |
 | D17 | Singleton loops (controllers, timers, outbox) are gated by PostgreSQL advisory locks | One coordination mechanism; no extra leader-election dependency |
 | D18 | Sessions ship in v1 as warm instances with durable state (§11a): a VM while the conversation is active, a stored workspace + checkpoint + transcript while idle | Talking to a running agent is a v1 requirement; holding VMs and credentials for idle conversations is not acceptable |
@@ -82,13 +82,13 @@ flowchart TB
   end
   subgraph CS[daimyo-system namespace]
     API[daimyo-server: api role<br/>REST+SSE, A2A, MCP, webhooks, OIDC discovery]
-    ENG[daimyo-server: engine role<br/>runs, workflows, human tasks, timers, outbox, triggers]
+    ENG[daimyo-server: engine role<br/>tasks, workflows, approvals, timers, outbox, triggers]
     CTL[daimyo-server: controller role<br/>CRDs to revisions]
     PG[(PostgreSQL, CNPG)]
     NATS[(NATS JetStream<br/>account per org)]
   end
-  subgraph RUNS["&lt;org&gt;-runs namespaces (tier sandbox, kata)"]
-    RP[Run pod: daimyo-sidecar + agent]
+  subgraph TASKS["&lt;org&gt;-tasks namespaces (tier sandbox, kata)"]
+    RP[Task pod: daimyo-sidecar + agent]
     SP[Sandbox pods]
   end
   S3[(S3: archive, artifacts, audit export)]
@@ -102,7 +102,7 @@ flowchart TB
   ENG -->|create, exec, delete| RP
   ENG -->|create, exec, delete| SP
   RP -->|sidecar: model, git, http, Daimyo API| EXT
-  RP -->|sidecar: Daimyo API with run JWT| API
+  RP -->|sidecar: Daimyo API with task JWT| API
   ENG --> S3
   ENG --> EXT
 ```
@@ -115,16 +115,16 @@ flowchart TB
 |---|---|
 | **API** | Authenticates every request (§7), authorizes with Cedar, validates input, translates REST, A2A, MCP, and webhook calls into engine commands. Serves SSE from JetStream. Stateless. |
 | **Config controller** | Watches CRDs (§6.1), validates them, compiles each `Agent` + `ConfigBundle` into an immutable **revision**, publishes status conditions, resolves endpoints. |
-| **Run engine** | Owns run state machines (§8): admission, launch, streaming, completion, cancellation, deadlines, adoption after crashes. |
-| **Workflow engine** | Owns workflow runs, steps, human tasks, durable timers, and event waits (§11). |
-| **Trigger consumer** | Consumes trigger streams, evaluates `Agent` and `Workflow` triggers, starts runs idempotently (§12). |
+| **Task engine** | Owns task state machines (§8): admission, launch, streaming, completion, cancellation, deadlines, adoption after crashes. |
+| **Workflow engine** | Owns workflow runs, steps, approvals, durable timers, and event waits (§11). |
+| **Trigger consumer** | Consumes trigger streams, evaluates `Agent` and `Workflow` triggers, starts tasks idempotently (§12). |
 | **Outbox publisher** | Moves committed events from the `outbox` table to JetStream with deduplication. |
 | **Launcher** | Backend trait `start / stream / cancel / finish`; v1 implementation `KataPodBackend` (§8.3). |
-| **Broker** | Mints, delivers, and revokes per-run grants (§9). |
+| **Broker** | Mints, delivers, and revokes per-task grants (§9). |
 | **Sandbox service** | Creates, executes in, transfers files to, and deletes sandbox pods (§10). |
-| **Identity** | Validates inbound tokens, issues run tokens, serves per-org OIDC discovery and JWKS (§7). |
-| **Archive** | Writes each run's record to S3 and indexes it (§15). |
-| **daimyo-sidecar** | Separate binary injected into every run pod; holds the run's grants and proxies to them (§9.2). |
+| **Identity** | Validates inbound tokens, issues task tokens, serves per-org OIDC discovery and JWKS (§7). |
+| **Archive** | Writes each task's record to S3 and indexes it (§15). |
+| **daimyo-sidecar** | Separate binary injected into every task pod; holds the task's grants and proxies to them (§9.2). |
 
 ## 6. Tenancy and resource model
 
@@ -134,7 +134,7 @@ Org configuration lives in host namespace `org-<org>`, applied by each org's own
 
 | Kind | Scope | Purpose |
 |---|---|---|
-| `Org` | cluster | Trusted OIDC issuers and claim mappings, quotas, budget, run and config namespaces, NATS account, S3 bucket, OpenBao path |
+| `Org` | cluster | Trusted OIDC issuers and claim mappings, quotas, budget, task and config namespaces, NATS account, S3 bucket, OpenBao path |
 | `Project` | `org-<org>` | A product or internal system; quotas and budget within the org |
 | `Agent` | `org-<org>` | Operations, image, contract version, resources, lifecycle limits, grants, sandbox classes it may request, agents it may call, triggers, endpoints |
 | `ConfigBundle` | `org-<org>` | Versioned runtime configuration for an agent (prompts, model aliases, tool descriptions, limits) |
@@ -161,7 +161,7 @@ spec:
       # and `?` are wildcards. seven30's GitLab issuer only accepts tokens
       # from its own namespace.
       requiredClaims: { namespace_path: "seven30*" }
-  quotas: { concurrentRuns: 10, concurrentSandboxes: 10 }
+  quotas: { concurrentTasks: 10, concurrentSandboxes: 10 }
   budget: { monthlyUsd: 500 }
   storage: { bucket: daimyo-seven30 }
   secrets: { openbaoPath: orgs/seven30 }
@@ -210,11 +210,11 @@ spec:
     stable: { revision: latest }
 ```
 
-`spec.resources.workspace` sizes the `/workspace` volume. Each trigger names a NATS `subject`, a CEL `filter`, the `operation` to run, and a CEL `input` expression. `spec.endpoints` maps endpoint names to revisions; `canary` may carry `weight` (0–100) to split new runs between two revisions (§15.3). `revision: latest` resolves to the newest `Ready` revision.
+`spec.resources.workspace` sizes the `/workspace` volume. Each trigger names a NATS `subject`, a CEL `filter`, the `operation` to run, and a CEL `input` expression. `spec.endpoints` maps endpoint names to revisions; `canary` may carry `weight` (0–100) to split new tasks between two revisions (§15.3). `revision: latest` resolves to the newest `Ready` revision.
 
 ### 6.2 Revisions
 
-The controller compiles each change to an `Agent` or its referenced `ConfigBundle` version into an immutable revision row: image digest, contract version, resolved schemas, resolved bundle contents, resources, lifecycle limits, grants, permitted sandbox classes and callees, and a content hash. A revision becomes `Ready` after validation (schemas compile, image reference is a digest, grants reference existing secrets, Cedar policies parse). Runs always pin one revision.
+The controller compiles each change to an `Agent` or its referenced `ConfigBundle` version into an immutable revision row: image digest, contract version, resolved schemas, resolved bundle contents, resources, lifecycle limits, grants, permitted sandbox classes and callees, and a content hash. A revision becomes `Ready` after validation (schemas compile, image reference is a digest, grants reference existing secrets, Cedar policies parse). Tasks always pin one revision.
 
 ### 6.3 Declarative agents (M7)
 
@@ -246,13 +246,13 @@ spec:
   schedules: []
 ```
 
-- **Compilation.** The revision records the harness image digest, the rendered harness config (system prompt, skills, enabled tools, model alias, the granted MCP servers from `DAIMYO_MCP_SERVERS`), and their content hash, so harness agents are versioned, fingerprinted, canaried, and evaluated exactly like image agents. Default operation `ask` exists when `operations` is omitted; other operations may set `promptTemplate` (CEL producing the prompt from `input`) and `outputSchema` (the harness is instructed to finish with a JSON object matching it; invalid output fails the run with `schema`).
+- **Compilation.** The revision records the harness image digest, the rendered harness config (system prompt, skills, enabled tools, model alias, the granted MCP servers from `DAIMYO_MCP_SERVERS`), and their content hash, so harness agents are versioned, fingerprinted, canaried, and evaluated exactly like image agents. Default operation `ask` exists when `operations` is omitted; other operations may set `promptTemplate` (CEL producing the prompt from `input`) and `outputSchema` (the harness is instructed to finish with a JSON object matching it; invalid output fails the task with `schema`).
 - **Runtime.** The harness image is the TypeScript SDK running the selected CLI headless (Claude Code `--output-format stream-json`, Codex `exec --json`, omp RPC) through the §13.7 adapters, pointed at the sidecar's model grant (no key in the VM) with its MCP config written from the `mcp` grants. Sessions (§11a) map to the harness's native resume (`--resume`/thread id) on a hot pod and to history replay after a cold resume.
 - **Image agents are unchanged**; `image` and `harness` are mutually exclusive (condition `HarnessAndImage`).
 
 ### 6.4 Outcomes (M7)
 
-A run (or session turn) may carry `outcome: {rubric: <markdown> | {configMap, key}, grader?: <agent ref, default the built-in harness grader>, maxIterations: 1–10 (default 3)}`. After the agent's result, Daimyo runs the grader as a separate run with a fresh context on `{rubric, result, artifacts}`; the grader returns `{passed, criteria: [{name, passed, note}]}`. If it fails and iterations remain, the feedback is sent to the agent as the next turn (same pod for session/harness agents; a new run with the feedback in `input.feedback` otherwise). The run's final view includes every grade; the outcome's verdict decides `succeeded` vs `failed` with reason `outcome`. Grader spend counts against the same budget.
+A task (or session turn) may carry `outcome: {rubric: <markdown> | {configMap, key}, grader?: <agent ref, default the built-in harness grader>, maxIterations: 1–10 (default 3)}`. After the agent's result, Daimyo runs the grader as a separate task with a fresh context on `{rubric, result, artifacts}`; the grader returns `{passed, criteria: [{name, passed, note}]}`. If it fails and iterations remain, the feedback is sent to the agent as the next turn (same pod for session/harness agents; a new task with the feedback in `input.feedback` otherwise). The task's final view includes every grade; the outcome's verdict decides `succeeded` vs `failed` with reason `outcome`. Grader spend counts against the same budget.
 
 ### 6.5 Runtime state: PostgreSQL
 
@@ -261,18 +261,18 @@ All tables carry `org_id`; row-level security restricts every query to the org o
 | Table | Purpose |
 |---|---|
 | `orgs`, `projects`, `agents`, `revisions`, `config_bundles` | Compiled configuration mirrored from CRDs |
-| `runs` | One row per run (§8) |
-| `run_events` | Append-only events per run (sequence, CloudEvent JSON) |
+| `tasks` | One row per task (§8) |
+| `task_events` | Append-only events per task (sequence, CloudEvent JSON) |
 | `grants_issued` | Every credential minted, with expiry and revocation time |
 | `sandboxes` | Sandbox rows (§10) |
-| `workflow_runs`, `workflow_steps`, `human_tasks` | Workflow state (§11) |
+| `workflow_runs`, `workflow_steps`, `approvals` | Workflow state (§11) |
 | `timers` | Durable timers (`due_at`, `kind`, `target_id`) |
 | `event_waits` | Workflow steps waiting on events (subject, CEL filter, deadline) |
 | `idempotency_keys` | Request and message keys to created resource IDs |
-| `ledger` | Spend per run, aggregated per agent, project, org, month |
+| `ledger` | Spend per task, aggregated per agent, project, org, month |
 | `outbox` | Committed events awaiting publication |
 | `audit` | Append-only, hash-chained audit records (§15.2) |
-| `sessions` | Session rows (§11a); each turn is a `runs` row with `session_id` set |
+| `sessions` | Session rows (§11a); each turn is a `tasks` row with `session_id` set |
 
 Migrations are forward-only (`sqlx migrate`). API request handlers run queries under a database role subject to RLS, with `app.org_id` set per transaction from the authenticated principal; engine loops that span orgs (timers, outbox, adoption, sweeps) use a separate role and always filter by `org_id` explicitly.
 
@@ -280,48 +280,48 @@ Migrations are forward-only (`sqlx migrate`). API request handlers run queries u
 
 ### 7.1 Inbound authentication
 
-Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. When the matched issuer entry sets `requiredClaims`, every entry must match the token's claim value — an exact value, or a glob where `*` matches any run of characters and `?` any single character — so one shared issuer (e.g. GitLab) is scoped per org. Principals:
+Every request carries a bearer JWT. The API accepts a token only if its `iss` is listed in the target org's `Org.spec.issuers`, its signature verifies against that issuer's JWKS (cached, refreshed on unknown `kid`), `aud` contains `daimyo`, and `exp`/`nbf` hold. When the matched issuer entry sets `requiredClaims`, every entry must match the token's claim value — an exact value, or a glob where `*` matches any task of characters and `?` any single character — so one shared issuer (e.g. GitLab) is scoped per org. Principals:
 
 | Principal type | Source | Example |
 |---|---|---|
 | `User` | Human OIDC login (Keycloak) | `user:shdrch` |
 | `Service` | Machine OIDC: GitLab CI ID token, Kubernetes projected service-account token, OAuth client credentials | `ci:seven30/marrow`, `svc:kestra` |
-| `Run` | A run token issued by Daimyo (§7.2), presented through the sidecar | `run:seven30/marrow/marrow/01J…` |
+| `Task` | A task token issued by Daimyo (§7.2), presented through the sidecar | `task:seven30/marrow/marrow/01J…` |
 
 There are no API keys.
 
-### 7.2 Run identity: Daimyo as an OIDC issuer
+### 7.2 Task identity: Daimyo as an OIDC issuer
 
 Each org has an issuer `https://daimyo.home.shdr.ch/orgs/<org>` with discovery at `/.well-known/openid-configuration` and keys at `/jwks.json`. Signing keys live in OpenBao Transit (`transit/keys/daimyo-<org>`, ES256), rotate every 30 days, and old keys stay in JWKS for 7 days after rotation.
 
-Run token claims:
+Task token claims:
 
 | Claim | Value |
 |---|---|
 | `iss` | org issuer URL |
-| `sub` | `run:<org>/<project>/<agent>/<run_id>` |
+| `sub` | `task:<org>/<project>/<agent>/<task_id>` |
 | `aud` | one destination per token (`daimyo` for Daimyo API calls) |
-| `exp` | run deadline + 5 minutes |
-| `org`, `project`, `agent`, `revision`, `operation`, `trigger` | run context |
+| `exp` | task deadline + 5 minutes |
+| `org`, `project`, `agent`, `revision`, `operation`, `trigger` | task context |
 | `act` | delegation chain (§7.3) |
 
-v1 uses run tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. Federation of external systems on run tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
+v1 uses task tokens for Daimyo API calls made by agents (through the sidecar) and in audit records. Federation of external systems on task tokens (OpenBao JWT auth, cloud providers) is enabled by the published discovery documents and is configured per destination in v1.1.
 
 ### 7.3 Delegation
 
-When a run creates another run or a sandbox through the Daimyo API, the new resource records the calling principal, and the new run's token carries `act: {sub: <caller sub>, act: <caller's act>}` (RFC 8693 actor claim). Cedar policies can reason about the chain; audit records keep it.
+When a task creates another task or a sandbox through the Daimyo API, the new resource records the calling principal, and the new task's token carries `act: {sub: <caller sub>, act: <caller's act>}` (RFC 8693 actor claim). Cedar policies can reason about the chain; audit records keep it.
 
 ### 7.4 Authorization: Cedar
 
-Entities: `User`, `Service`, `Run`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Run` (as resource), `Workflow`, `WorkflowRun`, `HumanTask`, `Sandbox`, `SandboxClass`.
+Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`.
 
-Actions: `agent::invoke`, `agent::read`, `run::read`, `run::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `humantask::read`, `humantask::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`.
+Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`.
 
 Built-in baseline policies (always on):
 
 1. A principal may only act within the org whose issuer authenticated it.
-2. A `Run` principal may invoke only operations listed in its revision's `calls`, may create only sandbox classes listed in its revision's `sandboxes`, may use and delete only sandboxes it owns, and may write artifacts only for itself.
-3. `humantask::resolve` requires the principal to match the task's assignees.
+2. A `Task` principal may invoke only operations listed in its revision's `calls`, may create only sandbox classes listed in its revision's `sandboxes`, may use and delete only sandboxes it owns, and may write artifacts only for itself.
+3. `approval::resolve` requires the principal to match the task's assignees.
 
 Org and project `Policy` resources add permits and forbids on top. Every admission decision is written to the audit log with the policy IDs that determined it.
 
@@ -333,11 +333,11 @@ Org and project `Policy` resources add permits and forbids on top. Every admissi
 | Authorization | Cedar baseline rule 1 |
 | Data | PostgreSQL row-level security on `org_id` |
 | Events | Separate NATS account per org |
-| Execution | Separate run namespace per org |
-| Signing | Separate run-token signing key per org |
+| Execution | Separate task namespace per org |
+| Signing | Separate task-token signing key per org |
 | Storage | Separate S3 bucket per org |
 
-## 8. Run lifecycle
+## 8. Task lifecycle
 
 ### 8.1 States
 
@@ -365,42 +365,42 @@ stateDiagram-v2
   lost --> [*]
 ```
 
-Every transition is one PostgreSQL transaction that updates `runs`, appends to `run_events`, and inserts into `outbox`. Every terminal transition schedules grant revocation and pod deletion in the same transaction.
+Every transition is one PostgreSQL transaction that updates `tasks`, appends to `task_events`, and inserts into `outbox`. Every terminal transition schedules grant revocation and pod deletion in the same transaction.
 
 ### 8.2 Admission
 
-A run is created by an API call, an A2A message, an MCP tool call, a trigger, or a workflow step. Admission, in order:
+A task is created by an API call, an A2A message, an MCP tool call, a trigger, or a workflow step. Admission, in order:
 
 1. Resolve the agent endpoint to a `Ready` revision (canary weight applied).
 2. Cedar: `agent::invoke` on the operation.
 3. Validate input against the operation's input schema.
-4. Idempotency: API calls must send `Idempotency-Key`; trigger-created runs use the JetStream message ID; workflow steps use `workflow_run_id/step_id/attempt`. A repeated key returns the existing run.
-5. Quotas: concurrent runs per org, project, and agent.
+4. Idempotency: API calls must send `Idempotency-Key`; trigger-created tasks use the JetStream message ID; workflow steps use `workflow_run_id/step_id/attempt`. A repeated key returns the existing task.
+5. Quotas: concurrent tasks per org, project, and agent.
 6. Budget: projected spend (operation `budgetUsd` grant) must fit the project and org monthly remainder in `ledger`.
 
-Rejections return RFC 9457 problems (§16) and are audited; no run row is created for authorization failures, and a `rejected` run row is created for quota and budget failures so callers can observe them.
+Rejections return RFC 9457 problems (§16) and are audited; no task row is created for authorization failures, and a `rejected` task row is created for quota and budget failures so callers can observe them.
 
 ### 8.3 Launch (KataPodBackend)
 
-1. Broker mints grants (§9) and writes them to a per-run Kubernetes Secret `run-<id>-grants` in `<org>-runs`.
-2. Launcher creates the run pod:
+1. Broker mints grants (§9) and writes them to a per-task Kubernetes Secret `task-<id>-grants` in `<org>-tasks`.
+2. Launcher creates the task pod:
    - `runtimeClassName: kata`, `restartPolicy: Never`, `automountServiceAccountToken: false`, `activeDeadlineSeconds` = deadline + 300.
    - Native sidecar `daimyo-sidecar` (init container with `restartPolicy: Always`) mounting the grants Secret; the agent container does not mount it.
    - Agent container: revision image by digest, non-secret environment (§13.3), `/workspace` emptyDir sized by `resources.workspace`, `/run/config/bundle.json` from a per-revision ConfigMap, restricted security context, no privilege escalation.
-   - Labels `daimyo.shdr.ch/org`, `/project`, `/agent`, `/run`; no owner reference, so runs survive Daimyo restarts.
+   - Labels `daimyo.shdr.ch/org`, `/project`, `/agent`, `/task`; no owner reference, so tasks survive Daimyo restarts.
 3. Wait for sidecar and agent readiness (`/readyz`) with a 120-second start timeout; failure → `failed` with reason `start`.
-4. Open the A2A stream (`message/stream`) with the run input (§13.2); state → `running`.
+4. Open the A2A stream (`message/stream`) with the task input (§13.2); state → `running`.
 
 ### 8.4 Streaming and completion
 
-The engine relays each A2A event into `run_events` and the outbox. On the terminal A2A event it validates the result against the output schema: valid → `succeeded`; `{blocked}` → `needs_review`; invalid → `failed` with reason `schema`; agent-reported failure → `failed` with reason `agent_error`. Then it reads final spend from LiteLLM for the run's model key into `ledger`, revokes grants, deletes the pod and the Secret, and writes the archive record (§15.1).
+The engine relays each A2A event into `task_events` and the outbox. On the terminal A2A event it validates the result against the output schema: valid → `succeeded`; `{blocked}` → `needs_review`; invalid → `failed` with reason `schema`; agent-reported failure → `failed` with reason `agent_error`. Then it reads final spend from LiteLLM for the task's model key into `ledger`, revokes grants, deletes the pod and the Secret, and writes the archive record (§15.1).
 
 ### 8.5 Liveness, adoption, cancellation
 
-- The engine replica that started a run holds a lease row (`runs.lease_owner`, `lease_expires_at`, renewed every 10 s, TTL 30 s).
-- If a lease expires, any replica adopts the run: if the pod still exists it reattaches with A2A `tasks/resubscribe`; if the pod is gone and no terminal event was recorded the run becomes `lost`.
+- The engine replica that started a task holds a lease row (`tasks.lease_owner`, `lease_expires_at`, renewed every 10 s, TTL 30 s).
+- If a lease expires, any replica adopts the task: if the pod still exists it reattaches with A2A `tasks/resubscribe`; if the pod is gone and no terminal event was recorded the task becomes `lost`.
 - Cancellation (API, deadline timer, or workflow): state `canceling`, send A2A `tasks/cancel`, wait 60 s, delete the pod. Deadline-triggered cancellation ends in `timed_out`; others in `canceled`.
-- Output caps: inline result ≤ 1 MiB, events ≤ 64 KiB each, ≤ 50,000 events per run; exceeding a cap fails the run with reason `limits`.
+- Output caps: inline result ≤ 1 MiB, events ≤ 64 KiB each, ≤ 50,000 events per task; exceeding a cap fails the task with reason `limits`.
 
 ### 8.6 Failure reasons
 
@@ -412,12 +412,12 @@ The engine relays each A2A event into `run_events` and the outbox. On the termin
 
 | Kind | Minted as | Sidecar behavior |
 |---|---|---|
-| `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = run deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, run}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
+| `model` | LiteLLM virtual key via the LiteLLM admin API with `max_budget` = grant `budgetUsd`, `duration` = task deadline + 5 min, `models` = grant model list, metadata `{org, project, agent, task}` | Reverse proxy `http://localhost:15001/` → LiteLLM, adding `Authorization: Bearer <key>` |
 | `git` | The org's GitLab bot token from OpenBao `orgs/<org>/gitlab` | Reverse proxy `http://localhost:15002/` → GitLab over HTTPS, adding the token; **only paths under the granted repository** (`/<repo>.git/…`) are forwarded; `access: read` additionally rejects `git-receive-pack` |
 | `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
-| `mcp` | Per server: a secret from OpenBao (`secret: {path, key}` + header), or a run token with the server as `aud` (`auth: runToken`) for MCP servers that trust Daimyo's org issuer (§7.2) | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url`, adding the credential and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
+| `mcp` | Per server: a secret from OpenBao (`secret: {path, key}` + header), or a task token with the server as `aud` (`auth: taskToken`) for MCP servers that trust Daimyo's org issuer (§7.2) | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url`, adding the credential and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
 | `s3` | The org bucket's server-held S3 credential (never in the VM) | S3-compatible endpoint `http://localhost:15007` (agent env `AWS_ENDPOINT_URL`, dummy keys, `AWS_REGION`); the sidecar validates each request's bucket/key against the grant's `prefixes` (`read` or `write` per prefix, placeholders `self` = this agent/session/task, `owner` = the caller), re-signs with SigV4, and streams bodies; anything outside → 403 S3 `AccessDenied` |
-| Daimyo API (implicit) | The run token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <run token>` |
+| Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
 
 Example `http` grant (Siege filing issues):
 
@@ -438,11 +438,11 @@ The agent container never has the grants Secret mounted, never receives credenti
 
 ### 9.3 Revocation
 
-On every terminal state: delete the LiteLLM key, delete the grants Secret, delete the pod, and record `revoked_at` in `grants_issued`. A periodic sweep (every 5 minutes) revokes any grant whose run is terminal or whose expiry has passed.
+On every terminal state: delete the LiteLLM key, delete the grants Secret, delete the pod, and record `revoked_at` in `grants_issued`. A periodic sweep (every 5 minutes) revokes any grant whose task is terminal or whose expiry has passed.
 
 ### 9.4 Tool permission policies (M7)
 
-Every tool an agent can call through Daimyo has a policy: `allow` (runs), `deny` (refused, and hidden from tool lists), `ask` (paused for a person), or `auto` (rules decide allow/deny/ask per call). Policies are set per tool name or glob on `mcp` grants (`tools: [{name, policy, when?}]`) and on harness built-ins (`harness.tools: {bash: {policy, when?}, …}`). Defaults: MCP tools `ask`, harness built-ins `allow`, unlisted tools on an allowlisted grant `deny`. `when` is CEL over `{tool, args, agent, task, session, principal}` and makes `auto` rules, e.g. `args.command.matches("rm -rf|curl .*\\| *sh") ? "deny" : "allow"`.
+Every tool an agent can call through Daimyo has a policy: `allow` (tasks), `deny` (refused, and hidden from tool lists), `ask` (paused for a person), or `auto` (rules decide allow/deny/ask per call). Policies are set per tool name or glob on `mcp` grants (`tools: [{name, policy, when?}]`) and on harness built-ins (`harness.tools: {bash: {policy, when?}, …}`). Defaults: MCP tools `ask`, harness built-ins `allow`, unlisted tools on an allowlisted grant `deny`. `when` is CEL over `{tool, args, agent, task, session, principal}` and makes `auto` rules, e.g. `args.command.matches("rm -rf|curl .*\\| *sh") ? "deny" : "allow"`.
 
 - **Enforcement.** MCP calls are enforced by the sidecar before forwarding (the agent cannot bypass it: the credential lives there). Harness built-ins are enforced by the harness's native permission hook (Claude Code `--permission-prompt-tool`, Codex approval policy, omp permissions) pointed at the sidecar's decision endpoint, which applies the same policy engine.
 - **Approvals.** An `ask` decision creates an **approval** (the same resource as workflow approvals, §11.4) with the tool, arguments (secrets redacted), task/session, and requesting agent; emits `daimyo.approval.v1`; and holds the call. Resolution: `allow once`, `allow for this session`, or `deny` with an optional note returned to the agent, via REST, `daimyoctl approvals`, or MCP (`approvals_list`, `approval_resolve`, so from a phone). Unresolved approvals deny after `approvalTimeout` (default 10 min; the task keeps running and the agent sees the denial).
@@ -454,7 +454,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 
 | Owner | Example | Lifetime rule |
 |---|---|---|
-| Run | Siege running a reproduction script | Deleted when the owning run ends; TTL ≤ run deadline |
+| Task | Siege running a reproduction script | Deleted when the owning task ends; TTL ≤ task deadline |
 | External principal | Colony (later) | Its own TTL; survives the owner's restarts; reattached by ID |
 
 ### 10.1 API
@@ -468,7 +468,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 | `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory |
 | `DELETE` | `/v1/sandboxes/{id}` | Delete |
 
-Implementation: pods in `<org>-runs` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives).
+Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives).
 
 Quota refusals return `quota-exceeded` with `retry_after` so callers can wait (the pattern Colony's `SANDBOX_QUOTA_EXHAUSTED` marker uses today).
 
@@ -487,8 +487,8 @@ A `Workflow` is a directed graph of steps with an input schema and optional trig
 
 | Step type | Behavior |
 |---|---|
-| `agent` | Create a run of `agent.operation` with input from a CEL expression; complete when the run reaches a terminal state; output = run result |
-| `humanTask` | Create a human task with a title, description, assignees (users or groups), a JSON Schema form, and allowed decisions; complete when resolved; output = `{decision, values, resolvedBy}` |
+| `agent` | Create a task of `agent.operation` with input from a CEL expression; complete when the task reaches a terminal state; output = task result |
+| `approval` | Create an approval with a title, description, assignees (users or groups), a JSON Schema form, and allowed decisions; complete when resolved; output = `{decision, values, resolvedBy}` |
 | `waitEvent` | Wait for a CloudEvent on a subject matching a CEL filter; output = the event |
 | `timer` | Wait for a duration or until a timestamp |
 | `condition` | Evaluate CEL; choose the `then` or `else` branch |
@@ -526,7 +526,7 @@ spec:
         maxConcurrency: 5
         steps:
           - id: review
-            humanTask:
+            approval:
               title: '"Siege finding: " + item.title'
               assignees: ["group:seven30-developer"]
               form: { $ref: "configmap://siege-schemas/triage.form.json" }
@@ -541,32 +541,32 @@ spec:
 
 ### 11.3 Execution
 
-The workflow engine advances a workflow run only inside PostgreSQL transactions: each step start or completion updates `workflow_steps`, appends an event, and inserts into `outbox`. Timers live in `timers`; event waits live in `event_waits` and are matched by the trigger consumer (§12.3). A crash at any point resumes from the last committed step state; steps already started are reconciled against their run, human task, or timer rather than restarted.
+The workflow engine advances a workflow run only inside PostgreSQL transactions: each step start or completion updates `workflow_steps`, appends an event, and inserts into `outbox`. Timers live in `timers`; event waits live in `event_waits` and are matched by the trigger consumer (§12.3). A crash at any point resumes from the last committed step state; steps already started are reconciled against their task, approval, or timer rather than restarted.
 
-### 11.4 Human tasks
+### 11.4 Approvals
 
-Human tasks are listed and resolved through the API (`GET /v1/human-tasks?assignee=me`, `POST /v1/human-tasks/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `humantask::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
+Approvals are listed and resolved through the API (`GET /v1/approvals?assignee=me`, `POST /v1/approvals/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `approval::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
 
 ### 11.5 Script workflows (M8)
 
-A **script workflow** is orchestration written as code instead of a graph: a TypeScript module, written by a person or by an agent for the task at hand, that fans out to many agent runs, cross-checks results, and returns one output. It complements graph workflows (§11.1): graphs suit fixed, audited processes; scripts suit one-off or repeated fan-out work (audits, migrations, research with adversarial verification).
+A **script workflow** is orchestration written as code instead of a graph: a TypeScript module, written by a person or by an agent for the task at hand, that fans out to many agent tasks, cross-checks results, and returns one output. It complements graph workflows (§11.1): graphs suit fixed, audited processes; scripts suit one-off or repeated fan-out work (audits, migrations, research with adversarial verification).
 
 - **Definition.** `Workflow.spec.script: {source: <inline TypeScript> | {configMap, key}, phases?: [names]}` instead of `steps`; `input.schema`, `triggers`, `schedules` (§12.6), and `timeout` work as for graph workflows. An ad-hoc script is submitted with `POST /v1/orgs/{org}/projects/{project}/workflow-scripts:run` (body `{source, input, name?}`) or MCP `workflow_run_script`; `:save` stores a run's script as a named `Workflow` so it reruns as `daimyoctl workflows start <name> --input …`.
-- **Runtime.** The script runs as a `job` operation of the built-in `workflow-runner` agent (Bun, in its own Kata VM like any run), inside the workflow run's identity. It sees only the SDK globals: `input`, `agent(ref, input, opts) → Promise<result>` (opts: `endpoint`, `timeout`, `key`), `parallel(thunks, {concurrency})`, `humanTask({title, assignees, form, decisions}) → {decision, values}`, `sleep(duration)`, `phase(name, fn)`, `log(event)`, and `fail(reason)`. No network beyond the sidecar's Daimyo API grant; no filesystem persistence.
-- **Durability.** Every `agent`, `humanTask`, and `sleep` call gets a deterministic key `<workflow_run_id>/<phase path>/<call index>` (or the caller's `key`), passed as the idempotency key of the run/task/timer it creates. If the runner VM dies, the engine restarts the script; already-finished calls return their stored results immediately and in-flight ones are re-attached, so no agent runs twice. Scripts must be deterministic apart from these calls (`Date.now()`/`Math.random()` are seeded per workflow run).
-- **Observability.** Phases and calls are workflow-step rows (`step_path` = phase path + call index) and emit `daimyo.workflow.step.v1`, so `GET /v1/workflow-runs/{id}`, SSE, and `daimyoctl workflows watch <id>` show phases → calls → each run's events, with stop/restart of a single call.
-- **Limits.** Max concurrent child runs per script (`concurrency`, default 16; capped by org quotas), max calls per run 10,000, script source ≤ 256 KiB, run timeout per §17.
+- **Runtime.** The script runs as a `job` operation of the built-in `workflow-runner` agent (Bun, in its own Kata VM like any task), inside the workflow run's identity. It sees only the SDK globals: `input`, `agent(ref, input, opts) → Promise<result>` (opts: `endpoint`, `timeout`, `key`), `parallel(thunks, {concurrency})`, `approval({title, assignees, form, decisions}) → {decision, values}`, `sleep(duration)`, `phase(name, fn)`, `log(event)`, and `fail(reason)`. No network beyond the sidecar's Daimyo API grant; no filesystem persistence.
+- **Durability.** Every `agent`, `approval`, and `sleep` call gets a deterministic key `<workflow_run_id>/<phase path>/<call index>` (or the caller's `key`), passed as the idempotency key of the task/approval/timer it creates. If the runner VM dies, the engine restarts the script; already-finished calls return their stored results immediately and in-flight ones are re-attached, so no agent runs twice. Scripts must be deterministic apart from these calls (`Date.now()`/`Math.random()` are seeded per workflow run).
+- **Observability.** Phases and calls are workflow-step rows (`step_path` = phase path + call index) and emit `daimyo.workflow.step.v1`, so `GET /v1/workflow-runs/{id}`, SSE, and `daimyoctl workflows watch <id>` show phases → calls → each task's events, with stop/restart of a single call.
+- **Limits.** Max concurrent child tasks per script (`concurrency`, default 16; capped by org quotas), max calls per run 10,000, script source ≤ 256 KiB, run timeout per §17.
 - **Authorization.** `workflow::start` to run or save; each child call is an `agent::invoke` by the workflow run's principal with `act` = the script run (§7.3), so Cedar and budgets apply per child.
 
 ## 11a. Sessions
 
 ### 11a.1 Model
 
-A **session** is one long-lived instance of an agent that a principal converses with. A run is a one-shot instance (one input, one result); a session spans many **turns**, and every turn is a run with `runs.session_id` set, so turns reuse admission, authorization, quotas, budgets, events, the ledger, the archive, and idempotency unchanged. An agent can have many sessions; sessions never share state.
+A **session** is one long-lived instance of an agent that a principal converses with. A task is a one-shot instance (one input, one result); a session spans many **turns**, and every turn is a task with `tasks.session_id` set, so turns reuse admission, authorization, quotas, budgets, events, the ledger, the archive, and idempotency unchanged. An agent can have many sessions; sessions never share state.
 
 Session fields: `id` (ULID), org, project, agent, `revision` (pinned at creation), owner principal, `state` (`hot`, `cold`, `closed`), `idle_ttl`, `max_lifetime`, `expires_at`, `workspace_ref` (S3 key of the latest saved workspace), `checkpoint` (the agent's last `checkpoint` event state), `next_turn`, timestamps.
 
-Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl, maxLifetime}`; operations stay one-shot runs. A session is created against one operation (its *turn operation*), and every turn invokes that operation.
+Agents opt in with `Agent.spec.sessions: {enabled: true, idleTtl, maxLifetime}`; operations stay one-shot tasks. A session is created against one operation (its *turn operation*), and every turn invokes that operation.
 
 A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade` moves it to the endpoint's current revision, effective at its next cold start.
 
@@ -574,7 +574,7 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 | State | What exists | Entered when |
 |---|---|---|
-| `hot` | One Kata pod (same shape as a run pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar | A turn arrives for a `cold` session, or the session is created |
+| `hot` | One Kata pod (same shape as a task pod, §8.3) whose deadline is the session's `expires_at`; session grants held by its sidecar | A turn arrives for a `cold` session, or the session is created |
 | `cold` | Saved `/workspace` in the org bucket, `checkpoint`, transcript (the turns' events); no pod, no grants | No turn for `idle_ttl` while `hot` |
 | `closed` | Transcript and last workspace retained per §17 archive retention | `:close`, `max_lifetime` reached, or owner deleted |
 
@@ -588,12 +588,12 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 - Messages for a session are queued and run in order; the next turn starts when the current one ends.
 - A message with `interrupt: true` cancels the running turn (A2A `tasks/cancel`, §8.5) and runs next.
-- An agent may end a turn with A2A state `input-required`; the turn ends in run state `needs_review` with `blocked.reason = "awaiting_input"`, and the user's reply is the next turn.
+- An agent may end a turn with A2A state `input-required`; the turn ends in task state `needs_review` with `blocked.reason = "awaiting_input"`, and the user's reply is the next turn.
 - Turn idempotency key: the client's `Idempotency-Key`, else the message id.
 
 ### 11a.4 Contract additions (§13)
 
-`RunMessage.run` gains an optional `session` object for session turns:
+`TaskMessage.task` gains an optional `session` object for session turns:
 
 ```json
 "session": { "id": "01JA…", "turn": 7, "resumed": true,
@@ -605,7 +605,7 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 ### 11a.5 Authorization and limits
 
-Cedar actions `session::create`, `session::use` (send messages), `session::read`, `session::close`. Baseline: only the creating principal may use, read, or close a session; org policies may widen this. A `Run` principal may create sessions only on agents in its revision's `calls`. Concurrent `hot` sessions per org are capped by `Org.spec.quotas.concurrentSessions`; a turn that would make a session hot beyond the cap is rejected with `quota-exceeded` (`limit: "sessions"`).
+Cedar actions `session::create`, `session::use` (send messages), `session::read`, `session::close`. Baseline: only the creating principal may use, read, or close a session; org policies may widen this. A `Task` principal may create sessions only on agents in its revision's `calls`. Concurrent `hot` sessions per org are capped by `Org.spec.quotas.concurrentSessions`; a turn that would make a session hot beyond the cap is rejected with `quota-exceeded` (`limit: "sessions"`).
 
 ## 11b. Machines (M7)
 
@@ -622,7 +622,7 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 | `snapshots` | named `VolumeSnapshot`s (class `ceph-rbd`) |
 | `auto_stop` | idle minutes (no SSH/desktop/proxy traffic, no running agent) before stop; default 60, 0 = never |
 
-- **Running**: one Kata pod in `<org>-runs` runs the class image with systemd as PID 1 (privileged inside the Kata guest only; the host sees an unprivileged VM) plus the Daimyo sidecar. Docker runs under systemd inside the VM.
+- **Running**: one Kata pod in `<org>-tasks` runs the class image with systemd as PID 1 (privileged inside the Kata guest only; the host sees an unprivileged VM) plus the Daimyo sidecar. Docker runs under systemd inside the VM.
 - **Stop** deletes the pod and keeps the PVC; **resume** starts a new pod on the same PVC (seconds). Stopped machines hold no grants.
 - **Fork** = `VolumeSnapshot` of the disk (or a named snapshot) → new PVC from the snapshot (RBD clone, copy-on-write) → new machine. Named snapshots: `snapshot create|list|delete|restore`.
 - Machines are never deleted implicitly; `delete` removes pod, PVC, and snapshots.
@@ -635,7 +635,7 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 
 ### 11b.3 Interfaces, authorization, limits
 
-REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-runs`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, and `<org>-runs` egress to each MCP server an org grants.
+REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-tasks`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, and `<org>-tasks` egress to each MCP server an org grants.
 
 
 ## 11c. Files and memory (M7)
@@ -674,36 +674,36 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 
 | `type` | Emitted when |
 |---|---|
-| `daimyo.run.state.v1` | A run changes state |
-| `daimyo.run.event.v1` | An agent emits a progress event (§13.4) |
-| `daimyo.run.artifact.v1` | An artifact is stored |
+| `daimyo.task.state.v1` | A task changes state |
+| `daimyo.task.event.v1` | An agent emits a progress event (§13.4) |
+| `daimyo.task.artifact.v1` | An artifact is stored |
 | `daimyo.workflow.run.v1` | A workflow run changes state |
 | `daimyo.workflow.step.v1` | A workflow step changes state |
-| `daimyo.humantask.v1` | A human task is created, resolved, or expires |
+| `daimyo.approval.v1` | An approval is created, resolved, or expires |
 | `daimyo.sandbox.v1` | A sandbox changes state |
 | `daimyo.audit.v1` | An audit record is written |
 
-`source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/runs/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence.
+`source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence.
 
 ### 12.2 Subjects and streams (per org account)
 
 | Subject | Stream | Retention |
 |---|---|---|
-| `daimyo.<org>.runs.<project>.<agent>.<run>.state` | `RUNS` | 30 days |
-| `daimyo.<org>.runs.<project>.<agent>.<run>.event` | `RUNS` | 30 days |
+| `daimyo.<org>.tasks.<project>.<agent>.<task>.state` | `TASKS` | 30 days |
+| `daimyo.<org>.tasks.<project>.<agent>.<task>.event` | `TASKS` | 30 days |
 | `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` | `WORKFLOWS` | 30 days |
-| `daimyo.<org>.humantasks.>` | `WORKFLOWS` | 30 days |
+| `daimyo.<org>.approvals.>` | `WORKFLOWS` | 30 days |
 | `daimyo.<org>.ext.<name>` | `TRIGGERS` (work queue) | until acknowledged, max 7 days |
 
 The outbox publisher sets `Nats-Msg-Id` to the event ID so JetStream deduplicates republishes after a crash.
 
 ### 12.3 Trigger consumer
 
-One durable pull consumer per org on `TRIGGERS` and on run and workflow state subjects. For each message the consumer evaluates every `Agent` and `Workflow` trigger and every open `event_waits` row whose subject matches, using their CEL filters; it starts runs and workflow runs with the message ID as idempotency key, completes matching event waits, commits, and only then acknowledges the message.
+One durable pull consumer per org on `TRIGGERS` and on task and workflow state subjects. For each message the consumer evaluates every `Agent` and `Workflow` trigger and every open `event_waits` row whose subject matches, using their CEL filters; it starts tasks and workflow runs with the message ID as idempotency key, completes matching event waits, commits, and only then acknowledges the message.
 
 ### 12.6 Schedules
 
-`Agent.spec.schedules[]` and `Workflow.spec.schedules[]`: `{name, cron, timezone (default UTC), input (CEL over {scheduledAt}), operation (agents only), endpoint?, overlap: skip|allow (default skip), jitter?}`. A schedule loop under `LockKey::Timers` computes due fire times (5-field cron, DST-correct in the given timezone), and creates the run or workflow run with idempotency key `schedule/<kind>/<name>/<scheduledAt>` and trigger `{kind: schedule, by: <schedule name>}`, so replicas and restarts never double-fire. Missed fires during an outage are not replayed beyond the most recent one. `overlap: skip` skips a fire while the previous run from the same schedule is still non-terminal. `daimyoctl schedules ls|pause|resume|run-now`.
+`Agent.spec.schedules[]` and `Workflow.spec.schedules[]`: `{name, cron, timezone (default UTC), input (CEL over {scheduledAt}), operation (agents only), endpoint?, overlap: skip|allow (default skip), jitter?}`. A schedule loop under `LockKey::Timers` computes due fire times (5-field cron, DST-correct in the given timezone), and creates the task or workflow run with idempotency key `schedule/<kind>/<name>/<scheduledAt>` and trigger `{kind: schedule, by: <schedule name>}`, so replicas and restarts never double-fire. Missed fires during an outage are not replayed beyond the most recent one. `overlap: skip` skips a fire while the previous task from the same schedule is still non-terminal. `daimyoctl schedules ls|pause|resume|run-now`.
 
 ### 12.4 Webhooks
 
@@ -711,7 +711,7 @@ One durable pull consumer per org on `TRIGGERS` and on run and workflow state su
 
 ### 12.5 SSE
 
-`GET /v1/runs/{id}/events` and `GET /v1/workflow-runs/{id}/events` stream CloudEvents from JetStream. Each SSE `id` is the event `sequence`; reconnecting with `Last-Event-ID` resumes after that event.
+`GET /v1/tasks/{id}/events` and `GET /v1/workflow-runs/{id}/events` stream CloudEvents from JetStream. Each SSE `id` is the event `sequence`; reconnecting with `Last-Event-ID` resumes after that event.
 
 ## 13. Agent contract v1
 
@@ -726,13 +726,13 @@ One durable pull consumer per org on `TRIGGERS` and on run and workflow state su
 
 ### 13.2 Input
 
-Daimyo sends one `message/stream` per run. The message has a single data part:
+Daimyo sends one `message/stream` per task. The message has a single data part:
 
 ```json
 {
   "operation": "shape",
   "input": { "opportunity": "0550-renewal-command-center" },
-  "run": {
+  "task": {
     "id": "01J9Z8…",
     "org": "seven30", "project": "marrow", "agent": "marrow",
     "revision": "r-12", "configVersion": 7,
@@ -748,7 +748,7 @@ No variable contains a secret.
 
 | Variable | Value |
 |---|---|
-| `DAIMYO_RUN_ID` | Run ID |
+| `DAIMYO_TASK_ID` | Task ID |
 | `DAIMYO_MODEL_BASE_URL` | `http://127.0.0.1:15001/v1` (OpenAI-compatible) |
 | `DAIMYO_GIT_BASE_URL` | `http://127.0.0.1:15002` |
 | `DAIMYO_API_URL` | `http://127.0.0.1:15003` |
@@ -756,7 +756,7 @@ No variable contains a secret.
 | `DAIMYO_MCP_SERVERS` | JSON `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]` for `mcp` grants (absent when none) |
 | `DAIMYO_WORKSPACE` | `/workspace` |
 | `DAIMYO_CONFIG` | `/run/config/bundle.json` |
-| `TRACEPARENT` | W3C trace context of the run's root span |
+| `TRACEPARENT` | W3C trace context of the task's root span |
 
 ### 13.4 Output
 
@@ -775,11 +775,11 @@ Progress is sent as A2A `status-update` events whose data part is one event of t
 
 The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. A2A task state `failed` maps to run `failed` with reason `agent_error`.
 
-Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/runs/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event. stdout and stderr are captured for debugging only and are never parsed as events.
+Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/tasks/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event. stdout and stderr are captured for debugging only and are never parsed as events.
 
 ### 13.5 Cancellation and deadline
 
-The agent must stop work and emit a terminal event within 60 seconds of `tasks/cancel`. It receives its deadline in `run.deadline` and should finish before it; Daimyo enforces the deadline regardless (§8.5).
+The agent must stop work and emit a terminal event within 60 seconds of `tasks/cancel`. It receives its deadline in `task.deadline` and should finish before it; Daimyo enforces the deadline regardless (§8.5).
 
 ### 13.6 Operation kinds
 
@@ -801,17 +801,17 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 
 | Method | Path |
 |---|---|
-| `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs` |
-| `GET` | `/v1/runs?org=&project=&agent=&state=&limit=&cursor=` |
-| `GET` | `/v1/runs/{id}` |
-| `GET` | `/v1/runs/{id}/events` (SSE) |
-| `POST` | `/v1/runs/{id}:cancel` |
-| `GET`, `PUT` | `/v1/runs/{id}/artifacts/{name}` |
+| `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks` |
+| `GET` | `/v1/tasks?org=&project=&agent=&state=&limit=&cursor=` |
+| `GET` | `/v1/tasks/{id}` |
+| `GET` | `/v1/tasks/{id}/events` (SSE) |
+| `POST` | `/v1/tasks/{id}:cancel` |
+| `GET`, `PUT` | `/v1/tasks/{id}/artifacts/{name}` |
 | `POST` | `/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs` |
 | `GET` | `/v1/workflow-runs/{id}`, `/v1/workflow-runs/{id}/events` (SSE) |
 | `POST` | `/v1/workflow-runs/{id}:cancel` |
-| `GET` | `/v1/human-tasks?assignee=me&state=open` |
-| `POST` | `/v1/human-tasks/{id}:resolve` |
+| `GET` | `/v1/approvals?assignee=me&state=open` |
+| `POST` | `/v1/approvals/{id}:resolve` |
 | sandbox routes | §10.1 |
 | `POST` | `/v1/orgs/{org}/webhooks/{name}` |
 | `POST` | `/v1/orgs/{org}/attestations` |
@@ -819,7 +819,7 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
 | `GET` | `/v1/sessions?org=&agent=&state=`, `/v1/sessions/{id}` |
-| `POST` | `/v1/sessions/{id}/messages` (body `{input, interrupt?}`; returns the turn's run) |
+| `POST` | `/v1/sessions/{id}/messages` (body `{input, interrupt?}`; returns the turn's task) |
 | `GET` | `/v1/sessions/{id}/events` (SSE across all turns; `id` = session-wide sequence) |
 | `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade` |
 
@@ -827,21 +827,21 @@ An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/open
 
 ### 14.2 A2A
 
-Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated from its `stable` revision (one A2A skill per operation). `message/send` and `message/stream` create a run (the message data part must carry `operation` and `input`); `tasks/get`, `tasks/cancel`, and `tasks/resubscribe` map to the run. The A2A task ID is the run ID. For agents with sessions enabled, a message carrying a `contextId` is a turn of the session with that id (a new `contextId` creates the session), so any A2A client gets sessions without extensions.
+Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated from its `stable` revision (one A2A skill per operation). `message/send` and `message/stream` create a task (the message data part must carry `operation` and `input`); `tasks/get`, `tasks/cancel`, and `tasks/resubscribe` map to the task. The A2A task ID is the task ID. For agents with sessions enabled, a message carrying a `contextId` is a turn of the session with that id (a new `contextId` creates the session), so any A2A client gets sessions without extensions.
 
 ### 14.3 MCP
 
-Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `run_create`, `run_get`, `run_cancel`, `run_events_tail`, `session_create`, `session_send` (optionally waits for the turn's result), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `humantasks_list`, `humantask_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
+Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits for the turn's result), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 
 ### 14.4 `daimyoctl`
 
-`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl runs ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl tasks ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.
+`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.
 
 ## 15. Observability, audit, archive, quality loop
 
-### 15.1 Run archive
+### 15.1 Task archive
 
-On every terminal state the engine writes `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/` in the org bucket: `run.json` (run row, revision, resolved config bundle, grants issued without secrets, cost, timings, failure reason), `events.jsonl` (all CloudEvents), `input.json`, `result.json`, and stored artifacts. The run's **fingerprint** is the revision's content hash, which covers the image digest and the resolved config bundle; runs with equal fingerprints and inputs are directly comparable. Archive objects are retained 365 days; artifacts 180 days.
+On every terminal state the engine writes `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/` in the org bucket: `task.json` (task row, revision, resolved config bundle, grants issued without secrets, cost, timings, failure reason), `events.jsonl` (all CloudEvents), `input.json`, `result.json`, and stored artifacts. The task's **fingerprint** is the revision's content hash, which covers the image digest and the resolved config bundle; tasks with equal fingerprints and inputs are directly comparable. Archive objects are retained 365 days; artifacts 180 days.
 
 ### 15.2 Audit
 
@@ -850,14 +850,14 @@ Every mutation and admission decision appends an `audit` row: timestamp, org, pr
 ### 15.3 Quality loop (v1 subset)
 
 - **Versioning:** revisions + config bundles + fingerprints (above).
-- **Offline evaluation:** a dataset is a JSON Lines file in the org bucket; an evaluation is a `Workflow` that `map`s an operation over the dataset and runs an evaluator operation (an agent or job image, e.g. Strands Evals) on each output; scores are stored as run results and compared by fingerprint.
-- **Canary endpoints:** `Agent.spec.endpoints.canary` with `weight` routes that share of new runs to another revision.
+- **Offline evaluation:** a dataset is a JSON Lines file in the org bucket; an evaluation is a `Workflow` that `map`s an operation over the dataset and runs an evaluator operation (an agent or job image, e.g. Strands Evals) on each output; scores are stored as task results and compared by fingerprint.
+- **Canary endpoints:** `Agent.spec.endpoints.canary` with `weight` routes that share of new tasks to another revision.
 
 ### 15.4 Telemetry
 
-- Traces: OpenTelemetry OTLP to aether's collector. Root span per run; `traceparent` passed in the A2A request and `TRACEPARENT`; sidecar spans per proxied call.
-- Metrics (Prometheus, prefix `daimyo_`): `runs_total{org,project,agent,state,reason}`, `run_duration_seconds`, `admission_rejections_total{limit}`, `active_runs`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `humantasks_open`.
-- Logs: JSON with `org`, `project`, `agent`, `run_id`, `trace_id`.
+- Traces: OpenTelemetry OTLP to aether's collector. Root span per task; `traceparent` passed in the A2A request and `TRACEPARENT`; sidecar spans per proxied call.
+- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}`, `active_tasks`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `approvals_open`.
+- Logs: JSON with `org`, `project`, `agent`, `task_id`, `trace_id`.
 
 ## 16. Errors
 
@@ -879,8 +879,8 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 
 | Setting | Default | Maximum |
 |---|---|---|
-| Run deadline | 1 h | 8 h |
-| Concurrent runs per org | 10 | `Org.spec.quotas` |
+| Task deadline | 1 h | 8 h |
+| Concurrent tasks per org | 10 | `Org.spec.quotas` |
 | Concurrent sandboxes per org | 10 | `Org.spec.quotas` |
 | Concurrent hot sessions per org | 5 | `Org.spec.quotas.concurrentSessions` |
 | Session idle TTL | 10 min | 24 h |
@@ -889,10 +889,10 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Session history sent on resume | — | 256 KiB |
 | Sandbox TTL | 1 h | 24 h |
 | Inline result size | — | 1 MiB |
-| Event size / count per run | — | 64 KiB / 50,000 |
+| Event size / count per task | — | 64 KiB / 50,000 |
 | Artifact size | — | 1 GiB |
 | Workspace volume | 2 GiB | 20 GiB |
-| Human task timeout | 72 h | 30 d |
+| Approval timeout | 72 h | 30 d |
 | Workflow run timeout | 24 h | 30 d |
 | Event and workflow stream retention | 30 d | — |
 | Archive / artifact retention | 365 d / 180 d | — |
@@ -905,23 +905,23 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 |---|---|---|
 | `daimyo-system` | `platform` | `daimyo-server` (2 replicas), CNPG cluster `daimyo-pg` (2 instances), NATS (3 replicas, JetStream), Helm-managed |
 | `org-<org>` | `guest` | The org's CRDs, schema ConfigMaps; written by the org's repos via GitLab Agent `ci_access` |
-| `<org>-runs` | `sandbox` | Run pods and sandbox pods (Kata), grants Secrets |
+| `<org>-tasks` | `sandbox` | Task pods and sandbox pods (Kata), grants Secrets |
 
-Run namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The tier's egress declarations for each `<org>-runs` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). Daimyo builds no egress feature of its own in v1 (D5).
+Task namespaces use aether's existing `sandbox` tier (Kata required, no standing credentials). The tier's egress declarations for each `<org>-tasks` namespace list LiteLLM, GitLab, package registries, and the org's staging domains (`*.seven30.dev` for Seven30). Daimyo builds no egress feature of its own in v1 (D5).
 
 API exposure: cluster DNS `daimyo-api.daimyo-system.svc` for in-cluster callers on the host; `https://daimyo.home.shdr.ch` through the LAN Caddy for vcluster callers (added to the vcluster SNI allowlist) and humans.
 
 ### 18.2 RBAC for `daimyo-server`
 
 - Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status.
-- In `*-runs` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create, `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
+- In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create, `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
 - No cluster-admin; no access to other namespaces.
 
 ### 18.3 External dependencies and the aether changes they need
 
 | Dependency | Change |
 |---|---|
-| Namespaces | Contracts for `daimyo-system`, `org-seven30`, `org-attaining`, `org-personal`, `seven30-runs`, `attaining-runs`, `personal-runs` |
+| Namespaces | Contracts for `daimyo-system`, `org-seven30`, `org-attaining`, `org-personal`, `seven30-tasks`, `attaining-tasks`, `personal-tasks` |
 | GitLab Agent | `ci_access` grants from each org's agent repos to its `org-<org>` namespace |
 | OpenBao | Kubernetes auth role for `daimyo-server`; KV `orgs/<org>/…`; Transit keys `daimyo-<org>` |
 | Keycloak | Client `daimyo` (public, device flow) in each org realm; audience mapper `daimyo` |
@@ -933,7 +933,7 @@ API exposure: cluster DNS `daimyo-api.daimyo-system.svc` for in-cluster callers 
 
 ### 18.4 High availability and upgrades
 
-- Two `daimyo-server` replicas; API traffic on both; singleton loops gated by PostgreSQL advisory locks (D17); runs survive replica loss via leases (§8.5).
+- Two `daimyo-server` replicas; API traffic on both; singleton loops gated by PostgreSQL advisory locks (D17); tasks survive replica loss via leases (§8.5).
 - PostgreSQL via CNPG with continuous backup to S3; NATS JetStream with 3 replicas per stream.
 - Rolling upgrades: migrations run before the new version serves; the previous version must tolerate the new schema (expand-then-contract migrations).
 - CRD API `v1alpha1` in v1; conversion webhooks are introduced only when `v1beta1` exists.
@@ -949,19 +949,19 @@ daimyo/
   crates/
     daimyo-types/        shared domain types, IDs, CRD structs (kube derive)
     daimyo-store/        sqlx queries, migrations, RLS session setup
-    daimyo-identity/     inbound JWT validation, run-token issuer, JWKS, discovery
+    daimyo-identity/     inbound JWT validation, task-token issuer, JWKS, discovery
     daimyo-authz/        Cedar entities, baseline policies, evaluation
     daimyo-expr/         CEL evaluation helpers
     daimyo-config/       CRD controller, revision compiler, endpoint resolution
-    daimyo-engine/       run state machine, admission, leases, adoption, timers, outbox
-    daimyo-workflow/     workflow and human-task engine
+    daimyo-engine/       task state machine, admission, leases, adoption, timers, outbox
+    daimyo-workflow/     workflow and approval engine
     daimyo-launcher/     backend trait, KataPodBackend
     daimyo-broker/       grants: LiteLLM, GitLab, OpenBao, Secret delivery, revocation
     daimyo-sandbox/      sandbox service over pods/exec
     daimyo-events/       CloudEvents, JetStream publisher and consumers, SSE
     daimyo-a2a/          A2A 0.3.0 types, client, server facade
     daimyo-api/          axum routes: REST, SSE, A2A, MCP, webhooks
-    daimyo-archive/      run archive and audit export
+    daimyo-archive/      task archive and audit export
   bins/
     daimyo-server/       composes api, engine, controller roles
     daimyo-sidecar/      localhost credential proxy
@@ -980,26 +980,26 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 
 | Layer | What |
 |---|---|
-| Unit | Property-based tests (`proptest`) for the run and workflow state machines: only legal transitions; every terminal state schedules revocation and deletion; replay of any prefix of committed transitions reaches the same state. CEL and Cedar policy tests. Schema validation tests. |
-| Integration | Real PostgreSQL (testcontainers) and an embedded NATS server with a `FakeBackend` launcher running the echo agent in-process: admission, idempotency, quotas, budgets, streaming, outbox, triggers, workflows, human tasks. |
-| Recovery | Kill the engine mid-run (adoption and resubscribe); delete the agent pod (`lost`); deadline (`timed_out`); restart during outbox publication (no duplicate events); duplicate trigger delivery (one run). |
+| Unit | Property-based tests (`proptest`) for the task and workflow state machines: only legal transitions; every terminal state schedules revocation and deletion; replay of any prefix of committed transitions reaches the same state. CEL and Cedar policy tests. Schema validation tests. |
+| Integration | Real PostgreSQL (testcontainers) and an embedded NATS server with a `FakeBackend` launcher running the echo agent in-process: admission, idempotency, quotas, budgets, streaming, outbox, triggers, workflows, approvals. |
+| Recovery | Kill the engine mid-task (adoption and resubscribe); delete the agent pod (`lost`); deadline (`timed_out`); restart during outbox publication (no duplicate events); duplicate trigger delivery (one task). |
 | Contract | `daimyoctl conformance` against the Python and TypeScript echo agents in CI. |
-| End-to-end | kind cluster in CI with the RuntimeClass mapped to runc; full Marrow-shaped run and a sandbox exec. |
-| Staging | aether staging with real Kata: a Marrow run, a Siege run with a `browser` sandbox, the `staging-attack` workflow with a human task. |
+| End-to-end | kind cluster in CI with the RuntimeClass mapped to runc; full Marrow-shaped task and a sandbox exec. |
+| Staging | aether staging with real Kata: a Marrow task, a Siege task with a `browser` sandbox, the `staging-attack` workflow with an approval. |
 | Security | Cross-org reads fail at Cedar and at RLS independently; agent container environment and filesystem contain no granted secret; tokens with a wrong `aud` or untrusted `iss` are rejected; sidecar rejects paths outside a grant. |
 
 ## 21. Milestones and acceptance
 
 | Milestone | Delivers | Acceptance |
 |---|---|---|
-| **M1 — Run spine** | store, identity (inbound + run tokens), authz baseline, config controller with `Org`/`Project`/`Agent`, KataPodBackend, sidecar with `model` grant, REST runs + SSE, outbox + JetStream, echo agent, Python SDK | `daimyoctl run seven30/marrow/echo.say` completes on aether in a Kata pod; the agent container holds no secret; killing `daimyo-server` mid-run ends in `succeeded` after adoption |
-| **M2 — Broker and archive** | `git` and `http` grants, revocation sweep, ledger and budgets, quotas, run archive, audit chain, metrics and traces | Marrow `shape` opens an MR in `plan-artifacts` through the git grant; spend is recorded; a budget overrun is rejected at admission |
-| **M3 — Sandboxes and Siege** | sandbox service, `shell` and `browser` classes, run-owned sandboxes, `calls` delegation | Siege `attack` creates a `browser` sandbox, runs a Playwright reproduction against a staging URL, and returns schema-valid findings |
-| **M4 — Workflows and triggers** | workflow engine with all step types, human tasks, timers, event waits, webhooks, trigger consumer | `staging-attack` runs end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
+| **M1 — Task spine** | store, identity (inbound + task tokens), authz baseline, config controller with `Org`/`Project`/`Agent`, KataPodBackend, sidecar with `model` grant, REST tasks + SSE, outbox + JetStream, echo agent, Python SDK | `daimyoctl run seven30/marrow/echo.say` completes on aether in a Kata pod; the agent container holds no secret; killing `daimyo-server` mid-task ends in `succeeded` after adoption |
+| **M2 — Broker and archive** | `git` and `http` grants, revocation sweep, ledger and budgets, quotas, task archive, audit chain, metrics and traces | Marrow `shape` opens an MR in `plan-artifacts` through the git grant; spend is recorded; a budget overrun is rejected at admission |
+| **M3 — Sandboxes and Siege** | sandbox service, `shell` and `browser` classes, task-owned sandboxes, `calls` delegation | Siege `attack` creates a `browser` sandbox, runs a Playwright reproduction against a staging URL, and returns schema-valid findings |
+| **M4 — Workflows and triggers** | workflow engine with all step types, approvals, timers, event waits, webhooks, trigger consumer | `staging-attack` tasks end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
-| **M7 — Machines, MCP grants, declarative agents, files, memory, tool policies** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt`; generic `mcp` grants (§9.1) with tool allowlists; declarative harness agents (§6.3); outcomes (§6.4); tool permission policies with phone approvals (§9.4); `s3` grant, files, and mounts (§11c.1–2); memory stores with versions, search, and dreams (§11c.3) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent with an `mcp` grant for Deskplane opens a browser session and scrapes a page, a disallowed tool is refused, and an `ask` tool pauses until approved from the phone; a `researcher` harness agent defined only by `kubectl apply` answers over MCP from the phone in a session with an attached PDF, uses `aws s3 cp` on its home prefix, writes a memory note that a later session finds via `memory_search`, and a dream proposes a consolidated store applied after approval; a run with an outcome rubric iterates until the grader passes |
-| **M8 — Script workflows and schedules** | Script workflows (§11.5) with the `workflow-runner` agent, deterministic call keys, save/rerun, `workflows watch`; schedules (§12.6) on agents and workflows | On aether: an agent submits a script over MCP that fans out 20 echo runs in two phases with an adversarial-review phase, the runner VM is killed mid-run and the workflow completes without re-running finished calls; the script is saved and rerun with new input; a `*/5 * * * *` schedule fires on time across a server restart with no duplicate run |
+| **M7 — Machines, MCP grants, declarative agents, files, memory, tool policies** | Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt`; generic `mcp` grants (§9.1) with tool allowlists; declarative harness agents (§6.3); outcomes (§6.4); tool permission policies with phone approvals (§9.4); `s3` grant, files, and mounts (§11c.1–2); memory stores with versions, search, and dreams (§11c.3) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent with an `mcp` grant for Deskplane opens a browser session and scrapes a page, a disallowed tool is refused, and an `ask` tool pauses until approved from the phone; a `researcher` harness agent defined only by `kubectl apply` answers over MCP from the phone in a session with an attached PDF, uses `aws s3 cp` on its home prefix, writes a memory note that a later session finds via `memory_search`, and a dream proposes a consolidated store applied after approval; a task with an outcome rubric iterates until the grader passes |
+| **M8 — Script workflows and schedules** | Script workflows (§11.5) with the `workflow-runner` agent, deterministic call keys, save/rerun, `workflows watch`; schedules (§12.6) on agents and workflows | On aether: an agent submits a script over MCP that fans out 20 echo tasks in two phases with an adversarial-review phase, the runner VM is killed mid-task and the workflow completes without re-running finished calls; the script is saved and rerun with new input; a `*/5 * * * *` schedule fires on time across a server restart with no duplicate task |
 
 **v1 is done** when M1–M8 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
 
@@ -1008,21 +1008,21 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | Item | Verify in | Fallback |
 |---|---|---|
 | Native sidecars (`initContainers` with `restartPolicy: Always`) behave correctly under Kata | M1 | Regular second container with a readiness gate on the sidecar |
-| Kata pods in `sandbox`-tier namespaces reach LiteLLM, GitLab, and staging hosts through the tier's declared endpoints | M1 | Adjust the tier declarations for `<org>-runs` |
+| Kata pods in `sandbox`-tier namespaces reach LiteLLM, GitLab, and staging hosts through the tier's declared endpoints | M1 | Adjust the tier declarations for `<org>-tasks` |
 | Container escape inside a Kata VM exposes the sidecar's grants | accepted for v1 | v2 Substrate backend injects credentials outside the guest |
 | A2A 0.3.0 support in the Strands/`a2a-sdk` versions we pin | M1 | The Python SDK implements the 0.3.0 JSON-RPC surface directly |
 | `pods/exec` stdin streaming for archive upload at multi-hundred-MB sizes | M3 | Upload through an object-store presigned URL fetched inside the sandbox |
-| LiteLLM key spend reporting latency at run end | M2 | Reconcile spend in the 5-minute sweep and mark ledger rows provisional |
+| LiteLLM key spend reporting latency at task end | M2 | Reconcile spend in the 5-minute sweep and mark ledger rows provisional |
 | vcluster callers reaching `daimyo.home.shdr.ch` via the SNI allowlist | M1 | vcluster host-service replication |
 
 ## 23. Later versions
 
 | Version | Scope |
 |---|---|
-| v1.1 | OpenBao JWT auth and other external federation on run tokens; RFC 8693 token-exchange endpoint for third parties; Codex and Claude Code adapters in the TypeScript SDK |
-| v2 — product tier | Per-customer scoping; interactive streaming to product frontends (AG-UI); product event bridge from product NATS via leafnodes; delegated OAuth with a consent flow; Slack human-task interface; web console; session snapshots of process memory (resume without replay) |
+| v1.1 | OpenBao JWT auth and other external federation on task tokens; RFC 8693 token-exchange endpoint for third parties; Codex and Claude Code adapters in the TypeScript SDK |
+| v2 — product tier | Per-customer scoping; interactive streaming to product frontends (AG-UI); product event bridge from product NATS via leafnodes; delegated OAuth with a consent flow; Slack approval interface; web console; session snapshots of process memory (resume without replay) |
 | v2 — runtime | Substrate backend (gVisor and microVM classes, snapshots, egress gateway with credential injection, egress allowlists); Colony sandbox engine on the Sandbox API |
-| v2 — quality | Online evaluation of live runs, statistically tested A/B experiments, prompt and tool-description recommendations from archived traces |
+| v2 — quality | Online evaluation of live tasks, statistically tested A/B experiments, prompt and tool-description recommendations from archived traces |
 | Open source | License, public repository, generic defaults for every pluggable interface (issuer, secrets, model gateway, git provider, object store, runtime backend) |
 
 ## 24. References

@@ -18,10 +18,10 @@ image:
   pullPolicy: IfNotPresent
 
 # -- `imagePullSecrets` for the server + migrate pods (private registries).
-# Run pods get theirs from `config.launcher.imagePullSecrets` instead.
+# Task pods get theirs from `config.launcher.imagePullSecrets` instead.
 imagePullSecrets: []
 
-# -- `daimyo-sidecar` image injected into every run pod (`launcher.sidecarImage`).
+# -- `daimyo-sidecar` image injected into every task pod (`launcher.sidecarImage`).
 sidecarImage:
   repository: ghcr.io/shdrch/daimyo-sidecar
   tag: ""
@@ -83,7 +83,7 @@ secretFiles:
 # -- Server configuration, rendered verbatim into daimyo.toml (camelCase,
 # exactly the fields of the Rust `Config` struct).
 config:
-  # -- URL daimyoctl and the run-token issuer use to reach this deployment.
+  # -- URL daimyoctl and the task-token issuer use to reach this deployment.
   publicBaseUrl: https://daimyo.home.shdr.ch
   # -- Socket address the API role binds inside the pod.
   listen: 0.0.0.0:8080
@@ -157,19 +157,19 @@ config:
   launcher:
     # -- `kata` creates pods (spec §8.3); `fake` runs the in-process echo agent (dev only).
     kind: kata
-    # -- `runtimeClassName` for run pods.
+    # -- `runtimeClassName` for task pods.
     runtimeClass: kata
     # -- `daimyo-sidecar` image; defaults to `sidecarImage.*` when empty.
     sidecarImage: ""
-    # -- `imagePullSecrets` set on every run pod (private registries).
+    # -- `imagePullSecrets` set on every task pod (private registries).
     imagePullSecrets: []
   # -- `roles.*` is intentionally not set here: roles come from `--roles`
   # (`.Values.roles`), so CLI and config cannot disagree.
 
 # -- Orgs served by this deployment. For each entry the chart creates one
-# Role + RoleBinding in `<org>-runs` (spec §18.2: pods/exec/log, secrets,
-# configmaps only in run namespaces). `configNamespace` defaults to
-# `org-<name>`, `runsNamespace` to `<name>-runs`.
+# Role + RoleBinding in `<org>-tasks` (spec §18.2: pods/exec/log, secrets,
+# configmaps only in task namespaces). `configNamespace` defaults to
+# `org-<name>`, `tasksNamespace` to `<name>-tasks`.
 orgs:
   - name: seven30
   - name: attaining
@@ -183,7 +183,7 @@ serviceAccount:
   name: daimyo-server
 
 # -- RBAC (spec §18.2). The ClusterRole reads/watches the Daimyo CRDs
-# cluster-wide and patches their status; per-org Roles cover `*-runs`.
+# cluster-wide and patches their status; per-org Roles cover `*-tasks`.
 rbac:
   create: true
 
@@ -197,13 +197,13 @@ service:
   # -- Metrics port (plan M2 Task D: `GET /metrics`, cluster-internal).
   metricsPort: 9090
 
-# -- PodDisruptionBudget for `daimyo-server` (spec §18.4: runs survive
+# -- PodDisruptionBudget for `daimyo-server` (spec §18.4: tasks survive
 # replica loss via leases, but the API stays available during drains).
 pdb:
   create: true
   minAvailable: 1
 
-# -- NetworkPolicy (plan decision P5): allow `daimyo-system` → `<org>-runs`
+# -- NetworkPolicy (plan decision P5): allow `daimyo-system` → `<org>-tasks`
 # pods on 8080 so the engine reaches agent pods by pod IP.
 networkPolicy:
   # -- Create per-org egress/ingress policies.

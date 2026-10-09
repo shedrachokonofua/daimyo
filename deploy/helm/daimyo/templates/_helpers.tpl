@@ -56,7 +56,7 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- printf "org-%s" . -}}
 {{- end -}}
 
-{{- define "daimyo.runsNamespace" -}}
-{{- /* `<org>-runs` (crates/daimyo-types/src/crd.rs: runs_namespace). */ -}}
-{{- printf "%s-runs" . -}}
+{{- define "daimyo.tasksNamespace" -}}
+{{- /* `<org>-tasks` (crates/daimyo-types/src/crd.rs: tasks_namespace). */ -}}
+{{- printf "%s-tasks" . -}}
 {{- end -}}

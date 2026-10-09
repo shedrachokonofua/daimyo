@@ -104,24 +104,24 @@ spec:
                   type: object
                 type: array
               namespaces:
-                description: Config and run namespaces.
+                description: Config and task namespaces.
                 properties:
                   config:
                     description: Namespace holding the org's CRDs and schema ConfigMaps.
                     type: string
-                  runs:
-                    description: Namespace run pods are created in.
+                  tasks:
+                    description: Namespace task pods are created in.
                     type: string
                 required:
                 - config
-                - runs
+                - tasks
                 type: object
               quotas:
                 default: {}
                 description: Org-wide quotas.
                 properties:
-                  concurrentRuns:
-                    description: Concurrent runs allowed; defaults to 10 (§17).
+                  concurrentTasks:
+                    description: Concurrent tasks allowed; defaults to 10 (§17).
                     format: uint32
                     minimum: 0.0
                     nullable: true

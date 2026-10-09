@@ -10,17 +10,17 @@
 
 | # | Decision |
 |---|---|
-| F1 | A2A facade at `/a2a/{org}/{project}/{agent}`: card from the `stable` revision (one skill per operation, input/output schemas in skill metadata), `message/send` and `message/stream` require a data part `{operation, input}` and create a run (trigger kind `a2a`, idempotency key = A2A `messageId`); `tasks/get`, `tasks/cancel`, `tasks/resubscribe` map to the run; A2A task id = run id; events re-encoded as A2A status-updates with the §13.4 vocabulary. |
-| F2 | MCP via `rmcp` Streamable HTTP at `/mcp`, bearer-authenticated like REST, tools exactly §14.3. Tool inputs: `run_create {org, project, agent, operation, input, endpoint?}` etc. `run_events_tail {run_id, after?, wait_seconds≤30}` returns events since `after` (long-poll). Also serve RFC 9728 `/.well-known/oauth-protected-resource` pointing at the org issuers so OAuth-capable clients (Open WebUI "OAuth" mode passes the SSO token through) work. |
+| F1 | A2A facade at `/a2a/{org}/{project}/{agent}`: card from the `stable` revision (one skill per operation, input/output schemas in skill metadata), `message/send` and `message/stream` require a data part `{operation, input}` and create a task (trigger kind `a2a`, idempotency key = A2A `messageId`); `tasks/get`, `tasks/cancel`, `tasks/resubscribe` map to the task; A2A task id = task id; events re-encoded as A2A status-updates with the §13.4 vocabulary. |
+| F2 | MCP via `rmcp` Streamable HTTP at `/mcp`, bearer-authenticated like REST, tools exactly §14.3. Tool inputs: `task_create {org, project, agent, operation, input, endpoint?}` etc. `task_events_tail {task_id, after?, wait_seconds≤30}` returns events since `after` (long-poll). Also serve RFC 9728 `/.well-known/oauth-protected-resource` pointing at the org issuers so OAuth-capable clients (Open WebUI "OAuth" mode passes the SSO token through) work. |
 | F3 | Attestations table (migration `0006_attestations.sql`): `org_id, image_digest, contract, result (pass/fail), kit_version, principal, created_at`. From M5 the controller requires a passing attestation for `(digest, contract)` before `Ready` (condition reason `AttestationMissing`), gated by server config `require_attestations` (default true; dev config false). |
 | F4 | Conformance kit lives in `crates/daimyo-conformance` (new crate, added to the workspace) used by `daimyoctl conformance <image>`: runs the image with Docker, a fake Daimyo API + sidecar with canary secrets, and checks every item in §13.7; exit code 0 only on all-pass; `--attest --server … --org …` posts the attestation. |
 | F5 | TypeScript SDK `sdk/typescript/daimyo-agent-sdk` (Bun/Node ≥ 22, ESM, published name `daimyo-agent-sdk`): same surface as Python (agent app, operations, emitter, blocked, cancel, env, sandbox/artifact/agent-call clients, job mode) + adapters: `fromPiOmp`, `fromCodexExecJson`, `fromClaudeStreamJson` mapping their JSON event streams to the §13.4 vocabulary. |
-| F6 | Offline evaluation: example `Workflow` `evaluate` (`deploy/examples/evaluate.yaml`) with input `{dataset, agent, operation, evaluator, endpointA, endpointB}`; `map` over dataset rows (JSONL read by a `dataset-reader` job operation), runs both endpoints and the evaluator, outputs per-row scores; `daimyoctl eval compare <workflow-run>` prints mean score per fingerprint. Endpoint selection per run uses `CreateRun.endpoint`. |
+| F6 | Offline evaluation: example `Workflow` `evaluate` (`deploy/examples/evaluate.yaml`) with input `{dataset, agent, operation, evaluator, endpointA, endpointB}`; `map` over dataset rows (JSONL read by a `dataset-reader` job operation), tasks both endpoints and the evaluator, outputs per-row scores; `daimyoctl eval compare <workflow-run>` prints mean score per fingerprint. Endpoint selection per task uses `CreateTask.endpoint`. |
 
 ## Task A — A2A facade and MCP
 
 **Owns:** `crates/daimyo-api/**` (new modules `a2a_facade`, `mcp`), additive engine queries if needed.
-**Tests:** A2A client (`daimyo-a2a`) against the facade gets Started/Event/Terminal for the echo agent; cancel/resubscribe map; MCP `tools/list` matches §14.3 exactly; `run_create` + `run_events_tail` drive a run to `succeeded`; unauthenticated MCP → 401 with `WWW-Authenticate` resource metadata.
+**Tests:** A2A client (`daimyo-a2a`) against the facade gets Started/Event/Terminal for the echo agent; cancel/resubscribe map; MCP `tools/list` matches §14.3 exactly; `task_create` + `task_events_tail` drive a task to `succeeded`; unauthenticated MCP → 401 with `WWW-Authenticate` resource metadata.
 
 ## Task B — Conformance and attestations
 
@@ -35,7 +35,7 @@
 ## Task D — Full daimyoctl, canary, offline evaluation
 
 **Owns:** `bins/daimyoctl/**` (remaining §14.4 commands not yet present, `eval compare`), `deploy/examples/**`, `examples/dataset-reader/**`, `examples/score-evaluator/**`, canary end-to-end test.
-**Tests:** canary weight 100 routes all new runs to the canary revision and 0 none (integration); the evaluation workflow over a 5-row dataset produces scores for two bundle versions and `eval compare` prints both.
+**Tests:** canary weight 100 routes all new tasks to the canary revision and 0 none (integration); the evaluation workflow over a 5-row dataset produces scores for two bundle versions and `eval compare` prints both.
 
 ## Local M5 gate
 
