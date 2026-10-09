@@ -17,6 +17,7 @@ stages:
   - check
   - test
   - images
+  - verify
 
 variables:
   SQLX_OFFLINE: "true"
@@ -209,7 +210,8 @@ rust-test:
 # `CONFORMANCE_AGENT_SERVICE` (the CI service alias serving the agent).
 # The job posts the report (`--attest`); it fails when any check fails.
 .conformance:
-  stage: test
+  # After `images`: the job's agent service is this pipeline's image.
+  stage: verify
   extends: .cargo-job
   script:
     - cargo run -q -p daimyoctl -- conformance "$CONFORMANCE_AGENT_IMAGE" --runtime url --url "http://$CONFORMANCE_AGENT_SERVICE:8080" --attest --org "$CONFORMANCE_ORG" -o json
