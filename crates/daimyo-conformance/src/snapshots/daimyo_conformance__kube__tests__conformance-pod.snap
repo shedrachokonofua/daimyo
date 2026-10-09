@@ -1,0 +1,101 @@
+---
+source: crates/daimyo-conformance/src/kube.rs
+expression: "serde_json::to_value(&pod).unwrap()"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: daimyo-conformance
+  name: daimyo-conformance-01j9z8
+  namespace: seven30-runs
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - env:
+        - name: DAIMYO_MODEL_BASE_URL
+          value: "http://127.0.0.1:15001/v1"
+        - name: DAIMYO_RUN_ID
+          value: 01J9Z8GYB2M3N4P5Q6R7S8T9V0
+      image: "registry.example/seven30/echo@sha256:0123456789abcdef"
+      imagePullPolicy: IfNotPresent
+      name: agent
+      ports:
+        - containerPort: 8080
+          protocol: TCP
+      readinessProbe:
+        failureThreshold: 3
+        httpGet:
+          path: /readyz
+          port: 8080
+          scheme: HTTP
+        periodSeconds: 2
+        timeoutSeconds: 1
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: true
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - mountPath: /run/config/bundle.json
+          name: daimyo-conformance-01j9z8-m0
+          readOnly: true
+          subPath: bundle.json
+    - env:
+        - name: DAIMYO_FAKE_MODEL_TOKEN
+          value: snapshot-model-canary
+        - name: DAIMYO_FAKE_API_TOKEN
+          value: snapshot-api-canary
+      image: "registry.example/daimyo/fake-sidecar:latest"
+      imagePullPolicy: IfNotPresent
+      name: fake-sidecar
+      ports:
+        - containerPort: 15001
+          protocol: TCP
+        - containerPort: 15003
+          protocol: TCP
+      resources:
+        limits:
+          cpu: 50m
+          memory: 64Mi
+        requests:
+          cpu: 50m
+          memory: 64Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: true
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+  imagePullSecrets:
+    - name: gitlab-registry
+  restartPolicy: Never
+  runtimeClassName: kata
+  securityContext:
+    fsGroup: 65534
+    runAsGroup: 65534
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  serviceAccountName: ""
+  volumes:
+    - configMap:
+        items:
+          - key: bundle.json
+            path: bundle.json
+        name: daimyo-conformance-01j9z8-m0
+      name: daimyo-conformance-01j9z8-m0
