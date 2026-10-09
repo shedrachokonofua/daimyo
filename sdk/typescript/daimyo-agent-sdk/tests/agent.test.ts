@@ -1,0 +1,460 @@
+/** Contract tests for the agent app: parity with the Python SDK tests. */
+
+import { describe, expect, test } from "bun:test";
+import { Agent, loadConfig } from "../src/agent.ts";
+import { parseRunScope, type RunContext } from "../src/context.ts";
+import * as env from "../src/env.ts";
+import { Blocked } from "../src/events.ts";
+import type { AgentEvent, FileChangeEvent } from "../src/events.ts";
+import { Artifact, Checkpoint, Done, FileChange, Reasoning, Text, ToolCall, ToolResult } from "../src/events.ts";
+import { artifactDataOf, errorOf, statusDataOf, statusOf, successOf, type Frame } from "./frames.ts";
+
+const RUN = {
+  id: "01J9Z8ABCDEFGHJKMNPQRSTVW",
+  org: "seven30",
+  project: "marrow",
+  agent: "echo",
+  revision: "r-1",
+  configVersion: 7,
+  deadline: "2026-10-06T21:15:00Z",
+  trigger: { kind: "api", by: "user:shdrch" },
+};
+
+function streamRequest(input: unknown, opts: { operation?: string; requestId?: unknown } = {}) {
+  return {
+    jsonrpc: "2.0",
+    id: opts.requestId ?? 1,
+    method: "message/stream",
+    params: {
+      message: {
+        kind: "message",
+        role: "user",
+        messageId: "msg-1",
+        parts: [{ kind: "data", data: { operation: opts.operation ?? "say", input, run: RUN } }],
+      },
+    },
+  };
+}
+
+function buildAgent(opts: { cancelGrace?: number; config?: unknown } = {}): Agent {
+  const agent = new Agent("echo", {
+    description: "Echoes its input.",
+    config: opts.config ?? { voice: "plain" },
+    cancelGrace: opts.cancelGrace,
+  });
+  agent.operation(
+    "say",
+    {
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object", required: ["echo"], properties: { echo: {} } },
+      description: "Echo the input.",
+    },
+  )(async (ctx, payload) => {
+    expect(ctx.run.configVersion).toBe(7);
+    expect(ctx.config).toEqual({ voice: "plain" });
+    await ctx.emit(Text({ text: JSON.stringify(payload) }));
+    const input = payload as { sleepMs?: unknown };
+    if (typeof input?.sleepMs === "number" && input.sleepMs > 0) {
+      await Bun.sleep(input.sleepMs);
+      if (ctx.cancelled) return null;
+    }
+    return { echo: payload };
+  });
+  return agent;
+}
+
+function last(frames: Frame[]): Frame {
+  const frame = frames[frames.length - 1];
+  if (!frame) throw new Error("expected at least one frame");
+  return frame;
+}
+
+async function collect(res: Response): Promise<Frame[]> {
+  const text = await res.text();
+  const frames: Frame[] = [];
+  for (const block of text.split("\n\n")) {
+    for (const line of block.split("\n")) {
+      if (line.startsWith("data:")) frames.push(JSON.parse(line.slice("data:".length).trim()) as Frame);
+    }
+  }
+  return frames;
+}
+
+async function post(agent: Agent, body: unknown): Promise<{ status: number; json: unknown }> {
+  const res = await agent.fetch(
+    new Request("http://agent/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+  return { status: res.status, json: (await res.json().catch(() => null)) as unknown };
+}
+
+async function stream(agent: Agent, body: unknown): Promise<Frame[]> {
+  const res = await agent.fetch(
+    new Request("http://agent/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toStartWith("text/event-stream");
+  return collect(res);
+}
+
+async function withEnv(vars: Record<string, string>, fn: () => void | Promise<void>): Promise<void> {
+  const saved = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(vars)) {
+    saved.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  try {
+    await fn();
+  } finally {
+    for (const [key, previous] of saved) {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
+}
+
+describe("card and probes", () => {
+  test("card lists operations; readyz is 200", async () => {
+    const agent = buildAgent();
+    const card = (await (
+      await agent.fetch(new Request("http://agent/.well-known/agent-card.json"))
+    ).json()) as {
+      protocolVersion: string;
+      preferredTransport: string;
+      capabilities: { streaming: boolean };
+      skills: Array<{ id: string }>;
+    };
+    expect(card.protocolVersion).toBe("0.3.0");
+    expect(card.preferredTransport).toBe("JSONRPC");
+    expect(card.capabilities.streaming).toBe(true);
+    expect(card.skills.map((s) => s.id)).toEqual(["say"]);
+    const ready = await agent.fetch(new Request("http://agent/readyz"));
+    expect(ready.status).toBe(200);
+  });
+});
+
+describe("stream", () => {
+  test("yields status updates then a final result", async () => {
+    const agent = buildAgent();
+    const frames = await stream(agent, streamRequest({ text: "hi" }));
+    const kinds = frames.map((f) => f.result["kind"]);
+    expect(kinds[0]).toBe("task");
+    expect(kinds).toContain("status-update");
+    const progress = frames.filter((f) => f.result["kind"] === "status-update" && !f.result["final"]);
+    const tail = progress[progress.length - 1];
+    if (!tail) throw new Error("expected a progress frame");
+    expect(statusOf(tail)["state"]).toBe("working");
+    expect(statusDataOf(tail)).toEqual({ type: "text", text: '{"text":"hi"}' });
+
+    const final = last(frames);
+    expect(final.result["kind"]).toBe("status-update");
+    expect(final.result["final"]).toBe(true);
+    expect(statusOf(final)["state"]).toBe("completed");
+    expect(statusDataOf(final)).toEqual({ result: { echo: { text: "hi" } } });
+    const artifact = frames.find((f) => f.result["kind"] === "artifact-update");
+    if (!artifact) throw new Error("expected an artifact-update frame");
+    expect(artifactDataOf(artifact)).toEqual({ result: { echo: { text: "hi" } } });
+  });
+});
+
+describe("status", () => {
+  test("is busy while running", async () => {
+    const agent = new Agent("echo", { cancelGrace: 0.2 });
+    let during = "";
+    agent.operation("say")(async (ctx, payload) => {
+      during = ((await (await agent.fetch(new Request("http://agent/status"))).json()) as { state: string }).state;
+      await ctx.emit(Text({ text: "working" }));
+      return { echo: payload };
+    });
+    const idle = (await (await agent.fetch(new Request("http://agent/status"))).json()) as { state: string };
+    expect(idle.state).toBe("idle");
+    const frames = await stream(agent, streamRequest({ text: "hi" }));
+    const after = (await (await agent.fetch(new Request("http://agent/status"))).json()) as { state: string };
+    expect(after.state).toBe("idle");
+    expect(during).toBe("busy");
+    expect(last(frames).result["final"]).toBe(true);
+  });
+});
+
+describe("cancel", () => {
+  test("ends with canceled", async () => {
+    const agent = new Agent("echo");
+    agent.operation("say")(async (ctx, _payload) => {
+      const cancel = await agent.fetch(
+        new Request("http://agent/", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: ctx.taskId } }),
+        }),
+      );
+      const cancelJson = (await cancel.json()) as unknown;
+      expect(cancel.status).toBe(200);
+      expect("error" in (cancelJson as Record<string, unknown>)).toBe(false);
+      await ctx.waitCancelled();
+      return null;
+    });
+    const frames = await stream(agent, streamRequest({ sleepMs: 30000 }));
+    const first = frames[0];
+    if (!first) throw new Error("expected frames");
+    const taskId = first.result["id"];
+    if (typeof taskId !== "string") throw new Error("expected a task id");
+    const fetched = await post(agent, { jsonrpc: "2.0", id: 3, method: "tasks/get", params: { id: taskId } });
+    const final = last(frames);
+    expect(final.result["final"]).toBe(true);
+    expect(statusOf(final)["state"]).toBe("canceled");
+    expect(statusOf({ jsonrpc: "2.0", id: 3, result: successOf(fetched.json) })["state"]).toBe("canceled");
+  });
+
+  test("a handler that ignores cancel is forced after the grace period", async () => {
+    // Integration: exercises the real 60 s contract clock with a short
+    // grace. The handler records its task id on start; the test cancels
+    // it from outside and the close path observes the flag after the
+    // grace elapses.
+    const agent = new Agent("echo", { cancelGrace: 0.2 });
+    let holder = "";
+    agent.operation("say")(async (ctx, payload) => {
+      holder = ctx.taskId;
+      await Bun.sleep(30000);
+      return { echo: payload };
+    });
+    const framesPromise = stream(agent, streamRequest({ text: "slow" }));
+    await (async (): Promise<void> => {
+      while (holder === "") await Bun.sleep(5);
+    })();
+    await post(agent, { jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: holder } });
+    const frames = await framesPromise;
+    expect(statusOf(last(frames))["state"]).toBe("canceled");
+  }, 15000);
+});
+
+describe("blocked", () => {
+  test("maps to the blocked data part", async () => {
+    const agent = new Agent("echo");
+    agent.operation("hold")(async (ctx, _payload) => {
+      await ctx.emit(Text({ text: "waiting" }));
+      throw new Blocked("needs-human", { field: "approval" });
+    });
+    const frames = await stream(agent, streamRequest({}, { operation: "hold" }));
+    const final = last(frames);
+    expect(final.result["final"]).toBe(true);
+    expect(statusDataOf(final)).toEqual({
+      blocked: { reason: "needs-human", details: { field: "approval" } },
+    });
+    const artifact = frames.find((f) => f.result["kind"] === "artifact-update");
+    if (!artifact) throw new Error("expected an artifact-update frame");
+    expect(artifactDataOf(artifact)).toEqual({
+      blocked: { reason: "needs-human", details: { field: "approval" } },
+    });
+  });
+});
+
+describe("resubscribe", () => {
+  test("replays until terminal", async () => {
+    const agent = new Agent("echo");
+    let holder = "";
+    agent.operation("say")(async (ctx, payload) => {
+      holder = ctx.taskId;
+      await ctx.emit(Text({ text: "one" }));
+      return { echo: payload };
+    });
+    await stream(agent, streamRequest({ text: "hi" }));
+    const frames = await stream(agent, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tasks/resubscribe",
+      params: { id: holder },
+    });
+    const first = frames[0];
+    if (!first) throw new Error("expected replayed frames");
+    expect(first.result["kind"]).toBe("task");
+    expect(first.result["id"]).toBe(holder);
+    const final = last(frames);
+    expect(final.result["final"]).toBe(true);
+    expect(statusOf(final)["state"]).toBe("completed");
+  });
+});
+
+describe("errors", () => {
+  test("unknown task and method", async () => {
+    const agent = buildAgent();
+    const missing = await post(agent, { jsonrpc: "2.0", id: 4, method: "tasks/get", params: { id: "nope" } });
+    expect(errorOf(missing.json)["code"]).toBe(-32001);
+    const unknown = await post(agent, { jsonrpc: "2.0", id: 5, method: "tasks/foo" });
+    expect(errorOf(unknown.json)["code"]).toBe(-32601);
+    const res = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "not json",
+      }),
+    );
+    expect(errorOf(await res.json())["code"]).toBe(-32700);
+  });
+
+  test("unknown operation and bad input schema", async () => {
+    const agent = buildAgent();
+    const unknownOp = await post(agent, streamRequest({ text: "hi" }, { operation: "nope" }));
+    expect(errorOf(unknownOp.json)["code"]).toBe(-32602);
+    const badInput = await post(agent, streamRequest("not-an-object"));
+    expect(errorOf(badInput.json)["code"]).toBe(-32602);
+  });
+
+  test("handler failure maps to failed; bad result maps to failed", async () => {
+    const agent = new Agent("echo");
+    agent.operation("boom")(async () => {
+      throw new Error("kaput");
+    });
+    agent.operation("wrong", { outputSchema: { type: "object", required: ["echo"] } })(async () => ({ nope: 1 }));
+    const failed = await stream(agent, streamRequest({}, { operation: "boom", requestId: 1 }));
+    expect(statusOf(last(failed))["state"]).toBe("failed");
+    const badResult = await stream(agent, streamRequest({}, { operation: "wrong", requestId: 2 }));
+    expect(statusOf(last(badResult))["state"]).toBe("failed");
+  });
+});
+
+describe("run scope", () => {
+  test("uses camelCase configVersion", () => {
+    expect(parseRunScope(RUN).configVersion).toBe(7);
+  });
+
+  test("rejects done events from handlers", async () => {
+    const agent = new Agent("echo");
+    agent.operation("say")(async (ctx, payload) => {
+      await expect(ctx.emit({ type: "done", result: 1 })).rejects.toThrow("the SDK emits done");
+      return { echo: payload };
+    });
+    const frames = await stream(agent, streamRequest({ text: "hi" }));
+    expect(statusOf(last(frames))["state"]).toBe("completed");
+  });
+});
+
+describe("event vocabulary", () => {
+  test("shapes carry the snake_case discriminator", () => {
+    const kind: FileChangeEvent["kind"] = "create";
+    const events: AgentEvent[] = [
+      Text({ text: "hi" }),
+      Reasoning({ text: "because" }),
+      ToolCall({ id: "1", name: "echo", args: { n: 1 } }),
+      ToolResult({ id: "1", ok: true, summary: "done" }),
+      FileChange({ path: "a.txt", kind }),
+      Artifact({ name: "out", uri: "s3://bucket/out" }),
+      Checkpoint({ label: "step", state: { n: 1 } }),
+      Done({ result: { ok: true } }),
+    ];
+    expect(events.map((e) => e.type)).toEqual([
+      "text",
+      "reasoning",
+      "tool_call",
+      "tool_result",
+      "file_change",
+      "artifact",
+      "checkpoint",
+      "done",
+    ]);
+  });
+
+  test("Blocked payload", () => {
+    expect(new Blocked("needs-human", { field: "approval" }).payload()).toEqual({
+      reason: "needs-human",
+      details: { field: "approval" },
+    });
+  });
+});
+
+describe("environment", () => {
+  test("accessors read the process environment", async () => {
+    await withEnv(
+      {
+        DAIMYO_RUN_ID: "01J",
+        DAIMYO_MODEL_BASE_URL: "http://127.0.0.1:15001/v1",
+        DAIMYO_HTTP_PLAN_ARTIFACTS_URL: "http://127.0.0.1:15004/plan-artifacts",
+      },
+      () => {
+        expect(env.runId()).toBe("01J");
+        expect(env.modelBaseUrl()).toBe("http://127.0.0.1:15001/v1");
+        expect(env.httpGrantUrl("plan-artifacts")).toBe("http://127.0.0.1:15004/plan-artifacts");
+      },
+    );
+  });
+
+  test("job mode hides the model base URL", async () => {
+    let seen: string | undefined | "unset" = "unset";
+    const agent = new Agent("job", { job: true });
+    agent.operation("run")(async (ctx, _payload) => {
+      seen = ctx.modelBaseUrl;
+      return { ok: true };
+    });
+    await withEnv({ DAIMYO_MODEL_BASE_URL: "http://127.0.0.1:15001/v1" }, async () => {
+      await stream(agent, streamRequest({}, { operation: "run" }));
+    });
+    expect(seen).toBeUndefined();
+  });
+
+  test("agent mode exposes the model base URL", async () => {
+    let seen: string | undefined;
+    const agent = new Agent("job");
+    agent.operation("run")(async (ctx, _payload) => {
+      seen = ctx.modelBaseUrl;
+      return { ok: true };
+    });
+    await withEnv({ DAIMYO_MODEL_BASE_URL: "http://127.0.0.1:15001/v1" }, async () => {
+      await stream(agent, streamRequest({}, { operation: "run" }));
+    });
+    expect(seen).toBe("http://127.0.0.1:15001/v1");
+  });
+});
+
+describe("config", () => {
+  test("loadConfig reads the bundle", async () => {
+    await Bun.write("/tmp/daimyo-test-bundle.json", '{"voice": "plain"}');
+    process.env["DAIMYO_CONFIG"] = "/tmp/daimyo-test-bundle.json";
+    expect(loadConfig()).toEqual({ voice: "plain" });
+    expect(loadConfig("/tmp/daimyo-test-bundle.json")).toEqual({ voice: "plain" });
+    delete process.env["DAIMYO_CONFIG"];
+    expect(loadConfig()).toBeUndefined();
+  });
+});
+
+describe("run context", () => {
+  test("waitCancelled resolves on cancel", async () => {
+    const agent = new Agent("echo");
+    let observed = false;
+    agent.operation("say")(async (ctx: RunContext, _payload) => {
+      const cancel = post(agent, {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tasks/cancel",
+        params: { id: ctx.taskId },
+      });
+      await ctx.waitCancelled();
+      observed = true;
+      await cancel;
+      return null;
+    });
+    const frames = await stream(agent, streamRequest({ text: "hi" }));
+    expect(observed).toBe(true);
+    expect(statusOf(last(frames))["state"]).toBe("canceled");
+  });
+
+  test("RunContext exposes run, config, taskId", async () => {
+    const agent = new Agent("echo", { config: { voice: "plain" } });
+    const seen: { runId?: string; taskId?: string; config?: unknown } = {};
+    agent.operation("say")(async (ctx: RunContext, payload) => {
+      seen.runId = ctx.run.id;
+      seen.taskId = ctx.taskId;
+      seen.config = ctx.config;
+      return { echo: payload };
+    });
+    await stream(agent, streamRequest({ text: "hi" }));
+    expect(seen.runId).toBe(RUN.id);
+    expect(typeof seen.taskId).toBe("string");
+    expect(seen.config).toEqual({ voice: "plain" });
+  });
+});

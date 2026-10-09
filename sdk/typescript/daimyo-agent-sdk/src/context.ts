@@ -1,0 +1,122 @@
+/** The per-run context an operation handler receives (spec §13.2, §13.4). */
+
+import { modelBaseUrl } from "./env.ts";
+import type { AgentEvent, Trigger } from "./events.ts";
+
+/** The `run` object of the message data part (spec §13.2). */
+export type RunScope = {
+  id: string;
+  org: string;
+  project: string;
+  agent: string;
+  revision: string;
+  /** Wire name is `configVersion` (camelCase). */
+  configVersion: number;
+  deadline: string;
+  trigger: Trigger;
+};
+
+/** Validate the `run` object of a message data part; throws on mismatch. */
+export function parseRunScope(data: unknown): RunScope {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new Error("run is not a valid run context: must be an object");
+  }
+  const rec = data as Record<string, unknown>;
+  for (const key of ["id", "org", "project", "agent", "revision", "deadline"]) {
+    if (typeof rec[key] !== "string") {
+      throw new Error(`run is not a valid run context: ${key} must be a string`);
+    }
+  }
+  if (typeof rec["configVersion"] !== "number") {
+    throw new Error("run is not a valid run context: configVersion must be a number");
+  }
+  const trigger = rec["trigger"] as Record<string, unknown> | null;
+  if (
+    typeof trigger !== "object" ||
+    trigger === null ||
+    typeof trigger["kind"] !== "string" ||
+    typeof trigger["by"] !== "string"
+  ) {
+    throw new Error("run is not a valid run context: trigger needs kind and by");
+  }
+  return {
+    id: rec["id"] as string,
+    org: rec["org"] as string,
+    project: rec["project"] as string,
+    agent: rec["agent"] as string,
+    revision: rec["revision"] as string,
+    configVersion: rec["configVersion"] as number,
+    deadline: rec["deadline"] as string,
+    trigger: { kind: trigger["kind"] as string, by: trigger["by"] as string },
+  };
+}
+
+/**
+ * What one operation invocation can see and do.
+ *
+ * `emit` publishes one vocabulary event as an A2A status update.
+ * `cancelled` is set when `tasks/cancel` arrives; handlers should stop
+ * and return so the SDK can emit the terminal event within 60 seconds
+ * (spec §13.5). `config` is the loaded bundle, and `modelBaseUrl` is
+ * `undefined` in job mode.
+ */
+export class RunContext {
+  readonly run: RunScope;
+  readonly config: unknown;
+  readonly taskId: string;
+  private readonly job: boolean;
+  private readonly emitFn: (event: Record<string, unknown>) => void;
+  private readonly isCancelled: () => boolean;
+  private readonly cancelWaiter: Promise<void>;
+
+  constructor(opts: {
+    run: RunScope;
+    config: unknown;
+    job: boolean;
+    taskId: string;
+    emit: (event: Record<string, unknown>) => void;
+    isCancelled: () => boolean;
+    waitCancelled: Promise<void>;
+  }) {
+    this.run = opts.run;
+    this.config = opts.config;
+    this.job = opts.job;
+    this.taskId = opts.taskId;
+    this.emitFn = opts.emit;
+    this.isCancelled = opts.isCancelled;
+    this.cancelWaiter = opts.waitCancelled;
+  }
+
+  /** Whether `tasks/cancel` has been received for this task. */
+  get cancelled(): boolean {
+    return this.isCancelled();
+  }
+
+  /** The sidecar model endpoint, or `undefined` in job mode (spec §13.6). */
+  get modelBaseUrl(): string | undefined {
+    if (this.job) return undefined;
+    return modelBaseUrl();
+  }
+
+  /**
+   * Publish one vocabulary event (spec §13.4).
+   *
+   * Accepts an event object with a `type` field. `done` is reserved for
+   * the SDK's terminal frame and is rejected.
+   */
+  async emit(event: AgentEvent | Record<string, unknown>): Promise<void> {
+    const payload = { ...(event as Record<string, unknown>) };
+    if (payload["type"] === "done") {
+      throw new Error("handlers emit progress events; the SDK emits done");
+    }
+    if (typeof payload["type"] !== "string") {
+      throw new Error("an agent event needs a type");
+    }
+    this.emitFn(payload);
+  }
+
+  /** Block until this task is canceled. */
+  async waitCancelled(): Promise<void> {
+    await this.cancelWaiter;
+  }
+}

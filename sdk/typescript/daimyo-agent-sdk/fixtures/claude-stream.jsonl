@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","session_id":"sess_001","model":"claude-opus-4-5","tools":["Read","Edit","Bash"],"uuid":"u-init-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I will check the auth module."}]},"session_id":"sess_001"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"auth.py"}}]},"session_id":"sess_001"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"def login(): pass"}]}]},"session_id":"sess_001"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"The login function is a stub; that is the bug."},{"type":"text","text":"Found it: login is a stub."}]},"session_id":"sess_001"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"pytest -q"}}]},"session_id":"sess_001"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":[{"type":"text","text":"1 failed"}],"is_error":true}]},"session_id":"sess_001"}
+{"type":"result","subtype":"success","is_error":false,"result":"The bug is the stubbed login in auth.py.","session_id":"sess_001","total_cost_usd":0.012}

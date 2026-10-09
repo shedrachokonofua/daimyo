@@ -1,0 +1,9 @@
+{
+  "name": "echo-agent-ts",
+  "version": "0.1.0",
+  "description": "Daimyo echo agent (TypeScript): operation say returns its input.",
+  "type": "module",
+  "dependencies": {
+    "daimyo-agent-sdk": "file:../../sdk/typescript/daimyo-agent-sdk"
+  }
+}

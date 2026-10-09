@@ -1,0 +1,579 @@
+/** The agent application: spec §13.1 served over plain HTTP, no framework. */
+
+import Ajv from "ajv";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import * as a2a from "./a2a.ts";
+import type { Json } from "./a2a.ts";
+import { parseRunScope, RunContext, type RunScope } from "./context.ts";
+import { CONFIG } from "./env.ts";
+import { Blocked } from "./events.ts";
+
+/** An operation handler receives `(ctx, input)` and returns the result. */
+export type Handler = (ctx: RunContext, input: unknown) => Promise<unknown>;
+
+export type OperationOptions = {
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  description?: string;
+  /** Overrides the agent's job mode for this operation only. */
+  job?: boolean;
+};
+
+export type Operation = {
+  name: string;
+  handler: Handler;
+  inputSchema: Record<string, unknown>;
+  outputSchema: Record<string, unknown>;
+  description: string;
+  job: boolean;
+};
+
+export type AgentOptions = {
+  description?: string;
+  version?: string;
+  url?: string;
+  config?: unknown;
+  /** Job mode (spec §13.6): same contract, no model endpoint exposed. */
+  job?: boolean;
+  cancelGrace?: number;
+};
+
+/** Seconds an agent has to stop after `tasks/cancel` (spec §13.5). */
+export const CANCEL_GRACE_SECONDS = 60;
+
+type Outcome =
+  | { kind: "result"; result: unknown }
+  | { kind: "blocked"; blocked: Blocked }
+  | { kind: "failed"; message: string }
+  | { kind: "canceled" };
+
+type FrameSink = (frame: string | null) => void;
+
+type Task = {
+  id: string;
+  contextId: string;
+  requestId: unknown;
+  userMessage: Json;
+  state: string;
+  status: Json;
+  history: Json[];
+  artifacts: Json[];
+  frames: string[];
+  subscribers: Set<FrameSink>;
+  cancelled: boolean;
+  cancelWaiters: Array<() => void>;
+  done: boolean;
+  closed: boolean;
+  events: Array<Record<string, unknown>>;
+};
+
+type ParsedMessage = {
+  incoming: Record<string, unknown>;
+  run: RunScope;
+  operation: string;
+  input: unknown;
+};
+
+class ParamError extends Error {}
+
+/**
+ * A Daimyo agent: operations plus the A2A 0.3.0 JSON-RPC server.
+ *
+ * Register operations with {@link Agent.operation} before serving.
+ * `fetch` is the fetch-style handler (Bun-native, works anywhere);
+ * `serve` listens on port 8080.
+ */
+export class Agent {
+  readonly name: string;
+  readonly description: string;
+  readonly version: string;
+  readonly url: string;
+  private readonly config: unknown;
+  private readonly job: boolean;
+  private readonly cancelGrace: number;
+  private readonly operations = new Map<string, Operation>();
+  private readonly tasks = new Map<string, Task>();
+  private readonly ajv = new Ajv({ strict: false });
+
+  constructor(name: string, opts: AgentOptions = {}) {
+    this.name = name;
+    this.description = opts.description ?? "";
+    this.version = opts.version ?? "0.1.0";
+    this.url = opts.url ?? "http://127.0.0.1:8080/";
+    this.config = opts.config;
+    this.job = opts.job ?? false;
+    this.cancelGrace = opts.cancelGrace ?? CANCEL_GRACE_SECONDS;
+  }
+
+  /**
+   * Register `name` and return the decorator for its async handler.
+   *
+   * The handler receives `(ctx, input)` and returns the result. Raising
+   * {@link Blocked} reports that the operation cannot finish.
+   */
+  operation(name: string, opts: OperationOptions = {}): (handler: Handler) => Handler {
+    return (handler: Handler): Handler => {
+      if (this.operations.has(name)) throw new Error(`operation ${JSON.stringify(name)} is already registered`);
+      this.operations.set(name, {
+        name,
+        handler,
+        inputSchema: opts.inputSchema ?? {},
+        outputSchema: opts.outputSchema ?? {},
+        description: opts.description ?? `Operation ${name}.`,
+        job: opts.job ?? this.job,
+      });
+      return handler;
+    };
+  }
+
+  /** The registered operations, keyed by name. */
+  getOperations(): Map<string, Operation> {
+    return new Map(this.operations);
+  }
+
+  /** The A2A agent card; one skill per operation (spec §13.1). */
+  card(): Json {
+    return {
+      protocolVersion: "0.3.0",
+      name: this.name,
+      description: this.description,
+      url: this.url,
+      preferredTransport: "JSONRPC",
+      version: this.version,
+      capabilities: { streaming: true, pushNotifications: false },
+      defaultInputModes: ["application/json"],
+      defaultOutputModes: ["application/json"],
+      skills: [...this.operations.values()].map((op) => ({
+        id: op.name,
+        name: op.name,
+        description: op.description,
+        tags: [op.job ? "job" : "agent"],
+        examples: [],
+      })),
+    };
+  }
+
+  private busy(): boolean {
+    return [...this.tasks.values()].some((task) => !task.done);
+  }
+
+  /** Fetch-style handler: `Bun.serve({ fetch: agent.fetch })` or direct calls. */
+  fetch = (req: Request): Promise<Response> => this.handleRequest(req);
+
+  /** Serve the agent until interrupted. Bun-first; falls back to node:http. */
+  async serve(host = "0.0.0.0", port = 8080): Promise<void> {
+    if (typeof Bun !== "undefined") {
+      Bun.serve({ hostname: host, port, fetch: (req: Request) => this.handleRequest(req) });
+      return;
+    }
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      await once(req, "end");
+      const body = Buffer.concat(chunks);
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (typeof value === "string") headers[key] = value;
+      }
+      const request = new Request(`http://localhost${req.url ?? "/"}`, {
+        method: req.method ?? "GET",
+        headers,
+        body: body.length > 0 ? body : undefined,
+      });
+      const response = await this.handleRequest(request);
+      res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+      if (response.body) {
+        for await (const chunk of response.body) res.write(chunk);
+      }
+      res.end();
+    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    server.listen(port, host, resolve);
+    await promise;
+  }
+
+  private async handleRequest(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/readyz") return new Response(null, { status: 200 });
+    if (req.method === "GET" && url.pathname === "/status") {
+      return Response.json({ state: this.busy() ? "busy" : "idle" });
+    }
+    if (req.method === "GET" && url.pathname === "/.well-known/agent-card.json") {
+      return Response.json(this.card());
+    }
+    if (req.method === "POST" && url.pathname === "/") return this.rpc(req);
+    return new Response("Not Found", { status: 404 });
+  }
+
+  private async rpc(req: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return Response.json(a2a.failure(null, a2a.CODE_PARSE_ERROR, "Invalid JSON payload"));
+    }
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return Response.json(a2a.failure(null, a2a.CODE_INVALID_REQUEST, "Invalid JSON-RPC Request"));
+    }
+    const envelope = body as Record<string, unknown>;
+    if (envelope["jsonrpc"] !== a2a.JSONRPC || typeof envelope["method"] !== "string") {
+      const id = "id" in envelope ? (envelope["id"] as unknown) : null;
+      return Response.json(a2a.failure(id ?? null, a2a.CODE_INVALID_REQUEST, "Invalid JSON-RPC Request"));
+    }
+    const requestId = envelope["id"] ?? null;
+    const params = envelope["params"] ?? {};
+    if (typeof params !== "object" || params === null || Array.isArray(params)) {
+      return Response.json(a2a.failure(requestId, a2a.CODE_INVALID_PARAMS, "Invalid method parameters"));
+    }
+    const method = envelope["method"];
+    const p = params as Record<string, unknown>;
+    if (method === a2a.METHOD_MESSAGE_STREAM) return this.messageStream(requestId, p);
+    if (method === a2a.METHOD_TASKS_GET) return this.tasksGet(requestId, p);
+    if (method === a2a.METHOD_TASKS_CANCEL) return this.tasksCancel(requestId, p);
+    if (method === a2a.METHOD_TASKS_RESUBSCRIBE) return this.tasksResubscribe(requestId, p);
+    return Response.json(a2a.failure(requestId, a2a.CODE_METHOD_NOT_FOUND, "Method not found"));
+  }
+
+  private messageStream(requestId: unknown, params: Record<string, unknown>): Response {
+    let parsed: ParsedMessage;
+    try {
+      parsed = this.parseMessage(params);
+    } catch (err) {
+      const messageText = err instanceof ParamError ? err.message : "Invalid method parameters";
+      return Response.json(a2a.failure(requestId, a2a.CODE_INVALID_PARAMS, messageText));
+    }
+    const operation = this.operations.get(parsed.operation);
+    if (!operation) {
+      return Response.json(
+        a2a.failure(requestId, a2a.CODE_INVALID_PARAMS, `Unknown operation ${JSON.stringify(parsed.operation)}`),
+      );
+    }
+    if (!this.validSchema(operation.inputSchema, parsed.input)) {
+      return Response.json(
+        a2a.failure(requestId, a2a.CODE_INVALID_PARAMS, "Input does not match the operation schema"),
+      );
+    }
+
+    const taskId = crypto.randomUUID();
+    const rawContext = parsed.incoming["contextId"];
+    const contextId = typeof rawContext === "string" ? rawContext : crypto.randomUUID();
+    const userMessage: Json = { ...parsed.incoming, taskId, contextId };
+    const task: Task = {
+      id: taskId,
+      contextId,
+      requestId,
+      userMessage,
+      state: a2a.STATE_SUBMITTED,
+      status: a2a.taskStatus(a2a.STATE_SUBMITTED),
+      history: [userMessage],
+      artifacts: [],
+      frames: [],
+      subscribers: new Set(),
+      cancelled: false,
+      cancelWaiters: [],
+      done: false,
+      closed: false,
+      events: [],
+    };
+    this.tasks.set(taskId, task);
+    void this.runTask(task, operation, parsed.run, parsed.input).catch(() => {
+      if (!task.closed) void this.close(task, { kind: "failed", message: "internal error" });
+    });
+    return this.streamResponse(task);
+  }
+
+  private parseMessage(params: Record<string, unknown>): ParsedMessage {
+    const message = params["message"];
+    if (typeof message !== "object" || message === null || Array.isArray(message)) {
+      throw new ParamError("message/stream requires a message");
+    }
+    const msg = message as Record<string, unknown>;
+    if (msg["kind"] !== undefined && msg["kind"] !== a2a.KIND_MESSAGE) {
+      throw new ParamError("message/stream requires a message");
+    }
+    const parts = msg["parts"];
+    if (!Array.isArray(parts) || parts.length !== 1) {
+      throw new ParamError("the message must have a single data part");
+    }
+    const first = parts[0];
+    if (typeof first !== "object" || first === null || Array.isArray(first)) {
+      throw new ParamError("the message must have a single data part");
+    }
+    const part = first as Record<string, unknown>;
+    if (part["kind"] !== "data" || typeof part["data"] !== "object" || part["data"] === null) {
+      throw new ParamError("the message must have a single data part");
+    }
+    const data = part["data"] as Record<string, unknown>;
+    for (const key of ["operation", "input", "run"]) {
+      if (!(key in data)) throw new ParamError(`the data part is missing ${JSON.stringify(key)}`);
+    }
+    if (typeof data["operation"] !== "string") throw new ParamError("operation must be a string");
+    try {
+      return { incoming: msg, run: parseRunScope(data["run"]), operation: data["operation"], input: data["input"] };
+    } catch (err) {
+      throw new ParamError(err instanceof Error ? err.message : "run is not a valid run context");
+    }
+  }
+
+  private streamResponse(task: Task): Response {
+    const replayed = [...task.frames];
+    const queue: Array<string | null> = [];
+    let waiter: (() => void) | null = null;
+    const sink: FrameSink = (frame) => {
+      queue.push(frame);
+      if (waiter) {
+        const wake = waiter;
+        waiter = null;
+        wake();
+      }
+    };
+    const alreadyDone = task.done;
+    if (!alreadyDone) task.subscribers.add(sink);
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        void (async () => {
+          try {
+            for (const frame of replayed) controller.enqueue(new TextEncoder().encode(frame));
+            if (alreadyDone) {
+              controller.close();
+              return;
+            }
+            for (;;) {
+              const next = queue.shift();
+              if (next === undefined) {
+                if (task.done && queue.length === 0) {
+                  controller.close();
+                  return;
+                }
+                const pending = Promise.withResolvers<void>();
+                waiter = pending.resolve;
+                await pending.promise;
+                continue;
+              }
+              if (next === null) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(new TextEncoder().encode(next));
+            }
+          } finally {
+            task.subscribers.delete(sink);
+          }
+        })();
+      },
+      cancel: () => {
+        task.subscribers.delete(sink);
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  }
+
+  private async publish(task: Task, result: unknown): Promise<void> {
+    const frame = a2a.sse(task.requestId, result);
+    task.frames.push(frame);
+    for (const sink of [...task.subscribers]) sink(frame);
+  }
+
+  private finish(task: Task): void {
+    task.done = true;
+    for (const sink of [...task.subscribers]) sink(null);
+  }
+
+  private snapshot(task: Task): Json {
+    return a2a.taskObject({
+      taskId: task.id,
+      contextId: task.contextId,
+      status: task.status,
+      history: task.history,
+      artifacts: task.artifacts.length > 0 ? task.artifacts : null,
+    });
+  }
+
+  private async setStatus(task: Task, state: string, statusMessage: Json | null, final: boolean): Promise<void> {
+    task.state = state;
+    task.status = a2a.taskStatus(state, statusMessage);
+    await this.publish(
+      task,
+      a2a.statusUpdate({ taskId: task.id, contextId: task.contextId, status: task.status, final }),
+    );
+  }
+
+  private validSchema(schema: Record<string, unknown>, instance: unknown): boolean {
+    if (Object.keys(schema).length === 0) return true;
+    try {
+      return this.ajv.compile(schema)(instance) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async runTask(task: Task, operation: Operation, run: RunScope, input: unknown): Promise<void> {
+    await this.publish(task, this.snapshot(task));
+    await this.setStatus(task, a2a.STATE_WORKING, null, false);
+    const outcome = await this.drive(task, operation, run, input);
+    if (!task.closed) await this.close(task, outcome);
+  }
+
+  private async drive(task: Task, operation: Operation, run: RunScope, input: unknown): Promise<Outcome> {
+    const cancelSignal = Promise.withResolvers<void>();
+    if (task.cancelled) cancelSignal.resolve();
+    task.cancelWaiters.push(cancelSignal.resolve);
+    const ctx = new RunContext({
+      run,
+      config: this.config,
+      job: operation.job,
+      taskId: task.id,
+      emit: (event) => {
+        task.events.push(event);
+      },
+      isCancelled: () => task.cancelled,
+      waitCancelled: cancelSignal.promise,
+    });
+
+    let settled = false;
+    let outcome: Outcome | null = null;
+    const finished = (async (): Promise<void> => {
+      try {
+        const result = await operation.handler(ctx, input);
+        if (task.cancelled) outcome = { kind: "canceled" };
+        else if (!this.validSchema(operation.outputSchema, result)) {
+          outcome = { kind: "failed", message: "result does not match the operation output schema" };
+        } else outcome = { kind: "result", result };
+      } catch (err) {
+        if (err instanceof Blocked) outcome = { kind: "blocked", blocked: err };
+        else if (task.cancelled) outcome = { kind: "canceled" };
+        else outcome = { kind: "failed", message: err instanceof Error ? err.message || err.name : String(err) };
+      } finally {
+        settled = true;
+      }
+    })();
+
+    let eventIndex = 0;
+    let forced = false;
+    while (!settled) {
+      for (;;) {
+        const event = task.events[eventIndex];
+        if (event === undefined) break;
+        await this.emitProgress(task, event);
+        eventIndex += 1;
+      }
+      if (settled) break;
+      if (task.cancelled) {
+        // Handlers are expected to notice ctx.cancelled and return.
+        // If one does not, force it after the 60 s grace (spec §13.5).
+        const grace = Promise.withResolvers<void>();
+        const timer = setTimeout(grace.resolve, this.cancelGrace * 1000);
+        await Promise.race([finished, grace.promise]);
+        clearTimeout(timer);
+        if (!settled) forced = true;
+        break;
+      }
+      const tick = Promise.withResolvers<void>();
+      const timer = setTimeout(tick.resolve, 50);
+      await Promise.race([finished, tick.promise]);
+      clearTimeout(timer);
+    }
+    for (;;) {
+      const event = task.events[eventIndex];
+      if (event === undefined) break;
+      await this.emitProgress(task, event);
+      eventIndex += 1;
+    }
+    if (!forced) await finished;
+    if (forced) return { kind: "canceled" };
+    return outcome ?? { kind: "canceled" };
+  }
+
+  private async emitProgress(task: Task, event: Record<string, unknown>): Promise<void> {
+    const statusMessage = a2a.message({
+      role: "agent",
+      parts: [a2a.dataPart(event)],
+      messageId: crypto.randomUUID(),
+      taskId: task.id,
+      contextId: task.contextId,
+    });
+    task.history.push(statusMessage);
+    await this.setStatus(task, a2a.STATE_WORKING, statusMessage, false);
+  }
+
+  private async close(task: Task, outcome: Outcome): Promise<void> {
+    task.closed = true;
+    let state: string;
+    let data: Record<string, unknown> | null;
+    if (outcome.kind === "canceled") {
+      state = a2a.STATE_CANCELED;
+      data = null;
+    } else if (outcome.kind === "blocked") {
+      state = a2a.STATE_COMPLETED;
+      data = { blocked: outcome.blocked.payload() };
+    } else if (outcome.kind === "failed") {
+      state = a2a.STATE_FAILED;
+      data = { message: outcome.message };
+    } else {
+      state = a2a.STATE_COMPLETED;
+      data = { result: outcome.result };
+    }
+
+    // The final status data part is the terminal payload itself
+    // ({"result"} or {"blocked"}), which is what the engine decodes.
+    // A `done` vocabulary event is not also sent: the contract treats it
+    // as the terminal payload, and a non-final `done` is a contract error.
+    const doneMessage = a2a.message({
+      role: "agent",
+      parts: data !== null ? [a2a.dataPart(data)] : [],
+      messageId: crypto.randomUUID(),
+      taskId: task.id,
+      contextId: task.contextId,
+    });
+    task.history.push(doneMessage);
+    const artifact = a2a.resultArtifact(task.id, data);
+    task.artifacts.push(artifact);
+    await this.publish(task, a2a.artifactUpdate({ taskId: task.id, contextId: task.contextId, artifact }));
+    await this.setStatus(task, state, doneMessage, true);
+    this.finish(task);
+  }
+
+  private tasksGet(requestId: unknown, params: Record<string, unknown>): Response {
+    const id = params["id"];
+    const task = typeof id === "string" ? this.tasks.get(id) : undefined;
+    if (!task) return Response.json(a2a.failure(requestId, a2a.CODE_TASK_NOT_FOUND, "Task not found"));
+    return Response.json(a2a.success(requestId, this.snapshot(task)));
+  }
+
+  private tasksCancel(requestId: unknown, params: Record<string, unknown>): Response {
+    const id = params["id"];
+    const task = typeof id === "string" ? this.tasks.get(id) : undefined;
+    if (!task) return Response.json(a2a.failure(requestId, a2a.CODE_TASK_NOT_FOUND, "Task not found"));
+    if (task.state in a2a.TERMINAL_STATES) {
+      return Response.json(a2a.failure(requestId, a2a.CODE_TASK_NOT_CANCELABLE, "Task cannot be canceled"));
+    }
+    task.cancelled = true;
+    for (const wake of task.cancelWaiters.splice(0)) wake();
+    return Response.json(a2a.success(requestId, this.snapshot(task)));
+  }
+
+  private tasksResubscribe(requestId: unknown, params: Record<string, unknown>): Response {
+    const id = params["id"];
+    const task = typeof id === "string" ? this.tasks.get(id) : undefined;
+    if (!task) return Response.json(a2a.failure(requestId, a2a.CODE_TASK_NOT_FOUND, "Task not found"));
+    task.requestId = requestId;
+    return this.streamResponse(task);
+  }
+}
+
+
+/**
+ * Load the config bundle from `path` or `DAIMYO_CONFIG`.
+ *
+ * Returns `undefined` when no bundle is configured. A missing file is an
+ * error: the launcher always mounts the bundle the environment names.
+ */
+export function loadConfig(path?: string): unknown {
+  const bundle = path ?? process.env[CONFIG];
+  if (!bundle) return undefined;
+  return JSON.parse(readFileSync(bundle, "utf-8"));
+}
