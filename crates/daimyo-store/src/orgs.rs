@@ -20,13 +20,16 @@ pub struct OrgRow {
 }
 
 /// Inserts or updates the mirrored org row.
+///
+/// A stored row with a newer generation is left alone, so a stale writer
+/// cannot revert a newer spec. Returns whether the row was written.
 pub async fn upsert(
     conn: &mut PgConnection,
     org_id: &str,
     spec: &Value,
     generation: i64,
-) -> Result<()> {
-    sqlx::query!(
+) -> Result<bool> {
+    let done = sqlx::query!(
         r#"
         INSERT INTO orgs (org_id, spec, generation, updated_at)
         VALUES ($1, $2, $3, now())
@@ -34,6 +37,7 @@ pub async fn upsert(
             SET spec = EXCLUDED.spec,
                 generation = EXCLUDED.generation,
                 updated_at = now()
+            WHERE orgs.generation <= EXCLUDED.generation
         "#,
         org_id,
         spec,
@@ -41,7 +45,7 @@ pub async fn upsert(
     )
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() == 1)
 }
 
 /// Reads one org row.

@@ -9,7 +9,12 @@
 # fingerprint.
 apiVersion: daimyo.shdr.ch/v1alpha1
 kind: Workflow
-metadata: { name: evaluate, namespace: org-seven30 }
+metadata:
+  name: evaluate
+  namespace: org-seven30
+  # The install whose controller reconciles it (spec §18).
+  labels:
+    daimyo.shdr.ch/instance: daimyo
 spec:
   project: marrow
   input:

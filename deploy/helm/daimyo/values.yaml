@@ -92,6 +92,13 @@ config:
   # -- Require a passing conformance attestation before a revision is Ready
   # (M5); the server defaults to true when unset.
   requireAttestations: true
+  controller:
+    # -- This install's controller instance. The controller reconciles only
+    # Org/Project/Agent/ConfigBundle/SandboxClass/Workflow/Policy CRs labelled
+    # `daimyo.shdr.ch/instance: <instance>`; unlabelled CRs are ignored, so
+    # several installs can share one cluster's CRDs (spec §18). Empty means
+    # the release fullname (`daimyo.fullname`).
+    instance: ""
   database:
     # -- Schema owner URL. `__DB_PASSWORD_owner__` is substituted from the
     # `secrets.postgres` Secret at pod start; never commit a real password here.

@@ -69,3 +69,8 @@ api = true
 engine = true
 controller = true
 outbox = true
+
+# The config controller reconciles only CRs labelled
+# `daimyo.shdr.ch/instance: daimyo` (§18); this is the default instance.
+[controller]
+instance = "daimyo"

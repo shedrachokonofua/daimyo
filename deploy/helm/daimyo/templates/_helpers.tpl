@@ -60,3 +60,9 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- /* `<org>-tasks` (crates/daimyo-types/src/crd.rs: tasks_namespace). */ -}}
 {{- printf "%s-tasks" . -}}
 {{- end -}}
+
+{{- define "daimyo.instance" -}}
+{{- /* The controller instance: CRs this install reconciles carry the label
+       `daimyo.shdr.ch/instance: <instance>` (crates/daimyo-config: INSTANCE_LABEL). */ -}}
+{{- default (include "daimyo.fullname" .) ((.Values.config.controller).instance) -}}
+{{- end -}}

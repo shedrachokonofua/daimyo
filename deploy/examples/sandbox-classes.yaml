@@ -2,6 +2,8 @@
 #
 # Applied to the org's configuration namespace:
 #   kubectl --context <host> apply -n org-seven30 -f deploy/examples/sandbox-classes.yaml
+# The `daimyo.shdr.ch/instance` label names the install whose controller
+# reconciles it (`config.controller.instance`; `daimyo` here, spec §18).
 #
 # `image` must be a digest once the class is in use: the controller reports a
 # class `Ready=False` with reason `ImageNotDigest` while it is a tag, and the
@@ -12,6 +14,8 @@ kind: SandboxClass
 metadata:
   name: shell
   namespace: org-seven30
+  labels:
+    daimyo.shdr.ch/instance: daimyo
 spec:
   image: registry.gitlab.home.shdr.ch/daimyo/sandbox-shell@sha256:0000000000000000000000000000000000000000000000000000000000000000
   resources:
@@ -28,6 +32,8 @@ kind: SandboxClass
 metadata:
   name: browser
   namespace: org-seven30
+  labels:
+    daimyo.shdr.ch/instance: daimyo
 spec:
   image: registry.gitlab.home.shdr.ch/daimyo/sandbox-browser@sha256:0000000000000000000000000000000000000000000000000000000000000000
   resources:

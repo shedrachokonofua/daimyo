@@ -308,8 +308,8 @@ pub async fn upsert_class(
     spec: &Value,
     generation: i64,
     ready: bool,
-) -> Result<()> {
-    sqlx::query!(
+) -> Result<bool> {
+    let done = sqlx::query!(
         r#"
         INSERT INTO sandbox_classes (org_id, name, spec, generation, ready, updated_at)
         VALUES ($1, $2, $3, $4, $5, now())
@@ -318,6 +318,7 @@ pub async fn upsert_class(
                 generation = EXCLUDED.generation,
                 ready = EXCLUDED.ready,
                 updated_at = now()
+            WHERE sandbox_classes.generation <= EXCLUDED.generation
         "#,
         org_id,
         name,
@@ -327,7 +328,7 @@ pub async fn upsert_class(
     )
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() == 1)
 }
 
 /// Reads one mirrored sandbox class.

@@ -3,6 +3,8 @@
 #
 # Applied to the org's configuration namespace:
 #   kubectl --context <host> apply -n org-personal -f deploy/examples/researcher.yaml
+# The `daimyo.shdr.ch/instance` label names the install whose controller
+# reconciles it (`config.controller.instance`; `daimyo` here, spec §18).
 #
 # The controller compiles it onto the server's claude-code harness image
 # (Helm `config.harness.images.claude-code`, pinned by digest) and renders
@@ -32,6 +34,8 @@ kind: Agent
 metadata:
   name: researcher
   namespace: org-personal
+  labels:
+    daimyo.shdr.ch/instance: daimyo
 spec:
   project: personal
   description: Researches topics on the web and writes cited reports.

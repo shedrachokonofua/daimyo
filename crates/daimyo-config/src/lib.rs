@@ -22,8 +22,9 @@ pub use compile::{
     SchemaResolveError, SchemaResolver, compile_revision, content_hash, reason,
 };
 pub use controller::{
-    Controller, ControllerConfig, ControllerError, ReconcileOutcome, image_digest,
-    recheck_all_attestations, recheck_attestations, reconcile_agent,
+    Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, INSTANCE_LABEL,
+    ReconcileOutcome, image_digest, instance_selector, recheck_all_attestations,
+    recheck_attestations, reconcile_agent, watcher_config,
 };
 pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages};

@@ -1,14 +1,14 @@
 //! The config controller: mirror CRDs, compile revisions, publish status (§6.1–6.2).
 
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::time::Duration as StdDuration;
 
 use futures::StreamExt;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::ResourceExt;
-use kube::api::{Api, Patch, PatchParams};
+use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::runtime::watcher::{self, Event};
+use kube::{Resource, ResourceExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -42,9 +42,23 @@ pub enum ReconcileOutcome {
         /// Whether validation passed.
         ready: bool,
     },
+    /// The store already holds a newer generation of the agent than the one
+    /// passed, so nothing was compiled and the stored spec was left alone.
+    Superseded,
 }
 
-/// The controller's gating behavior (M5, F3) and built-in harness images (§6.3).
+/// The label naming the install whose controller reconciles a CR (§18).
+///
+/// Every install watches only CRs whose label equals its
+/// [`ControllerConfig::instance`], so several installs share one cluster's
+/// cluster-scoped CRDs without mirroring each other's resources.
+pub const INSTANCE_LABEL: &str = "daimyo.shdr.ch/instance";
+
+/// The controller instance when the server config names none.
+pub const DEFAULT_INSTANCE: &str = "daimyo";
+
+/// The controller's gating behavior (M5, F3), built-in harness images (§6.3)
+/// and install scoping (§18).
 #[derive(Clone, Debug)]
 pub struct ControllerConfig {
     /// When true (the default), a revision is `Ready` only if a passing
@@ -59,15 +73,20 @@ pub struct ControllerConfig {
     /// The harness image per kind, pinned to a digest, that harness agents
     /// compile onto (§6.3).
     pub harness_images: HarnessImages,
+    /// This install's instance: only CRs labelled [`INSTANCE_LABEL`] with
+    /// this value are reconciled (§18). Must be a Kubernetes label value.
+    pub instance: String,
 }
 
 impl Default for ControllerConfig {
-    /// Attestations required; recheck every five minutes; no harness images.
+    /// Attestations required; recheck every five minutes; no harness images;
+    /// instance [`DEFAULT_INSTANCE`].
     fn default() -> Self {
         Self {
             require_attestations: true,
             attestation_recheck_interval: std::time::Duration::from_secs(300),
             harness_images: HarnessImages::new(),
+            instance: DEFAULT_INSTANCE.to_owned(),
         }
     }
 }
@@ -91,6 +110,11 @@ pub enum ControllerError {
         /// Why it was rejected.
         source: daimyo_types::ids::IdError,
     },
+    /// The configured instance is not a Kubernetes label value (§18).
+    #[error(
+        "invalid controller instance {0:?}: want 1-63 characters of [A-Za-z0-9-_.], alphanumeric at both ends"
+    )]
+    InvalidInstance(String),
 }
 
 /// Mirrors one agent and compiles a revision when its content changed.
@@ -98,7 +122,10 @@ pub enum ControllerError {
 /// `bundle` is the `ConfigBundle` the agent pins; pass it so a version bump is
 /// visible here. A content hash equal to a stored revision creates nothing.
 /// The returned conditions are what the caller writes back onto the `Agent`
-/// (`Ready` and `Compiled`).
+/// (`Ready` and `Compiled`). When the store already holds a newer generation
+/// than `generation`, nothing is written or compiled and the outcome is
+/// [`ReconcileOutcome::Superseded`] with no conditions: the reconcile of the
+/// newer generation owns the result.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_agent(
     store: &Store,
@@ -111,7 +138,7 @@ pub async fn reconcile_agent(
     config: &ControllerConfig,
 ) -> Result<(ReconcileOutcome, Vec<Condition>), ControllerError> {
     let mut tx = store.engine_tx().await?;
-    daimyo_store::agents::upsert(
+    let written = daimyo_store::agents::upsert(
         &mut tx,
         org.as_str(),
         agent.project.as_str(),
@@ -120,6 +147,12 @@ pub async fn reconcile_agent(
         generation,
     )
     .await?;
+    if !written {
+        // A newer generation is stored; its own reconcile compiles it. When
+        // the row was written, its lock is held until commit, so a concurrent
+        // reconcile of a newer generation waits and then compiles after us.
+        return Ok((ReconcileOutcome::Superseded, Vec::new()));
+    }
 
     if let (Some(bundle), Some(config_ref)) = (bundle, &agent.config) {
         mirror_versions(&mut tx, org.as_str(), &config_ref.bundle, bundle).await?;
@@ -596,8 +629,13 @@ impl Controller {
     /// cannot take the lock waits and retries until shutdown. `Org` is
     /// cluster-scoped; `Project`, `Agent`, `ConfigBundle`, `SandboxClass`,
     /// `Workflow` and `Policy` are watched in namespaces matching `org-*`,
-    /// and namespace `org-<org>` is the org.
+    /// and namespace `org-<org>` is the org. Every watch selects only CRs
+    /// labelled [`INSTANCE_LABEL`] with this install's instance (§18), and
+    /// an object is reconciled once per `metadata.generation`: status-only
+    /// updates, the controller's own patches among them, do not retrigger it.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
+        // Reject a bad instance before taking the lock.
+        watcher_config(&self.config.instance)?;
         let guard = loop {
             if shutdown.is_cancelled() {
                 return Ok(());
@@ -610,50 +648,52 @@ impl Controller {
                 () = tokio::time::sleep(StdDuration::from_secs(2)) => {}
             }
         };
-        tracing::info!("config controller holds the lock");
+        tracing::info!(instance = %self.config.instance, "config controller holds the lock");
 
         let mut tasks = JoinSet::new();
-        tasks.spawn(watch_orgs(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
+            self.config.clone(),
+            mirror_org_owned,
         ));
-        tasks.spawn(watch_namespaced(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
             self.config.clone(),
             apply_project_owned,
         ));
-        tasks.spawn(watch_namespaced(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
             self.config.clone(),
             apply_bundle_owned,
         ));
-        tasks.spawn(watch_namespaced(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
             self.config.clone(),
             apply_agent_owned,
         ));
-        tasks.spawn(watch_namespaced(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
             self.config.clone(),
             apply_sandbox_class_owned,
         ));
-        tasks.spawn(watch_namespaced(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
             self.config.clone(),
             apply_workflow_owned,
         ));
-        tasks.spawn(watch_namespaced(
+        tasks.spawn(watch_kind(
             self.client.clone(),
             self.store.share(),
             shutdown.clone(),
@@ -663,6 +703,7 @@ impl Controller {
         // The attestation recheck (M5, F3): revisions compiled before their
         // attestation arrived become `Ready` without a spec change.
         tasks.spawn(attestation_recheck_loop(
+            self.client.clone(),
             self.store.share(),
             self.config.clone(),
             shutdown.clone(),
@@ -701,7 +742,10 @@ impl Controller {
 ///
 /// Failures are logged and retried on the next tick: a missed tick only
 /// delays `Ready`, and the attestation `POST` route rechecks immediately.
+/// Agents whose status still says `AttestationMissing` are then reconciled
+/// again, so their `Ready` condition follows the store without a spec change.
 async fn attestation_recheck_loop(
+    client: kube::Client,
     store: Store,
     config: ControllerConfig,
     shutdown: CancellationToken,
@@ -719,10 +763,51 @@ async fn attestation_recheck_loop(
             }
             Err(err) => tracing::warn!(error = %err, "attestation recheck failed"),
         }
+        if config.require_attestations
+            && let Err(err) = refresh_unattested_agents(&store, &client, &config).await
+        {
+            tracing::warn!(error = %err, "attestation status refresh failed");
+        }
     }
 }
 
+/// Reconciles this install's agents whose `Ready` condition is
+/// `AttestationMissing`, patching their status only where it changed.
+async fn refresh_unattested_agents(
+    store: &Store,
+    client: &kube::Client,
+    config: &ControllerConfig,
+) -> Result<(), ControllerError> {
+    let api: Api<Agent> = Api::all(client.clone());
+    let agents = api
+        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
+        .await?;
+    for agent in agents {
+        let waiting = agent
+            .status
+            .as_ref()
+            .and_then(|status| status.get("Ready"))
+            .is_some_and(|ready| ready.reason == compile::reason::ATTESTATION_MISSING);
+        if !waiting || !in_org_namespace(&agent) {
+            continue;
+        }
+        if let Err(err) = apply_agent(store, client.clone(), &agent, config).await {
+            tracing::warn!(agent = %agent.name_any(), error = %err, "attestation status refresh failed");
+        }
+    }
+    Ok(())
+}
+
 type WatchFut = Pin<Box<dyn Future<Output = Result<(), ControllerError>> + Send>>;
+
+fn mirror_org_owned(
+    store: Store,
+    client: kube::Client,
+    org: Org,
+    _config: ControllerConfig,
+) -> WatchFut {
+    Box::pin(async move { mirror_org(&store, client, &org).await })
+}
 
 fn apply_project_owned(
     store: Store,
@@ -777,36 +862,183 @@ fn apply_policy_owned(
     Box::pin(async move { apply_policy(&store, client, &policy).await })
 }
 
-async fn watch_orgs(
+/// The label selector scoping every watch to `instance` (§18).
+///
+/// `instance` must be a Kubernetes label value: 1–63 characters of
+/// `[A-Za-z0-9-_.]`, alphanumeric at both ends.
+pub fn instance_selector(instance: &str) -> Result<String, ControllerError> {
+    let bytes = instance.as_bytes();
+    let valid = (1..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(ControllerError::InvalidInstance(instance.to_owned()));
+    }
+    Ok(format!("{INSTANCE_LABEL}={instance}"))
+}
+
+/// The watcher configuration of every kind: only this install's CRs (§18).
+pub fn watcher_config(instance: &str) -> Result<watcher::Config, ControllerError> {
+    Ok(watcher::Config::default().labels(&instance_selector(instance)?))
+}
+
+/// Whether `meta` carries [`INSTANCE_LABEL`] with `instance`.
+fn has_instance(meta: &ObjectMeta, instance: &str) -> bool {
+    meta.labels
+        .as_ref()
+        .and_then(|labels| labels.get(INSTANCE_LABEL))
+        .is_some_and(|value| value == instance)
+}
+
+/// Cluster-scoped objects, or namespaced ones in an `org-*` namespace.
+fn in_org_namespace<K: Resource>(object: &K) -> bool {
+    object
+        .meta()
+        .namespace
+        .as_deref()
+        .is_none_or(|namespace| namespace.starts_with("org-"))
+}
+
+/// Identifies one watched object across events.
+type ObjectKey = (Option<String>, String);
+
+fn object_key<K: Resource>(object: &K) -> ObjectKey {
+    let meta = object.meta();
+    (
+        meta.namespace.clone(),
+        meta.name.clone().unwrap_or_default(),
+    )
+}
+
+/// Decides which watch events need a reconcile.
+///
+/// An object is reconciled once per `(uid, metadata.generation)`: status and
+/// metadata-only updates (the controller's own status patches among them)
+/// leave the generation alone and are skipped, while a spec change or a
+/// recreated object (new uid) is reconciled. Objects outside this install's
+/// instance label or outside `org-*` namespaces are never admitted.
+#[derive(Debug)]
+struct GenerationGate {
+    instance: String,
+    reconciled: HashMap<ObjectKey, (Option<String>, Option<i64>)>,
+}
+
+impl GenerationGate {
+    fn new(instance: &str) -> Self {
+        Self {
+            instance: instance.to_owned(),
+            reconciled: HashMap::new(),
+        }
+    }
+
+    /// Whether `object` needs a reconcile.
+    fn admit<K: Resource>(&self, object: &K) -> bool {
+        let meta = object.meta();
+        has_instance(meta, &self.instance)
+            && in_org_namespace(object)
+            && self.reconciled.get(&object_key(object))
+                != Some(&(meta.uid.clone(), meta.generation))
+    }
+
+    /// Records that `object`'s current generation was reconciled.
+    fn reconciled<K: Resource>(&mut self, object: &K) {
+        let meta = object.meta();
+        self.reconciled
+            .insert(object_key(object), (meta.uid.clone(), meta.generation));
+    }
+
+    /// Drops `object` after it was deleted or left the selector.
+    fn forget<K: Resource>(&mut self, object: &K) {
+        self.reconciled.remove(&object_key(object));
+    }
+}
+
+/// How long a failed reconcile waits before it is retried.
+const RETRY_INTERVAL: StdDuration = StdDuration::from_secs(30);
+
+/// Watches one kind of this install's CRs and reconciles each admitted event.
+///
+/// Failed reconciles are retried every [`RETRY_INTERVAL`] until they pass or
+/// a newer event for the object replaces them; the generation gate would
+/// otherwise leave them unreconciled until the next spec change.
+async fn watch_kind<K>(
     client: kube::Client,
     store: Store,
     shutdown: CancellationToken,
-) -> Result<(), ControllerError> {
-    let api: Api<Org> = Api::all(client);
-    let mut stream = Box::pin(watcher::watcher(api.clone(), watcher::Config::default()));
+    config: ControllerConfig,
+    on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
+) -> Result<(), ControllerError>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let api: Api<K> = Api::all(client.clone());
+    let mut stream = Box::pin(watcher::watcher(api, watcher_config(&config.instance)?));
+    let mut gate = GenerationGate::new(&config.instance);
+    let mut failed: BTreeMap<ObjectKey, K> = BTreeMap::new();
+    let mut retry = tokio::time::interval(RETRY_INTERVAL);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
+        let admitted = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
+            _ = retry.tick() => std::mem::take(&mut failed).into_values().collect(),
             event = stream.next() => {
                 let Some(event) = event else { return Ok(()) };
                 match event {
-                    Ok(Event::Apply(org) | Event::InitApply(org)) => {
-                        if let Err(err) = mirror_org(&store, &api, &org).await {
-                            tracing::warn!(error = %err, "org reconcile failed");
-                        }
+                    Ok(Event::Apply(object) | Event::InitApply(object)) => {
+                        failed.remove(&object_key(&object));
+                        vec![object]
                     }
-                    Ok(Event::Delete(_) | Event::Init | Event::InitDone) => {}
+                    Ok(Event::Delete(object)) => {
+                        failed.remove(&object_key(&object));
+                        gate.forget(&object);
+                        Vec::new()
+                    }
+                    Ok(Event::Init | Event::InitDone) => Vec::new(),
                     Err(err) => {
-                        tracing::warn!(error = %err, "org watch error");
+                        tracing::warn!(kind = %K::kind(&()), error = %err, "watch error");
                         tokio::time::sleep(StdDuration::from_secs(2)).await;
+                        Vec::new()
                     }
+                }
+            }
+        };
+        for object in admitted {
+            if !gate.admit(&object) {
+                continue;
+            }
+            match on_apply(
+                store.share(),
+                client.clone(),
+                object.clone(),
+                config.clone(),
+            )
+            .await
+            {
+                Ok(()) => gate.reconciled(&object),
+                Err(err) => {
+                    tracing::warn!(
+                        kind = %K::kind(&()),
+                        namespace = object.namespace().unwrap_or_default(),
+                        name = %object.name_any(),
+                        error = %err,
+                        "reconcile failed; retrying"
+                    );
+                    failed.insert(object_key(&object), object);
                 }
             }
         }
     }
 }
 
-async fn mirror_org(store: &Store, api: &Api<Org>, org: &Org) -> Result<(), ControllerError> {
+async fn mirror_org(store: &Store, client: kube::Client, org: &Org) -> Result<(), ControllerError> {
     let name = org.name_any();
     let org_name = OrgName::new(&name).map_err(|source| ControllerError::InvalidId {
         entity: "org",
@@ -823,51 +1055,15 @@ async fn mirror_org(store: &Store, api: &Api<Org>, org: &Org) -> Result<(), Cont
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-    patch_status(api, &name, &ready_status("org mirrored")).await?;
+    let api: Api<Org> = Api::all(client);
+    patch_status(
+        &api,
+        &name,
+        org.status.as_ref(),
+        ready_status("org mirrored"),
+    )
+    .await?;
     Ok(())
-}
-
-async fn watch_namespaced<K>(
-    client: kube::Client,
-    store: Store,
-    shutdown: CancellationToken,
-    config: ControllerConfig,
-    on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
-) -> Result<(), ControllerError>
-where
-    K: kube::Resource<DynamicType = ()>
-        + Clone
-        + DeserializeOwned
-        + std::fmt::Debug
-        + Send
-        + 'static,
-{
-    let api: Api<K> = Api::all(client.clone());
-    let mut stream = Box::pin(watcher::watcher(api, watcher::Config::default()));
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return Ok(()),
-            event = stream.next() => {
-                let Some(event) = event else { return Ok(()) };
-                match event {
-                    Ok(Event::Apply(object) | Event::InitApply(object)) => {
-                        let namespace = object.namespace().unwrap_or_default();
-                        if !namespace.starts_with("org-") {
-                            continue;
-                        }
-                        if let Err(err) = on_apply(store.share(), client.clone(), object, config.clone()).await {
-                            tracing::warn!(error = %err, namespace, "reconcile failed");
-                        }
-                    }
-                    Ok(Event::Delete(_) | Event::Init | Event::InitDone) => {}
-                    Err(err) => {
-                        tracing::warn!(error = %err, "watch error");
-                        tokio::time::sleep(StdDuration::from_secs(2)).await;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Applies one project into the store. Namespace `org-<org>` is the org.
@@ -898,11 +1094,24 @@ pub async fn apply_project(
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     let api: Api<Project> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, &ready_status("project mirrored")).await?;
+    patch_status(
+        &api,
+        &name,
+        project.status.as_ref(),
+        ready_status("project mirrored"),
+    )
+    .await?;
     Ok(())
 }
 
-/// Mirrors every version of a bundle, then recompiles agents that pin it.
+/// Mirrors every version of a bundle, then recompiles this install's agents
+/// that pin it from their stored spec, patching an agent's status only when
+/// it changed.
+///
+/// An agent whose live object is gone, carries another instance label, or is
+/// at a different generation than the stored row is skipped: the agent watch
+/// reconciles its current spec (which reads the bundle versions mirrored
+/// here), so a stale stored spec is never compiled over a newer one.
 pub async fn apply_bundle(
     store: &Store,
     client: kube::Client,
@@ -918,6 +1127,7 @@ pub async fn apply_bundle(
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
     let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
+    let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
     for row in agents {
         let spec: AgentSpec = match serde_json::from_value(row.spec) {
             Ok(spec) => spec,
@@ -937,6 +1147,14 @@ pub async fn apply_bundle(
             tracing::warn!(agent = %row.name, "stored agent name is invalid");
             continue;
         };
+        let Some(live) = api.get_opt(agent_name.as_str()).await? else {
+            continue;
+        };
+        if !has_instance(&live.metadata, &config.instance)
+            || live.metadata.generation.unwrap_or(1) != row.generation
+        {
+            continue;
+        }
         let (outcome, conditions) = reconcile_agent(
             store,
             &schemas,
@@ -948,13 +1166,27 @@ pub async fn apply_bundle(
             config,
         )
         .await?;
-        tracing::info!(agent = %agent_name, ?outcome, "recompiled after bundle change");
-        let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
-        patch_status(&api, agent_name.as_str(), &status_from(&conditions)).await?;
+        if outcome == ReconcileOutcome::Superseded {
+            continue;
+        }
+        let patched = patch_status(
+            &api,
+            agent_name.as_str(),
+            live.status.as_ref(),
+            status_from(&conditions),
+        )
+        .await?;
+        tracing::info!(agent = %agent_name, ?outcome, patched, "recompiled after bundle change");
     }
 
     let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, &ready_status("bundle versions mirrored")).await?;
+    patch_status(
+        &api,
+        &name,
+        bundle.status.as_ref(),
+        ready_status("bundle versions mirrored"),
+    )
+    .await?;
     Ok(())
 }
 
@@ -975,7 +1207,7 @@ pub async fn apply_agent(
     })?;
     let generation = agent.metadata.generation.unwrap_or(1);
     let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
-    let (_outcome, conditions) = reconcile_agent(
+    let (outcome, conditions) = reconcile_agent(
         store,
         &schemas,
         &org,
@@ -986,8 +1218,19 @@ pub async fn apply_agent(
         config,
     )
     .await?;
+    if outcome == ReconcileOutcome::Superseded {
+        // Generations only grow per object, so a newer stored row means the
+        // Agent was deleted and recreated; the stored spec stays until the
+        // new object's generation catches up.
+        tracing::warn!(
+            agent = %name,
+            generation,
+            "stored agent row has a newer generation than the Agent; not reconciled"
+        );
+        return Ok(());
+    }
     let api: Api<Agent> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, &status_from(&conditions)).await?;
+    patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
     Ok(())
 }
 
@@ -1033,7 +1276,7 @@ pub async fn apply_sandbox_class(
         }
     };
     let api: Api<SandboxClass> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, &status).await?;
+    patch_status(&api, &name, class.status.as_ref(), status).await?;
     Ok(())
 }
 /// Mirrors one workflow and reports CEL and shape errors on its status.
@@ -1075,7 +1318,7 @@ pub async fn apply_workflow(
         status_from(&failures)
     };
     let api: Api<Workflow> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, &status).await?;
+    patch_status(&api, &name, workflow.status.as_ref(), status).await?;
     Ok(())
 }
 
@@ -1110,7 +1353,7 @@ pub async fn apply_policy(
         ready_status("policy mirrored")
     };
     let api: Api<Policy> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, &status).await?;
+    patch_status(&api, &name, policy.status.as_ref(), status).await?;
     Ok(())
 }
 
@@ -1167,7 +1410,36 @@ struct StatusPatch<'a> {
     status: &'a Status,
 }
 
-async fn patch_status<K>(api: &Api<K>, name: &str, status: &Status) -> Result<(), kube::Error>
+/// The status to write over `current`, or `None` when `current` already says
+/// the same.
+///
+/// A desired condition whose status, reason and message match the current
+/// condition of its type keeps the current `lastTransitionTime`, so
+/// reconciling the same inputs again changes nothing and patches nothing.
+fn status_update(current: Option<&Status>, mut desired: Status) -> Option<Status> {
+    if let Some(current) = current {
+        for condition in &mut desired.conditions {
+            if let Some(previous) = current.get(&condition.r#type)
+                && previous.status == condition.status
+                && previous.reason == condition.reason
+                && previous.message == condition.message
+            {
+                condition.last_transition_time = previous.last_transition_time;
+            }
+        }
+    }
+    (current != Some(&desired)).then_some(desired)
+}
+
+/// Server-side applies `desired` onto `name`'s status subresource unless
+/// `current` (the object's status as last observed) already says the same.
+/// Returns whether a patch was sent.
+async fn patch_status<K>(
+    api: &Api<K>,
+    name: &str,
+    current: Option<&Status>,
+    desired: Status,
+) -> Result<bool, kube::Error>
 where
     K: kube::Resource<DynamicType = ()>
         + Clone
@@ -1176,6 +1448,9 @@ where
         + Send
         + 'static,
 {
+    let Some(status) = status_update(current, desired) else {
+        return Ok(false);
+    };
     let patch = StatusPatch {
         api_version: K::api_version(&()).to_string(),
         kind: K::kind(&()).to_string(),
@@ -1183,10 +1458,137 @@ where
             name: Some(name.to_owned()),
             ..ObjectMeta::default()
         },
-        status,
+        status: &status,
     };
     let params = PatchParams::apply("daimyo-config").force();
     api.patch_status(name, &params, &Patch::Apply(&patch))
         .await
-        .map(|_: K| ())
+        .map(|_: K| true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::{Duration, Utc};
+    use daimyo_types::crd::{Agent, AgentSpec, Condition, Status};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    use super::{GenerationGate, INSTANCE_LABEL, instance_selector, status_update, watcher_config};
+
+    fn agent(instance: Option<&str>, uid: &str, generation: i64) -> Agent {
+        let spec: AgentSpec =
+            serde_json::from_value(serde_json::json!({"project": "marrow"})).expect("agent spec");
+        let mut agent = Agent::new("echo", spec);
+        agent.metadata = ObjectMeta {
+            name: Some("echo".to_owned()),
+            namespace: Some("org-seven30".to_owned()),
+            uid: Some(uid.to_owned()),
+            generation: Some(generation),
+            resource_version: Some("1".to_owned()),
+            labels: instance
+                .map(|instance| BTreeMap::from([(INSTANCE_LABEL.to_owned(), instance.to_owned())])),
+            ..ObjectMeta::default()
+        };
+        agent
+    }
+
+    fn ready(message: &str) -> Status {
+        Status {
+            conditions: vec![Condition::new("Ready", "True", "Valid", message)],
+        }
+    }
+
+    #[test]
+    fn watcher_config_selects_the_instance_label() {
+        let config = watcher_config("daimyo-e2e-abc").expect("valid instance");
+        assert_eq!(
+            config.label_selector.as_deref(),
+            Some("daimyo.shdr.ch/instance=daimyo-e2e-abc")
+        );
+        assert_eq!(
+            instance_selector("daimyo").expect("valid"),
+            "daimyo.shdr.ch/instance=daimyo"
+        );
+        for invalid in ["", "-daimyo", "daimyo-", "a,b", "a=b", &"x".repeat(64)] {
+            assert!(
+                watcher_config(invalid).is_err(),
+                "{invalid:?} is not a label value"
+            );
+        }
+    }
+
+    #[test]
+    fn status_only_update_is_not_reconciled_again() {
+        let mut gate = GenerationGate::new("daimyo");
+        let first = agent(Some("daimyo"), "uid-1", 1);
+        assert!(gate.admit(&first));
+        gate.reconciled(&first);
+
+        // Our own status patch: new resourceVersion and status, same generation.
+        let mut patched = first.clone();
+        patched.metadata.resource_version = Some("2".to_owned());
+        patched.status = Some(ready("agent reconciled"));
+        assert!(
+            !gate.admit(&patched),
+            "a status-only update must not reconcile"
+        );
+
+        // A spec change bumps the generation.
+        let changed = agent(Some("daimyo"), "uid-1", 2);
+        assert!(gate.admit(&changed));
+        gate.reconciled(&changed);
+        assert!(!gate.admit(&changed));
+
+        // A recreated object is new even at a generation seen before.
+        assert!(gate.admit(&agent(Some("daimyo"), "uid-2", 2)));
+
+        // A deleted object is forgotten.
+        gate.forget(&changed);
+        assert!(gate.admit(&changed));
+    }
+
+    #[test]
+    fn other_instances_and_unlabelled_objects_are_ignored() {
+        let gate = GenerationGate::new("daimyo");
+        assert!(!gate.admit(&agent(None, "uid-1", 1)));
+        assert!(!gate.admit(&agent(Some("daimyo-e2e-abc"), "uid-1", 1)));
+        let mut elsewhere = agent(Some("daimyo"), "uid-1", 1);
+        elsewhere.metadata.namespace = Some("default".to_owned());
+        assert!(!gate.admit(&elsewhere));
+    }
+
+    #[test]
+    fn reconciling_the_same_inputs_twice_patches_once() {
+        let first = status_update(None, ready("revision is ready")).expect("first patch");
+        // The second reconcile builds fresh conditions stamped later.
+        let mut again = ready("revision is ready");
+        again.conditions[0].last_transition_time = Utc::now() + Duration::seconds(5);
+        assert_eq!(status_update(Some(&first), again), None);
+    }
+
+    #[test]
+    fn a_changed_condition_is_patched_with_a_new_transition_time() {
+        let mut current = ready("revision is ready");
+        current.conditions[0].last_transition_time = Utc::now() - Duration::hours(1);
+        let then = current.conditions[0].last_transition_time;
+        let desired = Status {
+            conditions: vec![
+                Condition::new("Compiled", "True", "Valid", "revision compiled"),
+                Condition::new("Ready", "False", "AttestationMissing", "no attestation"),
+            ],
+        };
+        let patch = status_update(Some(&current), desired).expect("changed");
+        assert_ne!(patch.conditions[1].last_transition_time, then);
+
+        // An unchanged condition keeps its time while another one changes.
+        let desired = Status {
+            conditions: vec![
+                Condition::new("Ready", "True", "Valid", "revision is ready"),
+                Condition::new("Compiled", "True", "Valid", "revision compiled"),
+            ],
+        };
+        let patch = status_update(Some(&current), desired).expect("a condition was added");
+        assert_eq!(patch.conditions[0].last_transition_time, then);
+    }
 }

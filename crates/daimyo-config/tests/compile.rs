@@ -200,6 +200,60 @@ async fn same_inputs_keep_the_revision() {
     }));
 }
 
+/// The stale-spec race: a bundle reconcile that read generation 1 must not
+/// revert generation 2, nor compile a revision from the older spec.
+#[tokio::test]
+async fn older_generation_reconcile_is_superseded() {
+    let store = fresh_store().await;
+    let pinned = bundle(&[(1, json!({"prompt": "hi"}))]);
+    let newer = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    let (outcome, _) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        2,
+        &newer,
+        Some(&pinned),
+        &open_config(),
+    )
+    .await
+    .expect("generation 2");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Compiled { .. }),
+        "{outcome:?}"
+    );
+
+    let mut older = newer.clone();
+    older.description = Some("the spec before the edit".to_owned());
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &older,
+        Some(&pinned),
+        &open_config(),
+    )
+    .await
+    .expect("generation 1");
+    assert_eq!(outcome, ReconcileOutcome::Superseded);
+    assert!(conditions.is_empty());
+
+    let mut tx = store.engine_tx().await.unwrap();
+    let row = daimyo_store::agents::get(&mut tx, "seven30", "echo")
+        .await
+        .unwrap()
+        .expect("agent row");
+    assert_eq!(row.generation, 2);
+    assert_eq!(row.spec, serde_json::to_value(&newer).unwrap());
+    let revisions = daimyo_store::revisions::list(&mut tx, "seven30", "echo")
+        .await
+        .unwrap();
+    assert_eq!(revisions.len(), 1, "the older spec compiled no revision");
+}
+
 #[tokio::test]
 async fn bundle_version_bump_allocates_the_next_revision() {
     let store = fresh_store().await;

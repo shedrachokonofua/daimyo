@@ -25,6 +25,9 @@ pub struct PolicyRow {
 }
 
 /// Inserts or updates the mirrored policy row.
+///
+/// A stored row with a newer generation is left alone, so a stale writer
+/// cannot revert a newer text. Returns whether the row was written.
 pub async fn upsert(
     conn: &mut PgConnection,
     org_id: &str,
@@ -32,8 +35,8 @@ pub async fn upsert(
     project: Option<&str>,
     text: &str,
     generation: i64,
-) -> Result<()> {
-    sqlx::query!(
+) -> Result<bool> {
+    let done = sqlx::query!(
         r#"
         INSERT INTO policies (org_id, name, project, text, generation, updated_at)
         VALUES ($1, $2, $3, $4, $5, now())
@@ -42,6 +45,7 @@ pub async fn upsert(
                 text = EXCLUDED.text,
                 generation = EXCLUDED.generation,
                 updated_at = now()
+            WHERE policies.generation <= EXCLUDED.generation
         "#,
         org_id,
         name,
@@ -51,7 +55,7 @@ pub async fn upsert(
     )
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() == 1)
 }
 
 /// Reads one policy row.

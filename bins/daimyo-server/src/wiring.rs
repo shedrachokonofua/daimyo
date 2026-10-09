@@ -271,6 +271,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     daimyo_config::ControllerConfig {
                         require_attestations: config.require_attestations,
                         harness_images: config.harness.images.clone(),
+                        instance: config.controller.instance.clone(),
                         ..daimyo_config::ControllerConfig::default()
                     },
                 );

@@ -10,4 +10,7 @@ Metrics: {{ include "daimyo.fullname" . }}-api:{{ .Values.service.metricsPort }}
 Next:
   1. Create the Secrets named in `secrets.*` + `secretFiles.*` (postgres owner/api/engine passwords, litellm admin key{{ if eq .Values.config.signer.kind "transit" }}, openbao token{{ end }}).
   2. Apply one Org per entry in `values.orgs` to the cluster, plus its `org-<org>` config namespace contents.
+     Label every Daimyo CR (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) with
+     `daimyo.shdr.ch/instance: {{ include "daimyo.instance" . }}` (value `config.controller.instance`);
+     this install's controller ignores CRs without it.
   3. `kubectl get tasks-namespaces` RBAC is per-org (`<org>-tasks` RoleBindings from `values.orgs[]`).

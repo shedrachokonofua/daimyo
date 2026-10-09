@@ -17,6 +17,8 @@ data:
     {{- if hasKey .Values.config "requireAttestations" }}
     requireAttestations = {{ .Values.config.requireAttestations }}
     {{- end }}
+    [controller]
+    instance = {{ include "daimyo.instance" . | quote }}
     [database]
     ownerUrl = {{ .Values.config.database.ownerUrl | quote }}
     apiUrl = {{ .Values.config.database.apiUrl | quote }}

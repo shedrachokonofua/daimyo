@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at)\n        VALUES ($1, $2, $3, $4, $5, now())\n        ON CONFLICT (org_id, name) DO UPDATE\n            SET project = EXCLUDED.project,\n                spec = EXCLUDED.spec,\n                generation = EXCLUDED.generation,\n                updated_at = now()\n            WHERE workflows.generation <= EXCLUDED.generation\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6a2832fa4f143c3ea85faa2b4f839644544169dae1a7c819d028b08471f4c08f"
+}

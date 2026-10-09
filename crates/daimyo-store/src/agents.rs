@@ -21,6 +21,10 @@ pub struct AgentRow {
 }
 
 /// Inserts or updates the mirrored agent row.
+///
+/// A stored row with a newer generation is left alone, so a stale writer (a
+/// reconcile that read the spec before a newer one landed) cannot revert it.
+/// Returns whether the row was written; `false` means the stored row is newer.
 pub async fn upsert(
     conn: &mut PgConnection,
     org_id: &str,
@@ -28,8 +32,8 @@ pub async fn upsert(
     name: &str,
     spec: &Value,
     generation: i64,
-) -> Result<()> {
-    sqlx::query!(
+) -> Result<bool> {
+    let done = sqlx::query!(
         r#"
         INSERT INTO agents (org_id, project, name, spec, generation, next_revision)
         VALUES ($1, $2, $3, $4, $5, 1)
@@ -37,6 +41,7 @@ pub async fn upsert(
             SET project = EXCLUDED.project,
                 spec = EXCLUDED.spec,
                 generation = EXCLUDED.generation
+            WHERE agents.generation <= EXCLUDED.generation
         "#,
         org_id,
         project,
@@ -46,7 +51,7 @@ pub async fn upsert(
     )
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() == 1)
 }
 
 /// Reads one agent row.

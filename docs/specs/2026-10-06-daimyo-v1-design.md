@@ -920,6 +920,8 @@ Task namespaces use aether's existing `sandbox` tier (Kata required, no standing
 
 API exposure: cluster DNS `daimyo-api.daimyo-system.svc` for in-cluster callers on the host; `https://daimyo.home.shdr.ch` through the LAN Caddy for vcluster callers (added to the vcluster SNI allowlist) and humans.
 
+Multiple installs per cluster (production in `daimyo-system` beside disposable e2e releases) are supported through instance labels. Each install's config controller has an instance name (server config `controller.instance`, Helm value `config.controller.instance`, defaulting to the release fullname) and watches only Daimyo CRs labelled `daimyo.shdr.ch/instance: <instance>`; CRs without its label are ignored, never mirrored, status-patched or deleted from its store. The CRDs stay cluster-scoped and shared by every install, so CRD upgrades must stay compatible with every install on the cluster.
+
 ### 18.2 RBAC for `daimyo-server`
 
 - Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status.

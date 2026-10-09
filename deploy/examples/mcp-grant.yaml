@@ -4,6 +4,8 @@
 #
 # Applied to the org's configuration namespace:
 #   kubectl --context <host> apply -n org-seven30 -f deploy/examples/mcp-grant.yaml
+# The `daimyo.shdr.ch/instance` label names the install whose controller
+# reconciles it (`config.controller.instance`; `daimyo` here, spec §18).
 #
 # The sidecar serves the grant at `http://127.0.0.1:15006/web/mcp` and the
 # agent's environment gets
@@ -24,6 +26,8 @@ kind: Agent
 metadata:
   name: scout
   namespace: org-seven30
+  labels:
+    daimyo.shdr.ch/instance: daimyo
 spec:
   project: marrow
   description: Fetches pages through an MCP server.

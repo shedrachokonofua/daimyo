@@ -46,6 +46,9 @@ pub struct Config {
     /// Roles this process serves.
     #[serde(default)]
     pub roles: RolesSection,
+    /// The config controller's install scoping (§18).
+    #[serde(default)]
+    pub controller: ControllerSection,
     /// When true (the default), a revision is `Ready` only if a passing
     /// attestation exists for its image digest and contract (M5, F3).
     /// The dev and e2e configs set this false.
@@ -319,6 +322,30 @@ pub struct RolesSection {
     /// Publish the outbox to JetStream.
     #[serde(default = "default_true")]
     pub outbox: bool,
+}
+
+/// The config controller (§6.1, §18).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ControllerSection {
+    /// This install's instance name. The controller reconciles only CRs
+    /// labelled `daimyo.shdr.ch/instance: <instance>`, so several installs
+    /// can share one cluster's CRDs (§18). The chart sets its fullname.
+    #[serde(default = "default_instance")]
+    pub instance: String,
+}
+
+impl Default for ControllerSection {
+    fn default() -> Self {
+        Self {
+            instance: default_instance(),
+        }
+    }
+}
+
+/// The controller instance when the config names none.
+fn default_instance() -> String {
+    daimyo_config::DEFAULT_INSTANCE.to_owned()
 }
 
 /// The default listen address.
