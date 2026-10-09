@@ -26,6 +26,17 @@
           -e "s|__DB_PASSWORD_engine__|$(esc "$(cat /secrets/pg-engine/password)")|g" \
           /tmpl/daimyo.toml > /etc/daimyo/daimyo.toml
       chmod 600 /etc/daimyo/daimyo.toml
+      # Credential files land in the shared emptyDir too: mounting Secrets
+      # with subPath directly into the read-only rootfs fails on this
+      # cluster's containerd (mountpoint mkdir), and whole-dir mounts would
+      # hide /etc/daimyo/daimyo.toml. The initContainer can write here.
+      mkdir -p /etc/daimyo/secrets
+      cp /secrets/litellm/admin-key /etc/daimyo/secrets/litellm-admin-key
+      chmod 600 /etc/daimyo/secrets/litellm-admin-key
+      {{- if eq .Values.config.signer.kind "transit" }}
+      cp /secrets/openbao/token /etc/daimyo/secrets/openbao-token
+      chmod 600 /etc/daimyo/secrets/openbao-token
+      {{- end }}
   volumeMounts:
     - name: config-tmpl
       mountPath: /tmpl
@@ -41,6 +52,14 @@
     - name: pg-engine
       mountPath: /secrets/pg-engine
       readOnly: true
+    - name: litellm-admin-key
+      mountPath: /secrets/litellm
+      readOnly: true
+    {{- if eq .Values.config.signer.kind "transit" }}
+    - name: openbao-token
+      mountPath: /secrets/openbao
+      readOnly: true
+    {{- end }}
   resources:
     requests:
       cpu: 10m
@@ -84,4 +103,18 @@
     items:
       - key: password
         path: password
+- name: litellm-admin-key
+  secret:
+    secretName: {{ .Values.secretFiles.litellmAdminKey.secretName }}
+    items:
+      - key: {{ .Values.secretFiles.litellmAdminKey.key }}
+        path: admin-key
+{{- if eq .Values.config.signer.kind "transit" }}
+- name: openbao-token
+  secret:
+    secretName: {{ .Values.secretFiles.openbaoToken.secretName }}
+    items:
+      - key: {{ .Values.secretFiles.openbaoToken.key }}
+        path: token
+{{- end }}
 {{- end -}}

@@ -55,10 +55,6 @@ spec:
             - name: config
               mountPath: /etc/daimyo
               readOnly: true
-            - name: litellm-admin-key
-              mountPath: {{ .Values.secretFiles.litellmAdminKey.mountPath }}
-              subPath: {{ .Values.secretFiles.litellmAdminKey.key }}
-              readOnly: true
           {{- with .Values.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -80,10 +76,4 @@ spec:
                 - ALL
       volumes:
         {{- include "daimyo.configVolumes" . | nindent 8 }}
-        - name: litellm-admin-key
-          secret:
-            secretName: {{ .Values.secretFiles.litellmAdminKey.secretName }}
-            items:
-              - key: {{ .Values.secretFiles.litellmAdminKey.key }}
-                path: {{ .Values.secretFiles.litellmAdminKey.key }}
 {{- end }}

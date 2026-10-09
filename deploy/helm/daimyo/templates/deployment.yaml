@@ -67,14 +67,9 @@ spec:
             - name: config
               mountPath: /etc/daimyo
               readOnly: true
-            - name: litellm-admin-key
-              mountPath: {{ .Values.secretFiles.litellmAdminKey.mountPath }}
-              subPath: {{ .Values.secretFiles.litellmAdminKey.key }}
-              readOnly: true
             {{- if eq .Values.config.signer.kind "transit" }}
             - name: openbao-token
-              mountPath: {{ .Values.secretFiles.openbaoToken.mountPath }}
-              subPath: {{ .Values.secretFiles.openbaoToken.key }}
+              mountPath: /etc/daimyo/secrets
               readOnly: true
             {{- end }}
             {{- with .Values.extraVolumeMounts }}
@@ -104,20 +99,6 @@ spec:
                 - ALL
       volumes:
         {{- include "daimyo.configVolumes" . | nindent 8 }}
-        - name: litellm-admin-key
-          secret:
-            secretName: {{ .Values.secretFiles.litellmAdminKey.secretName }}
-            items:
-              - key: {{ .Values.secretFiles.litellmAdminKey.key }}
-                path: {{ .Values.secretFiles.litellmAdminKey.key }}
-        {{- if eq .Values.config.signer.kind "transit" }}
-        - name: openbao-token
-          secret:
-            secretName: {{ .Values.secretFiles.openbaoToken.secretName }}
-            items:
-              - key: {{ .Values.secretFiles.openbaoToken.key }}
-                path: {{ .Values.secretFiles.openbaoToken.key }}
-        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
