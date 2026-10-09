@@ -86,10 +86,14 @@ spec:
             - name: app
               mountPath: /app
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: app
           configMap:
             name: test-issuer-app
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
