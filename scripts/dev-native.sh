@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE="${DAIMYO_DEV_STATE:-$HOME/.local/share/daimyo-dev}"
-PKGS=(nixpkgs#postgresql_17 nixpkgs#nats-server nixpkgs#seaweedfs nixpkgs#awscli2)
+PKGS=(nixpkgs#postgresql_17 nixpkgs#nats-server nixpkgs#seaweedfs)
 
 in_nix() { nix shell "${PKGS[@]}" -c "$@"; }
 
@@ -54,9 +54,11 @@ JSON
     echo $! >"$STATE/s3.pid"
   fi
   wait_for s3 curl -fsS -o /dev/null "http://127.0.0.1:9000/status"
-  AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_DEFAULT_REGION=us-east-1 \
-    in_nix sh -c 'aws --endpoint-url=http://127.0.0.1:9000 s3 ls s3://daimyo-dev >/dev/null 2>&1 ||
-                  aws --endpoint-url=http://127.0.0.1:9000 s3 mb s3://daimyo-dev >/dev/null'
+  # Create the dev bucket (idempotent) with a SigV4-signed PUT; no AWS CLI needed.
+  curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user minioadmin:minioadmin \
+    -X PUT "http://127.0.0.1:9000/daimyo-dev" 2>/dev/null ||
+    curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user minioadmin:minioadmin \
+      "http://127.0.0.1:9000/daimyo-dev?list-type=2"
   status
 }
 
