@@ -6,6 +6,13 @@ metadata:
   name: {{ include "daimyo.serviceAccountName" . }}
   labels:
     {{- include "daimyo.labels" . | nindent 4 }}
+  annotations:
+    # The migrate Job is a pre-install hook (weight -5) that runs as this
+    # account; hooks execute before regular resources, so without this the
+    # Job fails with `serviceaccount not found` on helm-managed installs.
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
 ---
 # Cluster-wide: read/watch the Daimyo CRDs in `org-*` namespaces, patch
 # their status. No access to anything else at cluster scope.
