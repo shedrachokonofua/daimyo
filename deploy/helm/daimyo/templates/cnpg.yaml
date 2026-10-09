@@ -16,8 +16,8 @@ metadata:
 spec:
   instances: {{ .Values.cnpg.instances }}
   imageName: {{ .Values.cnpg.imageName }}
-  storageConfiguration:
-    size: {{ .Values.cnpg.storageSize }}
+  storage:
+    size: {{ .Values.cnpg.storageSize | quote }}
     {{- with .Values.cnpg.storageClass }}
     storageClass: {{ . }}
     {{- end }}
