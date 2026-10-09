@@ -230,6 +230,7 @@ log "rendering chart (release $RELEASE, fullname $FULLNAME)"
   -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
   --namespace "$SYS_NS" \
   --set "orgs[0].name=${ORG}" \
+  --set "config.signer.orgs[0]=${ORG}" \
   --set image.repository="${REGISTRY}/daimyo-server" \
   --set "image.tag=${SERVER_DIGEST}" \
   --set image.pullPolicy=IfNotPresent \

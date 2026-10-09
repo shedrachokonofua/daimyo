@@ -68,6 +68,10 @@ config:
     kind: local
     address: null
     tokenFile: null
+    # The e2e org is created after boot, so it is never in the store's org
+    # list when the signer generates keys: pin it here (overridden per run
+    # with --set config.signer.orgs[0]).
+    orgs: [e2e0]
   litellm:
     # Overridden per run: the fake LiteLLM Service in the system namespace.
     upstream: http://daimyo-e2e-fake-litellm:4000

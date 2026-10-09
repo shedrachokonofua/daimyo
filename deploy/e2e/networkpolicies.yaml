@@ -47,7 +47,12 @@ spec:
         - port: 53
           protocol: TCP
     # The Daimyo API the sidecar's API grant points at (the
-    # `<release>-daimyo-api` Service on 80, plus 8080 directly).
+    # `<release>-daimyo-api` Service on 80, plus 8080 directly), and the
+    # support Services the server itself dials: the fake LiteLLM admin API
+    # (4000) and the test-issuer discovery/JWKS (8080). This policy selects
+    # every pod in the runs ns (only run pods live there); the system ns has
+    # no default-deny, so server→support traffic needs no rule — but run
+    # pods' sidecars need API egress, which the first rule covers.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -58,6 +63,18 @@ spec:
               app.kubernetes.io/component: server
       ports:
         - port: 80
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: E2E_SYSTEM_NS
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: daimyo-e2e
+      ports:
+        - port: 4000
           protocol: TCP
         - port: 8080
           protocol: TCP
