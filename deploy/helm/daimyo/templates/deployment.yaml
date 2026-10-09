@@ -1,0 +1,131 @@
+{{- /* Deployment daimyo-server (spec §18.1, §18.4).
+       /etc/daimyo/daimyo.toml is rendered by the `render-config`
+       initContainer (see _dbinit.tpl): the ConfigMap holds placeholders,
+       the Secrets hold the passwords. */ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "daimyo.fullname" . }}-server
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "daimyo.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "daimyo.serviceAccountName" . }}
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
+      containers:
+        - name: server
+          image: {{ include "daimyo.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/daimyo/daimyo.toml
+            - serve
+            - --roles
+            - {{ join "," .Values.roles | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/daimyo
+              readOnly: true
+            - name: litellm-admin-key
+              mountPath: {{ .Values.secretFiles.litellmAdminKey.mountPath }}
+              subPath: {{ .Values.secretFiles.litellmAdminKey.key }}
+              readOnly: true
+            {{- if eq .Values.config.signer.kind "transit" }}
+            - name: openbao-token
+              mountPath: {{ .Values.secretFiles.openbaoToken.mountPath }}
+              subPath: {{ .Values.secretFiles.openbaoToken.key }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        {{- include "daimyo.configVolumes" . | nindent 8 }}
+        - name: litellm-admin-key
+          secret:
+            secretName: {{ .Values.secretFiles.litellmAdminKey.secretName }}
+            items:
+              - key: {{ .Values.secretFiles.litellmAdminKey.key }}
+                path: {{ .Values.secretFiles.litellmAdminKey.key }}
+        {{- if eq .Values.config.signer.kind "transit" }}
+        - name: openbao-token
+          secret:
+            secretName: {{ .Values.secretFiles.openbaoToken.secretName }}
+            items:
+              - key: {{ .Values.secretFiles.openbaoToken.key }}
+                path: {{ .Values.secretFiles.openbaoToken.key }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

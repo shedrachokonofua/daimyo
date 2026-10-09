@@ -1,0 +1,15 @@
+{{- /* PodDisruptionBudget for daimyo-server (spec §18.4). */ -}}
+{{- if .Values.pdb.create }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "daimyo.fullname" . }}-server
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+{{- end }}

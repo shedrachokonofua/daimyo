@@ -1,0 +1,54 @@
+{{- /* Shared labels, names and helpers. */ -}}
+{{- define "daimyo.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "daimyo.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := default .Chart.Name .Values.nameOverride -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "daimyo.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
+app.kubernetes.io/name: {{ include "daimyo.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+{{- end -}}
+
+{{- define "daimyo.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "daimyo.name" . | quote }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- end -}}
+
+{{- define "daimyo.serviceAccountName" -}}
+{{- default "daimyo-server" .Values.serviceAccount.name -}}
+{{- end -}}
+
+{{- define "daimyo.image" -}}
+{{- $tag := default .Chart.AppVersion .Values.image.tag -}}
+{{- printf "%s:%s" .Values.image.repository $tag -}}
+{{- end -}}
+
+{{- define "daimyo.sidecarImage" -}}
+{{- $tag := default .Chart.AppVersion .Values.sidecarImage.tag -}}
+{{- printf "%s:%s" .Values.sidecarImage.repository $tag -}}
+{{- end -}}
+
+{{- define "daimyo.configNamespace" -}}
+{{- /* `org-<org>` (crates/daimyo-types/src/crd.rs: config_namespace). */ -}}
+{{- printf "org-%s" . -}}
+{{- end -}}
+
+{{- define "daimyo.runsNamespace" -}}
+{{- /* `<org>-runs` (crates/daimyo-types/src/crd.rs: runs_namespace). */ -}}
+{{- printf "%s-runs" . -}}
+{{- end -}}

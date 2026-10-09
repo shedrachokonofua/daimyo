@@ -1,0 +1,58 @@
+{{- /* daimyo.toml template rendered from .Values.config (keys:
+       bins/daimyo-server/src/config.rs). Database URLs carry
+       `__DB_PASSWORD_<owner|api|engine>__` placeholders that the
+       `render-config` initContainer substitutes from Secrets. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "daimyo.fullname" . }}-config
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+data:
+  daimyo.toml: |
+    publicBaseUrl = {{ .Values.config.publicBaseUrl | quote }}
+    listen = {{ .Values.config.listen | quote }}
+    apiUpstream = {{ .Values.config.apiUpstream | quote }}
+
+    [database]
+    ownerUrl = {{ .Values.config.database.ownerUrl | quote }}
+    apiUrl = {{ .Values.config.database.apiUrl | quote }}
+    engineUrl = {{ .Values.config.database.engineUrl | quote }}
+
+    [nats.default]
+    url = {{ .Values.config.nats.default.url | quote }}
+    {{- with .Values.config.nats.default.credsFile }}
+    credsFile = {{ . | quote }}
+    {{- end }}
+    {{- range $org, $conn := .Values.config.nats.orgs }}
+
+    [nats.orgs.{{ $org | quote }}]
+    url = {{ $conn.url | quote }}
+    {{- with $conn.credsFile }}
+    credsFile = {{ . | quote }}
+    {{- end }}
+    {{- end }}
+
+    [signer]
+    kind = {{ .Values.config.signer.kind | quote }}
+    {{- with .Values.config.signer.pemDir }}
+    pemDir = {{ . | quote }}
+    {{- end }}
+    {{- if .Values.config.signer.orgs }}
+    orgs = {{ .Values.config.signer.orgs | toJson }}
+    {{- end }}
+    {{- with .Values.config.signer.address }}
+    address = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.signer.tokenFile }}
+    tokenFile = {{ . | quote }}
+    {{- end }}
+
+    [litellm]
+    upstream = {{ .Values.config.litellm.upstream | quote }}
+    adminKeyFile = {{ .Values.config.litellm.adminKeyFile | quote }}
+
+    [launcher]
+    kind = {{ .Values.config.launcher.kind | quote }}
+    runtimeClass = {{ .Values.config.launcher.runtimeClass | quote }}
+    sidecarImage = {{ default (include "daimyo.sidecarImage" .) .Values.config.launcher.sidecarImage | quote }}

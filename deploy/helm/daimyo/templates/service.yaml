@@ -1,0 +1,21 @@
+{{- /* Service daimyo-api: port 80→8080 plus the metrics port (plan M5 decision F5 / M2 Task D). */ -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "daimyo.fullname" . }}-api
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "daimyo.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.targetPort }}
+      protocol: TCP
+    - name: metrics
+      port: {{ .Values.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP

@@ -1,0 +1,85 @@
+{{- /* Pre-install/pre-upgrade migrate Job (spec §18.4).
+       Same config rendering as the Deployment: the initContainer
+       substitutes the DB passwords, then the server applies pending
+       migrations and exits (all roles off). */ -}}
+{{- if .Values.migrate.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "daimyo.fullname" . }}-migrate
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        {{- include "daimyo.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "daimyo.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "daimyo.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # No roles: apply pending migrations, then exit. The server's
+          # `serve` requires at least one role, so every role is off here
+          # and the process runs only the `Store::migrate` step.
+          args:
+            - --config
+            - /etc/daimyo/daimyo.toml
+            - serve
+            - --roles
+            - none
+            - --migrate
+          volumeMounts:
+            - name: config
+              mountPath: /etc/daimyo
+              readOnly: true
+            - name: litellm-admin-key
+              mountPath: {{ .Values.secretFiles.litellmAdminKey.mountPath }}
+              subPath: {{ .Values.secretFiles.litellmAdminKey.key }}
+              readOnly: true
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        {{- include "daimyo.configVolumes" . | nindent 8 }}
+        - name: litellm-admin-key
+          secret:
+            secretName: {{ .Values.secretFiles.litellmAdminKey.secretName }}
+            items:
+              - key: {{ .Values.secretFiles.litellmAdminKey.key }}
+                path: {{ .Values.secretFiles.litellmAdminKey.key }}
+{{- end }}

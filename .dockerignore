@@ -1,0 +1,17 @@
+# Daimyo build context: keep it to what `cargo build --release` needs.
+# `target/`, `.git` and fingerprints of other toolchains never enter the
+# context, so a stray local build cannot poison the image layers.
+.git/
+target/
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+.vscode/
+*.log
+.DS_Store
+.env
+dist/
+build/

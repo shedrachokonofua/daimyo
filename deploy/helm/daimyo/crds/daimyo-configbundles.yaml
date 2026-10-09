@@ -1,0 +1,93 @@
+# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
+# (Org, Project, Agent, ConfigBundle, SandboxClass) via `CustomResourceExt::crd`
+# — the same call the `daimyo-server crds` subcommand (bins/daimyo-server/src/wiring.rs:
+# `crds_yaml`) makes. The server binary does not compile at chart-authoring time
+# (daimyo-store's .sqlx cache is being reworked alongside), so the YAML was emitted
+# by a helper crate calling the identical derive; re-running `cargo run -p
+# daimyo-server -- crds` once it builds must reproduce these files. Do not edit by
+# hand. Installed by Helm 3 (crds/ directory, not templated).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: configbundles.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: ConfigBundle
+    plural: configbundles
+    shortNames:
+    - dbundle
+    singular: configbundle
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ConfigBundleSpec via `CustomResource`
+        properties:
+          spec:
+            description: '`ConfigBundle` spec: append-only versions (P2).'
+            properties:
+              versions:
+                description: Every published version, oldest first.
+                items:
+                  description: One version of a config bundle (P2).
+                  properties:
+                    contents:
+                      description: The bundle contents.
+                    version:
+                      description: Version number, starting at 1.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                  required:
+                  - contents
+                  - version
+                  type: object
+                type: array
+            required:
+            - versions
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: ConfigBundle
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

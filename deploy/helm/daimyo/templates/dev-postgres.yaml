@@ -1,0 +1,95 @@
+{{- /* Simple in-chart PostgreSQL for kind/dev (values-dev.yaml) when
+       `cnpg.enabled=false`. Creates the owner + RLS roles from
+       deploy/dev/initdb.sql with the single dev password and exposes them
+       on `daimyo-dev-postgres:5432`. Never enabled alongside CNPG. */ -}}
+{{- if .Values.devPostgres.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "daimyo.fullname" . }}-dev-postgres
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "daimyo.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: dev-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "daimyo.fullname" . }}-dev-postgres
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "daimyo.fullname" . }}-dev-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "daimyo.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: dev-postgres
+  template:
+    metadata:
+      labels:
+        {{- include "daimyo.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: dev-postgres
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ .Values.devPostgres.image.repository }}:{{ .Values.devPostgres.image.tag }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: daimyo
+            # Dev-only plaintext: kind clusters are throwaway; see
+            # `devPostgres.password` in values-dev.yaml.
+            - name: POSTGRES_PASSWORD
+              value: {{ .Values.devPostgres.password | quote }}
+            - name: POSTGRES_DB
+              value: daimyo
+          volumeMounts:
+            - name: initdb
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+---
+# deploy/dev/initdb.sql: the RLS roles, with the dev password baked in.
+# Dev-only: kind clusters are throwaway, and values-dev.yaml documents that
+# `devPostgres.password` is not a secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "daimyo.fullname" . }}-dev-postgres-initdb
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+data:
+  10-daimyo-roles.sql: |
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'daimyo_api') THEN
+        CREATE ROLE daimyo_api LOGIN PASSWORD '{{ .Values.devPostgres.password }}';
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'daimyo_engine') THEN
+        CREATE ROLE daimyo_engine LOGIN PASSWORD '{{ .Values.devPostgres.password }}' BYPASSRLS;
+      END IF;
+    END
+    $$;
+    ALTER ROLE daimyo_engine BYPASSRLS;
+{{- end }}

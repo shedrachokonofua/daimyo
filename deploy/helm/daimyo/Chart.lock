@@ -1,0 +1,6 @@
+dependencies:
+- name: nats
+  repository: https://nats-io.github.io/k8s/helm/charts/
+  version: 2.15.0
+digest: sha256:f29eb4cf1622bf3d1de3ff691af432495728e7fd018c938c8e022bd5a6c7dd84
+generated: "2026-10-08T23:31:37.21868-04:00"

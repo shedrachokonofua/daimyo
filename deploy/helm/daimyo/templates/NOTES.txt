@@ -1,0 +1,13 @@
+Daimyo {{ .Chart.AppVersion }} is pending (namespace {{ .Release.Namespace }}).
+{{- if .Values.migrate.enabled }}
+
+Migrations run first in the `{{ include "daimyo.fullname" . }}-migrate` pre-install/pre-upgrade hook Job.
+{{- end }}
+
+API: http://{{ include "daimyo.fullname" . }}-api:{{ .Values.service.port }} (cluster DNS {{ include "daimyo.fullname" . }}-api.{{ .Release.Namespace }}.svc)
+Metrics: {{ include "daimyo.fullname" . }}-api:{{ .Values.service.metricsPort }} (cluster-internal GET /metrics)
+
+Next:
+  1. Create the Secrets named in `secrets.*` + `secretFiles.*` (postgres owner/api/engine passwords, litellm admin key{{ if eq .Values.config.signer.kind "transit" }}, openbao token{{ end }}).
+  2. Apply one Org per entry in `values.orgs` to the cluster, plus its `org-<org>` config namespace contents.
+  3. `kubectl get runs-namespaces` RBAC is per-org (`<org>-runs` RoleBindings from `values.orgs[]`).

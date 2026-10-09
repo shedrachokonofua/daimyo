@@ -1,0 +1,105 @@
+# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
+# (Org, Project, Agent, ConfigBundle, SandboxClass) via `CustomResourceExt::crd`
+# — the same call the `daimyo-server crds` subcommand (bins/daimyo-server/src/wiring.rs:
+# `crds_yaml`) makes. The server binary does not compile at chart-authoring time
+# (daimyo-store's .sqlx cache is being reworked alongside), so the YAML was emitted
+# by a helper crate calling the identical derive; re-running `cargo run -p
+# daimyo-server -- crds` once it builds must reproduce these files. Do not edit by
+# hand. Installed by Helm 3 (crds/ directory, not templated).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: projects.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: Project
+    plural: projects
+    shortNames:
+    - dproj
+    singular: project
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for ProjectSpec via `CustomResource`
+        properties:
+          spec:
+            description: '`Project` spec (§6.1).'
+            properties:
+              budget:
+                description: Project budget, overriding the org's.
+                nullable: true
+                properties:
+                  monthlyUsd:
+                    description: Monthly spend ceiling.
+                    format: double
+                    nullable: true
+                    type: number
+                type: object
+              description:
+                description: What the project is.
+                nullable: true
+                type: string
+              quotas:
+                description: Project quotas, overriding the org's.
+                nullable: true
+                properties:
+                  concurrentRuns:
+                    description: Concurrent runs allowed; defaults to 10 (§17).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  concurrentSandboxes:
+                    description: Concurrent sandboxes allowed; defaults to 10 (§17).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                type: object
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Project
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

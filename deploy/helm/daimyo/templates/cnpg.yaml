@@ -1,0 +1,81 @@
+{{- /* Optional CNPG Cluster daimyo-pg (spec §18.1: 2 instances, S3 backup).
+       Requires the CloudNativePG operator. Role/password management uses
+       `managed.roles`: the operator creates the `daimyo_api` / `daimyo_engine`
+       roles and generates their passwords into the Secrets named in
+       `secrets.postgresApi` / `secrets.postgresEngine` (key `password`),
+       which the server mounts via the config-render initContainer.
+       `postInitSQLRefs` re-applies deploy/dev/initdb.sql semantics
+       idempotently for clusters adopted from an existing database. */ -}}
+{{- if .Values.cnpg.enabled }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Values.cnpg.clusterName }}
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  instances: {{ .Values.cnpg.instances }}
+  imageName: {{ .Values.cnpg.imageName }}
+  storageConfiguration:
+    size: {{ .Values.cnpg.storageSize }}
+    {{- with .Values.cnpg.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  bootstrap:
+    initdb:
+      database: {{ .Values.cnpg.database }}
+      owner: {{ .Values.cnpg.owner }}
+  # The owner password comes from the existing Secret `secrets.postgres`
+  # (key `password`).
+  superuserSecret:
+    name: {{ .Values.secrets.postgres }}
+  managed:
+    roles:
+      - name: daimyo_api
+        ensure: present
+        login: true
+        passwordSecret:
+          name: {{ .Values.secrets.postgresApi }}
+      - name: daimyo_engine
+        ensure: present
+        login: true
+        bypassrls: true
+        passwordSecret:
+          name: {{ .Values.secrets.postgresEngine }}
+  postInitSQLRefs:
+    secretRefs:
+      - name: {{ printf "%s-initdb" (include "daimyo.fullname" .) }}
+        key: initdb.sql
+  {{- if .Values.cnpg.backup.enabled }}
+  backup:
+    barmanObjectStore:
+      destinationPath: {{ .Values.cnpg.backup.destinationPath }}
+      endpointURL: {{ .Values.cnpg.backup.endpointURL }}
+      s3Credentials:
+        accessKeyId:
+          name: {{ .Values.cnpg.backup.credentialsSecret }}
+          key: AWS_ACCESS_KEY_ID
+        secretAccessKey:
+          name: {{ .Values.cnpg.backup.credentialsSecret }}
+          key: AWS_SECRET_ACCESS_KEY
+      wal:
+        compression: gzip
+      data:
+        compression: gzip
+  {{- end }}
+  {{- with .Values.cnpg.extraSpec }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+---
+# Idempotent re-application of deploy/dev/initdb.sql: BYPASSRLS plus the
+# grants the migrations expect. Runs as superuser right after bootstrap.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ printf "%s-initdb" (include "daimyo.fullname" .) }}
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+stringData:
+  initdb.sql: |
+    ALTER ROLE daimyo_engine BYPASSRLS;
+{{- end }}

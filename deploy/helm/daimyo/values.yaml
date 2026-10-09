@@ -1,0 +1,254 @@
+# Daimyo default values (spec §18; config keys from bins/daimyo-server/src/config.rs).
+#
+# The server reads one TOML file (`daimyo.toml`, camelCase keys,
+# `deny_unknown_fields`). This chart renders that file from the `config.*`
+# values into a ConfigMap and mounts it at /etc/daimyo/daimyo.toml, so every
+# key below maps 1:1 onto the Rust `Config` struct. Secrets (DB passwords,
+# the LiteLLM admin key, the OpenBao token) are never in values: they are
+# mounted from existing Secrets named in `secrets.*` (see `secretFiles.*`
+# for the file layout the server expects).
+
+# -- Docker image of `daimyo-server`.
+image:
+  # -- Image repository.
+  repository: ghcr.io/shdrch/daimyo-server
+  # -- Image tag. Defaults to the chart appVersion.
+  tag: ""
+  # -- Image pull policy.
+  pullPolicy: IfNotPresent
+
+# -- `daimyo-sidecar` image injected into every run pod (`launcher.sidecarImage`).
+sidecarImage:
+  repository: ghcr.io/shdrch/daimyo-sidecar
+  tag: ""
+
+# -- Number of `daimyo-server` replicas (spec §18.4: 2 in production).
+replicaCount: 2
+
+# -- Roles this deployment serves, passed as `serve --roles ...`.
+# Must be a subset of api,engine,controller,outbox.
+roles:
+  - api
+  - engine
+  - controller
+  - outbox
+
+# -- Run `serve --migrate` in a pre-upgrade Job (spec §18.4: migrations run
+# before the new version serves; migrations are expand-then-contract).
+migrate:
+  # -- Enable the pre-install/pre-upgrade migrate Job.
+  enabled: true
+
+# -- Names of existing Secrets holding credentials. The chart never creates
+# credential Secrets; it mounts these read-only into the server pod and the
+# migrate Job.
+secrets:
+  # -- Existing Secret with the PostgreSQL owner password. Key: `password`.
+  # CNPG `managed.roles` generates the passwords for the `api`/`engine`
+  # Secrets below when they do not exist yet, so every Secret shares the
+  # same `password`-key layout that the config-render initContainer mounts.
+  postgres: daimyo-postgres
+  # -- Existing Secret with the `daimyo_api` role password. Key: `password`.
+  postgresApi: daimyo-postgres-api
+  # -- Existing Secret with the `daimyo_engine` role password. Key: `password`.
+  postgresEngine: daimyo-postgres-engine
+
+# -- Image for the `render-config` initContainer that substitutes the DB
+# passwords from Secrets into the TOML template. Any `sh`-compatible image
+# with `sed` works (busybox is ~6 MB).
+initContainer:
+  image:
+    repository: busybox
+    tag: "1.37"
+    pullPolicy: IfNotPresent
+
+# -- Files the server reads credentials from. Each entry mounts one key of
+# one existing Secret at the path the config points at.
+secretFiles:
+  litellmAdminKey:
+    secretName: daimyo-litellm
+    key: admin-key
+    # -- Path inside the container. Must match `config.litellm.adminKeyFile`.
+    mountPath: /etc/daimyo/secrets/litellm-admin-key
+  openbaoToken:
+    secretName: daimyo-openbao
+    key: token
+    # -- Path inside the container. Must match `config.signer.tokenFile`.
+    mountPath: /etc/daimyo/secrets/openbao-token
+
+# -- Server configuration, rendered verbatim into daimyo.toml (camelCase,
+# exactly the fields of the Rust `Config` struct).
+config:
+  # -- URL daimyoctl and the run-token issuer use to reach this deployment.
+  publicBaseUrl: https://daimyo.home.shdr.ch
+  # -- Socket address the API role binds inside the pod.
+  listen: 0.0.0.0:8080
+  # -- URL the sidecar's Daimyo API grant points at (spec §9.1).
+  apiUpstream: http://daimyo-api.daimyo-system.svc:8080
+  database:
+    # -- Schema owner URL. `__DB_PASSWORD_owner__` is substituted from the
+    # `secrets.postgres` Secret at pod start; never commit a real password here.
+    ownerUrl: postgres://daimyo:__DB_PASSWORD_owner__@daimyo-pg:5432/daimyo
+    # -- RLS-enforced role for request handlers (password from `secrets.postgresApi`).
+    apiUrl: postgres://daimyo_api:__DB_PASSWORD_api__@daimyo-pg:5432/daimyo
+    # -- BYPASSRLS role for cross-org loops (password from `secrets.postgresEngine`).
+    engineUrl: postgres://daimyo_engine:__DB_PASSWORD_engine__@daimyo-pg:5432/daimyo
+  nats:
+    default:
+      # -- NATS server URL. Points at the subchart by default.
+      url: nats://daimyo-nats:4222
+      # -- Optional credentials file for this account.
+      credsFile: null
+    # -- Per-org NATS overrides, keyed by org name (plan decision P7).
+    orgs: {}
+  signer:
+    # -- `local` (PEM files / in-memory) or `transit` (OpenBao, key `daimyo-<org>`).
+    kind: transit
+    # -- Directory of `<org>.pem` keys, for `local`.
+    pemDir: null
+    # -- Orgs to generate in-memory keys for (`local` without `pemDir`); empty = every org in the store.
+    orgs: []
+    # -- OpenBao address, for `transit`.
+    address: https://openbao.home.shdr.ch
+    # -- File holding the OpenBao token, for `transit`.
+    tokenFile: /etc/daimyo/secrets/openbao-token
+  litellm:
+    # -- Model gateway base URL.
+    upstream: http://litellm.home.shdr.ch
+    # -- File holding the admin key (mounted from `secretFiles.litellmAdminKey`).
+    adminKeyFile: /etc/daimyo/secrets/litellm-admin-key
+  launcher:
+    # -- `kata` creates pods (spec §8.3); `fake` runs the in-process echo agent (dev only).
+    kind: kata
+    # -- `runtimeClassName` for run pods.
+    runtimeClass: kata
+    # -- `daimyo-sidecar` image; defaults to `sidecarImage.*` when empty.
+    sidecarImage: ""
+  # -- `roles.*` is intentionally not set here: roles come from `--roles`
+  # (`.Values.roles`), so CLI and config cannot disagree.
+
+# -- Orgs served by this deployment. For each entry the chart creates one
+# Role + RoleBinding in `<org>-runs` (spec §18.2: pods/exec/log, secrets,
+# configmaps only in run namespaces). `configNamespace` defaults to
+# `org-<name>`, `runsNamespace` to `<name>-runs`.
+orgs:
+  - name: seven30
+  - name: attaining
+  - name: personal
+
+# -- ServiceAccount for `daimyo-server`.
+serviceAccount:
+  # -- Create the ServiceAccount (spec §18.2).
+  create: true
+  # -- ServiceAccount name.
+  name: daimyo-server
+
+# -- RBAC (spec §18.2). The ClusterRole reads/watches the Daimyo CRDs
+# cluster-wide and patches their status; per-org Roles cover `*-runs`.
+rbac:
+  create: true
+
+# -- API Service `daimyo-api` (port 80→8080) plus the metrics port.
+service:
+  type: ClusterIP
+  # -- Service port clients dial.
+  port: 80
+  # -- Container port the API role listens on.
+  targetPort: 8080
+  # -- Metrics port (plan M2 Task D: `GET /metrics`, cluster-internal).
+  metricsPort: 9090
+
+# -- PodDisruptionBudget for `daimyo-server` (spec §18.4: runs survive
+# replica loss via leases, but the API stays available during drains).
+pdb:
+  create: true
+  minAvailable: 1
+
+# -- NetworkPolicy (plan decision P5): allow `daimyo-system` → `<org>-runs`
+# pods on 8080 so the engine reaches agent pods by pod IP.
+networkPolicy:
+  # -- Create per-org egress/ingress policies.
+  create: true
+
+# -- CNPG Cluster `daimyo-pg` (spec §18.1: 2 instances, backup to S3).
+# Requires the CloudNativePG operator in the cluster.
+cnpg:
+  # -- Create the CNPG Cluster.
+  enabled: true
+  clusterName: daimyo-pg
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:17
+  storageSize: 20Gi
+  storageClass: null
+  # -- Continuous backup to S3 (spec §18.4).
+  backup:
+    enabled: true
+    # -- Existing Secret with `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` keys.
+    credentialsSecret: daimyo-s3
+    endpointURL: https://s3.home.shdr.ch
+    destinationPath: s3://daimyo-backups/
+  # -- Databases/roles created at bootstrap: the owner plus the RLS roles.
+  database: daimyo
+  owner: daimyo
+  # -- Full Cluster spec override (merged over the fields above).
+  extraSpec: {}
+
+# -- In-chart PostgreSQL StatefulSet used when `cnpg.enabled=false`
+# (values-dev.yaml). Never enabled alongside CNPG.
+devPostgres:
+  enabled: false
+  image:
+    repository: postgres
+    tag: "17"
+  storageSize: 5Gi
+  # -- Password for the `daimyo`, `daimyo_api`, `daimyo_engine` roles.
+  password: daimyo
+
+# -- NATS subchart (spec §18.1: 3 replicas, JetStream). Disabled when an
+# external NATS is used (set `nats.enabled=false` and point
+# `config.nats.default.url` at it). Every key under `nats:` except `enabled`
+# passes straight into the upstream `nats/nats` chart, so any subchart value
+# is overridable here (e.g. `nats.config.jetstream.fileStore.pvc.size`).
+nats:
+  enabled: true
+  config:
+    cluster:
+      enabled: true
+      replicas: 3
+    jetstream:
+      enabled: true
+      fileStore:
+        pvc:
+          enabled: true
+          size: 10Gi
+  natsBox:
+    enabled: false
+
+# -- Resource requests/limits for `daimyo-server`.
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: 2
+    memory: 2Gi
+
+# -- Liveness/readiness probes (`GET /healthz`, `GET /readyz` on 8080).
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz
+
+# -- Extra environment variables for the server container.
+extraEnv: []
+# -- Extra volume mounts for the server container.
+extraVolumeMounts: []
+# -- Extra volumes for the server pod.
+extraVolumes: []
+# -- Node selector / affinity / tolerations.
+nodeSelector: {}
+affinity: {}
+tolerations: []
+# -- Pod annotations.
+podAnnotations: {}
+# -- Pod labels.
+podLabels: {}

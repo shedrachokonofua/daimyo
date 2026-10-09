@@ -1,0 +1,235 @@
+# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
+# (Org, Project, Agent, ConfigBundle, SandboxClass) via `CustomResourceExt::crd`
+# — the same call the `daimyo-server crds` subcommand (bins/daimyo-server/src/wiring.rs:
+# `crds_yaml`) makes. The server binary does not compile at chart-authoring time
+# (daimyo-store's .sqlx cache is being reworked alongside), so the YAML was emitted
+# by a helper crate calling the identical derive; re-running `cargo run -p
+# daimyo-server -- crds` once it builds must reproduce these files. Do not edit by
+# hand. Installed by Helm 3 (crds/ directory, not templated).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: orgs.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: Org
+    plural: orgs
+    shortNames:
+    - dorg
+    singular: org
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for OrgSpec via `CustomResource`
+        properties:
+          spec:
+            description: '`Org` spec (§6.1); the resource is cluster-scoped.'
+            properties:
+              budget:
+                default: {}
+                description: Org-wide budget.
+                properties:
+                  monthlyUsd:
+                    description: Monthly spend ceiling.
+                    format: double
+                    nullable: true
+                    type: number
+                type: object
+              git:
+                description: |-
+                  Git host the org's `git` grants point at (§9.1).
+
+                  Optional; the server's configured GitLab base URL is the default.
+                nullable: true
+                properties:
+                  baseUrl:
+                    description: GitLab base URL, e.g. `https://gitlab.home.shdr.ch`.
+                    format: uri
+                    type: string
+                required:
+                - baseUrl
+                type: object
+              issuers:
+                description: Trusted OIDC issuers.
+                items:
+                  description: A trusted OIDC issuer (§6.1).
+                  properties:
+                    audiences:
+                      description: Accepted `aud` values.
+                      items:
+                        type: string
+                      type: array
+                    groups:
+                      description: Optional group claim.
+                      nullable: true
+                      properties:
+                        claim:
+                          description: Claim holding the group list.
+                          type: string
+                      required:
+                      - claim
+                      type: object
+                    issuer:
+                      description: The issuer URL, matched against the token's `iss`.
+                      format: uri
+                      type: string
+                    principal:
+                      description: How the principal id is derived (P1).
+                      properties:
+                        claim:
+                          description: Claim holding the principal id.
+                          type: string
+                        prefix:
+                          description: Prefix prepended to the claim value, e.g. `user:` or `ci:`.
+                          type: string
+                      required:
+                      - claim
+                      - prefix
+                      type: object
+                  required:
+                  - audiences
+                  - issuer
+                  - principal
+                  type: object
+                type: array
+              namespaces:
+                description: Config and run namespaces.
+                properties:
+                  config:
+                    description: Namespace holding the org's CRDs and schema ConfigMaps.
+                    type: string
+                  runs:
+                    description: Namespace run pods are created in.
+                    type: string
+                required:
+                - config
+                - runs
+                type: object
+              quotas:
+                default: {}
+                description: Org-wide quotas.
+                properties:
+                  concurrentRuns:
+                    description: Concurrent runs allowed; defaults to 10 (§17).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  concurrentSandboxes:
+                    description: Concurrent sandboxes allowed; defaults to 10 (§17).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                type: object
+              secrets:
+                description: Secret storage.
+                properties:
+                  openbaoPath:
+                    description: OpenBao KV path prefix for the org.
+                    type: string
+                required:
+                - openbaoPath
+                type: object
+              storage:
+                description: Object storage.
+                properties:
+                  bucket:
+                    description: Bucket name.
+                    type: string
+                required:
+                - bucket
+                type: object
+              webhooks:
+                default: []
+                description: Declared webhooks.
+                items:
+                  description: A declared webhook (§12.4).
+                  properties:
+                    name:
+                      description: Webhook name, also the `ext.<name>` subject segment.
+                      type: string
+                    verify:
+                      description: Verification method.
+                      oneOf:
+                      - required:
+                        - gitlabToken
+                      - required:
+                        - hmacSha256
+                      properties:
+                        gitlabToken:
+                          description: A shared token compared against a header.
+                          properties:
+                            secret:
+                              description: OpenBao path of the secret.
+                              type: string
+                          required:
+                          - secret
+                          type: object
+                        hmacSha256:
+                          description: HMAC-SHA256 over the raw body.
+                          properties:
+                            secret:
+                              description: OpenBao path of the secret.
+                              type: string
+                          required:
+                          - secret
+                          type: object
+                      type: object
+                  required:
+                  - name
+                  - verify
+                  type: object
+                type: array
+            required:
+            - issuers
+            - namespaces
+            - secrets
+            - storage
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Org
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

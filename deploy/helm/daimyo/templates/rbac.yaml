@@ -1,0 +1,85 @@
+{{- /* RBAC for daimyo-server (spec §18.2). */ -}}
+{{- if and .Values.serviceAccount.create .Values.rbac.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "daimyo.serviceAccountName" . }}
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+---
+# Cluster-wide: read/watch the Daimyo CRDs in `org-*` namespaces, patch
+# their status. No access to anything else at cluster scope.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "daimyo.fullname" . }}-server
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["daimyo.shdr.ch"]
+    resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["daimyo.shdr.ch"]
+    resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status"]
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "daimyo.fullname" . }}-server
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "daimyo.fullname" . }}-server
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "daimyo.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+{{- /* Per-org Roles in `<org>-runs`: pods, exec, logs, grants Secrets and config ConfigMaps only. */ -}}
+{{- range $org := .Values.orgs }}
+{{- $runs := $org.runsNamespace | default (printf "%s-runs" $org.name) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "daimyo.fullname" $ }}-runs
+  namespace: {{ $runs }}
+  labels:
+    {{- include "daimyo.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "daimyo.fullname" $ }}-server
+  namespace: {{ $runs }}
+  labels:
+    {{- include "daimyo.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "daimyo.fullname" $ }}-runs
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "daimyo.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+---
+{{- end }}

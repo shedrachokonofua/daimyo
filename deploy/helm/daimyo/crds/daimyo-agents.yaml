@@ -1,0 +1,315 @@
+# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
+# (Org, Project, Agent, ConfigBundle, SandboxClass) via `CustomResourceExt::crd`
+# — the same call the `daimyo-server crds` subcommand (bins/daimyo-server/src/wiring.rs:
+# `crds_yaml`) makes. The server binary does not compile at chart-authoring time
+# (daimyo-store's .sqlx cache is being reworked alongside), so the YAML was emitted
+# by a helper crate calling the identical derive; re-running `cargo run -p
+# daimyo-server -- crds` once it builds must reproduce these files. Do not edit by
+# hand. Installed by Helm 3 (crds/ directory, not templated).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agents.daimyo.shdr.ch
+spec:
+  group: daimyo.shdr.ch
+  names:
+    kind: Agent
+    plural: agents
+    shortNames:
+    - dagent
+    singular: agent
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for AgentSpec via `CustomResource`
+        properties:
+          spec:
+            description: '`Agent` spec (§6.1).'
+            properties:
+              calls:
+                default: []
+                description: Operations of other agents this agent may call.
+                items:
+                  type: string
+                type: array
+              config:
+                description: Config bundle to run.
+                properties:
+                  bundle:
+                    description: Bundle name.
+                    type: string
+                  version:
+                    description: Bundle version.
+                    format: uint32
+                    minimum: 0.0
+                    type: integer
+                required:
+                - bundle
+                - version
+                type: object
+              contract:
+                description: Contract version, e.g. `v1`.
+                type: string
+              description:
+                description: What the agent does.
+                nullable: true
+                type: string
+              endpoints:
+                additionalProperties:
+                  description: One named endpoint (§6.1, §15.3).
+                  properties:
+                    revision:
+                      description: Revision to route to.
+                      type: string
+                    weight:
+                      description: Share of new runs routed here (0–100), for canaries (§15.3).
+                      format: uint8
+                      maximum: 255.0
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                  required:
+                  - revision
+                  type: object
+                default: {}
+                description: Named endpoints.
+                type: object
+              grants:
+                default: []
+                description: Grants the agent may request.
+                items:
+                  description: A grant an agent declares; exactly one of the variants is set (§6.1).
+                  properties:
+                    git:
+                      description: The org's GitLab bot token.
+                      nullable: true
+                      properties:
+                        access:
+                          description: Access level.
+                          enum:
+                          - read
+                          - write
+                          type: string
+                        repo:
+                          description: '`<group>/<project>` repository path.'
+                          type: string
+                      required:
+                      - access
+                      - repo
+                      type: object
+                    http:
+                      description: A secret from OpenBao.
+                      nullable: true
+                      properties:
+                        baseUrl:
+                          description: Upstream base URL.
+                          format: uri
+                          type: string
+                        header:
+                          description: Header the credential is sent in.
+                          properties:
+                            name:
+                              description: Header name.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        pathPrefixes:
+                          description: Allowed path prefixes, percent-encoded.
+                          items:
+                            type: string
+                          type: array
+                        secret:
+                          description: Secret holding the credential.
+                          properties:
+                            key:
+                              description: Key inside the secret.
+                              type: string
+                            path:
+                              description: OpenBao path.
+                              type: string
+                          required:
+                          - key
+                          - path
+                          type: object
+                      required:
+                      - baseUrl
+                      - header
+                      - pathPrefixes
+                      - secret
+                      type: object
+                    model:
+                      description: A LiteLLM virtual key.
+                      nullable: true
+                      properties:
+                        budgetUsd:
+                          description: Maximum spend in US dollars.
+                          format: double
+                          nullable: true
+                          type: number
+                        models:
+                          description: Models the key may call.
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - models
+                      type: object
+                    name:
+                      description: Grant name; also the `DAIMYO_HTTP_<NAME>_URL` variable name.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              image:
+                description: Container image, by digest once ready (§6.2).
+                type: string
+              operations:
+                description: Operations the agent serves.
+                items:
+                  description: One operation an agent serves (§6.1).
+                  properties:
+                    deadline:
+                      description: Operation deadline.
+                      nullable: true
+                      pattern: ^[0-9]+(s|m|h|d)$
+                      type: string
+                    inputSchema:
+                      anyOf:
+                      - required:
+                        - $ref
+                      - {}
+                      description: Input JSON Schema.
+                      properties:
+                        $ref:
+                          description: The reference string.
+                          type: string
+                      type: object
+                    name:
+                      description: Operation name.
+                      pattern: ^[a-z][a-z0-9-]{0,62}$
+                      type: string
+                    outputSchema:
+                      anyOf:
+                      - required:
+                        - $ref
+                      - {}
+                      description: Output JSON Schema.
+                      properties:
+                        $ref:
+                          description: The reference string.
+                          type: string
+                      type: object
+                  required:
+                  - inputSchema
+                  - name
+                  - outputSchema
+                  type: object
+                type: array
+              project:
+                description: Project the agent belongs to.
+                pattern: ^[a-z][a-z0-9-]{1,30}$
+                type: string
+              resources:
+                description: Container resources.
+                properties:
+                  cpu:
+                    description: CPU request/limit, e.g. `1`.
+                    type: string
+                  memory:
+                    description: Memory request/limit, e.g. `2Gi`.
+                    type: string
+                  workspace:
+                    description: '`/workspace` emptyDir size, e.g. `4Gi`.'
+                    type: string
+                required:
+                - cpu
+                - memory
+                - workspace
+                type: object
+              sandboxes:
+                default: []
+                description: Sandbox classes the agent may request.
+                items:
+                  type: string
+                type: array
+              triggers:
+                default: []
+                description: Event triggers.
+                items:
+                  description: A trigger starting runs from NATS events (§6.1).
+                  properties:
+                    filter:
+                      description: CEL filter deciding whether to start a run.
+                      nullable: true
+                      type: string
+                    input:
+                      description: CEL expression building the run input.
+                      nullable: true
+                      type: string
+                    operation:
+                      description: Operation to run.
+                      pattern: ^[a-z][a-z0-9-]{0,62}$
+                      type: string
+                    subject:
+                      description: NATS subject to listen on.
+                      type: string
+                  required:
+                  - operation
+                  - subject
+                  type: object
+                type: array
+            required:
+            - config
+            - contract
+            - image
+            - operations
+            - project
+            - resources
+            type: object
+          status:
+            description: The status subresource every Daimyo resource carries.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: The resource's conditions, most recent last.
+                items:
+                  description: A status condition shared by every Daimyo resource (§6.2).
+                  properties:
+                    lastTransitionTime:
+                      description: When the condition last changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Human-readable message.
+                      type: string
+                    reason:
+                      description: Machine-readable reason, e.g. `ImageNotDigest`.
+                      type: string
+                    status:
+                      description: '`True`, `False` or `Unknown`.'
+                      type: string
+                    type:
+                      description: Condition type, e.g. `Ready` or `Compiled`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: Agent
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
