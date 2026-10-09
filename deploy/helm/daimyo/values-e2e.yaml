@@ -87,6 +87,13 @@ config:
     runtimeClass: kata
     imagePullSecrets:
       - daimyo-e2e-registry
+  # The archive path writes here: the in-namespace rustfs (deploy/e2e/e2e-s3.yaml,
+  # bucket daimyo-e2e, dev-stack well-knowns). Never real credentials.
+  storage:
+    endpoint: http://e2e-s3:9000
+    accessKeyId: minioadmin
+    secretAccessKey: minioadmin
+    region: us-east-1
 
 orgs:
   # Overridden per run with the single e2e org.

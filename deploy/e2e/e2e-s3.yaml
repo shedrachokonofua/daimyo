@@ -1,0 +1,131 @@
+# In-namespace S3 (rustfs, like the dev stack) for the e2e gate.
+#
+# The server's `storage` config points at this Service and the archive path
+# (run.json on completion) is exercised instead of 403-warning against the
+# real `s3.home.shdr.ch`. One replica, emptyDir data (disposable), bucket
+# `daimyo-e2e` created by the `s3-init` init container via the S3 API.
+# Credentials are the dev-stack well-knowns (minioadmin), passed to the
+# server through `config.storage.*` --set overrides, never committed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-s3
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-s3
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: daimyo-e2e
+      app.kubernetes.io/component: e2e-s3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: daimyo-e2e
+        app.kubernetes.io/component: e2e-s3
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: s3-init
+          image: amazon/aws-cli:2.22.35
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              for _ in $(seq 1 60); do
+                aws --endpoint-url=http://127.0.0.1:9000 --no-verify-ssl \
+                  s3 mb s3://daimyo-e2e 2>/dev/null && break || sleep 2
+              done
+              aws --endpoint-url=http://127.0.0.1:9000 --no-verify-ssl \
+                s3 ls s3://daimyo-e2e
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              value: minioadmin
+            - name: AWS_SECRET_ACCESS_KEY
+              value: minioadmin
+            - name: AWS_DEFAULT_REGION
+              value: us-east-1
+            - name: AWS_EC2_METADATA_DISABLED
+              value: "true"
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: [ALL]
+      containers:
+        - name: s3
+          image: rustfs/rustfs:latest
+          imagePullPolicy: IfNotPresent
+          args: ["/data"]
+          ports:
+            - name: s3
+              containerPort: 9000
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              value: minioadmin
+            - name: RUSTFS_SECRET_KEY
+              value: minioadmin
+            - name: RUSTFS_VOLUMES
+              value: /data
+            - name: RUSTFS_ADDRESS
+              value: :9000
+            - name: RUSTFS_CONSOLE_ENABLE
+              value: "false"
+          readinessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: 1, memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-s3
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-s3
+spec:
+  selector:
+    app.kubernetes.io/part-of: daimyo-e2e
+    app.kubernetes.io/component: e2e-s3
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3

@@ -201,15 +201,17 @@ with open(manifest, "w") as fh:
 EOF
 }
 
-log "deploying fake LiteLLM + test issuer"
+log "deploying fake LiteLLM + test issuer + e2e S3"
 cp "$ROOT/deploy/e2e/fake-litellm.yaml" "$WORK/fake-litellm.yaml"
 mirror_configmap "$WORK/fake-litellm.yaml" fake-litellm-app "$ROOT/deploy/e2e/fake-litellm"
 cp "$ROOT/deploy/e2e/test-issuer.yaml" "$WORK/test-issuer.yaml"
 mirror_configmap "$WORK/test-issuer.yaml" test-issuer-app "$ROOT/deploy/e2e/test-issuer"
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/fake-litellm.yaml" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/test-issuer.yaml" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$ROOT/deploy/e2e/e2e-s3.yaml" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/fake-litellm --timeout=240s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/test-issuer --timeout=240s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/e2e-s3 --timeout=240s >/dev/null
 
 log "creating litellm + postgres secrets"
 "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
