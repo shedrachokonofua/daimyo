@@ -1,0 +1,53 @@
+# The M4 e2e fixtures for the §11.2 `staging-attack` workflow.
+#
+# Applied to the org's configuration namespace:
+#   kubectl --context <host> apply -n org-seven30 -f deploy/examples/staging-attack.yaml
+#
+# The ConfigMap carries the triage form the workflow's humanTask steps load
+# via `configmap://siege-schemas/triage.form.json`. The Workflow is the
+# §11.2 example verbatim: a CI webhook starts it, the fake Siege agent
+# (`examples/fake-siege`) attacks staging, each finding goes through human
+# triage, and accepted findings are filed as issues.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: siege-schemas
+  namespace: org-seven30
+data:
+  triage.form.json: '{"type": "object", "required": ["notes"], "properties": {"notes": {"type": "string", "maxLength": 2000}}}'
+---
+
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Workflow
+metadata: { name: staging-attack, namespace: org-seven30 }
+spec:
+  project: siege
+  input:
+    schema: { type: object, required: [product, stagingUrl, sha], properties: { product: {type: string}, stagingUrl: {type: string}, sha: {type: string} } }
+  triggers:
+    - subject: daimyo.seven30.ext.ci
+      filter: 'event.data.status == "smoke_passed"'
+      input: '{"product": event.data.product, "stagingUrl": event.data.url, "sha": event.data.sha}'
+  timeout: 6h
+  steps:
+    - id: attack
+      agent: { agent: siege, operation: attack, input: '{"stagingUrl": input.stagingUrl, "repo": "seven30/" + input.product, "sha": input.sha}' }
+      timeout: 2h
+    - id: triage
+      map:
+        items: 'steps.attack.output.findings'
+        maxConcurrency: 5
+        steps:
+          - id: review
+            humanTask:
+              title: '"Siege finding: " + item.title'
+              assignees: ["group:seven30-developer"]
+              form: { $ref: "configmap://siege-schemas/triage.form.json" }
+              decisions: [accept, reject]
+            timeout: 72h
+          - id: file
+            condition: 'steps.review.output.decision == "accept"'
+            then:
+              - id: issue
+                agent: { agent: siege, operation: file-issue, input: '{"finding": item, "notes": steps.review.output.values.notes}' }

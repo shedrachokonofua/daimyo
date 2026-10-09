@@ -244,6 +244,13 @@ build:echo-agent:
     DOCKERFILE: examples/echo-agent/Dockerfile
     CONTEXT: .
 
+build:fake-siege:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/fake-siege
+    DOCKERFILE: examples/fake-siege/Dockerfile
+    CONTEXT: .
+
 build:echo-agent-ts:
   extends: .buildah-image
   variables:
