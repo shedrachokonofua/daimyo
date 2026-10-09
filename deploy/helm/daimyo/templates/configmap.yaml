@@ -8,12 +8,6 @@ metadata:
   name: {{ include "daimyo.fullname" . }}-config
   labels:
     {{- include "daimyo.labels" . | nindent 4 }}
-  annotations:
-    # The migrate Job (pre-install hook) mounts this ConfigMap; hooks run
-    # before regular resources, so it must exist at hook time too.
-    helm.sh/hook: pre-install,pre-upgrade
-    helm.sh/hook-weight: "-10"
-    helm.sh/hook-delete-policy: before-hook-creation
 data:
   daimyo.toml: |
     publicBaseUrl = {{ .Values.config.publicBaseUrl | quote }}
