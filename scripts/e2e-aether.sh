@@ -430,9 +430,10 @@ ctl_job_yaml e2e-ctl-run1 "e2e-in-${ID}"
     if [ -n "$name" ]; then
       echo "$pod" > "$WORK/runpod.json"
       echo "$name" > "$WORK/runpod.name"
-      sec=$(echo "$name" | sed 's/^run-/run-/')  # pod and secret share the run id
-      "${KUBECTL[@]}" -n "$RUNS_NS" get secret "${name}-grants" -o json \
-        > "$WORK/grants.json" 2>/dev/null || true
+      if "${KUBECTL[@]}" -n "$RUNS_NS" get secret "${name}-grants" -o json \
+        > "$WORK/grants.json" 2>"$WORK/grants.err"; then
+        echo "snapshotted ${name}-grants" > "$WORK/grants.ok"
+      fi
       # Keep refreshing while live; stop once both objects are gone.
       sleep 2
       "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$name" >/dev/null 2>&1 || break
