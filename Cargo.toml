@@ -9,6 +9,13 @@ rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# Keep target/ small: line tables for workspace crates, no debug info for deps.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.dependencies]
 # --- internal crates -------------------------------------------------------
 daimyo-types = { path = "crates/daimyo-types", version = "0.1.0" }
