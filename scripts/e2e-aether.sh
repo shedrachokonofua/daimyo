@@ -539,6 +539,22 @@ log "=== RUN 2 (slow, kill server mid-run): daimyoctl output follows ==="
   --from-file=in.json="$SLOW_JSON" >/dev/null
 ctl_job_yaml e2e-ctl-run2 "e2e-slow-${ID}"
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-run2.yaml" >/dev/null
+# Evidence capture for the adoption run: sample the run-namespace pod list
+# every 5s (duplicate-launch detection) and keep the server log around the
+# kill (transition ordering), so a failed adoption is diagnosable afterwards.
+: > "$WORK/run2-pods.log"
+(
+  while :; do
+    printf '%s ' "$(date -u +%H:%M:%S)" >> "$WORK/run2-pods.log"
+    "${KUBECTL[@]}" -n "$RUNS_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name}={.status.phase}{" "}{end}' >> "$WORK/run2-pods.log" 2>/dev/null
+    printf '\n' >> "$WORK/run2-pods.log"
+    sleep 5
+  done
+) &
+POD_WATCHER=$!
+: > "$WORK/server-run2.log"
+( "${KUBECTL[@]}" -n "$SYS_NS" logs -f "deploy/${FULLNAME}-server" >> "$WORK/server-run2.log" 2>&1 ) &
+SERVER_TAIL=$!
 sleep 10
 log "deleting server pod mid-run"
 "${KUBECTL[@]}" -n "$SYS_NS" delete pod -l "app.kubernetes.io/name=daimyo,app.kubernetes.io/component=server" >/dev/null
@@ -546,6 +562,13 @@ log "deleting server pod mid-run"
 log "server back; waiting for run 2 to complete"
 "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run2 --timeout=600s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run2 | tee "$WORK/run2.log"
+kill "$POD_WATCHER" "$SERVER_TAIL" >/dev/null 2>&1
+wait "$POD_WATCHER" "$SERVER_TAIL" >/dev/null 2>&1
+log "=== RUN 2 EVIDENCE: run-ns pods over time ==="
+awk '{print}' "$WORK/run2-pods.log" | sort -u -k2 | tee "$WORK/run2-pods-uniq.log" >&2
+RUN2_ID="$(awk '/^run /{print $2; exit}' "$WORK/run2.log" 2>/dev/null)"
+log "=== RUN 2 EVIDENCE: server log lines for the run ==="
+grep -E "${RUN2_ID:-}" "$WORK/server-run2.log" | tail -n 40 | tee "$WORK/run2-server.log" >&2 || true
 grep -q "succeeded" "$WORK/run2.log" || fail "run 2 (adoption) did not end succeeded"
 log "run 2 ended succeeded after server kill (adoption)"
 
