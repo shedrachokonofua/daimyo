@@ -528,8 +528,9 @@ async fn send_turn(
     }
     let path = format!("/v1/runs/{}/events", turn.run.id);
     client
-        .events(&path, |_sequence, event_type, data| {
+        .follow(&path, None, |_sequence, event_type, data| {
             print_event(event_type, data, format);
+            client::run_frame_is_terminal(event_type, data)
         })
         .await
 }
