@@ -254,7 +254,7 @@ spec:
 
 A run (or session turn) may carry `outcome: {rubric: <markdown> | {configMap, key}, grader?: <agent ref, default the built-in harness grader>, maxIterations: 1–10 (default 3)}`. After the agent's result, Daimyo runs the grader as a separate run with a fresh context on `{rubric, result, artifacts}`; the grader returns `{passed, criteria: [{name, passed, note}]}`. If it fails and iterations remain, the feedback is sent to the agent as the next turn (same pod for session/harness agents; a new run with the feedback in `input.feedback` otherwise). The run's final view includes every grade; the outcome's verdict decides `succeeded` vs `failed` with reason `outcome`. Grader spend counts against the same budget.
 
-### 6.3 Runtime state: PostgreSQL
+### 6.5 Runtime state: PostgreSQL
 
 All tables carry `org_id`; row-level security restricts every query to the org of the authenticated principal (§7.5).
 
