@@ -4,6 +4,7 @@
 //! It lives on the same router in tests; the server binds it to the separate
 //! cluster-internal metrics port (Q7) by serving a metrics-only router there.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -12,9 +13,9 @@ use axum::response::{IntoResponse, Response};
 
 /// `GET /metrics` — every §15.4 instrument in exposition format.
 pub async fn metrics(State(state): State<Arc<crate::state::ApiState>>) -> Response {
-    // Refresh the active-task gauge from a fresh count before rendering, so
-    // the gauge reflects the store without a separate scan loop.
-    refresh_active_tasks(&state).await;
+    // Refresh the store-derived gauges from fresh counts before rendering, so
+    // they reflect the store without a separate scan loop.
+    refresh_store_gauges(&state).await;
     let body = state.engine.metrics.render();
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
@@ -28,8 +29,8 @@ pub fn metrics_router(state: crate::state::ApiState) -> axum::Router {
         .with_state(Arc::new(state))
 }
 
-/// Recomputes `active_tasks` per org from the store.
-async fn refresh_active_tasks(state: &crate::state::ApiState) {
+/// Recomputes `active_tasks` and `outbox_failing_rows` per org from the store.
+async fn refresh_store_gauges(state: &crate::state::ApiState) {
     let mut tx = match state.store().engine_tx().await {
         Ok(tx) => tx,
         Err(_) => return,
@@ -38,6 +39,10 @@ async fn refresh_active_tasks(state: &crate::state::ApiState) {
         Ok(orgs) => orgs.into_iter().map(|row| row.org_id).collect::<Vec<_>>(),
         Err(_) => return,
     };
+    let mut failing: HashMap<String, i64> = daimyo_store::outbox::count_failing_by_org(&mut tx)
+        .await
+        .map(|counts| counts.into_iter().collect())
+        .unwrap_or_default();
     for org_id in orgs {
         let Ok(org) = org_id.parse::<daimyo_types::ids::OrgName>() else {
             continue;
@@ -46,6 +51,15 @@ async fn refresh_active_tasks(state: &crate::state::ApiState) {
             .await
             .unwrap_or(0);
         state.engine.metrics.set_active_tasks(org.as_str(), count);
+        let failing_rows = failing.remove(org.as_str()).unwrap_or(0);
+        state
+            .engine
+            .metrics
+            .set_outbox_failing_rows(org.as_str(), failing_rows);
+    }
+    // Rows of orgs no longer listed still count, so they cannot fail unseen.
+    for (org_id, count) in failing {
+        state.engine.metrics.set_outbox_failing_rows(&org_id, count);
     }
     let _ = tx.commit().await;
 }

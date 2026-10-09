@@ -10,7 +10,7 @@ use daimyo_types::ids::OrgName;
 
 use crate::error::{Error, Result};
 
-/// How long `TASKS` and `WORKFLOWS` keep messages (§12.2).
+/// How long `TASKS`, `WORKFLOWS` and `AUDIT` keep messages (§12.2).
 pub const LIMITS_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How long `TRIGGERS` keeps an unacknowledged message (§12.2).
 pub const TRIGGERS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -80,27 +80,42 @@ async fn connect_context(conn: &NatsConn) -> Result<Context> {
     Ok(async_nats::jetstream::new(client))
 }
 
-/// Creates the org's `TASKS`, `WORKFLOWS` and `TRIGGERS` streams if missing (§12.2).
+/// Creates or reconciles the org's `TASKS`, `WORKFLOWS`, `TRIGGERS` and
+/// `AUDIT` streams (§12.2), so every subject Daimyo publishes lands in one.
 ///
-/// `TASKS` retains `daimyo.<org>.tasks.>` for 30 days. `WORKFLOWS` retains
-/// `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>` for 30 days.
-/// `TRIGGERS` is a work queue over `daimyo.<org>.ext.>` with a 7 day max age.
-/// Every stream deduplicates message ids for at least two minutes. An existing
-/// stream is left as it is, so a second call is a no-op.
+/// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>` and
+/// `daimyo.<org>.sandboxes.>` (execution events) for 30 days. `WORKFLOWS`
+/// retains `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>` for 30
+/// days. `TRIGGERS` is a work queue over `daimyo.<org>.ext.>` with a 7 day max
+/// age. `AUDIT` retains `daimyo.<org>.audit` for 30 days; the PostgreSQL hash
+/// chain stays the audit source of truth (§15.2). Every stream deduplicates
+/// message ids for at least two minutes.
+///
+/// A missing stream is created. An existing stream whose subjects, retention,
+/// max age or duplicate window differ from the above is updated in place, so
+/// new subjects reach running deployments; its other settings are kept. A
+/// second call is a no-op.
 pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
-    ensure_one(
-        js,
+    for config in stream_configs(org) {
+        ensure_one(js, config).await?;
+    }
+    Ok(())
+}
+
+/// The §12.2 stream configs for `org`.
+fn stream_configs(org: &OrgName) -> [Config; 4] {
+    [
         Config {
             name: stream_name(org, "TASKS"),
-            subjects: vec![format!("daimyo.{org}.tasks.>")],
+            subjects: vec![
+                format!("daimyo.{org}.tasks.>"),
+                format!("daimyo.{org}.sessions.>"),
+                format!("daimyo.{org}.sandboxes.>"),
+            ],
             max_age: LIMITS_MAX_AGE,
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
         },
-    )
-    .await?;
-    ensure_one(
-        js,
         Config {
             name: stream_name(org, "WORKFLOWS"),
             subjects: vec![
@@ -111,10 +126,6 @@ pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
         },
-    )
-    .await?;
-    ensure_one(
-        js,
         Config {
             name: stream_name(org, "TRIGGERS"),
             subjects: vec![format!("daimyo.{org}.ext.>")],
@@ -123,27 +134,54 @@ pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
         },
-    )
-    .await?;
-    Ok(())
+        Config {
+            name: stream_name(org, "AUDIT"),
+            subjects: vec![format!("daimyo.{org}.audit")],
+            max_age: LIMITS_MAX_AGE,
+            duplicate_window: DUPLICATE_WINDOW,
+            ..Default::default()
+        },
+    ]
 }
 
-/// `TASKS-<org>`, `WORKFLOWS-<org>` or `TRIGGERS-<org>`.
+/// `TASKS-<org>`, `WORKFLOWS-<org>`, `TRIGGERS-<org>` or `AUDIT-<org>`.
 pub(crate) fn stream_name(org: &OrgName, kind: &str) -> String {
     format!("{kind}-{org}")
 }
 
-async fn ensure_one(js: &Context, config: Config) -> Result<()> {
-    match js.get_stream(&config.name).await {
-        Ok(_) => Ok(()),
+async fn ensure_one(js: &Context, wanted: Config) -> Result<()> {
+    match js.get_stream(&wanted.name).await {
+        Ok(stream) => {
+            let current = &stream.cached_info().config;
+            if owned_settings_match(current, &wanted) {
+                return Ok(());
+            }
+            let mut updated = current.clone();
+            updated.subjects = wanted.subjects;
+            updated.retention = wanted.retention;
+            updated.max_age = wanted.max_age;
+            updated.duplicate_window = wanted.duplicate_window;
+            js.update_stream(updated)
+                .await
+                .map_err(|err| Error::Nats(Box::new(err)))?;
+            Ok(())
+        }
         Err(err) if stream_missing(&err) => {
-            js.create_stream(config)
+            js.create_stream(wanted)
                 .await
                 .map_err(|err| Error::Nats(Box::new(err)))?;
             Ok(())
         }
         Err(err) => Err(Error::Nats(Box::new(err))),
     }
+}
+
+/// Whether `current` already has every setting this module owns.
+fn owned_settings_match(current: &Config, wanted: &Config) -> bool {
+    current.subjects == wanted.subjects
+        && current.retention == wanted.retention
+        && current.max_age == wanted.max_age
+        && current.duplicate_window == wanted.duplicate_window
 }
 
 fn stream_missing(err: &async_nats::jetstream::context::GetStreamError) -> bool {

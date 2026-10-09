@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGaugeVec, Registry, TextEncoder};
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 12] = [
+const INSTRUMENTS: [(&str, &str, &str); 13] = [
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -56,6 +56,11 @@ const INSTRUMENTS: [(&str, &str, &str); 12] = [
         "counter",
     ),
     ("daimyo_approvals_open", "Open approvals.", "gauge"),
+    (
+        "daimyo_outbox_failing_rows",
+        "Unpublished outbox rows whose last publish attempt failed.",
+        "gauge",
+    ),
 ];
 /// One terminal task's metric labels and values (§15.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,6 +95,7 @@ pub struct Metrics {
     active_sessions: IntGaugeVec,
     trigger_consumer_pending: IntGaugeVec,
     approvals_open: IntGaugeVec,
+    outbox_failing_rows: IntGaugeVec,
     task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
     last_values: Arc<Mutex<HashMap<String, f64>>>,
@@ -164,6 +170,14 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let outbox_failing_rows = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "daimyo_outbox_failing_rows",
+                "Unpublished outbox rows whose last publish attempt failed.",
+            ),
+            &["org"],
+        )
+        .expect("metric names are valid");
         let task_duration_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "daimyo_task_duration_seconds",
@@ -197,6 +211,7 @@ impl Metrics {
             active_sessions.clone(),
             trigger_consumer_pending.clone(),
             approvals_open.clone(),
+            outbox_failing_rows.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -219,6 +234,7 @@ impl Metrics {
             active_sessions,
             trigger_consumer_pending,
             approvals_open,
+            outbox_failing_rows,
             task_duration_seconds,
             outbox_lag_seconds,
             last_values: Arc::new(Mutex::new(HashMap::new())),
@@ -304,6 +320,13 @@ impl Metrics {
         self.approvals_open.with_label_values(&[org]).set(count);
     }
 
+    /// Sets the failing-outbox-row gauge for `org`.
+    pub fn set_outbox_failing_rows(&self, org: &str, count: i64) {
+        self.outbox_failing_rows
+            .with_label_values(&[org])
+            .set(count);
+    }
+
     /// Observes the outbox lag for `org` in seconds.
     pub fn observe_outbox_lag(&self, org: &str, lag_secs: f64) {
         self.outbox_lag_seconds
@@ -381,6 +404,7 @@ mod tests {
         metrics.set_active_sandboxes("o", 1);
         metrics.set_trigger_pending("o", 2);
         metrics.set_approvals_open("o", 4);
+        metrics.set_outbox_failing_rows("o", 1);
         metrics.observe_outbox_lag("o", 0.5);
         let body = metrics.render();
         for name in [
@@ -395,6 +419,7 @@ mod tests {
             "daimyo_trigger_consumer_pending",
             "daimyo_workflow_steps_total",
             "daimyo_approvals_open",
+            "daimyo_outbox_failing_rows",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
         }

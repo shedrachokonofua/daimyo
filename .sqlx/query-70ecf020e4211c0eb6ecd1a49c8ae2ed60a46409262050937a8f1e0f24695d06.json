@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE outbox SET next_attempt_at = now() WHERE next_attempt_at IS NOT NULL AND published_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "70ecf020e4211c0eb6ecd1a49c8ae2ed60a46409262050937a8f1e0f24695d06"
+}

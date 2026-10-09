@@ -1,5 +1,7 @@
 //! Queries over the `outbox` table (§8.1).
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
@@ -19,15 +21,27 @@ pub struct OutboxRow {
     pub event: Value,
     /// When the row was committed.
     pub created_at: DateTime<Utc>,
+    /// Failed publish attempts so far.
+    pub attempts: i32,
+    /// The error of the last failed attempt.
+    pub last_error: Option<String>,
+    /// When a failed row is next due; `None` until the first failure.
+    pub next_attempt_at: Option<DateTime<Utc>>,
 }
 
-/// Fetches the oldest unpublished rows, newest-last, for the publisher.
+/// Fetches the oldest due unpublished rows, newest-last, for the publisher.
+///
+/// A row is due until its first failed attempt, then again once its backoff
+/// (`next_attempt_at`) has passed, so a failing row never hides the rows
+/// behind it.
 pub async fn fetch_unpublished(conn: &mut PgConnection, limit: i64) -> Result<Vec<OutboxRow>> {
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as!(
+        OutboxRow,
         r#"
-        SELECT id, org_id, subject, event, created_at
+        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at
         FROM outbox
         WHERE published_at IS NULL
+          AND (next_attempt_at IS NULL OR next_attempt_at <= now())
         ORDER BY id ASC
         LIMIT $1
         "#,
@@ -35,16 +49,23 @@ pub async fn fetch_unpublished(conn: &mut PgConnection, limit: i64) -> Result<Ve
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| OutboxRow {
-            id: row.id,
-            org_id: row.org_id,
-            subject: row.subject,
-            event: row.event,
-            created_at: row.created_at,
-        })
-        .collect())
+    Ok(rows)
+}
+
+/// Fetches one row by id, published or not.
+pub async fn get(conn: &mut PgConnection, id: i64) -> Result<Option<OutboxRow>> {
+    let row = sqlx::query_as!(
+        OutboxRow,
+        r#"
+        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at
+        FROM outbox
+        WHERE id = $1
+        "#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row)
 }
 
 /// Marks rows published once JetStream acknowledged them (§12.2).
@@ -63,6 +84,49 @@ pub async fn mark_published(conn: &mut PgConnection, ids: &[i64]) -> Result<()> 
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Records a failed publish attempt: counts it, keeps `error`, and makes the
+/// row due again `retry_after` from now. The row stays unpublished.
+pub async fn record_failure(
+    conn: &mut PgConnection,
+    id: i64,
+    error: &str,
+    retry_after: Duration,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE outbox
+        SET attempts = attempts + 1,
+            last_error = $2,
+            next_attempt_at = now() + make_interval(secs => $3)
+        WHERE id = $1
+        "#,
+        id,
+        error,
+        retry_after.as_secs_f64()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Counts unpublished rows whose last publish attempt failed, per org.
+pub async fn count_failing_by_org(conn: &mut PgConnection) -> Result<Vec<(String, i64)>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT org_id, count(*) AS "count!"
+        FROM outbox
+        WHERE published_at IS NULL AND attempts > 0
+        GROUP BY org_id
+        "#
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.org_id, row.count))
+        .collect())
 }
 
 /// Inserts one unpublished outbox row, as a committed event awaiting publication.
@@ -93,5 +157,16 @@ pub async fn unmark_all(conn: &mut PgConnection) -> Result<()> {
     sqlx::query!("UPDATE outbox SET published_at = NULL")
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// Makes every backing-off row due now, so a test can replay a retry without
+/// waiting out the backoff.
+pub async fn make_due_all(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query!(
+        "UPDATE outbox SET next_attempt_at = now() WHERE next_attempt_at IS NOT NULL AND published_at IS NULL"
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }

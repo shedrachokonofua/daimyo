@@ -77,8 +77,8 @@ pub fn audit_subject(org: &OrgName) -> String {
 
 /// The subject a sandbox's state events are published on (§12.1).
 ///
-/// Sandboxes have no stream of their own in §12.2; the subject still follows
-/// the `daimyo.<org>.…` shape so an org's account can carry it.
+/// The org's `TASKS` stream carries `daimyo.<org>.sandboxes.>` with the other
+/// execution events (§12.2).
 pub fn sandbox_subject(org: &OrgName, sandbox: &str) -> String {
     format!("daimyo.{org}.sandboxes.{sandbox}")
 }

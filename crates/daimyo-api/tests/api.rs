@@ -946,6 +946,7 @@ async fn metrics_expose_every_section_15_4_name() {
         "daimyo_trigger_consumer_pending",
         "daimyo_workflow_steps_total",
         "daimyo_approvals_open",
+        "daimyo_outbox_failing_rows",
     ] {
         assert!(body.contains(name), "metrics expose {name}");
     }

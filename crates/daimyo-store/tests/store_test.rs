@@ -347,3 +347,61 @@ async fn advisory_lock_is_exclusive_across_pools() {
 fn db_name(url: &str) -> String {
     url.rsplit('/').next().unwrap_or("daimyo").to_owned()
 }
+
+#[tokio::test]
+async fn failed_outbox_rows_back_off_without_hiding_later_rows() {
+    use daimyo_store::outbox;
+
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+    let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
+    let store = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let mut tx = store.engine_tx().await.expect("tx");
+    let event = json!({"id": "e"});
+    let first = outbox::insert(&mut tx, "seven30", "daimyo.seven30.runs.x.state", &event)
+        .await
+        .expect("insert");
+    let second = outbox::insert(&mut tx, "seven30", "daimyo.seven30.audit", &event)
+        .await
+        .expect("insert");
+    outbox::record_failure(
+        &mut tx,
+        first,
+        "no stream",
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .expect("record failure");
+
+    let due = outbox::fetch_unpublished(&mut tx, 10).await.expect("fetch");
+    let due: Vec<i64> = due.iter().map(|row| row.id).collect();
+    assert_eq!(due, vec![second], "the backing-off row is not due");
+    let failed = outbox::get(&mut tx, first)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(failed.last_error.as_deref(), Some("no stream"));
+    assert!(
+        failed.next_attempt_at.expect("next attempt") > Utc::now() + ChronoDuration::seconds(30),
+        "the retry waits out the backoff"
+    );
+    assert_eq!(
+        outbox::count_failing_by_org(&mut tx).await.expect("count"),
+        vec![("seven30".to_owned(), 1)]
+    );
+
+    outbox::make_due_all(&mut tx).await.expect("make due");
+    let due = outbox::fetch_unpublished(&mut tx, 10).await.expect("fetch");
+    let due: Vec<i64> = due.iter().map(|row| row.id).collect();
+    assert_eq!(due, vec![first, second], "a due row is retried in id order");
+    outbox::mark_published(&mut tx, &due).await.expect("mark");
+    assert!(
+        outbox::count_failing_by_org(&mut tx)
+            .await
+            .expect("count")
+            .is_empty(),
+        "published rows no longer count as failing"
+    );
+    tx.commit().await.expect("commit");
+}

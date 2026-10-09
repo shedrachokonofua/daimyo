@@ -1,7 +1,8 @@
 //! CloudEvents fan-out: transactional outbox publisher, JetStream streams and SSE tailing.
 //!
 //! [`NatsRouter`] maps each org to its JetStream account (P7). [`ensure_streams`]
-//! creates the `TASKS`, `WORKFLOWS` and `TRIGGERS` streams of §12.2.
+//! creates or reconciles the `TASKS`, `WORKFLOWS`, `TRIGGERS` and `AUDIT`
+//! streams of §12.2.
 //! [`OutboxPublisher`] is the singleton loop (D17) that moves committed outbox
 //! rows to JetStream with `Nats-Msg-Id` deduplication (§12.2). [`task_event_stream`]
 //! replays a task from PostgreSQL and then tails JetStream (P8, §12.5).

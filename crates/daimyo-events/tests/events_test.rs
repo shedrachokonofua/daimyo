@@ -23,9 +23,12 @@ use daimyo_store::task_events;
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::events::{
-    CloudEvent, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind, source, task_subject,
+    AUDIT_V1, CloudEvent, SANDBOX_V1, SESSION_V1, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind,
+    audit_subject, sandbox_subject, session_subject, source, task_subject,
 };
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
+};
 use daimyo_types::task::TaskState;
 
 fn base_url() -> String {
@@ -160,7 +163,14 @@ async fn ensure_streams_creates_the_spec_retention() {
 
     let tasks = js.get_stream(format!("TASKS-{org}")).await.expect("tasks");
     let tasks = tasks.cached_info();
-    assert_eq!(tasks.config.subjects, vec![format!("daimyo.{org}.tasks.>")]);
+    assert_eq!(
+        tasks.config.subjects,
+        vec![
+            format!("daimyo.{org}.tasks.>"),
+            format!("daimyo.{org}.sessions.>"),
+            format!("daimyo.{org}.sandboxes.>"),
+        ]
+    );
     assert_eq!(tasks.config.max_age, LIMITS_MAX_AGE);
     assert!(tasks.config.duplicate_window >= DUPLICATE_WINDOW);
     assert_eq!(
@@ -197,6 +207,199 @@ async fn ensure_streams_creates_the_spec_retention() {
     );
     assert_eq!(triggers.config.max_age, TRIGGERS_MAX_AGE);
     assert!(triggers.config.duplicate_window >= DUPLICATE_WINDOW);
+
+    let audit = js.get_stream(format!("AUDIT-{org}")).await.expect("audit");
+    let audit = audit.cached_info();
+    assert_eq!(audit.config.subjects, vec![format!("daimyo.{org}.audit")]);
+    assert_eq!(
+        audit.config.retention,
+        async_nats::jetstream::stream::RetentionPolicy::Limits
+    );
+    assert_eq!(audit.config.max_age, LIMITS_MAX_AGE);
+    assert!(audit.config.duplicate_window >= DUPLICATE_WINDOW);
+}
+
+#[tokio::test]
+async fn ensure_streams_updates_an_existing_streams_subjects() {
+    let org = unique_org();
+    let nats = router().await;
+    let js = nats.for_org(&org);
+    // TASKS as deployments before sessions and sandboxes had a stream created
+    // it, with one stored message and a setting Daimyo does not own.
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: format!("TASKS-{org}"),
+        subjects: vec![format!("daimyo.{org}.tasks.>")],
+        max_age: LIMITS_MAX_AGE,
+        duplicate_window: DUPLICATE_WINDOW,
+        description: Some("kept across reconcile".to_owned()),
+        ..Default::default()
+    })
+    .await
+    .expect("old TASKS stream");
+    js.publish(
+        format!("daimyo.{org}.tasks.marrow.marrow.t.state"),
+        "old".into(),
+    )
+    .await
+    .expect("publish")
+    .await
+    .expect("ack");
+
+    ensure_streams(js, &org).await.expect("ensure");
+
+    let mut stream = js.get_stream(format!("TASKS-{org}")).await.expect("tasks");
+    let info = stream.info().await.expect("info");
+    assert_eq!(
+        info.config.subjects,
+        vec![
+            format!("daimyo.{org}.tasks.>"),
+            format!("daimyo.{org}.sessions.>"),
+            format!("daimyo.{org}.sandboxes.>"),
+        ]
+    );
+    assert_eq!(
+        info.config.description.as_deref(),
+        Some("kept across reconcile"),
+        "settings Daimyo does not own survive the update"
+    );
+    assert_eq!(info.state.messages, 1, "the update keeps stored messages");
+}
+
+#[tokio::test]
+async fn unroutable_row_does_not_block_later_rows_and_retries_with_backoff() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let task = TaskId::generate();
+    // A pre-rename subject no stream captures, committed ahead of a routable row.
+    let ids = insert_rows(
+        &store,
+        &org,
+        &[
+            (
+                format!("daimyo.{org}.runs.marrow.marrow.{task}.state"),
+                state_event(&org, &task, "running"),
+            ),
+            (
+                subject(&org, &task, TaskSubjectKind::State),
+                state_event(&org, &task, "running"),
+            ),
+        ],
+    )
+    .await;
+    let stuck = ids[0];
+
+    let published = publish_batch(&store, &nats).await.expect("publish");
+    assert_eq!(
+        published, 1,
+        "the routable row publishes past the stuck one"
+    );
+    assert_eq!(stream_messages(&nats, &org, "TASKS").await, 1);
+    assert!(
+        unpublished(&store).await.is_empty(),
+        "the routable row is marked and the stuck row is backing off"
+    );
+    let first = outbox_row(&store, stuck).await;
+    assert_eq!(first.attempts, 1);
+    assert!(first.last_error.is_some(), "the failure is recorded");
+    let first_retry = first.next_attempt_at.expect("a retry is scheduled");
+    assert!(first_retry > Utc::now(), "the retry waits out a backoff");
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        let failing = outbox::count_failing_by_org(&mut tx).await.expect("count");
+        assert_eq!(failing, vec![(org.as_str().to_owned(), 1)]);
+    }
+
+    // Before the backoff passes, a pass leaves the row alone.
+    assert_eq!(publish_batch(&store, &nats).await.expect("publish"), 0);
+    assert_eq!(outbox_row(&store, stuck).await.attempts, 1);
+
+    // Once due it is retried, fails again, and backs off longer.
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        outbox::make_due_all(&mut tx).await.expect("make due");
+        tx.commit().await.expect("commit");
+    }
+    assert_eq!(publish_batch(&store, &nats).await.expect("retry"), 0);
+    let second = outbox_row(&store, stuck).await;
+    assert_eq!(second.attempts, 2);
+    let second_retry = second.next_attempt_at.expect("a retry is scheduled");
+    assert!(
+        second_retry > Utc::now() + ChronoDuration::milliseconds(1000),
+        "the second backoff (2s) is longer than the first (1s): {second_retry}"
+    );
+    assert_eq!(stream_messages(&nats, &org, "TASKS").await, 1);
+}
+
+#[tokio::test]
+async fn audit_session_and_sandbox_events_publish_into_their_streams() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let project = ProjectName::new("marrow").unwrap();
+    let agent = AgentName::new("marrow").unwrap();
+    let event =
+        |event_type: &str| CloudEvent::new(source(&org, &project), "x", event_type, 0, json!({}));
+    insert_rows(
+        &store,
+        &org,
+        &[
+            (audit_subject(&org), event(AUDIT_V1)),
+            (
+                session_subject(&org, &project, &agent, &SessionId::generate()),
+                event(SESSION_V1),
+            ),
+            (sandbox_subject(&org, "sbx-1"), event(SANDBOX_V1)),
+        ],
+    )
+    .await;
+
+    let published = publish_batch(&store, &nats).await.expect("publish");
+    assert_eq!(published, 3);
+    assert!(unpublished(&store).await.is_empty());
+    assert_eq!(
+        stream_messages(&nats, &org, "TASKS").await,
+        2,
+        "session and sandbox events land in TASKS"
+    );
+    assert_eq!(stream_messages(&nats, &org, "AUDIT").await, 1);
+}
+
+/// Commits one outbox row per `(subject, event)` and returns their ids.
+async fn insert_rows(store: &Store, org: &OrgName, rows: &[(String, CloudEvent)]) -> Vec<i64> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let mut ids = Vec::with_capacity(rows.len());
+    for (subject, event) in rows {
+        let id = outbox::insert(
+            &mut tx,
+            org.as_str(),
+            subject,
+            &serde_json::to_value(event).unwrap(),
+        )
+        .await
+        .expect("insert outbox");
+        ids.push(id);
+    }
+    tx.commit().await.expect("commit");
+    ids
+}
+
+async fn outbox_row(store: &Store, id: i64) -> OutboxRow {
+    let mut tx = store.engine_tx().await.expect("tx");
+    outbox::get(&mut tx, id)
+        .await
+        .expect("get")
+        .expect("row exists")
+}
+
+/// Messages stored in the org's `<kind>-<org>` stream.
+async fn stream_messages(nats: &NatsRouter, org: &OrgName, kind: &str) -> u64 {
+    let mut stream = nats
+        .for_org(org)
+        .get_stream(format!("{kind}-{org}"))
+        .await
+        .expect("stream");
+    stream.info().await.expect("info").state.messages
 }
 
 #[tokio::test]

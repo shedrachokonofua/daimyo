@@ -684,6 +684,7 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.workflow.step.v1` | A workflow step changes state |
 | `daimyo.approval.v1` | An approval is created, resolved, or expires |
 | `daimyo.sandbox.v1` | A sandbox changes state |
+| `daimyo.session.v1` | A session changes state (§11a) |
 | `daimyo.audit.v1` | An audit record is written |
 
 `source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence.
@@ -697,8 +698,13 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` | `WORKFLOWS` | 30 days |
 | `daimyo.<org>.approvals.>` | `WORKFLOWS` | 30 days |
 | `daimyo.<org>.ext.<name>` | `TRIGGERS` (work queue) | until acknowledged, max 7 days |
+| `daimyo.<org>.sessions.<project>.<agent>.<session>` | `TASKS` | 30 days |
+| `daimyo.<org>.sandboxes.<sandbox>` | `TASKS` | 30 days |
+| `daimyo.<org>.audit` | `AUDIT` | 30 days (the PostgreSQL hash chain, §15.2, stays the source of truth) |
 
-The outbox publisher sets `Nats-Msg-Id` to the event ID so JetStream deduplicates republishes after a crash.
+Every subject Daimyo publishes lands in one of these streams. Streams are named `<STREAM>-<org>` and deduplicate message IDs for at least two minutes. The engine creates missing streams and reconciles existing ones: when a stream's subjects, retention, max age or duplicate window differ from this table it is updated in place (other settings are kept), so new subjects reach running deployments without manual NATS changes.
+
+The outbox publisher sets `Nats-Msg-Id` to the event ID so JetStream deduplicates republishes after a crash. It publishes due rows in id order and ensures each org's streams once per batch. A row that fails to publish (no stream for its subject, a NATS error, an invalid event) never holds up the others: the publisher records the attempt and error on the row (`attempts`, `last_error`), logs it with the subject, and retries it after an exponential backoff (1 s doubling, capped at 5 minutes). Rows are never dropped; `outbox_failing_rows{org}` (§15.4) counts unpublished rows whose last attempt failed. A row whose subject can never route is retired by an operator setting `published_at`.
 
 ### 12.3 Trigger consumer
 
@@ -859,7 +865,7 @@ Every mutation and admission decision appends an `audit` row: timestamp, org, pr
 ### 15.4 Telemetry
 
 - Traces: OpenTelemetry OTLP to aether's collector. Root span per task; `traceparent` passed in the A2A request and `TRACEPARENT`; sidecar spans per proxied call.
-- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}`, `active_tasks`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `approvals_open`.
+- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}`, `active_tasks`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `outbox_failing_rows{org}`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `approvals_open`.
 - Logs: JSON with `org`, `project`, `agent`, `task_id`, `trace_id`.
 
 ## 16. Errors
