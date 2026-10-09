@@ -62,6 +62,10 @@ STATE_SSE = (
 )
 
 
+def json_response(doc: dict[str, Any], status: int = 200) -> httpx.Response:
+    return httpx.Response(status, json=doc)
+
+
 def sse(status: int = 200) -> httpx.Response:
     return httpx.Response(
         status, headers={"content-type": "text/event-stream"}, content=EXEC_SSE.encode()

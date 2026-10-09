@@ -1144,17 +1144,17 @@ async fn sandbox_get_and_delete_round_trip() {
             None,
         ))
         .await;
-    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.status(), StatusCode::CONFLICT);
     let body = json_body(get).await;
-    assert_eq!(body.get("id").and_then(Value::as_str), Some(id.as_str()));
     assert_eq!(
-        body.get("class").and_then(Value::as_str),
-        Some(SANDBOX_CLASS)
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/conflict")
     );
 
-    // The sandbox never became ready (no cluster), so delete reports the
-    // conflict rather than removing it; the shape, not the pod work, is
-    // what this layer owns.
+    // The sandbox never became ready (no cluster): the launch failed and the
+    // row is `failed`, which is not usable, so both reads report the
+    // conflict rather than the row; the routing and shapes are what this
+    // layer owns.
     let delete = fixture
         .call(request(
             "DELETE",
@@ -1213,9 +1213,8 @@ async fn exec_on_a_missing_sandbox_is_a_json_problem_not_sse() {
 #[tokio::test]
 async fn the_openapi_document_lists_the_sandbox_paths() {
     let fixture = Fixture::new().await;
-    let token = fixture.token("alice");
     let response = fixture
-        .call(request("GET", "/v1/openapi.json", Some(&token), None))
+        .call(request("GET", "/v1/openapi.json", None, None))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;

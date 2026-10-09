@@ -55,13 +55,13 @@ pub fn router(state: ApiState) -> Router {
             "/v1/sandboxes/{id}/archive",
             get(sandboxes::get_archive).put(sandboxes::put_archive),
         )
-        .route("/v1/openapi.json", get(openapi::openapi))
         .route_layer(axum::middleware::from_fn_with_state(
             shared.clone(),
             authenticate,
         ));
     Router::new()
         .merge(api)
+        .route("/v1/openapi.json", get(openapi::openapi))
         .route(
             "/orgs/{org}/.well-known/openid-configuration",
             get(meta::openid_configuration),

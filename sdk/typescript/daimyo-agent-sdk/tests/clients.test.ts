@@ -176,6 +176,7 @@ describe("SandboxClient", () => {
       expect(await client.readFile(SBX.id, "notes/hello.txt")).toBe("hello");
       await client.writeFile(SBX.id, "notes/hello.txt", "hello");
       await client.putArchive(SBX.id, new Uint8Array([1, 2, 3]));
+      await client.putArchive(SBX.id, new Uint8Array([1, 2, 3]), "notes");
       const plainPut = fake.seen[2];
       const pathedPut = fake.seen[3];
       if (plainPut === undefined || pathedPut === undefined) throw new Error("expected archive PUTs");

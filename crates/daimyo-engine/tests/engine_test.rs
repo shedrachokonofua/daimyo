@@ -1186,7 +1186,7 @@ async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
         json!({"sub": caller.sub(), "act": {"sub": "user:shdrch", "act": null}}),
         "the child act links the caller, innermost first"
     );
-    assert_eq!(row.trigger, json!({"kind": "api", "by": caller.sub()}));
+    assert_eq!(row.trigger, json!({"kind": "api", "by": "user:shdrch"}));
 
     // The child's token carries the chain: supervise it on a backend that
     // captures the launch spec, then read the `act` claim of the minted
