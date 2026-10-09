@@ -1,0 +1,55 @@
+//! The axum router and its route table (§14.1).
+
+pub mod agents;
+pub mod meta;
+pub mod openapi;
+pub mod runs;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::routing::{get, post};
+
+use crate::auth::authenticate;
+use crate::state::ApiState;
+
+/// Builds the HTTP router over `state`.
+///
+/// The authentication middleware runs before every `/v1` route; the OIDC
+/// discovery, JWKS and probe endpoints stay unauthenticated because agents and
+/// orchestrators reach them before any token exists.
+pub fn router(state: ApiState) -> Router {
+    let shared = Arc::new(state);
+
+    // The inner router carries the state first, so the authentication layer's
+    // `State<Arc<ApiState>>` extractor matches the router's state type.
+    let api = Router::new()
+        .route(
+            "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/runs",
+            post(runs::create_run),
+        )
+        .route("/v1/runs", get(runs::list_runs))
+        // The cancel route is `POST /v1/runs/{id}:cancel`. A path parameter
+        // spans a whole segment, so the `:cancel` suffix arrives inside `id`
+        // and the handler strips it.
+        .route("/v1/runs/{id}", get(runs::get_run).post(runs::cancel_run))
+        .route("/v1/runs/{id}/events", get(runs::run_events))
+        .route("/v1/orgs/{org}/agents", get(agents::list_agents))
+        .route("/v1/orgs/{org}/agents/{agent}", get(agents::list_agents))
+        .route_layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            authenticate,
+        ));
+
+    Router::new()
+        .merge(api)
+        .route(
+            "/orgs/{org}/.well-known/openid-configuration",
+            get(meta::openid_configuration),
+        )
+        .route("/orgs/{org}/jwks.json", get(meta::jwks))
+        .route("/healthz", get(meta::healthz))
+        .route("/readyz", get(meta::readyz))
+        .route("/v1/openapi.json", get(openapi::openapi))
+        .with_state(shared)
+}

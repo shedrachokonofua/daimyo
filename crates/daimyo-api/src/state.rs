@@ -1,0 +1,347 @@
+//! Shared state for the HTTP layer: dependencies, org lookups and discovery.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use daimyo_authz::Authorizer;
+use daimyo_engine::{AuthzSource, EngineDeps};
+use daimyo_events::NatsRouter;
+use daimyo_identity::{Authenticator, IssuerConfig, RunTokenIssuer, Signer};
+use daimyo_store::{Store, StoreError, endpoints, orgs, revisions};
+use daimyo_types::crd::OrgSpec;
+use daimyo_types::ids::{OrgName, RevisionId};
+use daimyo_types::problem::{Problem, ProblemKind};
+use serde_json::Value;
+use url::Url;
+
+use crate::dto::{EndpointView, RevisionView};
+
+/// Longest an OIDC discovery document is reused (§7.1).
+const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+
+/// Everything the HTTP layer needs to serve a request.
+pub struct ApiState {
+    /// The engine's admission service and its dependencies.
+    pub engine: Arc<EngineDeps>,
+    /// Signs the run tokens the sidecar presents (§7.2, P4).
+    pub signer: Arc<dyn Signer>,
+    /// JetStream contexts the SSE routes tail.
+    pub nats: NatsRouter,
+    /// Base URL of this deployment, used to build absolute links.
+    pub public_base_url: Url,
+    /// The engine's admission service.
+    admission: daimyo_engine::Admission,
+    /// Bearer authentication and run-token verification.
+    authenticator: Authenticator,
+    /// The org run-token issuer.
+    issuer: Arc<RunTokenIssuer>,
+    /// Cached OIDC discovery documents, keyed by issuer URL.
+    discovery: Mutex<HashMap<String, DiscoveredIssuer>>,
+}
+
+/// One issuer's cached `jwks_uri`.
+struct DiscoveredIssuer {
+    /// The JWKS endpoint the issuer published.
+    jwks_uri: Url,
+    /// When the document was fetched.
+    fetched_at: std::time::Instant,
+}
+
+impl ApiState {
+    /// Builds the shared state from the engine's dependencies and the pieces
+    /// only the HTTP layer needs.
+    ///
+    /// The run-token verifier is loaded from every org the store knows, so a
+    /// run token is verified by its `kid` and then scoped to the org its `iss`
+    /// names.
+    pub async fn new(
+        engine: Arc<EngineDeps>,
+        signer: Arc<dyn Signer>,
+        nats: NatsRouter,
+        public_base_url: Url,
+    ) -> Result<Self, Problem> {
+        let verifier = run_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
+        let authenticator = Authenticator::new(
+            ::reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client builds"),
+            verifier,
+        );
+        let issuer = Arc::new(RunTokenIssuer::new(public_base_url.clone(), signer.clone()));
+        let admission = daimyo_engine::Admission::new(engine.clone());
+        Ok(Self {
+            admission,
+            engine,
+            signer,
+            nats,
+            authenticator,
+            issuer,
+            public_base_url,
+            discovery: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The admission service of the engine.
+    pub fn admission(&self) -> &daimyo_engine::Admission {
+        &self.admission
+    }
+
+    /// The store behind the engine.
+    pub fn store(&self) -> &Store {
+        &self.engine.store
+    }
+
+    /// The authenticator that verifies bearer tokens.
+    pub fn authenticator(&self) -> &Authenticator {
+        &self.authenticator
+    }
+
+    /// The org's spec, or `not-found` when no such org is configured.
+    pub async fn org_spec(&self, org: &OrgName) -> Result<OrgSpec, Problem> {
+        let mut tx = self.store().org_tx(org).await.map_err(unavailable_store)?;
+        let row = orgs::get(&mut tx, org.as_str())
+            .await
+            .map_err(unavailable_store)?;
+        let Some(row) = row else {
+            return Err(not_found("organization", org));
+        };
+        serde_json::from_value(row.spec).map_err(|err| {
+            unavailable(format!("stored spec of org {org} is not an OrgSpec: {err}"))
+        })
+    }
+
+    /// The issuer configurations of `org`, with every `jwks_uri` resolved
+    /// through OIDC discovery (§7.1).
+    ///
+    /// The `Org` CRD names an issuer without its `jwks_uri`, so the endpoint is
+    /// read from the issuer's discovery document and cached for five minutes.
+    pub async fn issuers(&self, org: &OrgName) -> Result<Vec<IssuerConfig>, Problem> {
+        let spec = self.org_spec(org).await?;
+        let mut configured = Vec::with_capacity(spec.issuers.len());
+        for issuer in &spec.issuers {
+            let jwks_uri = self.jwks_uri(&issuer.issuer).await?;
+            configured.push(IssuerConfig {
+                issuer: issuer.issuer.clone(),
+                jwks_uri,
+                audiences: issuer.audiences.clone(),
+                principal_claim: issuer.principal.claim.clone(),
+                principal_prefix: issuer.principal.prefix.clone(),
+                groups_claim: issuer.groups.as_ref().map(|groups| groups.claim.clone()),
+            });
+        }
+        Ok(configured)
+    }
+
+    /// The org a run belongs to, read from the run row.
+    ///
+    /// `/v1/runs/{id}` carries no org in its path, so the org comes from the
+    /// run itself; the engine then authorizes against that org.
+    pub async fn run_org(&self, run: &daimyo_types::ids::RunId) -> Result<OrgName, Problem> {
+        let mut tx = self.store().engine_tx().await.map_err(unavailable_store)?;
+        let row = daimyo_store::runs::get(&mut tx, run)
+            .await
+            .map_err(unavailable_store)?;
+        let Some(row) = row else {
+            return Err(not_found("run", run));
+        };
+        row.org().map_err(|_| not_found("run", run))
+    }
+
+    /// The org's issuer document, for `/.well-known/openid-configuration`.
+    pub async fn discovery(&self, org: &OrgName) -> Value {
+        self.issuer.discovery(org).await
+    }
+
+    /// The org's JWKS, for `/jwks.json`.
+    pub async fn jwks(&self, org: &OrgName) -> Result<Value, Problem> {
+        self.issuer
+            .jwks(org)
+            .await
+            .map_err(|err| unavailable(format!("the org's keys are unavailable: {err}")))
+    }
+
+    /// The `jwks_uri` of `issuer`, from the discovery cache when it is fresh.
+    async fn jwks_uri(&self, issuer: &Url) -> Result<Url, Problem> {
+        let key = issuer.to_string();
+        if let Some(cached) = self.cached_jwks_uri(&key) {
+            return Ok(cached);
+        }
+        let mut discovery_url = issuer.clone();
+        discovery_url.set_path(&format!(
+            "{}/.well-known/openid-configuration",
+            discovery_url.path().trim_end_matches('/')
+        ));
+        let body = reqwest::Client::new()
+            .get(discovery_url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|err| unavailable(format!("issuer discovery failed: {err}")))?;
+        if !body.status().is_success() {
+            return Err(unavailable(format!(
+                "issuer discovery for {issuer} returned {}",
+                body.status()
+            )));
+        }
+        let document: Value = body
+            .json()
+            .await
+            .map_err(|err| unavailable(format!("issuer discovery was not JSON: {err}")))?;
+        let jwks_uri = document
+            .get("jwks_uri")
+            .and_then(Value::as_str)
+            .and_then(|uri| Url::parse(uri).ok())
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "issuer discovery for {issuer} published no jwks_uri"
+                ))
+            })?;
+        self.store_jwks_uri(key, jwks_uri.clone());
+        Ok(jwks_uri)
+    }
+
+    /// The cached `jwks_uri` for `issuer`, when the entry is still fresh.
+    fn cached_jwks_uri(&self, issuer: &str) -> Option<Url> {
+        let cache = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(issuer)
+            .filter(|entry| entry.fetched_at.elapsed() < DISCOVERY_TTL)
+            .map(|entry| entry.jwks_uri.clone())
+    }
+
+    /// Records the `jwks_uri` of `issuer`.
+    fn store_jwks_uri(&self, issuer: String, jwks_uri: Url) {
+        let mut cache = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(
+            issuer,
+            DiscoveredIssuer {
+                jwks_uri,
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+    }
+}
+
+impl std::fmt::Debug for ApiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiState")
+            .field("public_base_url", &self.public_base_url.as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds a baseline-only authorizer for `org` (M1 has no `Policy` resources).
+#[derive(Clone, Debug, Default)]
+pub struct BaselineAuthz;
+
+#[async_trait]
+impl AuthzSource for BaselineAuthz {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        Authorizer::new(&[])
+            .map(Arc::new)
+            .map_err(|err| unavailable(format!("baseline policies failed to load: {err}")))
+    }
+}
+
+/// The verifier holds one key set for every org, because a run token is
+/// verified by `kid` and then scoped to the org its `iss` names.
+async fn run_token_verifier(
+    store: &Store,
+    signer: &Arc<dyn Signer>,
+    base_url: Url,
+) -> Result<daimyo_identity::RunTokenVerifier, Problem> {
+    let mut tx = store.engine_tx().await.map_err(unavailable_store)?;
+    let rows = orgs::list(&mut tx).await.map_err(unavailable_store)?;
+    let mut keys = Vec::new();
+    for row in rows {
+        let Ok(org) = OrgName::new(row.org_id) else {
+            continue;
+        };
+        let Ok(document) = signer.jwks(&org).await else {
+            continue;
+        };
+        if let Ok(jwks) = daimyo_identity::Jwks::from_value(&document) {
+            keys.extend(jwks.keys);
+        }
+    }
+    Ok(daimyo_identity::RunTokenVerifier::new(
+        base_url,
+        daimyo_identity::Jwks { keys },
+    ))
+}
+
+/// A 404 problem for `entity` named `id`.
+pub fn not_found(entity: &str, id: impl std::fmt::Display) -> Problem {
+    Problem::new(ProblemKind::NotFound).with_detail(format!("{entity} {id} does not exist"))
+}
+
+/// A 503 problem wrapping `detail`.
+pub fn unavailable(detail: impl Into<String>) -> Problem {
+    Problem::new(ProblemKind::Unavailable).with_detail(detail)
+}
+
+/// A 503 problem wrapping a store failure.
+pub(crate) fn unavailable_store(err: StoreError) -> Problem {
+    unavailable(format!("database error: {err}"))
+}
+
+/// Reads the revisions of `agent` for the agents routes.
+pub(crate) async fn agent_revisions(
+    store: &Store,
+    org: &OrgName,
+    agent: &str,
+) -> Result<Vec<RevisionView>, Problem> {
+    let mut tx = store.org_tx(org).await.map_err(unavailable_store)?;
+    let rows = revisions::list(&mut tx, org.as_str(), agent)
+        .await
+        .map_err(unavailable_store)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(RevisionView {
+                id: RevisionId::new(row.id).map_err(|err| unavailable(err.to_string()))?,
+                content_hash: row.content_hash,
+                ready: row.ready,
+                conditions: serde_json::from_value(row.conditions)
+                    .map_err(|err| unavailable(format!("stored conditions: {err}")))?,
+                created_at: row.created_at,
+            })
+        })
+        .collect()
+}
+
+/// Reads the endpoint rows of `agent` for the agents routes.
+pub(crate) async fn agent_endpoints(
+    store: &Store,
+    org: &OrgName,
+    agent: &str,
+) -> Result<Vec<EndpointView>, Problem> {
+    let mut tx = store.org_tx(org).await.map_err(unavailable_store)?;
+    let rows = endpoints::list(&mut tx, org.as_str(), agent)
+        .await
+        .map_err(unavailable_store)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(EndpointView {
+                name: row.name,
+                revision: RevisionId::new(row.revision)
+                    .map_err(|err| unavailable(err.to_string()))?,
+                canary_revision: row
+                    .canary_revision
+                    .map(|revision| {
+                        RevisionId::new(revision).map_err(|err| unavailable(err.to_string()))
+                    })
+                    .transpose()?,
+                canary_weight: row.canary_weight,
+            })
+        })
+        .collect()
+}

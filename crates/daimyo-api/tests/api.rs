@@ -1,0 +1,687 @@
+//! Tower `oneshot` tests for the HTTP API (§14.1, §16).
+//!
+//! The fixture serves a real OIDC issuer over loopback HTTP, because the API
+//! resolves every org issuer's `jwks_uri` through discovery (§7.1), and mints
+//! run tokens through the same signer the API verifies against.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::{Router, routing::get};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use daimyo_api::{ApiState, BaselineAuthz, router};
+use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
+use daimyo_engine::{EngineConfig, EngineDeps};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
+use daimyo_identity::{LocalSigner, RunClaims, RunTokenIssuer, Signer};
+use daimyo_launcher::FakeBackend;
+use daimyo_store::Store;
+use daimyo_types::contract::RunContext;
+use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
+use daimyo_types::grants::SecretString;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::principal::Actor;
+use daimyo_types::problem::ProblemKind;
+use daimyo_types::run::FailureReason;
+use daimyo_types::run::{RunState, TriggerInfo, TriggerKind};
+use http_body_util::BodyExt;
+use p256::ecdsa::SigningKey;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use url::Url;
+
+/// The org the fixtures use.
+const ORG: &str = "seven30";
+/// A second org, for the cross-org tests.
+const OTHER: &str = "other";
+/// The project the agent belongs to.
+const PROJECT: &str = "marrow";
+/// The agent the runs execute.
+const AGENT: &str = "echo";
+/// The operation the runs invoke.
+const OPERATION: &str = "say";
+/// The public base URL the API believes it serves.
+const BASE_URL: &str = "http://127.0.0.1:8080";
+
+/// The admin URL of the dev PostgreSQL.
+fn database_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://daimyo:daimyo@localhost:5432/daimyo".to_owned())
+}
+
+/// The NATS URL of the dev stack.
+fn nats_url() -> String {
+    std::env::var("DAIMYO_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned())
+}
+
+/// The api-role URL for `database`.
+fn api_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_api:daimyo@")
+}
+
+/// The engine-role URL for `database`.
+fn engine_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
+}
+
+/// An in-process OIDC issuer that signs ES256 user tokens.
+struct TestIssuer {
+    /// The issuer's base URL.
+    base: Url,
+    /// The signing key.
+    key: SigningKey,
+}
+
+impl TestIssuer {
+    /// Starts a test issuer on a loopback port and returns it.
+    async fn spawn() -> Self {
+        use p256::elliptic_curve::Generate;
+
+        let key = p256::ecdsa::SigningKey::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the issuer binds");
+        let base = Url::parse(&format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let state = Arc::new(IssuerState {
+            key: key.clone(),
+            issuer: base.clone(),
+        });
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks.json", get(jwks))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("the issuer serves");
+        });
+        Self { base, key }
+    }
+
+    /// The issuer URL.
+    fn url(&self) -> &Url {
+        &self.base
+    }
+
+    /// Mints a token for `user` with `groups`.
+    fn token(&self, user: &str, groups: &[&str]) -> String {
+        let header = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": "test"})).unwrap(),
+        );
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": self.base.as_str(),
+                "aud": "daimyo",
+                "sub": format!("user:{user}"),
+                "preferred_username": user,
+                "exp": chrono::Utc::now().timestamp() + 600,
+                "groups": groups,
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&self.key, signing_input.as_bytes());
+        format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        )
+    }
+}
+
+/// The state the test issuer's handlers share.
+struct IssuerState {
+    /// The signing key the JWKS is derived from.
+    key: SigningKey,
+    /// The issuer URL the discovery document publishes.
+    issuer: Url,
+}
+
+/// Serves the discovery document.
+async fn discovery(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let issuer = state.issuer.as_str().trim_end_matches('/');
+    axum::Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks.json") }))
+}
+
+/// Serves the JWKS.
+async fn jwks(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let point = state.key.verifying_key().to_sec1_point(false);
+    axum::Json(json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "test",
+            "alg": "ES256",
+            "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+            "y": URL_SAFE_NO_PAD.encode(point.y().unwrap()),
+        }]
+    }))
+}
+
+/// A test fixture: a router, a store and a token minter.
+struct Fixture {
+    /// The axum router under test.
+    app: Router,
+    /// The store the fixture migrated.
+    store: Store,
+    /// The test issuer the fixture's user tokens come from.
+    issuer: TestIssuer,
+    /// The run-token issuer the fixture's run tokens come from.
+    run_issuer: Arc<RunTokenIssuer>,
+}
+
+impl Fixture {
+    /// Builds a fixture over a fresh database.
+    async fn new() -> Self {
+        let admin = database_url();
+        let database = daimyo_store::create_test_database(&admin)
+            .await
+            .expect("a test database is created");
+        Store::migrate(&database).await.expect("migrations apply");
+        let store = Store::connect(&api_url(&database), &engine_url(&database))
+            .await
+            .expect("the store connects");
+
+        let issuer = TestIssuer::spawn().await;
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([
+            OrgName::new(ORG).unwrap(),
+            OrgName::new(OTHER).unwrap(),
+        ]));
+        let run_issuer = Arc::new(RunTokenIssuer::new(
+            Url::parse(BASE_URL).unwrap(),
+            signer.clone(),
+        ));
+        seed(&store, issuer.url()).await;
+
+        let nats = NatsRouter::connect(&NatsConfig {
+            default: NatsConn {
+                url: nats_url(),
+                creds_file: None,
+            },
+            orgs: Default::default(),
+        })
+        .await
+        .expect("nats connects");
+        let broker = Arc::new(Broker::new(
+            Arc::new(LiteLlm::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                SecretString::new("sk-dev-placeholder-not-used"),
+            )),
+            Arc::new(StaticSecrets::new()),
+            run_issuer.clone(),
+            BrokerConfig::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                Url::parse(BASE_URL).unwrap(),
+            ),
+        ));
+        let deps = Arc::new(EngineDeps {
+            store: store.share(),
+            backend: Arc::new(FakeBackend::new()),
+            broker,
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(BaselineAuthz),
+            cfg: EngineConfig::default(),
+        });
+        let state = ApiState::new(deps, signer.clone(), nats, Url::parse(BASE_URL).unwrap())
+            .await
+            .expect("the api state builds");
+        Self {
+            app: router(state),
+            store,
+            issuer,
+            run_issuer,
+        }
+    }
+
+    /// Sends `request` and returns the response.
+    async fn call(&self, request: Request<Body>) -> axum::response::Response {
+        self.app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers")
+    }
+
+    /// A user token for `user`.
+    fn token(&self, user: &str) -> String {
+        self.issuer.token(user, &[])
+    }
+
+    /// A run token for `org` naming `run`.
+    async fn run_token(&self, org: &str, run: &RunId) -> String {
+        self.run_issuer
+            .issue(RunClaims {
+                org: OrgName::new(org).unwrap(),
+                project: ProjectName::new(PROJECT).unwrap(),
+                agent: AgentName::new(AGENT).unwrap(),
+                run: run.clone(),
+                revision: RevisionId::from_number(1).unwrap(),
+                operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+                trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+                aud: "daimyo".to_owned(),
+                exp: chrono::Utc::now() + chrono::Duration::minutes(10),
+                act: Some(Actor::new("user:alice", None)),
+            })
+            .await
+            .expect("a run token is issued")
+    }
+}
+
+/// Writes the orgs, the agent, a ready revision and one run into the store.
+async fn seed(store: &Store, issuer: &Url) {
+    for org in [ORG, OTHER] {
+        let name = OrgName::new(org).unwrap();
+        let mut tx = store.org_tx(&name).await.expect("an org transaction");
+        daimyo_store::orgs::upsert(
+            &mut tx,
+            org,
+            &json!({
+                "issuers": [{
+                    "issuer": issuer.as_str(),
+                    "audiences": ["daimyo"],
+                    "principal": { "claim": "preferred_username", "prefix": "user:" },
+                    "groups": { "claim": "groups" },
+                }],
+                "namespaces": { "config": format!("org-{org}"), "runs": format!("{org}-runs") },
+                "quotas": { "concurrentRuns": 10 },
+                "storage": { "bucket": "daimyo-dev" },
+                "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
+            }),
+            1,
+        )
+        .await
+        .expect("the org is written");
+        tx.commit().await.expect("the org transaction commits");
+    }
+
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = store.org_tx(&org).await.expect("an agent transaction");
+    daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
+        .await
+        .expect("the project is written");
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(agent_spec()).unwrap(),
+        1,
+    )
+    .await
+    .expect("the agent is written");
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-1", "hash", &compiled_revision())
+        .await
+        .expect("the revision is written");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-1", true, &json!([]))
+        .await
+        .expect("the revision is ready");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
+        .await
+        .expect("the endpoint is written");
+    daimyo_store::runs::insert(
+        &mut tx,
+        &daimyo_store::runs::NewRun {
+            id: RunId::generate(),
+            org: org.clone(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(AGENT).unwrap(),
+            operation: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            state: RunState::Running,
+            input: json!({ "text": "hi" }),
+            trigger: json!({ "kind": "api", "by": "user:alice" }),
+            principal: "user:alice".to_owned(),
+            act: None,
+            deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+            session_id: None,
+        },
+    )
+    .await
+    .expect("the run is written");
+    tx.commit().await.expect("the agent transaction commits");
+}
+
+/// The compiled revision the fixture stores.
+fn compiled_revision() -> Value {
+    json!({
+        "image": "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f",
+        "contract": "v1",
+        "operations": [{
+            "name": OPERATION,
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            },
+            "outputSchema": { "type": "object" },
+        }],
+        "resources": { "cpu": "1", "memory": "2Gi", "workspace": "4Gi" },
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "config": { "bundle": "marrow", "version": 1 },
+        "configContents": {},
+        "contentHash": "hash",
+    })
+}
+
+/// The agent spec the fixture seeds.
+fn agent_spec() -> AgentSpec {
+    AgentSpec {
+        project: ProjectName::new(PROJECT).unwrap(),
+        description: Some("An echo agent.".to_owned()),
+        contract: "v1".to_owned(),
+        image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
+        resources: Resources {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+        },
+        operations: vec![OperationSpec {
+            name: daimyo_types::ids::OperationName::new(OPERATION).unwrap(),
+            input_schema: SchemaRef::Inline(json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            })),
+            output_schema: SchemaRef::Inline(json!({ "type": "object" })),
+            deadline: None,
+        }],
+        config: ConfigRef {
+            bundle: "marrow".to_owned(),
+            version: 1,
+        },
+        grants: Vec::new(),
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        triggers: Vec::new(),
+        endpoints: BTreeMap::new(),
+    }
+}
+
+/// Builds a request with the given method, path, token and body.
+fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = body.map(|body| Body::from(serde_json::to_vec(&body).unwrap()));
+    builder.body(body.unwrap_or_else(Body::empty)).unwrap()
+}
+
+/// Reads a response as JSON.
+async fn json_body(response: axum::response::Response) -> Value {
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("the body is collected")
+        .to_bytes();
+    serde_json::from_slice(&bytes).expect("the body is JSON")
+}
+
+/// The run path of the fixture's agent.
+fn runs_path() -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/runs")
+}
+
+#[tokio::test]
+async fn a_request_without_a_token_is_unauthenticated() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request(
+            "POST",
+            &runs_path(),
+            None,
+            Some(json!({ "input": { "text": "hi" } })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/problem+json")
+    );
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some(
+            format!(
+                "https://daimyo.home.shdr.ch/errors/{}",
+                ProblemKind::Unauthenticated.slug()
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_run_creation_without_an_idempotency_key_is_invalid() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "POST",
+            &runs_path(),
+            Some(&token),
+            Some(json!({ "input": { "text": "hi" } })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/invalid-input")
+    );
+    assert!(
+        body.get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|errors| !errors.is_empty()),
+        "the problem lists the missing header"
+    );
+}
+
+#[tokio::test]
+async fn schema_invalid_input_is_invalid_with_errors() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let mut request = request(
+        "POST",
+        &runs_path(),
+        Some(&token),
+        Some(json!({ "input": {} })),
+    );
+    request
+        .headers_mut()
+        .insert("idempotency-key", "k-schema".parse().unwrap());
+    let response = fixture.call(request).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/invalid-input")
+    );
+    assert!(
+        body.get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|errors| !errors.is_empty()),
+        "the problem lists the schema errors"
+    );
+}
+
+#[tokio::test]
+async fn a_run_token_of_another_org_is_policy_denied() {
+    let fixture = Fixture::new().await;
+    let mut tx = fixture
+        .store
+        .org_tx(&OrgName::new(ORG).unwrap())
+        .await
+        .expect("an org transaction");
+    let rows = daimyo_store::runs::list(
+        &mut tx,
+        &daimyo_store::runs::RunFilter {
+            org: Some(&OrgName::new(ORG).unwrap()),
+            limit: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the seeded run is listed");
+    let run = rows
+        .first()
+        .expect("the fixture seeded a run")
+        .run_id()
+        .unwrap();
+
+    // The token names a different run, so the principal and the resource are
+    // distinct Cedar entities and the denial comes from the org boundary.
+    let token = fixture.run_token(OTHER, &RunId::generate()).await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/runs/{run}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/policy-denied")
+    );
+}
+
+#[tokio::test]
+async fn the_same_idempotency_key_returns_the_same_run() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+
+    let mut first = request(
+        "POST",
+        &runs_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    first
+        .headers_mut()
+        .insert("idempotency-key", "k-same".parse().unwrap());
+    let response = fixture.call(first).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first_run = json_body(response).await;
+    let id = first_run
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("the run has an id")
+        .to_owned();
+
+    let mut second = request(
+        "POST",
+        &runs_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    second
+        .headers_mut()
+        .insert("idempotency-key", "k-same".parse().unwrap());
+    let response = fixture.call(second).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let second_run = json_body(response).await;
+    assert_eq!(
+        second_run.get("id").and_then(Value::as_str),
+        Some(id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_run_is_not_found() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/runs/{}", RunId::generate()),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_agents_route_lists_the_seeded_agent() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/agents"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let items = body.get("items").and_then(Value::as_array).expect("items");
+    assert_eq!(items.len(), 1, "the seeded agent is listed");
+    assert_eq!(
+        items[0].get("name").and_then(Value::as_str),
+        Some(AGENT),
+        "and it is the echo agent"
+    );
+}
+
+#[tokio::test]
+async fn the_openid_configuration_is_served_without_a_token() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/orgs/{ORG}/.well-known/openid-configuration"),
+            None,
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("issuer").and_then(Value::as_str),
+        Some(format!("{BASE_URL}/orgs/{ORG}").as_str())
+    );
+}
+
+/// Keeps the run context type referenced for readers of the fixture.
+#[allow(dead_code)]
+fn run_context() -> RunContext {
+    RunContext {
+        id: RunId::generate(),
+        org: OrgName::new(ORG).unwrap(),
+        project: ProjectName::new(PROJECT).unwrap(),
+        agent: AgentName::new(AGENT).unwrap(),
+        revision: RevisionId::from_number(1).unwrap(),
+        config_version: 1,
+        deadline: chrono::Utc::now(),
+        trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+    }
+}
+
+/// The failure reasons the API can surface, kept for readers of the tests.
+#[allow(dead_code)]
+fn failure_reasons() -> Vec<FailureReason> {
+    vec![FailureReason::Schema, FailureReason::Limits]
+}

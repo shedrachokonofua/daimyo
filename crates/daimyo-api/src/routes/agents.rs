@@ -1,0 +1,134 @@
+//! Agent read routes (§14.1).
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_store::agents;
+use daimyo_types::ids::{AgentName, OrgName, ProjectName};
+use daimyo_types::principal::Principal;
+use utoipa::IntoParams;
+
+use crate::dto::{AgentView, Page, RevisionView};
+use crate::state::{ApiState, agent_endpoints, agent_revisions, not_found, unavailable};
+
+/// Path parameters of the org-scoped agent routes.
+#[derive(serde::Deserialize, IntoParams)]
+pub struct AgentPath {
+    /// The organization.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// The agent, when the route addresses one.
+    #[param(value_type = Option<String>)]
+    pub agent: Option<AgentName>,
+}
+
+/// `GET /v1/orgs/{org}/agents` and `GET /v1/orgs/{org}/agents/{agent}`.
+///
+/// Every agent in the answer is one the caller may read; a policy that forbids
+/// one removes it from the list rather than failing the request.
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/agents",
+    tag = "agents",
+    params(AgentPath),
+    responses(
+        (status = 200, description = "A page of agents.", body = Page<AgentView>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_agents(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<AgentPath>,
+) -> Response {
+    let rows = match load_rows(&state, &path).await {
+        Ok(rows) => rows,
+        Err(problem) => return crate::problem_response(problem),
+    };
+
+    let authorizer = match state.engine.authz.authorizer(&path.org).await {
+        Ok(authorizer) => authorizer,
+        Err(problem) => return crate::problem_response(problem),
+    };
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Ok(project) = ProjectName::new(row.project.clone()) else {
+            continue;
+        };
+        let Ok(name) = AgentName::new(row.name.clone()) else {
+            continue;
+        };
+        let decision = authorizer.authorize(&AuthzRequest {
+            principal: principal.clone(),
+            action: Action::AgentRead,
+            resource: Resource::Agent {
+                org: path.org.clone(),
+                project,
+                agent: name.clone(),
+            },
+            context: AuthzContext::default(),
+        });
+        if !decision.allowed {
+            continue;
+        }
+        let revisions = match agent_revisions(state.store(), &path.org, &row.name).await {
+            Ok(revisions) => revisions,
+            Err(problem) => return crate::problem_response(problem),
+        };
+        let endpoints = match agent_endpoints(state.store(), &path.org, &row.name).await {
+            Ok(endpoints) => endpoints,
+            Err(problem) => return crate::problem_response(problem),
+        };
+        items.push(AgentView {
+            name,
+            project: ProjectName::new(row.project).expect("the project parsed above"),
+            description: row
+                .spec
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            revisions: redact_conditions(revisions),
+            endpoints,
+        });
+    }
+    Json(Page::last(items)).into_response()
+}
+
+/// Reads the agent rows the route addresses, or the problem that stopped it.
+async fn load_rows(
+    state: &ApiState,
+    path: &AgentPath,
+) -> Result<Vec<daimyo_store::agents::AgentRow>, daimyo_types::problem::Problem> {
+    let mut tx = state
+        .store()
+        .org_tx(&path.org)
+        .await
+        .map_err(|err| unavailable(format!("database error: {err}")))?;
+    match path.agent.as_ref() {
+        Some(agent) => match agents::get(&mut tx, path.org.as_str(), agent.as_str()).await {
+            Ok(Some(row)) => Ok(vec![row]),
+            Ok(None) => Err(not_found("agent", agent)),
+            Err(err) => Err(unavailable(format!("database error: {err}"))),
+        },
+        None => agents::list(&mut tx, path.org.as_str())
+            .await
+            .map_err(|err| unavailable(format!("database error: {err}"))),
+    }
+}
+
+/// Drops conditions from the listing; they belong to the single-agent route.
+fn redact_conditions(revisions: Vec<RevisionView>) -> Vec<RevisionView> {
+    revisions
+        .into_iter()
+        .map(|mut revision| {
+            revision.conditions.clear();
+            revision
+        })
+        .collect()
+}

@@ -75,4 +75,3 @@ pub enum SignerError {
     #[error("transit request failed: {0}")]
     Transit(String),
 }
-

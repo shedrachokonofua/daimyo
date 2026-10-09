@@ -1,0 +1,256 @@
+//! The server's configuration file (`daimyo.toml`).
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use url::Url;
+
+/// The whole configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Config {
+    /// Database connection URLs.
+    pub database: DatabaseConfig,
+    /// NATS connections (§12.2, P7).
+    pub nats: NatsSection,
+    /// The base URL this deployment is reachable at.
+    pub public_base_url: Url,
+    /// Where run tokens are signed (P4).
+    pub signer: SignerSection,
+    /// The LiteLLM gateway model grants point at (§9.1).
+    pub litellm: LiteLlmSection,
+    /// The socket address the API role binds.
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    /// The Daimyo API URL the sidecar's API grant points at (§9.1).
+    pub api_upstream: Url,
+    /// Where run pods come from.
+    pub launcher: LauncherSection,
+    /// Roles this process serves.
+    #[serde(default)]
+    pub roles: RolesSection,
+}
+
+/// PostgreSQL connection URLs.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DatabaseConfig {
+    /// The schema owner, which runs migrations.
+    pub owner_url: String,
+    /// The RLS-enforced role request handlers use (P6).
+    pub api_url: String,
+    /// The `BYPASSRLS` role the cross-org loops use (P6).
+    pub engine_url: String,
+}
+
+/// The NATS section of the config.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NatsSection {
+    /// The account every org without an override uses (P7).
+    pub default: NatsConnSection,
+    /// Per-org overrides, keyed by org name.
+    #[serde(default)]
+    pub orgs: std::collections::BTreeMap<String, NatsConnSection>,
+}
+
+/// One NATS account's connection.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NatsConnSection {
+    /// Server URL, e.g. `nats://localhost:4222`.
+    pub url: String,
+    /// Optional credentials file for this account.
+    #[serde(default)]
+    pub creds_file: Option<PathBuf>,
+}
+
+/// How run tokens are signed (P4).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SignerSection {
+    /// `local` loads PEM files or generates in-memory keys; `transit` uses OpenBao.
+    pub kind: SignerKind,
+    /// Directory of `<org>.pem` PKCS#8 keys, for `local`.
+    #[serde(default)]
+    pub pem_dir: Option<PathBuf>,
+    /// Orgs to generate in-memory keys for, for `local` without `pem_dir`.
+    ///
+    /// Empty means every org the store knows.
+    #[serde(default)]
+    pub orgs: Vec<String>,
+    /// OpenBao address, for `transit`.
+    #[serde(default)]
+    pub address: Option<Url>,
+    /// File holding the OpenBao token, for `transit`.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+}
+
+/// Which signer the config selects (P4).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SignerKind {
+    /// ES256 keys held as PEM files, one per org.
+    Local,
+    /// OpenBao Transit, key `daimyo-<org>`.
+    Transit,
+}
+
+/// The LiteLLM gateway the broker mints keys from.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LiteLlmSection {
+    /// Gateway base URL.
+    pub upstream: Url,
+    /// File holding the admin key.
+    pub admin_key_file: PathBuf,
+}
+
+/// Where run pods come from.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LauncherSection {
+    /// `fake` runs an in-process echo agent; `kata` creates pods (§8.3).
+    pub kind: LauncherKind,
+    /// `runtimeClassName` for run pods.
+    #[serde(default = "default_runtime_class")]
+    pub runtime_class: String,
+    /// Image of the `daimyo-sidecar` native sidecar.
+    pub sidecar_image: String,
+}
+
+/// Which launcher the config selects.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LauncherKind {
+    /// An in-process echo agent, for development and tests.
+    Fake,
+    /// Kubernetes pods with a Kata runtime class (§8.3).
+    Kata,
+}
+
+/// Which roles a process serves.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RolesSection {
+    /// Serve the HTTP API.
+    #[serde(default = "default_true")]
+    pub api: bool,
+    /// Supervise runs.
+    #[serde(default = "default_true")]
+    pub engine: bool,
+    /// Mirror the CRDs and compile revisions.
+    #[serde(default = "default_true")]
+    pub controller: bool,
+    /// Publish the outbox to JetStream.
+    #[serde(default = "default_true")]
+    pub outbox: bool,
+}
+
+/// The default listen address.
+fn default_listen() -> String {
+    "127.0.0.1:8080".to_owned()
+}
+
+/// The default `runtimeClassName` (§8.3).
+fn default_runtime_class() -> String {
+    "kata".to_owned()
+}
+
+/// `serde`'s way of spelling `true` as a default.
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    /// Reads and parses the config file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read or does not match the
+    /// schema.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// The roles a process serves, resolved from the config file.
+    pub fn roles(&self) -> Roles {
+        Roles {
+            api: self.roles.api,
+            engine: self.roles.engine,
+            controller: self.roles.controller,
+            outbox: self.roles.outbox,
+        }
+    }
+}
+
+/// Why a config file could not be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The file could not be read.
+    #[error("cannot read {path}: {source}")]
+    Read {
+        /// The path that was attempted.
+        path: PathBuf,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+    /// The file is not valid TOML matching the schema.
+    #[error("cannot parse {path}: {source}")]
+    Parse {
+        /// The path that was attempted.
+        path: PathBuf,
+        /// The underlying TOML error.
+        source: toml::de::Error,
+    },
+}
+
+/// The roles one server process serves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Roles {
+    /// Serve the HTTP API.
+    pub api: bool,
+    /// Supervise runs.
+    pub engine: bool,
+    /// Mirror CRDs and compile revisions.
+    pub controller: bool,
+    /// Publish the outbox.
+    pub outbox: bool,
+}
+
+impl Roles {
+    /// Whether any role is enabled.
+    pub fn any(&self) -> bool {
+        self.api || self.engine || self.controller || self.outbox
+    }
+
+    /// Parses a comma-separated role list, e.g. `api,engine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a name is not a known role.
+    pub fn parse_list(list: &str) -> Result<Self, String> {
+        let mut roles = Self::default();
+        for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match name {
+                "api" => roles.api = true,
+                "engine" => roles.engine = true,
+                "controller" => roles.controller = true,
+                "outbox" => roles.outbox = true,
+                other => return Err(format!("unknown role {other:?}")),
+            }
+        }
+        if !roles.any() {
+            return Err("no roles selected".to_owned());
+        }
+        Ok(roles)
+    }
+}

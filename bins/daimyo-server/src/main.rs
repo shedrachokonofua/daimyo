@@ -1,9 +1,167 @@
-//! Daimyo control-plane server: composes the api, engine and controller roles.
+//! Daimyo control-plane server: composes the API, engine and controller roles.
 //!
-//! Task 0 ships the binary skeleton; the real CLI arrives with Task 12.
+//! `daimyo-server serve` starts the selected roles and shuts them down
+//! gracefully on SIGTERM; `daimyo-server crds` prints the CRDs generated from
+//! `daimyo-types` for installation into a cluster.
 #![warn(missing_docs)]
 
-/// Prints the usage line for the server binary.
-fn main() {
-    println!("usage: daimyo-server --roles <api,engine,controller> [--config <file>] [--migrate]");
+mod config;
+mod wiring;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use config::{Config, Roles};
+
+/// The Daimyo control-plane server.
+#[derive(Debug, Parser)]
+#[command(name = "daimyo-server", version, about, long_about = None)]
+struct Cli {
+    /// Path to the configuration file; `DAIMYO_CONFIG_FILE` is the fallback.
+    #[arg(long, global = true, env = "DAIMYO_CONFIG_FILE")]
+    config: Option<PathBuf>,
+    /// The subcommand to run.
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// What the server was asked to do.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the selected roles until SIGTERM.
+    Serve {
+        /// Comma-separated roles: `api`, `engine`, `controller`, `outbox`.
+        #[arg(long, value_delimiter = ',')]
+        roles: Option<Vec<String>>,
+        /// Apply pending migrations before starting.
+        #[arg(long)]
+        migrate: bool,
+    },
+    /// Print every Daimyo CRD as YAML.
+    Crds,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(error = %error, "daimyo-server failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Dispatches the subcommand.
+async fn run(cli: Cli) -> Result<(), Error> {
+    let config_path = cli.config.ok_or(Error::Usage(
+        "--config or DAIMYO_CONFIG_FILE is required".to_owned(),
+    ))?;
+    let config = Config::load(&config_path)?;
+
+    match cli.command {
+        Command::Serve { roles, migrate } => {
+            let roles = match roles {
+                Some(list) => Roles::parse_list(&list.join(",")).map_err(Error::Usage)?,
+                None => config.roles(),
+            };
+            serve(config, roles, migrate).await
+        }
+        Command::Crds => {
+            print!("{}", wiring::crds_yaml()?);
+            Ok(())
+        }
+    }
+}
+
+/// Starts every selected role and waits for SIGTERM.
+async fn serve(config: Config, roles: Roles, migrate: bool) -> Result<(), Error> {
+    if migrate {
+        daimyo_store::Store::migrate(&config.database.owner_url).await?;
+        tracing::info!("migrations applied");
+    }
+
+    let shutdown = CancellationToken::new();
+    install_signal_handlers(shutdown.clone());
+
+    wiring::serve(config, roles, shutdown).await
+}
+
+/// Cancels `shutdown` on the first SIGTERM or SIGINT.
+fn install_signal_handlers(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let terminate = async {
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("SIGTERM handler installs")
+                .recv()
+                .await;
+        };
+        let interrupt = async {
+            tokio::signal::ctrl_c()
+                .await
+                .expect("SIGINT handler installs");
+        };
+        tokio::select! {
+            () = terminate => tracing::info!("received SIGTERM"),
+            () = interrupt => tracing::info!("received SIGINT"),
+        }
+        shutdown.cancel();
+    });
+}
+
+/// JSON logs on stderr; the level comes from `RUST_LOG`, defaulting to `info`.
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .with_current_span(false)
+        .with_span_list(false)
+        .init();
+}
+
+/// Every failure the server can report at startup.
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    /// The command line or the environment was incomplete.
+    #[error("{0}")]
+    Usage(String),
+    /// The configuration file could not be read or parsed.
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
+    /// A store call failed.
+    #[error(transparent)]
+    Store(#[from] daimyo_store::StoreError),
+    /// A broker call failed.
+    #[error(transparent)]
+    Broker(#[from] daimyo_broker::BrokerError),
+    /// An identity call failed.
+    #[error(transparent)]
+    Identity(#[from] daimyo_identity::IssueError),
+    /// The controller failed.
+    #[error(transparent)]
+    Controller(#[from] daimyo_config::ControllerError),
+    /// NATS, JetStream or an HTTP client was unavailable.
+    #[error("messaging error: {0}")]
+    Messaging(String),
+    /// The signer could not be built.
+    #[error(transparent)]
+    Signer(#[from] daimyo_identity::SignerError),
+    /// A CRD could not be serialized.
+    #[error("crd serialization failed: {0}")]
+    Yaml(#[source] serde_yaml::Error),
+    /// The listener could not be bound.
+    #[error("could not bind {addr}: {source}")]
+    Listen {
+        /// The address that was attempted.
+        addr: String,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
 }

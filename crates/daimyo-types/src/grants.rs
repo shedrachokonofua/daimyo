@@ -1,10 +1,15 @@
 //! The per-run grants file the sidecar reads (P9, §9.1).
+//!
+//! `Model` and `DaimyoApi` grants are proxied by bearer token; `Git` grants
+//! inject HTTP Basic `oauth2:<token>` and are restricted to one repository;
+//! `Http` grants inject the grant's own header and are restricted to its
+//! declared path prefixes.
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-use serde::{Deserializer, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::crd::GitAccess;
 use crate::ids::RunId;
 
 /// The contents of `/grants/grants.json` in the per-run Secret.
@@ -44,7 +49,32 @@ pub enum IssuedGrant {
         /// The run token with `aud: daimyo`.
         token: SecretString,
     },
-    // Git and Http variants are added in M2.
+    /// A Git repository credential, proxied on port 15002.
+    Git {
+        /// Grant name from the agent spec.
+        name: String,
+        /// Upstream base URL of the org's Git host.
+        upstream: url::Url,
+        /// `<group>/<project>` repository the grant may reach.
+        repo: String,
+        /// Whether the grant may push.
+        access: GitAccess,
+        /// The org's Git bot token.
+        token: SecretString,
+    },
+    /// A header-injecting credential, proxied on port 15004.
+    Http {
+        /// Grant name from the agent spec.
+        name: String,
+        /// Upstream base URL of the grant.
+        upstream: url::Url,
+        /// Allowed path prefixes, percent-encoded.
+        path_prefixes: Vec<String>,
+        /// Name of the header the credential is sent in.
+        header: String,
+        /// The secret value.
+        token: SecretString,
+    },
 }
 
 /// A secret string that never appears in logs or `Debug` output.
@@ -127,5 +157,52 @@ mod tests {
             !debug.contains("run-token"),
             "Debug must mask secrets: {debug}"
         );
+    }
+
+    #[test]
+    fn git_and_http_grants_round_trip_and_mask_secrets() {
+        let file = GrantsFile::new(
+            RunId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            vec![
+                IssuedGrant::Git {
+                    name: "plan-artifacts".into(),
+                    upstream: url::Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+                    repo: "seven30/plan-artifacts".into(),
+                    access: GitAccess::Write,
+                    token: SecretString::new("glpat-secret"),
+                },
+                IssuedGrant::Http {
+                    name: "gitlab-issues".into(),
+                    upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
+                    path_prefixes: vec!["/projects/seven30%2Fbrink/issues".into()],
+                    header: "PRIVATE-TOKEN".into(),
+                    token: SecretString::new("glpat-issues"),
+                },
+            ],
+        );
+        let json = serde_json::to_string(&file).unwrap();
+        let back: GrantsFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, file);
+        let debug = format!("{file:?}");
+        assert!(!debug.contains("glpat-secret"), "Debug must mask: {debug}");
+        assert!(!debug.contains("glpat-issues"), "Debug must mask: {debug}");
+        match &back.grants[0] {
+            IssuedGrant::Git { repo, access, .. } => {
+                assert_eq!(repo, "seven30/plan-artifacts");
+                assert_eq!(*access, GitAccess::Write);
+            }
+            other => panic!("expected a git grant, got {other:?}"),
+        }
+        match &back.grants[1] {
+            IssuedGrant::Http {
+                path_prefixes,
+                header,
+                ..
+            } => {
+                assert_eq!(path_prefixes, &["/projects/seven30%2Fbrink/issues"]);
+                assert_eq!(header, "PRIVATE-TOKEN");
+            }
+            other => panic!("expected an http grant, got {other:?}"),
+        }
     }
 }

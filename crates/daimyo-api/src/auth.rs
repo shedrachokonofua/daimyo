@@ -1,0 +1,196 @@
+//! Bearer authentication for the HTTP API (§7.1).
+
+use std::sync::Arc;
+
+use axum::extract::Request;
+use axum::http::header::AUTHORIZATION;
+use axum::middleware::Next;
+use axum::response::Response;
+use daimyo_identity::AuthError;
+use daimyo_types::ids::OrgName;
+use daimyo_types::problem::{Problem, ProblemKind};
+use serde_json::Value;
+
+use crate::state::ApiState;
+
+/// The extension key the authenticated principal is stored under.
+///
+/// Handlers take `Principal` from the request extensions, so a route that is
+/// reachable without a token simply does not extract it.
+pub const PRINCIPAL: &str = "daimyo.principal";
+
+/// Authenticates the bearer token of `request`.
+///
+/// The org is resolved from the path when the route is org-scoped, and from
+/// the run row when the route addresses a run by id alone; a run token carries
+/// its own org, which wins so that the engine's authorization sees the
+/// principal's real org and denies cross-org access.
+pub async fn authenticate(
+    axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let token = match bearer(&request) {
+        Ok(token) => token,
+        Err(problem) => return crate::problem_response(problem),
+    };
+
+    let org = match org_source(&state, &request, &token) {
+        OrgSource::Known(org) => org,
+        OrgSource::FromRun(run) => match state.run_org(&run).await {
+            Ok(org) => org,
+            Err(problem) => return crate::problem_response(problem),
+        },
+        OrgSource::Unknown => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::Unauthenticated)
+                    .with_detail("no organization could be determined for this request"),
+            );
+        }
+    };
+
+    let issuers = match state.issuers(&org).await {
+        Ok(issuers) => issuers,
+        Err(problem) => return crate::problem_response(problem),
+    };
+
+    let principal = match state
+        .authenticator()
+        .authenticate(&org, &issuers, &token)
+        .await
+    {
+        Ok(principal) => principal,
+        Err(err) => return crate::problem_response(auth_problem(err)),
+    };
+
+    request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
+/// The `org` query parameter of a list request, when it names a valid org.
+fn query_org(request: &Request) -> Option<OrgName> {
+    request.uri().query().and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "org")
+                .then_some(value)
+                .and_then(|org| OrgName::new(org).ok())
+        })
+    })
+}
+
+/// Where the org of a request comes from, before any database read.
+enum OrgSource {
+    /// The org is already known.
+    Known(OrgName),
+    /// The org must be read from the run row.
+    FromRun(daimyo_types::ids::RunId),
+    /// No org could be determined.
+    Unknown,
+}
+
+/// The bearer token of `request`, without the scheme.
+fn bearer(request: &Request) -> Result<String, Problem> {
+    let header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::Unauthenticated)
+                .with_detail("the request carries no bearer token")
+        })?;
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::Unauthenticated)
+                .with_detail("the Authorization header is not a bearer token")
+        })?;
+    Ok(token.trim().to_owned())
+}
+
+/// The org the caller acts in.
+///
+/// A run token's `iss` names the org it was issued for, so that org is used
+/// and a run presented under another org's path is denied by the engine
+/// rather than silently re-scoped.
+fn org_source(state: &ApiState, request: &Request, token: &str) -> OrgSource {
+    if let Some(org) = run_token_org(state, token) {
+        return OrgSource::Known(org);
+    }
+    if let Some(org) = path_org(request) {
+        return OrgSource::Known(org);
+    }
+    if let Some(org) = query_org(request) {
+        return OrgSource::Known(org);
+    }
+    match path_run(request) {
+        Some(run) => OrgSource::FromRun(run),
+        None => OrgSource::Unknown,
+    }
+}
+
+/// The org a Daimyo run token was issued for, from its `iss` claim.
+///
+/// The claim is read without verification; the authenticator verifies the
+/// signature and the org afterwards, so a forged `iss` only changes which
+/// issuer list is consulted, never what is accepted.
+fn run_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+    let claims = unverified_claims(token)?;
+    let issuer = claims.get("iss").and_then(Value::as_str)?;
+    let base = format!(
+        "{}/orgs/",
+        state.public_base_url.as_str().trim_end_matches('/')
+    );
+    let org = issuer.strip_prefix(&base)?;
+    OrgName::new(org).ok()
+}
+
+/// The `org` path parameter of the matched route, when it has one.
+fn path_org(request: &Request) -> Option<OrgName> {
+    let path = request.uri().path();
+    let mut segments = path.trim_start_matches('/').split('/');
+    if segments.next()? != "v1" || segments.next()? != "orgs" {
+        return None;
+    }
+    OrgName::new(segments.next()?).ok()
+}
+
+/// The run id of a `/v1/runs/{id}` route, when the request addresses one.
+fn path_run(request: &Request) -> Option<daimyo_types::ids::RunId> {
+    let path = request.uri().path();
+    let mut segments = path.trim_start_matches('/').split('/');
+    if segments.next()? != "v1" || segments.next()? != "runs" {
+        return None;
+    }
+    run_id_from_segment(segments.next()?)
+}
+
+/// The run id in a path segment, with an optional `:cancel` suffix removed.
+fn run_id_from_segment(segment: &str) -> Option<daimyo_types::ids::RunId> {
+    let id = segment.strip_suffix(":cancel").unwrap_or(segment);
+    daimyo_types::ids::RunId::new(id).ok()
+}
+
+/// Decodes a JWT payload without verifying it.
+fn unverified_claims(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Maps an authentication failure onto its problem (§16).
+fn auth_problem(error: AuthError) -> Problem {
+    let detail = match error {
+        AuthError::JwksUnavailable(_) => {
+            return Problem::new(ProblemKind::Unavailable)
+                .with_detail("the issuer's keys could not be fetched");
+        }
+        other => other.to_string(),
+    };
+    Problem::new(ProblemKind::Unauthenticated).with_detail(detail)
+}

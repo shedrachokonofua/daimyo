@@ -1,0 +1,747 @@
+//! Supervision of one run: launch, stream, completion, cancellation (§8.3–8.5).
+//!
+//! A supervisor holds the run's lease and is the only thing that moves it. It
+//! ends every terminal transition by revoking the grants and finishing the
+//! backend instance, and it stops the moment the lease is no longer its own,
+//! so a replica that lost the run cannot keep writing it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
+use daimyo_config::CompiledRevision;
+use daimyo_launcher::{Handle, LaunchSpec};
+use daimyo_store::runs::{self, RunPatch};
+use daimyo_store::{orgs, revisions, run_events};
+use daimyo_types::contract::{RunContext, RunMessage, env, ports};
+use daimyo_types::crd::GitConfig;
+use daimyo_types::crd::OrgSpec;
+use daimyo_types::grants::GrantsFile;
+use daimyo_types::ids::RunId;
+use daimyo_types::run::RunState;
+use futures::StreamExt;
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::deps::EngineDeps;
+use crate::events::RunEvents;
+use crate::machine::{RunInput, next_state};
+
+/// How often a supervisor looks for a cancellation request while streaming.
+const CANCEL_POLL: Duration = Duration::from_millis(250);
+
+/// Outcome of supervising one run.
+#[derive(Debug)]
+pub enum SuperviseOutcome {
+    /// The run reached a terminal state.
+    Terminal(RunState),
+    /// This replica lost the lease; another one owns the run now.
+    LostLease,
+    /// The replica is shutting down; the lease is released for adoption.
+    Shutdown,
+}
+
+impl SuperviseOutcome {
+    /// The terminal state the run reached, when it did.
+    pub fn terminal_state(&self) -> Option<RunState> {
+        match self {
+            Self::Terminal(state) => Some(*state),
+            Self::LostLease | Self::Shutdown => None,
+        }
+    }
+}
+
+/// Supervises `run` until it terminates, the lease is lost, or shutdown is asked.
+pub async fn supervise(
+    deps: Arc<EngineDeps>,
+    run: RunId,
+    shutdown: CancellationToken,
+) -> SuperviseOutcome {
+    let mut supervisor = match Supervisor::load(&deps, &run).await {
+        Ok(supervisor) => supervisor,
+        Err(err) => {
+            warn!(%run, error = %err, "supervision could not load the run");
+            return SuperviseOutcome::LostLease;
+        }
+    };
+    let renew = spawn_renewal(deps.clone(), run.clone(), shutdown.clone());
+    // The terminal transition and the lease renewal both own this replica's
+    // write interest in the run. The renewal stops when the lease leaves this
+    // replica's hands (stolen, released or finished), so the terminal write is
+    // never racing a renewal write afterwards.
+    let outcome = supervisor.run(&shutdown).await;
+    renew.abort();
+    outcome
+}
+
+/// One run's supervision state.
+struct Supervisor {
+    deps: Arc<EngineDeps>,
+    events: RunEvents,
+    row: runs::RunRow,
+    compiled: CompiledRevision,
+    context: RunContext,
+    git: Option<GitConfig>,
+    relayed: u64,
+}
+
+impl Supervisor {
+    /// Loads everything supervision needs and checks the lease is still ours.
+    async fn load(deps: &Arc<EngineDeps>, run: &RunId) -> Result<Self, String> {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| err.to_string())?;
+        let row = runs::get(&mut tx, run)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("run {run} not found"))?;
+        if row.lease_owner.as_deref() != Some(deps.cfg.replica_id.as_str()) {
+            return Err(format!(
+                "run {run} is leased to {:?}, not this replica",
+                row.lease_owner
+            ));
+        }
+        let compiled = load_compiled(&mut tx, &row).await?;
+        let git = orgs::get(&mut tx, &row.org_id)
+            .await
+            .map_err(|err| err.to_string())?
+            .and_then(|org| serde_json::from_value::<OrgSpec>(org.spec).ok())
+            .and_then(|spec| spec.git);
+        let context = run_context(&row, compiled.config.version)?;
+        let org = row.org().map_err(|err| err.to_string())?;
+        let events = RunEvents::new(&org, &context.project, &context.agent, run);
+        Ok(Self {
+            deps: deps.clone(),
+            events,
+            row,
+            compiled,
+            context,
+            git,
+            relayed: 0,
+        })
+    }
+
+    /// Drives the run from whatever active state the row is in.
+    async fn run(&mut self, shutdown: &CancellationToken) -> SuperviseOutcome {
+        let outcome = match self.row.state {
+            // A run adopted after its deadline never launches: there is no pod
+            // to reattach to and no time left to start one.
+            RunState::Admitted if self.past_deadline() => self.lost().await,
+            RunState::Admitted => self.launch(shutdown).await,
+            RunState::Starting | RunState::Running | RunState::Canceling => {
+                self.reattach(shutdown).await
+            }
+            other => Ok(SuperviseOutcome::Terminal(other)),
+        };
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(StepError::Failed(detail)) => {
+                warn!(run = %self.row.id, error = %detail, "supervision failed");
+                SuperviseOutcome::LostLease
+            }
+        }
+    }
+
+    /// Mints grants, starts the backend and streams the run (§8.3).
+    async fn launch(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let grants = self.mint_grants().await?;
+        let spec = self.launch_spec(grants);
+        let (handle, url) = match self.deps.backend.start(&spec).await {
+            Ok(started) => started,
+            Err(err) => return self.fail_start(&err).await,
+        };
+        self.persist_handle(&handle).await?;
+        self.transition(RunInput::Launched, RunPatch::default())
+            .await?;
+
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url);
+        match client.message_stream(&self.message()).await {
+            Ok(stream) => self.consume(client, stream, shutdown).await,
+            Err(err) => self.fail_start(&err).await,
+        }
+    }
+
+    /// Adopts a run whose instance is still there (§8.5).
+    async fn reattach(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
+            return self.lost().await;
+        };
+        let url = match self.deps.backend.locate(&handle).await {
+            Ok(Some(url)) => url,
+            Ok(None) => return self.lost().await,
+            Err(err) => return Err(StepError::Failed(err.to_string())),
+        };
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url);
+        let opened = match self.row.a2a_task_id.clone() {
+            Some(task_id) => client.resubscribe(&task_id).await,
+            None => client.message_stream(&self.message()).await,
+        };
+        match opened {
+            Ok(stream) => self.consume(client, stream, shutdown).await,
+            Err(err) => {
+                warn!(run = %self.row.id, error = %err, "reattach failed; the instance is treated as gone");
+                self.lost().await
+            }
+        }
+    }
+
+    /// Relays the stream until a terminal event, a cap, a cancel, or shutdown.
+    async fn consume(
+        &mut self,
+        client: A2aClient,
+        mut stream: A2aStream,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
+        cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut deadline_sleep = Box::pin(self.sleep_until_deadline());
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(SuperviseOutcome::Shutdown);
+                }
+                _ = &mut deadline_sleep, if self.row.state == RunState::Running => {
+                    return Ok(self.begin_cancel(&client, &mut stream, true).await?);
+                }
+                _ = cancel_poll.tick(), if self.row.state == RunState::Running => {
+                    if self.cancel_requested().await? {
+                        return Ok(self.begin_cancel(&client, &mut stream, false).await?);
+                    }
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(item)) => {
+                            if let Some(outcome) = self.on_item(&client, item).await? {
+                                return Ok(outcome);
+                            }
+                        }
+                        Some(Err(err)) => {
+                            warn!(run = %self.row.id, error = %err, "stream failed; the instance is treated as gone");
+                            return self.lost().await;
+                        }
+                        None => return self.lost().await,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles one stream item. `Some` ends supervision.
+    async fn on_item(
+        &mut self,
+        client: &A2aClient,
+        item: StreamItem,
+    ) -> Result<Option<SuperviseOutcome>, StepError> {
+        if self.row.state == RunState::Canceling {
+            // A replica adopted a run that was already cancelling; the stream is
+            // still open, so wait out the grace period on it.
+            let mut empty: A2aStream = Box::pin(futures::stream::empty());
+            return Ok(Some(
+                self.begin_cancel(client, &mut empty, self.deadline_cancel())
+                    .await?,
+            ));
+        }
+        match item {
+            StreamItem::Started { task_id } => {
+                self.set_task_id(&task_id).await?;
+                if self.row.state == RunState::Starting {
+                    self.transition(RunInput::Streamed, RunPatch::default())
+                        .await?;
+                }
+                Ok(None)
+            }
+            StreamItem::Event(event) => {
+                self.relay(event).await?;
+                Ok(None)
+            }
+            StreamItem::Terminal(terminal) => Ok(Some(self.on_terminal(terminal).await?)),
+        }
+    }
+
+    /// Relays one agent event, failing the run when a cap is exceeded (§8.5).
+    async fn relay(&mut self, event: daimyo_types::contract::AgentEvent) -> Result<(), StepError> {
+        self.relayed += 1;
+        let data = serde_json::to_value(&event).expect("agent event serializes");
+        let bytes = serde_json::to_vec(&data)
+            .expect("agent event serializes")
+            .len();
+        if bytes > self.deps.cfg.caps.max_event_bytes
+            || self.relayed > self.deps.cfg.caps.max_events
+        {
+            self.transition(RunInput::LimitExceeded, RunPatch::default())
+                .await?;
+            return Err(StepError::Failed(format!(
+                "output cap exceeded after {} events ({} bytes)",
+                self.relayed, bytes
+            )));
+        }
+        let cloud = self.events.progress(&data);
+        let subject = self.events.event_subject();
+        let run = self.run_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        run_events::append_progress(&mut tx, &run, cloud, &subject)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Applies the terminal event: schema verdict, blocked, or agent failure.
+    async fn on_terminal(&mut self, terminal: Terminal) -> Result<SuperviseOutcome, StepError> {
+        let (input, patch) = match terminal {
+            Terminal::Result(result) => {
+                let bytes = serde_json::to_vec(&result)
+                    .expect("result serializes")
+                    .len();
+                let input = if bytes > self.deps.cfg.caps.max_result_bytes {
+                    RunInput::LimitExceeded
+                } else {
+                    RunInput::Result {
+                        valid: self.result_valid(&result),
+                    }
+                };
+                let patch = RunPatch {
+                    result: Some(result),
+                    ..RunPatch::default()
+                };
+                (input, patch)
+            }
+            Terminal::Blocked(blocked) => {
+                let patch = RunPatch {
+                    blocked: Some(serde_json::to_value(&blocked).expect("blocked serializes")),
+                    ..RunPatch::default()
+                };
+                (RunInput::Blocked, patch)
+            }
+            Terminal::Failed { message } => {
+                warn!(run = %self.row.id, %message, "agent reported a failure");
+                (RunInput::AgentFailed, RunPatch::default())
+            }
+            Terminal::Canceled => (RunInput::AgentFailed, RunPatch::default()),
+        };
+        self.transition(input, patch).await?;
+        Ok(SuperviseOutcome::Terminal(self.row.state))
+    }
+
+    /// Moves the run to `canceling`, asks the agent to stop, and waits (§8.5).
+    async fn begin_cancel(
+        &mut self,
+        client: &A2aClient,
+        stream: &mut A2aStream,
+        deadline: bool,
+    ) -> Result<SuperviseOutcome, StepError> {
+        if self.row.state != RunState::Canceling {
+            self.transition(RunInput::Cancel { deadline }, RunPatch::default())
+                .await?;
+        }
+        if let Some(task_id) = self.row.a2a_task_id.clone() {
+            if let Err(err) = client.cancel(&task_id).await {
+                warn!(run = %self.row.id, error = %err, "tasks/cancel failed; the grace period still applies");
+            }
+        }
+        self.await_agent_stop(stream, deadline).await
+    }
+
+    /// Waits out the grace period for the agent's terminal event (§13.5).
+    async fn await_agent_stop(
+        &mut self,
+        stream: &mut A2aStream,
+        deadline: bool,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let grace = tokio::time::Instant::now() + self.deps.cfg.cancel_grace;
+        loop {
+            let remaining = grace.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // Whatever the agent sends next ends the wait: a terminal event, a
+            // closed stream, or the grace period running out.
+            match tokio::time::timeout(remaining, stream.next()).await {
+                Ok(Some(Ok(StreamItem::Event(event)))) => self.relay(event).await?,
+                _ => break,
+            }
+        }
+        self.transition(RunInput::CancelDone { deadline }, RunPatch::default())
+            .await?;
+        Ok(SuperviseOutcome::Terminal(self.row.state))
+    }
+
+    /// The backend instance is gone and no terminal event arrived (§8.5).
+    ///
+    /// From `admitted` the only conforming route is through `starting`, so the
+    /// engine takes ownership first and then reports the start failure.
+    async fn lost(&mut self) -> Result<SuperviseOutcome, StepError> {
+        match self.row.state {
+            RunState::Running => {
+                self.transition(RunInput::PodGone, RunPatch::default())
+                    .await?
+            }
+            RunState::Canceling => {
+                let deadline = self.deadline_cancel();
+                self.transition(RunInput::CancelDone { deadline }, RunPatch::default())
+                    .await?
+            }
+            _ => {
+                warn!(run = %self.row.id, "run never launched and is lost");
+                self.transition(RunInput::Launched, RunPatch::default())
+                    .await?;
+                self.transition(RunInput::StartFailed, RunPatch::default())
+                    .await?
+            }
+        }
+        Ok(SuperviseOutcome::Terminal(self.row.state))
+    }
+
+    /// Records a start failure as `failed/start` (§8.3).
+    async fn fail_start(
+        &mut self,
+        err: impl std::fmt::Display,
+    ) -> Result<SuperviseOutcome, StepError> {
+        warn!(run = %self.row.id, error = %err, "run failed to start");
+        if self.row.state == RunState::Admitted {
+            self.transition(RunInput::Launched, RunPatch::default())
+                .await?;
+        }
+        self.transition(RunInput::StartFailed, RunPatch::default())
+            .await?;
+        Ok(SuperviseOutcome::Terminal(RunState::Failed))
+    }
+
+    /// Applies one state-machine edge and persists it (§8.1).
+    async fn transition(&mut self, input: RunInput, mut patch: RunPatch) -> Result<(), StepError> {
+        let from = self.row.state;
+        let (to, reason) = next_state(from, input)
+            .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
+        patch.failure_reason = reason;
+        patch.ended = to.is_terminal();
+        let event = self.events.state(to, reason);
+        let subject = self.events.state_subject();
+        let run = self.run_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let transitioned =
+            runs::transition(&mut tx, &run, from, to, reason, patch, event, &subject)
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        self.row = transitioned.run;
+        if to.is_terminal() {
+            self.finish_terminal().await;
+        }
+        Ok(())
+    }
+
+    /// Revokes the grants and finishes the backend instance (§9.3).
+    async fn finish_terminal(&self) {
+        let Ok(run) = self.run_id() else { return };
+        if let Some(handle) = self.row.backend_handle.clone().map(Handle) {
+            if let Err(err) = self.deps.backend.finish(&handle).await {
+                warn!(%run, error = %err, "backend finish failed");
+            }
+        }
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            warn!(%run, "grant revocation could not start");
+            return;
+        };
+        if let Err(err) = self.deps.broker.revoke(&mut tx, &run).await {
+            warn!(%run, error = %err, "grant revocation failed");
+        }
+        if let Err(err) = tx.commit().await {
+            warn!(%run, error = %err, "grant revocation did not commit");
+        }
+    }
+
+    /// Mints the run's grants (§9.1).
+    async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
+        let context = self.context.clone();
+        let grants = self.compiled.grants.clone();
+        let operation = self.context_operation();
+        let broker = self.deps.broker.clone();
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let file = broker
+            .mint(
+                &mut tx,
+                &context,
+                &grants,
+                &operation,
+                None,
+                self.git.as_ref(),
+            )
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        Ok(file)
+    }
+
+    /// Persists the backend handle before the launch is acknowledged (§8.3).
+    async fn persist_handle(&mut self, handle: &Handle) -> Result<(), StepError> {
+        let value = handle.0.clone();
+        let run = self.run_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        runs::set_backend_handle(&mut tx, &run, &value)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        self.row.backend_handle = Some(handle.0.clone());
+        Ok(())
+    }
+
+    /// Persists the agent-side task id before the run reaches `running` (§8.5).
+    async fn set_task_id(&mut self, task_id: &str) -> Result<(), StepError> {
+        let run = self.run_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        runs::set_a2a_task_id(&mut tx, &run, task_id)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        self.row.a2a_task_id = Some(task_id.to_owned());
+        Ok(())
+    }
+
+    /// Whether a caller asked for cancellation.
+    async fn cancel_requested(&self) -> Result<bool, StepError> {
+        let run = self.run_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let requested = runs::cancel_requested(&mut tx, &run)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        Ok(requested)
+    }
+
+    /// Drops the lease so another replica adopts the run on shutdown.
+    async fn release_lease(&self) {
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            return;
+        };
+        let _ = runs::release_lease(
+            &mut tx,
+            &self.run_id().unwrap_or_else(|_| RunId::generate()),
+            &self.deps.cfg.replica_id,
+        )
+        .await;
+        let _ = tx.commit().await;
+    }
+
+    /// The operation this run executes.
+    fn context_operation(&self) -> daimyo_types::ids::OperationName {
+        // The row's operation is validated when the run is admitted.
+        self.row.operation.parse().expect("operation name is valid")
+    }
+
+    /// A future that completes at the run's deadline.
+    fn sleep_until_deadline(&self) -> tokio::time::Sleep {
+        let now = Utc::now();
+        let left = (self.row.deadline - now).to_std().unwrap_or(Duration::ZERO);
+        tokio::time::sleep(left)
+    }
+
+    /// Whether the cancel was triggered by the deadline rather than a caller.
+    fn deadline_cancel(&self) -> bool {
+        self.past_deadline()
+    }
+
+    /// Whether the deadline has passed.
+    fn past_deadline(&self) -> bool {
+        Utc::now() >= self.row.deadline
+    }
+
+    /// The message the agent receives (§13.2).
+    fn message(&self) -> RunMessage {
+        RunMessage {
+            operation: self.context_operation(),
+            input: self.row.input.clone(),
+            run: self.context.clone(),
+        }
+    }
+
+    /// The run id, parsed from the row.
+    fn run_id(&self) -> Result<RunId, StepError> {
+        self.row
+            .id
+            .parse()
+            .map_err(|err: daimyo_types::ids::IdError| StepError::Failed(err.to_string()))
+    }
+
+    /// Whether `result` satisfies the operation's output schema.
+    fn result_valid(&self, result: &Value) -> bool {
+        let operation = self.context_operation();
+        let Some(operation) = self
+            .compiled
+            .operations
+            .iter()
+            .find(|op| op.name == operation)
+        else {
+            return false;
+        };
+        jsonschema::validate(&operation.output_schema, result).is_ok()
+    }
+
+    /// The launch spec for this run.
+    fn launch_spec(&self, grants: GrantsFile) -> LaunchSpec {
+        LaunchSpec {
+            run: self.context.clone(),
+            image: self.compiled.image.clone(),
+            resources: self.compiled.resources.clone(),
+            env: agent_env(&self.context),
+            grants,
+            config_bundle: self.compiled.config_contents.clone(),
+            deadline: self.row.deadline,
+            sidecar_image: self.deps.cfg.sidecar_image.clone(),
+            namespace: daimyo_types::crd::runs_namespace(&self.context.org),
+        }
+    }
+}
+
+/// Renews the lease until aborted, and stops when it was lost.
+fn spawn_renewal(deps: Arc<EngineDeps>, run: RunId, shutdown: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let renew = deps.cfg.lease_renew;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(renew) => {}
+            }
+            let mut tx = match deps.store.engine_tx().await {
+                Ok(tx) => tx,
+                Err(err) => {
+                    warn!(%run, error = %err, "lease renewal could not start");
+                    continue;
+                }
+            };
+            let expires = Utc::now() + chrono_duration(deps.cfg.lease_ttl);
+            match runs::renew_lease(&mut tx, &run, &deps.cfg.replica_id, expires).await {
+                Ok(true) => {
+                    if tx.commit().await.is_err() {
+                        warn!(%run, "lease renewal did not commit");
+                    }
+                }
+                Ok(false) => {
+                    return;
+                }
+                Err(err) => warn!(%run, error = %err, "lease renewal failed"),
+            }
+        }
+    })
+}
+
+/// Loads and parses the revision a run pins.
+async fn load_compiled(
+    conn: &mut PgConnection,
+    row: &runs::RunRow,
+) -> Result<CompiledRevision, String> {
+    let stored = revisions::get(conn, &row.org_id, &row.agent, &row.revision)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("revision {} of {} is gone", row.revision, row.agent))?;
+    serde_json::from_value(stored.compiled).map_err(|err| err.to_string())
+}
+
+/// The run context the agent and the broker see.
+fn run_context(row: &runs::RunRow, config_version: u32) -> Result<RunContext, String> {
+    Ok(RunContext {
+        id: row.run_id().map_err(|err| err.to_string())?,
+        org: row.org().map_err(|err| err.to_string())?,
+        project: parse_id(row.project.as_str())?,
+        agent: parse_id(row.agent.as_str())?,
+        revision: parse_id(row.revision.as_str())?,
+        config_version,
+        deadline: row.deadline,
+        trigger: serde_json::from_value(row.trigger.clone()).map_err(|err| err.to_string())?,
+    })
+}
+
+/// Parses one identifier stored on the run row.
+fn parse_id<T>(value: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    T::from_str(value).map_err(|err: T::Err| err.to_string())
+}
+
+/// The non-secret environment the agent container receives (§13.3).
+fn agent_env(context: &RunContext) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    vars.insert(env::RUN_ID.to_owned(), context.id.to_string());
+    vars.insert(
+        env::MODEL_BASE_URL.to_owned(),
+        format!("http://127.0.0.1:{}/v1", ports::MODEL),
+    );
+    vars.insert(
+        env::GIT_BASE_URL.to_owned(),
+        format!("http://127.0.0.1:{}", ports::GIT),
+    );
+    vars.insert(
+        env::API_URL.to_owned(),
+        format!("http://127.0.0.1:{}", ports::API),
+    );
+    vars.insert(env::WORKSPACE.to_owned(), "/workspace".to_owned());
+    vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
+    vars
+}
+
+fn chrono_duration(duration: Duration) -> chrono::Duration {
+    chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
+}
+
+/// A step the supervisor could not complete.
+enum StepError {
+    /// The step failed for the reason given.
+    Failed(String),
+}

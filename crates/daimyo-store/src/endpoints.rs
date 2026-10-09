@@ -74,3 +74,28 @@ pub async fn get(
         canary_weight: row.canary_weight,
     }))
 }
+
+/// Lists every endpoint of an agent, ordered by name.
+pub async fn list(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<Vec<EndpointRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT name, revision, canary_revision, canary_weight
+        FROM agent_endpoints
+        WHERE org_id = $1 AND agent = $2
+        ORDER BY name
+        "#,
+        org_id,
+        agent
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| EndpointRow {
+            name: row.name,
+            revision: row.revision,
+            canary_revision: row.canary_revision,
+            canary_weight: row.canary_weight,
+        })
+        .collect())
+}

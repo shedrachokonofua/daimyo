@@ -1,0 +1,54 @@
+# Daimyo dev configuration for the local compose stack (§19).
+#
+# The dev stack is `task dev:up`: PostgreSQL on 5432 with the `daimyo`,
+# `daimyo_api` and `daimyo_engine` roles (password `daimyo`), and NATS with
+# JetStream on 4222. Run the server with:
+#
+#   cargo run -p daimyo-server -- --config deploy/dev/daimyo.toml serve --migrate
+#
+# The launcher is `fake`, so runs execute the in-process echo agent instead of
+# a pod, and the signer is `local`, generating one ES256 key per org in memory.
+
+# The URL `daimyoctl` and the run-token issuer use to reach this deployment.
+publicBaseUrl = "http://127.0.0.1:8080"
+
+# Where the API role listens.
+listen = "127.0.0.1:8080"
+
+# The URL the sidecar's Daimyo API grant points at (§9.1).
+apiUpstream = "http://127.0.0.1:8080"
+
+# Owner runs migrations; the api role is RLS-enforced and the engine role
+# bypasses it (P6).
+[database]
+ownerUrl = "postgres://daimyo:daimyo@localhost:5432/daimyo"
+apiUrl = "postgres://daimyo_api:daimyo@localhost:5432/daimyo"
+engineUrl = "postgres://daimyo_engine:daimyo@localhost:5432/daimyo"
+
+# Dev shares one NATS account across every org (P7).
+[nats.default]
+url = "nats://localhost:4222"
+
+# Local ES256 keys, generated in memory per org (P4).
+[signer]
+kind = "local"
+
+# The model gateway model grants point at (§9.1). Nothing in the dev stack
+# mints keys unless an agent declares a model grant, so the admin key is a
+# placeholder read from a file.
+[litellm]
+upstream = "http://127.0.0.1:4000"
+adminKeyFile = "deploy/dev/litellm-admin-key"
+
+# The in-process backend: each run spawns an echo agent on 127.0.0.1.
+[launcher]
+kind = "fake"
+runtimeClass = "kata"
+sidecarImage = "ghcr.io/shdrch/daimyo-sidecar:dev"
+
+# Every role, as a single-process deployment.
+[roles]
+api = true
+engine = true
+controller = true
+outbox = true

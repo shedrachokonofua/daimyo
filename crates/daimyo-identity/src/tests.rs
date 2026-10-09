@@ -102,7 +102,14 @@ fn authenticator(keys: Jwks) -> Authenticator {
 async fn user_token_maps_to_user_principal_with_groups() {
     let minted = mint_key("user-key");
     let server = MockServer::start().await;
-    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![minted.jwk.clone()] }).await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
     let issuer = user_issuer(&server);
     let token = compact(
         &minted.key,
@@ -170,7 +177,14 @@ async fn rejects_wrong_audience_untrusted_issuer_expired_nbf_and_bad_signature()
     let minted = mint_key("user-key");
     let other = mint_key("other");
     let server = MockServer::start().await;
-    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![minted.jwk.clone()] }).await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk.clone()],
+        },
+    )
+    .await;
     let issuer = user_issuer(&server);
     let auth = authenticator(Jwks::empty());
     let now = Utc::now().timestamp();
@@ -234,7 +248,14 @@ async fn unknown_kid_refreshes_jwks_once_inside_the_minimum_interval() {
     let first = mint_key("first");
     let second = mint_key("second");
     let server = MockServer::start().await;
-    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![first.jwk.clone()] }).await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![first.jwk.clone()],
+        },
+    )
+    .await;
     let issuer = user_issuer(&server);
     let auth = authenticator(Jwks::empty());
     let now = Utc::now().timestamp();
@@ -274,7 +295,14 @@ async fn unknown_kid_refreshes_jwks_once_inside_the_minimum_interval() {
 async fn unknown_kid_fetches_jwks_when_the_cache_is_cold() {
     let minted = mint_key("rotated");
     let server = MockServer::start().await;
-    mount_jwks(&server, "/jwks.json", &Jwks { keys: vec![minted.jwk] }).await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![minted.jwk],
+        },
+    )
+    .await;
     let issuer = user_issuer(&server);
     let token = compact(
         &minted.key,
@@ -293,7 +321,10 @@ async fn unknown_kid_fetches_jwks_when_the_cache_is_cold() {
 #[tokio::test]
 async fn issued_run_token_verifies_as_run_principal_with_deadline_grace() {
     let signer = Arc::new(LocalSigner::generate([org()]));
-    let issuer = RunTokenIssuer::new(Url::parse("https://daimyo.example").unwrap(), signer.clone());
+    let issuer = RunTokenIssuer::new(
+        Url::parse("https://daimyo.example").unwrap(),
+        signer.clone(),
+    );
     let deadline = Utc::now() + TimeDelta::minutes(30);
     let exp = deadline + TimeDelta::minutes(5);
     let run = RunId::generate();
@@ -339,10 +370,7 @@ async fn issued_run_token_verifies_as_run_principal_with_deadline_grace() {
         }
         other => panic!("expected a run principal, got {other:?}"),
     }
-    assert_eq!(
-        principal.sub(),
-        format!("run:seven30/marrow/marrow/{run}")
-    );
+    assert_eq!(principal.sub(), format!("run:seven30/marrow/marrow/{run}"));
 
     let claims = jwt::unverified_claims(&token).unwrap();
     assert_eq!(claims["exp"].as_i64().unwrap(), exp.timestamp());
@@ -355,7 +383,10 @@ async fn issued_run_token_verifies_as_run_principal_with_deadline_grace() {
         discovery["jwks_uri"],
         format!("{}/jwks.json", issuer.issuer_url(&org()))
     );
-    assert_eq!(discovery["id_token_signing_alg_values_supported"][0], "ES256");
+    assert_eq!(
+        discovery["id_token_signing_alg_values_supported"][0],
+        "ES256"
+    );
 }
 
 #[tokio::test]

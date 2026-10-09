@@ -6,6 +6,7 @@ use sqlx::postgres::PgConnection;
 use daimyo_types::ids::RunId;
 
 use crate::error::Result;
+use crate::store::parse_id;
 
 /// A credential minted for a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,4 +88,78 @@ pub async fn list_unrevoked_for_run(conn: &mut PgConnection, run: &RunId) -> Res
             revoked_at: row.revoked_at,
         })
         .collect())
+}
+
+/// A grant the sweep must still revoke (§9.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SweepCandidate {
+    /// The grant row.
+    pub grant: GrantRow,
+    /// Org the grant belongs to.
+    pub org_id: String,
+}
+
+/// Lists unrevoked grants whose run is terminal or whose expiry has passed.
+///
+/// A grant whose run row is gone counts as terminal: nothing will finish it.
+pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepCandidate>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT g.id, g.org_id, g.run_id, g.name, g.kind, g.external_ref,
+               g.expires_at, g.revoked_at
+        FROM grants_issued g
+        LEFT JOIN runs r ON r.id = g.run_id
+        WHERE g.revoked_at IS NULL
+          AND (g.expires_at <= now() OR r.id IS NULL OR r.state = ANY($1::text[]))
+        ORDER BY g.id
+        "#,
+        &terminal_states()
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| SweepCandidate {
+            org_id: row.org_id,
+            grant: GrantRow {
+                id: row.id,
+                run_id: row.run_id,
+                name: row.name,
+                kind: row.kind,
+                external_ref: row.external_ref,
+                expires_at: row.expires_at,
+                revoked_at: row.revoked_at,
+            },
+        })
+        .collect())
+}
+
+/// Lists the distinct runs whose finish is still owed (§8.4, §9.3).
+///
+/// A terminal run with a recorded backend handle has not been finished yet;
+/// the sweeper finishes it and the engine clears the handle once it has.
+pub async fn list_unfinished_terminal_runs(conn: &mut PgConnection) -> Result<Vec<RunId>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id
+        FROM runs
+        WHERE state = ANY($1::text[]) AND backend_handle IS NOT NULL
+        ORDER BY id
+        "#,
+        &terminal_states()
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| parse_id("run", row.id))
+        .collect()
+}
+
+/// The terminal run states, as the text the `runs.state` column stores.
+fn terminal_states() -> Vec<String> {
+    daimyo_types::run::RunState::ALL
+        .iter()
+        .filter(|state| state.is_terminal())
+        .map(|state| state.to_string())
+        .collect()
 }

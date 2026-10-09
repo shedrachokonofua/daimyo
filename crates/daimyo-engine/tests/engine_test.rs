@@ -1,0 +1,1175 @@
+//! Integration tests for the run engine (§8.2–8.5).
+//!
+//! These need the dev stack: `task dev:up`, then
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-engine`.
+//! Each test migrates its own database, so they run in parallel.
+
+mod agent;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use daimyo_authz::Authorizer;
+use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys, StaticSecrets};
+use daimyo_config::CompiledOperation;
+use daimyo_engine::{Admission, AuthzSource, CreateRun, Engine, EngineConfig, ListRuns};
+use daimyo_identity::{LocalSigner, RunTokenIssuer, Signer};
+use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
+use daimyo_store::runs::{self, RunRow};
+use daimyo_store::{Store, run_events};
+use daimyo_types::contract::Blocked;
+use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources};
+use daimyo_types::grants::SecretString;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::run::{FailureReason, RunState, TriggerInfo, TriggerKind};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use agent::{Mode, ScriptedAgent};
+
+/// The org every test runs in.
+const ORG: &str = "seven30";
+/// The project the test agents belong to.
+const PROJECT: &str = "marrow";
+/// The agent whose output schema accepts the echo result.
+const AGENT: &str = "marrow";
+/// The agent whose output schema rejects the echo result.
+const STRICT_AGENT: &str = "marrow-strict";
+
+/// The maintenance database URL; tests create their own database inside it.
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+/// Rewrites a `postgres://user:pass@host:port/db` URL for another role and database.
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+/// Creates an empty database and returns its owner URL.
+async fn fresh_database() -> String {
+    let base = base_url();
+    let name = format!(
+        "daimyo_test_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
+    let mut conn = PgConnection::connect(&base).await.expect("connect");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut conn)
+        .await
+        .expect("create database");
+    conn.close().await.expect("close");
+    url_for(&base, "daimyo", &name)
+}
+
+/// The database name at the end of a URL.
+fn db_name(url: &str) -> String {
+    url.rsplit('/').next().unwrap_or("daimyo").to_owned()
+}
+
+/// A model gateway that records what the broker asked of it.
+struct RecordingKeys {
+    created: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
+    next: AtomicU64,
+}
+
+impl RecordingKeys {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            created: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    fn created(&self) -> Vec<String> {
+        self.created.lock().expect("lock").clone()
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl ModelKeys for RecordingKeys {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        let id = format!("key-{}", self.next.fetch_add(1, Ordering::SeqCst));
+        self.created.lock().expect("lock").push(id.clone());
+        Ok((id, SecretString::new("sk-test")))
+    }
+
+    async fn delete(&self, key_id: &str) -> daimyo_broker::Result<()> {
+        self.deleted.lock().expect("lock").push(key_id.to_owned());
+        Ok(())
+    }
+}
+
+/// A backend that records its calls and can make its instances vanish.
+struct RecordingBackend {
+    inner: daimyo_launcher::FakeBackend,
+    calls: Mutex<Vec<String>>,
+    gone: std::sync::atomic::AtomicBool,
+}
+
+impl RecordingBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: daimyo_launcher::FakeBackend::new(),
+            calls: Mutex::new(Vec::new()),
+            gone: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("lock").clone()
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.calls()
+            .into_iter()
+            .filter(|entry| entry == call)
+            .count()
+    }
+
+    /// Makes every instance look gone, as if the pod had been deleted.
+    fn vanish(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Backend for RecordingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.calls.lock().expect("lock").push("start".to_owned());
+        self.inner.start(spec).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if self.gone.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.calls.lock().expect("lock").push("locate".to_owned());
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.calls.lock().expect("lock").push("finish".to_owned());
+        self.inner.finish(handle).await
+    }
+}
+
+/// The org's baseline authorizer; M1 loads no `Policy` resources.
+struct BaselineAuthz(Arc<Authorizer>);
+
+#[async_trait]
+impl AuthzSource for BaselineAuthz {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        Ok(self.0.clone())
+    }
+}
+
+/// One test's database, engine wiring and seed data.
+struct Harness {
+    owner_url: String,
+    store: Store,
+    backend: Arc<RecordingBackend>,
+    keys: Arc<RecordingKeys>,
+    org: OrgName,
+    project: ProjectName,
+}
+
+impl Harness {
+    /// Migrates a fresh database and seeds the org, its agents and their endpoints.
+    async fn new(concurrent_runs: Option<u32>) -> Self {
+        // The engine logs why a supervision step failed; without a subscriber
+        // those warnings vanish and a timeout is the only symptom.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_test_writer()
+            .try_init();
+        let owner_url = fresh_database().await;
+        Store::migrate(&owner_url).await.expect("migrate");
+        let store = Store::connect(
+            &url_for(&owner_url, "daimyo_api", &db_name(&owner_url)),
+            &owner_url,
+        )
+        .await
+        .expect("connect");
+        let org = OrgName::new(ORG).unwrap();
+        let project = ProjectName::new(PROJECT).unwrap();
+
+        let mut spec = serde_json::to_value(OrgSpec {
+            issuers: Vec::new(),
+            namespaces: daimyo_types::crd::Namespaces {
+                config: "org-seven30".to_owned(),
+                runs: "seven30-runs".to_owned(),
+            },
+            quotas: Quotas {
+                concurrent_runs,
+                concurrent_sandboxes: None,
+            },
+            budget: Default::default(),
+            storage: daimyo_types::crd::Storage {
+                bucket: "daimyo-seven30".to_owned(),
+            },
+            secrets: daimyo_types::crd::Secrets {
+                openbao_path: "orgs/seven30".to_owned(),
+            },
+            webhooks: Vec::new(),
+            git: None,
+        })
+        .unwrap();
+        // The spec is stored as the CR's `spec` object, which is what the API reads.
+        if let Some(object) = spec.as_object_mut() {
+            object.remove("git");
+        }
+        let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+        daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 1)
+            .await
+            .expect("org");
+        for (agent, output_schema) in [
+            (AGENT, json!({"type": "object", "required": ["echo"]})),
+            (
+                STRICT_AGENT,
+                json!({"type": "object", "required": ["result"]}),
+            ),
+        ] {
+            seed_agent(&mut conn, &org, &project, agent, output_schema).await;
+        }
+        conn.close().await.expect("close");
+
+        Self {
+            owner_url,
+            store,
+            backend: RecordingBackend::new(),
+            keys: RecordingKeys::new(),
+            org,
+            project,
+        }
+    }
+
+    /// Engine dependencies with a fast lease so adoption is quick to test.
+    fn deps(&self, lease_ttl: Duration) -> Arc<daimyo_engine::EngineDeps> {
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
+        let issuer = Arc::new(RunTokenIssuer::new(
+            Url::parse("https://daimyo.test").expect("url"),
+            signer,
+        ));
+        let broker = Arc::new(Broker::new(
+            self.keys.clone(),
+            Arc::new(StaticSecrets::new()),
+            issuer,
+            BrokerConfig::new(
+                Url::parse("http://litellm.test").expect("url"),
+                Url::parse("http://daimyo.test").expect("url"),
+            ),
+        ));
+        let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
+        Arc::new(daimyo_engine::EngineDeps {
+            store: self.store.share(),
+            backend: self.backend.clone(),
+            broker,
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(BaselineAuthz(authorizer)),
+            cfg: EngineConfig {
+                replica_id: format!("test-{}", ulid::Ulid::generate()),
+                lease_ttl,
+                lease_renew: lease_ttl / 4,
+                cancel_grace: Duration::from_millis(500),
+                poll_interval: Duration::from_millis(20),
+                adoption_interval: Duration::from_millis(20),
+                ..EngineConfig::default()
+            },
+        })
+    }
+
+    /// Engine dependencies with a caller-supplied backend.
+    fn deps_with_backend(
+        &self,
+        lease_ttl: Duration,
+        backend: Arc<dyn Backend>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
+        let issuer = Arc::new(RunTokenIssuer::new(
+            Url::parse("https://daimyo.test").expect("url"),
+            signer,
+        ));
+        let broker = Arc::new(Broker::new(
+            self.keys.clone(),
+            Arc::new(StaticSecrets::new()),
+            issuer,
+            BrokerConfig::new(
+                Url::parse("http://litellm.test").expect("url"),
+                Url::parse("http://daimyo.test").expect("url"),
+            ),
+        ));
+        let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
+        let deps = Arc::new(daimyo_engine::EngineDeps {
+            store: self.store.share(),
+            backend,
+            broker,
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(BaselineAuthz(authorizer)),
+            cfg: EngineConfig {
+                replica_id: format!("test-{}", ulid::Ulid::generate()),
+                lease_ttl,
+                lease_renew: lease_ttl / 4,
+                cancel_grace: Duration::from_millis(500),
+                poll_interval: Duration::from_millis(20),
+                adoption_interval: Duration::from_millis(20),
+                ..EngineConfig::default()
+            },
+        });
+        deps
+    }
+
+    /// Admission over the harness's engine dependencies.
+    fn admission(&self, lease_ttl: Duration) -> Admission {
+        Admission::new(self.deps(lease_ttl))
+    }
+
+    /// The principal every test acts as.
+    fn principal(&self) -> Principal {
+        Principal::User {
+            org: self.org.clone(),
+            id: "shdrch".to_owned(),
+            groups: Vec::new(),
+        }
+    }
+
+    /// A create request for `agent` and `input`.
+    fn request(&self, agent: &str, input: Value) -> CreateRun {
+        CreateRun {
+            org: self.org.clone(),
+            project: self.project.clone(),
+            agent: AgentName::new(agent).unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            input,
+            endpoint: None,
+            idempotency_key: ulid::Ulid::generate().to_string(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            deadline: None,
+        }
+    }
+
+    /// Reads a run row straight from the engine pool.
+    async fn row(&self, run: &RunId) -> RunRow {
+        let mut conn = PgConnection::connect(&self.owner_url)
+            .await
+            .expect("connect");
+        let row = runs::get(&mut conn, run).await.expect("get").expect("row");
+        conn.close().await.expect("close");
+        row
+    }
+
+    /// The events of a run, oldest first.
+    async fn events(&self, run: &RunId) -> Vec<daimyo_store::run_events::EventRow> {
+        let mut conn = PgConnection::connect(&self.owner_url)
+            .await
+            .expect("connect");
+        let rows = run_events::list_after(&mut conn, run, None, 100)
+            .await
+            .expect("events");
+        conn.close().await.expect("close");
+        rows
+    }
+
+    /// Waits for a run to reach a terminal state and be cleaned up.
+    ///
+    /// The engine commits the terminal transition and only then revokes the
+    /// grants and finishes the backend instance, so a test that asserts on the
+    /// cleanup must wait for the revocation to land, not just the state.
+    async fn terminal(&self, run: &RunId) -> RunRow {
+        for _ in 0..600 {
+            let row = self.row(run).await;
+            if row.state.is_terminal() && self.cleaned_up(run).await {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("run {run} never reached a terminal state");
+    }
+
+    /// Whether every grant the run was issued has been revoked.
+    async fn cleaned_up(&self, run: &RunId) -> bool {
+        let mut conn = match PgConnection::connect(&self.owner_url).await {
+            Ok(conn) => conn,
+            Err(_) => return false,
+        };
+        let unrevoked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM grants_issued WHERE run_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(run.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap_or(1);
+        let _ = conn.close().await;
+        unrevoked == 0
+    }
+}
+
+/// Seeds one agent, its revision and its `stable` endpoint.
+async fn seed_agent(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &str,
+    output_schema: Value,
+) {
+    let compiled = daimyo_config::CompiledRevision {
+        image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".repeat(1),
+        contract: "v1".to_owned(),
+        operations: vec![CompiledOperation {
+            name: OperationName::new("say").unwrap(),
+            input_schema: json!({"type": "object"}),
+            output_schema,
+            deadline: None,
+        }],
+        resources: Resources {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+        },
+        grants: vec![GrantSpec {
+            name: "models".to_owned(),
+            model: Some(ModelGrant {
+                models: vec!["marrow-author".to_owned()],
+                budget_usd: Some(5.0),
+            }),
+            git: None,
+            http: None,
+        }],
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        config: ConfigRef {
+            bundle: "marrow".to_owned(),
+            version: 7,
+        },
+        config_contents: json!({"prompt": "be useful"}),
+        content_hash: format!("hash-{agent}"),
+    };
+    let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
+    daimyo_store::agents::upsert(conn, org.as_str(), project.as_str(), agent, &json!({}), 1)
+        .await
+        .expect("agent");
+    daimyo_store::revisions::insert(
+        conn,
+        org.as_str(),
+        agent,
+        "r-1",
+        &format!("hash-{agent}"),
+        &compiled,
+    )
+    .await
+    .expect("revision");
+    daimyo_store::revisions::set_ready(conn, org.as_str(), agent, "r-1", true, &json!([]))
+        .await
+        .expect("ready");
+    daimyo_store::endpoints::upsert(conn, org.as_str(), agent, "stable", "r-1", None, None)
+        .await
+        .expect("endpoint");
+}
+
+/// Starts an engine and returns the handle plus its shutdown token.
+fn start_engine(
+    deps: Arc<daimyo_engine::EngineDeps>,
+) -> (tokio::task::JoinHandle<()>, CancellationToken) {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { Engine::new(deps).run(token).await });
+    (handle, shutdown)
+}
+
+/// A problem's status and extra member.
+fn extra(problem: &Problem, key: &str) -> Value {
+    problem.extra.get(key).cloned().unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    let request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    let created = admission
+        .create_run(&principal, &request)
+        .await
+        .expect("admitted");
+    assert_eq!(created.state, RunState::Admitted);
+    assert_eq!(created.revision.to_string(), "r-1");
+
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.failure_reason, None);
+    assert_eq!(row.result, Some(json!({"echo": {"opportunity": "0550"}})));
+    assert_eq!(harness.backend.count("start"), 1);
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(harness.keys.created(), vec!["key-1".to_owned()]);
+    assert_eq!(
+        harness.keys.deleted(),
+        vec!["key-1".to_owned()],
+        "grants are revoked"
+    );
+
+    let states: Vec<String> = harness
+        .events(&created.id)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == daimyo_types::events::RUN_STATE_V1)
+        .map(|event| {
+            event.event.data["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(states, vec!["admitted", "starting", "running", "succeeded"]);
+    let relayed = harness
+        .events(&created.id)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == daimyo_types::events::RUN_EVENT_V1)
+        .count();
+    assert!(relayed >= 1, "the agent's text event is relayed");
+}
+
+#[tokio::test]
+async fn schema_invalid_result_fails_with_reason_schema() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(STRICT_AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Schema));
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+#[tokio::test]
+async fn blocked_result_becomes_needs_review() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Blocked).await);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "blocked"})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::NeedsReview);
+    assert_eq!(row.failure_reason, None);
+    let blocked: Blocked =
+        serde_json::from_value(row.blocked.expect("blocked payload")).expect("blocked");
+    assert_eq!(blocked.reason, "needs-input");
+    assert_eq!(backend.count("finish"), 1);
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+#[tokio::test]
+async fn agent_failure_becomes_failed_with_reason_agent_error() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Failed).await);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "failed"})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::AgentError));
+    assert_eq!(backend.count("finish"), 1);
+}
+
+#[tokio::test]
+async fn deadline_ends_the_run_in_timed_out() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let mut request = harness.request(AGENT, json!({"sleepMs": 60_000}));
+    request.deadline = Some(Duration::from_secs(1));
+    let created = admission
+        .create_run(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+#[tokio::test]
+async fn the_same_idempotency_key_returns_the_same_run() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    let request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    let first = admission
+        .create_run(&principal, &request)
+        .await
+        .expect("first");
+    let second = admission
+        .create_run(&principal, &request)
+        .await
+        .expect("second");
+    assert_eq!(first.id, second.id);
+
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    conn.close().await.expect("close");
+    assert_eq!(count, 1, "a repeated key creates no second row");
+}
+
+#[tokio::test]
+async fn quota_rejection_records_a_rejected_run() {
+    let harness = Harness::new(Some(1)).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+
+    let first = admission
+        .create_run(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .await
+        .expect("first admitted");
+    assert_eq!(first.state, RunState::Admitted);
+
+    let problem = admission
+        .create_run(&principal, &harness.request(AGENT, json!({"n": 2})))
+        .await
+        .expect_err("quota exceeded");
+    assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
+    assert_eq!(problem.status(), 429);
+    assert_eq!(extra(&problem, "limit"), json!(1));
+    assert!(extra(&problem, "retry_after").is_number());
+
+    let row = harness.row(&first.id).await;
+    assert_eq!(row.state, RunState::Admitted);
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let rejected: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE state = 'rejected'")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    let reason: String =
+        sqlx::query_scalar("SELECT failure_reason FROM runs WHERE state = 'rejected'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("reason");
+    conn.close().await.expect("close");
+    assert_eq!(rejected, 1);
+    assert_eq!(reason, "limits");
+}
+
+#[tokio::test]
+async fn policy_denial_creates_no_row() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let outsider = Principal::User {
+        org: OrgName::new("beta").unwrap(),
+        id: "mallory".to_owned(),
+        groups: Vec::new(),
+    };
+    let problem = admission
+        .create_run(&outsider, &harness.request(AGENT, json!({"x": 1})))
+        .await
+        .expect_err("policy denied");
+    assert_eq!(problem.kind, ProblemKind::PolicyDenied);
+    assert_eq!(problem.status(), 403);
+    assert!(
+        extra(&problem, "policies")
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    );
+
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM runs")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    conn.close().await.expect("close");
+    assert_eq!(count, 0, "a denied request creates no run row");
+}
+
+#[tokio::test]
+async fn cross_org_reads_are_policy_denied() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let outsider = Principal::User {
+        org: OrgName::new("beta").unwrap(),
+        id: "mallory".to_owned(),
+        groups: Vec::new(),
+    };
+    assert_eq!(
+        admission
+            .get(&outsider, &created.id)
+            .await
+            .expect_err("denied")
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+    assert_eq!(
+        admission
+            .cancel(&outsider, &created.id)
+            .await
+            .expect_err("denied")
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+    assert_eq!(
+        admission
+            .list(
+                &outsider,
+                &ListRuns {
+                    org: Some(harness.org.clone()),
+                    limit: 10,
+                    ..ListRuns::default()
+                },
+            )
+            .await
+            .expect_err("denied")
+            .kind,
+        ProblemKind::PolicyDenied
+    );
+    // The owner reads it back.
+    assert_eq!(
+        admission
+            .get(&harness.principal(), &created.id)
+            .await
+            .expect("read")
+            .id,
+        created.id
+    );
+}
+
+#[tokio::test]
+async fn invalid_input_is_rejected_with_schema_errors() {
+    let harness = Harness::new(None).await;
+    let mut request = harness.request(AGENT, json!({"x": 1}));
+    // The operation's input schema is `{"type": "object"}`; a string is not.
+    request.input = json!("not an object");
+    let problem = harness
+        .admission(Duration::from_secs(30))
+        .create_run(&harness.principal(), &request)
+        .await
+        .expect_err("invalid input");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+    assert_eq!(problem.status(), 422);
+    assert!(
+        extra(&problem, "errors")
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn an_unready_revision_is_a_revision_not_ready_problem() {
+    let harness = Harness::new(None).await;
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    daimyo_store::revisions::set_ready(
+        conn_as_mut(&mut conn),
+        ORG,
+        AGENT,
+        "r-1",
+        false,
+        &json!([]),
+    )
+    .await
+    .expect("unready");
+    conn.close().await.expect("close");
+    let problem = harness
+        .admission(Duration::from_secs(30))
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect_err("not ready");
+    assert_eq!(problem.kind, ProblemKind::RevisionNotReady);
+    assert_eq!(problem.status(), 409);
+}
+
+#[tokio::test]
+async fn killing_the_engine_mid_run_lets_another_replica_finish_it() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_millis(600));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 4_000})),
+        )
+        .await
+        .expect("admitted");
+
+    let (first, first_shutdown) = start_engine(deps.clone());
+    // Wait until the run is streaming, then kill the replica without a shutdown.
+    for _ in 0..200 {
+        if harness.row(&created.id).await.state == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(harness.row(&created.id).await.state, RunState::Running);
+    first.abort();
+    let _ = first_shutdown;
+
+    // The lease expires; a second replica adopts the run and finishes it. It
+    // has its own replica id: a crashed replica's lease and lock belong to a
+    // different owner than the adopter's.
+    let (second, second_shutdown) = start_engine(harness.deps(Duration::from_millis(600)));
+    let row = harness.terminal(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(row.result, Some(json!({"echo": {"sleepMs": 4_000}})));
+    assert_eq!(
+        harness.row(&created.id).await.a2a_task_id.as_deref(),
+        Some("task-1"),
+        "the adopted run resubscribed to the task the first replica recorded"
+    );
+    assert_eq!(
+        harness.backend.count("start"),
+        1,
+        "adoption does not start a second instance"
+    );
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_vanished_backend_instance_ends_the_run_in_lost() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_millis(600));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 4_000})),
+        )
+        .await
+        .expect("admitted");
+
+    let (first, first_shutdown) = start_engine(deps.clone());
+    for _ in 0..200 {
+        if harness.row(&created.id).await.state == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(harness.row(&created.id).await.state, RunState::Running);
+    first.abort();
+    let _ = first_shutdown;
+    harness.backend.vanish();
+
+    let (second, second_shutdown) = start_engine(harness.deps(Duration::from_millis(600)));
+    let row = harness.terminal(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+#[tokio::test]
+async fn an_admitted_run_past_its_deadline_is_not_stranded() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_millis(600));
+    let mut request = harness.request(AGENT, json!({"sleepMs": 5_000}));
+    request.deadline = Some(Duration::from_millis(300));
+    let created = admission
+        .create_run(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+    // No engine runs, so nobody claims it and its deadline passes.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_millis(600)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert!(row.state.is_terminal());
+    assert_eq!(
+        harness.keys.created().len(),
+        0,
+        "no grants are minted for a run that never launches"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_running_run_ends_in_canceled() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 60_000})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    for _ in 0..200 {
+        if harness.row(&created.id).await.state == RunState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let canceled = admission
+        .cancel(&harness.principal(), &created.id)
+        .await
+        .expect("cancel");
+    assert_eq!(canceled.state, RunState::Running);
+
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert_eq!(harness.backend.count("finish"), 1);
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_start_failure_ends_the_run_in_failed_start() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(FailingBackend::new());
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, RunState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    assert_eq!(
+        backend.count("finish"),
+        0,
+        "a run that never started has nothing to finish"
+    );
+    assert_eq!(
+        harness.keys.deleted(),
+        vec!["key-1".to_owned()],
+        "minted grants are still revoked"
+    );
+}
+
+#[tokio::test]
+async fn listing_runs_pages_newest_first() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let created = admission
+            .create_run(&principal, &harness.request(AGENT, json!({"n": n})))
+            .await
+            .expect("admitted");
+        ids.push(created.id);
+    }
+    let page = admission
+        .list(
+            &principal,
+            &ListRuns {
+                limit: 2,
+                ..ListRuns::default()
+            },
+        )
+        .await
+        .expect("page");
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].id, ids[2]);
+    assert!(page.next_cursor.is_some());
+
+    let next = admission
+        .list(
+            &principal,
+            &ListRuns {
+                limit: 2,
+                cursor: page.next_cursor,
+                ..ListRuns::default()
+            },
+        )
+        .await
+        .expect("page");
+    assert_eq!(next.items.len(), 1);
+    assert_eq!(next.items[0].id, ids[0]);
+    assert!(next.next_cursor.is_none());
+}
+
+/// A backend that serves the scripted agent, so tests can drive blocked and failed.
+struct ScriptedBackend {
+    agent: ScriptedAgent,
+    calls: Mutex<Vec<String>>,
+}
+
+impl ScriptedBackend {
+    /// Starts the scripted agent this backend serves.
+    ///
+    /// The mode is read from the run input, so one agent serves every mode;
+    /// `mode` only documents what the caller built this backend for.
+    async fn new(mode: Mode) -> Self {
+        let _ = mode;
+        Self {
+            agent: ScriptedAgent::spawn().await,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.calls
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|entry| *entry == call)
+            .count()
+    }
+}
+
+#[async_trait]
+impl Backend for ScriptedBackend {
+    async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.calls.lock().expect("lock").push("start".to_owned());
+        Ok((Handle(json!({"run": "scripted"})), self.agent.url().clone()))
+    }
+
+    async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.calls.lock().expect("lock").push("locate".to_owned());
+        Ok(Some(self.agent.url().clone()))
+    }
+
+    async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
+        self.calls.lock().expect("lock").push("finish".to_owned());
+        Ok(())
+    }
+}
+
+/// A backend whose start always fails.
+struct FailingBackend {
+    calls: Mutex<Vec<String>>,
+}
+
+impl FailingBackend {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn count(&self, call: &str) -> usize {
+        self.calls
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|entry| *entry == call)
+            .count()
+    }
+}
+
+#[async_trait]
+impl Backend for FailingBackend {
+    async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.calls.lock().expect("lock").push("start".to_owned());
+        Err(LaunchError::Handle(
+            "the test backend refuses to start".to_owned(),
+        ))
+    }
+
+    async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        Ok(None)
+    }
+
+    async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
+        self.calls.lock().expect("lock").push("finish".to_owned());
+        Ok(())
+    }
+}
+
+/// Borrows a connection as the mutable reference the store functions take.
+fn conn_as_mut(conn: &mut PgConnection) -> &mut PgConnection {
+    conn
+}

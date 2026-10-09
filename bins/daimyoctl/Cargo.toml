@@ -15,11 +15,13 @@ path = "src/main.rs"
 daimyo-types.workspace = true
 daimyo-api.workspace = true
 clap.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["form"] }
 tokio.workspace = true
+futures.workspace = true
+ulid.workspace = true
+anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-anyhow.workspace = true

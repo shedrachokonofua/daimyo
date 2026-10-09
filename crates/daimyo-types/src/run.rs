@@ -136,6 +136,22 @@ pub enum FailureReason {
     Limits,
 }
 
+impl FailureReason {
+    /// Every failure reason, in declaration order.
+    pub const ALL: [FailureReason; 10] = [
+        FailureReason::Start,
+        FailureReason::Crash,
+        FailureReason::Lost,
+        FailureReason::Timeout,
+        FailureReason::Budget,
+        FailureReason::Schema,
+        FailureReason::AgentError,
+        FailureReason::Canceled,
+        FailureReason::Policy,
+        FailureReason::Limits,
+    ];
+}
+
 impl FromStr for FailureReason {
     type Err = String;
 

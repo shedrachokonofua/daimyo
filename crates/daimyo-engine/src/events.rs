@@ -1,0 +1,72 @@
+//! The CloudEvents a run emits (§12.1).
+
+use daimyo_types::events::{
+    CloudEvent, RUN_EVENT_V1, RUN_STATE_V1, RunSubjectKind, run_subject, source,
+};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RunId};
+use daimyo_types::run::{FailureReason, RunState};
+use serde_json::{Value, json};
+
+/// The coordinates every event of one run repeats.
+#[derive(Clone, Debug)]
+pub struct RunEvents {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    run: RunId,
+}
+
+impl RunEvents {
+    /// Events for the run at these coordinates.
+    pub fn new(org: &OrgName, project: &ProjectName, agent: &AgentName, run: &RunId) -> Self {
+        Self {
+            org: org.clone(),
+            project: project.clone(),
+            agent: agent.clone(),
+            run: run.clone(),
+        }
+    }
+
+    /// A `daimyo.run.state.v1` event with data `{state, reason}` (§8.1).
+    ///
+    /// The sequence is a placeholder: `runs::transition` overwrites it with the
+    /// one the database assigns.
+    pub fn state(&self, state: RunState, reason: Option<FailureReason>) -> CloudEvent {
+        CloudEvent::new(
+            source(&self.org, &self.project),
+            self.subject(),
+            RUN_STATE_V1,
+            0,
+            json!({ "state": state.to_string(), "reason": reason.map(|r| r.to_string()) }),
+        )
+    }
+
+    /// A `daimyo.run.event.v1` event carrying one relayed agent event (§8.4).
+    pub fn progress(&self, data: &Value) -> CloudEvent {
+        CloudEvent::new(
+            source(&self.org, &self.project),
+            self.subject(),
+            RUN_EVENT_V1,
+            0,
+            data.clone(),
+        )
+    }
+
+    /// The NATS subject a state transition is published on (§12.2).
+    pub fn state_subject(&self) -> String {
+        self.subject_for(RunSubjectKind::State)
+    }
+
+    /// The NATS subject a progress event is published on (§12.2).
+    pub fn event_subject(&self) -> String {
+        self.subject_for(RunSubjectKind::Event)
+    }
+
+    fn subject(&self) -> String {
+        format!("agents/{}/runs/{}", self.agent, self.run)
+    }
+
+    fn subject_for(&self, kind: RunSubjectKind) -> String {
+        run_subject(&self.org, &self.project, &self.agent, &self.run, kind)
+    }
+}

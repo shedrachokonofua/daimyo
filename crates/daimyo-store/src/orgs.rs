@@ -63,3 +63,27 @@ pub async fn get(conn: &mut PgConnection, org_id: &str) -> Result<Option<OrgRow>
         updated_at: row.updated_at,
     }))
 }
+
+/// Lists every org, ordered by name.
+///
+/// Cross-org by nature, so callers pass an engine-pool connection.
+pub async fn list(conn: &mut PgConnection) -> Result<Vec<OrgRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT org_id, spec, generation, updated_at
+        FROM orgs
+        ORDER BY org_id
+        "#
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| OrgRow {
+            org_id: row.org_id,
+            spec: row.spec,
+            generation: row.generation,
+            updated_at: row.updated_at,
+        })
+        .collect())
+}

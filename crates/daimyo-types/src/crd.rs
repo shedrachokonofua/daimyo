@@ -255,6 +255,16 @@ pub struct Secrets {
     pub openbao_path: String,
 }
 
+/// The org's Git host (§9.1).
+///
+/// The base URL every `git` grant of the org points its sidecar at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConfig {
+    /// GitLab base URL, e.g. `https://gitlab.home.shdr.ch`.
+    pub base_url: Url,
+}
+
 /// How an inbound webhook is verified (§12.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -306,6 +316,11 @@ pub struct OrgSpec {
     pub storage: Storage,
     /// Secret storage.
     pub secrets: Secrets,
+    /// Git host the org's `git` grants point at (§9.1).
+    ///
+    /// Optional; the server's configured GitLab base URL is the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitConfig>,
     /// Declared webhooks.
     #[serde(default)]
     pub webhooks: Vec<Webhook>,
@@ -497,6 +512,7 @@ pub struct TriggerSpec {
 /// Which revision an endpoint routes to (§6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(with = "String")]
 pub enum RevisionRef {
     /// The newest ready revision.
     Latest,
@@ -752,6 +768,7 @@ mod tests {
             "budget": { "monthlyUsd": 500.0 },
             "storage": { "bucket": "daimyo-seven30" },
             "secrets": { "openbaoPath": "orgs/seven30" },
+            "git": { "baseUrl": "https://gitlab.home.shdr.ch" },
             "webhooks": [
                 { "name": "gitlab", "verify": { "gitlabToken": { "secret": "orgs/seven30/webhooks/gitlab" } } },
                 { "name": "ci", "verify": { "hmacSha256": { "secret": "orgs/seven30/webhooks/ci" } } }
@@ -763,11 +780,28 @@ mod tests {
         assert_eq!(spec.namespaces.runs, "seven30-runs");
         assert_eq!(spec.quotas.concurrent_runs(), 10);
         assert_eq!(spec.budget.monthly_usd, Some(500.0));
-        assert_eq!(spec.webhooks[0].name, "gitlab");
+        assert_eq!(
+            spec.git.as_ref().unwrap().base_url.as_str(),
+            "https://gitlab.home.shdr.ch/"
+        );
         assert!(matches!(
             spec.webhooks[1].verify,
             WebhookVerify::HmacSha256 { .. }
         ));
+    }
+
+    #[test]
+    fn org_spec_git_is_optional() {
+        let spec: OrgSpec = serde_json::from_value(json!({
+            "issuers": [],
+            "namespaces": { "config": "org-seven30", "runs": "seven30-runs" },
+            "storage": { "bucket": "daimyo-seven30" },
+            "secrets": { "openbaoPath": "orgs/seven30" }
+        }))
+        .unwrap();
+        assert!(spec.git.is_none());
+        let rendered = serde_json::to_value(&spec).unwrap();
+        assert!(rendered["git"].is_null(), "git must be omitted when unset");
     }
 
     #[test]

@@ -123,7 +123,8 @@ impl Authenticator {
         let kid = jwt::unverified_kid(bearer)?.ok_or(AuthError::UnknownKey)?;
         let keys = self.keys_for(issuer, &kid).await?;
         let key = keys.find(&kid).ok_or(AuthError::UnknownKey)?;
-        let claims: Value = jwt::verify_es256(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))?;
+        let claims: Value =
+            jwt::verify_es256(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))?;
         map_external(org, issuer, &claims)
     }
 
@@ -199,7 +200,11 @@ struct RunTokenClaims {
     act: Option<Actor>,
 }
 
-fn map_external(org: &OrgName, issuer: &IssuerConfig, claims: &Value) -> Result<Principal, AuthError> {
+fn map_external(
+    org: &OrgName,
+    issuer: &IssuerConfig,
+    claims: &Value,
+) -> Result<Principal, AuthError> {
     let id = claims
         .get(&issuer.principal_claim)
         .and_then(Value::as_str)
@@ -251,10 +256,7 @@ fn map_run(org: &OrgName, claims: RunTokenClaims) -> Result<Principal, AuthError
     if claims.org != org.as_str() {
         return Err(AuthError::InvalidRunToken);
     }
-    let expected = format!(
-        "run:{}/{}/{}/",
-        claims.org, claims.project, claims.agent
-    );
+    let expected = format!("run:{}/{}/{}/", claims.org, claims.project, claims.agent);
     let run_id = claims
         .sub
         .strip_prefix(&expected)
@@ -297,7 +299,6 @@ async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &Url) -> Result<Jwks, Auth
         .map_err(|err| AuthError::JwksUnavailable(err.to_string()))?;
     Jwks::from_value(&body).map_err(|err| AuthError::JwksUnavailable(err.to_string()))
 }
-
 
 impl Clone for CachedJwks {
     fn clone(&self) -> Self {

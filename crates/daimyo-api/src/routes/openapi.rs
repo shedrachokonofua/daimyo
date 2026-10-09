@@ -1,0 +1,84 @@
+//! The generated OpenAPI 3.1 document (§14.1).
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+
+use crate::dto::{
+    AgentView, CreateRunRequest, EndpointView, JsonDoc, ListRunsQuery, Page, ProblemDoc,
+    RevisionView, RunView,
+};
+use crate::state::ApiState;
+
+/// The Daimyo REST API.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Daimyo API",
+        version = "0.1.0",
+        description = "Control plane for Daimyo agent runs."
+    ),
+    paths(
+        crate::routes::runs::create_run,
+        crate::routes::runs::list_runs,
+        crate::routes::runs::get_run,
+        crate::routes::runs::cancel_run,
+        crate::routes::runs::run_events,
+        crate::routes::agents::list_agents,
+        crate::routes::meta::openid_configuration,
+        crate::routes::meta::jwks,
+        crate::routes::meta::healthz,
+        crate::routes::meta::readyz,
+    ),
+    components(schemas(
+        RunView,
+        Page<RunView>,
+        AgentView,
+        Page<AgentView>,
+        RevisionView,
+        EndpointView,
+        CreateRunRequest,
+        ListRunsQuery, JsonDoc, ProblemDoc,
+    )),
+    modifiers(&BearerSecurity),
+    tags(
+        (name = "runs", description = "Start, read and cancel runs."),
+        (name = "agents", description = "Read agents, their revisions and endpoints."),
+        (name = "meta", description = "Discovery, keys and probes."),
+    )
+)]
+struct ApiDoc;
+
+/// Bearer authentication, described once for the whole document.
+struct BearerSecurity;
+
+impl Modify for BearerSecurity {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "bearer",
+                SecurityScheme::Http(
+                    HttpBuilder::new()
+                        .scheme(HttpAuthScheme::Bearer)
+                        .bearer_format("JWT")
+                        .description(Some("An OIDC access token from the org's issuer."))
+                        .build(),
+                ),
+            );
+        }
+    }
+}
+
+/// `GET /v1/openapi.json`.
+pub async fn openapi(State(_state): State<Arc<ApiState>>) -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        Json(ApiDoc::openapi()),
+    )
+        .into_response()
+}

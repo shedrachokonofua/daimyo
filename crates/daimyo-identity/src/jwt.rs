@@ -91,8 +91,7 @@ pub fn unverified_claims(token: &str) -> Result<Value, AuthError> {
 
 /// Whether `earlier` is at least `interval` before `later`.
 pub fn elapsed_at_least(earlier: DateTime<Utc>, later: DateTime<Utc>, interval: Duration) -> bool {
-    later.signed_duration_since(earlier)
-        >= chrono::Duration::from_std(interval).unwrap_or_default()
+    later.signed_duration_since(earlier) >= chrono::Duration::from_std(interval).unwrap_or_default()
 }
 
 fn split(token: &str) -> Result<(&str, Signature), AuthError> {
@@ -126,7 +125,11 @@ fn uncompressed(key: &Es256PublicJwk) -> [u8; 65] {
     point
 }
 
-fn check_claims(claims: &Value, audiences: &[String], issuer: Option<&str>) -> Result<(), AuthError> {
+fn check_claims(
+    claims: &Value,
+    audiences: &[String],
+    issuer: Option<&str>,
+) -> Result<(), AuthError> {
     let iss = claims
         .get("iss")
         .and_then(Value::as_str)
@@ -167,10 +170,7 @@ fn audience_accepted(aud: Option<&Value>, audiences: &[String]) -> bool {
 fn unix_claim(claims: &Value, name: &str) -> Result<Option<i64>, AuthError> {
     match claims.get(name) {
         None => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .map(Some)
-            .ok_or(AuthError::InvalidClaims),
+        Some(Value::Number(number)) => number.as_i64().map(Some).ok_or(AuthError::InvalidClaims),
         Some(_) => Err(AuthError::InvalidClaims),
     }
 }

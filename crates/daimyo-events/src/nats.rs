@@ -61,6 +61,11 @@ impl NatsRouter {
     pub fn for_org(&self, org: &OrgName) -> &Context {
         self.orgs.get(org).unwrap_or(&self.default)
     }
+
+    /// The default account's JetStream context, for probes that have no org.
+    pub fn default_context(&self) -> &Context {
+        &self.default
+    }
 }
 
 async fn connect_context(conn: &NatsConn) -> Result<Context> {

@@ -1,9 +1,192 @@
-//! Daimyo command line client, including the agent conformance kit.
+//! Daimyo command line client (M1 subset).
 //!
-//! Task 0 ships the binary skeleton; the commands arrive with Task 12.
+//! `daimyoctl` talks to the Daimyo API over HTTP: it authenticates with an
+//! OIDC device flow, lists agents, starts runs and follows their events.
 #![warn(missing_docs)]
 
-/// Prints the usage line for the CLI.
-fn main() {
-    println!("usage: daimyoctl <login|agents|run|runs|workflows|tasks|sandbox|conformance>");
+mod client;
+mod commands;
+mod output;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+
+use client::{Client, ClientConfig, cached_token};
+
+/// The Daimyo command line client.
+#[derive(Debug, Parser)]
+#[command(name = "daimyoctl", version, about, long_about = None)]
+struct Cli {
+    /// Base URL of the Daimyo API.
+    #[arg(
+        long,
+        global = true,
+        env = "DAIMYO_SERVER",
+        default_value = "http://127.0.0.1:8080"
+    )]
+    server: String,
+    /// Bearer token; `DAIMYO_TOKEN` and the cached token are fallbacks.
+    #[arg(long, global = true, env = "DAIMYO_TOKEN")]
+    token: Option<String>,
+    /// Output format: `table` for humans, `json` for scripts.
+    #[arg(
+        short = 'o',
+        long,
+        global = true,
+        env = "DAIMYO_OUTPUT",
+        default_value = "table"
+    )]
+    output: String,
+    /// The subcommand to run.
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// What the CLI was asked to do.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Log in through the OIDC device flow and cache the token.
+    Login {
+        /// The OIDC issuer to authenticate against.
+        #[arg(long)]
+        issuer: String,
+        /// The OIDC client id.
+        #[arg(long, default_value = "daimyo")]
+        client_id: String,
+    },
+    /// List or read agents.
+    Agents {
+        /// `ls` lists every agent; `get <agent>` reads one.
+        #[command(subcommand)]
+        action: AgentsAction,
+    },
+    /// Start a run.
+    Run {
+        /// `<org>/<project>/<agent>.<operation>`.
+        target: String,
+        /// File holding the operation input as JSON.
+        #[arg(short, long)]
+        file: PathBuf,
+        /// Follow the run's events until it reaches a terminal state.
+        #[arg(long)]
+        follow: bool,
+        /// Idempotency key; a ULID is generated when absent.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Read, follow or cancel runs.
+    Runs {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: RunsAction,
+    },
+}
+
+/// The `agents` subcommands.
+#[derive(Debug, Subcommand)]
+enum AgentsAction {
+    /// List the org's agents.
+    Ls {
+        /// The organization.
+        org: String,
+    },
+    /// Read one agent.
+    Get {
+        /// The organization.
+        org: String,
+        /// The agent.
+        agent: String,
+    },
+}
+
+/// The `runs` subcommands.
+#[derive(Debug, Subcommand)]
+enum RunsAction {
+    /// List runs.
+    Ls {
+        /// The organization.
+        org: String,
+        /// Restrict to a project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Restrict to an agent.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Restrict to a state.
+        #[arg(long)]
+        state: Option<String>,
+        /// Maximum number of rows.
+        #[arg(long, default_value = "50")]
+        limit: u32,
+    },
+    /// Read one run.
+    Get {
+        /// The run id.
+        id: String,
+    },
+    /// Stream a run's events.
+    Events {
+        /// The run id.
+        id: String,
+        /// Resume after this sequence.
+        #[arg(long)]
+        after: Option<i64>,
+    },
+    /// Cancel a run.
+    Cancel {
+        /// The run id.
+        id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the selected subcommand.
+async fn run() -> anyhow::Result<std::process::ExitCode> {
+    let cli = Cli::parse();
+    let format = match cli.output.as_str() {
+        "json" => output::Format::Json,
+        "table" => output::Format::Table,
+        other => anyhow::bail!("unknown output format {other:?}; use table or json"),
+    };
+    let token = match cli.token.clone() {
+        Some(token) => Some(token),
+        None => cached_token()?,
+    };
+    let client = Client::new(ClientConfig {
+        server: cli.server.clone(),
+        token,
+    })?;
+
+    match cli.command {
+        Command::Login { issuer, client_id } => {
+            commands::login(&issuer, &client_id).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
+        Command::Agents { action } => commands::agents(&client, action, format).await,
+        Command::Run {
+            target,
+            file,
+            follow,
+            idempotency_key,
+        } => commands::run(&client, &target, &file, follow, idempotency_key, format).await,
+        Command::Runs { action } => commands::runs(&client, action, format).await,
+    }
+}
+
+/// Keeps [`Value`] referenced so the command modules can share one import.
+#[allow(dead_code)]
+fn _json() -> Value {
+    Value::Null
 }

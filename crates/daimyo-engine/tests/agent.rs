@@ -1,0 +1,212 @@
+//! A tiny in-test agent that reports blocked or failed (§13.4).
+//!
+//! `daimyo-a2a`'s `EchoAgent` only ever completes, so the engine tests that
+//! need a `blocked` or a `failed` terminal event point a backend at this one.
+//! The mode comes from the run input's `mode` field; anything else echoes.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use daimyo_a2a::{
+    JsonRpcError, JsonRpcRequest, JsonRpcResponse, Message, MessageSendParams, Part, Role,
+    StreamResult, Task, TaskState, TaskStatus, TaskStatusUpdateEvent,
+};
+
+/// The A2A `kind` discriminators, which `daimyo-a2a` keeps private.
+const KIND_MESSAGE: &str = "message";
+const KIND_STATUS_UPDATE: &str = "status-update";
+const KIND_TASK: &str = "task";
+use daimyo_types::contract::RunMessage;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use url::Url;
+
+/// How the scripted agent answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Emit one text event, then complete with the input echoed back.
+    Echo,
+    /// Complete with `{"blocked": {reason, details}}`.
+    Blocked,
+    /// End the task in state `failed`.
+    Failed,
+}
+
+/// A running scripted agent.
+#[derive(Clone, Debug)]
+pub struct ScriptedAgent {
+    base: Url,
+}
+
+impl ScriptedAgent {
+    /// Starts the agent and returns its handle.
+    pub async fn spawn() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let base: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
+        tokio::spawn(async move {
+            axum::serve(listener, router()).await.ok();
+        });
+        Self { base }
+    }
+
+    /// The base URL, with no trailing slash.
+    pub fn url(&self) -> &Url {
+        &self.base
+    }
+}
+
+fn router() -> Router {
+    Router::new()
+        .route("/readyz", get(|| async { StatusCode::OK }))
+        .route("/", post(rpc))
+}
+
+async fn rpc(headers: HeaderMap, body: String) -> Response {
+    if !headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .starts_with("application/json")
+    {
+        return failure(Value::Null, -32600, "content type must be application/json");
+    }
+    let Ok(request) = serde_json::from_str::<JsonRpcRequest<Value>>(&body) else {
+        return failure(Value::Null, -32600, "invalid request");
+    };
+    let Ok(params) =
+        serde_json::from_value::<MessageSendParams>(request.params.clone().unwrap_or(Value::Null))
+    else {
+        return failure(request.id.clone(), -32602, "invalid params");
+    };
+    let Some(data) = params
+        .message
+        .parts
+        .iter()
+        .find_map(Part::data_value)
+        .cloned()
+    else {
+        return failure(request.id.clone(), -32602, "message needs one data part");
+    };
+    let Ok(message) = serde_json::from_value::<RunMessage>(Value::Object(data)) else {
+        return failure(request.id.clone(), -32602, "run message did not decode");
+    };
+    let mode = match message.input.get("mode").and_then(Value::as_str) {
+        Some("blocked") => Mode::Blocked,
+        Some("failed") => Mode::Failed,
+        _ => Mode::Echo,
+    };
+    sse(request.id, events(mode, message.input))
+}
+
+/// The stream one mode produces: the opening task, one event, one terminal.
+fn events(mode: Mode, input: Value) -> impl futures::Stream<Item = StreamResult> + Send + 'static {
+    let task_id = "task-scripted".to_owned();
+    let opening = StreamResult::Task(Task {
+        kind: KIND_TASK.to_owned(),
+        id: task_id.clone(),
+        context_id: "ctx".to_owned(),
+        status: TaskStatus {
+            state: TaskState::Submitted,
+            message: None,
+            timestamp: None,
+        },
+        history: None,
+        artifacts: None,
+        metadata: None,
+    });
+    let working = status_event(
+        &task_id,
+        TaskState::Working,
+        json!({"type": "text", "text": "working"}),
+        false,
+    );
+    let terminal = match mode {
+        Mode::Echo => status_event(
+            &task_id,
+            TaskState::Completed,
+            json!({"result": {"echo": input}}),
+            true,
+        ),
+        Mode::Blocked => status_event(
+            &task_id,
+            TaskState::Completed,
+            json!({"blocked": {"reason": "needs-input", "details": {"field": "target"}}}),
+            true,
+        ),
+        Mode::Failed => status_event(
+            &task_id,
+            TaskState::Failed,
+            json!({"message": "the agent could not continue"}),
+            true,
+        ),
+    };
+    futures::stream::iter([opening, working, terminal])
+}
+
+/// One `status-update` event whose data part is a contract event (§13.4).
+fn status_event(task_id: &str, state: TaskState, data: Value, is_final: bool) -> StreamResult {
+    let event = TaskStatusUpdateEvent {
+        kind: KIND_STATUS_UPDATE.to_owned(),
+        task_id: task_id.to_owned(),
+        context_id: "ctx".to_owned(),
+        status: TaskStatus {
+            state,
+            message: None,
+            timestamp: None,
+        },
+        is_final,
+        metadata: None,
+    };
+    StreamResult::StatusUpdate(TaskStatusUpdateEvent {
+        status: TaskStatus {
+            message: Some(Message {
+                kind: KIND_MESSAGE.to_owned(),
+                message_id: format!("msg-{task_id}"),
+                role: Role::Agent,
+                parts: vec![Part::data(data).expect("data part")],
+                context_id: Some("ctx".to_owned()),
+                task_id: Some(task_id.to_owned()),
+                metadata: None,
+                extensions: Vec::new(),
+                reference_task_ids: Vec::new(),
+            }),
+            ..event.status
+        },
+        ..event
+    })
+}
+
+fn failure(id: Value, code: i64, message: &str) -> Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        Json(JsonRpcResponse::<Value>::failure(
+            id,
+            JsonRpcError::new(code, message),
+        )),
+    )
+        .into_response()
+}
+
+fn sse(id: Value, events: impl futures::Stream<Item = StreamResult> + Send + 'static) -> Response {
+    let stream = events.enumerate().flat_map(move |(index, item)| {
+        let payload = serde_json::to_string(&JsonRpcResponse::success(id.clone(), item))
+            .expect("stream result serializes");
+        let chunk = Event::default()
+            .event("message")
+            .id(index.to_string())
+            .data(payload);
+        futures::stream::iter(vec![Ok::<_, Infallible>(chunk)])
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}

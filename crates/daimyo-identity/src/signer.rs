@@ -7,11 +7,11 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use daimyo_types::ids::OrgName;
+use p256::PublicKey;
 use p256::ecdsa::SigningKey;
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use p256::elliptic_curve::sec1::ToSec1Point;
-use p256::PublicKey;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -226,7 +226,9 @@ impl Signer for TransitSigner {
             .await
             .map_err(|err| SignerError::Transit(err.to_string()))?;
         if !status.is_success() {
-            return Err(SignerError::Transit(format!("transit sign returned {status}")));
+            return Err(SignerError::Transit(format!(
+                "transit sign returned {status}"
+            )));
         }
         let signature = body
             .pointer("/data/signature")
@@ -250,7 +252,9 @@ impl Signer for TransitSigner {
             .await
             .map_err(|err| SignerError::Transit(err.to_string()))?;
         if !status.is_success() {
-            return Err(SignerError::Transit(format!("transit keys returned {status}")));
+            return Err(SignerError::Transit(format!(
+                "transit keys returned {status}"
+            )));
         }
         if body.data.key_type != "ecdsa-p256" {
             return Err(SignerError::Transit(format!(
@@ -273,7 +277,6 @@ impl Signer for TransitSigner {
         Ok(Jwks { keys }.to_value())
     }
 }
-
 
 #[derive(Debug, Deserialize)]
 struct TransitKeyResponse {
