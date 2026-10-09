@@ -113,9 +113,20 @@ for r in json.load(sys.stdin):
         print(r['id'])
         break
 ")
-  GITLAB_HOST=gitlab.home.shdr.ch glab api \
+  local out
+  out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
     "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
-    | python3 -c "import json,sys; print(json.load(sys.stdin)['digest'])"
+    | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
+  if [ -z "$out" ]; then
+    # Image jobs are path-filtered: a pipeline only tags images it rebuilt.
+    # Fall back to this repo's newest non-main tag and say so.
+    out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+      "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags?per_page=100" 2>/dev/null \
+      | python3 -c "import json,sys; ts=[t for t in json.load(sys.stdin) if t['name'] != 'main']; print(ts[0]['digest'] if ts else '')")
+    log "WARN: $repo has no tag $tag; using its newest tag instead"
+  fi
+  [ -n "$out" ] || { echo "no digest for $repo" >&2; return 1; }
+  printf '%s' "$out"
 }
 SERVER_DIGEST="$(digest daimyo-server "$TAG")"
 SIDECAR_DIGEST="$(digest daimyo-sidecar "$TAG")"
@@ -434,8 +445,8 @@ ctl_job_yaml e2e-ctl-run1 "e2e-in-${ID}"
     if [ -n "$name" ]; then
       echo "$pod" > "$WORK/runpod.json"
       echo "$name" > "$WORK/runpod.name"
-      if "${KUBECTL[@]}" -n "$RUNS_NS" get secret "${name}-grants" -o json \
-        > "$WORK/grants.json" 2>"$WORK/grants.err"; then
+      if gjson=$("${KUBECTL[@]}" -n "$RUNS_NS" get secret "${name}-grants" -o json 2>/dev/null); then
+        printf '%s' "$gjson" > "$WORK/grants.json"
         echo "snapshotted ${name}-grants" > "$WORK/grants.ok"
       fi
       # Keep refreshing while live; stop once both objects are gone.
