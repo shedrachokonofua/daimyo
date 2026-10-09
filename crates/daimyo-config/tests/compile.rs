@@ -462,6 +462,12 @@ async fn attestation_flips_the_revision_ready() {
         .unwrap()
         .expect("revision stored");
     assert!(row.ready, "the attestation flips the revision ready");
+    // `stable: latest` routes to the newly ready revision without a reconcile.
+    let stable = daimyo_store::endpoints::get(&mut tx, "seven30", "echo", "stable")
+        .await
+        .unwrap()
+        .expect("the recheck writes the stable endpoint");
+    assert_eq!(stable.revision, revision.as_str());
 
     // A reconcile after the attestation reports the stored row unchanged and ready.
     let (outcome, conditions) = reconcile_agent(

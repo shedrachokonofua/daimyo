@@ -374,6 +374,17 @@ pub async fn recheck_attestations(
         .await?;
         changed += 1;
     }
+    if changed > 0 {
+        // `revision: latest` endpoints resolve only to ready revisions, so a
+        // revision that just became ready must be routed now, not at the
+        // next spec change (§6.3).
+        if let Some(row) =
+            daimyo_store::agents::get(&mut tx, org.as_str(), agent_name.as_str()).await?
+            && let Ok(spec) = serde_json::from_value::<AgentSpec>(row.spec)
+        {
+            upsert_endpoints(&mut tx, org.as_str(), agent_name.as_str(), &spec.endpoints).await?;
+        }
+    }
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok(changed)
 }
