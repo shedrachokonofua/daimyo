@@ -263,6 +263,7 @@ impl Fixture {
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz),
             cfg: EngineConfig::default(),
+            sandbox: None,
         });
         let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
             .expect("a client that is never used for pod work");

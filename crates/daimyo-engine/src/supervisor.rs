@@ -530,10 +530,14 @@ impl Supervisor {
     }
 
     /// Mints the run's grants (§9.1).
+    ///
+    /// The run token carries the delegation chain the row stores (§7.3): the
+    /// chain a `Run` principal extended when this run was created.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
         let context = self.context.clone();
         let grants = self.compiled.grants.clone();
         let operation = self.context_operation();
+        let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
         let mut tx = self
             .deps
@@ -542,7 +546,7 @@ impl Supervisor {
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         let file = broker
-            .mint(&mut tx, &context, &grants, &operation, None)
+            .mint(&mut tx, &context, &grants, &operation, act)
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         tx.commit()
@@ -755,6 +759,16 @@ fn run_context(row: &runs::RunRow, config_version: u32) -> Result<RunContext, St
         deadline: row.deadline,
         trigger: serde_json::from_value(row.trigger.clone()).map_err(|err| err.to_string())?,
     })
+}
+/// The delegation chain the run row stores, minted into the run token (§7.3).
+///
+/// A run created by a user or service carries no chain; a malformed stored
+/// chain fails supervision like any other unreadable row invariant.
+fn row_act(row: &runs::RunRow) -> Result<Option<daimyo_types::principal::Actor>, StepError> {
+    row.act
+        .clone()
+        .map(|act| serde_json::from_value(act).map_err(|err| StepError::Failed(err.to_string())))
+        .transpose()
 }
 
 /// Parses one identifier stored on the run row.

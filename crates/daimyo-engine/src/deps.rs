@@ -22,6 +22,25 @@ pub trait AuthzSource: Send + Sync {
     async fn authorizer(&self, org: &OrgName) -> Result<Arc<Authorizer>, Problem>;
 }
 
+/// Deletes the sandboxes a run owns when the run ends (§10).
+///
+/// This is the port the engine settles through: [`daimyo_sandbox::SandboxService`]
+/// implements it, and the sweeper path calls it too, so a crash still cleans up.
+#[async_trait]
+pub trait SandboxCleaner: Send + Sync {
+    /// Deletes every sandbox owned by `run`; idempotent.
+    async fn delete_owned_by_run(&self, run: &daimyo_types::ids::RunId);
+}
+
+#[async_trait]
+impl SandboxCleaner for daimyo_sandbox::SandboxService {
+    async fn delete_owned_by_run(&self, run: &daimyo_types::ids::RunId) {
+        if let Err(err) = daimyo_sandbox::SandboxService::delete_owned_by_run(self, run).await {
+            tracing::warn!(%run, error = %err, "run-owned sandbox cleanup failed");
+        }
+    }
+}
+
 /// Everything one engine replica needs.
 pub struct EngineDeps {
     /// The database, engine pool for the loops and API pool for admission.
@@ -40,4 +59,9 @@ pub struct EngineDeps {
     pub authz: Arc<dyn AuthzSource>,
     /// Timing, caps and defaults.
     pub cfg: EngineConfig,
+    /// Deletes run-owned sandboxes on every terminal transition (§10).
+    ///
+    /// `None` disables cleanup (no cluster); the server wires `Some` when the
+    /// sandbox service is built. Failures are logged inside the port, never returned.
+    pub sandbox: Option<Arc<dyn SandboxCleaner>>,
 }

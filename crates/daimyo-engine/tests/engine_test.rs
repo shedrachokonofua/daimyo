@@ -21,9 +21,9 @@ use daimyo_store::runs::{self, RunRow};
 use daimyo_store::{Store, run_events};
 use daimyo_types::contract::Blocked;
 use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources};
-use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId};
-use daimyo_types::principal::Principal;
+use daimyo_types::grants::{IssuedGrant, SecretString};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, RunId};
+use daimyo_types::principal::{Actor, Principal};
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::run::{FailureReason, RunState, TriggerInfo, TriggerKind};
 use object_store::ObjectStoreExt;
@@ -181,6 +181,97 @@ impl Backend for RecordingBackend {
     }
 }
 
+/// A [`daimyo_engine::SandboxCleaner`] that records the runs it cleaned.
+struct RecordingCleaner {
+    cleaned: Mutex<Vec<RunId>>,
+}
+
+impl RecordingCleaner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cleaned: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn cleaned(&self) -> Vec<RunId> {
+        self.cleaned.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl daimyo_engine::SandboxCleaner for RecordingCleaner {
+    async fn delete_owned_by_run(&self, run: &RunId) {
+        self.cleaned.lock().expect("lock").push(run.clone());
+    }
+}
+
+/// A [`Backend`] that runs the echo agent and captures the launch spec's
+/// grants, so tests can read the minted run token.
+struct GrantsCaptor {
+    inner: daimyo_launcher::FakeBackend,
+    grants: Mutex<Vec<IssuedGrant>>,
+}
+
+impl GrantsCaptor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: daimyo_launcher::FakeBackend::new(),
+            grants: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The Daimyo API grant's run token from the captured launch spec.
+    fn daimyo_api_token(&self) -> Option<String> {
+        self.grants
+            .lock()
+            .expect("lock")
+            .iter()
+            .find_map(|grant| match grant {
+                IssuedGrant::DaimyoApi { token, .. } => Some(token.expose().to_owned()),
+                _ => None,
+            })
+    }
+}
+
+#[async_trait]
+impl Backend for GrantsCaptor {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        *self.grants.lock().expect("lock") = spec.grants.grants.clone();
+        self.inner.start(spec).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+}
+
+/// The `act` claim of a run token, decoded without verification: the test
+/// holds no verifier for the harness issuer, and only reads the claim back.
+fn token_act(token: &str) -> Value {
+    use base64::Engine;
+    let payload = token.split('.').nth(1).expect("a compact JWT");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .expect("payload decodes");
+    let claims: Value = serde_json::from_slice(&bytes).expect("claims parse");
+    claims.get("act").cloned().unwrap_or(Value::Null)
+}
+
+/// An [`AuthzSource`] that permits `agent::invoke` for runs, so the baseline
+/// `baseline-run-calls` forbid is the only thing that can deny a run's call.
+struct PermittingRunInvoke(Arc<Authorizer>);
+
+#[async_trait]
+impl AuthzSource for PermittingRunInvoke {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        Ok(self.0.clone())
+    }
+}
+
 /// The org's baseline authorizer; M1 loads no `Policy` resources.
 struct BaselineAuthz(Arc<Authorizer>);
 
@@ -257,7 +348,7 @@ impl Harness {
                 json!({"type": "object", "required": ["result"]}),
             ),
         ] {
-            seed_agent(&mut conn, &org, &project, agent, output_schema).await;
+            seed_agent(&mut conn, &org, &project, agent, output_schema, Vec::new()).await;
         }
         conn.close().await.expect("close");
 
@@ -321,6 +412,28 @@ impl Harness {
                 adoption_interval: Duration::from_millis(20),
                 ..EngineConfig::default()
             },
+            sandbox: None,
+        })
+    }
+
+    /// Engine dependencies with a [`daimyo_engine::SandboxCleaner`] attached.
+    fn deps_with_sandbox(
+        &self,
+        lease_ttl: Duration,
+        sandbox: Arc<dyn daimyo_engine::SandboxCleaner>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
+        let plain = self.deps_with_options(lease_ttl, self.backend.clone(), None);
+        let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
+        Arc::new(daimyo_engine::EngineDeps {
+            store: plain.store.share(),
+            backend: plain.backend.clone(),
+            broker: plain.broker.clone(),
+            archive: None,
+            metrics: daimyo_engine::Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz: Arc::new(BaselineAuthz(authorizer)),
+            cfg: plain.cfg.clone(),
+            sandbox: Some(sandbox),
         })
     }
 
@@ -331,6 +444,40 @@ impl Harness {
         backend: Arc<dyn Backend>,
     ) -> Arc<daimyo_engine::EngineDeps> {
         self.deps_with_options(lease_ttl, backend, None)
+    }
+
+    /// An [`AuthzSource`] that permits `agent::invoke` for runs on top of the
+    /// baseline, so only `baseline-run-calls` can deny a run's call.
+    fn permitting_run_invoke(&self) -> Arc<dyn AuthzSource> {
+        let permitting = Arc::new(
+            Authorizer::new(&[(
+                "org-run-invoke".to_owned(),
+                r#"permit(principal is Run, action == Action::"agent::invoke", resource is Operation);"#.to_owned(),
+            )])
+            .expect("permitting policy loads"),
+        );
+        Arc::new(PermittingRunInvoke(permitting))
+    }
+
+    /// Engine dependencies with a caller-supplied backend and authorizer.
+    fn deps_with_backend_and_authz(
+        &self,
+        lease_ttl: Duration,
+        backend: Arc<dyn Backend>,
+        authz: Arc<dyn AuthzSource>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
+        let plain = self.deps_with_options(lease_ttl, backend, None);
+        Arc::new(daimyo_engine::EngineDeps {
+            store: plain.store.share(),
+            backend: plain.backend.clone(),
+            broker: plain.broker.clone(),
+            archive: None,
+            metrics: daimyo_engine::Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz,
+            cfg: plain.cfg.clone(),
+            sandbox: None,
+        })
     }
 
     /// Engine dependencies with the archive pointed at the dev stack (Q5).
@@ -440,12 +587,15 @@ impl Harness {
 }
 
 /// Seeds one agent, its revision and its `stable` endpoint.
+///
+/// `calls` seeds the compiled revision's delegation allow-list (§7.4 rule 2).
 async fn seed_agent(
     conn: &mut PgConnection,
     org: &OrgName,
     project: &ProjectName,
     agent: &str,
     output_schema: Value,
+    calls: Vec<String>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
@@ -471,7 +621,7 @@ async fn seed_agent(
             http: None,
         }],
         sandboxes: Vec::new(),
-        calls: Vec::new(),
+        calls,
         config: ConfigRef {
             bundle: "marrow".to_owned(),
             version: 7,
@@ -986,6 +1136,160 @@ async fn policy_denial_creates_no_row() {
         .expect("count");
     conn.close().await.expect("close");
     assert_eq!(count, 0, "a denied request creates no run row");
+}
+
+/// A run principal whose revision allows `agent.operation` creates a child run
+/// whose `act` chain links the caller (§7.3, S5).
+#[tokio::test]
+async fn run_principal_with_allowed_call_creates_child_with_act_chain() {
+    let harness = Harness::new(None).await;
+    // The caller's revision allows calling `marrow.say`.
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    seed_agent(
+        &mut conn,
+        &harness.org,
+        &harness.project,
+        "caller",
+        json!({"type": "object"}),
+        vec!["marrow.say".to_owned()],
+    )
+    .await;
+    conn.close().await.expect("close");
+
+    // An org permit for the invoke: the baseline forbids only calls outside
+    // the revision's `calls`, so the allowed call is admitted.
+    let admission = Admission::new(harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_run_invoke(),
+    ));
+    let caller_run = RunId::generate();
+    let caller = Principal::Run {
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new("caller").unwrap(),
+        run: caller_run,
+        revision: RevisionId::from_number(1).unwrap(),
+        act: Some(Actor::new("user:shdrch", None)),
+    };
+    let child = admission
+        .create_run(&caller, &harness.request(AGENT, json!({"x": 1})))
+        .await
+        .expect("allowed call admitted");
+
+    let row = harness.row(&child.id).await;
+    let act: Value = row.act.clone().expect("child run stores its act chain");
+    assert_eq!(
+        act,
+        json!({"sub": caller.sub(), "act": {"sub": "user:shdrch", "act": null}}),
+        "the child act links the caller, innermost first"
+    );
+    assert_eq!(row.trigger, json!({"kind": "api", "by": caller.sub()}));
+
+    // The child's token carries the chain: supervise it on a backend that
+    // captures the launch spec, then read the `act` claim of the minted
+    // Daimyo API grant's run token.
+    let captor = GrantsCaptor::new();
+    let supervising = harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        captor.clone() as Arc<dyn Backend>,
+        harness.permitting_run_invoke(),
+    );
+    let (engine, shutdown) = start_engine(supervising);
+    let row = harness.terminal(&child.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, RunState::Succeeded);
+    let token = captor
+        .daimyo_api_token()
+        .expect("the launch spec carries a Daimyo API grant");
+    assert_eq!(
+        token_act(&token),
+        json!({"sub": caller.sub(), "act": {"sub": "user:shdrch", "act": null}}),
+        "the child run token carries the act chain"
+    );
+}
+
+/// A run principal calling an operation outside its revision's `calls` is
+/// denied by `baseline-run-calls` (§7.4 rule 2).
+#[tokio::test]
+async fn run_principal_calling_outside_its_calls_is_denied() {
+    let harness = Harness::new(None).await;
+    // An org permit for the invoke, so the baseline `baseline-run-calls`
+    // forbid is the only thing that can deny the call.
+    let admission = Admission::new(harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_run_invoke(),
+    ));
+    // The seeded revisions allow no calls at all.
+    let caller = Principal::Run {
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new(AGENT).unwrap(),
+        run: RunId::generate(),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: Some(Actor::new("user:shdrch", None)),
+    };
+    let problem = admission
+        .create_run(&caller, &harness.request(AGENT, json!({"x": 1})))
+        .await
+        .expect_err("call outside calls denied");
+    assert_eq!(problem.kind, ProblemKind::PolicyDenied);
+    assert_eq!(problem.status(), 403);
+    let policies = extra(&problem, "policies");
+    assert!(
+        policies
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == "baseline-run-calls")),
+        "the denial names baseline-run-calls, got {policies}"
+    );
+}
+
+/// The engine deletes a run's sandboxes on every terminal transition (§10).
+#[tokio::test]
+async fn terminal_run_deletes_its_sandboxes() {
+    let harness = Harness::new(None).await;
+    let cleaner = RecordingCleaner::new();
+    let deps = harness.deps_with_sandbox(
+        Duration::from_secs(30),
+        cleaner.clone() as Arc<dyn daimyo_engine::SandboxCleaner>,
+    );
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_run(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, RunState::Succeeded);
+    assert_eq!(
+        cleaner.cleaned(),
+        vec![created.id.clone()],
+        "settle_terminal cleaned the run's sandboxes"
+    );
+
+    // The sweeper path cleans too: the broker sweep's finish closure calls the
+    // same helper for a terminal run the supervisor never settled.
+    let second = RecordingCleaner::new();
+    let finish_deps = harness.deps_with_sandbox(
+        Duration::from_secs(30),
+        second.clone() as Arc<dyn daimyo_engine::SandboxCleaner>,
+    );
+    daimyo_engine::cleanup_run_sandboxes(&finish_deps, &created.id).await;
+    assert_eq!(
+        second.cleaned(),
+        vec![created.id.clone()],
+        "the sweeper finish path cleaned the run's sandboxes"
+    );
 }
 
 #[tokio::test]

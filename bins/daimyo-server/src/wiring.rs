@@ -82,6 +82,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             })?,
         authz: authz_source(),
         cfg: engine_cfg,
+        // Slice 4 wires the real sandbox service here; without a cluster there
+        // is nothing to clean up.
+        sandbox: None,
     });
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -460,6 +463,9 @@ fn finish_runs(deps: Arc<EngineDeps>) -> daimyo_broker::FinishRuns {
             if let Err(err) = tx.commit().await {
                 tracing::warn!(%run, error = %err, "sweep handle clear did not commit");
             }
+            // The sweep is the crash path: a terminal run the supervisor never
+            // settled still loses its sandboxes here (§10). Idempotent, like settle.
+            daimyo_engine::cleanup_run_sandboxes(&deps, &run).await;
         })
     })
 }

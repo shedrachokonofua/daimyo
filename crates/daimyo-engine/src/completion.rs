@@ -36,8 +36,22 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, run: &RunId) {
     let spend = record_spend(deps, &row).await;
     revoke(deps, run).await;
     finish_backend(deps, &row).await;
+    cleanup_run_sandboxes(deps, run).await;
     write_archive(deps, &row, spend).await;
     observe(deps, &row, spend);
+}
+
+/// Deletes the run's sandboxes, idempotently (§10).
+///
+/// Both terminal paths call this: [`settle_terminal`] after the supervisor's
+/// terminal transition, and the broker sweeper's finish closure for runs the
+/// supervisor never settled. Failures are logged inside the port, never
+/// returned: the next sweep retries.
+pub async fn cleanup_run_sandboxes(deps: &Arc<EngineDeps>, run: &RunId) {
+    let Some(cleaner) = deps.sandbox.clone() else {
+        return;
+    };
+    cleaner.delete_owned_by_run(run).await;
 }
 
 /// Records the run's spend in `ledger`, returning the USD figure when known.

@@ -99,6 +99,8 @@ impl Admission {
             })?;
 
         // 2. Cedar: agent::invoke on the operation. Denied requests leave no row.
+        // A Run principal carries the calls of the revision it pins (rule 2).
+        let caller = caller_context(&mut tx, principal).await;
         let decision = authorize(
             &self.deps,
             principal,
@@ -109,6 +111,7 @@ impl Admission {
                 agent: req.agent.clone(),
                 operation: req.operation.clone(),
             },
+            &caller,
         )
         .await?;
         if !decision.allowed {
@@ -306,7 +309,8 @@ impl Admission {
     ) -> Result<RunView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, run).await?;
-        let view = authorize_run(&self.deps, principal, Action::RunCancel, &row).await?;
+        let caller = caller_context(&mut tx, principal).await;
+        let view = authorize_run(&self.deps, principal, Action::RunCancel, &row, &caller).await?;
         if view.state.is_terminal() {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
                 "run {run} is {state}, which is terminal",
@@ -340,7 +344,8 @@ impl Admission {
     pub async fn get(&self, principal: &Principal, run: &RunId) -> Result<RunView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, run).await?;
-        authorize_run(&self.deps, principal, Action::RunRead, &row).await
+        let caller = caller_context(&mut tx, principal).await;
+        authorize_run(&self.deps, principal, Action::RunRead, &row, &caller).await
     }
 
     /// Lists runs, newest first, authorized against the requested scope.
@@ -356,6 +361,8 @@ impl Admission {
         query: &ListRuns,
     ) -> Result<Page<RunView>, Problem> {
         let org = query.org.clone().unwrap_or_else(|| principal.org().clone());
+        let mut ctx_conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let caller = caller_context(&mut ctx_conn, principal).await;
         authorize(
             &self.deps,
             principal,
@@ -365,6 +372,7 @@ impl Admission {
                 project: scope_project(principal, &query.project),
                 agent: scope_agent(&query.agent),
             },
+            &caller,
         )
         .await?
         .or_deny()?;
@@ -419,6 +427,7 @@ async fn authorize_run(
     principal: &Principal,
     action: Action,
     row: &runs::RunRow,
+    caller: &AuthzContext,
 ) -> Result<RunView, Problem> {
     let view = RunView::from_row(row).map_err(row_unreadable)?;
     let decision = authorize(
@@ -432,6 +441,7 @@ async fn authorize_run(
             run: view.id.clone(),
             owner: row.principal.clone(),
         },
+        caller,
     )
     .await?;
     decision.or_deny()?;
@@ -439,19 +449,53 @@ async fn authorize_run(
 }
 
 /// Evaluates one Cedar request against the org the principal belongs to.
+///
+/// A `Run` principal is checked with the `calls` and `sandboxes` of the
+/// revision it pins (rule 2); users and services carry an empty context.
 async fn authorize(
     deps: &EngineDeps,
     principal: &Principal,
     action: Action,
     resource: Resource,
+    caller: &AuthzContext,
 ) -> Result<Decision, Problem> {
     let authorizer = deps.authz.authorizer(principal.org()).await?;
     Ok(authorizer.authorize(&AuthzRequest {
         principal: principal.clone(),
         action,
         resource,
-        context: AuthzContext::default(),
+        context: caller.clone(),
     }))
+}
+
+/// Loads the `calls` and `sandboxes` of the revision `principal` pins (§7.4 rule 2).
+///
+/// Non-run principals, and run principals whose revision is gone, authorize
+/// with an empty context: the baseline forbids then apply without the grant.
+async fn caller_context(conn: &mut PgConnection, principal: &Principal) -> AuthzContext {
+    let Principal::Run {
+        org,
+        agent,
+        revision,
+        ..
+    } = principal
+    else {
+        return AuthzContext::default();
+    };
+    let Ok(row) = revisions::get(conn, org.as_str(), agent.as_str(), revision.as_str()).await
+    else {
+        return AuthzContext::default();
+    };
+    let Some(row) = row else {
+        return AuthzContext::default();
+    };
+    let Ok(compiled): Result<CompiledRevision, _> = serde_json::from_value(row.compiled) else {
+        return AuthzContext::default();
+    };
+    AuthzContext {
+        calls: compiled.calls,
+        sandboxes: compiled.sandboxes,
+    }
 }
 
 trait DecisionExt {
@@ -531,12 +575,16 @@ async fn insert_run(
     Ok(id)
 }
 
-/// The delegation chain a `Run` principal carries into the new run (§7.3).
+/// The delegation chain a `Run` principal carries into the new run (§7.3, S5).
+///
+/// The new run's `act` links the caller: `{sub: <caller sub>, act: <caller act>}`.
+/// Users and services delegate nothing, so their runs carry no chain.
 pub(crate) fn principal_act(principal: &Principal) -> Option<Value> {
     match principal {
-        Principal::Run { act, .. } => act
-            .as_ref()
-            .map(|actor| serde_json::to_value(actor).expect("actor serializes")),
+        Principal::Run { act, .. } => {
+            let actor = daimyo_types::principal::Actor::new(principal.sub(), act.as_ref().cloned());
+            Some(serde_json::to_value(&actor).expect("actor serializes"))
+        }
         _ => None,
     }
 }
