@@ -613,3 +613,18 @@ async fn local_signer_loads_pem_files_by_org_name() {
     assert_eq!(raw.len(), 64);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn local_signer_generates_a_key_for_unknown_orgs() {
+    // An org created after boot has no pre-generated key; the first signing
+    // or JWKS request mints one, so supervision never fails `NoKey`.
+    let signer = LocalSigner::generate([]);
+    let late = OrgName::new("late-org").unwrap();
+    let (kid, raw) = signer.sign_es256(&late, b"header.payload").await.unwrap();
+    assert_eq!(kid, "local-late-org");
+    assert_eq!(raw.len(), 64);
+    // The key is stable across calls.
+    let (again, _) = signer.sign_es256(&late, b"other").await.unwrap();
+    assert_eq!(again, kid);
+    assert!(signer.jwks(&late).await.is_ok());
+}

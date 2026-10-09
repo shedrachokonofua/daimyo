@@ -39,8 +39,12 @@ pub trait Signer: Send + Sync {
 }
 
 /// ES256 keys held in memory, one per org, loaded from PEM or generated for tests.
+///
+/// Orgs created after boot get a key generated on first use: `lookup` fills
+/// the map under a lock, so a `local` signer never reports `NoKey` for a
+/// well-formed org name.
 pub struct LocalSigner {
-    keys: HashMap<String, LocalKey>,
+    keys: std::sync::Mutex<HashMap<String, LocalKey>>,
 }
 
 struct LocalKey {
@@ -69,7 +73,9 @@ impl LocalSigner {
                 .map_err(|err| SignerError::KeyMaterial(err.to_string()))?;
             keys.insert(org.clone(), LocalKey::from_pem(&org, &pem)?);
         }
-        Ok(Self { keys })
+        Ok(Self {
+            keys: std::sync::Mutex::new(keys),
+        })
     }
 
     /// Generates a fresh in-memory key for each org. The `kid` is `local-<org>`.
@@ -81,29 +87,41 @@ impl LocalSigner {
                 (name.clone(), LocalKey::generate(&format!("local-{name}")))
             })
             .collect();
-        Self { keys }
+        Self {
+            keys: std::sync::Mutex::new(keys),
+        }
     }
 
     /// The public JWK for `org`, used by tests that verify without HTTP.
     pub fn public_jwk(&self, org: &OrgName) -> Result<Es256PublicJwk, SignerError> {
-        let key = self.lookup(org)?;
+        let (kid, signing) = self.lookup(org)?;
         Ok(Es256PublicJwk::from_verifying_key(
-            key.kid.clone(),
-            key.signing.verifying_key(),
+            kid,
+            signing.verifying_key(),
         ))
     }
 
-    fn lookup(&self, org: &OrgName) -> Result<&LocalKey, SignerError> {
-        self.keys
-            .get(org.as_str())
-            .ok_or_else(|| SignerError::NoKey(org.to_string()))
+    /// The `(kid, signing key)` for `org`, generating and storing a fresh key
+    /// when the org has none yet — e.g. an org created after boot, which the
+    /// startup org list could not have named.
+    fn lookup(&self, org: &OrgName) -> Result<(String, SigningKey), SignerError> {
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let name = org.to_string();
+        let key = keys
+            .entry(name.clone())
+            .or_insert_with(|| LocalKey::generate(&format!("local-{name}")));
+        Ok((key.kid.clone(), key.signing.clone()))
     }
 }
 
 impl std::fmt::Debug for LocalSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys = self.keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         f.debug_struct("LocalSigner")
-            .field("orgs", &self.keys.keys().collect::<Vec<_>>())
+            .field("orgs", &keys.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -129,7 +147,7 @@ impl LocalKey {
 #[async_trait]
 impl Signer for LocalSigner {
     async fn kid(&self, org: &OrgName) -> Result<String, SignerError> {
-        Ok(self.lookup(org)?.kid.clone())
+        Ok(self.lookup(org)?.0)
     }
 
     async fn sign_es256(
@@ -137,10 +155,10 @@ impl Signer for LocalSigner {
         org: &OrgName,
         signing_input: &[u8],
     ) -> Result<(String, Vec<u8>), SignerError> {
-        let key = self.lookup(org)?;
+        let (kid, signing) = self.lookup(org)?;
         let signature: p256::ecdsa::Signature =
-            p256::ecdsa::signature::Signer::sign(&key.signing, signing_input);
-        Ok((key.kid.clone(), signature.to_bytes().to_vec()))
+            p256::ecdsa::signature::Signer::sign(&signing, signing_input);
+        Ok((kid, signature.to_bytes().to_vec()))
     }
 
     async fn jwks(&self, org: &OrgName) -> Result<Value, SignerError> {
