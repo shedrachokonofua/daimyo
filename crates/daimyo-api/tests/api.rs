@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use axum::{Router, routing::get};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use daimyo_api::{ApiState, BaselineAuthz, router};
+use daimyo_api::{ApiState, BaselineAuthz, StorePolicies, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
@@ -43,6 +43,8 @@ const PROJECT: &str = "marrow";
 const AGENT: &str = "echo";
 /// The operation the runs invoke.
 const OPERATION: &str = "say";
+/// The sandbox class the fixture seeds.
+const SANDBOX_CLASS: &str = "shell";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
 
@@ -262,9 +264,23 @@ impl Fixture {
             authz: Arc::new(BaselineAuthz),
             cfg: EngineConfig::default(),
         });
-        let state = ApiState::new(deps, signer.clone(), nats, Url::parse(BASE_URL).unwrap())
-            .await
-            .expect("the api state builds");
+        let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+            .expect("a client that is never used for pod work");
+        let sandbox = Arc::new(daimyo_sandbox::SandboxService::with_policies(
+            kube,
+            store.share(),
+            daimyo_sandbox::SandboxConfig::default(),
+            Arc::new(sandbox_policies()),
+        ));
+        let state = ApiState::new(
+            deps,
+            signer.clone(),
+            nats,
+            Url::parse(BASE_URL).unwrap(),
+            sandbox,
+        )
+        .await
+        .expect("the api state builds");
         Self {
             app: router(state),
             store,
@@ -346,6 +362,16 @@ async fn seed(store: &Store, issuer: &Url) {
 
     let org = OrgName::new(ORG).unwrap();
     let mut tx = store.org_tx(&org).await.expect("an agent transaction");
+    daimyo_store::sandboxes::upsert_class(
+        &mut tx,
+        ORG,
+        SANDBOX_CLASS,
+        &serde_json::to_value(&sandbox_class_spec()).unwrap(),
+        1,
+        true,
+    )
+    .await
+    .expect("the sandbox class is written");
     daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
         .await
         .expect("the project is written");
@@ -450,6 +476,41 @@ fn agent_spec() -> AgentSpec {
         triggers: Vec::new(),
         endpoints: BTreeMap::new(),
     }
+}
+
+/// Permits every sandbox action for the fixture org, standing in for the org
+/// `Policy` resources the baseline denies sandboxes without (§7.4).
+fn sandbox_policies() -> daimyo_sandbox::StaticPolicies {
+    daimyo_sandbox::StaticPolicies::empty()
+        .with(
+            ORG,
+            "test-sandbox-create",
+            r#"permit (principal, action == Action::"sandbox::create", resource is SandboxClass);"#,
+        )
+        .with(
+            ORG,
+            "test-sandbox-use",
+            r#"permit (principal, action in [Action::"sandbox::use", Action::"sandbox::delete"], resource is Sandbox);"#,
+        )
+}
+
+/// The sandbox class spec the fixture seeds.
+fn sandbox_class_spec() -> daimyo_types::crd::SandboxClassSpec {
+    daimyo_types::crd::SandboxClassSpec {
+        image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
+        resources: Resources {
+            cpu: "500m".to_owned(),
+            memory: "512Mi".to_owned(),
+            workspace: "1Gi".to_owned(),
+        },
+        default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
+        max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
+    }
+}
+
+/// The sandbox creation path of the fixture's org.
+fn sandboxes_path() -> String {
+    format!("/v1/orgs/{ORG}/sandboxes")
 }
 
 /// Builds a request with the given method, path, token and body.
@@ -949,6 +1010,224 @@ async fn a_ci_token_from_another_namespace_is_rejected_for_seven30() {
         ))
         .await;
     assert_eq!(other_response.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Creates a sandbox through the API and returns its id and state.
+async fn create_sandbox(fixture: &Fixture, token: &str, key: Option<&str>) -> (String, String) {
+    let mut call = request(
+        "POST",
+        &sandboxes_path(),
+        Some(token),
+        Some(json!({ "class": SANDBOX_CLASS, "ttl": "30m", "labels": {} })),
+    );
+    if let Some(key) = key {
+        call.headers_mut()
+            .insert("idempotency-key", key.parse().unwrap());
+    }
+    let response = fixture.call(call).await;
+    // The fixture has no cluster, so the pod never starts: the launch fails
+    // as `unavailable`, but the row exists for the idempotent repeat.
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "without a cluster the launch fails"
+    );
+    // The idempotency key resolves the recorded row on the repeat.
+    let mut again = request(
+        "POST",
+        &sandboxes_path(),
+        Some(token),
+        Some(json!({ "class": SANDBOX_CLASS, "ttl": "30m", "labels": {} })),
+    );
+    again.headers_mut().insert(
+        "idempotency-key",
+        key.unwrap_or("k-sandbox").parse().unwrap(),
+    );
+    let response = fixture.call(again).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("the sandbox has an id")
+        .to_owned();
+    let state = body
+        .get("state")
+        .and_then(Value::as_str)
+        .expect("the sandbox has a state")
+        .to_owned();
+    (id, state)
+}
+
+#[tokio::test]
+async fn sandbox_create_is_idempotent_on_its_key() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let (id, state) = create_sandbox(&fixture, &token, Some("k-sandbox-create")).await;
+    assert_eq!(state, "failed", "the recorded launch failure is returned");
+    // A different key starts a second sandbox row.
+    let (other, _) = create_sandbox(&fixture, &token, Some("k-sandbox-other")).await;
+    assert_ne!(id, other, "distinct keys create distinct sandboxes");
+}
+
+#[tokio::test]
+async fn sandbox_create_accepts_a_missing_key() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "POST",
+            &sandboxes_path(),
+            Some(&token),
+            Some(json!({ "class": SANDBOX_CLASS })),
+        ))
+        .await;
+    // Without a cluster the launch fails, but the absence of a key is not a
+    // 422: the key is optional and the request reached the service.
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn sandbox_create_rejects_a_bad_ttl() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let mut call = request(
+        "POST",
+        &sandboxes_path(),
+        Some(&token),
+        Some(json!({ "class": SANDBOX_CLASS, "ttl": "soon" })),
+    );
+    call.headers_mut()
+        .insert("idempotency-key", "k-sandbox-ttl".parse().unwrap());
+    let response = fixture.call(call).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/invalid-input")
+    );
+}
+
+#[tokio::test]
+async fn sandbox_create_in_another_org_is_policy_denied() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let mut call = request(
+        "POST",
+        &format!("/v1/orgs/{OTHER}/sandboxes"),
+        Some(&token),
+        Some(json!({ "class": SANDBOX_CLASS })),
+    );
+    call.headers_mut()
+        .insert("idempotency-key", "k-sandbox-org".parse().unwrap());
+    let response = fixture.call(call).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/policy-denied")
+    );
+}
+
+#[tokio::test]
+async fn sandbox_get_and_delete_round_trip() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let (id, _) = create_sandbox(&fixture, &token, Some("k-sandbox-roundtrip")).await;
+
+    let get = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sandboxes/{id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    let body = json_body(get).await;
+    assert_eq!(body.get("id").and_then(Value::as_str), Some(id.as_str()));
+    assert_eq!(
+        body.get("class").and_then(Value::as_str),
+        Some(SANDBOX_CLASS)
+    );
+
+    // The sandbox never became ready (no cluster), so delete reports the
+    // conflict rather than removing it; the shape, not the pod work, is
+    // what this layer owns.
+    let delete = fixture
+        .call(request(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(delete.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn an_unknown_sandbox_is_not_found() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let missing = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+    let get = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sandboxes/{missing}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(get.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn exec_on_a_missing_sandbox_is_a_json_problem_not_sse() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let missing = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/sandboxes/{missing}/exec"),
+            Some(&token),
+            Some(json!({ "command": ["echo", "hi"] })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/problem+json")
+    );
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/not-found")
+    );
+}
+
+#[tokio::test]
+async fn the_openapi_document_lists_the_sandbox_paths() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response = fixture
+        .call(request("GET", "/v1/openapi.json", Some(&token), None))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let paths = body.get("paths").and_then(Value::as_object).expect("paths");
+    for path in [
+        "/v1/orgs/{org}/sandboxes",
+        "/v1/sandboxes/{id}",
+        "/v1/sandboxes/{id}/exec",
+        "/v1/sandboxes/{id}/files/{path}",
+        "/v1/sandboxes/{id}/archive",
+    ] {
+        assert!(paths.contains_key(path), "openapi lists {path}");
+    }
 }
 
 /// Keeps the run context type referenced for readers of the fixture.

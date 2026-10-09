@@ -21,7 +21,7 @@ pub use dto::{
     RunView,
 };
 pub use routes::router;
-pub use state::{ApiState, BaselineAuthz};
+pub use state::{ApiState, BaselineAuthz, StorePolicies};
 
 use std::sync::Arc;
 use std::time::Instant;

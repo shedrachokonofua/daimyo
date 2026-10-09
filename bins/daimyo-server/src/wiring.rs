@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use daimyo_api::{ApiState, BaselineAuthz};
+use daimyo_api::{ApiState, BaselineAuthz, StorePolicies};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, OpenBaoKv, SecretStore, StaticSecrets};
 use daimyo_config::Controller;
 use daimyo_engine::{AuthzSource, Engine, EngineConfig, EngineDeps};
@@ -87,11 +87,28 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     let mut tasks = tokio::task::JoinSet::new();
 
     if roles.api {
+        // Minimal compiling wiring for the sandbox routes (§10): kube when a
+        // cluster is reachable, else a loopback client whose calls fail as
+        // 503 `unavailable` through the service's Problems. Slice 4 extends
+        // this (config `[sandbox]` + reaper) on landing.
+        let kube = kube::Client::try_default().await.unwrap_or_else(|_| {
+            kube::Client::try_from(kube::Config::new(
+                "http://127.0.0.1:1".parse().expect("loopback url parses"),
+            ))
+            .expect("a loopback kube client builds")
+        });
+        let sandbox = Arc::new(daimyo_sandbox::SandboxService::with_policies(
+            kube,
+            store.share(),
+            daimyo_sandbox::SandboxConfig::default(),
+            Arc::new(StorePolicies::new(store.share())),
+        ));
         let api_state = ApiState::new(
             deps.clone(),
             signer.clone(),
             nats.clone(),
             config.public_base_url.clone(),
+            sandbox.clone(),
         )
         .await
         .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?;
@@ -120,6 +137,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             signer.clone(),
             nats.clone(),
             config.public_base_url.clone(),
+            sandbox.clone(),
         )
         .await
         .map_err(|err| {

@@ -13,6 +13,7 @@ use crate::dto::{
     AgentView, CreateRunRequest, EndpointView, JsonDoc, ListRunsQuery, Page, ProblemDoc,
     RevisionView, RunView,
 };
+use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
 use crate::state::ApiState;
 
 /// The Daimyo REST API.
@@ -30,6 +31,14 @@ use crate::state::ApiState;
         crate::routes::runs::cancel_run,
         crate::routes::runs::run_events,
         crate::routes::agents::list_agents,
+        crate::routes::sandboxes::create_sandbox,
+        crate::routes::sandboxes::get_sandbox,
+        crate::routes::sandboxes::exec_sandbox,
+        crate::routes::sandboxes::read_file,
+        crate::routes::sandboxes::write_file,
+        crate::routes::sandboxes::get_archive,
+        crate::routes::sandboxes::put_archive,
+        crate::routes::sandboxes::delete_sandbox,
         crate::routes::meta::openid_configuration,
         crate::routes::meta::jwks,
         crate::routes::meta::healthz,
@@ -44,11 +53,16 @@ use crate::state::ApiState;
         EndpointView,
         CreateRunRequest,
         ListRunsQuery, JsonDoc, ProblemDoc,
+        SandboxDoc,
+        CreateSandboxRequest,
+        ExecRequestDoc,
+        ExecEventDoc,
     )),
     modifiers(&BearerSecurity),
     tags(
         (name = "runs", description = "Start, read and cancel runs."),
         (name = "agents", description = "Read agents, their revisions and endpoints."),
+        (name = "sandboxes", description = "Create sandboxes, execute in them and transfer files."),
         (name = "meta", description = "Discovery, keys and probes."),
     )
 )]

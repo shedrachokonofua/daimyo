@@ -9,6 +9,7 @@ use daimyo_authz::Authorizer;
 use daimyo_engine::{AuthzSource, EngineDeps};
 use daimyo_events::NatsRouter;
 use daimyo_identity::{Authenticator, IssuerConfig, RunTokenIssuer, Signer};
+use daimyo_sandbox::PolicySource;
 use daimyo_store::{Store, StoreError, endpoints, orgs, revisions};
 use daimyo_types::crd::OrgSpec;
 use daimyo_types::ids::{OrgName, RevisionId};
@@ -31,6 +32,8 @@ pub struct ApiState {
     pub nats: NatsRouter,
     /// Base URL of this deployment, used to build absolute links.
     pub public_base_url: Url,
+    /// The sandbox service the sandbox routes call (§10).
+    pub sandbox: Arc<daimyo_sandbox::SandboxService>,
     /// The engine's admission service.
     admission: daimyo_engine::Admission,
     /// Bearer authentication and run-token verification.
@@ -61,6 +64,7 @@ impl ApiState {
         signer: Arc<dyn Signer>,
         nats: NatsRouter,
         public_base_url: Url,
+        sandbox: Arc<daimyo_sandbox::SandboxService>,
     ) -> Result<Self, Problem> {
         let verifier = run_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
         let authenticator = Authenticator::new(
@@ -77,6 +81,7 @@ impl ApiState {
             engine,
             signer,
             nats,
+            sandbox,
             authenticator,
             issuer,
             public_base_url,
@@ -87,6 +92,11 @@ impl ApiState {
     /// The admission service of the engine.
     pub fn admission(&self) -> &daimyo_engine::Admission {
         &self.admission
+    }
+
+    /// The sandbox service the sandbox routes call (§10).
+    pub fn sandbox(&self) -> &daimyo_sandbox::SandboxService {
+        &self.sandbox
     }
 
     /// The store behind the engine.
@@ -144,16 +154,25 @@ impl ApiState {
     /// The org a run belongs to, read from the run row.
     ///
     /// `/v1/runs/{id}` carries no org in its path, so the org comes from the
-    /// run itself; the engine then authorizes against that org.
+    /// run itself; the engine then authorizes against that org. A sandbox id
+    /// is ULID-shaped too, so the auth middleware routes `/v1/sandboxes/{id}`
+    /// here as well: when no run row matches, the sandbox row is consulted
+    /// and its org returned (§10.1).
     pub async fn run_org(&self, run: &daimyo_types::ids::RunId) -> Result<OrgName, Problem> {
         let mut tx = self.store().engine_tx().await.map_err(unavailable_store)?;
-        let row = daimyo_store::runs::get(&mut tx, run)
+        if let Some(row) = daimyo_store::runs::get(&mut tx, run)
+            .await
+            .map_err(unavailable_store)?
+        {
+            return row.org().map_err(|_| not_found("run", run));
+        }
+        let sandbox = daimyo_store::sandboxes::get(&mut tx, run.as_str())
             .await
             .map_err(unavailable_store)?;
-        let Some(row) = row else {
+        let Some(sandbox) = sandbox else {
             return Err(not_found("run", run));
         };
-        row.org().map_err(|_| not_found("run", run))
+        OrgName::new(sandbox.org_id).map_err(|_| not_found("run", run))
     }
 
     /// The org's issuer document, for `/.well-known/openid-configuration`.
@@ -255,6 +274,35 @@ impl AuthzSource for BaselineAuthz {
         Authorizer::new(&[])
             .map(Arc::new)
             .map_err(|err| unavailable(format!("baseline policies failed to load: {err}")))
+    }
+}
+
+/// The sandbox service's view of an org's `Policy` resources (§7.4).
+///
+/// The engine and the sandbox service each read policies through their own
+/// source type, so this mirrors the engine's `AuthzSource` for the sandbox
+/// crate: rows of the `policies` table become `(policy id, cedar text)` pairs
+/// and the baseline policies apply underneath.
+#[derive(Clone)]
+pub struct StorePolicies {
+    store: std::sync::Arc<Store>,
+}
+
+impl StorePolicies {
+    /// Reads org policies from `store`.
+    pub fn new(store: Store) -> Self {
+        Self {
+            store: std::sync::Arc::new(store),
+        }
+    }
+}
+
+#[async_trait]
+impl PolicySource for StorePolicies {
+    async fn policies(&self, org: &OrgName) -> daimyo_sandbox::Result<Vec<(String, String)>> {
+        let mut tx = self.store.org_tx(org).await?;
+        let rows = daimyo_store::policies::list_by_org(&mut tx, org.as_str()).await?;
+        Ok(rows.into_iter().map(|row| (row.name, row.text)).collect())
     }
 }
 

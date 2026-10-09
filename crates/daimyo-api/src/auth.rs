@@ -158,12 +158,32 @@ fn path_org(request: &Request) -> Option<OrgName> {
 
 /// The run id of a `/v1/runs/{id}` route, when the request addresses one.
 fn path_run(request: &Request) -> Option<daimyo_types::ids::RunId> {
+    path_sandbox(request)
+        .and_then(|id| daimyo_types::ids::RunId::new(&id).ok())
+        .or_else(|| {
+            let path = request.uri().path();
+            let mut segments = path.trim_start_matches('/').split('/');
+            if segments.next()? != "v1" || segments.next()? != "runs" {
+                return None;
+            }
+            run_id_from_segment(segments.next()?)
+        })
+}
+
+/// The sandbox id of a `/v1/sandboxes/{id}` route, for org resolution.
+///
+/// These routes carry no org in the path, so the org comes from the sandbox
+/// row the same way `/v1/runs/{id}` reads the run row. This is synchronous
+/// middleware, so the row cannot be read here: the id is returned as a
+/// would-be run id and [`ApiState::run_org`] falls back to the sandbox row
+/// when no run row matches (§10.1).
+fn path_sandbox(request: &Request) -> Option<String> {
     let path = request.uri().path();
     let mut segments = path.trim_start_matches('/').split('/');
-    if segments.next()? != "v1" || segments.next()? != "runs" {
+    if segments.next()? != "v1" || segments.next()? != "sandboxes" {
         return None;
     }
-    run_id_from_segment(segments.next()?)
+    segments.next().map(str::to_owned)
 }
 
 /// The run id in a path segment, with an optional `:cancel` suffix removed.

@@ -6,11 +6,12 @@ pub mod meta;
 pub mod metrics;
 pub mod openapi;
 pub mod runs;
+pub mod sandboxes;
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 
 use crate::auth::authenticate;
 use crate::state::ApiState;
@@ -42,11 +43,23 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::list_agents))
+        .route("/v1/orgs/{org}/sandboxes", post(sandboxes::create_sandbox))
+        .route("/v1/sandboxes/{id}", get(sandboxes::get_sandbox))
+        .route("/v1/sandboxes/{id}", delete(sandboxes::delete_sandbox))
+        .route("/v1/sandboxes/{id}/exec", post(sandboxes::exec_sandbox))
+        .route(
+            "/v1/sandboxes/{id}/files/{*path}",
+            get(sandboxes::read_file).put(sandboxes::write_file),
+        )
+        .route(
+            "/v1/sandboxes/{id}/archive",
+            get(sandboxes::get_archive).put(sandboxes::put_archive),
+        )
+        .route("/v1/openapi.json", get(openapi::openapi))
         .route_layer(axum::middleware::from_fn_with_state(
             shared.clone(),
             authenticate,
         ));
-
     Router::new()
         .merge(api)
         .route(
