@@ -26,4 +26,5 @@ RUN curl -fsSL "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh \
     && uv --version
 RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "bun-v${BUN_VERSION}" \
     && ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun \
+    && ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx \
     && bun --version

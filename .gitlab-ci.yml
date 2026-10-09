@@ -154,13 +154,16 @@ rust-test:
       command: ["-js", "-m", "8222"]
     - name: rustfs/rustfs:latest
       alias: minio
+      command: ["/data"]
   variables:
     POSTGRES_USER: daimyo
     POSTGRES_PASSWORD: daimyo
     POSTGRES_DB: daimyo
     RUSTFS_ACCESS_KEY: minioadmin
     RUSTFS_SECRET_KEY: minioadmin
+    RUSTFS_VOLUMES: /data
     RUSTFS_ADDRESS: ":9000"
+    RUSTFS_CONSOLE_ENABLE: "false"
     DAIMYO_TEST_DATABASE_URL: "postgres://daimyo:daimyo@postgres:5432/daimyo"
     DAIMYO_TEST_NATS_URL: "nats://nats:4222"
     DAIMYO_TEST_S3_URL: "http://minio:9000"
