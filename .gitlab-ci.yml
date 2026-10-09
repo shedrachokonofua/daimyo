@@ -70,6 +70,9 @@ default:
   # main never blocks the cluster e2e that needs this commit's images. The
   # quality gate still fails the pipeline.
   needs: []
+  # Never auto-cancelled by a newer push: every commit's images must publish,
+  # or a busy main never yields a complete image set to deploy.
+  interruptible: false
   script:
     - CACHE_IMAGE="$IMAGE/cache"
     - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h $BUILD_ARGS -f "$DOCKERFILE" -t "$IMAGE:$CI_COMMIT_SHA" "$CONTEXT"
