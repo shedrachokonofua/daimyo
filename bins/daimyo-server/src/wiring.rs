@@ -40,7 +40,6 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             config.litellm.upstream.clone(),
             daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
         )),
-        Arc::new(daimyo_broker::StaticSecrets::new()),
         issuer.clone(),
         BrokerConfig::new(config.litellm.upstream.clone(), config.api_upstream.clone()),
     ));

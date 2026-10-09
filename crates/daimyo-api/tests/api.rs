@@ -13,7 +13,7 @@ use axum::{Router, routing::get};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use daimyo_api::{ApiState, BaselineAuthz, router};
-use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
+use daimyo_broker::{Broker, BrokerConfig, LiteLlm};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
 use daimyo_identity::{LocalSigner, RunClaims, RunTokenIssuer, Signer};
@@ -217,7 +217,6 @@ impl Fixture {
                 Url::parse("http://127.0.0.1:4000").unwrap(),
                 SecretString::new("sk-dev-placeholder-not-used"),
             )),
-            Arc::new(StaticSecrets::new()),
             run_issuer.clone(),
             BrokerConfig::new(
                 Url::parse("http://127.0.0.1:4000").unwrap(),
