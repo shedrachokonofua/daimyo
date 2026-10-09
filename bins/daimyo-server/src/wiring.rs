@@ -206,6 +206,13 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             engine.run(engine_shutdown).await;
             Ok(())
         });
+        // The session supervisor (§11a): one lease per hot session.
+        let sessions = daimyo_engine::session::SessionEngine::new(deps.clone());
+        let sessions_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            sessions.run(sessions_shutdown).await;
+            Ok(())
+        });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
         let workflow_engine = daimyo_workflow::WorkflowEngine::new(workflow_deps.clone());
         let workflow_shutdown = shutdown.clone();

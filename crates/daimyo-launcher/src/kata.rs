@@ -150,6 +150,69 @@ impl Backend for KataPodBackend {
         .await?;
         Ok(())
     }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        use kube::api::AttachParams;
+        use tokio::io::AsyncReadExt;
+
+        let handle = PodHandle::from_handle(handle)?;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
+        let mut attached = pods
+            .exec(
+                &handle.pod,
+                argv,
+                &AttachParams {
+                    container: Some(SIDECAR_CONTAINER.to_owned()),
+                    stdin: false,
+                    stdout: true,
+                    stderr: true,
+                    tty: false,
+                    ..AttachParams::default()
+                },
+            )
+            .await
+            .map_err(LaunchError::Kubernetes)?;
+        let mut stdout = Vec::new();
+        if let Some(mut reader) = attached.stdout() {
+            reader
+                .read_to_end(&mut stdout)
+                .await
+                .map_err(|err| LaunchError::Handle(format!("sidecar stdout: {err}")))?;
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut reader) = attached.stderr() {
+            reader
+                .read_to_end(&mut stderr)
+                .await
+                .map_err(|err| LaunchError::Handle(format!("sidecar stderr: {err}")))?;
+        }
+        let status = attached
+            .take_status()
+            .ok_or_else(|| LaunchError::Handle("exec returned no status channel".to_owned()))?;
+        let status = status
+            .await
+            .ok_or_else(|| LaunchError::Handle("exec status channel closed".to_owned()))?;
+        let code = status
+            .status
+            .as_deref()
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(1);
+        if code != 0 {
+            let detail = String::from_utf8_lossy(&stderr);
+            return Err(LaunchError::Handle(format!(
+                "sidecar exited {code}: {detail}"
+            )));
+        }
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout,
+            stderr,
+        })
+    }
 }
 
 impl KataPodBackend {

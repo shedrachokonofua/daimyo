@@ -498,3 +498,21 @@ pub async fn next_pending_turn(
     .await?;
     row.map(|row| crate::run_row!(row)).transpose()
 }
+
+/// Every turn of a session, oldest first (§11a.3).
+///
+/// The session event stream and the resume history both read a session's
+/// turns in the order they were queued.
+pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<RunRow>> {
+    let rows = sqlx::query!(
+        "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
+                input, result, blocked, trigger, principal, act, deadline, lease_owner, \
+                lease_expires_at, backend_handle, session_id, created_at, updated_at, \
+                ended_at, next_sequence, a2a_task_id \
+         FROM runs WHERE session_id = $1 ORDER BY created_at, id",
+        session.as_str()
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| crate::run_row!(row)).collect()
+}

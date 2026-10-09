@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGaugeVec, Registry, TextEncoder};
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 11] = [
+const INSTRUMENTS: [(&str, &str, &str); 12] = [
     (
         "daimyo_runs_total",
         "Runs by org, project, agent, state and reason.",
@@ -29,6 +29,7 @@ const INSTRUMENTS: [(&str, &str, &str); 11] = [
     ),
     ("daimyo_active_runs", "Non-terminal runs.", "gauge"),
     ("daimyo_active_sandboxes", "Live sandboxes.", "gauge"),
+    ("daimyo_active_sessions", "Hot sessions.", "gauge"),
     (
         "daimyo_spend_usd_total",
         "Recorded spend in USD cents by org, project and agent.",
@@ -86,6 +87,7 @@ pub struct Metrics {
     workflow_steps_total: IntCounterVec,
     active_runs: IntGaugeVec,
     active_sandboxes: IntGaugeVec,
+    active_sessions: IntGaugeVec,
     trigger_consumer_pending: IntGaugeVec,
     humantasks_open: IntGaugeVec,
     run_duration_seconds: HistogramVec,
@@ -144,6 +146,11 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let active_sessions = IntGaugeVec::new(
+            prometheus::Opts::new("daimyo_active_sessions", "Hot sessions."),
+            &["org"],
+        )
+        .expect("metric names are valid");
         let trigger_consumer_pending = IntGaugeVec::new(
             prometheus::Opts::new(
                 "daimyo_trigger_consumer_pending",
@@ -187,6 +194,7 @@ impl Metrics {
         for collector in [
             active_runs.clone(),
             active_sandboxes.clone(),
+            active_sessions.clone(),
             trigger_consumer_pending.clone(),
             humantasks_open.clone(),
         ] {
@@ -208,6 +216,7 @@ impl Metrics {
             workflow_steps_total,
             active_runs,
             active_sandboxes,
+            active_sessions,
             trigger_consumer_pending,
             humantasks_open,
             run_duration_seconds,
@@ -276,6 +285,11 @@ impl Metrics {
     /// Sets the active-sandbox gauge for `org`.
     pub fn set_active_sandboxes(&self, org: &str, count: i64) {
         self.active_sandboxes.with_label_values(&[org]).set(count);
+    }
+
+    /// Sets the hot-session gauge for `org` (§11a).
+    pub fn set_active_sessions(&self, org: &str, count: i64) {
+        self.active_sessions.with_label_values(&[org]).set(count);
     }
 
     /// Sets the pending-trigger gauge for `org`.

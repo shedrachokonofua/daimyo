@@ -416,7 +416,7 @@ impl Admission {
 ///
 /// No baseline permit reads these attributes for the listing check; only
 /// `org` participates in rule 1, so the marker is safe for unscoped callers.
-fn scope_project(principal: &Principal, project: &Option<ProjectName>) -> ProjectName {
+pub(crate) fn scope_project(principal: &Principal, project: &Option<ProjectName>) -> ProjectName {
     match (project, principal) {
         (Some(project), _) => project.clone(),
         (None, Principal::Run { project, .. }) => project.clone(),
@@ -482,7 +482,7 @@ async fn authorize(
 ///
 /// Non-run principals, and run principals whose revision is gone, authorize
 /// with an empty context: the baseline forbids then apply without the grant.
-async fn caller_context(conn: &mut PgConnection, principal: &Principal) -> AuthzContext {
+pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principal) -> AuthzContext {
     let Principal::Run {
         org,
         agent,

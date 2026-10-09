@@ -45,6 +45,11 @@ impl RunArchive {
         Self { stores }
     }
 
+    /// The stores the archive writes through, shared with session signing.
+    pub fn stores(&self) -> &ObjectStores {
+        &self.stores
+    }
+
     /// Writes the run's archive and returns where it landed.
     ///
     /// Layout: `runs/<project>/<agent>/<yyyy>/<mm>/<run_id>/` holding

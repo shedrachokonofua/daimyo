@@ -77,6 +77,20 @@ impl ObjectStores {
     }
 }
 
+impl Clone for ObjectStores {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            buckets: Mutex::new(
+                self.buckets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            ),
+        }
+    }
+}
+
 /// Builds an S3 client for one bucket against the configured endpoint.
 fn build_store(config: &StorageConfig, bucket: &str) -> Result<Arc<AmazonS3>> {
     let client = AmazonS3Builder::new()

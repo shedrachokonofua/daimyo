@@ -17,6 +17,8 @@ use crate::spec::LaunchSpec;
 /// shared with other processes, so it stands in for the pod in engine tests.
 pub struct FakeBackend {
     agents: Mutex<HashMap<String, Url>>,
+    /// Commands [`Backend::exec_in_sidecar`] recorded, newest last.
+    execs: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl FakeBackend {
@@ -24,6 +26,7 @@ impl FakeBackend {
     pub fn new() -> Self {
         Self {
             agents: Mutex::new(HashMap::new()),
+            execs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -60,6 +63,35 @@ impl Backend for FakeBackend {
         let run = run_of(handle)?;
         self.agents.lock().expect("fake backend lock").remove(&run);
         Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        let run = run_of(handle)?;
+        if !self
+            .agents
+            .lock()
+            .expect("fake backend lock")
+            .contains_key(&run)
+        {
+            return Err(LaunchError::Handle(format!("run {run} has no pod")));
+        }
+        self.execs
+            .lock()
+            .expect("fake backend lock")
+            .push((run, argv.to_vec()));
+        // A snapshot prints `{bytes, sha256}` (§11a.2). Tests assert the
+        // recorded argv; the body only has to parse.
+        let stdout = br#"{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#
+            .to_vec();
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout,
+            stderr: Vec::new(),
+        })
     }
 }
 

@@ -179,6 +179,15 @@ impl Backend for RecordingBackend {
         self.calls.lock().expect("lock").push("finish".to_owned());
         self.inner.finish(handle).await
     }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.calls.lock().expect("lock").push("exec".to_owned());
+        self.inner.exec_in_sidecar(handle, argv).await
+    }
 }
 
 /// A [`daimyo_engine::SandboxCleaner`] that records the runs it cleaned.
@@ -246,6 +255,14 @@ impl Backend for GrantsCaptor {
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv).await
     }
 }
 
@@ -1672,6 +1689,19 @@ impl Backend for ScriptedBackend {
         self.calls.lock().expect("lock").push("finish".to_owned());
         Ok(())
     }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.calls.lock().expect("lock").push("exec".to_owned());
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
 }
 
 /// A backend whose start always fails.
@@ -1712,6 +1742,18 @@ impl Backend for FailingBackend {
     async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
         self.calls.lock().expect("lock").push("finish".to_owned());
         Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
     }
 }
 

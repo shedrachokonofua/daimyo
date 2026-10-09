@@ -32,4 +32,15 @@ pub trait Backend: Send + Sync {
 
     /// Deletes everything `start` created. A second call is a no-op.
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError>;
+
+    /// Runs `argv` inside the sidecar container and returns its output.
+    ///
+    /// Session snapshots use this: `daimyo-sidecar snapshot --url <presigned
+    /// PUT> --dir /workspace` (§11a.2). The command's stdout is the result;
+    /// a non-zero exit is [`LaunchError`].
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError>;
 }
