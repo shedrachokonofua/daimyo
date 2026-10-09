@@ -1,0 +1,75 @@
+# NetworkPolicies for the e2e gate (plan P5 + Facts).
+#
+# The harness writes its own policies (aether generates none for ad-hoc
+# namespaces): the runs namespace default-denies and admits only DNS, egress
+# to the daimyo API Service in the e2e system namespace, and — for image
+# pulls and the python-slim `pip install` at pod start — broad 80/443 egress;
+# ingress to run pods on 8080 comes only from the daimyo-server pods. The
+# system namespace needs no policies (the cluster baseline only restricts
+# what it explicitly selects).
+#
+# Rendered per run with `E2E_SYSTEM_NS` substituted by the e2e script (the
+# object namespaces are set with `kubectl -n` at apply time).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: daimyo-e2e-runs
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  # Ingress: only the engine reaching agent pods by pod IP on 8080 (P5).
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: E2E_SYSTEM_NS
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: daimyo
+              app.kubernetes.io/component: server
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    # DNS first: everything else names Services.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # The Daimyo API the sidecar's API grant points at (the
+    # `<release>-daimyo-api` Service on 80, plus 8080 directly).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: E2E_SYSTEM_NS
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: daimyo
+              app.kubernetes.io/component: server
+      ports:
+        - port: 80
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+    # Registry + proxy pulls (GitLab registry, public images, pip): the
+    # sandbox tier would declare these per org; the disposable gate allows
+    # them broadly because run images are pinned by digest and the grant
+    # token never enters the agent container.
+    - to:
+        - namespaceSelector: {}
+          podSelector: {}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 80
+          protocol: TCP

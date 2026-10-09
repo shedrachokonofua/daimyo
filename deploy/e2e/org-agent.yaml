@@ -1,0 +1,78 @@
+# Org/Project/Agent/ConfigBundle for the e2e gate.
+#
+# Rendered per run with `E2E_ORG` (the org name, e.g. `e2etesth`), `E2E_ISSUER`
+# (the test-issuer URL), `E2E_AGENT_IMAGE` (echo-agent by digest),
+# substituted by the e2e script. The controller derives the config namespace
+# as `org-<org>` from the CR name (`org_from_namespace`), so the namespaced
+# CRs must live in `org-E2E_ORG`; the run namespace is `<org>-runs`
+# (`runs_namespace`), created by the script with the sandbox-tier labels.
+#
+# The agent declares one `model` grant (budget 1 USD on the fake model
+# `e2e-fake`, which the fake LiteLLM accepts) plus the implicit Daimyo API
+# grant. The model grant exercises the broker's `POST /key/generate` path;
+# the echo operation never calls the model.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Org
+metadata:
+  name: E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  issuers:
+    - issuer: E2E_ISSUER
+      audiences: [daimyo]
+      principal: {claim: sub, prefix: "user:"}
+  namespaces: {config: org-E2E_ORG, runs: E2E_ORG-runs}
+  quotas: {concurrentRuns: 10}
+  budget: {monthlyUsd: 500}
+  storage: {bucket: daimyo-e2e}
+  secrets: {openbaoPath: orgs/e2e}
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Project
+metadata:
+  name: marrow
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  description: E2E marrow project.
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: ConfigBundle
+metadata:
+  name: echo
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  versions:
+    - version: 1
+      contents: {model: e2e-fake}
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: echo
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  project: marrow
+  description: Echoes its input.
+  contract: v1
+  image: E2E_AGENT_IMAGE
+  resources: {cpu: "250m", memory: 256Mi, workspace: 512Mi}
+  operations:
+    - name: say
+      inputSchema: {type: object}
+      outputSchema:
+        type: object
+        required: [echo]
+        properties: {echo: {type: object}}
+  config: {bundle: echo, version: 1}
+  grants:
+    - name: models
+      model: {models: [e2e-fake], budgetUsd: 1}
+  endpoints:
+    stable: {revision: latest}

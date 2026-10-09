@@ -1,0 +1,111 @@
+# E2E values for the disposable aether gate (`scripts/e2e-aether.sh`, M1 Task 13).
+#
+# Rendered with `helm template <release>`, where `<release>` is
+# `daimyo-e2e-<id>`, into the system namespace `daimyo-e2e-<id>`:
+#
+#   helm template daimyo-e2e-<id> deploy/helm/daimyo \
+#     -f deploy/helm/daimyo/values-e2e.yaml \
+#     --namespace daimyo-e2e-<id> \
+#     --set image.repository=... --set image.tag=... [...]
+#
+#
+# One replica, the in-chart PostgreSQL StatefulSet (CNPG's generated passwords
+# need Secrets the e2e script would have to pre-create), single-replica NATS
+# without persistence, the `local` signer and `static` secrets, the `kata`
+# launcher, and exactly one org.
+
+replicaCount: 1
+
+# Server + migrate pods pull from the private registry with the deploy token.
+imagePullSecrets:
+  - name: daimyo-e2e-registry
+
+
+image:
+  repository: daimyo-server
+  tag: dev
+  pullPolicy: IfNotPresent
+
+sidecarImage:
+  repository: daimyo-sidecar
+  tag: dev
+
+pdb:
+  create: false
+
+networkPolicy:
+  create: false
+
+migrate:
+  enabled: false
+
+secrets:
+  postgres: daimyo-e2e-postgres
+config:
+  publicBaseUrl: http://127.0.0.1:8080
+  listen: 0.0.0.0:8080
+  # Overridden per run (--set config.apiUpstream): the in-cluster API Service.
+  apiUpstream: http://daimyo-api:8080
+  database:
+    # Hosts overridden per run (--set config.database.*Url): the release is
+    # part of the Service name, so values-e2e.yaml cannot name it statically.
+    ownerUrl: postgres://daimyo:__DB_PASSWORD_owner__@daimyo-dev-postgres:5432/daimyo
+    apiUrl: postgres://daimyo_api:__DB_PASSWORD_api__@daimyo-dev-postgres:5432/daimyo
+    engineUrl: postgres://daimyo_engine:__DB_PASSWORD_engine__@daimyo-dev-postgres:5432/daimyo
+  nats:
+    # Overridden per run (--set config.nats.default.url).
+    default:
+      url: nats://daimyo-nats:4222
+  signer:
+    kind: local
+    address: null
+    tokenFile: null
+  litellm:
+    # Overridden per run: the fake LiteLLM Service in the system namespace.
+    upstream: http://daimyo-e2e-fake-litellm:4000
+  secrets:
+    kind: static
+    address: null
+    tokenFile: null
+  launcher:
+    kind: kata
+    runtimeClass: kata
+    imagePullSecrets:
+      - daimyo-e2e-registry
+
+orgs:
+  # Overridden per run with the single e2e org.
+  - name: e2e0
+
+cnpg:
+  enabled: false
+
+devPostgres:
+  enabled: true
+  image:
+    repository: postgres
+    tag: "17"
+  storageSize: 1Gi
+  password: daimyo
+
+nats:
+  enabled: true
+  config:
+    cluster:
+      enabled: false
+      replicas: 1
+    jetstream:
+      enabled: true
+      fileStore:
+        pvc:
+          enabled: false
+  natsBox:
+    enabled: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 1
+    memory: 1Gi

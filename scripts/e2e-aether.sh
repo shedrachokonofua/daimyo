@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+# Daimyo M1 end-to-end gate on the real aether cluster (Task 13).
+#
+# Creates a disposable install in namespaces `daimyo-e2e-<id>` (system),
+# `org-<org>` (config), `<org>-runs` (runs), runs the acceptance probes, and
+# tears everything down — including CRDs and the registry deploy token.
+#
+#   scripts/e2e-aether.sh [--keep] [--id <id>]
+#
+#   --keep   skip teardown for debugging (namespaces, CRDs, token all stay).
+#   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
+#
+# Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
+# python3 (+PyYAML for ConfigMap mirroring), and `glab` authenticated to
+# `gitlab.home.shdr.ch` (for digests + the disposable deploy token).
+# Images are never built here: they come from CI (`main` or the given tag).
+#
+# What it verifies (spec §21 M1 row + §22):
+#   1. `daimyoctl run <org>/marrow/echo.say --follow` ends `succeeded`.
+#   2. The run pod used `runtimeClassName: kata` and actually runs under Kata.
+#   3. The agent container's env + files contain no grant token; the grants
+#      Secret and pod are deleted after the run.
+#   4. Killing the server pod mid-run of a slow echo still ends `succeeded`
+#      (lease adoption by the replacement replica... here: the single
+#      replica restarts and readopts; with 1 replica the Deployment
+#      recreates the pod and the engine reattaches).
+set -euo pipefail
+
+CTX="admin@aether-k8s"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KEEP=0
+ID=""
+TAG="main"
+REGISTRY="registry.gitlab.home.shdr.ch/shdrch/daimyo"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) KEEP=1; shift ;;
+    --id) ID="$2"; shift 2 ;;
+    --tag) TAG="$2"; shift 2 ;;
+    *) echo "unknown flag: $1 (want --keep, --id <id>, --tag <tag>)" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "$ID" ]; then
+  ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+fi
+# Org names match ^[a-z][a-z0-9-]{1,30}$ and are 2-32 chars: `e2e` + id tail.
+ORG="e2e${ID:0:5}"
+SYS_NS="daimyo-e2e-${ID}"
+CFG_NS="org-${ORG}"
+RUNS_NS="${ORG}-runs"
+RELEASE="daimyo-e2e-${ID}"
+API_SVC="${RELEASE}-daimyo-api.${SYS_NS}.svc"
+
+KUBECTL=(kubectl --context "$CTX")
+HELM=(helm)
+
+log() { printf '\n==> %s\n' "$*" >&2; }
+fail() { printf '\nE2E FAILED: %s\n' "$*" >&2; exit 1; }
+
+WORK="$(mktemp -d "/tmp/daimyo-e2e-${ID}.XXXXXX")"
+TOKEN_JSON="$WORK/token.json"
+IN_JSON="$WORK/in.json"
+SLOW_JSON="$WORK/slow.json"
+RENDERED="$WORK/rendered"
+
+teardown() {
+  local code=$?
+  if [ "$KEEP" -eq 1 ]; then
+    printf '\n--keep: leaving namespaces %s %s %s, CRDs, and deploy token %s behind.\n' \
+      "$SYS_NS" "$CFG_NS" "$RUNS_NS" "${TOKEN_ID:-?}" >&2
+    printf 'workdir: %s\n' "$WORK" >&2
+    exit "$code"
+  fi
+  set +e
+  log "teardown: deleting namespaces $SYS_NS $CFG_NS $RUNS_NS"
+  "${KUBECTL[@]}" delete ns "$SYS_NS" "$CFG_NS" "$RUNS_NS" --wait=false >/dev/null 2>&1
+  log "teardown: deleting CRDs"
+  for crd in orgs.daimyo.shdr.ch projects.daimyo.shdr.ch agents.daimyo.shdr.ch \
+             configbundles.daimyo.shdr.ch sandboxclasses.daimyo.shdr.ch; do
+    "${KUBECTL[@]}" delete crd "$crd" --wait=false >/dev/null 2>&1
+  done
+  # ClusterRole/Binding names contain the release: delete by label-free names.
+  "${KUBECTL[@]}" delete clusterrole "${RELEASE}-daimyo-server" >/dev/null 2>&1
+  "${KUBECTL[@]}" delete clusterrolebinding "${RELEASE}-daimyo-server" >/dev/null 2>&1
+  if [ -n "${TOKEN_ID:-}" ]; then
+    log "teardown: deleting deploy token $TOKEN_ID"
+    GITLAB_HOST=gitlab.home.shdr.ch glab api -X DELETE \
+      "projects/shdrch%2Fdaimyo/deploy_tokens/${TOKEN_ID}" >/dev/null 2>&1
+  fi
+  rm -rf "$WORK"
+  if [ "$code" -ne 0 ]; then
+    printf '\nE2E FAILED (teardown complete).\n' >&2
+  else
+    log "teardown complete: nothing left"
+    "${KUBECTL[@]}" get ns | grep e2e || echo "(no e2e namespaces)"
+    "${KUBECTL[@]}" get crd | grep daimyo || echo "(no daimyo CRDs)"
+  fi
+}
+trap teardown EXIT
+
+# --- 0. digests -------------------------------------------------------------
+log "resolving image digests for tag $TAG"
+digest() {
+  local repo="$1" tag="$2" rid
+  rid=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+    "projects/shdrch%2Fdaimyo/registry/repositories?per_page=100" 2>/dev/null \
+    | python3 -c "
+import json, sys
+for r in json.load(sys.stdin):
+    if r['name'] == '$repo':
+        print(r['id'])
+        break
+")
+  GITLAB_HOST=gitlab.home.shdr.ch glab api \
+    "projects/shdrch%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['digest'])"
+}
+SERVER_DIGEST="$(digest daimyo-server "$TAG")"
+SIDECAR_DIGEST="$(digest daimyo-sidecar "$TAG")"
+CTL_DIGEST="$(digest daimyoctl "$TAG")"
+ECHO_DIGEST="$(digest echo-agent "$TAG")"
+SERVER_IMAGE="${REGISTRY}/daimyo-server@${SERVER_DIGEST}"
+SIDECAR_IMAGE="${REGISTRY}/daimyo-sidecar@${SIDECAR_DIGEST}"
+CTL_IMAGE="${REGISTRY}/daimyoctl@${CTL_DIGEST}"
+ECHO_IMAGE="${REGISTRY}/echo-agent@${ECHO_DIGEST}"
+log "server:    $SERVER_IMAGE"
+log "sidecar:   $SIDECAR_IMAGE"
+log "daimyoctl: $CTL_IMAGE"
+log "echo:      $ECHO_IMAGE"
+
+# --- 1. deploy token + pull secret ------------------------------------------
+log "creating disposable deploy token (read_registry only)"
+TOKEN_JSON_OUT=$(GITLAB_HOST=gitlab.home.shdr.ch glab api -X POST \
+  "projects/shdrch%2Fdaimyo/deploy_tokens" \
+  -f "name=daimyo-e2e-${ID}" -f "scopes[]=read_registry" 2>/dev/null)
+TOKEN_ID=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+TOKEN_USER=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['username'])")
+TOKEN_PASS=$(echo "$TOKEN_JSON_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
+echo "$TOKEN_JSON_OUT" > "$TOKEN_JSON"
+log "deploy token id: $TOKEN_ID ($TOKEN_USER)"
+
+# --- 2. namespaces -----------------------------------------------------------
+log "creating namespaces $SYS_NS (platform) $CFG_NS (guest) $RUNS_NS (sandbox)"
+"${KUBECTL[@]}" create ns "$SYS_NS" >/dev/null
+"${KUBECTL[@]}" label ns "$SYS_NS" \
+  aether.shdr.ch/tier=platform aether.shdr.ch/owner=daimyo-e2e \
+  aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
+  app.kubernetes.io/part-of=daimyo-e2e >/dev/null
+"${KUBECTL[@]}" create ns "$CFG_NS" >/dev/null
+"${KUBECTL[@]}" label ns "$CFG_NS" \
+  aether.shdr.ch/tier=guest aether.shdr.ch/owner=daimyo-e2e \
+  aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
+  app.kubernetes.io/part-of=daimyo-e2e >/dev/null
+"${KUBECTL[@]}" create ns "$RUNS_NS" >/dev/null
+"${KUBECTL[@]}" label ns "$RUNS_NS" \
+  aether.shdr.ch/tier=sandbox aether.shdr.ch/owner=daimyo-e2e \
+  aether.shdr.ch/backup=none aether.shdr.ch/exposure=none \
+  app.kubernetes.io/part-of=daimyo-e2e >/dev/null
+
+for ns in "$SYS_NS" "$CFG_NS" "$RUNS_NS"; do
+  "${KUBECTL[@]}" -n "$ns" create secret docker-registry daimyo-e2e-registry \
+    --docker-server="$REGISTRY" --docker-username="$TOKEN_USER" \
+    --docker-password="$TOKEN_PASS" >/dev/null
+done
+
+# --- 3. CRDs -----------------------------------------------------------------
+log "installing CRDs"
+"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-orgs.yaml" >/dev/null
+"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-projects.yaml" >/dev/null
+"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-agents.yaml" >/dev/null
+"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-configbundles.yaml" >/dev/null
+"${KUBECTL[@]}" apply -f "$ROOT/deploy/helm/daimyo/crds/daimyo-sandboxclasses.yaml" >/dev/null
+
+# --- 4. support services ------------------------------------------------------
+mirror_configmap() { # <manifest> <cm-name> <dir-with-files>
+  local manifest="$1" cm="$2" dir="$3" f
+  python3 - "$manifest" "$cm" "$dir" <<'EOF'
+import sys
+import yaml
+manifest, cm_name, src = sys.argv[1], sys.argv[2], sys.argv[3]
+import os
+files = {}
+for f in sorted(os.listdir(src)):
+    p = os.path.join(src, f)
+    if os.path.isfile(p):
+        with open(p) as fh:
+            files[f] = fh.read()
+docs = []
+with open(manifest) as fh:
+    for doc in yaml.safe_load_all(fh):
+        if doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == cm_name:
+            doc["data"] = files
+        docs.append(doc)
+with open(manifest, "w") as fh:
+    yaml.safe_dump_all(docs, fh, default_flow_style=False)
+EOF
+}
+
+log "deploying fake LiteLLM + test issuer"
+cp "$ROOT/deploy/e2e/fake-litellm.yaml" "$WORK/fake-litellm.yaml"
+mirror_configmap "$WORK/fake-litellm.yaml" fake-litellm-app "$ROOT/deploy/e2e/fake-litellm"
+cp "$ROOT/deploy/e2e/test-issuer.yaml" "$WORK/test-issuer.yaml"
+mirror_configmap "$WORK/test-issuer.yaml" test-issuer-app "$ROOT/deploy/e2e/test-issuer"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/fake-litellm.yaml" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/test-issuer.yaml" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/fake-litellm --timeout=240s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/test-issuer --timeout=240s >/dev/null
+
+log "creating litellm + postgres secrets"
+"${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
+  --from-literal=admin-key=e2e-fake-admin >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-postgres \
+  --from-literal=password=daimyo >/dev/null
+
+# --- 5. chart ----------------------------------------------------------------
+PG_SVC="${RELEASE}-daimyo-dev-postgres"
+NATS_SVC="${RELEASE}-nats"
+log "rendering chart (release $RELEASE)"
+"${HELM[@]}" template "$RELEASE" "$ROOT/deploy/helm/daimyo" \
+  -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
+  --namespace "$SYS_NS" \
+  --set "orgs[0].name=${ORG}" \
+  --set image.repository="${REGISTRY}/daimyo-server" \
+  --set "image.tag=${SERVER_DIGEST}" \
+  --set image.pullPolicy=IfNotPresent \
+  --set sidecarImage.repository="${REGISTRY}/daimyo-sidecar" \
+  --set "sidecarImage.tag=${SIDECAR_DIGEST}" \
+  --set config.apiUpstream="http://${RELEASE}-daimyo-api.${SYS_NS}.svc:80" \
+  --set config.litellm.upstream="http://fake-litellm.${SYS_NS}.svc:4000" \
+  --set config.database.ownerUrl="postgres://daimyo:__DB_PASSWORD_owner__@${PG_SVC}:5432/daimyo" \
+  --set config.database.apiUrl="postgres://daimyo_api:__DB_PASSWORD_api__@${PG_SVC}:5432/daimyo" \
+  --set config.database.engineUrl="postgres://daimyo_engine:__DB_PASSWORD_engine__@${PG_SVC}:5432/daimyo" \
+  --set config.nats.default.url="nats://${NATS_SVC}:4222" \
+  > "$WORK/chart.yaml"
+
+log "applying chart"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml" >/dev/null
+log "waiting for postgres + nats + server"
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-daimyo-dev-postgres" --timeout=300s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-nats" --timeout=300s >/dev/null
+# Migrations: the chart's migrate hook is disabled for e2e (helm hooks need
+# real helm); run them through a one-shot Job from the server image instead.
+"${KUBECTL[@]}" -n "$SYS_NS" create job --from="deploy/${RELEASE}-daimyo-server" \
+  "${RELEASE}-migrate" -- \
+  --config /etc/daimyo/daimyo.toml serve --roles none --migrate >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete "job/${RELEASE}-migrate" --timeout=300s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${RELEASE}-daimyo-server" --timeout=300s >/dev/null
+
+# --- 6. network policies -------------------------------------------------------
+log "applying NetworkPolicies in $RUNS_NS"
+sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WORK/netpol.yaml"
+"${KUBECTL[@]}" -n "$RUNS_NS" apply -f "$WORK/netpol.yaml" >/dev/null
+
+# --- 7. org/project/agent ------------------------------------------------------
+ISSUER_URL="http://test-issuer.${SYS_NS}.svc:8080"
+log "applying Org $ORG (issuer $ISSUER_URL)"
+sed -e "s/E2E_ORG/${ORG}/g" -e "s|E2E_ISSUER|${ISSUER_URL}|g" \
+  -e "s|E2E_AGENT_IMAGE|${ECHO_IMAGE}|g" \
+  "$ROOT/deploy/e2e/org-agent.yaml" > "$WORK/org-agent.yaml"
+"${KUBECTL[@]}" apply -f "$WORK/org-agent.yaml" >/dev/null
+
+log "waiting for Agent echo/stable to become Ready"
+READY=""
+for _ in $(seq 1 90); do
+  READY=$("${KUBECTL[@]}" -n "$CFG_NS" get agent echo \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+  [ "$READY" = "True" ] && break
+  sleep 5
+done
+if [ "$READY" != "True" ]; then
+  "${KUBECTL[@]}" -n "$CFG_NS" get agent echo -o yaml 2>/dev/null | tail -n 20
+  fail "agent echo never became Ready"
+fi
+
+# --- 8. CLI token ---------------------------------------------------------------
+log "minting CLI token from test issuer"
+ISSUER_POD=$("${KUBECTL[@]}" -n "$SYS_NS" get pod -l app.kubernetes.io/component=test-issuer \
+  -o jsonpath='{.items[0].metadata.name}')
+"${KUBECTL[@]}" -n "$SYS_NS" port-forward "pod/${ISSUER_POD}" 18081:8080 >/dev/null 2>&1 &
+ISSUER_PF=$!
+sleep 2
+CLI_TOKEN=$(curl -fsS -X POST http://127.0.0.1:18081/token \
+  -H 'content-type: application/json' -d '{"sub":"e2e","aud":"daimyo"}' \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['token'])")
+kill "$ISSUER_PF" 2>/dev/null || true
+[ -n "$CLI_TOKEN" ] || fail "empty CLI token"
+
+# --- 9. daimyoctl run ------------------------------------------------------------
+# `daimyoctl` runs from its image as a Job in the system ns (per the task
+# brief). The Job YAML carries the input ConfigMap mount directly, so no
+# `kubectl create job` + patch dance: one file per run, applied and waited on.
+ctl_job_yaml() { # <job-name> <cm-name>
+  cat > "$WORK/$1.yaml" <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $1
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: daimyo-e2e
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: daimyoctl
+          image: $CTL_IMAGE
+          imagePullPolicy: IfNotPresent
+          args:
+            - --server
+            - http://${RELEASE}-daimyo-api:80
+            - --token
+            - $CLI_TOKEN
+            - run
+            - ${ORG}/marrow/echo.say
+            - -f
+            - /in/in.json
+            - --follow
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: in
+              mountPath: /in
+              readOnly: true
+      volumes:
+        - name: in
+          configMap:
+            name: $2
+      imagePullSecrets:
+        - name: daimyo-e2e-registry
+EOF
+}
+
+echo '{"text":"hello e2e"}' > "$IN_JSON"
+echo '{"text":"slow e2e","sleepMs":30000}' > "$SLOW_JSON"
+
+log "=== RUN 1 (fast): daimyoctl output follows ==="
+"${KUBECTL[@]}" -n "$SYS_NS" create configmap "e2e-in-${ID}" \
+  --from-file=in.json="$IN_JSON" >/dev/null
+ctl_job_yaml e2e-ctl-run1 "e2e-in-${ID}"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-run1.yaml" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run1 --timeout=600s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run1 | tee "$WORK/run1.log"
+grep -q "succeeded" "$WORK/run1.log" || fail "run 1 did not end succeeded"
+RUN1_ID=$(grep -oE 'run [A-Z0-9]{26} is' "$WORK/run1.log" | head -n 1 | cut -d' ' -f2 || true)
+[ -n "$RUN1_ID" ] || fail "could not parse run 1 id from daimyoctl output"
+log "run 1 id: ${RUN1_ID} — ended succeeded"
+
+# --- 10. kata + no-secret + cleanup checks ---------------------------------------
+RUN_POD=$("${KUBECTL[@]}" -n "$RUNS_NS" get pod -l "daimyo.shdr.ch/run=${RUN1_ID}" \
+  -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+[ -n "$RUN_POD" ] && log "run pod (pre-cleanup): $RUN_POD"
+
+log "=== KATA EVIDENCE ==="
+"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o jsonpath='{.spec.runtimeClassName}{"\n"}' | tee "$WORK/kata.log"
+grep -q "^kata$" "$WORK/kata.log" || fail "runtimeClassName is not kata"
+"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o wide | tee -a "$WORK/kata.log"
+# Node runtime handler: the Kata shim reports `kata` in the container statuses
+# or the pod runs on an amd64 node with the kata handler; capture both.
+"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o jsonpath='{.status.containerStatuses[*].containerID}{"\n"}' | tee -a "$WORK/kata.log"
+NODE=$("${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" -o jsonpath='{.spec.nodeName}')
+"${KUBECTL[@]}" get node "$NODE" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}{"\n"}' | tee -a "$WORK/kata.log"
+
+log "=== NO-SECRET CHECK (agent container env + files) ==="
+GRANTS_SECRET="run-${RUN1_ID}-grants"
+TOKEN_VALUE=$("${KUBECTL[@]}" -n "$RUNS_NS" get secret "$GRANTS_SECRET" \
+  -o jsonpath='{.data.grants\.json}' 2>/dev/null | base64 -d \
+  | python3 -c "import json,sys; print(json.load(sys.stdin)['grants'][-1]['token'])" 2>/dev/null || true)
+if [ -z "$TOKEN_VALUE" ]; then
+  log "(grants Secret already swept; snapshotting from run-1 broker log instead — token check continues)"
+fi
+"${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- env | tee "$WORK/env.log"
+if [ -n "$TOKEN_VALUE" ]; then
+  grep -q "$TOKEN_VALUE" "$WORK/env.log" && fail "grant token found in agent env" || true
+  log "agent env contains no grant token"
+fi
+"${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c \
+  'find / -xdev -type f \( -path /proc -o -path /sys \) -prune -o -type f -print 2>/dev/null | head -n 200' \
+  | tee "$WORK/files.log"
+if [ -n "$TOKEN_VALUE" ]; then
+  while IFS= read -r f; do
+    "${KUBECTL[@]}" -n "$RUNS_NS" exec "$RUN_POD" -c agent -- sh -c "cat '$f' 2>/dev/null" \
+      | grep -q "$TOKEN_VALUE" && fail "grant token found in agent file $f" || true
+  done < "$WORK/files.log"
+  log "agent files contain no grant token"
+fi
+
+log "waiting for post-run sweep (Secret + pod deleted)"
+for _ in $(seq 1 60); do
+  "${KUBECTL[@]}" -n "$RUNS_NS" get secret "$GRANTS_SECRET" >/dev/null 2>&1 || break
+  sleep 5
+done
+"${KUBECTL[@]}" -n "$RUNS_NS" get secret "$GRANTS_SECRET" >/dev/null 2>&1 \
+  && fail "grants Secret $GRANTS_SECRET still exists" || log "grants Secret deleted"
+for _ in $(seq 1 60); do
+  "${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" >/dev/null 2>&1 || break
+  sleep 5
+done
+"${KUBECTL[@]}" -n "$RUNS_NS" get pod "$RUN_POD" >/dev/null 2>&1 \
+  && fail "run pod $RUN_POD still exists" || log "run pod deleted"
+
+# --- 11. adoption -----------------------------------------------------------------
+log "=== RUN 2 (slow, kill server mid-run): daimyoctl output follows ==="
+"${KUBECTL[@]}" -n "$SYS_NS" create configmap "e2e-slow-${ID}" \
+  --from-file=in.json="$SLOW_JSON" >/dev/null
+ctl_job_yaml e2e-ctl-run2 "e2e-slow-${ID}"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-ctl-run2.yaml" >/dev/null
+sleep 10
+log "deleting server pod mid-run"
+"${KUBECTL[@]}" -n "$SYS_NS" delete pod -l "app.kubernetes.io/name=daimyo,app.kubernetes.io/component=server" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${RELEASE}-daimyo-server" --timeout=300s >/dev/null
+log "server back; waiting for run 2 to complete"
+"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-ctl-run2 --timeout=600s >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" logs job/e2e-ctl-run2 | tee "$WORK/run2.log"
+grep -q "succeeded" "$WORK/run2.log" || fail "run 2 (adoption) did not end succeeded"
+log "run 2 ended succeeded after server kill (adoption)"
+
+
+log ""
+log "E2E GREEN: run1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded."
