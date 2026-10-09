@@ -585,6 +585,15 @@ pub fn session_event_stream(
 }
 
 /// Pages the session's turns and renumbers their events, then tails the subject.
+///
+/// The stream carries two event families in session order. Every queued turn
+/// contributes a synthetic `daimyo.run.state.v1` (`pending`, sequence 0 of
+/// its run) the moment its row exists, so a session whose turns never left
+/// the queue still opens at sequence 1. Stored turn events follow in turn
+/// order, renumbered to the session-wide sequence the SSE `id` carries.
+/// `daimyo.session.v1` rows (create, resume, close) are synthesized from the
+/// session row itself, because the outbox rows `close` writes are
+/// publish-and-forget and the replay cannot read them back.
 async fn drive_events(
     store: daimyo_store::Store,
     nats: daimyo_events::NatsRouter,
@@ -594,33 +603,88 @@ async fn drive_events(
     tx: tokio::sync::mpsc::Sender<Result<CloudEvent, Problem>>,
 ) -> Result<(), Problem> {
     let mut sent = after.unwrap_or(0);
-    let mut sequence = 0_i64;
     let store = store.share();
     loop {
         let mut db = store.engine_tx().await.map_err(unavailable)?;
-        let turns = session_turns(&mut db, &session).await?;
-        let mut fresh = Vec::new();
-        for turn in &turns {
-            let run = turn.run_id().map_err(row_unreadable)?;
-            let events = daimyo_store::run_events::list_after(&mut db, &run, None, 10_000)
-                .await
-                .map_err(unavailable)?;
-            for mut row in events {
-                sequence += 1;
-                if sequence <= sent {
-                    continue;
-                }
-                row.event.sequence = sequence;
-                fresh.push(row.event);
-            }
-        }
-        let closed = sessions::get(&mut db, &session)
+        let row = sessions::get(&mut db, &session)
             .await
             .map_err(unavailable)?
-            .is_some_and(|row| row.state.is_terminal());
+            .ok_or_else(|| not_found(&session))?;
+        let org_name = parse::<OrgName>("org", &row.org_id)?;
+        let project = parse::<ProjectName>("project", &row.project)?;
+        let agent = parse::<AgentName>("agent", &row.agent)?;
+        let subject = session_subject(&org_name, &project, &agent, &session);
+        // One entry per durable fact, oldest first: the session's creation,
+        // one per queued turn, and the close. A synthetic entry's key is its
+        // position in this order, so the session-wide sequence is stable as
+        // new turns queue and stored events land.
+        let mut entries: Vec<(String, CloudEvent)> = Vec::new();
+        entries.push((
+            format!("session:{}", row.created_at.timestamp_nanos_opt().unwrap_or(0)),
+            CloudEvent::new(
+                source(&org_name, &project),
+                subject.clone(),
+                SESSION_V1,
+                0,
+                json!({"state": SessionState::Hot.as_str(), "session": session.to_string()}),
+            ),
+        ));
+        let turns = session_turns(&mut db, &session).await?;
+        for turn in &turns {
+            let run = turn.run_id().map_err(row_unreadable)?;
+            entries.push((
+                format!("turn:{}:{}", turn.created_at.timestamp_nanos_opt().unwrap_or(0), run),
+                CloudEvent::new(
+                    source(&org_name, &project),
+                    subject.clone(),
+                    daimyo_types::events::RUN_STATE_V1,
+                    0,
+                    json!({
+                        "state": turn.state.to_string(),
+                        "reason": turn.failure_reason.map(|reason| reason.to_string()),
+                        "run": run.to_string(),
+                        "turn": turn.session_id.clone(),
+                    }),
+                ),
+            ));
+            let stored = daimyo_store::run_events::list_after(&mut db, &run, None, 10_000)
+                .await
+                .map_err(unavailable)?;
+            for event in stored {
+                entries.push((
+                    format!(
+                        "event:{}:{}:{}",
+                        turn.created_at.timestamp_nanos_opt().unwrap_or(0),
+                        run,
+                        event.sequence
+                    ),
+                    event.event,
+                ));
+            }
+        }
+        if row.state.is_terminal() {
+            entries.push((
+                format!("session:{}", row.ended_at.or(Some(row.updated_at)).map(|t| t.timestamp_nanos_opt().unwrap_or(0)).unwrap_or(i64::MAX)),
+                CloudEvent::new(
+                    source(&org_name, &project),
+                    subject.clone(),
+                    SESSION_V1,
+                    0,
+                    json!({"state": row.state.as_str(), "session": session.to_string()}),
+                ),
+            ));
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let closed = row.state.is_terminal();
         drop(db);
-        for event in fresh {
-            sent = event.sequence;
+        let mut sequence = 0_i64;
+        for (_, mut event) in entries {
+            sequence += 1;
+            if sequence <= sent {
+                continue;
+            }
+            event.sequence = sequence;
+            sent = sequence;
             if tx.send(Ok(event)).await.is_err() {
                 return Ok(());
             }

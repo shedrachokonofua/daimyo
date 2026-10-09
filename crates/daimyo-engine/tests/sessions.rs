@@ -974,6 +974,57 @@ async fn a_turn_past_its_model_budget_fails() {
     engine.await.expect("stops");
 }
 
+#[tokio::test]
+async fn the_event_stream_opens_on_a_queued_turn() {
+    use futures::StreamExt;
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    // No supervisor runs: the turn stays `pending` forever, so the stream can
+    // only see it if queueing itself is observable.
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"hello": "world"}))))
+        .await
+        .expect("created");
+    let nats = daimyo_events::NatsRouter::connect(&daimyo_events::NatsConfig {
+        default: daimyo_events::NatsConn {
+            url: std::env::var("DAIMYO_TEST_NATS_URL")
+                .unwrap_or_else(|_| "nats://localhost:4222".to_owned()),
+            creds_file: None,
+        },
+        orgs: Default::default(),
+    })
+    .await
+    .expect("nats connects");
+    let mut stream = Box::pin(daimyo_engine::session::session_event_stream(
+        harness.deps.store.share(),
+        nats,
+        harness.org.clone(),
+        created.id.clone(),
+        None,
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the stream yields promptly")
+        .expect("the stream stays open")
+        .expect("no stream error");
+    assert_eq!(first.sequence, 1, "the stream opens at sequence 1");
+    assert_eq!(first.r#type, daimyo_types::events::SESSION_V1);
+    let second = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the queued turn follows")
+        .expect("the stream stays open")
+        .expect("no stream error");
+    assert_eq!(second.sequence, 2);
+    assert_eq!(second.r#type, daimyo_types::events::RUN_STATE_V1);
+    assert_eq!(
+        second.data.get("state").and_then(|state| state.as_str()),
+        Some("pending"),
+        "a queued turn is visible before any supervisor drives it"
+    );
+}
+
 #[allow(dead_code)]
 fn _backend_trait_is_used(backend: &dyn Backend, spec: &LaunchSpec) -> Option<Handle> {
     let _ = (backend, spec, LaunchError::Handle(String::new()));
