@@ -264,13 +264,40 @@ log "waiting for postgres + nats + server"
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${FULLNAME}-dev-postgres" --timeout=300s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "sts/${RELEASE}-nats" --timeout=300s >/dev/null
 # Migrations: the chart's migrate hook is disabled for e2e (helm hooks need
-# real helm); run them through a one-shot Job from the server image instead.
-"${KUBECTL[@]}" -n "$SYS_NS" create job --from="deploy/${FULLNAME}-server" \
-  "${RELEASE}-migrate" -- \
-  --config /etc/daimyo/daimyo.toml serve --roles none --migrate >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete "job/${RELEASE}-migrate" --timeout=300s >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
-
+# real helm). The server needs the rendered daimyo.toml (DB passwords from
+# Secrets), so the Job copies the server Deployment's pod spec — including
+# its render-config initContainer — and overrides only the args.
+log "running migrations"
+MIGRATE_PATCH=$(python3 - "$WORK/chart.yaml.sys" <<'EOF'
+import sys
+import yaml
+with open(sys.argv[1]) as fh:
+    docs = [d for d in yaml.safe_load_all(fh) if d]
+deploy = next(d for d in docs
+              if d.get("kind") == "Deployment"
+              and d["metadata"]["name"].endswith("-server"))
+pod = deploy["spec"]["template"]
+pod["metadata"]["labels"]["app.kubernetes.io/component"] = "migrate"
+containers = pod["spec"]["containers"]
+assert len(containers) == 1 and containers[0]["name"] == "server"
+containers[0]["name"] = "migrate"
+containers[0]["args"] = ["--config", "/etc/daimyo/daimyo.toml",
+                         "serve", "--roles", "none", "--migrate"]
+for probe in ("livenessProbe", "readinessProbe"):
+    containers[0].pop(probe, None)
+job = {
+    "apiVersion": "batch/v1",
+    "kind": "Job",
+    "metadata": {"name": "MIGRATE_NAME",
+                 "labels": {"app.kubernetes.io/part-of": "daimyo-e2e"}},
+    "spec": {"backoffLimit": 3, "activeDeadlineSeconds": 600,
+             "template": pod},
+}
+print(yaml.safe_dump(job, default_flow_style=False))
+EOF
+)
+echo "$MIGRATE_PATCH" | sed "s/MIGRATE_NAME/${RELEASE}-migrate/" > "$WORK/migrate.yaml"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/migrate.yaml" >/dev/null
 # --- 6. network policies -------------------------------------------------------
 log "applying NetworkPolicies in $RUNS_NS"
 sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WORK/netpol.yaml"
