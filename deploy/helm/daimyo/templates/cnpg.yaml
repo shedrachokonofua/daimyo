@@ -42,10 +42,12 @@ spec:
         bypassrls: true
         passwordSecret:
           name: {{ .Values.secrets.postgresEngine }}
-  postInitSQLRefs:
-    secretRefs:
-      - name: {{ printf "%s-initdb" (include "daimyo.fullname" .) }}
-        key: initdb.sql
+  # Idempotent re-application of deploy/dev/initdb.sql semantics (BYPASSRLS
+  # plus the grants migrations expect) for clusters adopted from an existing
+  # database. Inline `postInitSQL`, not `postInitSQLRefs`: the field the
+  # installed CNPG version validates.
+  postInitSQL:
+    - ALTER ROLE daimyo_engine BYPASSRLS;
   {{- if .Values.cnpg.backup.enabled }}
   backup:
     barmanObjectStore:
@@ -66,16 +68,4 @@ spec:
   {{- with .Values.cnpg.extraSpec }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
----
-# Idempotent re-application of deploy/dev/initdb.sql: BYPASSRLS plus the
-# grants the migrations expect. Runs as superuser right after bootstrap.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ printf "%s-initdb" (include "daimyo.fullname" .) }}
-  labels:
-    {{- include "daimyo.labels" . | nindent 4 }}
-stringData:
-  initdb.sql: |
-    ALTER ROLE daimyo_engine BYPASSRLS;
 {{- end }}
