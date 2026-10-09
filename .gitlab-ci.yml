@@ -1,27 +1,151 @@
+# Daimyo CI pipeline.
+#
+# Stages:
+#   prepare — the CI base image (deploy/ci), rebuilt when its inputs change.
+#   check   — fmt, clippy -D warnings, SQLX_OFFLINE build.
+#   test    — cargo test --workspace against postgres:17 + nats:2.11 (-js) +
+#             rustfs S3 services; pytest for the Python SDK; bun test + tsc
+#             for the TypeScript SDK.
+#   images  — buildah builds of the seven deployable images, on main and tags.
+#
+# The runner tags, the .buildah template, registry login and image naming are
+# copied from the colony repo's .gitlab-ci.yml, which proves them on this
+# fleet (image builds run on the `buildah`-tagged runners).
+
 stages:
+  - prepare
   - check
   - test
+  - images
 
 variables:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
+  # Nested Buildah on the k8s runners: keep vfs until the substrate changes
+  # (colony found overlay adds ~90s per image on these runners).
+  STORAGE_DRIVER: "vfs"
+  BUILDAH_FORMAT: "docker"
+
+# Cancel superseded pipelines before they compete for runners and the shared
+# registry-backed layer cache.
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# Check/test jobs run in the CI image (deploy/ci) that carries the Rust
+# toolchain, the postgres client, curl, uv and the pinned bun. The image
+# rebuilds in `prepare` when its inputs change (see build:ci below), so a
+# pipeline that edits deploy/ci tests against the image it just built.
+default:
+  image: $CI_REGISTRY_IMAGE/ci:latest
+  interruptible: true
+
+.buildah:
+  image: quay.io/buildah/stable:latest
+  tags:
+    - buildah
+  cache: []
+  before_script:
+    - buildah --version
+    - uname -m
+    - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# Job pods discard their local layer store at exit. Registry-backed caches
+# retain stable layers across pods/nodes; the 24h TTL refreshes apt metadata
+# and the cargo-chef dependency layer. Usage: IMAGE, DOCKERFILE, CONTEXT set
+# by the job; extra args in BUILD_ARGS.
+.buildah-image:
+  extends: .buildah
+  stage: images
+  script:
+    - CACHE_IMAGE="$IMAGE/cache"
+    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h $BUILD_ARGS -f "$DOCKERFILE" -t "$IMAGE:$CI_COMMIT_SHA" "$CONTEXT"
+    - buildah push "$IMAGE:$CI_COMMIT_SHA"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:main"
+        buildah push "$IMAGE:main"
+      fi
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:$CI_COMMIT_TAG"
+        buildah push "$IMAGE:$CI_COMMIT_TAG"
+      fi
+
+# The CI image publishes :latest from any pipeline that changes its inputs,
+# so a pipeline's check/test jobs run on the image its own change produced.
+# Tag pipelines reuse the :latest that main built (tags are cut from green
+# main, which always builds the image first when deploy/ci changed).
+.ci-image:
+  extends: .buildah
+  stage: prepare
+  script:
+    - CACHE_IMAGE="$IMAGE/cache"
+    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f "$DOCKERFILE" -t "$IMAGE:latest" .
+    - buildah push "$IMAGE:latest"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - deploy/ci/**
+
+build:ci:
+  extends: .ci-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/ci
+    DOCKERFILE: deploy/ci/Dockerfile
+
+# Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
+# pipeline whose dependencies did not change reuses the previous compile.
+.cargo-job:
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: cargo
+    fallback_keys:
+      - cargo-main
+    paths:
+      - .cargo-home/
+      - .cargo-target/
+    policy: pull-push
+  needs:
+    - job: build:ci
+      optional: true
 
 fmt:
   stage: check
-  image: rust:1.97
+  needs:
+    - job: build:ci
+      optional: true
   script:
     - cargo fmt --all --check
 
 clippy:
   stage: check
-  image: rust:1.97
+  extends: .cargo-job
   script:
     - cargo clippy --workspace --all-targets -- -D warnings
 
-test:
+build:
+  stage: check
+  extends: .cargo-job
+  script:
+    - cargo build --workspace
+
+rust-test:
   stage: test
-  image: rust:1.97
+  extends: .cargo-job
   services:
     - name: postgres:17
       alias: postgres
@@ -43,12 +167,98 @@ test:
     AWS_ACCESS_KEY_ID: minioadmin
     AWS_SECRET_ACCESS_KEY: minioadmin
     AWS_DEFAULT_REGION: us-east-1
+    AWS_EC2_METADATA_DISABLED: "true"
   before_script:
+    - export PGPASSWORD="$POSTGRES_PASSWORD"
+    # Postgres answers pg_isready once it accepts connections.
+    - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done
+    - pg_isready -h postgres -U daimyo -d daimyo
+    # NATS JetStream readiness, as scripts/dev-native.sh checks it.
+    - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://nats:8222/healthz?js-enabled-only=true" && break || sleep 2; done
     # The API and engine database roles, exactly as deploy/dev/initdb.sql does.
-    - apt-get update -qq && apt-get install -y -qq postgresql-client > /dev/null
     - psql "$DAIMYO_TEST_DATABASE_URL" -f deploy/dev/initdb.sql
-    # The dev object store bucket.
-    - pip install --quiet awscli
-    - aws --endpoint-url="$DAIMYO_TEST_S3_URL" s3 mb "s3://daimyo-dev" || true
+    # The dev object store bucket: a SigV4-signed PUT, the same call
+    # scripts/dev-native.sh makes (idempotent when the bucket exists), then
+    # a listing that fails the job while the store is still coming up.
+    - for i in $(seq 1 60); do curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -X PUT "http://minio:9000/daimyo-dev" && break || sleep 2; done
+    - curl -fsS -o /dev/null --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "http://minio:9000/daimyo-dev?list-type=2"
   script:
     - cargo test --workspace
+
+python-test:
+  stage: test
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cd sdk/python/daimyo-agent-sdk
+    - uv sync --locked
+    - uv run pytest
+
+ts-test:
+  stage: test
+  needs:
+    - job: build:ci
+      optional: true
+  script:
+    - cd sdk/typescript/daimyo-agent-sdk
+    - bun install --frozen-lockfile
+    - bun test
+    - bunx tsc --noEmit
+
+build:daimyo-server:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/daimyo-server
+    DOCKERFILE: Dockerfile
+    CONTEXT: .
+    BUILD_ARGS: --target server
+
+build:daimyo-sidecar:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/daimyo-sidecar
+    DOCKERFILE: Dockerfile
+    CONTEXT: .
+    BUILD_ARGS: --target sidecar
+
+build:daimyoctl:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
+    DOCKERFILE: Dockerfile
+    CONTEXT: .
+    BUILD_ARGS: --target ctl
+
+build:echo-agent:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/echo-agent
+    DOCKERFILE: examples/echo-agent/Dockerfile
+    CONTEXT: .
+
+build:echo-agent-ts:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/echo-agent-ts
+    DOCKERFILE: examples/echo-agent-ts/Dockerfile
+    CONTEXT: .
+
+build:sandbox-shell:
+  extends: .buildah-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/sandbox-shell
+    DOCKERFILE: deploy/images/shell/Dockerfile
+    CONTEXT: deploy/images/shell
+
+# The browser image builds FROM the shell image this same pipeline just
+# pushed, so the pair always rolls forward together.
+build:sandbox-browser:
+  extends: .buildah-image
+  needs:
+    - build:sandbox-shell
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/sandbox-browser
+    DOCKERFILE: deploy/images/browser/Dockerfile
+    CONTEXT: deploy/images/browser
+    BUILD_ARGS: --build-arg SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA
