@@ -1,0 +1,94 @@
+// Cedar schema for Daimyo authorization (spec §7.4).
+//
+// Entity ids are opaque strings chosen by the control plane:
+//   Org / Project / Agent / Operation / SandboxClass — their names
+//   Run / WorkflowRun / HumanTask / Sandbox / Artifact — their ids
+//   User / Service / Group — the principal id (`user:<id>`, `ci:…`, group name)
+//
+// Cedar policies cannot read an entity id, so every entity repeats it as
+// `name`. `org` repeats the owning organization's name, which is how rule 1
+// confines a principal to its own org. `Operation.agent` is the owning
+// agent's name, so rule 2 matches `calls` entries of `<agent>.<operation>`.
+//
+// Actions are `Action::"<group>::<verb>"`, matching the `::` names in §7.4.
+
+entity Org = { "name": String, "org": String };
+
+entity Project in [Org] = { "name": String, "org": String };
+
+entity Agent in [Project] = { "name": String, "org": String };
+
+entity Operation in [Agent] = { "name": String, "agent": String, "call": String, "org": String };
+entity User in [Org, Group] = {
+  "name": String,
+  "sub": String,
+  "org": String,
+  "groups": Set<String>,
+};
+entity Service in [Org] = {
+  "name": String,
+  "sub": String,
+  "org": String,
+};
+
+entity Run in [Org] = {
+  "name": String,
+  "sub": String,
+  "owner": String,
+  "org": String,
+};
+
+entity Group in [Org] = { "name": String, "org": String };
+
+entity Workflow in [Project] = { "name": String, "org": String };
+
+entity WorkflowRun in [Org, Workflow] = {
+  "name": String,
+  "owner": String,
+  "org": String,
+};
+
+entity HumanTask in [Org, WorkflowRun] = {
+  "name": String,
+  "assignees": Set<String>,
+  "org": String,
+};
+
+entity Sandbox in [Org] = {
+  "name": String,
+  "owner": String,
+  "class": String,
+  "org": String,
+};
+
+entity SandboxClass in [Org] = { "name": String, "org": String };
+
+entity Artifact in [Org] = {
+  "name": String,
+  "run": String,
+  "org": String,
+};
+
+action
+  "agent::invoke",
+  "agent::read",
+  "run::read",
+  "run::cancel",
+  "workflow::start",
+  "workflow::read",
+  "workflow::cancel",
+  "humantask::read",
+  "humantask::resolve",
+  "sandbox::create",
+  "sandbox::use",
+  "sandbox::delete",
+  "artifact::read",
+  "artifact::write"
+appliesTo {
+  principal: [User, Service, Run],
+  resource: [Org, Project, Agent, Operation, Run, Workflow, WorkflowRun, HumanTask, Sandbox, SandboxClass, Artifact],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+  }
+};

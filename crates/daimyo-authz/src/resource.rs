@@ -1,0 +1,116 @@
+//! The resources an authorization request can name (spec §7.4).
+
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RunId};
+
+/// The resource an [`crate::Action`] is attempted against.
+///
+/// Every §7.4 resource kind has a variant, so later milestones authorize
+/// against this enum without extending it. Names and ids are the entity ids
+/// Cedar sees; `owner`, `assignees`, `class` and `run` are the attributes the
+/// baseline policies read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resource {
+    /// An organization.
+    Org {
+        /// The organization.
+        org: OrgName,
+    },
+    /// A project inside an organization.
+    Project {
+        /// The owning organization.
+        org: OrgName,
+        /// The project.
+        project: ProjectName,
+    },
+    /// An agent inside a project.
+    Agent {
+        /// The owning organization.
+        org: OrgName,
+        /// The owning project.
+        project: ProjectName,
+        /// The agent.
+        agent: AgentName,
+    },
+    /// One operation of an agent.
+    Operation {
+        /// The owning organization.
+        org: OrgName,
+        /// The owning project.
+        project: ProjectName,
+        /// The owning agent.
+        agent: AgentName,
+        /// The operation.
+        operation: OperationName,
+    },
+    /// A run, as a resource rather than a principal.
+    Run {
+        /// The owning organization.
+        org: OrgName,
+        /// The owning project.
+        project: ProjectName,
+        /// The agent the run executes.
+        agent: AgentName,
+        /// The run.
+        run: RunId,
+        /// The principal `sub` that owns the run.
+        owner: String,
+    },
+    /// A workflow definition inside a project.
+    Workflow {
+        /// The owning organization.
+        org: OrgName,
+        /// The owning project.
+        project: ProjectName,
+        /// The workflow name.
+        workflow: String,
+    },
+    /// One execution of a workflow.
+    WorkflowRun {
+        /// The owning organization.
+        org: OrgName,
+        /// The workflow this run executes.
+        workflow: String,
+        /// The workflow run id.
+        id: String,
+        /// The principal `sub` that owns the workflow run.
+        owner: String,
+    },
+    /// A human task waiting on an assignee.
+    HumanTask {
+        /// The owning organization.
+        org: OrgName,
+        /// The workflow run the task belongs to, when it has one.
+        workflow_run: Option<String>,
+        /// The task id.
+        id: String,
+        /// Assignee ids: user ids (`user:<id>`) or group names.
+        assignees: Vec<String>,
+    },
+    /// A sandbox pod owned by a principal.
+    Sandbox {
+        /// The owning organization.
+        org: OrgName,
+        /// The sandbox id.
+        id: String,
+        /// The principal `sub` that owns the sandbox.
+        owner: String,
+        /// The sandbox class the sandbox was created from.
+        class: String,
+    },
+    /// A sandbox class an org offers.
+    SandboxClass {
+        /// The owning organization.
+        org: OrgName,
+        /// The class name.
+        class: String,
+    },
+    /// An artifact archived for a run.
+    Artifact {
+        /// The owning organization.
+        org: OrgName,
+        /// The artifact id.
+        id: String,
+        /// The run id the artifact belongs to.
+        run: RunId,
+    },
+}

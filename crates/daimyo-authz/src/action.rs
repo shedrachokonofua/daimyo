@@ -1,0 +1,67 @@
+//! The actions a principal can attempt (spec §7.4).
+
+use std::fmt;
+
+/// One authorization action.
+///
+/// Each variant maps to a Cedar action `Action::"<group>::<verb>"`, using the
+/// action names from §7.4 verbatim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// `agent::invoke` — start a run of an operation.
+    AgentInvoke,
+    /// `agent::read` — read an agent's configuration.
+    AgentRead,
+    /// `run::read` — read a run and its events.
+    RunRead,
+    /// `run::cancel` — cancel a running run.
+    RunCancel,
+    /// `workflow::start` — start a workflow run.
+    WorkflowStart,
+    /// `workflow::read` — read a workflow or workflow run.
+    WorkflowRead,
+    /// `workflow::cancel` — cancel a workflow run.
+    WorkflowCancel,
+    /// `humantask::read` — read a human task.
+    HumanTaskRead,
+    /// `humantask::resolve` — resolve a human task.
+    HumanTaskResolve,
+    /// `sandbox::create` — create a sandbox of a class.
+    SandboxCreate,
+    /// `sandbox::use` — execute in or transfer files to a sandbox.
+    SandboxUse,
+    /// `sandbox::delete` — delete a sandbox.
+    SandboxDelete,
+    /// `artifact::read` — read an archived artifact.
+    ArtifactRead,
+    /// `artifact::write` — write an artifact for a run.
+    ArtifactWrite,
+}
+
+impl Action {
+    /// The Cedar action id, e.g. `agent::invoke`.
+    pub fn cedar_id(self) -> &'static str {
+        match self {
+            Self::AgentInvoke => "agent::invoke",
+            Self::AgentRead => "agent::read",
+            Self::RunRead => "run::read",
+            Self::RunCancel => "run::cancel",
+            Self::WorkflowStart => "workflow::start",
+            Self::WorkflowRead => "workflow::read",
+            Self::WorkflowCancel => "workflow::cancel",
+            Self::HumanTaskRead => "humantask::read",
+            Self::HumanTaskResolve => "humantask::resolve",
+            Self::SandboxCreate => "sandbox::create",
+            Self::SandboxUse => "sandbox::use",
+            Self::SandboxDelete => "sandbox::delete",
+            Self::ArtifactRead => "artifact::read",
+            Self::ArtifactWrite => "artifact::write",
+        }
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.cedar_id())
+    }
+}

@@ -1,0 +1,410 @@
+//! Translation of principals, resources and context into Cedar entities.
+
+use std::collections::HashSet;
+
+use cedar_policy::{Context, Entities, Entity, EntityUid, Request, RestrictedExpression, Schema};
+use daimyo_types::principal::Principal;
+use serde_json::{Value, json};
+
+use crate::action::Action;
+use crate::resource::Resource;
+
+/// Per-request facts the baseline policies read but no entity carries.
+///
+/// `calls` and `sandboxes` come from the revision a `Run` principal pins
+/// (§7.4 rule 2): `calls` holds `agent.operation` strings, `sandboxes` holds
+/// sandbox class names. Both are empty for user and service principals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthzContext {
+    /// Operations the run's revision allows it to invoke, as `agent.operation`.
+    pub calls: Vec<String>,
+    /// Sandbox classes the run's revision allows it to create.
+    pub sandboxes: Vec<String>,
+}
+
+/// One authorization request: who wants to do what to which resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthzRequest {
+    /// The authenticated principal.
+    pub principal: Principal,
+    /// The action being attempted.
+    pub action: Action,
+    /// The resource the action targets.
+    pub resource: Resource,
+    /// Revision-scoped facts for `Run` principals.
+    pub context: AuthzContext,
+}
+
+/// The Cedar request and the entity slice it needs.
+pub(crate) struct CompiledRequest {
+    pub(crate) request: Request,
+    pub(crate) entities: Entities,
+}
+
+pub(crate) fn compile(
+    schema: &Schema,
+    req: &AuthzRequest,
+) -> Result<CompiledRequest, Box<cedar_policy::RequestValidationError>> {
+    let action = action_uid(req.action);
+    let context = Context::from_json_value(context_json(&req.context), Some((schema, &action)))
+        .expect("context matches the schema: calls and sandboxes are string sets");
+    let (principal, mut entities) = principal_entities(&req.principal);
+    entities.extend(resource_entities(&req.resource));
+    let resource = resource_uid(&req.resource);
+    let entities = Entities::from_entities(entities, Some(schema))
+        .expect("constructed entities conform to the schema");
+    let request =
+        Request::new(principal, action, resource, context, Some(schema)).map_err(Box::new)?;
+    Ok(CompiledRequest { request, entities })
+}
+
+fn context_json(context: &AuthzContext) -> Value {
+    json!({
+        "calls": context.calls,
+        "sandboxes": context.sandboxes,
+    })
+}
+
+fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
+    match principal {
+        Principal::User { org, id, groups } => {
+            let sub = format!("user:{id}");
+            let uid = uid("User", &sub);
+            let mut parents = parents_of(&[("Org", org.as_str())]);
+            parents.extend(groups.iter().map(|group| self::uid("Group", group)));
+            let entity = Entity::new(
+                uid.clone(),
+                named(
+                    &sub,
+                    org.as_str(),
+                    &[("sub", str_expr(&sub)), ("groups", set_expr(groups))],
+                ),
+                parents,
+            )
+            .expect("user attributes are restricted expressions");
+            let mut entities = group_entities(org.as_str(), groups);
+            entities.push(entity);
+            entities.push(org_entity(org.as_str()));
+            (uid, entities)
+        }
+        Principal::Service { org, id } => {
+            let uid = uid("Service", id);
+            let entity = Entity::new(
+                uid.clone(),
+                named(id, org.as_str(), &[("sub", str_expr(id))]),
+                parents_of(&[("Org", org.as_str())]),
+            )
+            .expect("service attributes are restricted expressions");
+            (uid, vec![entity, org_entity(org.as_str())])
+        }
+        Principal::Run {
+            org,
+            project: _,
+            agent: _,
+            run,
+            ..
+        } => {
+            let sub = principal.sub();
+            let uid = uid("Run", run.as_str());
+            let entity = Entity::new(
+                uid.clone(),
+                named(
+                    run.as_str(),
+                    org.as_str(),
+                    &[("sub", str_expr(&sub)), ("owner", str_expr(&sub))],
+                ),
+                parents_of(&[("Org", org.as_str())]),
+            )
+            .expect("run attributes are restricted expressions");
+            (uid, vec![entity, org_entity(org.as_str())])
+        }
+    }
+}
+
+fn group_entities(org: &str, groups: &[String]) -> Vec<Entity> {
+    groups
+        .iter()
+        .map(|group| named_entity("Group", group, org, &[], &[("Org", org)]))
+        .collect()
+}
+
+fn resource_entities(resource: &Resource) -> Vec<Entity> {
+    match resource {
+        Resource::Org { org } => vec![org_entity(org.as_str())],
+        Resource::Project { org, project } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+        ],
+        Resource::Agent {
+            org,
+            project,
+            agent,
+        } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            child(
+                "Agent",
+                agent.as_str(),
+                org.as_str(),
+                "Project",
+                project.as_str(),
+            ),
+        ],
+        Resource::Operation {
+            org,
+            project,
+            agent,
+            operation,
+        } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            child(
+                "Agent",
+                agent.as_str(),
+                org.as_str(),
+                "Project",
+                project.as_str(),
+            ),
+            operation_entity(org.as_str(), agent.as_str(), operation.as_str()),
+        ],
+        Resource::Run {
+            org,
+            project: _,
+            agent: _,
+            run,
+            owner,
+        } => vec![
+            org_entity(org.as_str()),
+            with_attrs(
+                "Run",
+                run.as_str(),
+                &[("sub", str_expr(owner)), ("owner", str_expr(owner))],
+                &[("Org", org.as_str())],
+            ),
+        ],
+        Resource::Workflow {
+            org,
+            project,
+            workflow,
+        } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            child(
+                "Workflow",
+                workflow,
+                org.as_str(),
+                "Project",
+                project.as_str(),
+            ),
+        ],
+        Resource::WorkflowRun {
+            org,
+            workflow,
+            id,
+            owner,
+        } => vec![
+            org_entity(org.as_str()),
+            child("Workflow", workflow, org.as_str(), "Project", ""),
+            with_attrs(
+                "WorkflowRun",
+                id,
+                &[("owner", str_expr(owner))],
+                &[("Org", org.as_str()), ("Workflow", workflow.as_str())],
+            ),
+        ],
+        Resource::HumanTask {
+            org,
+            workflow_run,
+            id,
+            assignees,
+        } => {
+            let mut entities = vec![org_entity(org.as_str())];
+            let mut parents = vec![uid("Org", org.as_str())];
+            if let Some(workflow_run) = workflow_run {
+                entities.push(with_attrs(
+                    "WorkflowRun",
+                    workflow_run,
+                    &[("owner", str_expr(""))],
+                    &[("Org", org.as_str())],
+                ));
+                parents.push(uid("WorkflowRun", workflow_run));
+            }
+            entities.push(
+                Entity::new(
+                    uid("HumanTask", id),
+                    named(id, org.as_str(), &[("assignees", set_expr(assignees))]),
+                    parents.into_iter().collect(),
+                )
+                .expect("human task attributes are restricted expressions"),
+            );
+            entities
+        }
+        Resource::Sandbox {
+            org,
+            id,
+            owner,
+            class,
+        } => vec![
+            org_entity(org.as_str()),
+            with_attrs(
+                "Sandbox",
+                id,
+                &[("owner", str_expr(owner)), ("class", str_expr(class))],
+                &[("Org", org.as_str())],
+            ),
+        ],
+        Resource::SandboxClass { org, class } => vec![
+            org_entity(org.as_str()),
+            child("SandboxClass", class, org.as_str(), "Org", org.as_str()),
+        ],
+        Resource::Artifact { org, id, run } => vec![
+            org_entity(org.as_str()),
+            with_attrs(
+                "Artifact",
+                id,
+                &[("run", str_expr(run.as_str()))],
+                &[("Org", org.as_str())],
+            ),
+        ],
+    }
+}
+
+fn resource_uid(resource: &Resource) -> EntityUid {
+    match resource {
+        Resource::Org { org } => uid("Org", org.as_str()),
+        Resource::Project { project, .. } => uid("Project", project.as_str()),
+        Resource::Agent { agent, .. } => uid("Agent", agent.as_str()),
+        Resource::Operation { operation, .. } => uid("Operation", operation.as_str()),
+        Resource::Run { run, .. } => uid("Run", run.as_str()),
+        Resource::Workflow { workflow, .. } => uid("Workflow", workflow),
+        Resource::WorkflowRun { id, .. } => uid("WorkflowRun", id),
+        Resource::HumanTask { id, .. } => uid("HumanTask", id),
+        Resource::Sandbox { id, .. } => uid("Sandbox", id),
+        Resource::SandboxClass { class, .. } => uid("SandboxClass", class),
+        Resource::Artifact { id, .. } => uid("Artifact", id),
+    }
+}
+
+fn org_entity(org: &str) -> Entity {
+    named_entity("Org", org, org, &[], &[])
+}
+
+fn operation_entity(org: &str, agent: &str, operation: &str) -> Entity {
+    let call = format!("{agent}.{operation}");
+    named_entity(
+        "Operation",
+        operation,
+        org,
+        &[("agent", str_expr(agent)), ("call", str_expr(&call))],
+        &[("Agent", agent)],
+    )
+}
+fn child(kind: &str, id: &str, org: &str, parent_kind: &str, parent_id: &str) -> Entity {
+    named_entity(kind, id, org, &[], &[(parent_kind, parent_id)])
+}
+
+/// `org` may be empty when a parent is the `Org` entity; it is then copied
+/// from that parent so every entity carries the organization it belongs to.
+fn named_entity(
+    kind: &str,
+    id: &str,
+    org: &str,
+    extra: &[(&str, RestrictedExpression)],
+    parents: &[(&str, &str)],
+) -> Entity {
+    let org = if org.is_empty() {
+        parent_org(parents)
+    } else {
+        org
+    };
+    let parents = parents
+        .iter()
+        .filter(|(_, parent_id)| !parent_id.is_empty())
+        .copied()
+        .collect::<Vec<_>>();
+    Entity::new(uid(kind, id), named(id, org, extra), parents_of(&parents))
+        .expect("entity attributes are restricted expressions")
+}
+
+fn parent_org<'a>(parents: &[(&str, &'a str)]) -> &'a str {
+    parents
+        .iter()
+        .find(|(kind, _)| *kind == "Org")
+        .map(|(_, id)| *id)
+        .unwrap_or("")
+}
+
+fn with_attrs(
+    kind: &str,
+    id: &str,
+    attributes: &[(&str, RestrictedExpression)],
+    parents: &[(&str, &str)],
+) -> Entity {
+    named_entity(kind, id, "", attributes, parents)
+}
+
+fn action_uid(action: Action) -> EntityUid {
+    uid("Action", action.cedar_id())
+}
+
+fn uid(kind: &str, id: &str) -> EntityUid {
+    format!(r#"{kind}::"{id}""#)
+        .parse()
+        .unwrap_or_else(|err| panic!("entity uid {kind}::{id:?} is valid cedar: {err}"))
+}
+
+fn parents_of(parents: &[(&str, &str)]) -> HashSet<EntityUid> {
+    parents.iter().map(|(kind, id)| uid(kind, id)).collect()
+}
+
+fn attrs(
+    attributes: &[(&str, RestrictedExpression)],
+) -> std::collections::HashMap<String, RestrictedExpression> {
+    attributes
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect()
+}
+
+fn named(
+    id: &str,
+    org: &str,
+    extra: &[(&str, RestrictedExpression)],
+) -> std::collections::HashMap<String, RestrictedExpression> {
+    let mut attributes = attrs(extra);
+    attributes.insert("name".to_owned(), str_expr(id));
+    attributes.insert("org".to_owned(), str_expr(org));
+    attributes
+}
+
+fn str_expr(value: &str) -> RestrictedExpression {
+    RestrictedExpression::new_string(value.to_owned())
+}
+
+fn set_expr(values: &[String]) -> RestrictedExpression {
+    RestrictedExpression::new_set(values.iter().map(|value| str_expr(value)))
+}

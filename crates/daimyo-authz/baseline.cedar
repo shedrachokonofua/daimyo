@@ -1,0 +1,135 @@
+// Baseline policies (spec §7.4). Always loaded, ahead of any org policy.
+//
+// A forbid anywhere denies the request, so the org-boundary forbid beats every
+// default permit and every org permit. The run and human-task forbids are
+// scoped to `Run` principals and `humantask::resolve` respectively, so they do
+// not disturb the default permits for users and services.
+
+// Rule 1: a principal may only act within the org whose issuer authenticated it.
+@id("baseline-org-boundary")
+forbid (
+  principal,
+  action,
+  resource
+)
+unless {
+  resource.org == principal.org
+};
+
+// Rule 2: a Run principal may invoke only operations listed in its revision's
+// `calls` (context.calls holds "<agent>.<operation>").
+@id("baseline-run-calls")
+forbid (
+  principal is Run,
+  action == Action::"agent::invoke",
+  resource is Operation
+)
+unless {
+  context.calls.contains(resource.call)
+};
+
+// Rule 2: a Run principal may create only sandbox classes listed in its
+// revision's `sandboxes`.
+@id("baseline-run-sandboxes")
+forbid (
+  principal is Run,
+  action == Action::"sandbox::create",
+  resource is SandboxClass
+)
+unless {
+  context.sandboxes.contains(resource.name)
+};
+
+// Rule 2: a Run principal may use and delete only sandboxes it owns.
+@id("baseline-run-sandbox-owner")
+forbid (
+  principal is Run,
+  action in [Action::"sandbox::use", Action::"sandbox::delete"],
+  resource is Sandbox
+)
+unless {
+  resource.owner == principal.sub
+};
+
+// Rule 2: a Run principal may write artifacts only for itself.
+@id("baseline-run-artifacts")
+forbid (
+  principal is Run,
+  action == Action::"artifact::write",
+  resource is Artifact
+)
+unless {
+  resource.run == principal.name
+};
+
+// Rule 3: humantask::resolve requires the principal to match an assignee,
+// either by user id or by one of the user's groups.
+@id("baseline-humantask-assignee")
+forbid (
+  principal,
+  action == Action::"humantask::resolve",
+  resource is HumanTask
+)
+unless {
+  (principal is User && resource.assignees.contains(principal.name))
+  || (principal is User && principal.groups.containsAny(resource.assignees))
+};
+
+// Default permits: users and services of an org may invoke and read agents and
+// read and cancel runs within their org. Rule 1 still confines them to their
+// own org, and any org `forbid` overrides these permits.
+@id("baseline-default-agent-invoke")
+permit (
+  principal is User,
+  action == Action::"agent::invoke",
+  resource is Operation
+);
+
+@id("baseline-default-agent-invoke-service")
+permit (
+  principal is Service,
+  action == Action::"agent::invoke",
+  resource is Operation
+);
+
+@id("baseline-default-agent-read")
+permit (
+  principal is User,
+  action == Action::"agent::read",
+  resource is Agent
+);
+
+@id("baseline-default-agent-read-service")
+permit (
+  principal is Service,
+  action == Action::"agent::read",
+  resource is Agent
+);
+
+@id("baseline-default-run-read")
+permit (
+  principal is User,
+  action == Action::"run::read",
+  resource is Run
+);
+
+@id("baseline-default-run-read-service")
+permit (
+  principal is Service,
+  action == Action::"run::read",
+  resource is Run
+);
+
+@id("baseline-default-run-cancel")
+permit (
+  principal is User,
+  action == Action::"run::cancel",
+  resource is Run
+);
+
+@id("baseline-default-run-cancel-service")
+permit (
+  principal is Service,
+  action == Action::"run::cancel",
+  resource is Run
+);
