@@ -97,7 +97,10 @@ pub async fn presign_upload(
         principal,
         org,
         &key,
-        request.project.as_deref(),
+        FileAttrs {
+            owner: principal.sub().as_str(),
+            project: request.project.as_deref(),
+        },
         Action::FileWrite,
         request_id,
     )
@@ -202,7 +205,10 @@ pub async fn presign_download(
         principal,
         org,
         &key,
-        row.project.as_deref(),
+        FileAttrs {
+            owner: &row.owner,
+            project: row.project.as_deref(),
+        },
         Action::FileRead,
         None,
     )
@@ -237,7 +243,10 @@ pub async fn list_files(
             principal,
             org,
             &key,
-            row.project.as_deref(),
+            FileAttrs {
+                owner: &row.owner,
+                project: row.project.as_deref(),
+            },
             Action::FileRead,
             None,
         )
@@ -280,7 +289,10 @@ pub async fn delete_file(
         principal,
         org,
         &key,
-        row.project.as_deref(),
+        FileAttrs {
+            owner: &row.owner,
+            project: row.project.as_deref(),
+        },
         Action::FileDelete,
         request_id,
     )
@@ -400,13 +412,21 @@ fn check_expiry(expires: Option<DateTime<Utc>>) -> Result<Option<DateTime<Utc>>,
     Ok(Some(expires))
 }
 
+/// The file attributes one Cedar decision reads (§11c.2).
+struct FileAttrs<'a> {
+    /// The file's owner: its row's, or the caller registering an upload.
+    owner: &'a str,
+    /// The project the file belongs to, when it has one.
+    project: Option<&'a str>,
+}
+
 /// Authorizes one file action through Cedar.
 async fn authorize(
     deps: &EngineDeps,
     principal: &Principal,
     org: &OrgName,
     key: &ObjectKey,
-    project: Option<&str>,
+    attrs: FileAttrs<'_>,
     action: Action,
     request_id: Option<&str>,
 ) -> Result<(), Problem> {
@@ -420,8 +440,8 @@ async fn authorize(
                 resource: Resource::File {
                     org: org.clone(),
                     key: key.as_str().to_owned(),
-                    owner: principal.sub(),
-                    project: project.unwrap_or("").to_owned(),
+                    owner: attrs.owner.to_owned(),
+                    project: attrs.project.unwrap_or("").to_owned(),
                     prefix: files::PREFIXES
                         .iter()
                         .find(|prefix| key.as_str().starts_with(*prefix))

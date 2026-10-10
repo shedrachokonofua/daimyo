@@ -575,7 +575,11 @@ fn spawn_sweeper(
     let store = store.share();
     let stop = shutdown.clone();
     let finish = finish_recording(Arc::new(Mutex::new(Vec::new())));
-    tokio::spawn(async move { running.task_sweeper(store, every, finish, no_tick(), stop).await })
+    tokio::spawn(async move {
+        running
+            .task_sweeper(store, every, finish, no_tick(), stop)
+            .await
+    })
 }
 
 /// The E2E C9 regression: after a crash, the replica that starts the sweeper

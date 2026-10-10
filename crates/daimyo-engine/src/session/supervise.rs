@@ -1145,6 +1145,10 @@ impl Guard {
         let expires = grant_expiry(self.row.expires_at, Utc::now());
         let context = self.grant_context(expires)?;
         let operation = self.operation()?;
+        // The session pod acts for the session's owner, so the task token's
+        // chain names them: the file read rule (§11c.2) walks it to the
+        // caller the session was opened by.
+        let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
         let set = self
@@ -1155,7 +1159,7 @@ impl Guard {
                 &context,
                 &self.compiled.grants,
                 &operation,
-                None,
+                Some(act),
             )
             .await
             .map_err(|e| e.to_string())?;

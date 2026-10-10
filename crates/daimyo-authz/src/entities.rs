@@ -120,18 +120,31 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
         Principal::Task {
             org,
             project: _,
-            agent: _,
+            agent,
             task,
+            act,
             ..
         } => {
             let sub = principal.sub();
+            // The caller the task acts for: the outermost link of its act
+            // chain (§7.3), or the task itself when it carries none.
+            let caller = act
+                .as_ref()
+                .and_then(|actor| actor.chain().pop())
+                .unwrap_or_else(|| sub.clone());
             let uid = uid("Task", task.as_str());
             let entity = Entity::new(
                 uid.clone(),
                 named(
                     task.as_str(),
                     org.as_str(),
-                    &[("sub", str_expr(&sub)), ("owner", str_expr(&sub))],
+                    &[
+                        ("sub", str_expr(&sub)),
+                        ("owner", str_expr(&sub)),
+                        ("caller", str_expr(&caller)),
+                        ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
+                        ("task_prefix", str_expr(&format!("tasks/{}/", task))),
+                    ],
                 ),
                 parents_of(&[("Org", org.as_str())]),
             )
@@ -208,7 +221,7 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
         Resource::Task {
             org,
             project: _,
-            agent: _,
+            agent,
             task,
             owner,
         } => vec![
@@ -216,7 +229,16 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             with_attrs(
                 "Task",
                 task.as_str(),
-                &[("sub", str_expr(owner)), ("owner", str_expr(owner))],
+                &[
+                    ("sub", str_expr(owner)),
+                    ("owner", str_expr(owner)),
+                    // A task resource acts for its owner; the file rules
+                    // read `caller` off the principal, but every Task entity
+                    // carries the same shape (§11c.2).
+                    ("caller", str_expr(owner)),
+                    ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
+                    ("task_prefix", str_expr(&format!("tasks/{}/", task))),
+                ],
                 &[("Org", org.as_str())],
             ),
         ],
@@ -329,6 +351,7 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                     ("owner", str_expr(owner)),
                     ("project", str_expr(project)),
                     ("prefix", str_expr(prefix)),
+                    ("prefixes", set_expr(&key_prefixes(key))),
                 ],
                 &[("Org", org.as_str())],
             ),
@@ -491,4 +514,23 @@ fn str_expr(value: &str) -> RestrictedExpression {
 
 fn set_expr(values: &[String]) -> RestrictedExpression {
     RestrictedExpression::new_set(values.iter().map(|value| str_expr(value)))
+}
+
+/// Every directory prefix of `key`, shortest first: `a/b/c` yields `a/`,
+/// `a/b/`. Cedar has no string prefix match, so a File carries its prefixes
+/// as a set and policies test membership (§11c.2).
+fn key_prefixes(key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    for segment in key.split('/') {
+        if !acc.is_empty() {
+            out.push(acc.clone());
+        }
+        if segment.is_empty() {
+            continue;
+        }
+        acc.push_str(segment);
+        acc.push('/');
+    }
+    out
 }

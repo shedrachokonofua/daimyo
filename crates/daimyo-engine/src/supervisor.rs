@@ -1262,15 +1262,22 @@ fn task_context(row: &tasks::TaskRow, config_version: u32) -> Result<TaskContext
         session: None,
     })
 }
-/// The delegation chain the task row stores, minted into the task token (§7.3).
+/// The delegation chain minted into the task token (§7.3).
 ///
-/// A task created by a user or service carries no chain; a malformed stored
-/// chain fails supervision like any other unreadable row invariant.
+/// A task acts for whoever started it, so the creator heads the chain the
+/// row stored; the file read rule (§11c.2) walks it to the ultimate caller.
+/// A malformed stored chain fails supervision like any other unreadable row
+/// invariant.
 fn row_act(row: &tasks::TaskRow) -> Result<Option<daimyo_types::principal::Actor>, StepError> {
-    row.act
+    let stored = row
+        .act
         .clone()
         .map(|act| serde_json::from_value(act).map_err(|err| StepError::Failed(err.to_string())))
-        .transpose()
+        .transpose()?;
+    Ok(Some(daimyo_types::principal::Actor::new(
+        row.principal.clone(),
+        stored,
+    )))
 }
 
 /// Parses one identifier stored on the task row.

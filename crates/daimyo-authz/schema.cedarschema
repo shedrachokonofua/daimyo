@@ -35,6 +35,9 @@ entity Task in [Org] = {
   "name": String,
   "sub": String,
   "owner": String,
+  "caller": String,
+  "agent_home": String,
+  "task_prefix": String,
   "org": String,
 };
 
@@ -76,6 +79,7 @@ entity File in [Org] = {
   "owner": String,
   "project": String,
   "prefix": String,
+  "prefixes": Set<String>,
 };
 entity Session in [Org, Agent] = {
   "name": String,

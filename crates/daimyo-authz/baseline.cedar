@@ -176,7 +176,13 @@ permit (
   principal is Task,
   action == Action::"file::read",
   resource is File
-);
+)
+when {
+  resource.owner == principal.caller
+  || (resource.prefix == "projects/" && resource.project != "")
+  || resource.prefixes.contains(principal.agent_home)
+  || resource.prefixes.contains(principal.task_prefix)
+};
 
 @id("baseline-file-task-write")
 permit (
@@ -184,7 +190,10 @@ permit (
   action == Action::"file::write",
   resource is File
 )
-when { resource.prefix == "agents/" || resource.prefix == "tasks/" };
+when {
+  resource.prefixes.contains(principal.agent_home)
+  || resource.prefixes.contains(principal.task_prefix)
+};
 
 // Rule 3: approval::resolve requires the principal to match an assignee,
 // either by user id or by one of the user's groups.
