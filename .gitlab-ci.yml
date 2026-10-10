@@ -404,6 +404,14 @@ build:asker:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/asker/**/*] }
 
+build:notes-agent:
+  extends: .python-agent
+  variables: { AGENT: notes-agent }
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [sdk/python/**/*, examples/notes-agent/**/*] }
+
 build:echo-agent-ts:
   extends: .buildah-image
   variables:
@@ -491,7 +499,7 @@ tag-unchanged:
   script:
     - crane auth login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
     - |
-      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-codex daimyo-harness-omp; do
+      for n in daimyo-server daimyo-sidecar daimyoctl echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-codex daimyo-harness-omp; do
         ref="$CI_REGISTRY_IMAGE/$n"
         if crane digest "$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
           echo "$n: built in this pipeline"

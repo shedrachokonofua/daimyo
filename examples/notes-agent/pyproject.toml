@@ -1,0 +1,9 @@
+[project]
+name = "notes-agent"
+version = "0.1.0"
+description = "Daimyo notes agent: keeps a running notes file across a session and recalls earlier turns."
+requires-python = ">=3.12"
+dependencies = ["daimyo-agent-sdk==0.1.0"]
+
+[tool.uv.sources]
+daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }

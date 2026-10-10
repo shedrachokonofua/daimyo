@@ -1,0 +1,50 @@
+# Notes agent for the M6 sessions gate (spec §11a, plan Task E).
+#
+#   kubectl --context admin@aether-k8s apply -n org-personal -f deploy/examples/notes-agent.yaml
+#
+# The image digest comes from the build:notes-agent CI job, and the revision
+# stays unready until a passing attestation for it is posted to the org.
+# `note` records input.note into /workspace/notes.txt and recalls earlier
+# turns, so a conversation survives the session going cold.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: notes
+  namespace: org-personal
+  labels:
+    app: daimyo
+    daimyo.shdr.ch/instance: daimyo
+spec:
+  project: personal
+  description: Keeps a running notes file across a session and recalls earlier turns.
+  contract: v1
+  image: registry.gitlab.home.shdr.ch/so/daimyo/notes-agent@sha256:DIGEST
+  resources:
+    cpu: "250m"
+    memory: 256Mi
+    workspace: 512Mi
+  operations:
+    - name: note
+      inputSchema:
+        type: object
+      outputSchema:
+        type: object
+        required: [notes, count]
+        properties:
+          notes:
+            type: array
+            items:
+              type: string
+          count:
+            type: integer
+          answer:
+            type: string
+          recorded:
+            type: string
+  endpoints:
+    stable:
+      revision: latest
+  sessions:
+    enabled: true
+    idleTtl: 10m
+    maxLifetime: 7d
