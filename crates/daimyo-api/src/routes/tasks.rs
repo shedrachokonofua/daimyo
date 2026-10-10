@@ -124,12 +124,15 @@ pub async fn list_tasks(
         agent: query.agent,
         state: query.state,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
-        cursor: query.cursor,
+        cursor: match crate::dto::decode_cursor(query.cursor) {
+            Ok(cursor) => cursor,
+            Err(problem) => return crate::problem_response(problem),
+        },
     };
     match state.admission().list(&principal, &request).await {
         Ok(page) => Json(Page {
             items: page.items.iter().map(task_doc).collect(),
-            next_cursor: page.next_cursor,
+            next_cursor: crate::dto::encode_cursor(page.next_cursor),
         })
         .into_response(),
         Err(problem) => crate::problem_response(problem),
@@ -265,6 +268,7 @@ pub async fn task_events(
 
 /// Query parameters of the events route.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct AfterQuery {
     /// Resume after this sequence; `Last-Event-ID` takes precedence.
     #[serde(default)]

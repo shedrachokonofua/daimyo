@@ -240,6 +240,7 @@ impl Harness {
             max_lifetime: None,
             message,
             idempotency_key: ulid::Ulid::generate().to_string(),
+            trigger: daimyo_types::task::TriggerKind::Api,
         }
     }
 
@@ -397,6 +398,7 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
                     input: json!({"n": n}),
                     interrupt: false,
                     idempotency_key: n.to_string(),
+                    trigger: daimyo_types::task::TriggerKind::Api,
                 },
             )
             .await
@@ -442,6 +444,40 @@ async fn a_second_hot_session_past_the_quota_is_rejected() {
     );
 }
 
+/// E2E E regression: each turn records how its message arrived, so A2A and
+/// MCP turns are not reported as `api`.
+#[tokio::test]
+async fn session_turns_record_the_trigger_kind_of_their_message() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let mut create = harness.create(Some(json!({"n": 1})));
+    create.trigger = daimyo_types::task::TriggerKind::Mcp;
+    let created = sessions.create(&principal, &create).await.expect("created");
+    sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                idempotency_key: "a2a".into(),
+                trigger: daimyo_types::task::TriggerKind::A2a,
+            },
+        )
+        .await
+        .expect("sent");
+    let mut tx = harness.deps.store.engine_tx().await.expect("tx");
+    let turns = daimyo_store::sessions::turns(&mut tx, &created.id)
+        .await
+        .expect("turns");
+    let kinds: Vec<Value> = turns
+        .iter()
+        .map(|turn| turn.trigger["kind"].clone())
+        .collect();
+    assert_eq!(kinds, vec![json!("mcp"), json!("a2a")]);
+}
+
 #[tokio::test]
 async fn closing_a_session_ends_it() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
@@ -464,6 +500,7 @@ async fn closing_a_session_ends_it() {
                 input: json!({}),
                 interrupt: false,
                 idempotency_key: "x".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
             },
         )
         .await
@@ -637,6 +674,7 @@ async fn an_interrupt_cancels_the_running_turn() {
                 input: json!({"n": 2}),
                 interrupt: true,
                 idempotency_key: "next".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
             },
         )
         .await
@@ -927,6 +965,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
                 input: json!({"n": 2}),
                 interrupt: false,
                 idempotency_key: "second".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
             },
         )
         .await
@@ -992,6 +1031,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
                 input: json!({"mode": "echo"}),
                 interrupt: false,
                 idempotency_key: "reply".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
             },
         )
         .await
@@ -1083,6 +1123,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
                 input: json!({"n": 2}),
                 interrupt: false,
                 idempotency_key: "resume".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
             },
         )
         .await
@@ -1519,6 +1560,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
                 input: json!({"n": n}),
                 interrupt: false,
                 idempotency_key: format!("turn-{n}"),
+                trigger: daimyo_types::task::TriggerKind::Api,
             },
         )
         .await

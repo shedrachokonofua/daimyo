@@ -750,4 +750,45 @@ async fn tools_call_works_on_a_replica_that_never_saw_initialize() {
     );
 }
 
+/// An `initialize` POST to `url` with `token` and no `X-Daimyo-Org` header.
+async fn mcp_without_org_header(url: &str, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(url)
+        .bearer_auth(token)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&initialize())
+        .send()
+        .await
+        .expect("mcp answers")
+}
+
+/// E2E E regression: a valid user token works without `X-Daimyo-Org` when
+/// `?org=` names the org or exactly one org trusts its issuer; when no org
+/// resolves, the 401 says so instead of blaming the token.
+#[tokio::test]
+async fn mcp_resolves_the_org_without_the_header() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let inferred = mcp_without_org_header(&fixture.mcp(), &token).await;
+    assert_eq!(
+        inferred.status(),
+        reqwest::StatusCode::OK,
+        "the only org trusting the issuer"
+    );
+    let queried = mcp_without_org_header(&format!("{}?org={ORG}", fixture.mcp()), &token).await;
+    assert_eq!(queried.status(), reqwest::StatusCode::OK, "?org=");
+
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(json!({"iss": "https://nobody.example", "sub": "x"}).to_string());
+    let stranger = format!("eyJhbGciOiJSUzI1NiJ9.{claims}.c2ln");
+    let response = mcp_without_org_header(&fixture.mcp(), &stranger).await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let problem: Value = response.json().await.expect("problem json");
+    assert_eq!(
+        problem["detail"],
+        json!("no organization: send X-Daimyo-Org or ?org=")
+    );
+}
+
 use std::str::FromStr;

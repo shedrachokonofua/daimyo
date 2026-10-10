@@ -76,7 +76,6 @@ use crate::state::ApiState;
         crate::routes::meta::jwks,
         crate::routes::meta::healthz,
         crate::routes::meta::readyz,
-        crate::routes::metrics::metrics,
     ),
     components(schemas(
         TaskView,

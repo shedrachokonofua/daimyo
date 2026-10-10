@@ -61,4 +61,29 @@ pub trait Backend: Send + Sync {
     /// the runtime propagates it (the kubelet's Secret sync).
     async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
     -> Result<(), LaunchError>;
+
+    /// Every pod in `namespace` carrying the task label
+    /// ([`crate::manifest::LABEL_TASK`]), whatever created it.
+    ///
+    /// The sweep reaps from this list the pods of terminal tasks and closed
+    /// sessions, including those no handle was ever recorded for (a start
+    /// that failed after the pod was created). Backends without pods answer
+    /// an empty list.
+    async fn task_pods(&self, _namespace: &str) -> Result<Vec<TaskPod>, LaunchError> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes the pod `name` in `namespace`; a missing pod is success.
+    async fn delete_pod(&self, _namespace: &str, _name: &str) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+/// One labelled pod [`Backend::task_pods`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskPod {
+    /// The pod's name.
+    pub name: String,
+    /// The task (or session) id its task label carries.
+    pub task: String,
 }

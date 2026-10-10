@@ -30,6 +30,7 @@ pub struct AttestationPath {
 /// Query parameters of the attestation listing.
 #[derive(Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
 pub struct AttestationQuery {
     /// Only attestations for this image digest, when present.
     #[param(value_type = Option<String>)]
@@ -118,6 +119,7 @@ pub async fn create_attestation(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<AttestationPath>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<CreateAttestationRequest>,
 ) -> Response {
     if state.org_spec(&path.org).await.is_err() {
@@ -173,6 +175,32 @@ pub async fn create_attestation(
         Ok(id) => id,
         Err(err) => return crate::problem_response(unavailable_store(err)),
     };
+    // The decision row `authorize` wrote predates the id; this row names
+    // what was recorded, in the attestation's own transaction (§15.2).
+    let request_id = crate::request_id(&headers);
+    if let Err(err) = daimyo_store::audit::append_in(
+        &mut tx,
+        &daimyo_store::audit::AuditRecord {
+            org: path.org.clone(),
+            principal: principal.sub(),
+            act: daimyo_authz::act_chain(&principal),
+            action: Action::AttestationWrite.cedar_id().to_owned(),
+            resource: format!("attestations/{id}"),
+            decision: daimyo_store::audit::Decision::Allow,
+            policy_ids: Vec::new(),
+            request_id: Some(request_id),
+            detail: serde_json::json!({
+                "id": id,
+                "imageDigest": body.image_digest,
+                "contract": body.contract,
+                "result": body.result.result().as_str(),
+            }),
+        },
+    )
+    .await
+    {
+        return crate::problem_response(unavailable_store(err));
+    }
     if let Err(err) = tx.commit().await {
         return crate::problem_response(unavailable(format!("database error: {err}")));
     }

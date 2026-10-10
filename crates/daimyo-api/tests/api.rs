@@ -1992,6 +1992,28 @@ async fn attestations_round_trip_and_gate_revisions() {
     assert_eq!(posted["imageDigest"], json!(digest));
     assert_eq!(posted["result"], json!("pass"));
     assert_eq!(posted["principal"], json!("user:alice"));
+    // The audit chain names what was recorded, not just the decision.
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let details: Vec<(Value,)> =
+        sqlx::query_as("SELECT detail FROM audit WHERE action = 'attestation::write' ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("audit rows");
+    let _ = conn.commit().await;
+    let details: Vec<Value> = details
+        .into_iter()
+        .map(|(detail,)| detail)
+        .filter(|detail| detail != &json!({}))
+        .collect();
+    assert_eq!(
+        details,
+        vec![json!({
+            "id": posted["id"],
+            "imageDigest": digest,
+            "contract": "v1",
+            "result": "pass",
+        })]
+    );
 
     // Filtered listing finds it.
     let response = fixture
@@ -2214,7 +2236,10 @@ async fn datasets_list_by_name_with_a_cursor() {
     let next = fixture
         .call(request(
             "GET",
-            &format!("/v1/orgs/{ORG}/datasets?limit=1&cursor={prefix}-a"),
+            &format!(
+                "/v1/orgs/{ORG}/datasets?limit=1&cursor={}",
+                opaque_cursor(&format!("{prefix}-a"))
+            ),
             Some(&token),
             None,
         ))
@@ -2222,7 +2247,57 @@ async fn datasets_list_by_name_with_a_cursor() {
     assert_eq!(next.status(), StatusCode::OK);
     let page = json_body(next).await;
     assert_eq!(page["items"][0]["name"], json!(format!("{prefix}-b")));
-    assert_eq!(page["nextCursor"], json!(format!("{prefix}-b")));
+    assert_eq!(
+        page["nextCursor"],
+        json!(opaque_cursor(&format!("{prefix}-b")))
+    );
+}
+
+/// The opaque cursor the API hands out for keyset position `position`.
+fn opaque_cursor(position: &str) -> String {
+    URL_SAFE_NO_PAD.encode(format!("k1:{position}"))
+}
+
+/// A cursor no page returned is `invalid-input`, not silently the first page.
+#[tokio::test]
+async fn a_garbage_cursor_is_invalid_input_on_every_list() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    for path in [
+        "/v1/tasks?cursor=garbage".to_owned(),
+        "/v1/sessions?cursor=garbage".to_owned(),
+        format!("/v1/approvals?org={ORG}&cursor=garbage"),
+        format!("/v1/orgs/{ORG}/datasets?cursor=garbage"),
+    ] {
+        let response = fixture
+            .call(request("GET", &path, Some(&token), None))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}"
+        );
+        let problem = json_body(response).await;
+        assert_eq!(
+            problem["type"],
+            json!("https://daimyo.home.shdr.ch/errors/invalid-input"),
+            "{path}: {problem}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unmatched_route_answers_a_not_found_problem() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", "/v1/no-such-route", None, None))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let problem = json_body(response).await;
+    assert_eq!(
+        problem["detail"],
+        json!("no route for GET /v1/no-such-route")
+    );
 }
 
 #[tokio::test]

@@ -98,6 +98,107 @@ pub async fn cleanup_task_sandboxes(deps: &Arc<EngineDeps>, task: &TaskId) {
     cleaner.delete_owned_by_task(task).await;
 }
 
+/// How long past a session's close its pod is left to the close path, on top
+/// of [`EngineConfig::snapshot_timeout`](crate::EngineConfig::snapshot_timeout):
+/// the close snapshots the workspace before deleting the pod itself.
+const SESSION_REAP_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
+
+/// Deletes the labelled pods no finish will reach; returns how many (§8.4, §9.3).
+///
+/// The handle-driven finish only sees tasks that recorded a backend handle,
+/// so a pod created by a start that then failed (`failed/start`) outlived its
+/// task. This walks every org's tasks namespace and deletes each pod whose
+/// `daimyo.shdr.ch/task` label names a terminal task with no handle, or a
+/// session closed longer ago than the snapshot timeout plus a margin. Pods of
+/// unknown or live ids are left alone. Failures are logged; the next sweep
+/// retries.
+pub async fn reap_orphan_pods(deps: &Arc<EngineDeps>) -> usize {
+    let orgs = match deps.store.engine_tx().await {
+        Ok(mut tx) => {
+            let orgs = daimyo_store::orgs::list(&mut tx).await;
+            let _ = tx.commit().await;
+            orgs
+        }
+        Err(err) => Err(err),
+    };
+    let orgs = match orgs {
+        Ok(orgs) => orgs,
+        Err(err) => {
+            warn!(error = %err, "pod reap skipped: orgs unreadable");
+            return 0;
+        }
+    };
+    let mut reaped = 0;
+    for row in orgs {
+        let Ok(org) = daimyo_types::ids::OrgName::new(row.org_id.clone()) else {
+            continue;
+        };
+        let namespace = daimyo_types::crd::tasks_namespace(&org);
+        let pods = match deps.backend.task_pods(&namespace).await {
+            Ok(pods) => pods,
+            Err(err) => {
+                warn!(%namespace, error = %err, "pod reap skipped: pods unlistable");
+                continue;
+            }
+        };
+        for pod in pods {
+            if !owner_is_done(deps, &pod.task).await {
+                continue;
+            }
+            match deps.backend.delete_pod(&namespace, &pod.name).await {
+                Ok(()) => reaped += 1,
+                Err(err) => {
+                    warn!(%namespace, pod = %pod.name, error = %err, "pod reap failed");
+                }
+            }
+        }
+    }
+    reaped
+}
+
+/// Whether the task or session `id` is done with its pod and no other path
+/// will delete it.
+async fn owner_is_done(deps: &Arc<EngineDeps>, id: &str) -> bool {
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return false;
+    };
+    if let Ok(task) = id.parse::<TaskId>() {
+        match tasks::get(&mut tx, &task).await {
+            Ok(Some(row)) => {
+                let _ = tx.commit().await;
+                // A recorded handle is the finish path's to tear down.
+                return row.state.is_terminal() && row.backend_handle.is_none();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(task = %id, error = %err, "pod reap skipped: task unreadable");
+                return false;
+            }
+        }
+    }
+    let Ok(session) = id.parse::<daimyo_types::ids::SessionId>() else {
+        return false;
+    };
+    let row = match daimyo_store::sessions::get(&mut tx, &session).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return false,
+        Err(err) => {
+            warn!(session = %id, error = %err, "pod reap skipped: session unreadable");
+            return false;
+        }
+    };
+    let _ = tx.commit().await;
+    let grace = chrono::Duration::from_std(deps.cfg.snapshot_timeout)
+        .unwrap_or(chrono::Duration::MAX)
+        .checked_add(&SESSION_REAP_MARGIN)
+        .unwrap_or(chrono::Duration::MAX);
+    let closed_at = row.ended_at.unwrap_or(row.updated_at);
+    row.state.is_terminal()
+        && closed_at
+            .checked_add_signed(grace)
+            .is_some_and(|deadline| deadline < Utc::now())
+}
+
 /// Records the task's spend in `ledger`, returning the USD figure when known.
 ///
 /// The spend is the sum of `ModelKeys::spend` over the task's unrevoked model

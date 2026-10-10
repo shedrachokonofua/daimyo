@@ -87,9 +87,15 @@ const TAIL_LIMIT: i64 = 200;
     ),
     security(("bearer" = [])),
 )]
-pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Response {
-    let Some(principal) = authenticate_header(&state, &headers).await else {
-        return unauthorized(&state);
+pub async fn mcp(
+    State(state): State<Arc<ApiState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let principal = match authenticate_header(&state, &headers, uri.query()).await {
+        Ok(principal) => principal,
+        Err(detail) => return unauthorized(&state, detail),
     };
     let service = DaimyoMcp::with_principal(state.clone(), principal);
     let mut http_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
@@ -188,12 +194,24 @@ async fn axum_response(
         })
 }
 
-/// Verifies the bearer token exactly like the REST middleware.
+/// The 401 detail when the request names no org and none follows from the token.
+const NO_ORG: &str = "no organization: send X-Daimyo-Org or ?org=";
+/// The 401 detail when the token does not verify for the org.
+const NO_TOKEN: &str =
+    "the request carries no valid bearer token; see resource_metadata for the issuers";
+
+/// Verifies the bearer token exactly like the REST middleware (§14.3).
 ///
-/// The org comes from the `X-Daimyo-Org` header the client sets (MCP has no
-/// org in its path), falling back to the task-token `iss` like REST. Returns
-/// the authenticated principal, or `None` when the request is unauthenticated.
-async fn authenticate_header(state: &ApiState, headers: &HeaderMap) -> Option<Principal> {
+/// MCP has no org in its path, so the org is, in order: the `X-Daimyo-Org`
+/// header, the `?org=` query parameter, the org a task token's `iss` names,
+/// and otherwise the one org that trusts the token's issuer and accepts its
+/// claims. Returns the principal, or the 401 detail: [`NO_ORG`] when no org
+/// resolves (none or several accept the token), [`NO_TOKEN`] otherwise.
+async fn authenticate_header(
+    state: &ApiState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<Principal, &'static str> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -203,29 +221,83 @@ async fn authenticate_header(state: &ApiState, headers: &HeaderMap) -> Option<Pr
                 .or_else(|| value.strip_prefix("bearer "))
         })
         .map(str::trim)
-        .filter(|token| !token.is_empty())?
+        .filter(|token| !token.is_empty())
+        .ok_or(NO_TOKEN)?
         .to_owned();
-    let org = headers
+    let named = headers
         .get("x-daimyo-org")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| OrgName::new(value.trim()).ok())
-        .or_else(|| task_token_org(state, &token))?;
-    let issuers = state.issuers(&org).await.ok()?;
+        .map(|value| value.trim().to_owned())
+        .or_else(|| {
+            url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+                .find(|(key, _)| key == "org")
+                .map(|(_, value)| value.into_owned())
+        });
+    if let Some(named) = named {
+        let org = OrgName::new(named).map_err(|_| NO_ORG)?;
+        return authenticate_for(state, &org, &token).await.ok_or(NO_TOKEN);
+    }
+    if let Some(org) = task_token_org(state, &token) {
+        return authenticate_for(state, &org, &token).await.ok_or(NO_TOKEN);
+    }
+    let issuer = unverified_issuer(&token).ok_or(NO_TOKEN)?;
+    let mut accepted = Vec::new();
+    for org in orgs_trusting(state, &issuer).await {
+        if let Some(principal) = authenticate_for(state, &org, &token).await {
+            accepted.push(principal);
+        }
+    }
+    match accepted.len() {
+        1 => Ok(accepted.remove(0)),
+        _ => Err(NO_ORG),
+    }
+}
+
+/// Authenticates `token` against `org`'s issuers.
+async fn authenticate_for(state: &ApiState, org: &OrgName, token: &str) -> Option<Principal> {
+    let issuers = state.issuers(org).await.ok()?;
     state
         .authenticator()
-        .authenticate(&org, &issuers, &token)
+        .authenticate(org, &issuers, token)
         .await
         .ok()
 }
 
-/// The org a Daimyo task token was issued for, from its unverified `iss`.
-fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+/// The orgs whose spec lists `issuer` among its trusted issuers.
+async fn orgs_trusting(state: &ApiState, issuer: &str) -> Vec<OrgName> {
+    let Ok(mut tx) = state.store().engine_tx().await else {
+        return Vec::new();
+    };
+    let rows = daimyo_store::orgs::list(&mut tx).await.unwrap_or_default();
+    drop(tx);
+    let issuer = issuer.trim_end_matches('/');
+    rows.into_iter()
+        .filter(|row| {
+            serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec.clone()).is_ok_and(
+                |spec| {
+                    spec.issuers
+                        .iter()
+                        .any(|trusted| trusted.issuer.as_str().trim_end_matches('/') == issuer)
+                },
+            )
+        })
+        .filter_map(|row| OrgName::new(row.org_id).ok())
+        .collect()
+}
+
+/// The token's `iss`, read without verifying the signature.
+fn unverified_issuer(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    let issuer = claims.get("iss").and_then(Value::as_str)?;
+    claims.get("iss").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// The org a Daimyo task token was issued for, from its unverified `iss`.
+fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
+    let issuer = unverified_issuer(token)?;
     let base = format!(
         "{}/orgs/",
         state.public_base_url.as_str().trim_end_matches('/')
@@ -234,7 +306,7 @@ fn task_token_org(state: &ApiState, token: &str) -> Option<OrgName> {
 }
 
 /// 401 with the RFC 9728 resource-metadata challenge (§14.3, F2).
-fn unauthorized(state: &ApiState) -> Response {
+fn unauthorized(state: &ApiState, detail: &str) -> Response {
     let metadata = format!(
         "{}/.well-known/oauth-protected-resource",
         state.public_base_url.as_str().trim_end_matches('/')
@@ -246,15 +318,12 @@ fn unauthorized(state: &ApiState) -> Response {
                 header::WWW_AUTHENTICATE,
                 format!("Bearer resource_metadata=\"{metadata}\""),
             ),
-            (
-                header::CONTENT_TYPE,
-                "application/problem+json".to_owned(),
-            ),
+            (header::CONTENT_TYPE, "application/problem+json".to_owned()),
         ],
         serde_json::to_string(
-            &Problem::new(ProblemKind::Unauthenticated).with_detail(
-                "the request carries no valid bearer token; see resource_metadata for the issuers",
-            ).to_json(),
+            &Problem::new(ProblemKind::Unauthenticated)
+                .with_detail(detail)
+                .to_json(),
         )
         .unwrap_or_else(|_| "{}".to_owned()),
     )
@@ -1059,6 +1128,7 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                 idempotency_key: args
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+                trigger: daimyo_types::task::TriggerKind::Mcp,
             },
         )
         .await?;
@@ -1097,6 +1167,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
                 idempotency_key: args
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+                trigger: daimyo_types::task::TriggerKind::Mcp,
             },
         )
         .await?;
@@ -1207,7 +1278,8 @@ struct SessionsListArgs {
 async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let page = state
+    let cursor = crate::dto::decode_cursor(args.cursor)?;
+    let mut page = state
         .sessions()
         .list(
             principal,
@@ -1216,10 +1288,11 @@ async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
                 agent: args.agent,
                 state: args.state,
                 limit: args.limit.unwrap_or(50).clamp(1, 200),
-                cursor: args.cursor,
+                cursor,
             },
         )
         .await?;
+    page.next_cursor = crate::dto::encode_cursor(page.next_cursor.take());
     Ok(serde_json::to_value(&page).unwrap_or(Value::Null))
 }
 
@@ -1349,11 +1422,13 @@ async fn approvals_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                         org: None,
                         assignee: args.assignee,
                         limit: args.limit.unwrap_or(50),
-                        cursor: args.cursor,
+                        cursor: crate::dto::decode_cursor(args.cursor)?,
                     },
                 )
                 .await?;
-            Ok(json!({"approvals": page.items, "nextCursor": page.next_cursor}))
+            Ok(
+                json!({"approvals": page.items, "nextCursor": crate::dto::encode_cursor(page.next_cursor)}),
+            )
         }
         None => Err(unavailable_tool(
             "approvals_list",

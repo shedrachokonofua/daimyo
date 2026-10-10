@@ -106,6 +106,42 @@ impl<T> Page<T> {
     }
 }
 
+/// The tag every opaque cursor carries before its keyset position.
+const CURSOR_TAG: &str = "k1:";
+
+/// Wraps a keyset position as the opaque cursor clients see (§14.1).
+pub fn encode_cursor(position: Option<String>) -> Option<String> {
+    use base64::Engine;
+    position.map(|position| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{CURSOR_TAG}{position}"))
+    })
+}
+
+/// Unwraps a cursor [`encode_cursor`] produced back to its keyset position.
+///
+/// Anything else is `invalid-input` rather than silently the first page.
+pub fn decode_cursor(
+    cursor: Option<String>,
+) -> Result<Option<String>, daimyo_types::problem::Problem> {
+    use base64::Engine;
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor.as_bytes())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| text.strip_prefix(CURSOR_TAG).map(str::to_owned))
+        .filter(|position| !position.is_empty())
+        .map(Some)
+        .ok_or_else(|| {
+            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::InvalidInput)
+                .with_detail(format!(
+                    "cursor {cursor:?} is not one a previous page returned"
+                ))
+        })
+}
+
 /// One revision of an agent, as the agents routes return it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -186,6 +222,7 @@ pub struct CreateTaskRequest {
 /// Query parameters of `GET /v1/tasks`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
 pub struct ListTasksQuery {
     /// Restrict to one organization.
     #[serde(default)]
@@ -347,6 +384,7 @@ pub struct ApprovalDoc {
 /// Query parameters of `GET /v1/approvals`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
 pub struct ListApprovalsQuery {
     /// The organization to list approvals in (required for bearer auth).
     #[serde(default)]

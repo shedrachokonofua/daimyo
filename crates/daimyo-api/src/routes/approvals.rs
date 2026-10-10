@@ -43,12 +43,15 @@ pub async fn list_approvals(
         org: query.org,
         assignee: query.assignee,
         limit: query.limit.unwrap_or(50),
-        cursor: query.cursor,
+        cursor: match crate::dto::decode_cursor(query.cursor) {
+            Ok(cursor) => cursor,
+            Err(problem) => return crate::problem_response(problem),
+        },
     };
     match state.approvals.list(&principal, request).await {
         Ok(page) => Json(Page {
             items: page.items.iter().map(task_doc).collect(),
-            next_cursor: page.next_cursor,
+            next_cursor: crate::dto::encode_cursor(page.next_cursor),
         })
         .into_response(),
         Err(problem) => crate::problem_response(problem),

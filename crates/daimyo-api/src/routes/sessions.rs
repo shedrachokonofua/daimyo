@@ -133,6 +133,7 @@ pub struct SessionDoc {
 /// Query parameters of `GET /v1/sessions`.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
 pub struct ListSessionsQuery {
     /// Restrict to one organization.
     #[serde(default)]
@@ -199,6 +200,7 @@ pub async fn create_session(
         max_lifetime,
         message: body.message,
         idempotency_key: key,
+        trigger: daimyo_types::task::TriggerKind::Api,
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
@@ -228,12 +230,15 @@ pub async fn list_sessions(
         agent: query.agent,
         state: query.state,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
-        cursor: query.cursor,
+        cursor: match crate::dto::decode_cursor(query.cursor) {
+            Ok(cursor) => cursor,
+            Err(problem) => return crate::problem_response(problem),
+        },
     };
     match state.sessions().list(&principal, &request).await {
         Ok(page) => Json(Page {
             items: page.items.iter().map(session_doc).collect(),
-            next_cursor: page.next_cursor,
+            next_cursor: crate::dto::encode_cursor(page.next_cursor),
         })
         .into_response(),
         Err(problem) => crate::problem_response(problem),
@@ -299,6 +304,7 @@ pub async fn send_message(
         input: body.input,
         interrupt: body.interrupt,
         idempotency_key: key,
+        trigger: daimyo_types::task::TriggerKind::Api,
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),

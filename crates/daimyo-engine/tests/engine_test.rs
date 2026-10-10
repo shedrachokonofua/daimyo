@@ -2134,6 +2134,119 @@ async fn a_start_failure_ends_the_task_in_failed_start() {
     );
 }
 
+/// A backend whose start creates a labelled pod and then fails, as a pod
+/// that never became ready does, so no handle is ever recorded.
+struct OrphaningBackend {
+    pods: Mutex<Vec<(String, daimyo_launcher::TaskPod)>>,
+    deleted: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl Backend for OrphaningBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let id = spec.task.id.to_string();
+        self.pods.lock().expect("lock").push((
+            spec.namespace.clone(),
+            daimyo_launcher::TaskPod {
+                name: format!("task-{}", id.to_lowercase()),
+                task: id,
+            },
+        ));
+        Err(LaunchError::Handle(
+            "the pod failed before it was ready".to_owned(),
+        ))
+    }
+    async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        Ok(None)
+    }
+    async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
+        Ok(())
+    }
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+        _timeout: std::time::Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        Err(LaunchError::Handle("no exec".to_owned()))
+    }
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+    async fn task_pods(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<daimyo_launcher::TaskPod>, LaunchError> {
+        Ok(self
+            .pods
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|(ns, _)| ns == namespace)
+            .map(|(_, pod)| pod.clone())
+            .collect())
+    }
+    async fn delete_pod(&self, namespace: &str, name: &str) -> Result<(), LaunchError> {
+        self.pods
+            .lock()
+            .expect("lock")
+            .retain(|(ns, pod)| !(ns == namespace && pod.name == name));
+        self.deleted
+            .lock()
+            .expect("lock")
+            .push((namespace.to_owned(), name.to_owned()));
+        Ok(())
+    }
+}
+
+/// The E2E I regression: a `failed/start` task records no backend handle, so
+/// the handle-driven finish never deleted its `Failed` pod. The sweep's reap
+/// deletes it by label, and leaves pods of ids it does not know alone.
+#[tokio::test]
+async fn the_sweep_reaps_the_labelled_pod_of_a_terminal_task_without_a_handle() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(OrphaningBackend {
+        pods: Mutex::new(vec![(
+            format!("{ORG}-tasks"),
+            daimyo_launcher::TaskPod {
+                name: "foreign".to_owned(),
+                task: "not-a-daimyo-id".to_owned(),
+            },
+        )]),
+        deleted: Mutex::new(Vec::new()),
+    });
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps.clone());
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    assert_eq!(row.backend_handle, None, "a failed start records no handle");
+
+    assert_eq!(daimyo_engine::reap_orphan_pods(&deps).await, 1);
+    let pod = format!("task-{}", created.id.to_string().to_lowercase());
+    assert_eq!(
+        *backend.deleted.lock().expect("lock"),
+        vec![(format!("{ORG}-tasks"), pod)]
+    );
+    assert_eq!(
+        daimyo_engine::reap_orphan_pods(&deps).await,
+        0,
+        "the foreign pod is not a terminal task's"
+    );
+}
+
 /// The E2E D9 regression: a grant that fails after the model key was minted
 /// ends the task `failed/start` with that key deleted, instead of leaving
 /// the task `admitted` and leaking one key per supervision retry.
@@ -2861,6 +2974,38 @@ async fn an_oversized_result_fails_limits_and_is_not_stored() {
             .is_some_and(|message| message.contains("over the 1024 byte limit")),
         "{:?}",
         view.failure_message
+    );
+}
+
+/// Regression (E2E A): an agent event over the cap fails the task `limits`
+/// with a failure message naming the cap, not only a server log line.
+#[tokio::test]
+async fn an_oversized_event_fails_limits_with_a_message() {
+    let harness = Harness::new(None).await;
+    let base = harness.deps(Duration::from_secs(30));
+    let mut cfg = base.cfg.clone();
+    cfg.caps.max_event_bytes = 16;
+    let deps = replica_of(&base, &base.metrics, cfg);
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Limits));
+    assert!(
+        row.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("over the 16 byte limit")),
+        "{:?}",
+        row.failure_message
     );
 }
 

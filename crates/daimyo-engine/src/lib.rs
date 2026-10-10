@@ -26,7 +26,9 @@ mod view;
 pub use admission::Admission;
 pub use artifacts::{ArtifactWritten, read_artifact, write_artifact};
 pub use audit::{AuditRecord, Decision, append_in};
-pub use completion::{cleanup_task_sandboxes, reconcile_provisional, settle_terminal};
+pub use completion::{
+    cleanup_task_sandboxes, reap_orphan_pods, reconcile_provisional, settle_terminal,
+};
 pub use config::{Caps, EngineConfig};
 pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, write_dataset};
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};

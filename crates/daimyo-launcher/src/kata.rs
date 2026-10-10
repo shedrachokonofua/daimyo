@@ -6,13 +6,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use daimyo_types::grants::GrantsFile;
 use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secret};
-use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Client, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use url::Url;
 
-use crate::backend::{Backend, Handle};
+use crate::backend::{Backend, Handle, TaskPod};
 use crate::error::LaunchError;
 use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
 use crate::spec::{KataConfig, LaunchSpec, agent_url};
@@ -158,6 +158,33 @@ impl Backend for KataPodBackend {
             .await
             .map_err(LaunchError::Kubernetes)?;
         Ok(())
+    }
+
+    async fn task_pods(&self, namespace: &str) -> Result<Vec<TaskPod>, LaunchError> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let list = pods
+            .list(&ListParams::default().labels(manifest::LABEL_TASK))
+            .await
+            .map_err(LaunchError::Kubernetes)?;
+        Ok(list
+            .items
+            .into_iter()
+            .filter_map(|pod| {
+                let task = pod.labels().get(manifest::LABEL_TASK)?.clone();
+                Some(TaskPod {
+                    name: pod.name_any(),
+                    task,
+                })
+            })
+            .collect())
+    }
+
+    async fn delete_pod(&self, namespace: &str, name: &str) -> Result<(), LaunchError> {
+        delete(
+            &Api::<Pod>::namespaced(self.client.clone(), namespace),
+            name,
+        )
+        .await
     }
 }
 

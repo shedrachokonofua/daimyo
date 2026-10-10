@@ -92,6 +92,7 @@ pub struct ExecBody {
 
 /// Query parameters of the archive routes.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ArchiveQuery {
     /// Workspace-relative directory; absent means the workspace root.
     #[serde(default)]

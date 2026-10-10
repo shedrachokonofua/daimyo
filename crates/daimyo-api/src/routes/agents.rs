@@ -34,7 +34,7 @@ pub struct AgentPath {
     get,
     path = "/v1/orgs/{org}/agents",
     tag = "agents",
-    params(AgentPath),
+    params(("org" = String, Path, description = "Organization name")),
     responses(
         (status = 200, description = "A page of agents.", body = Page<AgentView>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),

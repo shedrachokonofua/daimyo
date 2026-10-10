@@ -852,6 +852,7 @@ async fn session_turn(
                         max_lifetime: None,
                         message: Some(input.clone()),
                         idempotency_key: key.clone(),
+                        trigger: TriggerKind::A2a,
                     },
                 )
                 .await;
@@ -887,6 +888,7 @@ async fn send_turn(
                 input: input.clone(),
                 interrupt: false,
                 idempotency_key: key.to_owned(),
+                trigger: TriggerKind::A2a,
             },
         )
         .await

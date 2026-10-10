@@ -372,6 +372,51 @@ async fn finish_is_idempotent_when_everything_is_already_gone() {
     backend.finish(&handle()).await.unwrap();
 }
 
+/// Labelled pods are found by the task label alone, so the sweep can reap a
+/// pod whose start failed before any handle was recorded.
+#[tokio::test]
+async fn labelled_task_pods_are_listed_and_deleted_without_a_handle() {
+    let mut failed = pending_pod();
+    failed.status = Some(k8s_openapi::api::core::v1::PodStatus {
+        phase: Some("Failed".to_owned()),
+        ..Default::default()
+    });
+    let list = json!({
+        "kind": "PodList",
+        "apiVersion": "v1",
+        "metadata": {},
+        "items": [failed],
+    });
+    let (client, mut seen) = recording(vec![
+        Step::Body(StatusCode::OK, list.to_string()),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    let pods = backend.task_pods("seven30-tasks").await.unwrap();
+    let name = format!("task-{}", TASK.to_lowercase());
+    assert_eq!(
+        pods,
+        vec![crate::TaskPod {
+            name: name.clone(),
+            task: TASK.to_owned(),
+        }]
+    );
+    backend.delete_pod("seven30-tasks", &name).await.unwrap();
+    let seen = paths(&mut seen, 2).await;
+    assert!(
+        seen[0].starts_with("GET")
+            && seen[0].contains("/namespaces/seven30-tasks/pods")
+            && seen[0].contains("labelSelector=daimyo.shdr.ch"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].starts_with(&format!(
+            "DELETE /api/v1/namespaces/seven30-tasks/pods/{name}?"
+        )),
+        "{seen:?}"
+    );
+}
+
 fn handle() -> Handle {
     Handle(json!({
         "namespace": "seven30-tasks",

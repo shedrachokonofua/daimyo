@@ -848,6 +848,8 @@ Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents
 
 The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so any `daimyo-server` replica answers any request) and accepts only `Host` values from the `publicBaseUrl` host, loopback, the `apiUpstream` Service DNS names and `mcpAllowedHosts`, refusing others with 403 as DNS-rebinding protection.
 
+`/mcp` has no org in its path, so the server resolves the org the token is verified against, in order: the `X-Daimyo-Org` header, the `?org=` query parameter, the org a Daimyo task token's `iss` names, and otherwise the one org that trusts the token's issuer and accepts its claims. When none of these resolves an org (or several orgs accept the token), the answer is 401 with detail `no organization: send X-Daimyo-Org or ?org=`; a token that fails verification for the resolved org gets the usual 401 with the RFC 9728 challenge.
+
 ### 14.4 `daimyoctl`
 
 `daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`, `daimyoctl audit verify <org>`.

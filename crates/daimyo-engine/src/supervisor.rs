@@ -604,15 +604,28 @@ impl Supervisor {
         let bytes = serde_json::to_vec(&data)
             .expect("agent event serializes")
             .len();
-        if bytes > self.deps.cfg.caps.max_event_bytes
-            || self.relayed > self.deps.cfg.caps.max_events
-        {
-            self.transition(TaskInput::LimitExceeded, TaskPatch::default())
-                .await?;
-            return Err(StepError::Failed(format!(
-                "output cap exceeded after {} events ({} bytes)",
-                self.relayed, bytes
-            )));
+        let caps = &self.deps.cfg.caps;
+        let over = if bytes > caps.max_event_bytes {
+            Some(format!(
+                "agent event {} is {bytes} bytes, over the {} byte limit",
+                self.relayed, caps.max_event_bytes
+            ))
+        } else if self.relayed > caps.max_events {
+            Some(format!(
+                "the agent sent more than the {} event limit",
+                caps.max_events
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = over {
+            self.transition_noted(
+                TaskInput::LimitExceeded,
+                TaskPatch::default(),
+                Some(message.clone()),
+            )
+            .await?;
+            return Err(StepError::Failed(format!("output cap exceeded: {message}")));
         }
         let cloud = self.events.progress(&data);
         let subject = self.events.event_subject();

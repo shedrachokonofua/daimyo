@@ -86,6 +86,8 @@ pub struct CreateSession {
     pub message: Option<Value>,
     /// Caller-supplied key making the create at-most-once.
     pub idempotency_key: String,
+    /// How the session was reached; the first turn's `trigger.kind`.
+    pub trigger: TriggerKind,
 }
 
 /// A message for an existing session (§14.1).
@@ -97,6 +99,8 @@ pub struct SendMessage {
     pub interrupt: bool,
     /// Caller-supplied key making the turn at-most-once (§11a.3).
     pub idempotency_key: String,
+    /// How the message arrived (REST, A2A, MCP); the turn's `trigger.kind`.
+    pub trigger: TriggerKind,
 }
 
 /// One session as the API returns it (§14.1).
@@ -275,6 +279,7 @@ impl Sessions {
                     &caller,
                     first,
                     &req.idempotency_key,
+                    req.trigger,
                 )
                 .await?;
             let view = load_view(&mut tx, &id).await?;
@@ -383,6 +388,7 @@ impl Sessions {
                 &caller,
                 first,
                 &req.idempotency_key,
+                req.trigger,
             )
             .await?;
         audit::append_in(
@@ -408,6 +414,7 @@ impl Sessions {
 
     /// Queues `first` on the session `row` describes once `session::use` on
     /// it is allowed; `None` queues nothing and authorizes nothing.
+    #[allow(clippy::too_many_arguments)]
     async fn first_turn(
         &self,
         conn: &mut PgConnection,
@@ -416,12 +423,13 @@ impl Sessions {
         caller: &daimyo_authz::AuthzContext,
         first: Option<&Value>,
         key: &str,
+        trigger: TriggerKind,
     ) -> Result<Option<TurnView>, Problem> {
         let Some(input) = first else {
             return Ok(None);
         };
         authorize_session(&self.deps, principal, Action::SessionUse, row, caller).await?;
-        queue_turn(&self.deps, conn, principal, row, input, false, key)
+        queue_turn(&self.deps, conn, principal, row, input, false, key, trigger)
             .await
             .map(Some)
     }
@@ -457,6 +465,7 @@ impl Sessions {
             &msg.input,
             msg.interrupt,
             &msg.idempotency_key,
+            msg.trigger,
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -697,6 +706,7 @@ async fn drive_events(
 ///
 /// A cold session is warmed first. The turn is a `pending` task pinned to the
 /// session's revision, so admission's endpoint resolution never moves it.
+#[allow(clippy::too_many_arguments)]
 async fn queue_turn(
     deps: &EngineDeps,
     conn: &mut PgConnection,
@@ -705,6 +715,7 @@ async fn queue_turn(
     input: &Value,
     interrupt: bool,
     key: &str,
+    trigger: TriggerKind,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -767,7 +778,7 @@ async fn queue_turn(
             revision,
             state: TaskState::Pending,
             input: input.clone(),
-            trigger: serde_json::to_value(TriggerInfo::new(TriggerKind::Api, principal.sub()))
+            trigger: serde_json::to_value(TriggerInfo::new(trigger, principal.sub()))
                 .expect("trigger serializes"),
             principal: principal.sub(),
             act: daimyo_authz::act_chain(principal),

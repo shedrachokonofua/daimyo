@@ -188,8 +188,17 @@ pub fn router(state: ApiState) -> Router {
         .merge(api)
         .merge(mcp_routes().router)
         .merge(public_routes().router)
+        .fallback(no_route)
         .with_state(shared);
     catch_panics(routes)
+}
+
+/// Answers a request no route matches with a 404 problem, not a bare status.
+async fn no_route(method: axum::http::Method, uri: axum::http::Uri) -> axum::response::Response {
+    crate::problem_response(
+        Problem::new(ProblemKind::NotFound)
+            .with_detail(format!("no route for {method} {}", uri.path())),
+    )
 }
 
 /// Turns a handler panic into a 500 `internal` problem.
@@ -243,28 +252,100 @@ mod tests {
         );
     }
 
-    /// Every mounted path appears in the OpenAPI document. A path whose
-    /// handler takes an action suffix in its last segment (`{id}:cancel`)
-    /// counts as documented by the suffixed form.
+    /// The OpenAPI document and the router agree in both directions: every
+    /// mounted path is documented, and every documented path is mounted. A
+    /// path whose handler takes an action suffix in its last segment
+    /// (`{id}:cancel`) is documented by the suffixed form.
     #[test]
-    fn the_openapi_document_covers_every_mounted_route() {
+    fn the_openapi_document_matches_the_mounted_routes() {
         let document = super::openapi::document();
         let documented: Vec<&str> = document.paths.paths.keys().map(String::as_str).collect();
-        let missing: Vec<String> = mounted_paths()
+        let mounted: Vec<String> = mounted_paths()
             .into_iter()
             .map(|path| path.replace("{*", "{"))
-            .filter(|path| {
-                !documented.iter().any(|doc| {
-                    *doc == path
-                        || doc
-                            .strip_prefix(path.as_str())
-                            .is_some_and(|rest| rest.starts_with(':'))
-                })
-            })
+            .collect();
+        let covers = |doc: &str, path: &str| {
+            doc == path
+                || doc
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with(':'))
+        };
+        let missing: Vec<&String> = mounted
+            .iter()
+            .filter(|path| !documented.iter().any(|doc| covers(doc, path)))
             .collect();
         assert!(
             missing.is_empty(),
             "routes missing from the OpenAPI document: {missing:?}"
+        );
+        let unmounted: Vec<&&str> = documented
+            .iter()
+            .filter(|doc| !mounted.iter().any(|path| covers(doc, path)))
+            .collect();
+        assert!(
+            unmounted.is_empty(),
+            "documented paths the router does not serve: {unmounted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unmatched_route_is_a_404_problem() {
+        let routes: Router = Router::new().fallback(no_route);
+        let response = routes
+            .oneshot(Request::get("/v1/nope").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["status"], 404);
+        assert_eq!(problem["detail"], "no route for GET /v1/nope");
+    }
+
+    #[test]
+    fn cursors_round_trip_and_garbage_is_invalid_input() {
+        let cursor = crate::dto::encode_cursor(Some("01JABCDEF".to_owned()));
+        assert_ne!(cursor.as_deref(), Some("01JABCDEF"), "cursors are opaque");
+        assert_eq!(
+            crate::dto::decode_cursor(cursor).unwrap(),
+            Some("01JABCDEF".to_owned())
+        );
+        assert_eq!(crate::dto::decode_cursor(None).unwrap(), None);
+        for garbage in ["garbage", "01JABCDEF", "!!", ""] {
+            let problem = crate::dto::decode_cursor(Some(garbage.to_owned())).unwrap_err();
+            assert_eq!(problem.status(), 422, "{garbage:?}");
+        }
+    }
+
+    /// Every `in: path` parameter names a `{segment}` of its path template:
+    /// query parameters documented as path parameters break generated clients.
+    #[test]
+    fn every_path_parameter_appears_in_its_path_template() {
+        let document = serde_json::to_value(super::openapi::document()).expect("document");
+        let mut misplaced = Vec::new();
+        for (path, item) in document["paths"].as_object().expect("paths") {
+            for (method, operation) in item.as_object().expect("path item") {
+                let Some(parameters) = operation.get("parameters").and_then(|p| p.as_array())
+                else {
+                    continue;
+                };
+                for parameter in parameters {
+                    let name = parameter["name"].as_str().unwrap_or_default();
+                    if parameter["in"] == "path" && !path.contains(&format!("{{{name}}}")) {
+                        misplaced.push(format!("{method} {path}: {name}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            misplaced.is_empty(),
+            "path parameters missing from their path template: {misplaced:?}"
         );
     }
 }

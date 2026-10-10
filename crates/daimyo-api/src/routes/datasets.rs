@@ -29,6 +29,7 @@ pub struct DatasetsPath {
 
 /// Query parameters of the dataset list route.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct DatasetListQuery {
     /// Maximum number of datasets (default 100, at most 1000).
     #[serde(default)]
@@ -59,12 +60,16 @@ pub async fn list_datasets(
     Path(path): Path<DatasetsPath>,
     Query(query): Query<DatasetListQuery>,
 ) -> Response {
+    let cursor = match crate::dto::decode_cursor(query.cursor) {
+        Ok(cursor) => cursor,
+        Err(problem) => return crate::problem_response(problem),
+    };
     match daimyo_engine::list_datasets(
         &state.engine,
         &principal,
         &path.org,
         query.limit,
-        query.cursor.as_deref(),
+        cursor.as_deref(),
     )
     .await
     {
@@ -77,7 +82,7 @@ pub async fn list_datasets(
                     updated: entry.updated,
                 })
                 .collect(),
-            next_cursor,
+            next_cursor: crate::dto::encode_cursor(next_cursor),
         })
         .into_response(),
         Err(problem) => crate::problem_response(problem),
