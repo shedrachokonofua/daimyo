@@ -16,6 +16,7 @@ mod controller;
 mod forms;
 mod harness;
 mod resolve;
+mod watched;
 pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, validate_workflow};
 pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,

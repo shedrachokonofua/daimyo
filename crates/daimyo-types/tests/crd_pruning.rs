@@ -474,6 +474,7 @@ fn pinned_endpoints_survive_structural_pruning() {
         .expect("an example Agent");
     agent["spec"]["endpoints"] = serde_json::json!({
         "stable": {"revision": {"pinned": "r-1"}},
+        "direct": {"revision": "r-2"},
         "canary": {"revision": "latest", "weight": 10},
     });
     let spec: AgentSpec =
@@ -481,6 +482,10 @@ fn pinned_endpoints_survive_structural_pruning() {
     assert!(matches!(
         spec.endpoints["stable"].revision,
         RevisionRef::Pinned(_)
+    ));
+    assert!(matches!(
+        &spec.endpoints["direct"].revision,
+        RevisionRef::Pinned(id) if id.as_str() == "r-2"
     ));
     check_spec::<AgentSpec>(&agent["spec"], &schema["properties"]["spec"])
         .unwrap_or_else(|problem| panic!("{problem}"));

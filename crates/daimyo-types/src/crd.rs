@@ -613,7 +613,10 @@ pub struct TriggerSpec {
 }
 
 /// Which revision an endpoint routes to (§6.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Accepted forms: `latest`, a bare revision id (`r-2`, meaning pinned) and
+/// `{pinned: r-2}`. Pinned revisions serialize as `{pinned: r-2}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevisionRef {
     /// The newest ready revision.
@@ -622,19 +625,62 @@ pub enum RevisionRef {
     Pinned(RevisionId),
 }
 
+impl<'de> Deserialize<'de> for RevisionRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RevisionRef;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`latest`, a revision id `r-<n>`, or `{pinned: r-<n>}`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<RevisionRef, E> {
+                if value == "latest" {
+                    return Ok(RevisionRef::Latest);
+                }
+                RevisionId::new(value).map(RevisionRef::Pinned).map_err(|_| {
+                    E::invalid_value(serde::de::Unexpected::Str(value), &self)
+                })
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<RevisionRef, A::Error> {
+                let mut pinned = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "pinned" {
+                        return Err(serde::de::Error::unknown_field(&key, &["pinned"]));
+                    }
+                    if pinned.is_some() {
+                        return Err(serde::de::Error::duplicate_field("pinned"));
+                    }
+                    pinned = Some(map.next_value::<RevisionId>()?);
+                }
+                pinned
+                    .map(RevisionRef::Pinned)
+                    .ok_or_else(|| serde::de::Error::missing_field("pinned"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 impl schemars::JsonSchema for RevisionRef {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         std::borrow::Cow::Borrowed("RevisionRef")
     }
 
-    /// `latest` (a string) or `{pinned: <revision>}` (an object): structural
-    /// only through `x-kubernetes-preserve-unknown-fields` without a `type`,
-    /// like [`PromptSource`]. A `type: string` schema made the apiserver
-    /// reject every pinned endpoint; the controller validates the shape when
-    /// it parses the agent.
+    /// `latest` or a revision id (strings) or `{pinned: <revision>}` (an
+    /// object): structural only through `x-kubernetes-preserve-unknown-fields`
+    /// without a `type`, like [`PromptSource`]. A `type: string` schema made
+    /// the apiserver reject every pinned endpoint, and a `oneOf` over types is
+    /// not structural; the controller validates the shape when it parses the
+    /// agent.
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "Revision to route to: `latest`, or `{pinned: <revision id>}`.",
+            "description": "Revision to route to: `latest`, a revision id `r-<n>` (pinned), or `{pinned: r-<n>}`.",
             "x-kubernetes-preserve-unknown-fields": true,
         })
     }
@@ -643,7 +689,8 @@ impl schemars::JsonSchema for RevisionRef {
 /// One named endpoint (§6.1, §15.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EndpointSpec {
-    /// Revision to route to.
+    /// Revision to route to: `latest`, a revision id `r-<n>` (pinned), or
+    /// `{pinned: r-<n>}`.
     pub revision: RevisionRef,
     /// Share of new tasks routed here (0–100), for canaries (§15.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1180,6 +1227,35 @@ mod tests {
             rendered["operations"][0]["inputSchema"]["$ref"],
             "configmap://marrow-schemas/shape.input.json"
         );
+    }
+
+    #[test]
+    fn revision_ref_accepts_latest_a_bare_id_and_the_pinned_object() {
+        let parse = |value| serde_json::from_value::<RevisionRef>(value);
+        let r2 = RevisionRef::Pinned(RevisionId::new("r-2").unwrap());
+        assert_eq!(parse(json!("latest")).unwrap(), RevisionRef::Latest);
+        assert_eq!(parse(json!("r-2")).unwrap(), r2);
+        assert_eq!(parse(json!({"pinned": "r-2"})).unwrap(), r2);
+        let yaml: RevisionRef = serde_yaml::from_str("r-2").unwrap();
+        assert_eq!(yaml, r2);
+        let yaml: RevisionRef = serde_yaml::from_str("pinned: r-2").unwrap();
+        assert_eq!(yaml, r2);
+        // Pinned revisions serialize the canonical way.
+        assert_eq!(serde_json::to_value(&r2).unwrap(), json!({"pinned": "r-2"}));
+        assert_eq!(
+            serde_json::to_value(RevisionRef::Latest).unwrap(),
+            json!("latest")
+        );
+        for bad in [
+            json!("r-0"),
+            json!("newest"),
+            json!({"pinned": "two"}),
+            json!({"pinned": "r-2", "extra": 1}),
+            json!({}),
+            json!(2),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad} must not parse");
+        }
     }
 
     #[test]

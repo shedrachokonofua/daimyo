@@ -1038,6 +1038,7 @@ dependencies = [
  "daimyo-types",
  "futures",
  "hex",
+ "http",
  "insta",
  "jsonschema",
  "k8s-openapi",
@@ -1053,6 +1054,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tower-test",
  "tracing",
 ]
 

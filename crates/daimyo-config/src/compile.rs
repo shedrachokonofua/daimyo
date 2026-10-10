@@ -47,6 +47,9 @@ pub mod reason {
     pub const SKILL_INVALID: &str = "SkillInvalid";
     /// An image agent's operation sets `promptTemplate`, which only harness agents use.
     pub const PROMPT_TEMPLATE_WITHOUT_HARNESS: &str = "PromptTemplateWithoutHarness";
+    /// The object does not decode into the controller's types; the
+    /// condition message is the decode error.
+    pub const INVALID_SPEC: &str = "InvalidSpec";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }

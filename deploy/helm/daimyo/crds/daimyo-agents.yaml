@@ -62,7 +62,9 @@ spec:
                   description: One named endpoint (§6.1, §15.3).
                   properties:
                     revision:
-                      description: Revision to route to.
+                      description: |-
+                        Revision to route to: `latest`, a revision id `r-<n>` (pinned), or
+                        `{pinned: r-<n>}`.
                       x-kubernetes-preserve-unknown-fields: true
                     weight:
                       description: Share of new tasks routed here (0–100), for canaries (§15.3).

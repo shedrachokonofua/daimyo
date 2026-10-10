@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration as StdDuration;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::runtime::watcher::{self, Event};
@@ -27,6 +27,7 @@ use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
 use crate::compile::{self, KubeConfigMapSchemas, SchemaResolver, compile_revision};
 use crate::harness::HarnessImages;
+use crate::watched::{Invalid, Watched};
 
 /// What [`reconcile_agent`] did with one agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -781,11 +782,15 @@ async fn refresh_unattested_agents(
     client: &kube::Client,
     config: &ControllerConfig,
 ) -> Result<(), ControllerError> {
-    let api: Api<Agent> = Api::all(client.clone());
+    // Undecodable agents are skipped; their watch reports them.
+    let api: Api<Watched<Agent>> = Api::all(client.clone());
     let agents = api
         .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
         .await?;
     for agent in agents {
+        let Watched::Valid(agent) = agent else {
+            continue;
+        };
         let waiting = agent
             .status
             .as_ref()
@@ -1103,11 +1108,34 @@ async fn sleep_until(due: Option<Instant>) {
     }
 }
 
+/// The watch of this install's CRs of kind `K` (§18).
+///
+/// Each object decodes on its own: one that does not decode as `K` arrives
+/// as [`Watched::Invalid`] instead of failing the list or watch, which would
+/// stall every other object of the kind.
+fn watch_events<K>(
+    client: kube::Client,
+    instance: &str,
+) -> Result<impl Stream<Item = watcher::Result<Event<Watched<K>>>> + Send, ControllerError>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let api: Api<Watched<K>> = Api::all(client);
+    Ok(watcher::watcher(api, watcher_config(instance)?))
+}
+
 /// Watches one kind of this install's CRs and reconciles each admitted event.
 ///
 /// Reconciles that fail or settle [`Settled::Waiting`] are retried with
 /// backoff (see [`WatchQueue`]); the generation gate would otherwise leave
-/// them unreconciled until the next spec change.
+/// them unreconciled until the next spec change. An object that does not
+/// decode as `K` is logged and reported (see [`report_invalid`]) once per
+/// generation, and the others keep reconciling.
 async fn watch_kind<K>(
     client: kube::Client,
     store: Store,
@@ -1123,8 +1151,7 @@ where
         + Send
         + 'static,
 {
-    let api: Api<K> = Api::all(client.clone());
-    let mut stream = Box::pin(watcher::watcher(api, watcher_config(&config.instance)?));
+    let mut stream = Box::pin(watch_events::<K>(client.clone(), &config.instance)?);
     let mut queue = WatchQueue::new(&config.instance);
     loop {
         let next = queue.next_due();
@@ -1151,14 +1178,25 @@ where
             }
         };
         for object in batch {
-            let settled = match on_apply(
-                store.share(),
-                client.clone(),
-                object.clone(),
-                config.clone(),
-            )
-            .await
-            {
+            let result = match &object {
+                Watched::Valid(valid) => {
+                    on_apply(store.share(), client.clone(), valid.clone(), config.clone()).await
+                }
+                Watched::Invalid(invalid) => {
+                    tracing::warn!(
+                        kind = %K::kind(&()),
+                        namespace = object.namespace().unwrap_or_default(),
+                        name = %object.name_any(),
+                        resource_version = object.resource_version().unwrap_or_default(),
+                        error = %invalid.error,
+                        "object does not decode; skipped"
+                    );
+                    report_invalid::<K>(client.clone(), invalid)
+                        .await
+                        .map(|()| Settled::Done)
+                }
+            };
+            let settled = match result {
                 Ok(settled) => {
                     if settled == Settled::Waiting {
                         tracing::info!(
@@ -1184,6 +1222,34 @@ where
             queue.settle(object, settled, Instant::now());
         }
     }
+}
+
+/// Reports an object that does not decode as `K` on its status:
+/// `Ready=False` with reason `InvalidSpec` and the decode error as message.
+async fn report_invalid<K>(client: kube::Client, invalid: &Invalid) -> Result<(), ControllerError>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let api: Api<Watched<K>> = match &invalid.metadata.namespace {
+        Some(namespace) => Api::namespaced_with(client, namespace, &()),
+        None => Api::all(client),
+    };
+    let status = Status {
+        conditions: vec![Condition::new(
+            "Ready",
+            "False",
+            compile::reason::INVALID_SPEC,
+            invalid.error.as_str(),
+        )],
+    };
+    let name = invalid.metadata.name.as_deref().unwrap_or_default();
+    patch_status(&api, name, invalid.status.as_ref(), status).await?;
+    Ok(())
 }
 
 async fn mirror_org(store: &Store, client: kube::Client, org: &Org) -> Result<(), ControllerError> {
@@ -1275,15 +1341,16 @@ pub async fn apply_bundle(
     mirror_versions(&mut tx, org.as_str(), &name, &bundle.spec).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-    let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
+    // Undecodable agents are skipped; their watch reports them.
+    let api: Api<Watched<Agent>> = Api::namespaced_with(client.clone(), &namespace, &());
     let agents = api
         .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
         .await?;
     let mut first_error = None;
-    for agent in agents
-        .into_iter()
-        .filter(|agent| pins_bundle(&agent.spec, &name))
-    {
+    for agent in agents.into_iter().filter_map(|agent| match agent {
+        Watched::Valid(agent) if pins_bundle(&agent.spec, &name) => Some(agent),
+        _ => None,
+    }) {
         match reconcile_live_agent(store, client.clone(), &agent, Some(&bundle.spec), config).await
         {
             Ok((outcome, patched)) => tracing::info!(
@@ -1635,13 +1702,21 @@ mod tests {
     use std::collections::BTreeMap;
 
     use chrono::{Duration, Utc};
-    use daimyo_types::crd::{Agent, AgentSpec, Condition, Status};
+    use daimyo_types::crd::{Agent, AgentSpec, Condition, RevisionRef, Status};
+    use futures::StreamExt;
+    use http::{Request, Response, StatusCode};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use kube::client::Body;
+    use kube::runtime::watcher::Event;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
 
     use super::{
         INSTANCE_LABEL, Instant, RETRY_INITIAL, RETRY_MAX, Settled, WatchQueue, compile,
-        instance_selector, retry_delay, status_update, waits_on_dependency, watcher_config,
+        instance_selector, report_invalid, retry_delay, status_update, waits_on_dependency,
+        watch_events, watcher_config,
     };
+    use crate::watched::Watched;
 
     fn agent(instance: Option<&str>, uid: &str, generation: i64) -> Agent {
         let spec: AgentSpec =
@@ -1879,5 +1954,123 @@ mod tests {
         };
         let patch = status_update(Some(&current), desired).expect("a condition was added");
         assert_eq!(patch.conditions[0].last_transition_time, then);
+    }
+
+    /// A kube client answering requests with `responses` in order (then
+    /// 404s), recording each request as `METHOD uri body`.
+    fn scripted(responses: Vec<Value>) -> (kube::Client, mpsc::UnboundedReceiver<String>) {
+        let (service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        handle.allow(64);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            while let Some((request, send)) = handle.next_request().await {
+                let line = format!("{} {}", request.method(), request.uri());
+                let body = request.into_body().collect_bytes().await.unwrap();
+                let _ = tx.send(format!("{line} {}", String::from_utf8_lossy(&body)));
+                let (status, body) = match responses.next() {
+                    Some(body) => (StatusCode::OK, body),
+                    None => (
+                        StatusCode::NOT_FOUND,
+                        json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}),
+                    ),
+                };
+                send.send_response(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                );
+            }
+        });
+        (kube::Client::new(service, "default"), rx)
+    }
+
+    /// An agent of instance `daimyo-test` routing `stable` to `revision`.
+    fn agent_json(name: &str, uid: &str, revision: Value) -> Value {
+        let mut object = serde_json::to_value(agent(Some("daimyo-test"), uid, 1)).unwrap();
+        object["metadata"]["name"] = json!(name);
+        object["spec"]["endpoints"] = json!({"stable": {"revision": revision}});
+        object
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_agent_does_not_stall_the_others() {
+        let list = json!({
+            "apiVersion": "daimyo.shdr.ch/v1alpha1",
+            "kind": "AgentList",
+            "metadata": {"resourceVersion": "10"},
+            "items": [
+                agent_json("one", "u1", json!("latest")),
+                agent_json("bad", "u2", json!({"newest": true})),
+                agent_json("two", "u3", json!("r-2")),
+            ],
+        });
+        let (client, mut requests) = scripted(vec![list]);
+        let mut events = Box::pin(watch_events::<Agent>(client, "daimyo-test").unwrap());
+        let mut queue = WatchQueue::new("daimyo-test");
+        let mut admitted = Vec::new();
+        loop {
+            match events.next().await.expect("the watch goes on") {
+                Ok(Event::InitApply(object)) => admitted.extend(queue.observe(object)),
+                Ok(Event::Init) => {}
+                Ok(Event::InitDone) => break,
+                other => panic!("the list must decode, got {other:?}"),
+            }
+        }
+        let request = requests.recv().await.unwrap();
+        assert!(
+            request.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/agents?"),
+            "{request}"
+        );
+        let mut valid = Vec::new();
+        let mut invalid = Vec::new();
+        for object in admitted {
+            match object {
+                Watched::Valid(agent) => valid.push(agent),
+                Watched::Invalid(object) => invalid.push(object),
+            }
+        }
+        let names: Vec<_> = valid
+            .iter()
+            .map(|agent| agent.metadata.name.as_deref().unwrap())
+            .collect();
+        assert_eq!(names, ["one", "two"], "the valid agents are reconciled");
+        assert_eq!(
+            valid[1].spec.endpoints["stable"].revision,
+            RevisionRef::Pinned("r-2".parse().unwrap())
+        );
+        let [bad] = invalid.as_slice() else {
+            panic!("one undecodable agent, got {invalid:?}")
+        };
+        assert_eq!(bad.metadata.name.as_deref(), Some("bad"));
+        assert!(bad.error.contains("newest"), "{}", bad.error);
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_agent_is_reported_invalid_spec() {
+        let bad = agent_json("bad", "u2", json!({"newest": true}));
+        let Watched::Invalid(invalid) = Watched::<Agent>::decode(&bad) else {
+            panic!("the agent must not decode")
+        };
+        let (client, mut requests) = scripted(vec![bad]);
+        report_invalid::<Agent>(client, &invalid)
+            .await
+            .expect("the status is patched");
+        let request = requests.recv().await.unwrap();
+        assert!(
+            request.starts_with(
+                "PATCH /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents/bad/status?"
+            ),
+            "{request}"
+        );
+        for expected in [
+            r#""type":"Ready""#,
+            r#""status":"False""#,
+            r#""reason":"InvalidSpec""#,
+            "unknown field `newest`",
+        ] {
+            assert!(request.contains(expected), "{expected} in {request}");
+        }
     }
 }

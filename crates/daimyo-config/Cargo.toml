@@ -34,4 +34,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+http.workspace = true
+tower-test.workspace = true
 
