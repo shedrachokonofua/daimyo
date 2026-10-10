@@ -26,7 +26,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 14] = [
+const INSTRUMENTS: [(&str, &str, &str); 16] = [
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -80,6 +80,16 @@ const INSTRUMENTS: [(&str, &str, &str); 14] = [
         "daimyo_outbox_failing_rows",
         "Unpublished outbox rows whose last publish attempt failed.",
         "gauge",
+    ),
+    (
+        "daimyo_schedule_fires_total",
+        "Schedule fires by result.",
+        "counter",
+    ),
+    (
+        "daimyo_schedule_slots_skipped_total",
+        "Schedule slots dropped by the missed-slot rule.",
+        "counter",
     ),
 ];
 /// One terminal task's metric labels and values (§15.4).
@@ -255,6 +265,8 @@ impl Metrics {
             lease_adoptions_total.clone(),
             session_snapshots_total.clone(),
             workflow_steps_total.clone(),
+            schedule_fires_total.clone(),
+            schedule_slots_skipped_total.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -488,6 +500,8 @@ mod tests {
         metrics.set_approvals_open("o", 4);
         metrics.set_outbox_failing_rows("o", 1);
         metrics.observe_outbox_lag("o", 0.5);
+        metrics.observe_schedule_fire("o", "agent", "fired");
+        metrics.observe_schedule_slots_skipped("o", 2);
         let body = metrics.render();
         for name in [
             "daimyo_tasks_total",
@@ -503,8 +517,28 @@ mod tests {
             "daimyo_workflow_steps_total",
             "daimyo_approvals_open",
             "daimyo_outbox_failing_rows",
+            "daimyo_schedule_fires_total",
+            "daimyo_schedule_slots_skipped_total",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
+        }
+    }
+
+    /// The §12.6 counters must be registered, not only stubbed: a stub proves
+    /// the name, only a registered collector exposes the samples.
+    #[test]
+    fn schedule_fires_expose_their_samples() {
+        let metrics = Metrics::new();
+        metrics.observe_schedule_fire("o", "agent", "fired");
+        metrics.observe_schedule_fires("o", "agent", "skipped_missed", 3);
+        metrics.observe_schedule_slots_skipped("o", 3);
+        let body = metrics.render();
+        for sample in [
+            "daimyo_schedule_fires_total{kind=\"agent\",org=\"o\",result=\"fired\"} 1",
+            "daimyo_schedule_fires_total{kind=\"agent\",org=\"o\",result=\"skipped_missed\"} 3",
+            "daimyo_schedule_slots_skipped_total{org=\"o\"} 3",
+        ] {
+            assert!(body.contains(sample), "missing {sample} in:\n{body}");
         }
     }
 
