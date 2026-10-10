@@ -14,6 +14,7 @@ mod error;
 mod events;
 mod graph;
 mod launcher;
+mod schedule;
 mod script;
 mod triggers;
 mod view;
@@ -25,6 +26,9 @@ pub use engine::{
 };
 pub use error::TriggerError;
 pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef};
+pub use schedule::{
+    Fire, ScheduleDeps, ScheduleMetrics, Skip, fire_due, run as run_schedules, schedule_principal,
+};
 pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, report_call};
 pub use triggers::TriggerConsumer;
 pub use view::{

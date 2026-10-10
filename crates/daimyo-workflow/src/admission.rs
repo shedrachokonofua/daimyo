@@ -42,7 +42,6 @@ pub struct WorkflowAdmission {
     authz: Arc<dyn AuthzSource>,
 }
 
-
 /// A request to run an ad-hoc script (§11.5).
 pub struct RunScript {
     /// Organization the script belongs to.
@@ -187,7 +186,7 @@ impl WorkflowAdmission {
             },
             false,
         )
-            .await?;
+        .await?;
         self.start(
             principal,
             StartWorkflow {
@@ -289,6 +288,7 @@ impl WorkflowAdmission {
                 schema: serde_json::json!({"type": "object"}).into(),
             },
             triggers: Vec::new(),
+            schedules: Vec::new(),
             timeout: None,
             steps: Vec::new(),
             script: Some(daimyo_types::crd::ScriptWorkflow {

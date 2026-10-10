@@ -335,6 +335,7 @@ async fn seed(
             sandboxes: Vec::new(),
             calls: Vec::new(),
             triggers: Vec::new(),
+            schedules: Vec::new(),
             endpoints: Default::default(),
             sessions: Some(SessionsSpec {
                 enabled: true,

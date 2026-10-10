@@ -255,6 +255,28 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // The schedule loop (§12.6) under `LockKey::Schedules`: one replica
+        // fires each slot, and a lost lock stops the round.
+        let schedule_metrics = deps.metrics.clone();
+        let schedule_deps = workflow_deps.clone();
+        let schedule_authz = authz_source(store.share());
+        spawn_supervised(&mut tasks, "schedule loop", &shutdown, move |shutdown| {
+            let schedules = std::sync::Arc::new(daimyo_workflow::ScheduleDeps {
+                store: schedule_deps.store.clone(),
+                tasks: schedule_deps.tasks.clone(),
+                workflows: daimyo_workflow::WorkflowAdmission::new(
+                    schedule_deps.clone(),
+                    schedule_authz.clone(),
+                ),
+                metrics: Some(std::sync::Arc::new(ScheduleMetrics(
+                    schedule_metrics.clone(),
+                ))),
+            });
+            async move {
+                daimyo_workflow::run_schedules(schedules, shutdown).await;
+                Ok(())
+            }
+        });
         // The trigger consumer (§12.3, W6): durable per-org consumers over the
         // trigger and state streams, starting tasks idempotently.
         let trigger_deps = workflow_deps.clone();
@@ -950,4 +972,15 @@ fn crd_namespaces(org: &OrgName) -> (String, String) {
 #[allow(dead_code)]
 fn api_upstream(config: &Config) -> &Url {
     &config.api_upstream
+}
+/// Records schedule fires on the engine's Prometheus registry (§12.6).
+struct ScheduleMetrics(daimyo_engine::Metrics);
+
+impl daimyo_workflow::ScheduleMetrics for ScheduleMetrics {
+    fn observe(&self, org: &str, kind: &str, result: &str, skipped: u64) {
+        self.0.observe_schedule_fire(org, kind, result);
+        if skipped > 0 {
+            self.0.observe_schedule_slots_skipped(org, skipped);
+        }
+    }
 }

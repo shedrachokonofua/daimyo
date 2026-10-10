@@ -111,6 +111,8 @@ pub struct Metrics {
     lease_adoptions_total: IntCounterVec,
     session_snapshots_total: IntCounterVec,
     workflow_steps_total: IntCounterVec,
+    schedule_fires_total: IntCounterVec,
+    schedule_slots_skipped_total: IntCounterVec,
     active_tasks: IntGaugeVec,
     active_sandboxes: IntGaugeVec,
     active_sessions: IntGaugeVec,
@@ -169,6 +171,19 @@ impl Metrics {
                 "Workflow steps by type and state.",
             ),
             &["type", "state"],
+        )
+        .expect("metric names are valid");
+        let schedule_fires_total = IntCounterVec::new(
+            prometheus::Opts::new("daimyo_schedule_fires_total", "Schedule fires by result."),
+            &["org", "kind", "result"],
+        )
+        .expect("metric names are valid");
+        let schedule_slots_skipped_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_schedule_slots_skipped_total",
+                "Schedule slots dropped by the missed-slot rule.",
+            ),
+            &["org"],
         )
         .expect("metric names are valid");
         let active_tasks = IntGaugeVec::new(
@@ -270,6 +285,8 @@ impl Metrics {
             lease_adoptions_total,
             session_snapshots_total,
             workflow_steps_total,
+            schedule_fires_total,
+            schedule_slots_skipped_total,
             active_tasks,
             active_sandboxes,
             active_sessions,
@@ -335,6 +352,20 @@ impl Metrics {
         self.workflow_steps_total
             .with_label_values(&[step_type, state])
             .inc();
+    }
+
+    /// Records one schedule fire by its result (section 12.6).
+    pub fn observe_schedule_fire(&self, org: &str, kind: &str, result: &str) {
+        self.schedule_fires_total
+            .with_label_values(&[org, kind, result])
+            .inc();
+    }
+
+    /// Records slots an outage skipped, keeping only the newest.
+    pub fn observe_schedule_slots_skipped(&self, org: &str, skipped: u64) {
+        self.schedule_slots_skipped_total
+            .with_label_values(&[org])
+            .inc_by(skipped);
     }
 
     /// Sets the active-task gauge for `org`.

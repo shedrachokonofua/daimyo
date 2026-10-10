@@ -14,6 +14,7 @@ daimyo-supervise.workspace = true
 daimyo-expr.workspace = true
 daimyo-events.workspace = true
 daimyo-authz.workspace = true
+daimyo-cron.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-stream.workspace = true
