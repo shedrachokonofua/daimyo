@@ -177,9 +177,18 @@ impl Backend for RecordingBackend {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
         self.calls.lock().expect("lock").push("exec".to_owned());
-        self.inner.exec_in_sidecar(handle, argv).await
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 
@@ -257,8 +266,17 @@ impl Backend for GrantsCaptor {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
-        self.inner.exec_in_sidecar(handle, argv).await
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 
@@ -1810,8 +1828,17 @@ impl Backend for TraceparentRecorder {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
-        self.inner.exec_in_sidecar(handle, argv).await
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 
@@ -2241,6 +2268,7 @@ impl Backend for ScriptedBackend {
         &self,
         _handle: &Handle,
         _argv: &[String],
+        _timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
         self.calls.lock().expect("lock").push("exec".to_owned());
         Ok(std::process::Output {
@@ -2248,6 +2276,14 @@ impl Backend for ScriptedBackend {
             stdout: Vec::new(),
             stderr: Vec::new(),
         })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
     }
 }
 
@@ -2295,12 +2331,21 @@ impl Backend for FailingBackend {
         &self,
         _handle: &Handle,
         _argv: &[String],
+        _timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
         Ok(std::process::Output {
             status: std::process::ExitStatus::default(),
             stdout: Vec::new(),
             stderr: Vec::new(),
         })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
     }
 }
 
@@ -2899,8 +2944,16 @@ impl Backend for QuotaBackend {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
-        self.inner.exec_in_sidecar(handle, argv).await
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 
@@ -3000,8 +3053,16 @@ impl Backend for SlowBackend {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: std::time::Duration,
     ) -> Result<std::process::Output, LaunchError> {
-        self.inner.exec_in_sidecar(handle, argv).await
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 

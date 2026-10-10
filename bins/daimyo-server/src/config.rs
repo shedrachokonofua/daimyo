@@ -376,6 +376,10 @@ pub struct LauncherSection {
     /// `imagePullSecrets` set on every task pod (private registries).
     #[serde(default)]
     pub image_pull_secrets: Vec<String>,
+    /// Seconds a session workspace snapshot may run in the sidecar before
+    /// it is abandoned and the pod torn down anyway (§11a.2).
+    #[serde(default = "default_snapshot_timeout_secs")]
+    pub snapshot_timeout_secs: u64,
 }
 
 /// How sandbox pods are placed (§10.1).
@@ -469,6 +473,11 @@ fn default_listen() -> String {
 /// The default `runtimeClassName` (§8.3).
 fn default_runtime_class() -> String {
     "kata".to_owned()
+}
+
+/// The default session snapshot timeout, in seconds (§11a.2).
+fn default_snapshot_timeout_secs() -> u64 {
+    120
 }
 
 /// `serde`'s way of spelling `true` as a default.

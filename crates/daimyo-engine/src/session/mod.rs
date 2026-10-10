@@ -446,7 +446,7 @@ impl Sessions {
         if Utc::now() >= row.expires_at {
             let ended = close_in(&mut tx, id, &row).await?;
             tx.commit().await.map_err(unavailable)?;
-            supervise::release_closed(&self.deps, id, &ended).await;
+            supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
         }
         let turn = queue_turn(
@@ -544,8 +544,10 @@ impl Sessions {
     /// Closes a session (§11a.2).
     ///
     /// The row moves to `closed` at once and its open turns end `canceled`
-    /// in the same transaction. The pod is deleted and the grants revoked
-    /// right after, here, so a session no supervisor holds is torn down too.
+    /// in the same transaction, and the call returns. The workspace save,
+    /// the pod deletion and the grant revocation follow in the background,
+    /// so a session no supervisor holds is torn down too and a snapshot
+    /// stuck on the network never holds the caller.
     pub async fn close(
         &self,
         principal: &Principal,
@@ -579,7 +581,7 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
-        supervise::release_closed(&self.deps, id, &ended).await;
+        supervise::release_closed(&self.deps, id.clone(), ended);
         Ok(view)
     }
 

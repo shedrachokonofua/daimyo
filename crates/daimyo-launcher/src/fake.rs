@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use daimyo_a2a::testing::EchoAgent;
+use daimyo_types::grants::GrantsFile;
 use url::Url;
 
 use crate::backend::{Backend, Handle};
@@ -19,6 +21,8 @@ pub struct FakeBackend {
     agents: Mutex<HashMap<String, Url>>,
     /// Full argvs [`Backend::exec_in_sidecar`] would have run, newest last.
     execs: Mutex<Vec<(String, Vec<String>)>>,
+    /// The grants file each live task's sidecar would read now.
+    grants: Mutex<HashMap<String, GrantsFile>>,
 }
 
 impl FakeBackend {
@@ -27,6 +31,7 @@ impl FakeBackend {
         Self {
             agents: Mutex::new(HashMap::new()),
             execs: Mutex::new(Vec::new()),
+            grants: Mutex::new(HashMap::new()),
         }
     }
 
@@ -34,6 +39,29 @@ impl FakeBackend {
     /// first; each argv starts with the binary, as a pod would see it.
     pub fn execs(&self) -> Vec<(String, Vec<String>)> {
         self.execs.lock().expect("fake backend lock").clone()
+    }
+
+    /// The grants file `task`'s sidecar holds: the one it started with, or
+    /// the last [`Backend::replace_grants`] wrote. `None` once finished.
+    pub fn grants(&self, task: &str) -> Option<GrantsFile> {
+        self.grants
+            .lock()
+            .expect("fake backend lock")
+            .get(task)
+            .cloned()
+    }
+
+    fn live(&self, task: &str) -> Result<(), LaunchError> {
+        if self
+            .agents
+            .lock()
+            .expect("fake backend lock")
+            .contains_key(task)
+        {
+            Ok(())
+        } else {
+            Err(LaunchError::Handle(format!("task {task} has no pod")))
+        }
     }
 }
 
@@ -52,6 +80,10 @@ impl Backend for FakeBackend {
             .lock()
             .expect("fake backend lock")
             .insert(task.clone(), url.clone());
+        self.grants
+            .lock()
+            .expect("fake backend lock")
+            .insert(task.clone(), spec.grants.clone());
         Ok((Handle(serde_json::json!({ "task": task, "url": url })), url))
     }
 
@@ -68,6 +100,7 @@ impl Backend for FakeBackend {
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         let task = task_of(handle)?;
         self.agents.lock().expect("fake backend lock").remove(&task);
+        self.grants.lock().expect("fake backend lock").remove(&task);
         Ok(())
     }
 
@@ -75,16 +108,10 @@ impl Backend for FakeBackend {
         &self,
         handle: &Handle,
         args: &[String],
+        _timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
         let task = task_of(handle)?;
-        if !self
-            .agents
-            .lock()
-            .expect("fake backend lock")
-            .contains_key(&task)
-        {
-            return Err(LaunchError::Handle(format!("task {task} has no pod")));
-        }
+        self.live(&task)?;
         self.execs
             .lock()
             .expect("fake backend lock")
@@ -98,6 +125,20 @@ impl Backend for FakeBackend {
             stdout,
             stderr: Vec::new(),
         })
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &GrantsFile,
+    ) -> Result<(), LaunchError> {
+        let task = task_of(handle)?;
+        self.live(&task)?;
+        self.grants
+            .lock()
+            .expect("fake backend lock")
+            .insert(task, grants.clone());
+        Ok(())
     }
 }
 

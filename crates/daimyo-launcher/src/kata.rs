@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use daimyo_types::grants::GrantsFile;
 use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secret};
-use kube::api::{Api, DeleteParams, PostParams};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams};
 use kube::{Client, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -131,6 +132,41 @@ impl Backend for KataPodBackend {
         &self,
         handle: &Handle,
         args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        // Dropping the exec closes its stream; the pod's teardown ends a
+        // command that keeps running inside it.
+        tokio::time::timeout(timeout, self.exec(handle, args))
+            .await
+            .map_err(|_| LaunchError::ExecTimeout(timeout))?
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &GrantsFile,
+    ) -> Result<(), LaunchError> {
+        let handle = PodHandle::from_handle(handle)?;
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &handle.namespace);
+        let patch = serde_json::json!({ "data": manifest::grants_data(grants) });
+        secrets
+            .patch(
+                &handle.secret,
+                &PatchParams::default(),
+                &Patch::Merge(&patch),
+            )
+            .await
+            .map_err(LaunchError::Kubernetes)?;
+        Ok(())
+    }
+}
+
+impl KataPodBackend {
+    /// One sidecar exec, read to the end, without a time bound.
+    async fn exec(
+        &self,
+        handle: &Handle,
+        args: &[String],
     ) -> Result<std::process::Output, LaunchError> {
         use kube::api::AttachParams;
         use tokio::io::AsyncReadExt;
@@ -189,9 +225,7 @@ impl Backend for KataPodBackend {
             stderr,
         })
     }
-}
 
-impl KataPodBackend {
     /// Creates the Secret, the ConfigMap and the pod, then waits for readiness.
     async fn launch(
         &self,

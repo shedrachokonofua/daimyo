@@ -1,6 +1,9 @@
 //! The launch backend trait every runtime implements.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
+use daimyo_types::grants::GrantsFile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -40,9 +43,22 @@ pub trait Backend: Send + Sync {
     /// the distroless image cannot resolve. Session snapshots pass
     /// `snapshot --url <presigned PUT> --dir /workspace` (§11a.2). The
     /// command's stdout is the result; a non-zero exit is [`LaunchError`].
+    /// A command still running after `timeout` is abandoned with
+    /// [`LaunchError::ExecTimeout`]: an upload stuck on dropped packets
+    /// must not hold its caller forever.
     async fn exec_in_sidecar(
         &self,
         handle: &Handle,
         args: &[String],
+        timeout: Duration,
     ) -> Result<std::process::Output, LaunchError>;
+
+    /// Rewrites the grants file the running task's sidecar reads (X5).
+    ///
+    /// The sidecar re-reads `/grants/grants.json` when its mtime changes, so
+    /// a renewed set reaches the running pod without a restart. A successful
+    /// return means the backend stored the new file; the pod sees it once
+    /// the runtime propagates it (the kubelet's Secret sync).
+    async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
+    -> Result<(), LaunchError>;
 }

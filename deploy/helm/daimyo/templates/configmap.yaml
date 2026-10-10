@@ -132,6 +132,9 @@ data:
     {{- with .Values.config.launcher.imagePullSecrets }}
     imagePullSecrets = {{ . | toJson }}
     {{- end }}
+    {{- with .Values.config.launcher.snapshotTimeoutSecs }}
+    snapshotTimeoutSecs = {{ . }}
+    {{- end }}
     {{- with (.Values.config.harness).images }}
     [harness.images]
     {{- range $kind, $image := . }}

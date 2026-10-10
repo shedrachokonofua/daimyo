@@ -201,6 +201,9 @@ config:
     sidecarImage: ""
     # -- `imagePullSecrets` set on every task pod (private registries).
     imagePullSecrets: []
+    # -- Seconds a session workspace snapshot may run in the sidecar before the
+    # engine abandons it and tears the pod down anyway (spec §11a.2).
+    snapshotTimeoutSecs: 120
   harness:
     # -- Built-in harness images declarative agents compile onto (spec §6.3),
     # keyed by kind (`claude-code`, `codex`, `omp`), each pinned to a digest.

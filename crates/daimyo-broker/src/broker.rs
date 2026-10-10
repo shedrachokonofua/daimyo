@@ -126,6 +126,23 @@ impl Broker {
         operation: &OperationName,
         act: Option<Actor>,
     ) -> Result<GrantsFile> {
+        self.mint_set(store, task, grants, operation, act)
+            .await
+            .map(|set| set.file)
+    }
+
+    /// [`Self::mint`], also returning the id this mint's rows carry, so a
+    /// holder that replaces one set with another can revoke the one it
+    /// replaced ([`Self::revoke_superseded`]) or the one it could not
+    /// deliver ([`Self::revoke_set`]) without touching the other.
+    pub async fn mint_set(
+        &self,
+        store: &Store,
+        task: &TaskContext,
+        grants: &[GrantSpec],
+        operation: &OperationName,
+        act: Option<Actor>,
+    ) -> Result<MintedSet> {
         let mut conn = store.engine_conn().await?;
         check_grants(&mut conn, &task.org, grants).await?;
         let mut recorder = Recorder::new(task);
@@ -133,7 +150,10 @@ impl Broker {
             .mint_recorded(&mut conn, task, grants, operation, act, &mut recorder)
             .await
         {
-            Ok(issued) => Ok(GrantsFile::new(task.id.clone(), issued)),
+            Ok(issued) => Ok(MintedSet {
+                file: GrantsFile::new(task.id.clone(), issued),
+                id: recorder.mint_id,
+            }),
             Err(err) => {
                 self.roll_back(&mut conn, &recorder.minted).await;
                 Err(err)
@@ -280,8 +300,40 @@ impl Broker {
     ///
     /// Calling it again, or on a task that never had grants, does nothing.
     pub async fn revoke(&self, conn: &mut PgConnection, task: &TaskId) -> Result<()> {
+        self.revoke_where(conn, task, |_| true).await
+    }
+
+    /// Revokes the one set [`Self::mint_set`] returned as `set`.
+    pub async fn revoke_set(
+        &self,
+        conn: &mut PgConnection,
+        task: &TaskId,
+        set: &str,
+    ) -> Result<()> {
+        self.revoke_where(conn, task, |mint| mint == set).await
+    }
+
+    /// Revokes every set of the task except `keep`: what a renewed or
+    /// relaunched holder no longer uses.
+    pub async fn revoke_superseded(
+        &self,
+        conn: &mut PgConnection,
+        task: &TaskId,
+        keep: &str,
+    ) -> Result<()> {
+        self.revoke_where(conn, task, |mint| mint != keep).await
+    }
+
+    /// Deletes the external keys and marks revoked the task's unrevoked
+    /// rows whose mint id `pick` selects.
+    async fn revoke_where(
+        &self,
+        conn: &mut PgConnection,
+        task: &TaskId,
+        pick: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         let rows = grants::list_unrevoked_for_task(conn, task).await?;
-        for row in rows {
+        for row in rows.iter().filter(|row| pick(mint_of(&row.id))) {
             if row.kind == KIND_MODEL
                 && let Some(key_id) = &row.external_ref
             {
@@ -420,6 +472,21 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
         }
     }
     Ok(())
+}
+
+/// One mint's grants file and the id its `grants_issued` rows carry.
+#[derive(Debug)]
+pub struct MintedSet {
+    /// The grants file the sidecar reads.
+    pub file: GrantsFile,
+    /// The mint id, the last segment of each row id `<task>:<name>:<mint>`.
+    pub id: String,
+}
+
+/// The mint id of a `grants_issued` row id `<task>:<name>:<mint>`. A ULID
+/// has no `:`, so the last segment is the mint whatever the grant name.
+fn mint_of(row_id: &str) -> &str {
+    row_id.rsplit_once(':').map_or(row_id, |(_, mint)| mint)
 }
 
 /// Records one mint's credentials in `grants_issued`, each the moment it exists.

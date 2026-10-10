@@ -12,6 +12,8 @@
 //!   `project`, `agent`), budget (`budget`) and session (`sessions`)
 //!   rejections;
 //! - `lease_adoptions_total{result}`: the adoption scan's claims;
+//! - `session_snapshots_total{org,outcome}`: every session workspace
+//!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row ([`daimyo_events::PublishObserver`]);
 //! - the gauges: refreshed from the store and JetStream on every scrape.
@@ -24,7 +26,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 13] = [
+const INSTRUMENTS: [(&str, &str, &str); 14] = [
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -51,6 +53,11 @@ const INSTRUMENTS: [(&str, &str, &str); 13] = [
     (
         "daimyo_lease_adoptions_total",
         "Lease adoptions.",
+        "counter",
+    ),
+    (
+        "daimyo_session_snapshots_total",
+        "Session workspace snapshots by org and outcome.",
         "counter",
     ),
     (
@@ -102,6 +109,7 @@ pub struct Metrics {
     admission_rejections_total: IntCounterVec,
     spend_usd_total: CounterVec,
     lease_adoptions_total: IntCounterVec,
+    session_snapshots_total: IntCounterVec,
     workflow_steps_total: IntCounterVec,
     active_tasks: IntGaugeVec,
     active_sandboxes: IntGaugeVec,
@@ -145,6 +153,14 @@ impl Metrics {
         let lease_adoptions_total = IntCounterVec::new(
             prometheus::Opts::new("daimyo_lease_adoptions_total", "Lease adoptions."),
             &["result"],
+        )
+        .expect("metric names are valid");
+        let session_snapshots_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_session_snapshots_total",
+                "Session workspace snapshots by org and outcome.",
+            ),
+            &["org", "outcome"],
         )
         .expect("metric names are valid");
         let workflow_steps_total = IntCounterVec::new(
@@ -222,6 +238,7 @@ impl Metrics {
             tasks_total.clone(),
             admission_rejections_total.clone(),
             lease_adoptions_total.clone(),
+            session_snapshots_total.clone(),
             workflow_steps_total.clone(),
         ] {
             registry
@@ -251,6 +268,7 @@ impl Metrics {
             admission_rejections_total,
             spend_usd_total,
             lease_adoptions_total,
+            session_snapshots_total,
             workflow_steps_total,
             active_tasks,
             active_sandboxes,
@@ -301,6 +319,14 @@ impl Metrics {
     pub fn observe_adoption(&self, result: &str) {
         self.lease_adoptions_total
             .with_label_values(&[result])
+            .inc();
+    }
+
+    /// Records one session workspace snapshot under `outcome`: `saved`,
+    /// `failed`, or `timed_out` when the sidecar did not finish in time.
+    pub fn observe_snapshot(&self, org: &str, outcome: &str) {
+        self.session_snapshots_total
+            .with_label_values(&[org, outcome])
             .inc();
     }
 
@@ -433,6 +459,7 @@ mod tests {
             "daimyo_active_sandboxes",
             "daimyo_spend_usd_total",
             "daimyo_lease_adoptions_total",
+            "daimyo_session_snapshots_total",
             "daimyo_outbox_lag_seconds",
             "daimyo_trigger_consumer_pending",
             "daimyo_workflow_steps_total",

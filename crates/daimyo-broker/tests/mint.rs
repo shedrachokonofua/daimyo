@@ -592,6 +592,62 @@ async fn a_second_mint_for_the_same_task_records_its_own_key() {
     assert_eq!(gateway_calls(&fix, "/key/delete").await, 2);
 }
 
+/// The session mint loop: a holder that minted a new set revokes only the
+/// one it replaced, and can revoke a set it could not deliver on its own.
+#[tokio::test]
+async fn revoking_superseded_sets_keeps_the_current_one() {
+    let fix = fixture().await;
+    let task = context();
+    let (store, mut conn) = fresh_db().await;
+    let mut sets = Vec::new();
+    for _ in 0..3 {
+        sets.push(
+            fix.broker
+                .mint_set(&store, &task, &[model_grant()], &operation(), None)
+                .await
+                .expect("mint"),
+        );
+    }
+    let current = &sets[2].id;
+    assert!(sets[0].id != sets[1].id && sets[1].id != *current);
+
+    fix.broker
+        .revoke_superseded(&mut conn, &task.id, current)
+        .await
+        .expect("revoke superseded");
+    assert_eq!(
+        gateway_calls(&fix, "/key/delete").await,
+        2,
+        "the two replaced keys are deleted"
+    );
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL ORDER BY id",
+    )
+    .bind(task.id.as_str())
+    .fetch_all(&mut conn)
+    .await
+    .expect("open rows");
+    assert_eq!(open.len(), 2, "the current model and API grants: {open:?}");
+    assert!(
+        open.iter().all(|id| id.ends_with(&format!(":{current}"))),
+        "{open:?}"
+    );
+
+    fix.broker
+        .revoke_set(&mut conn, &task.id, current)
+        .await
+        .expect("revoke set");
+    assert_eq!(gateway_calls(&fix, "/key/delete").await, 3);
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("count");
+    assert_eq!(open, 0);
+}
+
 /// Keeps [`IssueError`] in the broker's error conversion so a signature change fails here.
 #[allow(dead_code)]
 fn _issue_error_is_the_broker_error(err: IssueError) -> daimyo_broker::BrokerError {

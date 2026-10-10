@@ -14,6 +14,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
 use daimyo_types::contract::env;
+use daimyo_types::grants::GrantsFile;
 
 use crate::spec::{KataConfig, LaunchSpec};
 
@@ -122,17 +123,19 @@ fn labels(spec: &LaunchSpec) -> BTreeMap<String, String> {
 }
 
 fn secret(meta: &ObjectMeta, spec: &LaunchSpec) -> Secret {
-    // `data` is base64 on the wire; the apiserver stores exactly these bytes.
-    let grants = serde_json::to_vec(&spec.grants).expect("grants serialize");
     Secret {
         metadata: meta.clone(),
         type_: Some("Opaque".to_owned()),
-        data: Some(BTreeMap::from([(
-            GRANTS_KEY.to_owned(),
-            ByteString(grants),
-        )])),
+        data: Some(grants_data(&spec.grants)),
         ..Secret::default()
     }
+}
+
+/// The grants Secret's `data`: the grants file under [`GRANTS_KEY`]. `data`
+/// is base64 on the wire; the apiserver stores exactly these bytes.
+pub(crate) fn grants_data(grants: &GrantsFile) -> BTreeMap<String, ByteString> {
+    let file = serde_json::to_vec(grants).expect("grants serialize");
+    BTreeMap::from([(GRANTS_KEY.to_owned(), ByteString(file))])
 }
 
 fn config_map(meta: &ObjectMeta, spec: &LaunchSpec) -> ConfigMap {

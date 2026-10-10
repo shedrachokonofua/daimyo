@@ -71,6 +71,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
 
     let engine_cfg = EngineConfig {
         sidecar_image: config.launcher.sidecar_image.clone(),
+        snapshot_timeout: std::time::Duration::from_secs(
+            config.launcher.snapshot_timeout_secs.max(1),
+        ),
         ..EngineConfig::default()
     };
     // The sandbox service the API routes call (§10): placement from

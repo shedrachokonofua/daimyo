@@ -33,6 +33,9 @@ pub enum LaunchError {
     /// A persisted handle did not have the shape this backend wrote.
     #[error("backend handle: {0}")]
     Handle(String),
+    /// A sidecar command was still running when its timeout ran out.
+    #[error("sidecar command did not finish within {0:?}")]
+    ExecTimeout(Duration),
 }
 
 impl LaunchError {

@@ -64,14 +64,40 @@ async fn fresh_database() -> String {
     url_for(&base, "daimyo", &name)
 }
 
-struct Keys;
+/// A model gateway that counts what the broker mints and deletes: every
+/// session grant set holds exactly one model key, so `created` counts mints.
+#[derive(Default)]
+struct Keys {
+    created: std::sync::atomic::AtomicUsize,
+    deleted: std::sync::Mutex<Vec<String>>,
+}
+
+impl Keys {
+    /// Grant sets minted so far.
+    fn created(&self) -> usize {
+        self.created.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Key ids deleted so far, oldest first.
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().expect("lock").clone()
+    }
+}
 
 #[async_trait]
 impl ModelKeys for Keys {
     async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
-        Ok(("key-1".to_owned(), SecretString::new("sk-test")))
+        let n = self
+            .created
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        Ok((
+            format!("key-{n}"),
+            SecretString::new(format!("sk-test-{n}")),
+        ))
     }
-    async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
+    async fn delete(&self, key_id: &str) -> daimyo_broker::Result<()> {
+        self.deleted.lock().expect("lock").push(key_id.to_owned());
         Ok(())
     }
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
@@ -96,6 +122,8 @@ struct Harness {
     owner_url: String,
     deps: Arc<EngineDeps>,
     org: OrgName,
+    /// The model gateway behind the harness broker, which `deps_with` shares.
+    keys: Arc<Keys>,
 }
 
 impl Harness {
@@ -152,8 +180,9 @@ impl Harness {
             Url::parse("https://daimyo.test").unwrap(),
             signer,
         ));
+        let keys = Arc::new(Keys::default());
         let broker = Arc::new(Broker::new(
-            Arc::new(Keys),
+            keys.clone(),
             issuer,
             BrokerConfig::new(
                 Url::parse("http://litellm.test").unwrap(),
@@ -184,6 +213,7 @@ impl Harness {
             owner_url,
             deps,
             org,
+            keys,
         }
     }
 
@@ -472,12 +502,9 @@ async fn closing_an_unsupervised_hot_session_deletes_its_pod_and_ends_its_turns(
         .await
         .expect("closed");
     assert_eq!(closed.state, SessionState::Closed);
-    assert_eq!(
-        backend.locate(&Handle(handle)).await.unwrap(),
-        None,
-        "the closing call deleted the pod"
-    );
-    let row = harness.row(&created.id).await;
+    // The pod goes right after the call returns, off the request path.
+    until_pod_gone(backend.as_ref(), &Handle(handle)).await;
+    let row = until_row(&harness, &created.id, |row| row.pod_handle.is_none()).await;
     assert!(row.pod_handle.is_none(), "{row:?}");
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
@@ -512,7 +539,8 @@ async fn closing_a_hot_session_saves_its_workspace() {
         .close(&principal, &created.id)
         .await
         .expect("closed");
-    let row = harness.row(&created.id).await;
+    let row = until_row(&harness, &created.id, |row| row.workspace_ref.is_some()).await;
+    until_pod_gone(backend.as_ref(), &Handle(handle.clone())).await;
     shutdown.cancel();
     engine.await.expect("stops");
     assert!(
@@ -763,8 +791,16 @@ impl Backend for RecordingBackend {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
-        self.inner.exec_in_sidecar(handle, argv).await
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 
@@ -788,12 +824,20 @@ impl Backend for BlockingBackend {
         &self,
         _handle: &Handle,
         _argv: &[String],
+        _timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
         Ok(std::process::Output {
             status: std::process::ExitStatus::default(),
             stdout: Vec::new(),
             stderr: Vec::new(),
         })
+    }
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
     }
 }
 
@@ -824,6 +868,38 @@ async fn until_turn_within(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("no turn matched")
+}
+
+/// Waits up to 10 s until `pred` holds for the session row.
+async fn until_row(
+    harness: &Harness,
+    id: &SessionId,
+    pred: impl Fn(&daimyo_store::sessions::SessionRow) -> bool,
+) -> daimyo_store::sessions::SessionRow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = harness.row(id).await;
+        if pred(&row) {
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session row never matched: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits up to 10 s until `backend` no longer finds the pod `handle`.
+async fn until_pod_gone(backend: &dyn Backend, handle: &Handle) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while backend.locate(handle).await.unwrap().is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pod {handle:?} was never deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -1357,17 +1433,22 @@ async fn a_closed_session_is_archived_with_its_transcript() {
     let store = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env())
         .for_bucket("daimyo-dev")
         .expect("store");
+    // The close archives off the request path: wait for each object.
     let read = |name: &'static str| {
         let store = store.clone();
-        let key = format!("{prefix}/{name}");
+        let key = object_store::path::Path::from(format!("{prefix}/{name}"));
         async move {
-            store
-                .get(&object_store::path::Path::from(key))
-                .await
-                .expect("the archive object exists")
-                .bytes()
-                .await
-                .expect("body")
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match store.get(&key).await {
+                    Ok(object) => return object.bytes().await.expect("body"),
+                    Err(err) => assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the archive object {key} never appeared: {err}"
+                    ),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     };
     let record: Value = serde_json::from_slice(&read("session.json").await).unwrap();
@@ -1507,6 +1588,9 @@ enum Flake {
     /// This replica cannot reach its pods at all: every start hands back a
     /// dead address and every locate fails.
     Partitioned,
+    /// Every sidecar exec hangs until its timeout, as an upload to a bucket
+    /// the egress policy drops does.
+    SnapshotHangs,
 }
 
 /// A [`FakeBackend`] that fails as [`Flake`] says, then behaves.
@@ -1588,6 +1672,7 @@ impl Backend for FlakyBackend {
         &self,
         handle: &Handle,
         argv: &[String],
+        timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
         self.execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.flakes_now(Flake::SnapshotFails) {
@@ -1595,7 +1680,20 @@ impl Backend for FlakyBackend {
                 "sidecar exited 1: upload refused".to_owned(),
             ));
         }
-        self.inner.exec_in_sidecar(handle, argv).await
+        if matches!(self.flake, Flake::SnapshotHangs) {
+            // What the Kata backend does with an upload stuck on dropped
+            // packets: wait out the timeout, then give up.
+            tokio::time::sleep(timeout).await;
+            return Err(LaunchError::ExecTimeout(timeout));
+        }
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
     }
 }
 
@@ -1746,4 +1844,356 @@ async fn a_quota_that_stays_full_fails_the_turn_and_the_next_message_retries() {
     engine.await.expect("stops");
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+}
+
+/// `deps` with its engine config changed by `change`; everything else,
+/// the metrics registry included, is shared.
+fn with_cfg(deps: &Arc<EngineDeps>, change: impl FnOnce(&mut EngineConfig)) -> Arc<EngineDeps> {
+    let mut cfg = deps.cfg.clone();
+    change(&mut cfg);
+    Arc::new(EngineDeps {
+        store: deps.store.share(),
+        backend: deps.backend.clone(),
+        broker: deps.broker.clone(),
+        archive: deps.archive.clone(),
+        metrics: deps.metrics.clone(),
+        a2a_http: deps.a2a_http.clone(),
+        authz: deps.authz.clone(),
+        cfg,
+        sandbox: deps.sandbox.clone(),
+        workflow: deps.workflow.clone(),
+    })
+}
+
+/// The LiteLLM key ids of the session's unrevoked model grants.
+async fn open_model_keys(harness: &Harness, id: &SessionId) -> Vec<String> {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT external_ref FROM grants_issued \
+         WHERE task_id = $1 AND kind = 'model' AND revoked_at IS NULL ORDER BY external_ref",
+    )
+    .bind(id.as_str())
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    keys
+}
+
+/// The model token in the grants file the session pod's sidecar holds.
+fn pod_model_token(backend: &FakeBackend, id: &SessionId) -> Option<String> {
+    backend
+        .grants(id.as_str())?
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            daimyo_types::grants::IssuedGrant::Model { token, .. } => {
+                Some(token.expose().to_owned())
+            }
+            _ => None,
+        })
+}
+
+/// Waits up to 10 s until `done` holds.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The qa mint loop (agent `h-chat`, 704 mints in under five minutes): a
+/// 30-minute session's grants expire with the session, inside the renewal
+/// lead from the start, so every poll re-minted them. A hot session idle
+/// for a hundred poll intervals now mints its set once.
+#[tokio::test]
+async fn an_idle_hot_session_mints_its_grants_once() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(30 * 60), 5).await;
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    let row = until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(
+        row.grants_expires_at,
+        Some(row.expires_at),
+        "the grants last as long as the session"
+    );
+    tokio::time::sleep(harness.deps.cfg.poll_interval * 100).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(harness.keys.created(), 1, "one grant set per pod launch");
+    assert!(
+        harness.keys.deleted().is_empty(),
+        "{:?}",
+        harness.keys.deleted()
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-1"]);
+}
+
+/// Grants inside the renewal lead of a longer-lived session are renewed
+/// once: the new set reaches the pod, and the one it replaced is revoked
+/// after the handoff.
+#[tokio::test]
+async fn a_renewal_near_expiry_mints_once_and_revokes_the_set_it_replaced() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.grant_handoff = Duration::from_millis(200);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-1")
+    );
+
+    // The first set is ten minutes from lapsing; the session lives a day.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '10 minutes' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let row = until_row(&harness, &created.id, |row| {
+        row.grants_expires_at
+            .is_some_and(|at| at > chrono::Utc::now() + chrono::Duration::hours(7))
+    })
+    .await;
+    assert!(row.grants_expires_at <= Some(row.expires_at));
+    eventually("the replaced key is deleted", || {
+        harness.keys.deleted() == ["key-1"]
+    })
+    .await;
+    tokio::time::sleep(deps.cfg.poll_interval * 50).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert_eq!(harness.keys.created(), 2, "the launch and one renewal");
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-2"),
+        "the pod holds the renewed set"
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
+}
+
+/// A pod that died is relaunched with one new set, and the dead pod's set
+/// is revoked once the new pod is up.
+#[tokio::test]
+async fn a_relaunch_after_the_pod_failed_mints_once_and_revokes_the_old_set() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(harness.keys.created(), 1);
+
+    // The pod dies while no supervisor watches, and the stopped engine's
+    // lease runs out; the next supervisor relaunches.
+    let handle = harness.row(&created.id).await.pod_handle.expect("a pod");
+    backend.finish(&Handle(handle)).await.unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    eventually("the dead pod's key is deleted", || {
+        harness.keys.deleted() == ["key-1"]
+    })
+    .await;
+    tokio::time::sleep(deps.cfg.poll_interval * 50).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(harness.keys.created(), 2, "one set per pod launch");
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-2")
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
+}
+
+/// The qa lost turn (`01M4JW1TJGMDVBHS1P986RGFEE`, lost 37 s into a turn
+/// under a 30 s lease): the supervisor renewed its lease only between
+/// turns, so the other replica adopted the session mid-turn and ended the
+/// turn `lost`. The lease now outlives any turn.
+#[tokio::test]
+async fn a_turn_longer_than_the_lease_ttl_is_not_adopted_by_another_replica() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let short = |cfg: &mut EngineConfig| {
+        cfg.lease_ttl = Duration::from_secs(1);
+        cfg.lease_renew = Duration::from_millis(250);
+    };
+    let first = with_cfg(&deps_with(&harness, backend.clone(), false).await, short);
+    let second = with_cfg(&deps_with(&harness, backend.clone(), false).await, short);
+    let created = Sessions::new(first.clone())
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 3_000, "n": 1}))),
+        )
+        .await
+        .expect("created");
+    let (engine_a, shutdown_a) = start(first);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running
+    })
+    .await;
+    let (engine_b, shutdown_b) = start(second);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown_a.cancel();
+    shutdown_b.cancel();
+    engine_a.await.expect("stops");
+    engine_b.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert_eq!(harness.keys.created(), 1, "nobody relaunched the pod");
+}
+
+/// The other half of the lost turn: the adopter's `tasks/cancel` made the
+/// agent end the stream `canceled`, which no transition from `running`
+/// accepts, so supervision failed. A turn the agent cancels unasked now
+/// fails, and the session runs its next turn on the same pod.
+#[tokio::test]
+async fn a_turn_the_agent_cancels_unasked_fails_and_the_session_goes_on() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 30_000, "n": 1}))),
+        )
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running && turn.a2a_task_id.is_some()
+    })
+    .await;
+    let a2a_task = turns
+        .iter()
+        .find_map(|turn| turn.a2a_task_id.clone())
+        .unwrap();
+    let handle = harness.row(&created.id).await.pod_handle.expect("a pod");
+    let url = backend
+        .locate(&Handle(handle))
+        .await
+        .unwrap()
+        .expect("live");
+    daimyo_a2a::A2aClient::new(reqwest::Client::new(), url)
+        .cancel(&a2a_task)
+        .await
+        .expect("the agent takes the cancel");
+
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Failed, "{first:?}");
+    assert_eq!(first.failure_reason, Some(FailureReason::AgentError));
+    assert_eq!(
+        first.failure_message.as_deref(),
+        Some("the agent canceled the turn unasked")
+    );
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(harness.keys.created(), 1, "the same pod ran both turns");
+}
+
+/// The qa close hang: the close call waited on a snapshot uploading into
+/// dropped packets, and the pod stayed up. The close returns once it
+/// commits; the snapshot times out in the background, is counted, and the
+/// pod and its grants still go.
+#[tokio::test]
+async fn a_close_returns_at_once_and_a_hung_snapshot_still_tears_the_pod_down() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::new(Flake::SnapshotHangs);
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.snapshot_timeout = Duration::from_secs(2);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let handle = Handle(harness.row(&created.id).await.pod_handle.expect("a pod"));
+
+    let closed = tokio::time::timeout(
+        Duration::from_secs(1),
+        sessions.close(&harness.principal(), &created.id),
+    )
+    .await
+    .expect("the close does not wait for the snapshot")
+    .expect("closed");
+    assert_eq!(closed.state, SessionState::Closed);
+    assert!(
+        backend.inner.locate(&handle).await.unwrap().is_some(),
+        "the pod goes after the snapshot gives up, not before"
+    );
+    until_pod_gone(backend.as_ref(), &handle).await;
+    eventually("the grants are revoked", || {
+        harness.keys.deleted() == ["key-1"]
+    })
+    .await;
+    assert!(
+        deps.metrics
+            .render()
+            .contains(r#"daimyo_session_snapshots_total{org="seven30",outcome="timed_out"} 1"#),
+        "{}",
+        deps.metrics.render()
+    );
+    assert!(harness.row(&created.id).await.workspace_ref.is_none());
 }

@@ -12,7 +12,7 @@ mod model;
 mod secrets;
 mod sweep;
 
-pub use broker::{Broker, BrokerConfig};
+pub use broker::{Broker, BrokerConfig, MintedSet};
 pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
 pub use model::{LiteLlm, ModelKeyRequest, ModelKeys};

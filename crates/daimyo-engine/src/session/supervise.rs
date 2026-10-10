@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
-use daimyo_broker::Broker;
+use daimyo_broker::MintedSet;
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::Handle;
 use daimyo_store::{revisions, sessions, tasks};
@@ -32,6 +32,7 @@ use daimyo_types::task::{FailureReason, TaskState};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -52,6 +53,8 @@ const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// queued turns fail (`start`). With the default 250 ms poll the retries
 /// span about two minutes.
 const START_ATTEMPTS: u32 = 10;
+/// How long a grant renewal that failed waits before it is tried again.
+const RENEW_RETRY: Duration = Duration::from_secs(60);
 
 /// The session half of an engine replica.
 pub struct SessionEngine {
@@ -162,6 +165,11 @@ fn retry_backoff(base: Duration, attempt: u32) -> Duration {
 }
 
 /// Supervises one session until it goes cold or closed, or the lease is lost.
+///
+/// The lease is renewed on its own clock beside the supervision, so a turn
+/// that streams for minutes, a slow pod start or a snapshot never lets it
+/// lapse: a lapsed lease hands the session to another replica, which would
+/// end the running turn `lost` under this supervisor (X3).
 async fn supervise(
     deps: Arc<EngineDeps>,
     session: SessionId,
@@ -170,7 +178,50 @@ async fn supervise(
 ) -> Result<(), String> {
     let mut guard = Guard::load(&deps, &session).await?;
     guard.failed = failed;
-    guard.run(&shutdown).await
+    let lost = guard.lost.clone();
+    tokio::select! {
+        biased;
+        outcome = guard.run(&shutdown) => outcome,
+        never = hold_lease(&deps, &session, &lost) => match never {},
+    }
+}
+
+/// Renews `session`'s lease every `lease_renew` while its supervisor runs.
+///
+/// A renewal that finds the lease gone cancels `lost`, which the supervisor
+/// checks between steps and while a turn streams; it then stops without
+/// touching the turn, which the new holder settles. A failed renewal is
+/// retried on the next tick; the TTL is three renewals long.
+async fn hold_lease(
+    deps: &EngineDeps,
+    session: &SessionId,
+    lost: &CancellationToken,
+) -> std::convert::Infallible {
+    let mut tick = tokio::time::interval(deps.cfg.lease_renew);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The claim that started this supervisor set a fresh lease.
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let expires = Utc::now() + chrono_duration(deps.cfg.lease_ttl);
+        let renewed = match deps.store.engine_tx().await {
+            Ok(mut tx) => {
+                match sessions::renew_lease(&mut tx, session, &deps.cfg.replica_id, expires).await {
+                    Ok(held) => tx.commit().await.map(|()| held).map_err(|e| e.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+            Err(err) => Err(err.to_string()),
+        };
+        match renewed {
+            Ok(true) => {}
+            Ok(false) => {
+                lost.cancel();
+                return std::future::pending().await;
+            }
+            Err(err) => warn!(%session, error = %err, "renewing the session lease failed"),
+        }
+    }
 }
 
 /// The leased view of one session.
@@ -182,6 +233,16 @@ struct Guard {
     resumed: bool,
     /// Supervisions of this session that failed in a row before this one.
     failed: u32,
+    /// Cancelled once a lease renewal finds another replica holds the session.
+    lost: CancellationToken,
+    /// The mint id of the grant set the pod holds, once this supervisor
+    /// minted it; every other set of the session is superseded.
+    grants_set: Option<String>,
+    /// When the sets the pod's current one replaced are revoked: a renewed
+    /// set needs the kubelet's Secret sync to reach the pod first.
+    revoke_superseded_at: Option<Instant>,
+    /// No renewal is tried before this, after one failed.
+    renew_after: Option<Instant>,
 }
 
 impl Guard {
@@ -207,6 +268,10 @@ impl Guard {
             compiled,
             resumed: false,
             failed: 0,
+            lost: CancellationToken::new(),
+            grants_set: None,
+            revoke_superseded_at: None,
+            renew_after: None,
         })
     }
 
@@ -223,7 +288,7 @@ impl Guard {
                 self.release_lease().await;
                 return Ok(());
             }
-            self.touch_lease().await;
+            self.check_lease()?;
             self.reload().await?;
             if self.row.state == SessionState::Closed {
                 // The closing call saves and tears down as well. Each side
@@ -237,7 +302,7 @@ impl Guard {
             if self.row.expires_at <= Utc::now() {
                 return self.close_expired().await;
             }
-            self.renew_grants().await;
+            self.maintain_grants().await;
             let session = self.session()?;
             let turn = {
                 let mut tx = self
@@ -276,12 +341,20 @@ impl Guard {
                     self.end_inflight(Some(&url)).await?;
                     return Ok(Some(url));
                 }
-                Ok(None) => self.lose_inflight().await?,
+                Ok(None) => {
+                    self.lose_inflight().await?;
+                    // What is left of a failed pod (the pod object, its
+                    // grants Secret) goes before the relaunch reuses the
+                    // names; its grants are revoked once the new pod is up.
+                    if let Err(err) = self.deps.backend.finish(&handle).await {
+                        warn!(session = %self.row.id, error = %err, "cleaning up the gone session pod failed");
+                    }
+                }
                 Err(err) => return Err(err.to_string()),
             }
         }
-        let grants = match self.mint_grants().await {
-            Ok(grants) => grants,
+        let (set, grants_expire) = match self.mint_set().await {
+            Ok(minted) => minted,
             // The broker rolled back what it minted; a mint failure is a
             // start failure, retried like one and then failing the turns.
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
@@ -295,7 +368,7 @@ impl Guard {
         };
         let restore = self.restore_url().await?;
         let resumed = restore.is_some();
-        let spec = self.launch_spec(grants, restore)?;
+        let spec = self.launch_spec(set.file, restore)?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
@@ -320,9 +393,17 @@ impl Guard {
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
             .await
             .map_err(|e| e.to_string())?;
+        sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
+            .await
+            .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = Some(handle.0);
+        self.row.grants_expires_at = Some(grants_expire);
         self.resumed = resumed;
+        // The pod read its grants at start: whatever an earlier pod of this
+        // session held is superseded now.
+        self.grants_set = Some(set.id);
+        self.revoke_superseded().await;
         Ok(Some(url))
     }
 
@@ -386,9 +467,13 @@ impl Guard {
     ) -> Result<(), String> {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let lost = self.lost.clone();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
+                // The replica that took the lease ends this turn; touching
+                // it here would race that replica's transition.
+                _ = lost.cancelled() => return self.check_lease(),
                 _ = cancel_poll.tick() => {
                     if self.turn_canceled(task).await? {
                         self.cancel_turn(client, task, turn, events, false).await?;
@@ -473,9 +558,13 @@ impl Guard {
                     ..TaskPatch::default()
                 },
             ),
+            // Every cancel this supervisor asks for ends the turn itself
+            // (`cancel_turn`); a stream that ends `canceled` without one is
+            // the agent's own doing, which fails the turn, as for a task.
             Terminal::Canceled => (
-                TaskInput::CancelDone { deadline: false },
+                TaskInput::AgentFailed,
                 TaskPatch {
+                    failure_message: Some("the agent canceled the turn unasked".to_owned()),
                     ended: true,
                     ..TaskPatch::default()
                 },
@@ -861,6 +950,9 @@ impl Guard {
         };
         tear_down_pod(&self.deps, &session, self.row.pod_handle.clone()).await;
         self.row.pod_handle = None;
+        // Every set of the session is revoked now; none is left to supersede.
+        self.grants_set = None;
+        self.revoke_superseded_at = None;
     }
 
     /// Ends the turns a vanished pod left running and clears the handle (X3).
@@ -1035,16 +1127,19 @@ impl Guard {
         Ok(())
     }
 
-    /// Mints the session's grants, expiring at the shorter of the lifetime and 8 h (X5).
-    async fn mint_grants(&mut self) -> Result<GrantsFile, String> {
-        let expires = grant_expiry(self.row.expires_at);
+    /// Mints a grant set for the session, expiring at the shorter of the
+    /// lifetime and 8 h (X5). Nothing is persisted here: the caller records
+    /// the expiry once the pod holds the set.
+    async fn mint_set(&self) -> Result<(MintedSet, DateTime<Utc>), String> {
+        let expires = grant_expiry(self.row.expires_at, Utc::now());
         let context = self.grant_context(expires)?;
         let operation = self.operation()?;
-        let broker: Arc<Broker> = self.deps.broker.clone();
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
-        let file = broker
-            .mint(
+        let set = self
+            .deps
+            .broker
+            .mint_set(
                 &self.deps.store,
                 &context,
                 &self.compiled.grants,
@@ -1053,6 +1148,55 @@ impl Guard {
             )
             .await
             .map_err(|e| e.to_string())?;
+        Ok((set, expires))
+    }
+
+    /// Keeps the pod's grants current (X5): revokes the sets a renewal
+    /// replaced once their handoff has passed, and renews when
+    /// [`renewal_due`] says so. A failed renewal waits [`RENEW_RETRY`].
+    async fn maintain_grants(&mut self) {
+        if self
+            .revoke_superseded_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.revoke_superseded().await;
+        }
+        if !renewal_due(self.row.grants_expires_at, self.row.expires_at, Utc::now())
+            || self.renew_after.is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        if let Err(err) = self.renew_grants().await {
+            warn!(session = %self.row.id, error = %err, "renewing the session's grants failed");
+            self.renew_after = Some(Instant::now() + RENEW_RETRY);
+        }
+    }
+
+    /// Mints a new set, writes it into the pod's grants file (the sidecar
+    /// re-reads it when its mtime changes) and records its expiry. The set
+    /// it replaces is revoked after [`EngineConfig::grant_handoff`], once
+    /// the kubelet has delivered the new file.
+    ///
+    /// [`EngineConfig::grant_handoff`]: crate::EngineConfig::grant_handoff
+    async fn renew_grants(&mut self) -> Result<(), String> {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(());
+        };
+        let task = self.grants_task()?;
+        let (set, expires) = self.mint_set().await?;
+        if let Err(err) = self.deps.backend.replace_grants(&handle, &set.file).await {
+            // The pod never saw this set: it goes now, the old one stays.
+            if let Ok(mut conn) = self.deps.store.engine_conn().await
+                && let Err(revoke) = self.deps.broker.revoke_set(&mut conn, &task, &set.id).await
+            {
+                warn!(session = %self.row.id, error = %revoke, "revoking an undelivered grant set failed; the sweep revokes it");
+            }
+            return Err(format!(
+                "writing the renewed grants into the pod failed: {err}"
+            ));
+        }
+        self.grants_set = Some(set.id);
+        self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
         let mut tx = self
             .deps
             .store
@@ -1064,21 +1208,37 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.grants_expires_at = Some(expires);
-        Ok(file)
+        Ok(())
     }
 
-    /// Re-mints the grants inside the renewal lead (X5).
-    ///
-    /// The sidecar re-reads the grants file when its mtime changes; rewriting
-    /// the Secret is the launcher's.
-    async fn renew_grants(&mut self) {
-        let Some(expires) = self.row.grants_expires_at else {
+    /// Revokes every grant set of the session but the one the pod holds.
+    /// A failure is retried after [`RENEW_RETRY`]; the sweep is the backstop.
+    async fn revoke_superseded(&mut self) {
+        let Some(keep) = self.grants_set.clone() else {
             return;
         };
-        if expires - Utc::now() > chrono_duration(GRANT_RENEW_LEAD) {
-            return;
+        let revoked = match (self.grants_task(), self.deps.store.engine_conn().await) {
+            (Ok(task), Ok(mut conn)) => self
+                .deps
+                .broker
+                .revoke_superseded(&mut conn, &task, &keep)
+                .await
+                .map_err(|e| e.to_string()),
+            (Err(err), _) => Err(err),
+            (_, Err(err)) => Err(err.to_string()),
+        };
+        match revoked {
+            Ok(()) => self.revoke_superseded_at = None,
+            Err(err) => {
+                warn!(session = %self.row.id, error = %err, "revoking superseded session grants failed");
+                self.revoke_superseded_at = Some(Instant::now() + RENEW_RETRY);
+            }
         }
-        let _ = self.mint_grants().await;
+    }
+
+    /// The task id the session's grants are recorded under: the session id.
+    fn grants_task(&self) -> Result<TaskId, String> {
+        TaskId::new(self.session()?.to_string()).map_err(|e| e.to_string())
     }
 
     /// The launch spec: the session id is the pod's task id (X2).
@@ -1174,15 +1334,13 @@ impl Guard {
                 < Utc::now()
     }
 
-    /// Extends the lease while this replica holds it.
-    async fn touch_lease(&self) {
-        let Ok(session) = self.session() else { return };
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return;
-        };
-        let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
-        let _ = sessions::renew_lease(&mut tx, &session, &self.deps.cfg.replica_id, expires).await;
-        let _ = tx.commit().await;
+    /// Fails once a lease renewal found another replica holding the session.
+    fn check_lease(&self) -> Result<(), String> {
+        if self.lost.is_cancelled() {
+            Err(format!("session {} lost its lease", self.row.id))
+        } else {
+            Ok(())
+        }
     }
 
     /// Drops the lease so another replica adopts the session at once.
@@ -1231,9 +1389,25 @@ impl Guard {
 }
 
 /// The grant expiry: the session's lifetime, but never more than 8 h out (X5).
-fn grant_expiry(session_expires: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
-    let window = Utc::now() + chrono_duration(GRANT_WINDOW);
-    session_expires.min(window)
+fn grant_expiry(session_expires: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    session_expires.min(now + chrono_duration(GRANT_WINDOW))
+}
+
+/// Whether grants expiring at `grants_expire` are due for renewal (X5):
+/// they lapse within [`GRANT_RENEW_LEAD`] and a set minted `now` would
+/// outlive them. Grants that already last as long as the session never
+/// are, so a session that lives under 8 h mints once per pod, and a longer
+/// one once per 7.5 h window.
+fn renewal_due(
+    grants_expire: Option<DateTime<Utc>>,
+    session_expires: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(expires) = grants_expire else {
+        return false;
+    };
+    expires - now <= chrono_duration(GRANT_RENEW_LEAD)
+        && grant_expiry(session_expires, now) > expires
 }
 
 /// The non-secret environment the agent container receives (§13.3).
@@ -1343,9 +1517,20 @@ pub(super) async fn end_open_turns(
 /// Finishes what a committed close left (§11a.2): the workspace is saved,
 /// then the pod deleted and the grants revoked, here, whether or not a
 /// supervisor holds the session; the turns [`end_open_turns`] ended are
-/// settled and the session is archived. A failed save is logged and the pod
-/// still goes.
-pub(super) async fn release_closed(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
+/// settled and the session is archived. A failed or timed-out save is
+/// logged and counted, and the pod still goes.
+///
+/// It runs off the closing request: the close has committed, and the save
+/// alone may take up to [`EngineConfig::snapshot_timeout`].
+///
+/// [`EngineConfig::snapshot_timeout`]: crate::EngineConfig::snapshot_timeout
+pub(super) fn release_closed(deps: &Arc<EngineDeps>, session: SessionId, ended: Vec<TaskId>) {
+    let deps = deps.clone();
+    tokio::spawn(async move { release(&deps, &session, &ended).await });
+}
+
+/// [`release_closed`]'s work, awaited.
+async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
     let row = match deps.store.engine_tx().await {
         Ok(mut tx) => sessions::get(&mut tx, session).await.ok().flatten(),
         Err(_) => None,
@@ -1396,16 +1581,39 @@ async fn save_workspace(
         "--dir".to_owned(),
         "/workspace".to_owned(),
     ];
-    deps.backend
-        .exec_in_sidecar(&handle, &args)
+    let recorded = match deps
+        .backend
+        .exec_in_sidecar(&handle, &args, deps.cfg.snapshot_timeout)
         .await
-        .map_err(|err| err.to_string())?;
+    {
+        Ok(_) => record_workspace(deps, &session, &key, seq).await,
+        Err(daimyo_launcher::LaunchError::ExecTimeout(timeout)) => {
+            deps.metrics.observe_snapshot(&row.org_id, "timed_out");
+            return Err(format!(
+                "the workspace snapshot did not finish within {timeout:?}"
+            ));
+        }
+        Err(err) => Err(err.to_string()),
+    };
+    deps.metrics.observe_snapshot(
+        &row.org_id,
+        if recorded.is_ok() { "saved" } else { "failed" },
+    );
+    recorded.map(|()| Some((key, seq)))
+}
+
+/// Records the saved workspace object `key` as the session's latest.
+async fn record_workspace(
+    deps: &EngineDeps,
+    session: &SessionId,
+    key: &str,
+    seq: i32,
+) -> Result<(), String> {
     let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
-    sessions::set_workspace(&mut tx, &session, &key, seq)
+    sessions::set_workspace(&mut tx, session, key, seq)
         .await
         .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(Some((key, seq)))
+    tx.commit().await.map_err(|e| e.to_string())
 }
 
 /// The bucket an org's workspace objects live in.
@@ -1454,7 +1662,8 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{RETRY_BACKOFF_CAP, retry_backoff};
+    use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
+    use chrono::{Duration as Span, Utc};
     use std::time::Duration;
 
     #[test]
@@ -1465,5 +1674,63 @@ mod tests {
         assert_eq!(retry_backoff(base, 4), Duration::from_secs(8));
         assert_eq!(retry_backoff(base, 30), RETRY_BACKOFF_CAP);
         assert_eq!(retry_backoff(base, u32::MAX), RETRY_BACKOFF_CAP);
+    }
+
+    /// The prod mint loop: a 30-minute session's grants expire with the
+    /// session, inside the renewal lead from the start. A new set could not
+    /// outlive them, so they are never due.
+    #[test]
+    fn grants_that_last_as_long_as_the_session_are_never_renewed() {
+        let now = Utc::now();
+        let session_expires = now + Span::minutes(30);
+        let grants = grant_expiry(session_expires, now);
+        assert_eq!(grants, session_expires);
+        for later in [0, 1, 10, 29] {
+            let at = now + Span::minutes(later);
+            assert!(
+                !renewal_due(Some(grants), session_expires, at),
+                "{later} min"
+            );
+        }
+    }
+
+    #[test]
+    fn eight_hour_grants_of_a_longer_session_renew_once_per_window() {
+        let now = Utc::now();
+        let session_expires = now + Span::days(7);
+        let grants = grant_expiry(session_expires, now);
+        assert_eq!(grants, now + Span::hours(8));
+        assert!(!renewal_due(Some(grants), session_expires, now));
+        assert!(!renewal_due(
+            Some(grants),
+            session_expires,
+            now + Span::minutes(7 * 60 + 29)
+        ));
+        let due = now + Span::minutes(7 * 60 + 31);
+        assert!(renewal_due(Some(grants), session_expires, due));
+        // The renewal's set is a fresh 8 h window: not due again at once.
+        let renewed = grant_expiry(session_expires, due);
+        assert!(!renewal_due(Some(renewed), session_expires, due));
+    }
+
+    #[test]
+    fn the_last_renewal_runs_to_the_session_end_and_is_the_last() {
+        let now = Utc::now();
+        let session_expires = now + Span::hours(1);
+        let grants = now + Span::minutes(20);
+        assert!(renewal_due(Some(grants), session_expires, now));
+        let renewed = grant_expiry(session_expires, now);
+        assert_eq!(renewed, session_expires);
+        assert!(!renewal_due(
+            Some(renewed),
+            session_expires,
+            now + Span::minutes(45)
+        ));
+    }
+
+    #[test]
+    fn a_session_without_grants_has_nothing_to_renew() {
+        let now = Utc::now();
+        assert!(!renewal_due(None, now + Span::hours(1), now));
     }
 }
