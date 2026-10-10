@@ -166,7 +166,7 @@ fn org_forbid_overrides_the_default_permit() {
     ));
     assert!(!decision.allowed);
     assert!(
-        decision.policy_ids.iter().any(|id| id == "org-no-cancel"),
+        decision.policy_ids.iter().any(|id| id == "org-no-cancel#0"),
         "the org forbid must be determining, got {:?}",
         decision.policy_ids
     );
@@ -184,6 +184,56 @@ fn decision_names_the_determining_policies() {
     assert_eq!(
         decision.policy_ids,
         vec!["baseline-default-agent-read-service".to_owned()]
+    );
+}
+
+#[test]
+fn annotated_statement_id_is_reported_in_policy_ids() {
+    let authz = authorizer(&[(
+        "org-extra",
+        r#"@id("org-wide-read") permit(principal, action == Action::"task::read", resource);"#,
+    )]);
+    let decision = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::TaskRead,
+        task_resource("seven30", "user:shdrch"),
+    ));
+    assert!(decision.allowed, "the org permit must allow, got {decision:?}");
+    assert!(
+        decision.policy_ids.iter().any(|id| id == "org-wide-read"),
+        "the @id must be determining, got {:?}",
+        decision.policy_ids
+    );
+}
+
+#[test]
+fn two_bare_statements_both_load_with_indexed_ids() {
+    let authz = authorizer(&[(
+        "org-extra",
+        r#"permit(principal, action == Action::"task::read", resource);
+permit(principal, action == Action::"agent::read", resource);"#,
+    )]);
+    let read = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::TaskRead,
+        task_resource("seven30", "user:shdrch"),
+    ));
+    assert!(read.allowed, "the first statement must allow, got {read:?}");
+    assert!(
+        read.policy_ids.iter().any(|id| id == "org-extra#0"),
+        "the first statement id must be determining, got {:?}",
+        read.policy_ids
+    );
+    let agent = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::AgentRead,
+        agent_resource("seven30"),
+    ));
+    assert!(agent.allowed, "the second statement must allow, got {agent:?}");
+    assert!(
+        agent.policy_ids.iter().any(|id| id == "org-extra#1"),
+        "the second statement id must be determining, got {:?}",
+        agent.policy_ids
     );
 }
 

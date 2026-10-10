@@ -60,9 +60,18 @@ pub struct Authorizer {
 impl Authorizer {
     /// Builds an authorizer from an org's policies.
     ///
-    /// Each pair is a stable policy id and its Cedar text. The text is parsed
-    /// and validated against the schema in [`ValidationMode::Strict`](cedar_policy::ValidationMode);
-    /// a policy that does not type-check is rejected rather than loaded.
+    /// Each pair is the `Policy` resource's name and its Cedar text. The text
+    /// is parsed as a Cedar policy *set*: it may hold several `permit` /
+    /// `forbid` statements and may carry annotations.
+    ///
+    /// Every statement becomes one Cedar policy with a stable id. A statement
+    /// annotated `@id("...")` keeps that id; any other statement is named
+    /// `<name>#<n>`, where `<name>` is the `Policy` resource's name and `<n>`
+    /// is the statement's 0-based index in the text. Those ids surface in
+    /// [`Decision::policy_ids`], so an annotation doubles as the audit label.
+    /// The loaded policies are validated against the schema in
+    /// [`ValidationMode::Strict`](cedar_policy::ValidationMode); a policy
+    /// that does not type-check is rejected rather than loaded.
     ///
     /// # Errors
     ///
@@ -77,18 +86,15 @@ impl Authorizer {
                 .expect("baseline policies have unique ids and parse");
         }
         for (id, text) in org_policies {
-            let policy = Policy::parse(Some(PolicyId::new(id)), text).map_err(|source| {
-                AuthzError::Parse {
-                    id: id.clone(),
-                    source: Box::new(source),
-                }
-            })?;
-            policies
-                .add(policy)
-                .map_err(|source| AuthzError::PolicySet {
-                    id: id.clone(),
-                    source: Box::new(source),
-                })?;
+            for policy in parse_org_policy(id, text)? {
+                let statement_id = policy.id().to_string();
+                policies
+                    .add(policy)
+                    .map_err(|source| AuthzError::PolicySet {
+                        id: statement_id,
+                        source: Box::new(source),
+                    })?;
+            }
         }
         let result = Validator::new(schema.clone())
             .validate(&policies, cedar_policy::ValidationMode::Strict);
@@ -191,31 +197,54 @@ pub fn act_chain(principal: &Principal) -> Option<Value> {
     }
 }
 
-fn baseline_policies() -> Vec<Policy> {
-    // `PolicySet::from_str` numbers policies itself and ignores `@id`, so each
-    // baseline policy is parsed on its own with the id the annotation names.
-    // Splitting on `@id("` keeps the file's leading comment out of the first
-    // policy, since that comment mentions "permit" without being one.
-    BASELINE
-        .split("@id(\"")
-        .skip(1)
-        .map(|block| {
-            let id = policy_id(block);
-            let text = block
-                .split_once('\n')
-                .unwrap_or_else(|| panic!("baseline policy {id} has no body"))
-                .1;
-            Policy::parse(Some(PolicyId::new(id)), text)
-                .unwrap_or_else(|err| panic!("baseline policy {id} failed to parse: {err}"))
+/// Parses one `Policy` resource's text as a Cedar policy set.
+///
+/// `PolicySet::from_str` numbers the statements itself and ignores `@id`, so
+/// each statement is renamed afterwards: the `@id("...")` annotation wins
+/// when present, otherwise the statement takes `<name>#<n>` with the 0-based
+/// statement index `n`. `PolicySet` preserves insertion order, so `n` follows
+/// the statements' order in the text.
+///
+/// Templates with slots cannot be authorized (nothing links them), so a
+/// statement with slots is rejected rather than silently dropped. A bare
+/// `@id` carries no name, so the statement takes its `<name>#<n>` id.
+fn parse_org_policy(name: &str, text: &str) -> Result<Vec<Policy>, AuthzError> {
+    let set = text.parse::<PolicySet>().map_err(|source| AuthzError::Parse {
+        id: name.to_owned(),
+        source: Box::new(source),
+    })?;
+    if let Some(template) = set.templates().next() {
+        return Err(AuthzError::Template {
+            id: name.to_owned(),
+            template_id: template.id().to_string(),
+        });
+    }
+    Ok(set
+        .policies()
+        .enumerate()
+        .map(|(n, policy)| match policy.annotation("id") {
+            Some(id) if !id.is_empty() => policy.new_id(PolicyId::new(id)),
+            _ => policy.new_id(PolicyId::new(format!("{name}#{n}"))),
         })
-        .collect()
+        .collect())
 }
 
-fn policy_id(block: &str) -> &str {
-    block
-        .split_once('"')
-        .unwrap_or_else(|| panic!("baseline policy @id is not closed:\n{block}"))
-        .0
+fn baseline_policies() -> Vec<Policy> {
+    // `PolicySet::from_str` numbers the statements itself and ignores `@id`,
+    // so each statement is renamed with the id its annotation names. Every
+    // baseline statement carries one; the expect would fire only if a new
+    // statement forgot its annotation.
+    let set: PolicySet = BASELINE
+        .parse()
+        .expect("baseline policies parse as a policy set");
+    set.policies()
+        .map(|policy| {
+            let id = policy
+                .annotation("id")
+                .expect("every baseline statement carries an @id annotation");
+            policy.new_id(PolicyId::new(id))
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for Authorizer {

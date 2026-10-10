@@ -325,7 +325,7 @@ Built-in baseline policies (always on):
 2. A `Task` principal may invoke only operations listed in its revision's `calls`, may create only sandbox classes listed in its revision's `sandboxes`, may use and delete only sandboxes it owns, and may write artifacts only for itself.
 3. `approval::resolve` requires the principal to match the task's assignees.
 
-Org and project `Policy` resources add permits and forbids on top. Every admission decision is written to the audit log with the policy IDs that determined it.
+Org and project `Policy` resources add permits and forbids on top. Each resource's `spec.text` is parsed as a Cedar policy set: it may hold several `permit` / `forbid` statements and may carry annotations. A statement annotated `@id("...")` keeps that id; any other statement is named `<name>#<n>` where `<name>` is the `Policy` resource's name and `<n>` is the statement's 0-based index in the text. Every admission decision is written to the audit log with the policy IDs that determined it.
 
 ### 7.5 Org isolation layers
 

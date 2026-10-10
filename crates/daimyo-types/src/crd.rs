@@ -2225,7 +2225,10 @@ pub struct PolicySpec {
     /// Project the policy applies to; absent means the whole org.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Cedar policy text.
+    /// Cedar policy text: a policy set of several `permit` / `forbid`
+    /// statements with optional annotations. A statement annotated
+    /// `@id("...")` keeps that id; any other statement is named
+    /// `<name>#<n>` with the `Policy` name and the 0-based statement index.
     pub text: String,
 }
 

@@ -17,6 +17,14 @@ pub enum AuthzError {
         #[source]
         source: Box<ParseErrors>,
     },
+    /// An org policy holds a template with slots, which nothing links.
+    #[error("policy {id} holds template {template_id}, which has slots and cannot be authorized")]
+    Template {
+        /// The caller-supplied policy id.
+        id: String,
+        /// The template's position in the text (0-based statement index).
+        template_id: String,
+    },
     /// An org policy could not be added to the policy set.
     #[error("policy {id} could not be added to the policy set: {source}")]
     PolicySet {

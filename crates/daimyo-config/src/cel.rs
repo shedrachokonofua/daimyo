@@ -308,7 +308,6 @@ spec:
             text: "permit(principal, action, resource);".to_owned(),
         };
         assert!(validate_policy(&ok).is_none());
-
         let bad = PolicySpec {
             project: Some("siege".to_owned()),
             text: "permit (".to_owned(),
@@ -317,5 +316,35 @@ spec:
         assert_eq!(condition.r#type, "Ready");
         assert_eq!(condition.status, "False");
         assert_eq!(condition.reason, "PolicyInvalid");
+    }
+
+    #[test]
+    fn multi_statement_cedar_with_annotations_validates() {
+        let ok = PolicySpec {
+            project: None,
+            text: r#"
+@id("read-all") permit(principal, action == Action::"task::read", resource);
+permit(principal, action == Action::"agent::read", resource);
+"#
+            .to_owned(),
+        };
+        assert!(validate_policy(&ok).is_none());
+        let duplicate = PolicySpec {
+            project: None,
+            text: r#"
+@id("same") permit(principal, action == Action::"task::read", resource);
+@id("same") permit(principal, action == Action::"agent::read", resource);
+"#
+            .to_owned(),
+        };
+        let condition = validate_policy(&duplicate).expect("duplicate @id");
+        assert_eq!(condition.r#type, "Ready");
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, "PolicyInvalid");
+        assert!(
+            condition.message.contains("same"),
+            "{}",
+            condition.message
+        );
     }
 }
