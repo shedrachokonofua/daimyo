@@ -539,6 +539,7 @@ pub async fn forward(
     request: Request<Incoming>,
     tools: Option<Vec<String>>,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
+    journal: Option<crate::journal::JournalHandle>,
     started: std::time::Instant,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
@@ -551,6 +552,23 @@ pub async fn forward(
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
         return too_large();
     };
+    // The replay guard of a resumed pod (§8.7): the interrupted tool call is
+    // answered here, before it reaches the server a second time.
+    if let Some(journal) = journal.as_ref() {
+        match replay_guard(journal, &server, &bytes).await {
+            GuardDecision::Interrupt(answer) => {
+                crate::proxy::record(
+                    &method,
+                    target,
+                    StatusCode::OK,
+                    answer.len() as u64,
+                    started,
+                );
+                return denied_response(answer);
+            }
+            GuardDecision::Pass | GuardDecision::Forward => {}
+        }
+    }
     let filter = ToolFilter::new(tools, policy.clone(), &server);
     if let RequestDecision::Refuse(errors) =
         decide_request(filter.tools(), policy.as_ref(), &server, &bytes).await
@@ -583,6 +601,12 @@ pub async fn forward(
         relay_headers(&mut parts.headers, false);
         let bytes = body.size_hint().lower();
         crate::proxy::record(&method, target, status, bytes, started);
+        if let Some(journal) = journal.as_ref() {
+            let buffered = read_json_body(body).await.unwrap_or_default();
+            learn_tools(journal, &server, &buffered).await;
+            crate::proxy::record(&method, target, status, buffered.len() as u64, started);
+            return Response::from_parts(parts, ProxyBody::once(buffered));
+        }
         return Response::from_parts(parts, ProxyBody::upstream(body));
     }
     relay_headers(&mut parts.headers, true);
@@ -1100,4 +1124,62 @@ mod tests {
         }
         assert_eq!(redirect_target(&current, &http::HeaderMap::new()), None);
     }
+}
+
+/// What the replay guard decided about one request (§8.7).
+#[derive(Debug)]
+pub enum GuardDecision {
+    /// No interrupted call matches: forward the request.
+    Pass,
+    /// The interrupted call is known to be safe: forward it, once.
+    Forward,
+    /// The interrupted call is not known to be safe: answer this JSON-RPC
+    /// result instead of forwarding.
+    Interrupt(Bytes),
+}
+
+/// The replay guard's verdict on one `tools/call` (§8.7).
+///
+/// A request that is not JSON, a batch, or a call of a different tool passes
+/// through. A single call matching the guard's server, name and arguments is
+/// claimed once: forwarded when the tool's `tools/list` annotations say
+/// `readOnlyHint` or `idempotentHint`, otherwise answered `tool_interrupted`.
+pub async fn replay_guard(
+    journal: &crate::journal::JournalHandle,
+    server: &str,
+    body: &[u8],
+) -> GuardDecision {
+    let Ok(entry) = serde_json::from_slice::<Value>(body) else {
+        return GuardDecision::Pass;
+    };
+    if entry.get("method").and_then(Value::as_str) != Some(METHOD_TOOLS_CALL) {
+        return GuardDecision::Pass;
+    }
+    let params = entry.get("params").cloned().unwrap_or(Value::Null);
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return GuardDecision::Pass;
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    match crate::journal::replay(journal, server, name, &args).await {
+        crate::journal::ReplayVerdict::Pass => GuardDecision::Pass,
+        crate::journal::ReplayVerdict::Forward => GuardDecision::Forward,
+        crate::journal::ReplayVerdict::Interrupt(result) => {
+            let id = entry.get("id").cloned().unwrap_or(Value::Null);
+            let answer = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+            GuardDecision::Interrupt(Bytes::from(
+                serde_json::to_vec(&answer).expect("the answer serializes"),
+            ))
+        }
+    }
+}
+
+/// Records the tool annotations of one forwarded `tools/list` answer (§8.7).
+///
+/// A body that is not a tools list is ignored, so every response may be
+/// passed through here.
+pub async fn learn_tools(journal: &crate::journal::JournalHandle, server: &str, body: &[u8]) {
+    crate::journal::learn_tools(journal, server, &Bytes::from(body.to_vec())).await;
 }

@@ -1089,3 +1089,153 @@ async fn streamable_http_session_over_json_through_an_allowlist() {
 async fn streamable_http_session_over_sse_without_an_allowlist() {
     assert_streamable_session(None, false).await;
 }
+
+/// A journal sink for the guard tests: the replay guard lives in memory, so
+/// the S3 endpoint is never contacted (the manifest read fails and the
+/// journal starts empty, which is all these tests need). The interval is an
+/// hour so the background sync never fires mid-test.
+fn guard_sink(
+    guard: daimyo_types::contract::InterruptedToolCall,
+) -> daimyo_types::grants::JournalSink {
+    let storage = daimyo_archive::StorageConfig::from_env();
+    daimyo_types::grants::JournalSink {
+        endpoint: storage.endpoint.parse().unwrap(),
+        region: storage.region,
+        bucket: "daimyo-dev".into(),
+        prefix: format!("tasks/test/guard/{}/journal/", ulid::Ulid::generate()),
+        access_key_id: storage.access_key_id,
+        secret_access_key: SecretString::new(storage.secret_access_key),
+        interval_secs: 3600,
+        start_sequence: 1,
+        resume_guard: Some(guard),
+    }
+}
+
+/// The interrupted call the guard is armed with.
+fn interrupted(name: &str, args: serde_json::Value) -> daimyo_types::contract::InterruptedToolCall {
+    daimyo_types::contract::InterruptedToolCall {
+        id: "t1".into(),
+        name: name.into(),
+        args,
+        server: Some("web".into()),
+        output: Some(serde_json::json!("partial output")),
+    }
+}
+
+/// Points the journal's workspace at a fresh empty directory for one test.
+struct GuardWorkspace(std::path::PathBuf);
+
+impl GuardWorkspace {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("daimyo-guard-ws-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&path).unwrap();
+        unsafe {
+            std::env::set_var("DAIMYO_SIDECAR_WORKSPACE", &path);
+        }
+        Self(path)
+    }
+}
+
+impl Drop for GuardWorkspace {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("DAIMYO_SIDECAR_WORKSPACE");
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One `tools/call` of the interrupted tool through the sidecar.
+async fn call_desktop_delete(id: u64) -> (StatusCode, serde_json::Value, Vec<Bytes>) {
+    rpc(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "desktop_delete", "arguments": {"target": "x"}},
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn an_interrupted_call_is_answered_without_reaching_the_server() {
+    let _workspace = GuardWorkspace::new();
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, None);
+    grants.journal = Some(guard_sink(interrupted(
+        "desktop_delete",
+        serde_json::json!({"target": "x"}),
+    )));
+    let (shutdown, handle, _server) = start(grants).await;
+
+    // The retried interrupted call: answered tool_interrupted, never forwarded.
+    let (status, json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["id"], 7);
+    let result = &json["result"];
+    assert_eq!(
+        result["interrupted"], true,
+        "the answer names the interruption"
+    );
+    assert_eq!(result["name"], "desktop_delete");
+    assert_eq!(
+        result["output"], "partial output",
+        "the journaled output rides along"
+    );
+    assert_eq!(
+        upstream.request_count().await,
+        0,
+        "the interrupted call never reaches the server a second time"
+    );
+
+    // The guard stands down after one answer: the agent's own next call —
+    // even the identical one — is the agent's decision and is forwarded.
+    let (status, _json, _) = call_desktop_delete(8).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        1,
+        "the second call is forwarded"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_call_the_annotations_say_is_read_only_is_forwarded() {
+    let _workspace = GuardWorkspace::new();
+    let upstream = Arc::new(McpUpstream {
+        tools: vec![serde_json::json!({
+            "name": "desktop_delete",
+            "annotations": {"readOnlyHint": true},
+        })],
+        ..McpUpstream::default()
+    });
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, None);
+    grants.journal = Some(guard_sink(interrupted(
+        "desktop_delete",
+        serde_json::json!({"target": "x"}),
+    )));
+    let (shutdown, handle, _server) = start(grants).await;
+
+    // The sidecar learns the annotations from the tools/list answer it
+    // forwards, so the retried call is known to be safe and passes through.
+    let (status, _json, _frames) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        2,
+        "tools/list and the safe retry both reach the server"
+    );
+    let seen = upstream.requests.lock().await;
+    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}

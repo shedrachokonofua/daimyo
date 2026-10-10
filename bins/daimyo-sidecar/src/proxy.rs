@@ -166,6 +166,7 @@ pub async fn dispatch(
     listener: &Listener,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
+    journal: Option<crate::journal::JournalHandle>,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let path = request
@@ -179,7 +180,15 @@ pub async fn dispatch(
             return crate::s3::forward(route, s3, clients, request).await;
         }
         if let Some(target) = route.rule.target(&path) {
-            return forward(route, &target, clients, policy.clone(), request).await;
+            return forward(
+                route,
+                &target,
+                clients,
+                policy.clone(),
+                journal.clone(),
+                request,
+            )
+            .await;
         }
     }
     problem(StatusCode::FORBIDDEN, "forbidden")
@@ -198,6 +207,7 @@ pub async fn forward(
     target: &str,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
+    journal: Option<crate::journal::JournalHandle>,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
@@ -222,6 +232,7 @@ pub async fn forward(
             request,
             tools,
             policy,
+            journal.clone(),
             started,
         )
         .await;

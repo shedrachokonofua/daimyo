@@ -61,6 +61,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     let local = LocalSet::new();
     // The journal's own sync loop (section 8.7): it archives the workspace on
     // its interval even while the agent posts no events.
+    let proxy_journal = journal.clone();
     if let Some(handle) = journal.clone() {
         let journal_shutdown = shutdown.clone();
         local.spawn_local(journal::run(handle, journal_shutdown));
@@ -148,6 +149,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         let client = client.clone();
         let grants = Arc::clone(&grants);
         let policy = Arc::clone(&policy);
+        let journal = proxy_journal.clone();
         let drain = drain_rx.clone();
         let shutdown = shutdown.clone();
         let listener = Arc::new(listener);
@@ -158,6 +160,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
                 let grants = Arc::clone(&grants);
                 let policy = Arc::clone(&policy);
                 let client = client.clone();
+                let journal = journal.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
@@ -167,6 +170,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
                                 grants.clone(),
                                 policy.clone(),
                                 client.clone(),
+                                journal.clone(),
                                 request,
                             )
                         }),
@@ -320,12 +324,13 @@ async fn proxy_request(
     grants: Arc<GrantsWatch>,
     policy: Arc<crate::policy::PolicyWatch>,
     client: Clients,
+    journal: Option<JournalHandle>,
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let span = proxy::trace(&mut request, grants.task().as_str(), proxy::task_root());
     let listener = refreshed(&listener, &grants);
     let state = policy.current(&grants);
-    Ok(proxy::dispatch(&listener, &client, state, request)
+    Ok(proxy::dispatch(&listener, &client, state, journal, request)
         .instrument(span)
         .await)
 }
