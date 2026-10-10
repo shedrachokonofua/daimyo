@@ -13,7 +13,9 @@ the cold resume, asks for everything recorded before it. Both answers have to
 come back right, and the checkpoint the agent emits has to keep counting
 across the resume. Prints one JSON object with the evidence.
 
-Requires the ``mcp`` package (``uv run --with mcp scripts/m6-gate.py``).
+Requires ``mcp==1.27.2`` (the version Open WebUI v0.11.4 vendors, whose
+``streamablehttp_client`` takes headers) on Python 3.12:
+``uv run --python 3.12 --with mcp==1.27.2 scripts/m6-gate.py``.
 
 Usage:
   scripts/m6-gate.py --token "$TOKEN" --agent m6-notes \
