@@ -17,4 +17,4 @@ pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
 pub use model::{LiteLlm, ModelKeyRequest, ModelKeys};
 pub use secrets::{OpenBaoKv, SecretStore, StaticSecrets};
-pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishTasks, SweepReport};
+pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishTasks, SweepReport, SweepTick};

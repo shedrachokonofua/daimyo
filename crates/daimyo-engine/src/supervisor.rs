@@ -1230,6 +1230,7 @@ impl Supervisor {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.context.org),
             restore: None,
+            files: None,
             workspace_readonly_in_sidecar: false,
         }
     }

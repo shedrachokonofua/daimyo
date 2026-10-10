@@ -838,6 +838,19 @@ async fn sweep_loop(
     shutdown: CancellationToken,
 ) -> Result<(), Error> {
     let finish = finish_tasks(deps.clone());
+    // Expired files are deleted on the same tick, under the same lock
+    // (§11c.2): at most one replica sweeps either.
+    let sweep_deps = deps.clone();
+    let on_sweep: daimyo_broker::SweepTick = Arc::new(move || {
+        let deps = sweep_deps.clone();
+        Box::pin(async move {
+            match daimyo_engine::files::sweep_expired(&deps, 500).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "sweep deleted expired files"),
+                Err(error) => tracing::warn!(error = ?error, "files sweep failed"),
+            }
+        })
+    });
     // The sweep future owns the lock discipline; reconciliation rides along
     // on the same interval without holding any lock.
     let reconcile_deps = deps;
@@ -867,6 +880,7 @@ async fn sweep_loop(
             store,
             daimyo_broker::DEFAULT_SWEEP_INTERVAL,
             finish,
+            on_sweep,
             shutdown,
         )
         .await

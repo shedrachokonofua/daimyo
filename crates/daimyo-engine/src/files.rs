@@ -342,6 +342,22 @@ pub async fn sweep_expired(deps: &EngineDeps, limit: i64) -> Result<u64, Problem
             .await
             .map_err(|err| *unavailable(err))?
         {
+            crate::audit::append_in(
+                tx.as_mut(),
+                &crate::audit::AuditRecord {
+                    org: org.clone(),
+                    principal: "daimyo:sweeper".to_owned(),
+                    act: None,
+                    action: "file::delete".to_owned(),
+                    resource: format!("files/{key}"),
+                    decision: crate::audit::Decision::Allow,
+                    policy_ids: Vec::new(),
+                    request_id: None,
+                    detail: json!({"op": "expiry"}),
+                },
+            )
+            .await
+            .map_err(|err| *unavailable(err))?;
             removed += 1;
         }
         tx.commit().await.map_err(|err| *unavailable(err))?;

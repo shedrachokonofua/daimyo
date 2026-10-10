@@ -13,8 +13,7 @@ use daimyo_types::crd::{S3Access, S3Prefix};
 use daimyo_types::grants::SecretString;
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use sha2::{Digest, Sha256};
 
 use crate::config::ProxyRoute;
@@ -68,40 +67,36 @@ pub async fn forward(
         }
     };
 
-    // The body is buffered so its hash can go into the signature. The §17
-    // object cap bounds it; a larger body is refused before it is forwarded.
+    // The §17 object cap is enforced before the body is read: a request
+    // whose Content-Length exceeds it is refused outright, and the body
+    // itself streams through to the bucket, re-signed with an
+    // `UNSIGNED-PAYLOAD` hash so it never waits on a digest.
     let (parts, body) = request.into_parts();
-    let bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
-            record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
-            return access_denied();
-        }
-    };
-    if bytes.len() as u64 > MAX_OBJECT_BYTES {
+    if parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_OBJECT_BYTES)
+    {
         record(&method, &path, StatusCode::FORBIDDEN, 0, started);
         return access_denied();
     }
 
-    let upstream =
-        match signed_request(route, s3, &method, &decided, &query, &parts.headers, &bytes) {
-            Ok(request) => request,
-            Err(()) => {
-                record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
-                return access_denied();
-            }
-        };
-    match clients.buffered.request(upstream).await {
+    let upstream = match signed_request(route, s3, &method, &decided, &query, &parts.headers, body)
+    {
+        Ok(request) => request,
+        Err(()) => {
+            record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
+            return access_denied();
+        }
+    };
+    match clients.streaming.request(upstream).await {
         Ok(response) => {
             let status = response.status();
-            record(&method, &path, status, bytes.len() as u64, started);
-            let (parts, body) = response.into_parts();
-            let collected = body
-                .collect()
-                .await
-                .map(|collected| collected.to_bytes())
-                .unwrap_or_default();
-            Response::from_parts(parts, ProxyBody::once(collected))
+            let bytes = response.body().size_hint().lower();
+            record(&method, &path, status, bytes, started);
+            response.map(ProxyBody::upstream)
         }
         Err(error) => {
             record(&method, &path, StatusCode::BAD_GATEWAY, 0, started);
@@ -245,8 +240,8 @@ fn signed_request(
     target: &Target,
     query: &str,
     headers: &HeaderMap,
-    body: &Bytes,
-) -> Result<Request<Full<Bytes>>, ()> {
+    body: Incoming,
+) -> Result<Request<Incoming>, ()> {
     let canonical_uri = if target.key.is_empty() {
         format!("/{}", s3.bucket)
     } else {
@@ -254,11 +249,13 @@ fn signed_request(
     };
     let amz_date = now_amz();
     let date = &amz_date[..8];
-    let payload = hex::encode(Sha256::digest(body));
+    // The body streams through untouched, so the signature carries the
+    // SigV4 `UNSIGNED-PAYLOAD` constant instead of a digest.
+    let payload = "UNSIGNED-PAYLOAD";
 
     let mut signed: Vec<(String, String)> = vec![
         ("host".to_owned(), host_header(&route.upstream)?),
-        ("x-amz-content-sha256".to_owned(), payload.clone()),
+        ("x-amz-content-sha256".to_owned(), payload.to_owned()),
         ("x-amz-date".to_owned(), amz_date.clone()),
     ];
     if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
@@ -296,16 +293,15 @@ fn signed_request(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
         s3.access_key_id
     );
-
     let mut request = Request::builder()
         .method(method.clone())
         .uri(upstream_uri(&route.upstream, &canonical_uri, query)?)
-        .body(Full::new(body.clone()))
+        .body(body)
         .map_err(|_| ())?;
     let out = request.headers_mut();
     out.insert(header::HOST, header_value(&host_header(&route.upstream)?)?);
     out.insert("x-amz-date", header_value(&amz_date)?);
-    out.insert("x-amz-content-sha256", header_value(&payload)?);
+    out.insert("x-amz-content-sha256", header_value(payload)?);
     out.insert(header::AUTHORIZATION, header_value(&authorization)?);
     if let Some((_, value)) = signed.iter().find(|(name, _)| name == "content-type") {
         out.insert(header::CONTENT_TYPE, header_value(value)?);

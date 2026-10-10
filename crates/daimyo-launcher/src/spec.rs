@@ -37,6 +37,11 @@ pub struct LaunchSpec {
     /// `daimyo-sidecar restore` into `/workspace` before the agent starts (§11a.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<Url>,
+    /// File inputs fetched into `/workspace/inputs` before the agent starts
+    /// (§11c.2): each entry is a presigned GET and the relative path it
+    /// lands at, as JSON `[{"url", "path"}]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
     /// Mount `/workspace` read-only into the sidecar so it can snapshot it.
     ///
     /// Session pods set this; one-shot tasks leave the sidecar off the workspace.
@@ -57,6 +62,7 @@ impl std::fmt::Debug for LaunchSpec {
             .field("sidecar_image", &self.sidecar_image)
             .field("namespace", &self.namespace)
             .field("restore", &self.restore.as_ref().map(|_| "<url>"))
+            .field("files", &self.files.as_ref().map(|_| "<files>"))
             .field(
                 "workspace_readonly_in_sidecar",
                 &self.workspace_readonly_in_sidecar,

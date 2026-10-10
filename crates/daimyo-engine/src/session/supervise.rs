@@ -1270,6 +1270,7 @@ impl Guard {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.org()?),
             restore,
+            files: None,
             workspace_readonly_in_sidecar: true,
         })
     }

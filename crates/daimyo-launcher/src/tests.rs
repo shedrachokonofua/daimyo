@@ -74,6 +74,7 @@ fn spec() -> LaunchSpec {
         sidecar_image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210".to_owned(),
         namespace: "seven30-tasks".to_owned(),
         restore: None,
+        files: None,
         workspace_readonly_in_sidecar: false,
     }
 }

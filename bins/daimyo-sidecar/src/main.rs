@@ -14,6 +14,7 @@ pub mod config;
 pub mod conformance;
 pub mod error;
 pub mod grants;
+pub mod inputs;
 pub mod mcp;
 pub mod proxy;
 pub mod s3;
@@ -129,6 +130,7 @@ async fn run() -> Result<(), Error> {
     match args.first().map(String::as_str) {
         Some("snapshot") => snapshot::snapshot_command(&args[1..]).await,
         Some("restore") => snapshot::restore_command(&args[1..]).await,
+        Some("inputs") => inputs::inputs_command(&args[1..]).await,
         Some("conformance") => serve(conformance::from_env().await?).await,
         _ => serve(SidecarConfig::load(grants_arg(&args).as_deref())?).await,
     }

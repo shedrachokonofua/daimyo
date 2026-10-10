@@ -312,6 +312,19 @@ fn finish_recording(finished: Arc<Mutex<Vec<String>>>) -> FinishTasks {
     })
 }
 
+/// A no-op per-tick callback.
+fn no_tick() -> daimyo_broker::SweepTick {
+    Arc::new(|| Box::pin(async {}))
+}
+
+/// A per-tick callback that counts its calls.
+fn tick_counting(ticks: Arc<Mutex<u64>>) -> daimyo_broker::SweepTick {
+    Arc::new(move || {
+        *ticks.lock() += 1;
+        Box::pin(async {})
+    })
+}
+
 #[tokio::test]
 async fn sweep_revokes_expired_and_terminal_task_grants_exactly_once() {
     let harness = harness().await;
@@ -446,7 +459,7 @@ async fn sweeper_holds_the_lock_and_stops_on_shutdown() {
     let stop = shutdown.clone();
     let sweeper = tokio::spawn(async move {
         running
-            .task_sweeper(store, Duration::from_millis(20), finish, stop)
+            .task_sweeper(store, Duration::from_millis(20), finish, no_tick(), stop)
             .await
     });
 
@@ -468,6 +481,44 @@ async fn sweeper_holds_the_lock_and_stops_on_shutdown() {
         .await
         .unwrap();
     assert!(after.is_some(), "shutdown releases the lock");
+}
+
+#[tokio::test]
+async fn the_tick_callback_runs_on_every_sweep_while_the_lock_is_held() {
+    let harness = harness().await;
+    let ticks = Arc::new(Mutex::new(0u64));
+    let shutdown = CancellationToken::new();
+
+    let broker = Arc::new(harness.broker);
+    let running = broker.clone();
+    let store = harness.store.share();
+    let stop = shutdown.clone();
+    let sweep_ticks = tick_counting(ticks.clone());
+    let sweeper = tokio::spawn(async move {
+        running
+            .task_sweeper(
+                store,
+                Duration::from_millis(20),
+                finish_recording(Arc::new(Mutex::new(Vec::new()))),
+                sweep_ticks,
+                stop,
+            )
+            .await
+    });
+
+    // The tick runs once per sweep while the lock is held; wait (bounded)
+    // for a second one to prove the callback repeats.
+    for _ in 0..40 {
+        if *ticks.lock() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    shutdown.cancel();
+    sweeper.await.unwrap().expect("sweeper exits cleanly");
+
+    let count = *ticks.lock();
+    assert!(count >= 2, "the tick ran on every sweep: {count}");
 }
 
 /// Plants a terminal task whose model grant was never revoked: the state a
@@ -524,7 +575,7 @@ fn spawn_sweeper(
     let store = store.share();
     let stop = shutdown.clone();
     let finish = finish_recording(Arc::new(Mutex::new(Vec::new())));
-    tokio::spawn(async move { running.task_sweeper(store, every, finish, stop).await })
+    tokio::spawn(async move { running.task_sweeper(store, every, finish, no_tick(), stop).await })
 }
 
 /// The E2E C9 regression: after a crash, the replica that starts the sweeper

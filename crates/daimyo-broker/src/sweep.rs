@@ -30,6 +30,13 @@ pub const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub type FinishTasks =
     Arc<dyn Fn(&TaskId) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Extra work one sweep tick runs while the lock is held (§11c.2).
+///
+/// The engine supplies this: the files expiry sweep rides along on the
+/// broker's lock, so exactly one replica sweeps it. Errors are the
+/// callback's to log.
+pub type SweepTick = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// What one sweep revoked and finished.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SweepReport {
@@ -119,6 +126,7 @@ impl Broker {
         store: daimyo_store::Store,
         every: Duration,
         finish: FinishTasks,
+        on_sweep: SweepTick,
         shutdown: CancellationToken,
     ) -> Result<()> {
         loop {
@@ -127,7 +135,7 @@ impl Broker {
                     tracing::info!(every_secs = every.as_secs(), "sweeper started");
                     let lost = tokio::select! {
                         () = guard.lost() => true,
-                        () = self.sweep_until(&store, every, &finish, &shutdown) => false,
+                        () = self.sweep_until(&store, every, &finish, &on_sweep, &shutdown) => false,
                     };
                     if !lost {
                         guard.release().await?;
@@ -153,6 +161,7 @@ impl Broker {
         store: &daimyo_store::Store,
         every: Duration,
         finish: &FinishTasks,
+        on_sweep: &SweepTick,
         shutdown: &CancellationToken,
     ) {
         loop {
@@ -165,6 +174,7 @@ impl Broker {
                 ),
                 Err(error) => tracing::error!(error = %error, "sweep failed"),
             }
+            on_sweep().await;
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
