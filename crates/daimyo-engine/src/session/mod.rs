@@ -408,8 +408,9 @@ impl Sessions {
             return Err(closed(id));
         }
         if Utc::now() >= row.expires_at {
-            close_in(&mut tx, id, &row).await?;
+            let ended = close_in(&mut tx, id, &row).await?;
             tx.commit().await.map_err(unavailable)?;
+            supervise::release_closed(&self.deps, id, &ended).await;
             return Err(closed(id));
         }
         let turn = queue_turn(
@@ -487,8 +488,9 @@ impl Sessions {
 
     /// Closes a session (§11a.2).
     ///
-    /// The row moves to `closed` at once. The supervisor holding the lease
-    /// snapshots the workspace, finishes the pod and revokes the grants.
+    /// The row moves to `closed` at once and its open turns end `canceled`
+    /// in the same transaction. The pod is deleted and the grants revoked
+    /// right after, here, so a session no supervisor holds is torn down too.
     pub async fn close(
         &self,
         principal: &Principal,
@@ -501,7 +503,7 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(closed(id));
         }
-        close_in(&mut tx, id, &row).await?;
+        let ended = close_in(&mut tx, id, &row).await?;
         let org = row.org().map_err(row_unreadable)?;
         refresh_hot(&self.deps, &mut tx, &org).await?;
         audit::append_in(
@@ -522,6 +524,7 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
+        supervise::release_closed(&self.deps, id, &ended).await;
         Ok(view)
     }
 
@@ -916,20 +919,31 @@ async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<
     Ok(())
 }
 
-/// Moves the session to `closed` and records the event.
+/// Moves the session to `closed`, ends its open turns and records the event.
+///
+/// Returns the turns it ended; once the transaction commits, the caller
+/// hands them to [`supervise::release_closed`], which also deletes the pod.
 async fn close_in(
     conn: &mut PgConnection,
     id: &SessionId,
     row: &sessions::SessionRow,
-) -> Result<(), Problem> {
-    sessions::transition(conn, id, row.state, SessionState::Closed)
+) -> Result<Vec<TaskId>, Problem> {
+    let moved = sessions::transition(conn, id, row.state, SessionState::Closed)
+        .await
+        .map_err(unavailable)?;
+    if !moved {
+        return Err(
+            Problem::new(ProblemKind::Conflict).with_detail(format!("session {id} changed state"))
+        );
+    }
+    let ended = supervise::end_open_turns(conn, id)
         .await
         .map_err(unavailable)?;
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
     emit_state(conn, &org, &project, &agent, id, SessionState::Closed, 1).await?;
-    Ok(())
+    Ok(ended)
 }
 
 /// Appends one `daimyo.session.v1` event to the outbox.

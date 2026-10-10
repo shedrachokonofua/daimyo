@@ -73,7 +73,7 @@ spec:
           name: workspace
   initContainers:
     - command:
-        - daimyo-sidecar
+        - /daimyo-sidecar
         - restore
         - "--url"
         - "https://s3.example/sessions/workspace-3.tar.zst?X-Amz-Signature=abc"

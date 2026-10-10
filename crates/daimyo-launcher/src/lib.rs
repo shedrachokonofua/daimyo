@@ -18,6 +18,7 @@ pub use backend::{Backend, Handle};
 pub use error::LaunchError;
 pub use fake::FakeBackend;
 pub use kata::{KataPodBackend, START_TIMEOUT};
+pub use manifest::SIDECAR_BIN;
 pub use spec::{KataConfig, LaunchSpec};
 #[cfg(test)]
 mod tests;

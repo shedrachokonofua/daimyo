@@ -23,6 +23,7 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionI
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::SessionState;
+use daimyo_types::task::{FailureReason, TaskState};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
@@ -437,6 +438,55 @@ async fn closing_a_session_ends_it() {
         .await
         .expect_err("closed");
     assert_eq!(error.kind, ProblemKind::Conflict);
+}
+
+#[tokio::test]
+async fn closing_an_unsupervised_hot_session_deletes_its_pod_and_ends_its_turns() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(
+            &principal,
+            &harness.create(Some(json!({"sleepMs": 30_000, "n": 1}))),
+        )
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+    // The engine starts the pod and the first turn, then goes away: the
+    // session stays hot with a pod, a running turn and a queued one.
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let handle = harness.row(&created.id).await.pod_handle.expect("a pod");
+
+    let closed = sessions
+        .close(&principal, &created.id)
+        .await
+        .expect("closed");
+    assert_eq!(closed.state, SessionState::Closed);
+    assert_eq!(
+        backend.locate(&Handle(handle)).await.unwrap(),
+        None,
+        "the closing call deleted the pod"
+    );
+    let row = harness.row(&created.id).await;
+    assert!(row.pod_handle.is_none(), "{row:?}");
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(turns.len(), 2);
+    for turn in &turns {
+        assert_eq!(turn.state, TaskState::Canceled, "{turn:?}");
+    }
 }
 
 #[tokio::test]
@@ -1031,4 +1081,313 @@ async fn the_event_stream_opens_on_a_queued_turn() {
 fn _backend_trait_is_used(backend: &dyn Backend, spec: &LaunchSpec) -> Option<Handle> {
     let _ = (backend, spec, LaunchError::Handle(String::new()));
     None
+}
+
+/// Engine deps over the harness's store and broker with another backend,
+/// under a fresh replica id. `archive` points the org at the dev bucket.
+async fn deps_with(harness: &Harness, backend: Arc<dyn Backend>, archive: bool) -> Arc<EngineDeps> {
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("replica-{}", ulid::Ulid::generate());
+    let archive = if archive {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let row = daimyo_store::orgs::get(&mut conn, ORG)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut spec = row.spec.clone();
+        spec["storage"] = json!({"bucket": "daimyo-dev"});
+        daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+        Some(Arc::new(daimyo_archive::TaskArchive::new(stores)))
+    } else {
+        None
+    };
+    Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend,
+        broker: harness.deps.broker.clone(),
+        archive,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+    })
+}
+
+async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
+    sessions
+        .send(
+            &harness.principal(),
+            id,
+            &SendMessage {
+                input: json!({"n": n}),
+                interrupt: false,
+                idempotency_key: format!("turn-{n}"),
+            },
+        )
+        .await
+        .expect("queued");
+}
+
+fn numbered(turn: &daimyo_store::tasks::TaskRow, n: i64) -> bool {
+    turn.input.get("n").and_then(Value::as_i64) == Some(n)
+}
+
+#[tokio::test]
+async fn going_cold_runs_the_sidecar_binary_by_its_absolute_path() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let row = harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let execs = backend.execs();
+    assert_eq!(execs.len(), 1, "{execs:?}");
+    let argv = &execs[0].1;
+    assert_eq!(argv[0], daimyo_launcher::SIDECAR_BIN, "{argv:?}");
+    assert_eq!(argv[1], "snapshot", "{argv:?}");
+    assert!(row.workspace_ref.is_some(), "the snapshot was recorded");
+}
+
+#[tokio::test]
+async fn a_session_that_went_cold_is_supervised_again_by_the_same_engine() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    harness.until(&created.id, SessionState::Cold).await;
+
+    // The same engine, still running, must pick the warmed session up.
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+}
+
+/// How [`FlakyBackend`] misbehaves, once.
+#[derive(Clone, Copy)]
+enum Flake {
+    /// The first start is refused, as a ResourceQuota refuses a pod.
+    QuotaRejected,
+    /// The first start hands back an address nothing listens on, so the
+    /// supervisor's first turn fails mid-flight.
+    Unreachable,
+    /// The first sidecar exec fails, as a snapshot can.
+    SnapshotFails,
+    /// This replica cannot reach its pods at all: every start hands back a
+    /// dead address and every locate fails.
+    Partitioned,
+}
+
+/// A [`FakeBackend`] that fails once, as [`Flake`] says, then behaves.
+struct FlakyBackend {
+    inner: FakeBackend,
+    flake: Flake,
+    flaked: std::sync::atomic::AtomicBool,
+    execs: std::sync::atomic::AtomicUsize,
+}
+
+impl FlakyBackend {
+    fn new(flake: Flake) -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::new(),
+            flake,
+            flaked: std::sync::atomic::AtomicBool::new(false),
+            execs: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// True exactly once, for the first call of the flaky kind.
+    fn flakes_now(&self, kind: Flake) -> bool {
+        std::mem::discriminant(&self.flake) == std::mem::discriminant(&kind)
+            && !self.flaked.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Backend for FlakyBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if self.flakes_now(Flake::QuotaRejected) {
+            return Err(LaunchError::Handle(
+                "pods \"task-x\" is forbidden: exceeded quota: qa-tasks, requested: requests.cpu=1"
+                    .to_owned(),
+            ));
+        }
+        let (handle, url) = self.inner.start(spec).await?;
+        let partitioned = matches!(self.flake, Flake::Partitioned);
+        if partitioned || self.flakes_now(Flake::Unreachable) {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = closed.local_addr().unwrap().port();
+            drop(closed);
+            return Ok((
+                handle,
+                Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(),
+            ));
+        }
+        Ok((handle, url))
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if matches!(self.flake, Flake::Partitioned) {
+            return Err(LaunchError::Handle("apiserver unreachable".to_owned()));
+        }
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.flakes_now(Flake::SnapshotFails) {
+            return Err(LaunchError::Handle(
+                "sidecar exited 1: upload refused".to_owned(),
+            ));
+        }
+        self.inner.exec_in_sidecar(handle, argv).await
+    }
+}
+
+#[tokio::test]
+async fn a_failed_snapshot_is_retried_and_the_session_still_goes_cold() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::new(Flake::SnapshotFails);
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let row = harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(
+        backend.execs.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the failed snapshot was retried once"
+    );
+    assert!(row.pod_handle.is_none(), "the pod is finished");
+    assert!(row.workspace_ref.is_some(), "the retry saved the workspace");
+}
+
+#[tokio::test]
+async fn a_supervisor_that_fails_mid_turn_lets_the_next_poll_run_the_queued_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::new(Flake::Unreachable);
+    let deps = deps_with(&harness, backend, false).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(
+        first.state,
+        TaskState::Lost,
+        "the orphaned turn ends: {first:?}"
+    );
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+}
+
+#[tokio::test]
+async fn a_second_engine_supervises_a_session_whose_supervisor_failed() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    // Replica A launches the pod but can never reach it; replica B can.
+    let first = deps_with(&harness, FlakyBackend::new(Flake::Partitioned), false).await;
+    let second = deps_with(&harness, Arc::new(FakeBackend::new()), false).await;
+    let sessions = Sessions::new(first.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+    let (engine_a, shutdown_a) = start(first);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Starting
+    })
+    .await;
+    let (engine_b, shutdown_b) = start(second);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown_a.cancel();
+    shutdown_b.cancel();
+    engine_a.await.expect("stops");
+    engine_b.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(first.state, TaskState::Lost, "{first:?}");
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+}
+
+#[tokio::test]
+async fn a_pod_the_quota_refuses_fails_the_turn_and_the_next_message_retries() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::new(Flake::QuotaRejected);
+    let deps = deps_with(&harness, backend, false).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Failed, "{first:?}");
+    assert_eq!(
+        first.failure_reason,
+        Some(FailureReason::Start),
+        "{first:?}"
+    );
+    let row = harness.until(&created.id, SessionState::Cold).await;
+    assert!(
+        row.pod_handle.is_none() && row.lease_owner.is_none(),
+        "{row:?}"
+    );
+
+    // The quota freed up: the next message warms the session and runs.
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
 }

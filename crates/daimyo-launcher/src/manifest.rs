@@ -26,6 +26,11 @@ pub const LABEL_TASK: &str = "daimyo.shdr.ch/task";
 
 /// Name of the native sidecar container.
 pub const SIDECAR_CONTAINER: &str = "daimyo-sidecar";
+/// Absolute path of the sidecar binary inside its image.
+///
+/// The image is distroless: no shell and no `PATH` lookup, so every exec,
+/// probe and init-container command names the binary by this path (§11a.2).
+pub const SIDECAR_BIN: &str = "/daimyo-sidecar";
 /// Name of the agent container.
 pub const AGENT_CONTAINER: &str = "agent";
 
@@ -227,10 +232,7 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
         // Exec, not httpGet: kubelet httpGet targets the pod IP, which the
         // loopback-only sidecar never answers. `daimyo-sidecar probe` GETs
         // http://127.0.0.1:15000/readyz from inside the pod.
-        readiness_probe: Some(exec_probe(vec![
-            "/daimyo-sidecar".to_owned(),
-            "probe".to_owned(),
-        ])),
+        readiness_probe: Some(exec_probe(vec![SIDECAR_BIN.to_owned(), "probe".to_owned()])),
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(mounts),
         resources: Some(small_resources()),
@@ -253,7 +255,7 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
         image: Some(image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         command: Some(vec![
-            "daimyo-sidecar".to_owned(),
+            SIDECAR_BIN.to_owned(),
             "restore".to_owned(),
             "--url".to_owned(),
             url,

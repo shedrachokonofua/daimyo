@@ -81,36 +81,29 @@ impl PodHandle {
 impl Backend for KataPodBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let objects = manifest::task_objects(spec, &self.cfg);
-        let namespace = &spec.namespace;
-        create(
-            &Api::<Secret>::namespaced(self.client.clone(), namespace),
-            &objects.secret,
-        )
-        .await?;
-        create(
-            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
-            &objects.config_map,
-        )
-        .await?;
-        let pod = create(
-            &Api::<Pod>::namespaced(self.client.clone(), namespace),
-            &objects.pod,
-        )
-        .await?;
-
         let handle = PodHandle {
-            namespace: namespace.clone(),
-            pod: pod.name_any(),
+            namespace: spec.namespace.clone(),
+            pod: objects.pod.name_any(),
             secret: objects.secret.name_any(),
             config_map: objects.config_map.name_any(),
             agent_port: self.cfg.agent_port,
             deadline: spec.deadline,
         };
-        let url = self.wait_ready(&handle).await?;
-        Ok((
-            Handle(serde_json::to_value(&handle).expect("handle serializes")),
-            url,
-        ))
+        match self.launch(&objects, &handle).await {
+            Ok(url) => Ok((
+                Handle(serde_json::to_value(&handle).expect("handle serializes")),
+                url,
+            )),
+            Err(error) => {
+                // A failed start leaves nothing behind. A session retries
+                // under the same names and `create` adopts what exists, so a
+                // leftover Secret would hand the next pod revoked grants.
+                if let Err(cleanup) = self.remove(&handle).await {
+                    tracing::warn!(pod = %handle.pod, error = %cleanup, "cleaning up a failed start failed");
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
@@ -131,24 +124,7 @@ impl Backend for KataPodBackend {
     }
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
-        let handle = PodHandle::from_handle(handle)?;
-        let namespace = &handle.namespace;
-        delete(
-            &Api::<Pod>::namespaced(self.client.clone(), namespace),
-            &handle.pod,
-        )
-        .await?;
-        delete(
-            &Api::<Secret>::namespaced(self.client.clone(), namespace),
-            &handle.secret,
-        )
-        .await?;
-        delete(
-            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
-            &handle.config_map,
-        )
-        .await?;
-        Ok(())
+        self.remove(&PodHandle::from_handle(handle)?).await
     }
 
     async fn exec_in_sidecar(
@@ -216,6 +192,52 @@ impl Backend for KataPodBackend {
 }
 
 impl KataPodBackend {
+    /// Creates the Secret, the ConfigMap and the pod, then waits for readiness.
+    async fn launch(
+        &self,
+        objects: &manifest::TaskObjects,
+        handle: &PodHandle,
+    ) -> Result<Url, LaunchError> {
+        let namespace = &handle.namespace;
+        create(
+            &Api::<Secret>::namespaced(self.client.clone(), namespace),
+            &objects.secret,
+        )
+        .await?;
+        create(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
+            &objects.config_map,
+        )
+        .await?;
+        create(
+            &Api::<Pod>::namespaced(self.client.clone(), namespace),
+            &objects.pod,
+        )
+        .await?;
+        self.wait_ready(handle).await
+    }
+
+    /// Deletes the pod, the Secret and the ConfigMap; missing ones are fine.
+    async fn remove(&self, handle: &PodHandle) -> Result<(), LaunchError> {
+        let namespace = &handle.namespace;
+        delete(
+            &Api::<Pod>::namespaced(self.client.clone(), namespace),
+            &handle.pod,
+        )
+        .await?;
+        delete(
+            &Api::<Secret>::namespaced(self.client.clone(), namespace),
+            &handle.secret,
+        )
+        .await?;
+        delete(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
+            &handle.config_map,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Polls the pod every second until it has an IP and both containers are
     /// up, then probes the agent's `/readyz` directly (P5).
     async fn wait_ready(&self, handle: &PodHandle) -> Result<Url, LaunchError> {

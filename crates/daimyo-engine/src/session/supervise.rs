@@ -8,6 +8,7 @@
 //! that fires it snapshots `/workspace`, finishes the pod, revokes the grants
 //! and leaves the session `cold`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,9 @@ use daimyo_store::tasks::TaskPatch;
 const CLAIM_BATCH: i64 = 8;
 /// How often a supervisor looks for an interrupt while a turn streams.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
+/// The longest a session waits before it is claimed again after its
+/// supervisor failed; the wait doubles from the poll interval per failure.
+const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
 
 /// The session half of an engine replica.
 pub struct SessionEngine {
@@ -57,23 +61,54 @@ impl SessionEngine {
     }
 
     /// Claims hot sessions and supervises them until `shutdown`.
+    ///
+    /// A supervisor that ends lets go of its session: a clean end (cold,
+    /// closed) forgets it, so a later warm-up is claimed afresh; a failure
+    /// pushes the lease out by a backoff, after which any replica, this one
+    /// included, claims and supervises it again.
     pub async fn run(self, shutdown: CancellationToken) {
         let mut supervisors = JoinSet::new();
-        let mut held: Vec<SessionId> = Vec::new();
+        // The session each live supervisor drives, by its tokio task id.
+        let mut held: HashMap<tokio::task::Id, SessionId> = HashMap::new();
+        // Consecutive failed supervisions per session, reset by a clean end.
+        let mut failures: HashMap<SessionId, u32> = HashMap::new();
+        let mut poll = tokio::time::interval(self.deps.cfg.poll_interval);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                claimed = self.claim_round() => {
-                    for session in claimed {
-                        if held.contains(&session) {
+                Some(done) = supervisors.join_next_with_id() => {
+                    let (id, outcome) = match done {
+                        Ok((id, outcome)) => (id, outcome),
+                        Err(err) => (err.id(), Err(format!("supervisor panicked: {err}"))),
+                    };
+                    let Some(session) = held.remove(&id) else {
+                        continue;
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            failures.remove(&session);
+                        }
+                        Err(err) => {
+                            let attempt = failures.entry(session.clone()).or_default();
+                            *attempt += 1;
+                            let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
+                            warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
+                            self.defer(&session, backoff).await;
+                        }
+                    }
+                }
+                _ = poll.tick() => {
+                    for session in self.claim().await {
+                        if held.values().any(|live| live == &session) {
                             continue;
                         }
-                        held.push(session.clone());
-                        let deps = self.deps.clone();
-                        let token = shutdown.clone();
-                        supervisors.spawn(async move {
-                            supervise(deps, session, token).await;
-                        });
+                        let task = supervisors.spawn(supervise(
+                            self.deps.clone(),
+                            session.clone(),
+                            shutdown.clone(),
+                        ));
+                        held.insert(task.id(), session);
                     }
                 }
             }
@@ -81,9 +116,8 @@ impl SessionEngine {
         supervisors.abort_all();
     }
 
-    /// One round: wait out the poll interval, then claim unsupervised hot sessions.
-    async fn claim_round(&self) -> Vec<SessionId> {
-        tokio::time::sleep(self.deps.cfg.poll_interval).await;
+    /// Claims unsupervised hot sessions.
+    async fn claim(&self) -> Vec<SessionId> {
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return Vec::new();
         };
@@ -100,20 +134,35 @@ impl SessionEngine {
             .filter_map(|row| row.session_id().ok())
             .collect()
     }
+
+    /// Lets this replica's lease on `session` run out `backoff` from now, so
+    /// the session is claimable again then and not before. A lease another
+    /// replica took meanwhile is left alone.
+    async fn defer(&self, session: &SessionId, backoff: Duration) {
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            return;
+        };
+        let until = Utc::now() + chrono_duration(backoff);
+        let _ = sessions::renew_lease(&mut tx, session, &self.deps.cfg.replica_id, until).await;
+        let _ = tx.commit().await;
+    }
+}
+
+/// The wait before the `attempt`th retry: `base` doubled per earlier
+/// failure, at most [`RETRY_BACKOFF_CAP`].
+fn retry_backoff(base: Duration, attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(16);
+    base.saturating_mul(1 << doublings).min(RETRY_BACKOFF_CAP)
 }
 
 /// Supervises one session until it goes cold or closed, or the lease is lost.
-async fn supervise(deps: Arc<EngineDeps>, session: SessionId, shutdown: CancellationToken) {
-    let mut guard = match Guard::load(&deps, &session).await {
-        Ok(guard) => guard,
-        Err(err) => {
-            warn!(%session, error = %err, "session supervision did not start");
-            return;
-        }
-    };
-    if let Err(err) = guard.run(&shutdown).await {
-        warn!(%session, error = %err, "session supervision stopped");
-    }
+async fn supervise(
+    deps: Arc<EngineDeps>,
+    session: SessionId,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
+    let mut guard = Guard::load(&deps, &session).await?;
+    guard.run(&shutdown).await
 }
 
 /// The leased view of one session.
@@ -155,7 +204,9 @@ impl Guard {
         if self.row.expires_at <= Utc::now() {
             return self.close_expired().await;
         }
-        let url = self.ensure_pod().await?;
+        let Some(url) = self.ensure_pod().await? else {
+            return Ok(());
+        };
         loop {
             if shutdown.is_cancelled() {
                 self.release_lease().await;
@@ -197,10 +248,18 @@ impl Guard {
     }
 
     /// Starts the pod when the session has none, restoring a saved workspace.
-    async fn ensure_pod(&mut self) -> Result<url::Url, String> {
+    ///
+    /// `None` when the pod could not start: the session is cold then (see
+    /// [`Self::fail_start`]) and this supervisor is done.
+    async fn ensure_pod(&mut self) -> Result<Option<url::Url>, String> {
         if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
             match self.deps.backend.locate(&handle).await {
-                Ok(Some(url)) => return Ok(url),
+                Ok(Some(url)) => {
+                    // A supervisor that failed mid-turn left that turn
+                    // in flight; nothing will finish it, so it is lost.
+                    self.end_inflight(Some(&url)).await?;
+                    return Ok(Some(url));
+                }
                 Ok(None) => self.lose_inflight().await?,
                 Err(err) => return Err(err.to_string()),
             }
@@ -209,12 +268,13 @@ impl Guard {
         let restore = self.restore_url().await?;
         let resumed = restore.is_some();
         let spec = self.launch_spec(grants, restore)?;
-        let (handle, url) = self
-            .deps
-            .backend
-            .start(&spec)
-            .await
-            .map_err(|err| err.to_string())?;
+        let (handle, url) = match self.deps.backend.start(&spec).await {
+            Ok(started) => started,
+            Err(err) => {
+                self.fail_start(&err.to_string()).await?;
+                return Ok(None);
+            }
+        };
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -228,7 +288,7 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = Some(handle.0);
         self.resumed = resumed;
-        Ok(url)
+        Ok(Some(url))
     }
 
     /// Runs one pending turn against the session pod and settles it.
@@ -765,6 +825,7 @@ impl Guard {
             .await
             .map_err(|err| err.to_string())?;
         let argv = vec![
+            daimyo_launcher::SIDECAR_BIN.to_owned(),
             "snapshot".to_owned(),
             "--url".to_owned(),
             url.to_string(),
@@ -794,29 +855,16 @@ impl Guard {
 
     /// Finishes the pod and revokes the grants minted for this hot period.
     async fn tear_down(&mut self) {
-        let session = match self.session() {
-            Ok(session) => session,
-            Err(_) => return,
+        let Ok(session) = self.session() else {
+            return;
         };
-        if let Some(handle) = self.row.pod_handle.clone().map(Handle)
-            && let Err(err) = self.deps.backend.finish(&handle).await
-        {
-            warn!(session = %session, error = %err, "finishing the session pod failed");
-        }
-        let task = TaskId::new(session.to_string()).ok();
-        if let Some(task) = task
-            && let Ok(mut tx) = self.deps.store.engine_tx().await
-        {
-            let _ = self.deps.broker.revoke(&mut tx, &task).await;
-            let _ = sessions::set_pod_handle(&mut tx, &session, None).await;
-            let _ = sessions::set_grants_expires_at(&mut tx, &session, None).await;
-            let _ = tx.commit().await;
-        }
+        tear_down_pod(&self.deps, &session, self.row.pod_handle.clone()).await;
         self.row.pod_handle = None;
     }
 
     /// Ends the turns a vanished pod left running and clears the handle (X3).
     async fn lose_inflight(&mut self) -> Result<(), String> {
+        self.end_inflight(None).await?;
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -824,24 +872,44 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        let rows = sqlx::query!(
-            "SELECT id FROM tasks WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running')",
-            session.as_str()
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        for row in rows {
-            let Ok(task) = row.id.parse::<TaskId>() else {
+        sessions::set_pod_handle(&mut tx, &session, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        self.row.pod_handle = None;
+        Ok(())
+    }
+
+    /// Ends the session's in-flight turns `lost` (X3): the supervisor that
+    /// drove them is gone and nothing else finishes them. With the pod still
+    /// `live`, each agent task is also asked to stop, so the next turn does
+    /// not run beside it.
+    async fn end_inflight(&self, live: Option<&url::Url>) -> Result<(), String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let turns = sessions::turns(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut lost = Vec::new();
+        for turn in turns {
+            if !matches!(
+                turn.state,
+                TaskState::Admitted
+                    | TaskState::Starting
+                    | TaskState::Running
+                    | TaskState::Canceling
+            ) {
+                continue;
+            }
+            let (Ok(task), Ok(events)) = (turn.task_id(), turn_events(&turn)) else {
                 continue;
             };
-            let Ok(Some(turn)) = tasks::get(&mut tx, &task).await else {
-                continue;
-            };
-            let Ok(events) = turn_events(&turn) else {
-                continue;
-            };
-            let _ = tasks::transition(
+            let ended = tasks::transition(
                 &mut tx,
                 &task,
                 turn.state,
@@ -855,12 +923,89 @@ impl Guard {
                 &events.state_subject(),
             )
             .await;
+            if ended.is_ok() {
+                lost.push((task, turn.a2a_task_id));
+            }
         }
-        sessions::set_pod_handle(&mut tx, &session, None)
+        tx.commit().await.map_err(|e| e.to_string())?;
+        for (task, a2a_task) in &lost {
+            if let (Some(url), Some(a2a_task)) = (live, a2a_task) {
+                let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
+                let _ = client.cancel(a2a_task).await;
+            }
+            crate::completion::settle_terminal(&self.deps, task).await;
+        }
+        Ok(())
+    }
+
+    /// The pod did not start: a quota rejection, an image that never pulls,
+    /// a readiness timeout (§11a.2).
+    ///
+    /// Nothing would ever run the queued turns, so each ends `failed`
+    /// (`start`); the grants are revoked and the session goes `cold`, so the
+    /// next message warms it and launches again.
+    async fn fail_start(&mut self, error: &str) -> Result<(), String> {
+        let session = self.session()?;
+        warn!(%session, %error, "session pod did not start");
+        self.tear_down().await;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        // Cold before the turns are read: a turn queued under the session's
+        // row lock ahead of this transition is read and failed below.
+        if sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            self.emit(&mut tx, SessionState::Cold).await?;
+        }
+        let turns = sessions::turns(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut failed = Vec::new();
+        for turn in turns {
+            if turn.state != TaskState::Pending {
+                continue;
+            }
+            let task = turn.task_id().map_err(|e| e.to_string())?;
+            let events = turn_events(&turn)?;
+            let mut state = turn.state;
+            for input in [
+                TaskInput::Admit,
+                TaskInput::Launched,
+                TaskInput::StartFailed,
+            ] {
+                let (to, reason) = next_state(state, input).map_err(|err| err.to_string())?;
+                tasks::transition(
+                    &mut tx,
+                    &task,
+                    state,
+                    to,
+                    reason,
+                    TaskPatch {
+                        ended: to.is_terminal(),
+                        ..TaskPatch::default()
+                    },
+                    events.state(to, reason),
+                    &events.state_subject(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                state = to;
+            }
+            failed.push(task);
+        }
+        sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        self.row.pod_handle = None;
+        self.row.state = SessionState::Cold;
+        for task in &failed {
+            crate::completion::settle_terminal(&self.deps, task).await;
+        }
         Ok(())
     }
 
@@ -879,7 +1024,11 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         self.emit(&mut tx, SessionState::Closed).await?;
+        let ended = end_open_turns(&mut tx, &session).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        for task in &ended {
+            crate::completion::settle_terminal(&self.deps, task).await;
+        }
         Ok(())
     }
 
@@ -907,7 +1056,10 @@ impl Guard {
         Ok(file)
     }
 
-    /// Re-mints the grants inside the renewal lead and rewrites the Secret (X5).
+    /// Re-mints the grants inside the renewal lead (X5).
+    ///
+    /// The sidecar re-reads the grants file when its mtime changes; rewriting
+    /// the Secret is the launcher's.
     async fn renew_grants(&mut self) {
         let Some(expires) = self.row.grants_expires_at else {
             return;
@@ -915,20 +1067,7 @@ impl Guard {
         if expires - Utc::now() > chrono_duration(GRANT_RENEW_LEAD) {
             return;
         }
-        let Ok(_file) = self.mint_grants().await else {
-            return;
-        };
-        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
-            return;
-        };
-        // The sidecar re-reads the grants file when its mtime changes (X5).
-        // Rewriting the Secret is the launcher's; waking the check is enough
-        // for the renewal to take effect on the next request.
-        let _ = self
-            .deps
-            .backend
-            .exec_in_sidecar(&handle, &["true".to_owned()])
-            .await;
+        let _ = self.mint_grants().await;
     }
 
     /// The launch spec: the session id is the pod's task id (X2).
@@ -1148,6 +1287,89 @@ fn agent_env(
     vars
 }
 
+/// Finishes a session's pod and revokes the grants minted for its hot
+/// period. Failures are logged; the pod's own deadline is the backstop.
+async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Option<Value>) {
+    if let Some(handle) = pod_handle.map(Handle)
+        && let Err(err) = deps.backend.finish(&handle).await
+    {
+        warn!(%session, error = %err, "finishing the session pod failed");
+    }
+    if let Ok(task) = TaskId::new(session.to_string())
+        && let Ok(mut tx) = deps.store.engine_tx().await
+    {
+        let _ = deps.broker.revoke(&mut tx, &task).await;
+        let _ = sessions::set_pod_handle(&mut tx, session, None).await;
+        let _ = sessions::set_grants_expires_at(&mut tx, session, None).await;
+        let _ = tx.commit().await;
+    }
+}
+
+/// Ends every open turn of a closing session, in the caller's transaction
+/// (§11a.2): queued turns are canceled before they launch, in-flight ones
+/// pass through `canceling` to `canceled`. Returns the ended turns, to be
+/// settled once the transaction commits.
+pub(super) async fn end_open_turns(
+    conn: &mut sqlx::PgConnection,
+    session: &SessionId,
+) -> Result<Vec<TaskId>, String> {
+    let turns = sessions::turns(conn, session)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut ended = Vec::new();
+    for turn in turns {
+        if turn.state.is_terminal() {
+            continue;
+        }
+        let task = turn.task_id().map_err(|e| e.to_string())?;
+        let events = turn_events(&turn)?;
+        let mut state = turn.state;
+        while !state.is_terminal() {
+            let input = match state {
+                TaskState::Canceling => TaskInput::CancelDone { deadline: false },
+                _ => TaskInput::Cancel { deadline: false },
+            };
+            let (to, reason) = next_state(state, input).map_err(|err| err.to_string())?;
+            tasks::transition(
+                conn,
+                &task,
+                state,
+                to,
+                reason,
+                TaskPatch {
+                    ended: to.is_terminal(),
+                    ..TaskPatch::default()
+                },
+                events.state(to, reason),
+                &events.state_subject(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            state = to;
+        }
+        ended.push(task);
+    }
+    Ok(ended)
+}
+
+/// Finishes what a committed close left: the pod is deleted and the grants
+/// revoked here, whether or not a supervisor holds the session, and the
+/// turns [`end_open_turns`] ended are settled.
+pub(super) async fn release_closed(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
+    let pod_handle = match deps.store.engine_tx().await {
+        Ok(mut tx) => sessions::get(&mut tx, session)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.pod_handle),
+        Err(_) => None,
+    };
+    tear_down_pod(deps, session, pod_handle).await;
+    for task in ended {
+        crate::completion::settle_terminal(deps, task).await;
+    }
+}
+
 /// The events a turn emits, named like a one-shot task's.
 fn turn_events(row: &tasks::TaskRow) -> Result<TaskEvents, String> {
     Ok(TaskEvents::new(
@@ -1178,4 +1400,20 @@ async fn load_compiled(
 
 fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RETRY_BACKOFF_CAP, retry_backoff};
+    use std::time::Duration;
+
+    #[test]
+    fn the_retry_backoff_doubles_up_to_its_cap() {
+        let base = Duration::from_secs(1);
+        assert_eq!(retry_backoff(base, 1), base);
+        assert_eq!(retry_backoff(base, 2), Duration::from_secs(2));
+        assert_eq!(retry_backoff(base, 4), Duration::from_secs(8));
+        assert_eq!(retry_backoff(base, 30), RETRY_BACKOFF_CAP);
+        assert_eq!(retry_backoff(base, u32::MAX), RETRY_BACKOFF_CAP);
+    }
 }

@@ -29,6 +29,11 @@ impl FakeBackend {
             execs: Mutex::new(Vec::new()),
         }
     }
+
+    /// The `(task, argv)` pairs [`Backend::exec_in_sidecar`] ran, oldest first.
+    pub fn execs(&self) -> Vec<(String, Vec<String>)> {
+        self.execs.lock().expect("fake backend lock").clone()
+    }
 }
 
 impl Default for FakeBackend {
@@ -83,6 +88,14 @@ impl Backend for FakeBackend {
             .lock()
             .expect("fake backend lock")
             .push((task, argv.to_vec()));
+        // The sidecar image is distroless: an exec resolves no `PATH`, so
+        // only the binary's absolute path runs, as on a real pod.
+        if argv.first().map(String::as_str) != Some(crate::manifest::SIDECAR_BIN) {
+            return Err(LaunchError::Handle(format!(
+                "sidecar exited 1: exec {:?}: file not found",
+                argv.first().map(String::as_str).unwrap_or_default()
+            )));
+        }
         // A snapshot prints `{bytes, sha256}` (§11a.2). Tests assert the
         // recorded argv; the body only has to parse.
         let stdout = br#"{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#

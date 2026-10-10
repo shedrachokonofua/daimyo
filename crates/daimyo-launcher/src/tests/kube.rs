@@ -278,6 +278,37 @@ async fn creates_are_idempotent_when_the_objects_already_exist() {
 }
 
 #[tokio::test]
+async fn a_rejected_pod_create_removes_what_the_start_made() {
+    // A ResourceQuota refuses the pod after the Secret and ConfigMap exist.
+    let forbidden = serde_json::to_string(&json!({
+        "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "code": 403,
+        "message": "pods \"task-x\" is forbidden: exceeded quota: qa-tasks, requested: requests.cpu=1",
+    }))
+    .unwrap();
+    let (client, mut seen) = recording(vec![
+        Step::EchoCreated,
+        Step::EchoCreated,
+        Step::Body(StatusCode::FORBIDDEN, forbidden),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+
+    let error = backend.start(&spec()).await.unwrap_err();
+    assert!(error.to_string().contains("exceeded quota"), "{error}");
+    let seen = paths(&mut seen, 6).await;
+    let deletes: Vec<_> = seen
+        .iter()
+        .filter(|path| path.starts_with("DELETE"))
+        .collect();
+    assert_eq!(deletes.len(), 3, "{seen:?}");
+    assert!(deletes[0].contains("/pods/"), "{seen:?}");
+    assert!(deletes[1].contains("/secrets/"), "{seen:?}");
+    assert!(deletes[2].contains("/configmaps/"), "{seen:?}");
+}
+
+#[tokio::test]
 async fn a_missing_pod_locates_as_gone() {
     let backend = KataPodBackend::new(scripted(vec![not_found()]), config());
     let handle = handle();
