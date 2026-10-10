@@ -674,35 +674,19 @@ fn sse_response(stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError
 }
 
 /// One SSE frame for an exec event.
+///
+/// The SSE event name and the payload's `type` both name the kind: the SDKs
+/// read only `data:` lines, so the payload is the event's own serialization
+/// (`{"type": "stdout", "data": …}`, `{"type": "exit", "exitCode": …}`).
 fn sse_frame(event: &ExecEvent) -> String {
-    let (kind, payload) = match event {
-        ExecEvent::Stdout { data, encoding } => {
-            ("stdout", json!({ "data": data, "encoding": encoding }))
-        }
-        ExecEvent::Stderr { data, encoding } => {
-            ("stderr", json!({ "data": data, "encoding": encoding }))
-        }
-        ExecEvent::Exit {
-            exit_code,
-            timed_out,
-        } => (
-            "exit",
-            json!({ "exitCode": exit_code, "timedOut": timed_out }),
-        ),
+    let kind = match event {
+        ExecEvent::Stdout { .. } => "stdout",
+        ExecEvent::Stderr { .. } => "stderr",
+        ExecEvent::Exit { .. } => "exit",
     };
-    // `encoding: null` is noise for text chunks; drop it so text frames carry
-    // only `data`.
-    let mut payload = payload;
-    if kind != "exit"
-        && payload
-            .get("encoding")
-            .is_some_and(serde_json::Value::is_null)
-    {
-        payload.as_object_mut().expect("object").remove("encoding");
-    }
     format!(
         "event: {kind}\ndata: {}\n\n",
-        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+        serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned())
     )
 }
 
@@ -733,25 +717,34 @@ mod tests {
         assert_eq!(parse_ttl(Some("10")), None);
     }
 
+    /// The SDKs parse `data:` lines only and dispatch on the payload's `type`
+    /// (the Python client yields the payloads, the TypeScript client reads
+    /// `type`), so every frame's payload must name its kind.
     #[test]
-    fn sse_frames_carry_stdout_stderr_and_exit() {
+    fn sse_frames_carry_their_type_in_the_payload() {
         let stdout = sse_frame(&ExecEvent::Stdout {
             data: "out\n".to_owned(),
             encoding: None,
         });
-        assert_eq!(stdout, "event: stdout\ndata: {\"data\":\"out\\n\"}\n\n");
+        assert_eq!(
+            stdout,
+            "event: stdout\ndata: {\"type\":\"stdout\",\"data\":\"out\\n\"}\n\n"
+        );
         let stderr = sse_frame(&ExecEvent::Stderr {
             data: "err\n".to_owned(),
             encoding: None,
         });
-        assert_eq!(stderr, "event: stderr\ndata: {\"data\":\"err\\n\"}\n\n");
+        assert_eq!(
+            stderr,
+            "event: stderr\ndata: {\"type\":\"stderr\",\"data\":\"err\\n\"}\n\n"
+        );
         let exit = sse_frame(&ExecEvent::Exit {
             exit_code: Some(3),
             timed_out: false,
         });
         assert_eq!(
             exit,
-            "event: exit\ndata: {\"exitCode\":3,\"timedOut\":false}\n\n"
+            "event: exit\ndata: {\"type\":\"exit\",\"exitCode\":3,\"timedOut\":false}\n\n"
         );
         let binary = sse_frame(&ExecEvent::Stdout {
             data: "aGk=".to_owned(),
@@ -759,7 +752,7 @@ mod tests {
         });
         assert_eq!(
             binary,
-            "event: stdout\ndata: {\"data\":\"aGk=\",\"encoding\":\"base64\"}\n\n"
+            "event: stdout\ndata: {\"type\":\"stdout\",\"data\":\"aGk=\",\"encoding\":\"base64\"}\n\n"
         );
     }
 

@@ -466,7 +466,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 |---|---|---|
 | `POST` | `/v1/orgs/{org}/sandboxes` | Body `{class, ttl, labels}`; returns `{id, state}`; idempotent on `Idempotency-Key` |
 | `GET` | `/v1/sandboxes/{id}` | State, class, owner, expiry |
-| `POST` | `/v1/sandboxes/{id}/exec` | Body `{command: [..], cwd, env, timeoutSeconds, stdin: bool}`; response is an SSE stream of `stdout`, `stderr`, `exit` events (`exit` carries `exitCode` and `timedOut`) |
+| `POST` | `/v1/sandboxes/{id}/exec` | Body `{command: [..], cwd, env, timeoutSeconds, stdin: bool}`; response is an SSE stream of `stdout`, `stderr`, `exit` events whose data also names the kind (`{"type": "stdout", "data": …}`; `exit` carries `exitCode` and `timedOut`) |
 | `GET`/`PUT` | `/v1/sandboxes/{id}/files/{path}` | Read or write one file, paths relative to `/workspace`, `..` rejected |
 | `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory |
 | `DELETE` | `/v1/sandboxes/{id}` | Delete |
