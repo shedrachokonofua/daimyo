@@ -192,7 +192,11 @@ def wait_until_cold(args: argparse.Namespace, session_id: str) -> dict:
 
 
 def session_pod(args: argparse.Namespace, session_id: str) -> str | None:
-    """The session's pod name when ``--tasks-namespace`` is set, else None."""
+    """Whether the session's pod still exists, when ``--tasks-namespace`` is set.
+
+    A session pod is named ``task-<session id>`` (lowercased), the same name a
+    task pod gets, and carries no session label.
+    """
     if not args.tasks_namespace:
         return None
     import subprocess
@@ -205,11 +209,11 @@ def session_pod(args: argparse.Namespace, session_id: str) -> str | None:
             "-n",
             args.tasks_namespace,
             "get",
-            "pods",
-            "-l",
-            f"daimyo.shdr.ch/session={session_id}",
+            "pod",
+            f"task-{session_id.lower()}",
             "-o",
             "name",
+            "--ignore-not-found",
         ],
         capture_output=True,
         text=True,
@@ -232,6 +236,8 @@ def verdict(evidence: dict) -> list[str]:
         failures.append(f"resumed answer: {resumed.get('answer')!r}")
     if evidence["cold"]["state"] != "cold":
         failures.append("session did not go cold")
+    if evidence["cold"].get("pod"):
+        failures.append(f"session pod still exists: {evidence['cold']['pod']}")
     if evidence.get("resumedState") != "hot":
         failures.append(f"resume state: {evidence.get('resumedState')}")
     counts = [
