@@ -10,14 +10,27 @@ Built on `m8-script-workflows` against spec §11.5. Schedules are a separate sli
 - Admission: `run_script` stores an ad-hoc script as a workflow and starts it; `save_script` copies a run's script onto a named workflow.
 - REST: `POST /v1/orgs/{org}/projects/{project}/workflow-scripts:run` and `:save`, plus the runner's `script-calls` report and poll routes. MCP: `workflow_run_script`, `workflow_save`. CLI: `daimyoctl workflows watch`, `run`, `save`.
 - `harness/workflow-runner`: the Bun image (Python interpreter included) running `sdk/typescript/daimyo-agent-sdk/src/workflow-runner.ts`, which installs the SDK globals (`agent`, `parallel`, `approval`, `sleep`, `phase`, `log`, `fail`) and seeds `Date.now` and `Math.random`. Built by `build:workflow-runner`, added to `tag-unchanged`.
+- The runner's call poll carries the step path as one percent-encoded segment (`./0` travels as `.%2F0`, which axum decodes back): sent raw, the URL parser folds `/./` away and a phase path is two segments, so any call not done on its first report — every approval, every timer, any agent task still running — polled a path the route could not match and failed the run with a 404.
+- Step events keep a valid NATS subject: a root-phase script path (`./0`) would leave an empty token that no stream matches, so `step_subject` carries the root phase as `_` while the event payload keeps the real step path. Graph step paths are unchanged.
 
 ## Tests
 
-`crates/daimyo-workflow/tests/script.rs`: replay after a crash starts no second task; an approval inside a script resolves to its decision; a timer waits until it is due; a reused key is an error; a lost runner is restarted as the next attempt and its replay starts no duplicate call.
+`crates/daimyo-workflow/tests/script.rs`: replay after a crash starts no second task; an approval inside a script resolves to its decision; a timer waits until it is due; a reused key is an error; a lost runner is restarted as the next attempt and its replay starts no duplicate call. `events.rs` unit tests: a root-phase path makes a valid subject token, graph paths keep their dots. `sdk/typescript/daimyo-agent-sdk/tests/workflow-runner.test.ts` (bun): the poll of a root-phase and of a phase step path each arrive as one encoded segment.
+
+## Verification (aether, disposable install)
+
+`scripts/e2e-aether.sh --keep --id c0ffee01 --tag 743240ef…` (server `5c7a7554…`, the lost-runner restart), runner image `4c49f620…` from `9aaf4645…` (the poll-encoding fix), org `e2ec0ffe`, through the public API and `daimyoctl`. The script workflow `m8sw-echo-twice` calls `echo.say` twice with an approval in between; the runner pod was deleted while the approval was open. Run `01M4KSBTKFMWF91YJXEJABYF6R` ended `succeeded` with `{first, second, decision}`:
+
+- The runner task of attempt 1 ended `lost`; the engine started attempt 2 (`script/1 failed — "the runner VM died; the engine restarts the script"`, `script/2 succeeded`), which `daimyoctl workflows watch` streamed live.
+- Call `./0` replayed from its stored step: its echo task (`01M4KSC54Y…`, created 20:51:49, before the kill) is the only task at key `<run>/./0/1`, and the run's `first` is that step's stored output. The restarted runner re-attached to the open approval; after `approvals resolve --decision approve` (as `user:e2e`, recorded `resolvedBy`) call `./2` ran fresh (20:52:17).
+- Exactly four idempotency keys (`script/1`, `script/2`, `./0/1`, `./2/1`), one task each; exactly two `echo.say` tasks — no duplicate calls.
+
+The first attempt at this verification found both bugs fixed above: the run failed with `script call 0 does not exist` (the unencoded poll path), and the call-step events never published (`no stream found for given subject …step../0`).
 
 ## Not done here
 
-Schedules (§12.6) belong to the schedules slice. The aether verification (echo twice with an approval between, killed mid-run, resumed without duplicate calls) follows the push.
+Schedules (§12.6) belong to the schedules slice.
+
 ## Task A — Schedules (built, audited)
 
 Cron schedules on `Agent` and `Workflow` (§12.6), fired by one loop per install. Built through `b370c76`; the audit closed the gaps the first pass left.

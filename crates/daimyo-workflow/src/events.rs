@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 
 use crate::error::into_problem;
+use crate::script::ROOT_PHASE;
 use daimyo_types::problem::Problem;
 
 /// Inserts one workflow or approval event into the outbox: published on the
@@ -52,6 +53,11 @@ pub fn run_subject(org: &str, project: &str, workflow: &str, run: &str) -> Strin
 }
 
 /// Subject of a workflow step state event (§12.2).
+///
+/// A script call outside any phase has the step path `./<index>` (§11.5);
+/// the root phase's `.` would leave an empty token in the NATS subject, which
+/// no stream can match, so it travels as `_`. The event payload keeps the
+/// real step path.
 pub fn step_subject(
     org: &str,
     project: &str,
@@ -59,7 +65,15 @@ pub fn step_subject(
     run: &str,
     step_path: &str,
 ) -> String {
-    format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.step.{step_path}")
+    let path = if step_path == ROOT_PHASE {
+        "_".to_owned()
+    } else {
+        match step_path.strip_prefix(&format!("{ROOT_PHASE}/")) {
+            Some(rest) => format!("_/{rest}"),
+            None => step_path.to_owned(),
+        }
+    };
+    format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.step.{path}")
 }
 
 /// Subject of an approval event (§12.2).
@@ -197,4 +211,40 @@ pub(crate) async fn emit_approval(
         approval_data(id, workflow_run_id, step_path, state, decision),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_subject;
+
+    /// Every subject token must be non-empty and free of the NATS wildcards,
+    /// or no stream matches and the event never publishes (§12.2).
+    fn assert_valid_subject(subject: &str) {
+        for token in subject.split('.') {
+            assert!(!token.is_empty(), "empty token in {subject}");
+            assert!(
+                !token.contains('*') && !token.contains('>'),
+                "wildcard in {subject}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_phase_script_path_makes_a_valid_subject() {
+        let subject = step_subject("org", "proj", "wf", "run", "./0");
+        assert_eq!(subject, "daimyo.org.workflows.proj.wf.run.step._/0");
+        assert_valid_subject(&subject);
+    }
+
+    #[test]
+    fn a_named_key_and_phase_paths_stay_valid() {
+        assert_valid_subject(&step_subject("org", "proj", "wf", "run", "./fetch"));
+        assert_valid_subject(&step_subject("org", "proj", "wf", "run", "review/2"));
+        assert_valid_subject(&step_subject("org", "proj", "wf", "run", "review.sub/0"));
+        // A graph step path keeps its dots: they are token separators.
+        assert_eq!(
+            step_subject("org", "proj", "wf", "run", "evaluate.map[0].taskA"),
+            "daimyo.org.workflows.proj.wf.run.step.evaluate.map[0].taskA"
+        );
+    }
 }

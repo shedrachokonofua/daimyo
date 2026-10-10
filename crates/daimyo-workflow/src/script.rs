@@ -40,7 +40,7 @@ pub const RUNNER_OPERATION: &str = "job";
 pub(crate) const RUNNER_STEP: &str = "script";
 
 /// The phase path of a call made outside any `phase()` (§11.5).
-const ROOT_PHASE: &str = ".";
+pub(crate) const ROOT_PHASE: &str = ".";
 
 /// One call a runner reports (§11.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
