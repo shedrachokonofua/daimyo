@@ -84,6 +84,8 @@ pub struct CreateSession {
     pub max_lifetime: Option<Duration>,
     /// The first turn's input, when the caller sends one with the create.
     pub message: Option<Value>,
+    /// Grade the first turn's result and iterate on the feedback (§6.4).
+    pub outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     /// Caller-supplied key making the create at-most-once.
     pub idempotency_key: String,
     /// How the session was reached; the first turn's `trigger.kind`.
@@ -105,6 +107,8 @@ pub struct SendMessage {
     /// (§11c.2). A turn that carries inputs the session's live pod never
     /// fetched restarts that pod, so an input is never silently dropped.
     pub files: Vec<daimyo_types::files::FileInput>,
+    /// Grade this turn's result and iterate on the feedback (§6.4).
+    pub outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
 }
 
 /// One session as the API returns it (§14.1).
@@ -284,6 +288,7 @@ impl Sessions {
                     first,
                     &req.idempotency_key,
                     req.trigger,
+                    req.outcome.clone(),
                 )
                 .await?;
             let view = load_view(&mut tx, &id).await?;
@@ -393,6 +398,7 @@ impl Sessions {
                 first,
                 &req.idempotency_key,
                 req.trigger,
+                req.outcome.clone(),
             )
             .await?;
         audit::append_in(
@@ -428,6 +434,7 @@ impl Sessions {
         first: Option<&Value>,
         key: &str,
         trigger: TriggerKind,
+        outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     ) -> Result<Option<TurnView>, Problem> {
         let Some(input) = first else {
             return Ok(None);
@@ -445,6 +452,7 @@ impl Sessions {
             key,
             trigger,
             &[],
+            outcome,
         )
         .await
         .map(Some)
@@ -483,6 +491,7 @@ impl Sessions {
             &msg.idempotency_key,
             msg.trigger,
             &msg.files,
+            msg.outcome.clone(),
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -751,6 +760,7 @@ async fn queue_turn(
     key: &str,
     trigger: TriggerKind,
     files: &[daimyo_types::files::FileInput],
+    outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -824,6 +834,8 @@ async fn queue_turn(
             deadline,
             session_id: Some(session.to_string()),
             files: serde_json::to_value(files).expect("file inputs serialize"),
+            outcome: outcome
+                .map(|outcome| serde_json::to_value(&outcome).expect("outcome serializes")),
         },
     )
     .await

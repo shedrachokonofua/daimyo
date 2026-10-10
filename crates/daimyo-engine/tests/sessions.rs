@@ -241,6 +241,7 @@ impl Harness {
             message,
             idempotency_key: ulid::Ulid::generate().to_string(),
             trigger: daimyo_types::task::TriggerKind::Api,
+            outcome: None,
         }
     }
 
@@ -309,7 +310,9 @@ async fn seed(
             s3: None,
         }],
         sandboxes: Vec::new(),
-        calls: Vec::new(),
+        // A turn's outcome grades through the grader as the turn's call
+        // (§6.4, §7.3 rule 2).
+        calls: vec!["grader.grade".to_owned()],
         durability: None,
         config: Some(ConfigRef {
             bundle: "marrow".into(),
@@ -371,6 +374,62 @@ async fn seed(
     daimyo_store::endpoints::upsert(conn, org.as_str(), AGENT, "stable", "r-1", None, None)
         .await
         .expect("endpoint");
+    seed_grader(conn, org, project).await;
+}
+/// Seeds the grader agent an outcome names (§6.4).
+async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
+    let compiled = daimyo_config::CompiledRevision {
+        image: "registry.example/grader@sha256:4f".to_owned(),
+        harness: None,
+        contract: "v1".to_owned(),
+        operations: vec![CompiledOperation {
+            name: OperationName::new("grade").unwrap(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object", "required": ["passed", "criteria"]}),
+            deadline: None,
+        }],
+        resources: Resources {
+            cpu: "1".into(),
+            memory: "2Gi".into(),
+            workspace: "4Gi".into(),
+        },
+        grants: Vec::new(),
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        durability: None,
+        config: Some(ConfigRef {
+            bundle: "marrow".into(),
+            version: 7,
+        }),
+        config_contents: json!({}),
+        content_hash: "hash-grader".into(),
+    };
+    daimyo_store::agents::upsert(
+        conn,
+        org.as_str(),
+        project.as_str(),
+        "grader",
+        &json!({}),
+        1,
+    )
+    .await
+    .expect("grader agent");
+    daimyo_store::revisions::insert(
+        conn,
+        org.as_str(),
+        "grader",
+        "r-1",
+        "hash-grader",
+        &serde_json::to_value(&compiled).unwrap(),
+    )
+    .await
+    .expect("grader revision");
+    daimyo_store::revisions::set_ready(conn, org.as_str(), "grader", "r-1", true, &json!([]))
+        .await
+        .expect("grader ready");
+    daimyo_store::endpoints::upsert(conn, org.as_str(), "grader", "stable", "r-1", None, None)
+        .await
+        .expect("grader endpoint");
 }
 
 fn start(deps: Arc<EngineDeps>) -> (tokio::task::JoinHandle<()>, CancellationToken) {
@@ -404,6 +463,7 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
                     idempotency_key: n.to_string(),
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files: Vec::new(),
+                    outcome: None,
                 },
             )
             .await
@@ -469,6 +529,7 @@ async fn session_turns_record_the_trigger_kind_of_their_message() {
                 idempotency_key: "a2a".into(),
                 trigger: daimyo_types::task::TriggerKind::A2a,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -508,6 +569,7 @@ async fn closing_a_session_ends_it() {
                 idempotency_key: "x".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -683,6 +745,7 @@ async fn an_interrupt_cancels_the_running_turn() {
                 idempotency_key: "next".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -975,6 +1038,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
                 idempotency_key: "second".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -1042,6 +1106,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
                 idempotency_key: "reply".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -1135,6 +1200,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
                 idempotency_key: "resume".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -1529,6 +1595,15 @@ fn _backend_trait_is_used(backend: &dyn Backend, spec: &LaunchSpec) -> Option<Ha
 /// Engine deps over the harness's store and broker with another backend,
 /// under a fresh replica id. `archive` points the org at the dev bucket.
 async fn deps_with(harness: &Harness, backend: Arc<dyn Backend>, archive: bool) -> Arc<EngineDeps> {
+    deps_with_authz(harness, backend, archive, harness.deps.authz.clone()).await
+}
+/// [deps_with] over a chosen authz source.
+async fn deps_with_authz(
+    harness: &Harness,
+    backend: Arc<dyn Backend>,
+    archive: bool,
+    authz: Arc<dyn AuthzSource>,
+) -> Arc<EngineDeps> {
     let mut cfg = harness.deps.cfg.clone();
     cfg.replica_id = format!("replica-{}", ulid::Ulid::generate());
     let archive = if archive {
@@ -1555,7 +1630,7 @@ async fn deps_with(harness: &Harness, backend: Arc<dyn Backend>, archive: bool) 
         archive,
         metrics: Metrics::new(),
         a2a_http: reqwest::Client::new(),
-        authz: harness.deps.authz.clone(),
+        authz,
         cfg,
         sandbox: None,
         workflow: None,
@@ -1573,6 +1648,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
                 idempotency_key: format!("turn-{n}"),
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await
@@ -2484,6 +2560,122 @@ async fn a_close_on_another_replica_saves_and_tears_down_once() {
     );
 }
 
+/// Permits a task principal's `agent::invoke` on top of the baseline, so a
+/// turn's grader is admitted as the turn's call (§7.3, §6.4).
+struct Permitting(Arc<Authorizer>);
+
+#[async_trait]
+impl AuthzSource for Permitting {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+        Ok(self.0.clone())
+    }
+}
+
+fn permitting() -> Arc<dyn AuthzSource> {
+    Arc::new(Permitting(Arc::new(
+        Authorizer::new(&[(
+            "org-task-invoke".to_owned(),
+            "permit(principal is Task, action == Action::\"agent::invoke\", \
+                 resource is Operation);"
+                .to_owned(),
+        )])
+        .expect("policy loads"),
+    )))
+}
+
+/// An outcome graded by `grader.grade` in the test's project.
+fn graded_outcome(max_iterations: u32) -> daimyo_types::outcome::ResolvedOutcome {
+    daimyo_types::outcome::ResolvedOutcome {
+        rubric: "the text must not be a draft".to_owned(),
+        grader: daimyo_types::outcome::GraderRef {
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new("grader").unwrap(),
+            operation: OperationName::new("grade").unwrap(),
+        },
+        max_iterations,
+        iteration: 0,
+        caller: None,
+    }
+}
+
+#[tokio::test]
+async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3_600), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with_authz(&harness, backend.clone(), false, permitting()).await;
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(
+            &principal,
+            &CreateSession {
+                message: Some(json!({"mode": "draft"})),
+                outcome: Some(graded_outcome(3)),
+                ..harness.create(None)
+            },
+        )
+        .await
+        .expect("created");
+    // The session supervisor drives the turn; the task engine supervises the
+    // grader task the turn's outcome admits.
+    let (session_engine, shutdown) = start(deps.clone());
+    let task_shutdown = CancellationToken::new();
+    let task_token = task_shutdown.clone();
+    let task_deps = deps.clone();
+    let task_engine =
+        tokio::spawn(async move { daimyo_engine::Engine::new(task_deps).run(task_token).await });
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(60), |turn| {
+        turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    task_shutdown.cancel();
+    session_engine.await.expect("session engine stops");
+    task_engine.await.expect("task engine stops");
+    let turn = turns.last().expect("a turn");
+    assert_eq!(
+        turn.state,
+        TaskState::Succeeded,
+        "{:?}",
+        turn.failure_message
+    );
+    // Both grades belong to the turn, oldest attempt first (§6.4).
+    let task: TaskId = turn.id.parse().expect("task id");
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let grades = daimyo_store::grades::list(&mut conn, &task)
+        .await
+        .expect("grades");
+    conn.close().await.expect("close");
+    assert_eq!(grades.len(), 2, "one grade per attempt");
+    assert!(!grades[0].passed, "the draft fails");
+    assert!(grades[1].passed, "the revision passes");
+    // The retry stayed in the session's pod: one launch for the session, and
+    // the turn's task was sent twice, the second message carrying feedback.
+    let session_pod = TaskId::new(created.id.to_string()).expect("session task id");
+    let pods = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.task.id == session_pod)
+        .count();
+    assert_eq!(pods, 1, "one pod for both attempts");
+    let messages: Vec<_> = backend
+        .messages()
+        .into_iter()
+        .filter(|message| message.task.id == task)
+        .collect();
+    assert_eq!(messages.len(), 2, "the turn was sent twice");
+    assert!(messages[0].input.get("feedback").is_none());
+    assert!(
+        messages[1].input.get("feedback").is_some(),
+        "the retry carries the grade's feedback"
+    );
+}
+
 /// Points the harness org at the `daimyo-dev` bucket and uploads `bytes` to
 /// `key` with a row the caller owns, so the Cedar owner rule allows the read.
 async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
@@ -2581,6 +2773,7 @@ async fn a_session_turn_file_inputs_reach_the_pod() {
                     prefix: None,
                     path: "notes/n.txt".to_owned(),
                 }],
+                outcome: None,
             },
         )
         .await
@@ -2637,6 +2830,7 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
                     prefix: None,
                     path: "n.txt".to_owned(),
                 }],
+                outcome: None,
             },
         )
         .await

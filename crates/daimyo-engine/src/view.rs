@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_types::contract::Blocked;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::outcome::{Grade, ResolvedOutcome};
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +41,8 @@ pub struct CreateTask {
     /// (§11c.2). Validated at admission; the supervisor presigns them at
     /// launch, so a restart copies the same objects.
     pub files: Vec<daimyo_types::files::FileInput>,
+    /// The outcome to grade the result against (§6.4), already resolved.
+    pub outcome: Option<ResolvedOutcome>,
 }
 
 /// One task as the API returns it (§14.1).
@@ -77,6 +80,13 @@ pub struct TaskView {
     pub ended_at: Option<DateTime<Utc>>,
     /// When the task must be finished by.
     pub deadline: DateTime<Utc>,
+    /// Every grade the outcome loop recorded, oldest attempt first (§6.4).
+    ///
+    /// Present only once the task is terminal: a running task has not been
+    /// graded yet, and a grade mid-loop would describe an attempt the caller
+    /// cannot see the end of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grades: Vec<Grade>,
 }
 
 impl TaskView {
@@ -107,6 +117,7 @@ impl TaskView {
             updated_at: row.updated_at,
             ended_at: row.ended_at,
             deadline: row.deadline,
+            grades: Vec::new(),
         })
     }
 }

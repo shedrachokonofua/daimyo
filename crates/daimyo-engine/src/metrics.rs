@@ -26,7 +26,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 16] = [
+const INSTRUMENTS: [(&str, &str, &str); 17] = [
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -76,6 +76,11 @@ const INSTRUMENTS: [(&str, &str, &str); 16] = [
         "counter",
     ),
     ("daimyo_approvals_open", "Open approvals.", "gauge"),
+    (
+        "daimyo_outcome_grades_total",
+        "Outcome grades by org and verdict.",
+        "counter",
+    ),
     (
         "daimyo_outbox_failing_rows",
         "Unpublished outbox rows whose last publish attempt failed.",
@@ -128,6 +133,7 @@ pub struct Metrics {
     active_sessions: IntGaugeVec,
     trigger_consumer_pending: IntGaugeVec,
     approvals_open: IntGaugeVec,
+    outcome_grades_total: IntCounterVec,
     outbox_failing_rows: IntGaugeVec,
     nats_up: prometheus::IntGauge,
     task_duration_seconds: HistogramVec,
@@ -224,6 +230,14 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let outcome_grades_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_outcome_grades_total",
+                "Outcome grades by org and verdict.",
+            ),
+            &["org", "verdict"],
+        )
+        .expect("metric names are valid");
         let outbox_failing_rows = IntGaugeVec::new(
             prometheus::Opts::new(
                 "daimyo_outbox_failing_rows",
@@ -267,6 +281,7 @@ impl Metrics {
             workflow_steps_total.clone(),
             schedule_fires_total.clone(),
             schedule_slots_skipped_total.clone(),
+            outcome_grades_total.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -304,6 +319,7 @@ impl Metrics {
             active_sessions,
             trigger_consumer_pending,
             approvals_open,
+            outcome_grades_total,
             outbox_failing_rows,
             nats_up,
             task_duration_seconds,
@@ -414,6 +430,12 @@ impl Metrics {
         self.approvals_open.with_label_values(&[org]).set(count);
     }
 
+    /// Records one outcome grade (§6.4).
+    pub fn observe_grade(&self, org: &str, passed: bool) {
+        self.outcome_grades_total
+            .with_label_values(&[org, if passed { "passed" } else { "failed" }])
+            .inc();
+    }
     /// Sets the failing-outbox-row gauge for `org`.
     pub fn set_outbox_failing_rows(&self, org: &str, count: i64) {
         self.outbox_failing_rows

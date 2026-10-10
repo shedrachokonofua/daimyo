@@ -162,6 +162,9 @@ pub struct TaskRecord {
     pub blocked: Option<Value>,
     /// The grants the task was issued, without their secrets.
     pub grants: Vec<ArchivedGrant>,
+    /// Every grade of the task's outcome, oldest attempt first (§6.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grades: Vec<daimyo_types::outcome::Grade>,
     /// What the task cost.
     pub cost: Cost,
     /// When the task started, ended and had to finish.

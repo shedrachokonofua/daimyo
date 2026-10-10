@@ -202,6 +202,7 @@ impl Harness {
             deadline: None,
             request_id: None,
             files: Vec::new(),
+            outcome: None,
         }
     }
 

@@ -5,6 +5,7 @@
 //! Each test migrates its own database, so they run in parallel.
 
 mod agent;
+mod outcomes;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -515,12 +516,22 @@ impl Harness {
         backend: Arc<dyn Backend>,
         authz: Arc<dyn AuthzSource>,
     ) -> Arc<daimyo_engine::EngineDeps> {
+        self.deps_with_backend_authz_archive(lease_ttl, backend, authz, None)
+    }
+    /// (deps_with_backend_and_authz) over a chosen archive.
+    fn deps_with_backend_authz_archive(
+        &self,
+        lease_ttl: Duration,
+        backend: Arc<dyn Backend>,
+        authz: Arc<dyn AuthzSource>,
+        archive: Option<Arc<daimyo_archive::TaskArchive>>,
+    ) -> Arc<daimyo_engine::EngineDeps> {
         let plain = self.deps_with_options(lease_ttl, backend, None);
         Arc::new(daimyo_engine::EngineDeps {
             store: plain.store.share(),
             backend: plain.backend.clone(),
             broker: plain.broker.clone(),
-            archive: None,
+            archive,
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz,
@@ -528,6 +539,26 @@ impl Harness {
             sandbox: None,
             workflow: None,
         })
+    }
+    /// The dev stack's archive, for tests that read a record back.
+    fn dev_archive() -> Arc<daimyo_archive::TaskArchive> {
+        Arc::new(daimyo_archive::TaskArchive::new(
+            daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+        ))
+    }
+    /// Points the org's storage bucket at the dev stack's "daimyo-dev".
+    async fn use_dev_bucket(&self) {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        let row = daimyo_store::orgs::get(&mut tx, ORG)
+            .await
+            .expect("org row")
+            .expect("org seeded");
+        let mut spec = row.spec.clone();
+        spec["storage"] = json!({"bucket": "daimyo-dev"});
+        daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
+            .await
+            .expect("bucket set");
+        tx.commit().await.expect("bucket set");
     }
 
     /// Engine dependencies with the archive pointed at the dev stack (Q5).
@@ -567,6 +598,7 @@ impl Harness {
             deadline: None,
             request_id: None,
             files: Vec::new(),
+            outcome: None,
         }
     }
 
@@ -583,6 +615,17 @@ impl Harness {
     }
 
     /// The events of a task, oldest first.
+    /// The grades recorded for a task, oldest attempt first (§6.4).
+    async fn grades(&self, task: &str) -> Vec<daimyo_types::outcome::Grade> {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        let task: TaskId = task.parse().expect("task id");
+        let rows = daimyo_store::grades::list(&mut tx, &task)
+            .await
+            .expect("grades");
+        tx.commit().await.expect("commit");
+        rows.into_iter().map(|row| row.grade()).collect()
+    }
+
     async fn events(&self, task: &TaskId) -> Vec<daimyo_store::task_events::EventRow> {
         let mut tx = self.store.engine_tx().await.expect("tx");
         let rows = task_events::list_after(&mut tx, task, None, 100)
@@ -737,12 +780,37 @@ async fn seed_agent_with_grants(
     calls: Vec<String>,
     grants: Vec<GrantSpec>,
 ) {
+    seed_operation(
+        conn,
+        org,
+        project,
+        agent,
+        "say",
+        output_schema,
+        calls,
+        grants,
+    )
+    .await;
+}
+
+/// [`seed_agent_with_grants`] serving `operation` instead of `say`.
+#[allow(clippy::too_many_arguments)]
+async fn seed_operation(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &str,
+    operation: &str,
+    output_schema: Value,
+    calls: Vec<String>,
+    grants: Vec<GrantSpec>,
+) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
-            name: OperationName::new("say").unwrap(),
+            name: OperationName::new(operation).unwrap(),
             input_schema: json!({"type": "object"}),
             output_schema,
             deadline: None,

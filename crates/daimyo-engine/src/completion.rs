@@ -502,6 +502,29 @@ async fn task_record(
         .into_iter()
         .map(|row| ArchivedGrant::from_row(&row))
         .collect();
+    // An outcome's grades and its calls' spend belong to the record of the
+    // task the API returned (§6.4); a follow-up's record carries neither.
+    let original = crate::outcome::resolved_of(row).is_some_and(|outcome| outcome.caller.is_none());
+    let grades = if original {
+        daimyo_store::grades::list(&mut tx, &task)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| row.grade())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let calls_usd = if original {
+        daimyo_store::ledger::sum_calls(
+            &mut tx,
+            &daimyo_types::principal::task_sub(&row.org_id, &row.project, &row.agent, &row.id),
+        )
+        .await
+        .unwrap_or(0.0)
+    } else {
+        0.0
+    };
     let _ = tx.commit().await;
     Some(TaskRecord {
         task,
@@ -521,7 +544,14 @@ async fn task_record(
         result: row.result.clone(),
         blocked: row.blocked.clone(),
         grants,
-        cost: Cost { usd: spend },
+        grades,
+        cost: Cost {
+            usd: match (spend, calls_usd) {
+                (Some(own), extra) => Some(own + extra),
+                (None, extra) if extra > 0.0 => Some(extra),
+                (None, _) => None,
+            },
+        },
         timings: Timings {
             created_at: row.created_at,
             ended_at: row.ended_at,

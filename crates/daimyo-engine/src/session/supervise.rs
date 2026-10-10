@@ -42,6 +42,23 @@ use crate::machine::{TaskInput, next_state};
 use crate::session::{GRANT_RENEW_LEAD, GRANT_WINDOW, HISTORY_CAP_BYTES, PRESIGN_TTL};
 use daimyo_store::tasks::TaskPatch;
 
+/// Whether a turn ended or keeps running on its pod (§6.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnFlow {
+    /// The turn reached a terminal state (or was lost).
+    Ended,
+    /// The outcome loop keeps the turn running: resend with the feedback.
+    Retry,
+}
+/// What the outcome loop decided for a turn's result (§6.4).
+enum TurnGrade {
+    /// The turn carries no outcome.
+    None,
+    /// The feedback went into the turn's input; it retries in its pod.
+    Retry,
+    /// The turn ends with this edge.
+    Edge(Box<(TaskInput, TaskPatch, Option<String>)>),
+}
 /// How many sessions one claim round takes.
 const CLAIM_BATCH: i64 = 8;
 /// How often a supervisor looks for an interrupt while a turn streams.
@@ -452,15 +469,36 @@ impl Guard {
         )
         .await?;
 
-        let resumed = std::mem::take(&mut self.resumed);
-        let message = self.turn_message(&turn, resumed).await?;
-        let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
-        let stream = client
-            .message_stream(&message)
-            .await
-            .map_err(|err| err.to_string())?;
-        self.consume(&client, stream, &task, &mut turn, &events, shutdown)
-            .await?;
+        let mut resumed = std::mem::take(&mut self.resumed);
+        // An outcome retry (§6.4) keeps the turn running on the same pod:
+        // the feedback is now the turn's input, and the next message
+        // carries it.
+        loop {
+            let message = self.turn_message(&turn, resumed).await?;
+            let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
+            let stream = client
+                .message_stream(&message)
+                .await
+                .map_err(|err| err.to_string())?;
+            resumed = false;
+            let flow = self
+                .consume(&client, stream, &task, &mut turn, &events, shutdown)
+                .await?;
+            if flow == TurnFlow::Ended {
+                break;
+            }
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            turn = tasks::get(&mut tx, &task)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("turn {task} disappeared"))?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+        }
         let mut tx = self
             .deps
             .store
@@ -483,33 +521,38 @@ impl Guard {
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
         shutdown: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<TurnFlow, String> {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let lost = self.lost.clone();
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => return Ok(()),
+                _ = shutdown.cancelled() => return Ok(TurnFlow::Ended),
                 // The replica that took the lease ends this turn; touching
                 // it here would race that replica's transition.
-                _ = lost.cancelled() => return self.check_lease(),
+                _ = lost.cancelled() => return self.check_lease().map(|_| TurnFlow::Ended),
                 _ = cancel_poll.tick() => {
                     if self.turn_canceled(task).await? {
                         self.cancel_turn(client, task, turn, events, false).await?;
-                        return Ok(());
+                        return Ok(TurnFlow::Ended);
                     }
                     if Utc::now() >= turn.deadline {
                         self.cancel_turn(client, task, turn, events, true).await?;
-                        return Ok(());
+                        return Ok(TurnFlow::Ended);
                     }
                 }
                 item = stream.next() => {
-                    let Some(item) = item else { return Ok(()) };
+                    let Some(item) = item else { return Ok(TurnFlow::Ended) };
                     match item.map_err(|err| err.to_string())? {
                         StreamItem::Started { task_id: a2a_task_id } => {
                             self.note_a2a_task(task, &a2a_task_id).await?;
-                            self.transition_turn(task, turn, events, TaskInput::Streamed, TaskPatch::default()).await?;
-                            turn.state = TaskState::Running;
+                            // An outcome retry (§6.4) opens a second stream on
+                            // a turn that is already running: only the first
+                            // acknowledgement moves it.
+                            if turn.state == TaskState::Starting {
+                                self.transition_turn(task, turn, events, TaskInput::Streamed, TaskPatch::default()).await?;
+                                turn.state = TaskState::Running;
+                            }
                         }
                         StreamItem::Event(event) => {
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {
@@ -518,8 +561,7 @@ impl Guard {
                             self.relay(task, events, &serde_json::to_value(&event).unwrap_or(Value::Null)).await?;
                         }
                         StreamItem::Terminal(terminal) => {
-                            self.finish_turn(task, turn, events, terminal).await?;
-                            return Ok(());
+                            return self.finish_turn(task, turn, events, terminal).await;
                         }
                     }
                 }
@@ -528,13 +570,18 @@ impl Guard {
     }
 
     /// Moves the turn to its terminal state and settles it.
+    ///
+    /// A schema-valid result goes through the outcome loop first (§6.4): a
+    /// failing grade ends the turn failed/outcome, and a retry keeps the
+    /// turn running on the same pod — `TurnFlow::Retry` asks
+    /// `Self::drive_turn` to send the feedback as the next message.
     async fn finish_turn(
         &self,
         task: &TaskId,
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
         terminal: Terminal,
-    ) -> Result<(), String> {
+    ) -> Result<TurnFlow, String> {
         let over_budget = matches!(&terminal, Terminal::Result(_))
             && self.turn_spent().await > self.turn_budget().unwrap_or(f64::INFINITY);
         let (input, patch) = match &terminal {
@@ -545,16 +592,35 @@ impl Guard {
                     ..TaskPatch::default()
                 },
             ),
-            Terminal::Result(result) => (
-                TaskInput::Result {
-                    valid: self.result_valid(turn, result),
-                },
-                TaskPatch {
-                    result: Some(result.clone()),
-                    ended: true,
-                    ..TaskPatch::default()
-                },
-            ),
+            Terminal::Result(result) => {
+                let valid = self.result_valid(turn, result);
+                if valid {
+                    match self.grade_turn(task, turn, result).await? {
+                        TurnGrade::Retry => return Ok(TurnFlow::Retry),
+                        TurnGrade::Edge(edge) => {
+                            let (input, patch, message) = *edge;
+                            let patch = TaskPatch {
+                                failure_message: message,
+                                ended: true,
+                                ..patch
+                            };
+                            self.transition_turn(task, turn, events, input, patch)
+                                .await?;
+                            crate::completion::settle_terminal(&self.deps, task).await;
+                            return Ok(TurnFlow::Ended);
+                        }
+                        TurnGrade::None => {}
+                    }
+                }
+                (
+                    TaskInput::Result { valid },
+                    TaskPatch {
+                        result: Some(result.clone()),
+                        ended: true,
+                        ..TaskPatch::default()
+                    },
+                )
+            }
             Terminal::Blocked(blocked) => (
                 TaskInput::Blocked,
                 TaskPatch {
@@ -598,7 +664,33 @@ impl Guard {
                 .await?;
         }
         crate::completion::settle_terminal(&self.deps, task).await;
-        Ok(())
+        Ok(TurnFlow::Ended)
+    }
+    /// Grades a turn's schema-valid result and applies the outcome loop (§6.4).
+    ///
+    /// A turn always retries in its own pod: the session shares it across
+    /// turns, so a follow-up task would start cold.
+    async fn grade_turn(
+        &self,
+        task: &TaskId,
+        turn: &tasks::TaskRow,
+        result: &Value,
+    ) -> Result<TurnGrade, String> {
+        if crate::outcome::resolved_of(turn).is_none() {
+            return Ok(TurnGrade::None);
+        }
+        let heart = crate::outcome::Heart::Session {
+            session: self.session()?,
+            owner: self.row.lease_owner.clone().unwrap_or_default(),
+        };
+        let verdict = crate::outcome::judge(&self.deps, turn, result, &heart).await;
+        if let crate::outcome::Verdict::RetrySamePod { feedback } = &verdict {
+            crate::outcome::store_feedback(&self.deps, task, feedback).await?;
+            return Ok(TurnGrade::Retry);
+        }
+        let edge = crate::outcome::terminal_edge(&verdict, result.clone())
+            .ok_or_else(|| "a session turn never retries in a follow-up".to_owned())?;
+        Ok(TurnGrade::Edge(Box::new(edge)))
     }
 
     /// Writes `needs_review` with `blocked.reason = "awaiting_input"` (§11a.3).
@@ -1020,6 +1112,11 @@ impl Guard {
                     | TaskState::Running
                     | TaskState::Canceling
             ) {
+                continue;
+            }
+            // A turn mid outcome loop is not lost: its supervisor is waiting
+            // on the grader and will send the next attempt (§6.4).
+            if crate::outcome::resolved_of(&turn).is_some_and(|outcome| outcome.iteration > 0) {
                 continue;
             }
             let (Ok(task), Ok(events)) = (turn.task_id(), turn_events(&turn)) else {

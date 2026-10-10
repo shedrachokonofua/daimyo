@@ -71,6 +71,7 @@ fn record(task: TaskId, grants: Vec<ArchivedGrant>) -> TaskRecord {
         result: Some(json!({"verdict": "go"})),
         blocked: None,
         grants,
+        grades: Vec::new(),
         cost: Cost { usd: Some(0.42) },
         timings: Timings {
             created_at,

@@ -53,6 +53,9 @@ pub enum SuperviseOutcome {
     /// Internal to [`Supervisor::reattach`]: the loop re-locates the instance
     /// and opens a fresh resubscribe. Never escapes a single supervision.
     RetryReattach,
+    /// The outcome loop kept the task running for another attempt in the same
+    /// pod (§6.4). The supervisor sends the next message instead of ending.
+    RetryOutcome,
 }
 
 impl SuperviseOutcome {
@@ -60,9 +63,26 @@ impl SuperviseOutcome {
     pub fn terminal_state(&self) -> Option<TaskState> {
         match self {
             Self::Terminal(state) => Some(*state),
-            Self::LostLease | Self::Shutdown | Self::RetryReattach => None,
+            Self::LostLease | Self::Shutdown | Self::RetryReattach | Self::RetryOutcome => None,
         }
     }
+}
+/// What the outcome loop decided for a schema-valid result (§6.4).
+enum Graded {
+    /// Commit this edge; the task ends.
+    Edge(Box<(TaskInput, TaskPatch, Option<String>)>),
+    /// Another attempt in this pod: the supervisor resends the message.
+    Resend,
+    /// The supervision ended while waiting on the follow-up (cancel,
+    /// deadline or shutdown); return this outcome.
+    Ended(SuperviseOutcome),
+}
+/// What `Supervisor::await_follow_up` saw.
+enum Awaited {
+    /// The follow-up ended; its verdict folds back onto the caller.
+    Ended(Box<daimyo_store::tasks::TaskRow>),
+    /// The caller itself ended or the lease left; return this outcome.
+    Left(SuperviseOutcome),
 }
 
 /// Supervises `task` until it terminates, the lease is lost, or shutdown is asked.
@@ -272,29 +292,55 @@ impl Supervisor {
 
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
             .with_traceparent(self.trace.traceparent());
-        match client.message_stream(&self.message()).await {
-            Ok(stream) => {
-                let outcome = self.consume_stream(client, stream, shutdown).await?;
-                // A severed tail with a committed task id and a live instance
-                // diverts into the reattach loop, which re-locates and
-                // resubscribes the recorded task (with the identity check)
-                // instead of opening a second agent task. Anything else flows
-                // through unchanged.
-                if matches!(outcome, SuperviseOutcome::RetryReattach) {
-                    return self.reattach(shutdown).await;
+        self.stream_attempt(client, shutdown).await
+    }
+
+    /// Sends the task's message and consumes the agent's stream (§8.4).
+    ///
+    /// An outcome retry (§6.4) comes back here with the feedback already in
+    /// the task's input, so the agent receives a new message on the same pod
+    /// instead of the previous stream being reopened.
+    async fn stream_attempt(
+        &mut self,
+        client: A2aClient,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        // An outcome retry (§6.4) sends the next message on the same pod, so
+        // the attempt repeats until the verdict ends the task.
+        loop {
+            match client.message_stream(&self.message()).await {
+                Ok(stream) => {
+                    let outcome = self
+                        .consume_stream(client.clone(), stream, shutdown)
+                        .await?;
+                    // A severed tail with a committed task id and a live instance
+                    // diverts into the reattach loop, which re-locates and
+                    // resubscribes the recorded task (with the identity check)
+                    // instead of opening a second agent task. Anything else flows
+                    // through unchanged.
+                    if matches!(outcome, SuperviseOutcome::RetryReattach) {
+                        return self.reattach(shutdown).await;
+                    }
+                    if matches!(outcome, SuperviseOutcome::RetryOutcome) {
+                        continue;
+                    }
+                    return Ok(outcome);
                 }
-                Ok(outcome)
-            }
-            // The agent answered the stream with a JSON-RPC error (for
-            // example an operation it does not implement): that is the
-            // agent's own verdict, not a launch failure (§8.4, §13.4).
-            Err(A2aError::Rpc { code, message }) => {
-                warn!(code, %message, "the agent refused the task stream");
-                self.transition_noted(TaskInput::AgentFailed, TaskPatch::default(), Some(message))
+                // The agent answered the stream with a JSON-RPC error (for
+                // example an operation it does not implement): that is the
+                // agent's own verdict, not a launch failure (§8.4, §13.4).
+                Err(A2aError::Rpc { code, message }) => {
+                    warn!(code, %message, "the agent refused the task stream");
+                    self.transition_noted(
+                        TaskInput::AgentFailed,
+                        TaskPatch::default(),
+                        Some(message),
+                    )
                     .await?;
-                Ok(SuperviseOutcome::Terminal(self.row.state))
+                    return Ok(SuperviseOutcome::Terminal(self.row.state));
+                }
+                Err(err) => return self.fail_start(&err).await,
             }
-            Err(err) => self.fail_start(&err).await,
         }
     }
 
@@ -521,7 +567,7 @@ impl Supervisor {
                             // event at the latest: a terminal event is the
                             // A2A task's final verdict, so it moves the Daimyo task even
                             // when the replay never caught up (§8.5).
-                            if let Some(outcome) = self.on_item(item).await? {
+                            if let Some(outcome) = self.on_item(shutdown, item).await? {
                                 return Ok(outcome);
                             }
                         }
@@ -578,7 +624,11 @@ impl Supervisor {
     }
 
     /// Handles one stream item. `Some` ends supervision.
-    async fn on_item(&mut self, item: StreamItem) -> Result<Option<SuperviseOutcome>, StepError> {
+    async fn on_item(
+        &mut self,
+        shutdown: &CancellationToken,
+        item: StreamItem,
+    ) -> Result<Option<SuperviseOutcome>, StepError> {
         match item {
             StreamItem::Started {
                 task_id: a2a_task_id,
@@ -602,7 +652,7 @@ impl Supervisor {
                 // `on_terminal` no-ops a verdict the Daimyo task already holds, so a
                 // resubscribed tail replays its history without forking the
                 // Daimyo task's outcome (§8.5).
-                Ok(Some(self.on_terminal(terminal).await?))
+                Ok(Some(self.on_terminal(shutdown, terminal).await?))
             }
         }
     }
@@ -681,7 +731,11 @@ impl Supervisor {
     }
 
     /// Applies the terminal event: schema verdict, blocked, or agent failure.
-    async fn on_terminal(&mut self, terminal: Terminal) -> Result<SuperviseOutcome, StepError> {
+    async fn on_terminal(
+        &mut self,
+        shutdown: &CancellationToken,
+        terminal: Terminal,
+    ) -> Result<SuperviseOutcome, StepError> {
         // A verdict the Daimyo task already holds is a replay of the turn the lease
         // was adopted on: acknowledge it without moving the Daimyo task, so the tail
         // that follows it is the only thing that may (§8.5).
@@ -708,15 +762,23 @@ impl Supervisor {
                         TaskPatch::default(),
                         Some(message),
                     )
+                } else if !self.result_valid(&result) {
+                    (
+                        TaskInput::Result { valid: false },
+                        TaskPatch {
+                            result: Some(result),
+                            ..TaskPatch::default()
+                        },
+                        None,
+                    )
                 } else {
-                    let input = TaskInput::Result {
-                        valid: self.result_valid(&result),
-                    };
-                    let patch = TaskPatch {
-                        result: Some(result),
-                        ..TaskPatch::default()
-                    };
-                    (input, patch, None)
+                    match self.grade(result, shutdown).await? {
+                        Graded::Edge(edge) => *edge,
+                        // The outcome loop kept the task running for another
+                        // attempt in this pod (§6.4); there is no transition.
+                        Graded::Resend => return Ok(SuperviseOutcome::RetryOutcome),
+                        Graded::Ended(outcome) => return Ok(outcome),
+                    }
                 }
             }
             Terminal::Blocked(blocked) => {
@@ -745,6 +807,114 @@ impl Supervisor {
         };
         self.transition_noted(input, patch, message).await?;
         Ok(SuperviseOutcome::Terminal(self.row.state))
+    }
+
+    /// Grades a schema-valid result and applies the outcome loop (§6.4).
+    async fn grade(
+        &mut self,
+        result: Value,
+        shutdown: &CancellationToken,
+    ) -> Result<Graded, StepError> {
+        let heart = crate::outcome::Heart::Task {
+            task: self.task_id()?,
+            owner: self.row.lease_owner.clone().unwrap_or_default(),
+        };
+        let verdict = crate::outcome::judge(&self.deps, &self.row, &result, &heart).await;
+        match &verdict {
+            crate::outcome::Verdict::RetrySamePod { feedback } => {
+                let task = self.task_id()?;
+                crate::outcome::store_feedback(&self.deps, &task, feedback)
+                    .await
+                    .map_err(StepError::Failed)?;
+                self.row = crate::completion::load_row(&self.deps, &task)
+                    .await
+                    .ok_or_else(|| StepError::Failed(format!("task {task} disappeared")))?;
+            }
+            crate::outcome::Verdict::RetryFollowUp { task: follow_up } => {
+                // The caller waits, non-terminal, until the follow-up ends;
+                // its verdict folds back (§6.4).
+                let ended = match self.await_follow_up(follow_up, shutdown).await? {
+                    Awaited::Ended(row) => *row,
+                    Awaited::Left(outcome) => return Ok(Graded::Ended(outcome)),
+                };
+                let edge = crate::outcome::fold_edge(&ended);
+                return Ok(Graded::Edge(Box::new(edge)));
+            }
+            _ => {}
+        }
+        Ok(match crate::outcome::terminal_edge(&verdict, result) {
+            Some(edge) => Graded::Edge(Box::new(edge)),
+            None => Graded::Resend,
+        })
+    }
+    /// Waits for the follow-up attempt to end (§6.4).
+    ///
+    /// The lease is renewed throughout, so no replica adopts the task while
+    /// it waits. A cancel or the deadline ends the caller right here: the
+    /// agent attempt already ended, so there is nothing to stop, and the
+    /// follow-up is cancelled by the call cascade when the caller ends (§8.5).
+    async fn await_follow_up(
+        &mut self,
+        follow_up: &TaskId,
+        shutdown: &CancellationToken,
+    ) -> Result<Awaited, StepError> {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
+        cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ended: Option<(daimyo_store::tasks::TaskRow, tokio::time::Instant)> = None;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(Awaited::Left(SuperviseOutcome::Shutdown));
+                }
+                _ = heartbeat.tick() => {
+                    self.touch_lease().await;
+                }
+                _ = cancel_poll.tick() => {
+                    let deadline = self.past_deadline();
+                    if deadline || self.cancel_requested().await? {
+                        self.transition(TaskInput::Cancel { deadline }, TaskPatch::default())
+                            .await?;
+                        self.transition(TaskInput::CancelDone { deadline }, TaskPatch::default())
+                            .await?;
+                        return Ok(Awaited::Left(SuperviseOutcome::Terminal(self.row.state)));
+                    }
+                }
+                _ = poll.tick() => {
+                    if let Some((row, at)) = &ended {
+                        // The follow-up's settle writes its ledger row, which
+                        // the caller's archive cost sums (§6.4).
+                        if crate::outcome::settled(&self.deps, follow_up).await
+                            || at.elapsed() > crate::outcome::SETTLE_GRACE
+                        {
+                            return Ok(Awaited::Ended(Box::new(row.clone())));
+                        }
+                        continue;
+                    }
+                    let mut tx = self
+                        .deps
+                        .store
+                        .engine_tx()
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?;
+                    let row = tasks::get(&mut tx, follow_up)
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?
+                        .ok_or_else(|| {
+                            StepError::Failed(format!("task {follow_up} disappeared"))
+                        })?;
+                    tx.commit()
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?;
+                    if row.state.is_terminal() {
+                        ended = Some((row, tokio::time::Instant::now()));
+                    }
+                }
+            }
+        }
     }
 
     /// Moves the task to `canceling`, asks the agent to stop, and waits (§8.5).
@@ -973,8 +1143,13 @@ impl Supervisor {
             ) => self.cancel_message().await?,
             (message, _) => message,
         };
-        let (to, reason) = next_state(from, input)
+        let (to, mut reason) = next_state(from, input)
             .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
+        // A failing grade rides the agent-failure edge, which names
+        // `agent_error`; the outcome's own reason replaces it (§6.4, §8.6).
+        if patch.failure_reason == Some(FailureReason::Outcome) {
+            reason = Some(FailureReason::Outcome);
+        }
         patch.failure_reason = reason;
         patch.ended = to.is_terminal();
         let mut event = self.events.state(to, reason);

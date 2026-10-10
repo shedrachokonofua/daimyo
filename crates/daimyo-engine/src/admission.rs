@@ -382,7 +382,10 @@ impl Admission {
             req.agent.as_str(),
             req.operation.as_str(),
         );
-        TaskView::from_row(&transitioned.task).map_err(row_unreadable)
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let view = load_view(&mut tx, &task).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
     }
 
     /// Cancels a task (§8.5).
@@ -447,7 +450,10 @@ impl Admission {
             return Ok(view);
         };
         crate::completion::finish_task(&self.deps, &ended).await;
-        TaskView::from_row(&ended).map_err(row_unreadable)
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let view = load_view(&mut tx, task).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
     }
 
     /// Reads one task, authorized against the task's own org.
@@ -544,7 +550,7 @@ impl Admission {
                         continue;
                     }
                 }
-                items.push(TaskView::from_row(row).map_err(row_unreadable)?);
+                items.push(view_of(row, &mut tx).await?);
                 if items.len() == limit {
                     next_cursor = Some(row.id.clone());
                     break 'pages;
@@ -628,7 +634,7 @@ async fn authorize_task(
     caller: &AuthzContext,
     request_id: Option<&str>,
 ) -> Result<TaskView, Problem> {
-    let view = TaskView::from_row(row).map_err(row_unreadable)?;
+    let view = view_of(row, conn).await?;
     let decision = authorize(
         deps,
         principal,
@@ -799,6 +805,7 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
         "endpoint": endpoint,
         "deadline": req.deadline.map(|d| d.as_secs()),
         "input": &req.input,
+        "outcome": &req.outcome,
     }))
 }
 
@@ -829,6 +836,10 @@ async fn insert_task(
             deadline,
             session_id: None,
             files: serde_json::to_value(&req.files).expect("file inputs serialize"),
+            outcome: req
+                .outcome
+                .as_ref()
+                .map(|outcome| serde_json::to_value(outcome).expect("outcome serializes")),
         },
     )
     .await
@@ -1105,7 +1116,24 @@ pub(crate) async fn load_row(
 }
 
 async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, Problem> {
-    TaskView::from_row(&load_row(conn, task).await?).map_err(row_unreadable)
+    view_of(&load_row(conn, task).await?, conn).await
+}
+
+/// The task view, with its grades once it has ended (§6.4).
+async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskView, Problem> {
+    let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
+    if row.state.is_terminal()
+        && row.outcome.is_some()
+        && let Ok(task) = row.task_id()
+    {
+        view.grades = daimyo_store::grades::list(conn, &task)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|grade| grade.grade())
+            .collect();
+    }
+    Ok(view)
 }
 
 fn parse_task_id(value: &str) -> Result<TaskId, Problem> {

@@ -18,6 +18,7 @@ mod events;
 pub mod files;
 mod machine;
 mod metrics;
+mod outcome;
 pub mod session;
 mod store_rows;
 mod supervisor;
@@ -36,6 +37,7 @@ pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};
 pub use engine::Engine;
 pub use machine::{Illegal, TaskInput, next_state};
 pub use metrics::{Metrics, TerminalObservation};
+pub use outcome::grades_of;
 pub use trace::TraceContext;
 pub use view::{CreateTask, ListTasks, Page, TaskView};
 

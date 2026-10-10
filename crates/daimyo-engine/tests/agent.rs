@@ -41,6 +41,10 @@ pub enum Mode {
     Refuse,
     /// End the task in state `failed` with reason `budget`.
     Budget,
+    /// Grade the input's `result`: pass unless it contains `draft`.
+    Grade,
+    /// Draft on the first attempt; final once the input carries feedback.
+    Draft,
 }
 
 /// A running scripted agent.
@@ -153,6 +157,11 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
         Some("budget") => Mode::Budget,
         Some("stubborn") => Mode::Stubborn,
         Some("refuse") => Mode::Refuse,
+        Some("grade") => Mode::Grade,
+        Some("draft") => Mode::Draft,
+        // A grader's input carries the rubric (§6.4), so the test grader
+        // scores it without the caller naming a mode.
+        _ if message.input.get("rubric").is_some() => Mode::Grade,
         _ => Mode::Echo,
     };
     if mode == Mode::Refuse {
@@ -208,6 +217,37 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
             json!({"message": "Budget has been exceeded", "reason": "budget"}),
             true,
         ),
+        Mode::Grade => {
+            // The grade scores the agent's result only: the rubric itself
+            // may name the marker word, and the note stays clean so the
+            // feedback an agent echoes back cannot poison the next grade.
+            let rendered = serde_json::to_string(&input["result"]).unwrap_or_default();
+            let passed = !rendered.contains("draft");
+            status_event(
+                &task_id,
+                TaskState::Completed,
+                json!({"result": {"passed": passed, "criteria": [
+                    {"name": "final", "passed": passed, "note": "scored against the rubric"}
+                ]}}),
+                true,
+            )
+        }
+        Mode::Draft => {
+            // An agent that iterates on feedback (§6.4): the first attempt
+            // is a draft, and the revision after the grader's feedback is
+            // final.
+            let revised = input.get("feedback").is_some();
+            status_event(
+                &task_id,
+                TaskState::Completed,
+                json!({"result": {"text": if revised {
+                    "the final report"
+                } else {
+                    "a draft report"
+                }}}),
+                true,
+            )
+        }
         Mode::Stubborn => {
             return futures::stream::iter([opening, working])
                 .chain(futures::stream::pending())
