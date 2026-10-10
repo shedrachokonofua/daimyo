@@ -12,9 +12,7 @@ use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, ensure_streams};
 use daimyo_store::{Store, agents, workflow_runs, workflows};
-use daimyo_types::events::{
-    CloudEvent, TASK_STATE_V1, TaskSubjectKind, source, task_subject,
-};
+use daimyo_types::events::{CloudEvent, TASK_STATE_V1, TaskSubjectKind, source, task_subject};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -537,9 +535,7 @@ async fn task_state_trigger_fires_for_a_finished_task() {
         )
     };
     let state_subject = task_subject(&org, &project, &agent, &task, TaskSubjectKind::State);
-    world
-        .publish(&state_event("running"), &state_subject)
-        .await;
+    world.publish(&state_event("running"), &state_subject).await;
     world
         .publish(&state_event("succeeded"), &state_subject)
         .await;

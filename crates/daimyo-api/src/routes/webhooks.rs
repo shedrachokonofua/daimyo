@@ -28,8 +28,8 @@ use daimyo_types::ids::OrgName;
 use daimyo_types::problem::{Problem, ProblemKind};
 use sha2::{Digest, Sha256};
 
-use crate::extract::{Path, Bytes};
 use crate::dto::WebhookAccepted;
+use crate::extract::{Bytes, Path};
 use crate::state::{ApiState, not_found};
 
 /// How far an `hmacSha256` request's signed timestamp may stray from the
@@ -38,9 +38,8 @@ pub const TIMESTAMP_TOLERANCE: Duration = Duration::from_secs(5 * 60);
 
 // A replay can arrive as late as the whole tolerance window after the first
 // delivery; the stream must still remember the first one's id by then.
-const _: () = assert!(
-    2 * TIMESTAMP_TOLERANCE.as_secs() < daimyo_events::TRIGGERS_DUPLICATE_WINDOW.as_secs()
-);
+const _: () =
+    assert!(2 * TIMESTAMP_TOLERANCE.as_secs() < daimyo_events::TRIGGERS_DUPLICATE_WINDOW.as_secs());
 
 /// Path parameters of the webhook route.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
@@ -405,14 +404,26 @@ mod tests {
         let body = br#"{"status":"smoke_passed"}"#;
         let tolerance = TIMESTAMP_TOLERANCE.as_secs() as i64;
         for at in [NOW - tolerance, NOW + tolerance] {
-            verify(&hmac_hook(), &secrets, &signed(b"hmac-key", at, body), body, NOW)
-                .await
-                .expect("a timestamp at the edge of the tolerance verifies");
+            verify(
+                &hmac_hook(),
+                &secrets,
+                &signed(b"hmac-key", at, body),
+                body,
+                NOW,
+            )
+            .await
+            .expect("a timestamp at the edge of the tolerance verifies");
         }
         for at in [NOW - tolerance - 1, NOW + tolerance + 1] {
-            let refused = verify(&hmac_hook(), &secrets, &signed(b"hmac-key", at, body), body, NOW)
-                .await
-                .expect_err("a timestamp outside the tolerance is refused");
+            let refused = verify(
+                &hmac_hook(),
+                &secrets,
+                &signed(b"hmac-key", at, body),
+                body,
+                NOW,
+            )
+            .await
+            .expect_err("a timestamp outside the tolerance is refused");
             assert!(matches!(refused.kind, ProblemKind::Unauthenticated));
         }
     }

@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use daimyo_events::{
     DUPLICATE_WINDOW, LIMITS_MAX_AGE, NatsConfig, NatsConn, NatsRouter, OutboxPublisher,
-    TRIGGERS_DUPLICATE_WINDOW, TRIGGERS_MAX_AGE, ensure_streams, publish_batch,
-    task_event_stream, workflow_event_stream,
+    TRIGGERS_DUPLICATE_WINDOW, TRIGGERS_MAX_AGE, ensure_streams, publish_batch, task_event_stream,
+    workflow_event_stream,
 };
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::task_events;

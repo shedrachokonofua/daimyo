@@ -493,7 +493,9 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                 {
                     Ok(()) => {}
                     Err(StartError::Unavailable(problem)) => return Err(problem),
-                    Err(StartError::Step(error)) => fail_start(&mut tx, &run, &ready, &error).await?,
+                    Err(StartError::Step(error)) => {
+                        fail_start(&mut tx, &run, &ready, &error).await?
+                    }
                 }
             }
             workflow_runs::release_lease(&mut tx, &run.id, true)
@@ -902,10 +904,9 @@ async fn start_step(
                     CreateTaskRequest {
                         org: org.clone(),
                         project: project.clone(),
-                        agent: agent
-                            .agent
-                            .parse()
-                            .map_err(|err| StartError::Step(format!("{path}.agent.agent: {err}")))?,
+                        agent: agent.agent.parse().map_err(|err| {
+                            StartError::Step(format!("{path}.agent.agent: {err}"))
+                        })?,
                         operation: agent.operation.parse().map_err(|err| {
                             StartError::Step(format!("{path}.agent.operation: {err}"))
                         })?,
@@ -1191,8 +1192,9 @@ async fn start_child(
         .await
         .map_err(into_problem)?
         .ok_or_else(|| StartError::Step(format!("workflow {name} is not mirrored")))?;
-    let spec: WorkflowSpec = serde_json::from_value(child_row.spec)
-        .map_err(|err| StartError::Step(format!("workflow {name} has an unreadable spec: {err}")))?;
+    let spec: WorkflowSpec = serde_json::from_value(child_row.spec).map_err(|err| {
+        StartError::Step(format!("workflow {name} has an unreadable spec: {err}"))
+    })?;
     let id = ulid::Ulid::generate().to_string();
     let deadline = spec
         .timeout

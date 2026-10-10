@@ -161,9 +161,7 @@ impl Supervisor {
             TaskState::Admitted => self.start(shutdown).await,
             // A task that was waiting for cluster capacity holds no instance
             // yet: its launch resumes instead of a reattach.
-            TaskState::Starting if self.row.backend_handle.is_none() => {
-                self.start(shutdown).await
-            }
+            TaskState::Starting if self.row.backend_handle.is_none() => self.start(shutdown).await,
             TaskState::Starting | TaskState::Running | TaskState::Canceling => {
                 self.reattach(shutdown).await
             }
@@ -215,8 +213,11 @@ impl Supervisor {
         self.transition(TaskInput::Cancel { deadline: false }, TaskPatch::default())
             .await?;
         if self.row.state == TaskState::Canceling {
-            self.transition(TaskInput::CancelDone { deadline: false }, TaskPatch::default())
-                .await?;
+            self.transition(
+                TaskInput::CancelDone { deadline: false },
+                TaskPatch::default(),
+            )
+            .await?;
         }
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
@@ -662,7 +663,11 @@ impl Supervisor {
                         "the result is {bytes} bytes, over the {} byte limit",
                         self.deps.cfg.caps.max_result_bytes
                     );
-                    (TaskInput::LimitExceeded, TaskPatch::default(), Some(message))
+                    (
+                        TaskInput::LimitExceeded,
+                        TaskPatch::default(),
+                        Some(message),
+                    )
                 } else {
                     let input = TaskInput::Result {
                         valid: self.result_valid(&result),
@@ -889,8 +894,12 @@ impl Supervisor {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
         }
-        self.transition_noted(TaskInput::StartFailed, TaskPatch::default(), Some(err.to_string()))
-            .await?;
+        self.transition_noted(
+            TaskInput::StartFailed,
+            TaskPatch::default(),
+            Some(err.to_string()),
+        )
+        .await?;
         Ok(SuperviseOutcome::Terminal(TaskState::Failed))
     }
 
@@ -1328,11 +1337,18 @@ mod tests {
                 token: SecretString::new("glpat-issues"),
             }],
         );
-        let env = super::agent_env(&context, &grants, &crate::TraceContext::for_task(&context.id));
+        let env = super::agent_env(
+            &context,
+            &grants,
+            &crate::TraceContext::for_task(&context.id),
+        );
         assert_eq!(
             env.get("DAIMYO_HTTP_GITLAB_ISSUES_URL").map(String::as_str),
             Some("http://127.0.0.1:15004/gitlab-issues")
         );
-        assert!(!env.values().any(|value| value.contains("glpat")), "no secret in the env");
+        assert!(
+            !env.values().any(|value| value.contains("glpat")),
+            "no secret in the env"
+        );
     }
 }

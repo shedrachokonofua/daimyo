@@ -913,7 +913,11 @@ async fn end_seeded_task(fixture: &Fixture) -> TaskId {
     let task = seeded_task(fixture).await;
     let org = OrgName::new(ORG).unwrap();
     let project = ProjectName::new(PROJECT).unwrap();
-    let mut tx = fixture.store.engine_tx().await.expect("an engine transaction");
+    let mut tx = fixture
+        .store
+        .engine_tx()
+        .await
+        .expect("an engine transaction");
     daimyo_store::tasks::transition(
         &mut tx,
         &task,
@@ -952,8 +956,14 @@ async fn task_events_resumed_after_the_end_of_an_ended_task_close() {
         .headers_mut()
         .insert("last-event-id", "1".parse().unwrap());
     for (name, request) in [
-        ("after = the last id", request("GET", &format!("{path}?after=1"), Some(&token), None)),
-        ("after past the last id", request("GET", &format!("{path}?after=99"), Some(&token), None)),
+        (
+            "after = the last id",
+            request("GET", &format!("{path}?after=1"), Some(&token), None),
+        ),
+        (
+            "after past the last id",
+            request("GET", &format!("{path}?after=99"), Some(&token), None),
+        ),
         ("Last-Event-ID = the last id", by_header),
     ] {
         let response = fixture.call(request).await;
@@ -961,15 +971,24 @@ async fn task_events_resumed_after_the_end_of_an_ended_task_close() {
         let body = tokio::time::timeout(std::time::Duration::from_secs(1), raw_body(response))
             .await
             .unwrap_or_else(|_| panic!("{name}: the stream closes within 1s"));
-        assert!(body.is_empty(), "{name}: no events, got {:?}", String::from_utf8_lossy(&body));
+        assert!(
+            body.is_empty(),
+            "{name}: no events, got {:?}",
+            String::from_utf8_lossy(&body)
+        );
     }
     // From the start, the terminal event is replayed and the stream closes.
-    let response = fixture.call(request("GET", &path, Some(&token), None)).await;
+    let response = fixture
+        .call(request("GET", &path, Some(&token), None))
+        .await;
     let body = tokio::time::timeout(std::time::Duration::from_secs(1), raw_body(response))
         .await
         .expect("the full replay closes within 1s");
     let body = String::from_utf8(body).expect("SSE is text");
-    assert!(body.starts_with("id: 1\n"), "the terminal event is replayed: {body}");
+    assert!(
+        body.starts_with("id: 1\n"),
+        "the terminal event is replayed: {body}"
+    );
 }
 
 /// Asserts `response` is an RFC 9457 problem with `status` and the §16 type `slug`.
@@ -988,7 +1007,10 @@ async fn assert_problem(response: axum::response::Response, status: StatusCode, 
         Some(format!("https://daimyo.home.shdr.ch/errors/{slug}").as_str()),
         "{body}"
     );
-    assert_eq!(body.get("status").and_then(Value::as_u64), Some(u64::from(status.as_u16())));
+    assert_eq!(
+        body.get("status").and_then(Value::as_u64),
+        Some(u64::from(status.as_u16()))
+    );
 }
 
 /// Extractor rejections are problems, not axum's plain text (D9).
@@ -1008,8 +1030,18 @@ async fn extractor_rejections_are_problems() {
             .unwrap()
     };
     let cases = [
-        ("a missing field", create("application/json", b"{}".to_vec()), StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"),
-        ("malformed JSON", create("application/json", b"not json".to_vec()), StatusCode::BAD_REQUEST, "invalid-input"),
+        (
+            "a missing field",
+            create("application/json", b"{}".to_vec()),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-input",
+        ),
+        (
+            "malformed JSON",
+            create("application/json", b"not json".to_vec()),
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+        ),
         (
             "a wrong content type",
             create("text/plain", br#"{"input":{"text":"hi"}}"#.to_vec()),
@@ -1018,19 +1050,32 @@ async fn extractor_rejections_are_problems() {
         ),
         (
             "an oversize body",
-            create("application/json", format!(r#"{{"input":{{"text":"{}"}}}}"#, "x".repeat(3 << 20)).into_bytes()),
+            create(
+                "application/json",
+                format!(r#"{{"input":{{"text":"{}"}}}}"#, "x".repeat(3 << 20)).into_bytes(),
+            ),
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid-input",
         ),
         (
             "a bad query parameter",
-            request("GET", &format!("/v1/tasks/{task}/events?after=abc"), Some(&token), None),
+            request(
+                "GET",
+                &format!("/v1/tasks/{task}/events?after=abc"),
+                Some(&token),
+                None,
+            ),
             StatusCode::BAD_REQUEST,
             "invalid-input",
         ),
         (
             "a bad list query parameter",
-            request("GET", &format!("/v1/tasks?org={ORG}&limit=many"), Some(&token), None),
+            request(
+                "GET",
+                &format!("/v1/tasks?org={ORG}&limit=many"),
+                Some(&token),
+                None,
+            ),
             StatusCode::BAD_REQUEST,
             "invalid-input",
         ),

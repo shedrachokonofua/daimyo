@@ -13,8 +13,8 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::TriggerKind;
 use serde_json::json;
 
-use crate::extract::{Json, Path, Query};
 use crate::dto::{CreateTaskRequest, ListTasksQuery, Page, TaskView as TaskDoc};
+use crate::extract::{Json, Path, Query};
 use crate::state::{ApiState, not_found};
 
 /// Path parameters of the task-creation route.

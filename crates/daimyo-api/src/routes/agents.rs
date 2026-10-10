@@ -11,8 +11,8 @@ use daimyo_types::ids::{AgentName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use utoipa::IntoParams;
 
-use crate::extract::Path;
 use crate::dto::{AgentView, Page, RevisionView};
+use crate::extract::Path;
 use crate::state::{ApiState, agent_endpoints, agent_revisions, not_found, unavailable};
 
 /// Path parameters of the org-scoped agent routes.

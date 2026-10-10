@@ -205,7 +205,11 @@ mod tests {
         (status, content_type, body)
     }
 
-    fn post_json(uri: &str, content_type: &str, body: impl Into<Body>) -> axum::http::Request<Body> {
+    fn post_json(
+        uri: &str,
+        content_type: &str,
+        body: impl Into<Body>,
+    ) -> axum::http::Request<Body> {
         axum::http::Request::builder()
             .method("POST")
             .uri(uri)
@@ -234,9 +238,15 @@ mod tests {
             format!("https://daimyo.home.shdr.ch/errors/{slug}"),
             "type, body {body}"
         );
-        assert_eq!(body["status"], expected.as_u16(), "the status member matches");
+        assert_eq!(
+            body["status"],
+            expected.as_u16(),
+            "the status member matches"
+        );
         assert!(
-            body["detail"].as_str().is_some_and(|detail| !detail.is_empty()),
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty()),
             "the problem says what failed: {body}"
         );
     }

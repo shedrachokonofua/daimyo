@@ -5,8 +5,8 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 
-use crate::extract::{Json, Path, Query};
 use crate::dto::{ApprovalDoc, ListApprovalsQuery, Page, ResolveApprovalRequest};
+use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
 
 /// `GET /v1/approvals?assignee=me&state=open`.

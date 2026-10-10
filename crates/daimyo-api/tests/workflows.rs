@@ -633,7 +633,12 @@ async fn published_triggers(fixture: &Fixture) -> u64 {
         .get_stream(format!("TRIGGERS-{}", fixture.org))
         .await
         .expect("the TRIGGERS stream");
-    stream.info().await.expect("stream info").state.last_sequence
+    stream
+        .info()
+        .await
+        .expect("stream info")
+        .state
+        .last_sequence
 }
 
 #[tokio::test]
@@ -667,13 +672,24 @@ async fn replayed_webhook_starts_no_second_workflow_run() {
     let first = fixture
         .call(webhook_request(&fixture.org, body, Some(&good), Some(at)))
         .await;
-    assert_eq!(first.status(), StatusCode::OK, "the first delivery is accepted");
+    assert_eq!(
+        first.status(),
+        StatusCode::OK,
+        "the first delivery is accepted"
+    );
     // The identical request again, and again with the digest in upper case.
     let replay = fixture
         .call(webhook_request(&fixture.org, body, Some(&good), Some(at)))
         .await;
-    assert_eq!(replay.status(), StatusCode::CONFLICT, "the replay is refused");
-    let upper = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), at, body).to_uppercase());
+    assert_eq!(
+        replay.status(),
+        StatusCode::CONFLICT,
+        "the replay is refused"
+    );
+    let upper = format!(
+        "sha256={}",
+        signature(WEBHOOK_SECRET.as_bytes(), at, body).to_uppercase()
+    );
     let replay = fixture
         .call(webhook_request(&fixture.org, body, Some(&upper), Some(at)))
         .await;
@@ -735,7 +751,11 @@ async fn webhook_with_a_stale_timestamp_is_refused() {
     let response = fixture
         .call(webhook_request(&fixture.org, body, Some(&fresh), Some(at)))
         .await;
-    assert_eq!(response.status(), StatusCode::OK, "a fresh timestamp verifies");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a fresh timestamp verifies"
+    );
     assert_eq!(
         published_triggers(&fixture).await,
         1,
@@ -982,7 +1002,10 @@ async fn gitlab_token_webhooks_verify_by_header() {
             .uri(format!("/v1/orgs/{}/webhooks/{WEBHOOK}", fixture.org))
             .header("content-type", "application/json")
             .header("x-gitlab-token", token)
-            .header("x-gitlab-event-uuid", "8b4e9c2e-1f0a-4c55-9d0e-6a2f3b7c1d90")
+            .header(
+                "x-gitlab-event-uuid",
+                "8b4e9c2e-1f0a-4c55-9d0e-6a2f3b7c1d90",
+            )
             .body(Body::from(body.to_vec()))
             .expect("a request builds")
     };

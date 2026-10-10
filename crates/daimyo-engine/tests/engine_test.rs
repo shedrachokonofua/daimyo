@@ -2778,7 +2778,9 @@ impl Backend for QuotaBackend {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         let rejected = self
             .rejections
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
             .is_ok();
         if rejected {
             return Err(LaunchError::Capacity(QUOTA_MESSAGE.to_owned()));
@@ -3004,7 +3006,11 @@ async fn concurrent_creates_with_one_key_make_exactly_one_task() {
             .into_iter()
             .map(|result| result.expect("every racer gets the task").id)
             .collect();
-        assert_eq!(ids.len(), 1, "round {round}: every racer returns one task: {ids:?}");
+        assert_eq!(
+            ids.len(),
+            1,
+            "round {round}: every racer returns one task: {ids:?}"
+        );
         assert_eq!(count_tasks(&harness, None).await, round, "one key, one row");
     }
 }
@@ -3095,7 +3101,10 @@ async fn a_retry_after_a_quota_rejection_is_admitted_once_capacity_frees() {
         .create_task(&principal, &retried)
         .await
         .expect("replay");
-    assert_eq!(replay.id, admitted.id, "the admitted retry now owns the key");
+    assert_eq!(
+        replay.id, admitted.id,
+        "the admitted retry now owns the key"
+    );
     assert_eq!(count_tasks(&harness, Some("rejected")).await, 2);
     assert_eq!(count_tasks(&harness, Some("admitted")).await, 1);
 }
@@ -3159,7 +3168,10 @@ async fn a_deadline_over_the_maximum_is_invalid_input() {
     // `created_at` is the database's transaction start, the deadline the
     // engine's clock a moment later: equal to 8h up to that gap.
     let gap = (task.deadline - task.created_at - chrono::Duration::hours(8)).abs();
-    assert!(gap < chrono::Duration::minutes(1), "8h deadline, off by {gap}");
+    assert!(
+        gap < chrono::Duration::minutes(1),
+        "8h deadline, off by {gap}"
+    );
 }
 
 #[tokio::test]

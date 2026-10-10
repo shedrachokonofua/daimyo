@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::extract::Path;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
@@ -15,7 +16,6 @@ use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::TaskId;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
-use crate::extract::Path;
 
 /// Path parameters of the artifact routes.
 #[derive(serde::Deserialize, utoipa::IntoParams)]

@@ -356,8 +356,12 @@ fn a_quota_rejection_is_a_capacity_error() {
     assert!(error.is_capacity(), "{error}");
     assert!(error.to_string().contains("exceeded quota"), "{error}");
 
-    let denied = crate::kata::create_error(api_error(403, "pods is forbidden: violates PodSecurity"));
-    assert!(!denied.is_capacity(), "other denials stay permanent: {denied}");
+    let denied =
+        crate::kata::create_error(api_error(403, "pods is forbidden: violates PodSecurity"));
+    assert!(
+        !denied.is_capacity(),
+        "other denials stay permanent: {denied}"
+    );
 }
 
 #[cfg(test)]

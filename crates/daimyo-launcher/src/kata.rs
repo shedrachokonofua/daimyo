@@ -340,7 +340,9 @@ where
 /// other rejection is a Kubernetes error.
 pub(crate) fn create_error(error: kube::Error) -> LaunchError {
     match error {
-        kube::Error::Api(status) if status.code == 403 && status.message.contains("exceeded quota") => {
+        kube::Error::Api(status)
+            if status.code == 403 && status.message.contains("exceeded quota") =>
+        {
             LaunchError::Capacity(status.message.clone())
         }
         error => LaunchError::Kubernetes(error),

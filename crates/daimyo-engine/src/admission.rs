@@ -743,7 +743,9 @@ fn compute_deadline(
 ) -> Result<Duration, Problem> {
     if let Some(requested) = requested {
         if requested.is_zero() {
-            return Err(invalid_deadline("deadline must be greater than 0s".to_owned()));
+            return Err(invalid_deadline(
+                "deadline must be greater than 0s".to_owned(),
+            ));
         }
         if requested > cfg.deadline_max {
             return Err(invalid_deadline(format!(

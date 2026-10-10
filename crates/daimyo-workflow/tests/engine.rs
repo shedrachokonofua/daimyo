@@ -1567,7 +1567,11 @@ async fn canceling_a_run_cancels_its_step_tasks_and_child_runs() {
     assert_eq!(world.launcher.state(&work), TaskState::Running);
     assert_eq!(world.launcher.state(&deep), TaskState::Running);
 
-    let view = world.admission().cancel(&user(), &id).await.expect("cancel");
+    let view = world
+        .admission()
+        .cancel(&user(), &id)
+        .await
+        .expect("cancel");
     assert_eq!(view.state, "canceled");
     assert_eq!(world.launcher.state(&work), TaskState::Canceled);
     assert_eq!(world.launcher.state(&deep), TaskState::Canceled);
@@ -1747,7 +1751,10 @@ async fn a_cel_error_in_a_step_input_fails_the_step_and_runs_on_failure() {
     let work = step_row(&world.store, &id, "steps.work").await;
     assert_eq!(work.state, WorkflowStepState::Failed);
     let error = work.error.expect("error");
-    assert!(error.contains("missing"), "error names the CEL failure: {error}");
+    assert!(
+        error.contains("missing"),
+        "error names the CEL failure: {error}"
+    );
     assert!(
         !world
             .launcher
