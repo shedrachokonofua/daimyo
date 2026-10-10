@@ -26,7 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+daimyo-telemetry.workspace = true
 thiserror.workspace = true
 # Selects the workspace-wide rustls crypto provider (aws-lc-rs) at startup.
 rustls = { workspace = true, features = ["aws-lc-rs"] }
@@ -38,6 +38,8 @@ daimyo-archive.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 axum.workspace = true
 ulid.workspace = true

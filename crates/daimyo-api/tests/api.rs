@@ -995,6 +995,102 @@ async fn metrics_expose_every_section_15_4_name() {
     }
 }
 
+/// The value of the sample `series` in a Prometheus exposition.
+fn sample(body: &str, series: &str) -> Option<f64> {
+    body.lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Regression (J-D4): the gauges that had no callers move with the store and
+/// JetStream on every scrape.
+#[tokio::test]
+async fn a_scrape_refreshes_the_sandbox_approval_and_trigger_gauges() {
+    let fixture = Fixture::new().await;
+    let org = OrgName::new(ORG).unwrap();
+    let scrape = || async {
+        let response = fixture
+            .metrics
+            .clone()
+            .oneshot(request("GET", "/metrics", None, None))
+            .await
+            .expect("the metrics router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(raw_body(response).await).expect("metrics are text")
+    };
+    let before = scrape().await;
+    assert_eq!(sample(&before, r#"daimyo_active_sandboxes{org="seven30"}"#), Some(0.0));
+    assert_eq!(sample(&before, r#"daimyo_approvals_open{org="seven30"}"#), Some(0.0));
+
+    let mut tx = fixture.store.org_tx(&org).await.expect("an org transaction");
+    daimyo_store::sandboxes::insert(
+        &mut tx,
+        &daimyo_store::sandboxes::NewSandbox {
+            id: ulid::Ulid::generate().to_string(),
+            org: org.clone(),
+            class: SANDBOX_CLASS.to_owned(),
+            owner_kind: daimyo_store::sandboxes::OwnerKind::Principal,
+            owner: "user:alice".to_owned(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            labels: json!({}),
+        },
+    )
+    .await
+    .expect("the sandbox is written");
+    daimyo_store::approvals::insert(
+        &mut tx,
+        &daimyo_store::approvals::NewApproval {
+            id: ulid::Ulid::generate().to_string(),
+            org: ORG.to_owned(),
+            project: PROJECT.to_owned(),
+            workflow_run_id: ulid::Ulid::generate().to_string(),
+            step_path: "steps.gate".to_owned(),
+            title: "ship it?".to_owned(),
+            description: None,
+            assignees: vec!["user:alice".to_owned()],
+            form: json!({}),
+            decisions: vec!["accept".to_owned()],
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("the approval is written");
+    tx.commit().await.expect("the rows commit");
+
+    // Create the org's trigger consumers and drain them, then leave one
+    // external event unconsumed on the work queue.
+    let nats = NatsRouter::connect(&NatsConfig {
+        default: NatsConn {
+            url: nats_url(),
+            auth: daimyo_events::NatsAuth::None,
+        },
+        orgs: Default::default(),
+    })
+    .await
+    .expect("nats connects");
+    daimyo_workflow::TriggerConsumer::new(
+        workflow_deps(&fixture.store),
+        Arc::new(BaselineAuthz),
+        nats.clone(),
+    )
+    .poll_org(&org)
+    .await
+    .expect("the trigger consumers exist");
+    nats.for_org(&org)
+        .publish(format!("daimyo.{ORG}.ext.metrics-probe"), "{}".into())
+        .await
+        .expect("the event publishes")
+        .await
+        .expect("the event is stored");
+
+    let after = scrape().await;
+    assert_eq!(sample(&after, r#"daimyo_active_sandboxes{org="seven30"}"#), Some(1.0));
+    assert_eq!(sample(&after, r#"daimyo_approvals_open{org="seven30"}"#), Some(1.0));
+    let pending = sample(&after, r#"daimyo_trigger_consumer_pending{org="seven30"}"#)
+        .expect("the trigger gauge has a sample");
+    assert!(pending >= 1.0, "the unconsumed event is pending: {pending}");
+}
+
 #[tokio::test]
 async fn task_creation_and_denial_append_audit_rows() {
     let fixture = Fixture::new().await;

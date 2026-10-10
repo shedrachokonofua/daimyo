@@ -31,6 +31,52 @@ pub type ProxyClient = Client<HttpConnector, Incoming>;
 /// An upstream client for bodies the MCP allowlist read whole (§9.1).
 pub type BufferedClient = Client<HttpConnector, Full<Bytes>>;
 
+/// The W3C trace-context header the proxy continues (§15.4).
+const TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
+
+/// The task's root span, from the pod's `TRACEPARENT` (§13.3), read once.
+pub fn task_root() -> Option<&'static str> {
+    static ROOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| std::env::var(daimyo_types::contract::env::TRACEPARENT).ok())
+        .as_deref()
+}
+
+/// Opens the span of one proxied call and propagates it upstream (§15.4).
+///
+/// The span continues the caller's `traceparent` when it sent a valid one,
+/// else the task's root span (`root`). The upstream request carries this
+/// span's `traceparent`, or the parent's when spans are not exported, so the
+/// upstream joins the task's trace either way. Log lines inside the span
+/// carry `task_id` and `trace_id`.
+pub fn trace<B>(request: &mut Request<B>, task: &str, root: Option<&str>) -> tracing::Span {
+    let parent = request
+        .headers()
+        .get(&TRACEPARENT)
+        .and_then(|value| value.to_str().ok())
+        .into_iter()
+        .chain(root)
+        .find_map(|value| {
+            daimyo_telemetry::parse_traceparent(value).map(|context| (value.trim().to_owned(), context))
+        });
+    let span = tracing::info_span!(
+        "sidecar.proxy",
+        task_id = task,
+        trace_id = tracing::field::Empty,
+        method = %request.method(),
+        path = %request.uri().path(),
+    );
+    let Some((parent, context)) = parent else {
+        return span;
+    };
+    span.record("trace_id", format!("{:032x}", context.trace_id()));
+    daimyo_telemetry::set_remote_parent(&span, &parent);
+    let outbound = daimyo_telemetry::traceparent_of(&span).unwrap_or(parent);
+    if let Ok(value) = http::HeaderValue::from_str(&outbound) {
+        request.headers_mut().insert(TRACEPARENT, value);
+    }
+    span
+}
+
 /// Builds the upstream client used by every proxy listener.
 pub fn client() -> ProxyClient {
     Client::builder(TokioExecutor::new()).build(HttpConnector::new())
@@ -323,5 +369,70 @@ mod tests {
         );
         let root: http::Uri = "http://mcp.internal:8100".parse().unwrap();
         assert_eq!(join_upstream(&root, "").unwrap(), "http://mcp.internal:8100/");
+    }
+
+    const ROOT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    const CALLER: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
+
+    fn request(traceparent: Option<&str>) -> Request<()> {
+        let mut builder = Request::builder().uri("/v1/chat/completions");
+        if let Some(value) = traceparent {
+            builder = builder.header("traceparent", value);
+        }
+        builder.body(()).unwrap()
+    }
+
+    fn outbound(request: &Request<()>) -> Option<&str> {
+        request
+            .headers()
+            .get("traceparent")
+            .map(|value| value.to_str().unwrap())
+    }
+
+    #[test]
+    fn a_call_without_trace_context_continues_the_task_root() {
+        let mut request = request(None);
+        let _span = trace(&mut request, "01TASK", Some(ROOT));
+        assert_eq!(outbound(&request), Some(ROOT));
+    }
+
+    #[test]
+    fn a_caller_traceparent_wins_over_the_root_and_garbage_falls_back() {
+        let mut from_caller = request(Some(CALLER));
+        let _span = trace(&mut from_caller, "01TASK", Some(ROOT));
+        assert_eq!(outbound(&from_caller), Some(CALLER));
+
+        let mut garbage = request(Some("not-a-traceparent"));
+        let _span = trace(&mut garbage, "01TASK", Some(ROOT));
+        assert_eq!(outbound(&garbage), Some(ROOT));
+
+        let mut untraced = request(None);
+        let _span = trace(&mut untraced, "01TASK", None);
+        assert_eq!(outbound(&untraced), None);
+    }
+
+    /// With spans exported, each proxied call is a child span of the caller's
+    /// context and the upstream sees that child.
+    #[test]
+    fn an_exported_proxy_span_is_the_child_the_upstream_sees() {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = daimyo_telemetry::tracer_provider("daimyo-sidecar", exporter.clone());
+        let mut request = request(Some(CALLER));
+        tracing::subscriber::with_default(
+            daimyo_telemetry::subscriber("daimyo-sidecar", std::io::sink, Some(&provider)),
+            || drop(trace(&mut request, "01TASK", Some(ROOT))),
+        );
+        provider.force_flush().unwrap();
+        let caller = daimyo_telemetry::parse_traceparent(CALLER).unwrap();
+        let sent = daimyo_telemetry::parse_traceparent(outbound(&request).unwrap()).unwrap();
+        assert_eq!(sent.trace_id(), caller.trace_id());
+        assert_ne!(sent.span_id(), caller.span_id());
+        let spans = exporter.get_finished_spans().unwrap();
+        let span = spans
+            .iter()
+            .find(|span| span.name == "sidecar.proxy")
+            .expect("the proxy span is exported");
+        assert_eq!(span.span_context.span_id(), sent.span_id());
+        assert_eq!(span.parent_span_id, caller.span_id());
     }
 }

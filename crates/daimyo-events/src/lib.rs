@@ -18,5 +18,5 @@ pub use nats::{
     DUPLICATE_WINDOW, LIMITS_MAX_AGE, NatsAuth, NatsConfig, NatsConn, NatsRouter,
     TRIGGERS_MAX_AGE, ensure_streams,
 };
-pub use outbox::{OutboxPublisher, publish_batch};
+pub use outbox::{OutboxPublisher, PublishObserver, publish_batch};
 pub use stream::{task_event_stream, workflow_event_stream};

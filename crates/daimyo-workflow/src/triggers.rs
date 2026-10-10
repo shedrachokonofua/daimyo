@@ -46,6 +46,33 @@ const MAX_DELIVER: i64 = 10;
 /// How long an unacknowledged message waits before redelivery.
 const ACK_WAIT: Duration = Duration::from_secs(30);
 
+/// The org's durable consumers: `(stream, durable name, filter, deliver)`.
+///
+/// The work queue of external events, and the task and workflow state
+/// streams that `Agent`/`Workflow` triggers and `waitEvent` steps watch.
+fn consumers(org: &OrgName) -> [(String, String, String, DeliverPolicy); 3] {
+    [
+        (
+            format!("TRIGGERS-{org}"),
+            format!("triggers-{org}"),
+            format!("daimyo.{org}.ext.>"),
+            DeliverPolicy::All,
+        ),
+        (
+            format!("TASKS-{org}"),
+            format!("state-triggers-{org}"),
+            format!("daimyo.{org}.tasks.>"),
+            DeliverPolicy::New,
+        ),
+        (
+            format!("WORKFLOWS-{org}"),
+            format!("state-triggers-{org}"),
+            format!("daimyo.{org}.>"),
+            DeliverPolicy::New,
+        ),
+    ]
+}
+
 /// Consumes trigger and state events and starts tasks and workflow runs for them (§12.3, W6).
 pub struct TriggerConsumer {
     deps: Arc<WorkflowDeps>,
@@ -107,26 +134,7 @@ impl TriggerConsumer {
             .await
             .map_err(|err| crate::error::TriggerError::Messaging(err.to_string()))?;
         let mut handled = 0;
-        for (stream_name, durable, filter, deliver) in [
-            (
-                format!("TRIGGERS-{org}"),
-                format!("triggers-{org}"),
-                format!("daimyo.{org}.ext.>"),
-                DeliverPolicy::All,
-            ),
-            (
-                format!("TASKS-{org}"),
-                format!("state-triggers-{org}"),
-                format!("daimyo.{org}.tasks.>"),
-                DeliverPolicy::New,
-            ),
-            (
-                format!("WORKFLOWS-{org}"),
-                format!("state-triggers-{org}"),
-                format!("daimyo.{org}.>"),
-                DeliverPolicy::New,
-            ),
-        ] {
+        for (stream_name, durable, filter, deliver) in consumers(org) {
             let Ok(stream) = js.get_stream(&stream_name).await else {
                 continue;
             };
@@ -151,6 +159,24 @@ impl TriggerConsumer {
             handled += self.drain(org, consumer).await;
         }
         Ok(handled)
+    }
+
+    /// Messages the org's trigger consumers have not acknowledged yet, summed
+    /// over its consumers: not yet delivered plus delivered and awaiting an
+    /// ack (§15.4 `trigger_consumer_pending`). A consumer that does not exist
+    /// yet counts as empty.
+    pub async fn pending(nats: &daimyo_events::NatsRouter, org: &OrgName) -> u64 {
+        let js = nats.for_org(org);
+        let mut pending = 0;
+        for (stream_name, durable, _, _) in consumers(org) {
+            let Ok(stream) = js.get_stream(&stream_name).await else {
+                continue;
+            };
+            if let Ok(info) = stream.consumer_info(&durable).await {
+                pending += info.num_pending + info.num_ack_pending as u64;
+            }
+        }
+        pending
     }
 
     /// Fetches and handles one batch from `consumer`.
@@ -346,7 +372,7 @@ impl TriggerConsumer {
             .await
         {
             Ok(started) => {
-                info!(org = %org, agent = %agent, task = %started.id, "agent trigger started a task");
+                info!(org = %org, agent = %agent, task_id = %started.id, "agent trigger started a task");
                 Ok(())
             }
             Err(problem) if retryable(&problem) => Err(TriggerFailure::Retry),

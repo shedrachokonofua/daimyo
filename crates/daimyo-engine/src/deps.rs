@@ -50,7 +50,7 @@ pub trait SandboxCleaner: Send + Sync {
 impl SandboxCleaner for daimyo_sandbox::SandboxService {
     async fn delete_owned_by_task(&self, task: &daimyo_types::ids::TaskId) {
         if let Err(err) = daimyo_sandbox::SandboxService::delete_owned_by_task(self, task).await {
-            tracing::warn!(%task, error = %err, "task-owned sandbox cleanup failed");
+            tracing::warn!(task_id = %task, error = %err, "task-owned sandbox cleanup failed");
         }
     }
 }

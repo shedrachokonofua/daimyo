@@ -201,6 +201,7 @@ impl Admission {
             )
             .await?;
             tx.commit().await.map_err(unavailable)?;
+            self.deps.metrics.observe_rejection(&scope);
             if req.trigger.kind == TriggerKind::Workflow
                 && let Some(hook) = &self.deps.workflow
             {
@@ -251,6 +252,7 @@ impl Admission {
             )
             .await?;
             tx.commit().await.map_err(unavailable)?;
+            self.deps.metrics.observe_rejection("budget");
             if req.trigger.kind == TriggerKind::Workflow
                 && let Some(hook) = &self.deps.workflow
             {
@@ -311,6 +313,14 @@ impl Admission {
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
+        // The task's root span starts the trace every replica derives (§15.4).
+        crate::TraceContext::for_task(&task).record_root(
+            &task,
+            req.org.as_str(),
+            req.project.as_str(),
+            req.agent.as_str(),
+            req.operation.as_str(),
+        );
         TaskView::from_row(&transitioned.task).map_err(row_unreadable)
     }
 

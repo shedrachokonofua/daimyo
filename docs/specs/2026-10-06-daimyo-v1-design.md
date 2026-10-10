@@ -886,9 +886,9 @@ A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm
 
 ### 15.4 Telemetry
 
-- Traces: OpenTelemetry OTLP to aether's collector. Root span per task; `traceparent` passed in the A2A request and `TRACEPARENT`; sidecar spans per proxied call.
-- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}`, `active_tasks`, `active_sandboxes`, `spend_usd_total{org,project,agent}`, `lease_adoptions_total`, `outbox_lag_seconds`, `outbox_failing_rows{org}`, `trigger_consumer_pending`, `workflow_steps_total{type,state}`, `approvals_open`.
-- Logs: JSON with `org`, `project`, `agent`, `task_id`, `trace_id`.
+- Traces: OpenTelemetry OTLP/HTTP to aether's collector (`[otel] endpoint`); the server installs one subscriber that both logs and exports. Root span `task` per task, started at admission with a trace id and span id derived from the task id (the first 24 bytes of SHA-256 of `daimyo.task.trace/<task id>`), so the supervisor, an adopter on another replica and the pod all name the same trace without storing it; the root links to the admitting request's span. Its `traceparent` goes on every A2A request and into `TRACEPARENT` for the agent and the sidecar. The sidecar opens a span per proxied call, child of the caller's `traceparent` (else of `TRACEPARENT`), forwards that span's `traceparent` upstream, and exports to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which the launcher sets from `[otel] endpoint`.
+- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}` (`org`, `project`, `agent` quotas, `budget`, `sessions`), `active_tasks{org}`, `active_sandboxes{org}`, `spend_usd_total{org,project,agent}` (USD, fractional), `lease_adoptions_total{result}` (`adopted`, `missed`), `outbox_lag_seconds{org}` (commit to JetStream ack, per published row), `outbox_failing_rows{org}`, `trigger_consumer_pending{org}`, `workflow_steps_total{type,state}` (per published step event), `approvals_open{org}`. The gauges are refreshed from the store and JetStream on every scrape. The chart annotates server pods with `prometheus.io/scrape` and can create a Prometheus Operator `ServiceMonitor` (`metrics.serviceMonitor.enabled`).
+- Logs: JSON, one flat object per line: `timestamp`, `level`, `target`, `message`, the event's fields and the fields of its enclosing spans. Task-scoped spans carry `org`, `project`, `agent`, `task_id`, `trace_id`.
 
 ## 16. Errors
 

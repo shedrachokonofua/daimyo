@@ -71,7 +71,10 @@ spec:
         - mountPath: /workspace
           name: workspace
   initContainers:
-    - image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
+    - env:
+        - name: TRACEPARENT
+          value: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+      image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
       imagePullPolicy: IfNotPresent
       name: daimyo-sidecar
       ports:

@@ -13,6 +13,8 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 
+use daimyo_types::contract::env;
+
 use crate::spec::{KataConfig, LaunchSpec};
 
 /// Label carrying the org name.
@@ -220,9 +222,28 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
             ..VolumeMount::default()
         });
     }
+    // The sidecar continues the task's trace on every proxied call (§15.4):
+    // the root span the agent also gets, and where to export, if anywhere.
+    let vars: Vec<EnvVar> = [
+        (
+            env::TRACEPARENT,
+            spec.env.get(env::TRACEPARENT).cloned(),
+        ),
+        (env::OTLP_TRACES_ENDPOINT, cfg.otlp_traces_endpoint.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        value.map(|value| EnvVar {
+            name: name.to_owned(),
+            value: Some(value),
+            value_from: None,
+        })
+    })
+    .collect();
     Container {
         name: SIDECAR_CONTAINER.to_owned(),
         image: Some(image.to_owned()),
+        env: (!vars.is_empty()).then_some(vars),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         // Native sidecar: an init container that stays up for the pod's life (§22).
         restart_policy: Some("Always".to_owned()),

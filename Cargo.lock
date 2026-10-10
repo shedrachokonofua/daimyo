@@ -1128,6 +1128,7 @@ dependencies = [
  "daimyo-sandbox",
  "daimyo-store",
  "daimyo-supervise",
+ "daimyo-telemetry",
  "daimyo-types",
  "futures",
  "futures-util",
@@ -1137,6 +1138,7 @@ dependencies = [
  "jsonschema",
  "object_store",
  "opentelemetry",
+ "parking_lot",
  "prometheus",
  "proptest",
  "rand 0.10.3",
@@ -1144,6 +1146,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -1165,6 +1168,7 @@ dependencies = [
  "daimyo-store",
  "daimyo-types",
  "futures",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1287,13 +1291,11 @@ dependencies = [
  "daimyo-sandbox",
  "daimyo-store",
  "daimyo-supervise",
+ "daimyo-telemetry",
  "daimyo-types",
  "daimyo-workflow",
  "k8s-openapi",
  "kube",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "reqwest",
  "rustls",
  "secrecy",
@@ -1306,8 +1308,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
  "url",
 ]
 
@@ -1319,6 +1319,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "daimyo-archive",
+ "daimyo-telemetry",
  "daimyo-types",
  "futures-util",
  "hex",
@@ -1326,6 +1327,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "opentelemetry_sdk",
  "parking_lot",
  "reqwest",
  "rustls",
@@ -1370,6 +1372,21 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "daimyo-telemetry"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "parking_lot",
+ "serde_json",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -42,9 +42,12 @@ rust_decimal.workspace = true
 daimyo-archive.workspace = true
 opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
+sha2.workspace = true
+daimyo-telemetry.workspace = true
 object_store.workspace = true
 
 [dev-dependencies]
+parking_lot.workspace = true
 proptest.workspace = true
 insta.workspace = true
 axum.workspace = true

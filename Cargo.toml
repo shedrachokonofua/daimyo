@@ -40,6 +40,7 @@ daimyo-a2a = { path = "crates/daimyo-a2a", version = "0.1.0" }
 daimyo-api = { path = "crates/daimyo-api", version = "0.1.0" }
 daimyo-archive = { path = "crates/daimyo-archive", version = "0.1.0" }
 daimyo-conformance = { path = "crates/daimyo-conformance", version = "0.1.0" }
+daimyo-telemetry = { path = "crates/daimyo-telemetry", version = "0.1.0" }
 
 # --- async runtime ---------------------------------------------------------
 tokio = { version = "1.53.2", features = ["full"] }

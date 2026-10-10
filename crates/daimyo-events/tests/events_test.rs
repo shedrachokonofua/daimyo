@@ -32,6 +32,16 @@ use daimyo_types::ids::{
 };
 use daimyo_types::task::TaskState;
 
+/// Records what the publisher reports to its observer.
+#[derive(Default)]
+struct Recorded(parking_lot::Mutex<Vec<(String, Duration, String)>>);
+
+impl daimyo_events::PublishObserver for Recorded {
+    fn published(&self, org: &str, lag: Duration, event: &CloudEvent) {
+        self.0.lock().push((org.to_owned(), lag, event.r#type.clone()));
+    }
+}
+
 fn base_url() -> String {
     std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
         panic!(
@@ -290,11 +300,18 @@ async fn unroutable_row_does_not_block_later_rows_and_retries_with_backoff() {
     .await;
     let stuck = ids[0];
 
-    let published = publish_batch(&store, &nats).await.expect("publish");
+    let observer = Recorded::default();
+    let published = publish_batch(&store, &nats, Some(&observer))
+        .await
+        .expect("publish");
     assert_eq!(
         published, 1,
         "the routable row publishes past the stuck one"
     );
+    let observed = observer.0.lock().clone();
+    assert_eq!(observed.len(), 1, "only the acknowledged row is reported");
+    assert_eq!(observed[0].0, org.as_str());
+    assert_eq!(observed[0].2, TASK_STATE_V1);
     assert_eq!(stream_messages(&nats, &org, "TASKS").await, 1);
     assert!(
         unpublished(&store).await.is_empty(),
@@ -312,7 +329,7 @@ async fn unroutable_row_does_not_block_later_rows_and_retries_with_backoff() {
     }
 
     // Before the backoff passes, a pass leaves the row alone.
-    assert_eq!(publish_batch(&store, &nats).await.expect("publish"), 0);
+    assert_eq!(publish_batch(&store, &nats, None).await.expect("publish"), 0);
     assert_eq!(outbox_row(&store, stuck).await.attempts, 1);
 
     // Once due it is retried, fails again, and backs off longer.
@@ -321,7 +338,7 @@ async fn unroutable_row_does_not_block_later_rows_and_retries_with_backoff() {
         outbox::make_due_all(&mut tx).await.expect("make due");
         tx.commit().await.expect("commit");
     }
-    assert_eq!(publish_batch(&store, &nats).await.expect("retry"), 0);
+    assert_eq!(publish_batch(&store, &nats, None).await.expect("retry"), 0);
     let second = outbox_row(&store, stuck).await;
     assert_eq!(second.attempts, 2);
     let second_retry = second.next_attempt_at.expect("a retry is scheduled");
@@ -355,7 +372,7 @@ async fn audit_session_and_sandbox_events_publish_into_their_streams() {
     )
     .await;
 
-    let published = publish_batch(&store, &nats).await.expect("publish");
+    let published = publish_batch(&store, &nats, None).await.expect("publish");
     assert_eq!(published, 3);
     assert!(unpublished(&store).await.is_empty());
     assert_eq!(
@@ -426,7 +443,7 @@ async fn outbox_row_is_published_once_across_a_crash() {
 
     // First publish acks and marks the row. Unmarking it replays the crash
     // between the ack and the mark committing.
-    let published = publish_batch(&store, &nats).await.expect("publish");
+    let published = publish_batch(&store, &nats, None).await.expect("publish");
     assert_eq!(published, 1);
     assert!(unpublished(&store).await.is_empty());
 
@@ -435,7 +452,7 @@ async fn outbox_row_is_published_once_across_a_crash() {
         outbox::unmark_all(&mut tx).await.expect("unmark");
         tx.commit().await.expect("commit");
     }
-    let republished = publish_batch(&store, &nats).await.expect("republish");
+    let republished = publish_batch(&store, &nats, None).await.expect("republish");
     assert_eq!(republished, 1);
 
     let js = nats.for_org(&org);
@@ -565,7 +582,7 @@ async fn task_event_stream_replays_then_tails_without_a_gap() {
     // A live event committed after the replay must arrive exactly once.
     let live = progress_event(&org, &task_id, "more");
     append_progress(&store, &org, &task_id, &live).await;
-    publish_batch(&store, &nats).await.expect("publish live");
+    publish_batch(&store, &nats, None).await.expect("publish live");
 
     let second = next_event(&mut events).await;
     assert_eq!(second.sequence, 3);
@@ -590,7 +607,7 @@ async fn task_event_stream_replays_then_tails_without_a_gap() {
         .expect("to succeeded");
         tx.commit().await.expect("commit");
     }
-    publish_batch(&store, &nats)
+    publish_batch(&store, &nats, None)
         .await
         .expect("publish terminal");
 
@@ -689,7 +706,7 @@ async fn concurrent_task_readers_each_receive_every_event() {
         .expect("to running");
         tx.commit().await.expect("commit");
     }
-    publish_batch(&store, &nats).await.expect("publish running");
+    publish_batch(&store, &nats, None).await.expect("publish running");
 
     let mut readers: Vec<_> = (0..3)
         .map(|_| {
@@ -714,7 +731,7 @@ async fn concurrent_task_readers_each_receive_every_event() {
     for text in ["a", "b", "c", "d"] {
         append_progress(&store, &org, &task_id, &progress_event(&org, &task_id, text)).await;
     }
-    publish_batch(&store, &nats).await.expect("publish progress");
+    publish_batch(&store, &nats, None).await.expect("publish progress");
     {
         let mut tx = store.engine_tx().await.expect("tx");
         tasks::transition(
@@ -734,7 +751,7 @@ async fn concurrent_task_readers_each_receive_every_event() {
         .expect("to succeeded");
         tx.commit().await.expect("commit");
     }
-    publish_batch(&store, &nats)
+    publish_batch(&store, &nats, None)
         .await
         .expect("publish terminal");
 

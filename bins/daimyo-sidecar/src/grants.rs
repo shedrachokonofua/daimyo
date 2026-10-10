@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use daimyo_types::grants::GrantsFile;
+use daimyo_types::ids::TaskId;
 
 /// The grants the proxy is currently enforcing, refreshed from disk.
 pub struct GrantsWatch {
     path: PathBuf,
+    /// The pod's task; a renewal never changes it.
+    task: TaskId,
     state: Mutex<Loaded>,
 }
 
@@ -29,8 +32,14 @@ impl GrantsWatch {
         let bytes = std::fs::read(&path).unwrap_or_default();
         Self {
             path,
+            task: grants.task.clone(),
             state: Mutex::new(Loaded { grants, bytes }),
         }
+    }
+
+    /// The task these grants belong to.
+    pub fn task(&self) -> &TaskId {
+        &self.task
     }
 
     /// The file this watch re-reads.

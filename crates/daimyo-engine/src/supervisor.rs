@@ -24,7 +24,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{Instrument, warn};
 
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
@@ -68,7 +68,7 @@ pub async fn supervise(
     let mut supervisor = match Supervisor::load(&deps, &task).await {
         Ok(supervisor) => supervisor,
         Err(err) => {
-            warn!(%task, error = %err, "supervision could not load the task");
+            warn!(task_id = %task, error = %err, "supervision could not load the task");
             return SuperviseOutcome::LostLease;
         }
     };
@@ -78,7 +78,13 @@ pub async fn supervise(
     // background renewal task exists, so an aborted supervisor leaves exactly
     // one writer behind — the row's last expiry — instead of a task that can
     // revive a lease its replica no longer supervises.
-    supervisor.run(&shutdown).await
+    let span = supervisor.trace.span(
+        &task,
+        supervisor.context.org.as_str(),
+        supervisor.context.project.as_str(),
+        supervisor.context.agent.as_str(),
+    );
+    supervisor.run(&shutdown).instrument(span).await
 }
 
 /// One task's supervision state.
@@ -88,6 +94,9 @@ struct Supervisor {
     row: tasks::TaskRow,
     compiled: CompiledRevision,
     context: TaskContext,
+    /// The task's trace: its `traceparent` goes on every A2A request and
+    /// into the pod's `TRACEPARENT` (§15.4).
+    trace: crate::TraceContext,
     /// Agent events relayed so far, each counted once (the `max_events` cap).
     relayed: u64,
     /// Replayed agent events still to drop from a resubscribed stream (§8.5).
@@ -133,6 +142,7 @@ impl Supervisor {
             row,
             compiled,
             context,
+            trace: crate::TraceContext::for_task(task),
             relayed: 0,
             skip_replayed: 0,
             reattached: 0,
@@ -152,7 +162,7 @@ impl Supervisor {
             Ok(outcome) => outcome,
             Err(StepError::Superseded(state)) => SuperviseOutcome::Terminal(state),
             Err(StepError::Failed(detail)) => {
-                warn!(task = %self.row.id, error = %detail, "supervision failed");
+                warn!(error = %detail, "supervision failed");
                 SuperviseOutcome::LostLease
             }
         }
@@ -192,7 +202,7 @@ impl Supervisor {
             .await?;
 
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
-            .with_traceparent(crate::TraceContext::from_env().traceparent().to_owned());
+            .with_traceparent(self.trace.traceparent());
         match client.message_stream(&self.message()).await {
             Ok(stream) => {
                 let outcome = self.consume_stream(client, stream, shutdown).await?;
@@ -249,7 +259,7 @@ impl Supervisor {
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
-            .with_traceparent(crate::TraceContext::from_env().traceparent().to_owned());
+            .with_traceparent(self.trace.traceparent());
         // The adopter verifies the resubscribe names the recorded A2A task before
         // the tail is consumed: a stream whose opening names a different A2A task
         // belongs to a replaced backend instance, never to this Daimyo task (§8.5).
@@ -261,7 +271,7 @@ impl Supervisor {
         let mut opened = match opened {
             Ok(stream) => stream,
             Err(err) => {
-                warn!(task = %self.row.id, error = %err, "reattach failed; the instance is treated as gone");
+                warn!(error = %err, "reattach failed; the instance is treated as gone");
                 return self.lost().await;
             }
         };
@@ -379,11 +389,11 @@ impl Supervisor {
     ) -> Result<SuperviseOutcome, StepError> {
         let relayed = self.relayed;
         if self.reattached > 0 {
-            warn!(task = %self.row.id, error = %err, relayed, "stream failed; the instance is treated as gone");
+            warn!(error = %err, relayed, "stream failed; the instance is treated as gone");
             return self.lost().await;
         }
         if self.row.a2a_task_id.is_none() {
-            warn!(task = %self.row.id, error = %err, relayed, "stream failed before the A2A task id was recorded; the instance is treated as gone");
+            warn!(error = %err, relayed, "stream failed before the A2A task id was recorded; the instance is treated as gone");
             return self.lost().await;
         }
         let alive = match self.row.backend_handle.clone().map(Handle) {
@@ -393,11 +403,11 @@ impl Supervisor {
         match alive {
             Ok(Some(_)) => {
                 self.reattached += 1;
-                warn!(task = %self.row.id, error = %err, relayed, attempt = self.reattached, "stream severed but the instance is alive; reopening the recorded task's stream once");
+                warn!(error = %err, relayed, attempt = self.reattached, "stream severed but the instance is alive; reopening the recorded task's stream once");
                 Ok(SuperviseOutcome::RetryReattach)
             }
             Ok(None) => {
-                warn!(task = %self.row.id, error = %err, relayed, "stream failed and the instance is gone");
+                warn!(error = %err, relayed, "stream failed and the instance is gone");
                 self.lost().await
             }
             Err(locate_err) => Err(StepError::Failed(locate_err.to_string())),
@@ -544,7 +554,7 @@ impl Supervisor {
                 (TaskInput::Blocked, patch)
             }
             Terminal::Failed { message } => {
-                warn!(task = %self.row.id, %message, "agent reported a failure");
+                warn!(%message, "agent reported a failure");
                 (TaskInput::AgentFailed, TaskPatch::default())
             }
             Terminal::Canceled => (TaskInput::AgentFailed, TaskPatch::default()),
@@ -567,7 +577,7 @@ impl Supervisor {
         if let Some(a2a_task_id) = self.row.a2a_task_id.clone()
             && let Err(err) = client.cancel(&a2a_task_id).await
         {
-            warn!(task = %self.row.id, error = %err, "tasks/cancel failed; the grace period still applies");
+            warn!(error = %err, "tasks/cancel failed; the grace period still applies");
         }
         self.await_agent_stop(stream, deadline).await
     }
@@ -612,7 +622,7 @@ impl Supervisor {
                     .await?
             }
             _ => {
-                warn!(task = %self.row.id, "task never launched and is lost");
+                warn!("task never launched and is lost");
                 self.transition(TaskInput::Launched, TaskPatch::default())
                     .await?;
                 self.transition(TaskInput::StartFailed, TaskPatch::default())
@@ -627,7 +637,7 @@ impl Supervisor {
         &mut self,
         err: impl std::fmt::Display,
     ) -> Result<SuperviseOutcome, StepError> {
-        warn!(task = %self.row.id, error = %err, "task failed to start");
+        warn!(error = %err, "task failed to start");
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
@@ -902,7 +912,7 @@ impl Supervisor {
             task: self.context.clone(),
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
-            env: agent_env(&self.context, &grants),
+            env: agent_env(&self.context, &grants, &self.trace),
             grants,
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.deadline,
@@ -961,7 +971,11 @@ where
 }
 
 /// The non-secret environment the agent container receives (§13.3).
-fn agent_env(context: &TaskContext, grants: &GrantsFile) -> BTreeMap<String, String> {
+fn agent_env(
+    context: &TaskContext,
+    grants: &GrantsFile,
+    trace: &crate::TraceContext,
+) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     vars.insert(env::TASK_ID.to_owned(), context.id.to_string());
     vars.insert(
@@ -978,12 +992,8 @@ fn agent_env(context: &TaskContext, grants: &GrantsFile) -> BTreeMap<String, Str
     );
     vars.insert(env::WORKSPACE.to_owned(), "/workspace".to_owned());
     vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
-    // The task's root-span context (§15.4): read from `TRACEPARENT` at
-    // admission, generated when absent.
-    vars.insert(
-        env::TRACEPARENT.to_owned(),
-        crate::TraceContext::from_env().traceparent().to_owned(),
-    );
+    // The task's root span (§15.4), the same on every launch and adoption.
+    vars.insert(env::TRACEPARENT.to_owned(), trace.traceparent());
     // The task's local MCP endpoints (§9.1, §13.3): absent when it has no
     // `mcp` grants.
     let names: Vec<&str> = grants

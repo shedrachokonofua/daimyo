@@ -91,21 +91,21 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<f64> {
     let task = match row.task_id() {
         Ok(task) => task,
         Err(err) => {
-            warn!(task = %row.id, error = %err, "ledger record skipped: bad task id");
+            warn!(task_id = %row.id, error = %err, "ledger record skipped: bad task id");
             return None;
         }
     };
     let mut tx = match deps.store.engine_tx().await {
         Ok(tx) => tx,
         Err(err) => {
-            warn!(%task, error = %err, "ledger record skipped: no transaction");
+            warn!(task_id = %task, error = %err, "ledger record skipped: no transaction");
             return None;
         }
     };
     let grants = match daimyo_store::grants::list_unrevoked_for_task(&mut tx, &task).await {
         Ok(grants) => grants,
         Err(err) => {
-            warn!(%task, error = %err, "ledger record skipped: grants unreadable");
+            warn!(task_id = %task, error = %err, "ledger record skipped: grants unreadable");
             return None;
         }
     };
@@ -124,23 +124,23 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<f64> {
                 known = true;
             }
             Ok(None) => {}
-            Err(err) => warn!(%task, key = %grant.id, error = %err, "spend read failed"),
+            Err(err) => warn!(task_id = %task, key = %grant.id, error = %err, "spend read failed"),
         }
     }
     let (usd, provisional) = if known { (total, false) } else { (0.0, true) };
     let ledger_row = match ledger_row(row, usd, provisional) {
         Ok(ledger_row) => ledger_row,
         Err(err) => {
-            warn!(%task, error = %err, "ledger record skipped: bad row");
+            warn!(task_id = %task, error = %err, "ledger record skipped: bad row");
             return None;
         }
     };
     if let Err(err) = daimyo_store::ledger::record(&mut tx, &ledger_row).await {
-        warn!(%task, error = %err, "ledger record failed");
+        warn!(task_id = %task, error = %err, "ledger record failed");
         return None;
     }
     if let Err(err) = tx.commit().await {
-        warn!(%task, error = %err, "ledger record did not commit");
+        warn!(task_id = %task, error = %err, "ledger record did not commit");
         return None;
     }
     if known { Some(total) } else { None }
@@ -209,7 +209,7 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
                     known = true;
                 }
                 Ok(None) => {}
-                Err(err) => warn!(task = %stale.task_id, error = %err, "spend re-read failed"),
+                Err(err) => warn!(task_id = %stale.task_id, error = %err, "spend re-read failed"),
             }
         }
         if !known {
@@ -221,11 +221,11 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
             ..stale.clone()
         };
         if let Err(err) = daimyo_store::ledger::record(&mut tx, &updated).await {
-            warn!(task = %updated.task_id, error = %err, "provisional reconciliation failed");
+            warn!(task_id = %updated.task_id, error = %err, "provisional reconciliation failed");
             continue;
         }
         if let Err(err) = tx.commit().await {
-            warn!(task = %updated.task_id, error = %err, "provisional reconciliation did not commit");
+            warn!(task_id = %updated.task_id, error = %err, "provisional reconciliation did not commit");
         }
     }
 }
@@ -233,15 +233,15 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
 /// Revokes the task's grants, idempotently.
 async fn revoke(deps: &Arc<EngineDeps>, task: &TaskId) {
     let Ok(mut tx) = deps.store.engine_tx().await else {
-        warn!(%task, "grant revocation could not start");
+        warn!(task_id = %task, "grant revocation could not start");
         return;
     };
     if let Err(err) = deps.broker.revoke(&mut tx, task).await {
-        warn!(%task, error = %err, "grant revocation failed");
+        warn!(task_id = %task, error = %err, "grant revocation failed");
         return;
     }
     if let Err(err) = tx.commit().await {
-        warn!(%task, error = %err, "grant revocation did not commit");
+        warn!(task_id = %task, error = %err, "grant revocation did not commit");
     }
 }
 
@@ -257,19 +257,19 @@ async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
     let Ok(task) = row.task_id() else { return };
     let handle = daimyo_launcher::Handle(handle_value);
     if let Err(err) = deps.backend.finish(&handle).await {
-        warn!(%task, error = %err, "backend finish failed");
+        warn!(task_id = %task, error = %err, "backend finish failed");
         return;
     }
     let Ok(mut tx) = deps.store.engine_tx().await else {
-        warn!(%task, "backend handle could not be cleared");
+        warn!(task_id = %task, "backend handle could not be cleared");
         return;
     };
     if let Err(err) = tasks::clear_backend_handle(&mut tx, &task).await {
-        warn!(%task, error = %err, "backend handle could not be cleared");
+        warn!(task_id = %task, error = %err, "backend handle could not be cleared");
         return;
     }
     if let Err(err) = tx.commit().await {
-        warn!(%task, error = %err, "backend handle clear did not commit");
+        warn!(task_id = %task, error = %err, "backend handle clear did not commit");
     }
 }
 
@@ -289,7 +289,7 @@ async fn write_archive(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>
     };
     let events = task_events(deps, &task).await;
     if let Err(err) = archive.write(&bucket, &record, &events).await {
-        warn!(%task, error = %err, "archive write failed");
+        warn!(task_id = %task, error = %err, "archive write failed");
     }
 }
 

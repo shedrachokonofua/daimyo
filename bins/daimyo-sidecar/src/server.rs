@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
 use crate::error::Error;
@@ -255,15 +256,19 @@ async fn drive<Svc, B>(
 /// Forwards one request through the listener's first matching route.
 ///
 /// The route is rebuilt from the grants file when that file's mtime changed,
-/// so a renewed Secret takes effect on the next request (X5).
+/// so a renewed Secret takes effect on the next request (X5). The call runs
+/// in its own span, continuing the task's trace (§15.4).
 async fn proxy_request(
     listener: Arc<Listener>,
     grants: Arc<GrantsWatch>,
     client: ProxyClient,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    let span = proxy::trace(&mut request, grants.task().as_str(), proxy::task_root());
     let listener = refreshed(&listener, &grants);
-    Ok(proxy::dispatch(&listener, &client, request).await)
+    Ok(proxy::dispatch(&listener, &client, request)
+        .instrument(span)
+        .await)
 }
 
 /// A listener whose routes match the grants currently on disk.

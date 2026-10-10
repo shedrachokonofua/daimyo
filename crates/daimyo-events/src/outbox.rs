@@ -1,6 +1,7 @@
 //! The outbox publisher: one replica moves committed events to JetStream (D17).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use daimyo_store::outbox::{self, OutboxRow};
@@ -27,16 +28,38 @@ const RETRY_BASE: Duration = Duration::from_secs(1);
 /// Upper bound on a failing row's retry delay.
 const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 
+/// Told about every outbox row JetStream acknowledged (§15.4 metrics).
+///
+/// The publisher is the one place every committed event passes exactly once
+/// (bar a crash between the ack and the mark), so outbox lag and the
+/// per-event counters are observed here.
+pub trait PublishObserver: Send + Sync {
+    /// The row of `org` carrying `event` was acknowledged `lag` after it
+    /// was committed.
+    fn published(&self, org: &str, lag: Duration, event: &CloudEvent);
+}
+
 /// Moves committed `outbox` rows to JetStream, one replica at a time (D17).
 pub struct OutboxPublisher {
     store: Store,
     nats: NatsRouter,
+    observer: Option<Arc<dyn PublishObserver>>,
 }
 
 impl OutboxPublisher {
     /// Builds a publisher over `store` and the per-org NATS connections.
     pub fn new(store: Store, nats: NatsRouter) -> Self {
-        Self { store, nats }
+        Self {
+            store,
+            nats,
+            observer: None,
+        }
+    }
+
+    /// Reports every published row to `observer`.
+    pub fn with_observer(mut self, observer: Arc<dyn PublishObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Holds [`LockKey::Outbox`] and publishes until `shutdown` is cancelled.
@@ -71,7 +94,7 @@ impl OutboxPublisher {
             info!("outbox publisher holds the lock");
             backoff = IDLE;
             while !shutdown.is_cancelled() {
-                match publish_batch(&self.store, &self.nats).await {
+                match publish_batch(&self.store, &self.nats, self.observer.as_deref()).await {
                     Ok(0) => sleep_or_shutdown(&shutdown, IDLE).await,
                     Ok(_) => backoff = IDLE,
                     Err(err) => {
@@ -98,9 +121,15 @@ impl OutboxPublisher {
 /// the remaining rows still publish. Rows are never dropped. Only a store
 /// failure aborts the batch.
 ///
+/// Once the marks commit, `observer` hears about every published row.
+///
 /// Tests call this directly to simulate a crash after the ack and before the
 /// mark commits.
-pub async fn publish_batch(store: &Store, nats: &NatsRouter) -> Result<usize> {
+pub async fn publish_batch(
+    store: &Store,
+    nats: &NatsRouter,
+    observer: Option<&dyn PublishObserver>,
+) -> Result<usize> {
     let mut tx = store.engine_tx().await?;
     let rows = outbox::fetch_unpublished(&mut tx, BATCH).await?;
     if rows.is_empty() {
@@ -110,9 +139,16 @@ pub async fn publish_batch(store: &Store, nats: &NatsRouter) -> Result<usize> {
     // Each org's `ensure_streams` outcome for this batch, `Some(error)` on failure.
     let mut ensured: HashMap<String, Option<String>> = HashMap::new();
     let mut published = Vec::with_capacity(rows.len());
+    let mut acknowledged = Vec::with_capacity(rows.len());
     for row in &rows {
         match publish_row(nats, row, &mut ensured).await {
-            Ok(()) => published.push(row.id),
+            Ok(event) => {
+                published.push(row.id);
+                let lag = (chrono::Utc::now() - row.created_at)
+                    .to_std()
+                    .unwrap_or_default();
+                acknowledged.push((row, lag, event));
+            }
             Err(error) => {
                 let attempts = row.attempts.saturating_add(1);
                 let retry_after = retry_delay(attempts);
@@ -133,15 +169,21 @@ pub async fn publish_batch(store: &Store, nats: &NatsRouter) -> Result<usize> {
     tx.commit()
         .await
         .map_err(|err| Error::Store(daimyo_store::StoreError::Sql(err)))?;
+    if let Some(observer) = observer {
+        for (row, lag, event) in &acknowledged {
+            observer.published(&row.org_id, *lag, event);
+        }
+    }
     Ok(published.len())
 }
 
-/// Publishes one row and waits for its ack; the error is the row's `last_error`.
+/// Publishes one row and waits for its ack, returning the published event;
+/// the error is the row's `last_error`.
 async fn publish_row(
     nats: &NatsRouter,
     row: &OutboxRow,
     ensured: &mut HashMap<String, Option<String>>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<CloudEvent, String> {
     let org = OrgName::new(row.org_id.clone())
         .map_err(|err| format!("invalid org {:?}: {err}", row.org_id))?;
     let js = nats.for_org(&org);
@@ -174,7 +216,7 @@ async fn publish_row(
     // Ack before the row is marked, so a crash here republishes and
     // JetStream drops the duplicate (§12.2).
     ack.await.map_err(|err| Error::Publish(err).to_string())?;
-    Ok(())
+    Ok(event)
 }
 
 /// The delay before retrying a row that has failed `attempts` times: 1s,

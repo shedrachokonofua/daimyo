@@ -52,8 +52,6 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         secrets(&config)?,
     ));
 
-    init_tracing(&config.otel);
-
     let storage = daimyo_archive::StorageConfig {
         endpoint: config.storage.endpoint.clone(),
         access_key_id: config.storage.access_key_id.clone(),
@@ -311,8 +309,11 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     if roles.outbox {
         let outbox_store = store.share();
         let outbox_nats = nats.clone();
+        let outbox_metrics = deps.metrics.clone();
         spawn_supervised(&mut tasks, "outbox publisher", &shutdown, move |shutdown| {
-            let publisher = OutboxPublisher::new(outbox_store.share(), outbox_nats.clone());
+            // Every acknowledged row moves outbox lag and the workflow-step counter (§15.4).
+            let publisher = OutboxPublisher::new(outbox_store.share(), outbox_nats.clone())
+                .with_observer(Arc::new(outbox_metrics.clone()));
             async move {
                 publisher.run(shutdown).await;
                 Ok(())
@@ -456,6 +457,8 @@ async fn backend(config: &Config) -> Result<Arc<dyn Backend>, Error> {
                 ..KataConfig::default()
             };
             cfg.image_pull_secrets = config.launcher.image_pull_secrets.clone();
+            // The sidecar exports its proxy spans where the server does (§15.4).
+            cfg.otlp_traces_endpoint = config.otel.endpoint.clone();
             Ok(Arc::new(KataPodBackend::new(
                 kube::Client::try_default().await.map_err(|err| {
                     Error::Usage(format!("launcher.kind = kata needs a cluster: {err}"))
@@ -855,41 +858,6 @@ fn next_0015_utc(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono:
         midnight
     } else {
         midnight + chrono::Duration::days(1)
-    }
-}
-
-/// Installs the OTLP/HTTP exporter when `otel.endpoint` is set (§15.4).
-///
-/// When absent, tracing stays local-only (the JSON stderr subscriber from
-/// `main`). Failures log and continue: telemetry must never prevent serving.
-fn init_tracing(otel: &crate::config::OtelSection) {
-    use opentelemetry::trace::TracerProvider;
-    use opentelemetry_otlp::WithExportConfig;
-    use tracing_subscriber::layer::SubscriberExt;
-    let Some(endpoint) = otel.endpoint.clone() else {
-        return;
-    };
-    let exporter = match opentelemetry_otlp::SpanExporter::builder()
-        .with_http()
-        .with_endpoint(endpoint.clone())
-        .build()
-    {
-        Ok(exporter) => exporter,
-        Err(err) => {
-            tracing::warn!(%endpoint, error = %err, "otlp exporter not installed");
-            return;
-        }
-    };
-    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .build();
-    opentelemetry::global::set_tracer_provider(provider.clone());
-    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("daimyo-server"));
-    if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer)).is_err()
-    {
-        tracing::warn!("global tracing subscriber already installed; otlp layer skipped");
-    } else {
-        tracing::info!(%endpoint, "otlp exporter installed");
     }
 }
 

@@ -201,8 +201,11 @@ pub mod env {
     pub const WORKSPACE: &str = "DAIMYO_WORKSPACE";
     /// Path of the resolved config bundle, `/run/config/bundle.json`.
     pub const CONFIG: &str = "DAIMYO_CONFIG";
-    /// W3C trace context of the task's root span.
+    /// W3C trace context of the task's root span, on the agent and the sidecar.
     pub const TRACEPARENT: &str = "TRACEPARENT";
+    /// OTLP/HTTP traces endpoint the sidecar exports its proxy spans to,
+    /// set on the sidecar container only when the server exports (§15.4).
+    pub const OTLP_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 
     /// Environment variable name for an `http` grant (`DAIMYO_HTTP_<GRANT>_URL`).
     pub fn http_grant_url(name: &str) -> String {
@@ -448,6 +451,7 @@ mod tests {
         assert_eq!(env::WORKSPACE, "DAIMYO_WORKSPACE");
         assert_eq!(env::CONFIG, "DAIMYO_CONFIG");
         assert_eq!(env::TRACEPARENT, "TRACEPARENT");
+        assert_eq!(env::OTLP_TRACES_ENDPOINT, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
         assert_eq!(
             env::http_grant_url("gitlab-issues"),
             "DAIMYO_HTTP_GITLAB_ISSUES_URL"

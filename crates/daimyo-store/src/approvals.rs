@@ -196,6 +196,21 @@ pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<ApprovalRow
     row.map(|row| approval_row!(row)).transpose()
 }
 
+/// Counts an org's open approvals (§15.4 `approvals_open`).
+pub async fn count_open_by_org(conn: &mut PgConnection, org_id: &str) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!"
+        FROM approvals
+        WHERE org_id = $1 AND state = 'open'
+        "#,
+        org_id
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
 /// Lists open approvals assigned to `assignee` (a user `sub` or `group:<id>`),
 /// newest first.
 pub async fn list_open_by_assignee(

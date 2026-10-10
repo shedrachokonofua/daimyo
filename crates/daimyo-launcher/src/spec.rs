@@ -81,6 +81,9 @@ pub struct KataConfig {
     /// How long `start` waits for sidecar + agent `/readyz` (default 300 s:
     /// first-pull + Kata VM boot can exceed two minutes).
     pub start_timeout_secs: u64,
+    /// OTLP/HTTP traces endpoint the sidecar exports its proxy spans to
+    /// (§15.4); `None` keeps the sidecar's spans local.
+    pub otlp_traces_endpoint: Option<String>,
 }
 
 impl Default for KataConfig {
@@ -92,6 +95,7 @@ impl Default for KataConfig {
             image_pull_secrets: Vec::new(),
             agent_port: daimyo_types::contract::ports::AGENT,
             start_timeout_secs: 300,
+            otlp_traces_endpoint: None,
         }
     }
 }

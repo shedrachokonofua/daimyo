@@ -1080,7 +1080,8 @@ async fn the_same_idempotency_key_returns_the_same_task() {
 #[tokio::test]
 async fn quota_rejection_records_a_rejected_task() {
     let harness = Harness::new(Some(1)).await;
-    let admission = harness.admission(Duration::from_secs(30));
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
     let principal = harness.principal();
 
     let first = admission
@@ -1113,6 +1114,12 @@ async fn quota_rejection_records_a_rejected_task() {
     let _ = tx.commit().await;
     assert_eq!(rejected, 1);
     assert_eq!(reason, "limits");
+    assert!(
+        deps.metrics
+            .render()
+            .contains(r#"daimyo_admission_rejections_total{limit="org"} 1"#),
+        "the rejection is counted under its quota scope"
+    );
 }
 
 #[tokio::test]
@@ -1164,7 +1171,8 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
         .expect("budget set");
     tx.commit().await.expect("budget set");
 
-    let admission = harness.admission(Duration::from_secs(30));
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
     let problem = admission
         .create_task(
             &harness.principal(),
@@ -1190,6 +1198,12 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
     let _ = tx.commit().await;
     assert_eq!(rejected, 1);
     assert_eq!(reason, "budget");
+    assert!(
+        deps.metrics
+            .render()
+            .contains(r#"daimyo_admission_rejections_total{limit="budget"} 1"#),
+        "the rejection is counted under the budget limit"
+    );
 }
 
 #[tokio::test]
@@ -1571,6 +1585,183 @@ async fn killing_the_engine_mid_task_lets_another_replica_finish_it() {
     );
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+/// Regression (J-D10, J-D4): a task has one traceparent. The pod's
+/// `TRACEPARENT` and every A2A request, the launch and the adopter's
+/// resubscribe on another replica alike, name the root span derived from the
+/// task id; the adopter counts the adoption.
+#[tokio::test]
+async fn a_task_keeps_one_traceparent_across_replicas_and_counts_its_adoption() {
+    let harness = Harness::new(None).await;
+    let recorder = TraceparentRecorder::new();
+    let deps = harness.deps_with_backend(LEASE_TTL, recorder.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 4_000})),
+        )
+        .await
+        .expect("admitted");
+
+    let (first, _first_shutdown) = start_engine(deps);
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
+    first.abort();
+    let adopter = harness.deps_with_backend(LEASE_TTL, recorder.clone());
+    let (second, second_shutdown) = start_engine(adopter.clone());
+    let row = harness.terminal(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded);
+
+    let expected = daimyo_engine::TraceContext::for_task(&created.id).traceparent();
+    assert_eq!(recorder.env.lock().clone(), Some(expected.clone()));
+    let seen = recorder.seen.lock().clone();
+    assert!(seen.len() >= 2, "the launch and the resubscribe: {seen:?}");
+    assert!(
+        seen.iter().all(|value| value.as_deref() == Some(expected.as_str())),
+        "every A2A request carries the task's traceparent {expected}: {seen:?}"
+    );
+    assert!(
+        adopter
+            .metrics
+            .render()
+            .contains(r#"daimyo_lease_adoptions_total{result="adopted"} 1"#),
+        "the adopter counts the adoption"
+    );
+}
+
+/// A backend whose echo agents sit behind a recording proxy: it keeps the
+/// launch spec's `TRACEPARENT` and the `traceparent` header of every A2A
+/// request the engine sends.
+struct TraceparentRecorder {
+    inner: daimyo_launcher::FakeBackend,
+    /// Proxy URL per agent URL.
+    proxies: parking_lot::Mutex<std::collections::HashMap<Url, Url>>,
+    /// Each A2A request's `traceparent` header, in arrival order.
+    seen: Seen,
+    /// The launch env's `TRACEPARENT`.
+    env: parking_lot::Mutex<Option<String>>,
+}
+
+impl TraceparentRecorder {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: daimyo_launcher::FakeBackend::new(),
+            proxies: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            seen: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            env: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// The recording proxy in front of `agent`, started on first use.
+    async fn proxy(&self, agent: Url) -> Url {
+        if let Some(proxy) = self.proxies.lock().get(&agent) {
+            return proxy.clone();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the proxy binds");
+        let proxy = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let state = Arc::new(ProxyState {
+            agent: agent.clone(),
+            seen: self.seen.clone(),
+            client: reqwest::Client::new(),
+        });
+        let app = axum::Router::new()
+            .fallback(record_and_forward)
+            .with_state(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        self.proxies.lock().insert(agent, proxy.clone());
+        proxy
+    }
+}
+
+/// The `traceparent` headers a [`TraceparentRecorder`] proxy saw.
+type Seen = Arc<parking_lot::Mutex<Vec<Option<String>>>>;
+
+/// One recording proxy: the agent it fronts and where it records.
+struct ProxyState {
+    agent: Url,
+    seen: Seen,
+    client: reqwest::Client,
+}
+
+/// Records the request's `traceparent` and streams it to the agent.
+async fn record_and_forward(
+    axum::extract::State(state): axum::extract::State<Arc<ProxyState>>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let ProxyState {
+        agent,
+        seen,
+        client,
+    } = &*state;
+    seen.lock().push(
+        request
+            .headers()
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    );
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("the request body reads");
+    let target = agent
+        .join(parts.uri.path_and_query().map_or("/", |pq| pq.as_str()))
+        .expect("the target joins");
+    let mut upstream = client.request(parts.method, target).body(body);
+    for (name, value) in &parts.headers {
+        if name != axum::http::header::HOST {
+            upstream = upstream.header(name, value);
+        }
+    }
+    let response = upstream.send().await.expect("the agent answers");
+    let status = response.status();
+    let mut headers = response.headers().clone();
+    headers.remove(axum::http::header::CONTENT_LENGTH);
+    headers.remove(axum::http::header::TRANSFER_ENCODING);
+    let mut forwarded =
+        axum::response::Response::new(axum::body::Body::from_stream(response.bytes_stream()));
+    *forwarded.status_mut() = status;
+    *forwarded.headers_mut() = headers;
+    forwarded
+}
+
+#[async_trait]
+impl Backend for TraceparentRecorder {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        *self.env.lock() = spec
+            .env
+            .get(daimyo_types::contract::env::TRACEPARENT)
+            .cloned();
+        let (handle, agent) = self.inner.start(spec).await?;
+        Ok((handle, self.proxy(agent).await))
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        match self.inner.locate(handle).await? {
+            Some(agent) => Ok(Some(self.proxy(agent).await)),
+            None => Ok(None),
+        }
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv).await
+    }
 }
 
 /// Regression: the adopter resubscribes and the agent replays its event

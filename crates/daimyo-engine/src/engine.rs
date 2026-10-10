@@ -173,16 +173,22 @@ async fn adoption_loop(
                         .await
                     {
                         Ok(true) => {
-                            info!(%task, state = ?row.state, lease_owner = ?row.lease_owner, "adopted task");
+                            info!(task_id = %task, state = ?row.state, lease_owner = ?row.lease_owner, "adopted task");
                             claimed.push(task);
                         }
-                        Ok(false) => warn!(%task, "adoption claim did not apply"),
-                        Err(err) => warn!(%task, error = %err, "adoption claim failed"),
+                        Ok(false) => {
+                            warn!(task_id = %task, "adoption claim did not apply");
+                            deps.metrics.observe_adoption("missed");
+                        }
+                        Err(err) => warn!(task_id = %task, error = %err, "adoption claim failed"),
                     }
                 }
                 if tx.commit().await.is_err() {
                     warn!("adoption claim did not commit");
                     continue;
+                }
+                for _ in &claimed {
+                    deps.metrics.observe_adoption("adopted");
                 }
                 for task in claimed {
                     if adopted.send(task).await.is_err() {
@@ -208,7 +214,7 @@ fn spawn(
         let token = shutdown.clone();
         supervisors.spawn(async move {
             let outcome = supervisor::supervise(deps, task.clone(), token).await;
-            info!(%task, terminal = ?outcome.terminal_state(), "supervision ended");
+            info!(task_id = %task, terminal = ?outcome.terminal_state(), "supervision ended");
         });
     }
 }

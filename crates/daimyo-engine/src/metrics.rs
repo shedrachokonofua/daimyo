@@ -4,11 +4,24 @@
 //! `daimyo_`) and renders it for `GET /metrics`. Counters and gauges hold
 //! their label values; `task_duration_seconds` and `outbox_lag_seconds` are
 //! histograms with the default buckets.
+//!
+//! Where each instrument moves:
+//! - `tasks_total`, `task_duration_seconds`, `spend_usd_total`: terminal
+//!   settlement ([`Metrics::observe_terminal`]);
+//! - `admission_rejections_total{limit}`: admission's quota (`org`,
+//!   `project`, `agent`), budget (`budget`) and session (`sessions`)
+//!   rejections;
+//! - `lease_adoptions_total{result}`: the adoption scan's claims;
+//! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
+//!   publisher, once per acknowledged row ([`daimyo_events::PublishObserver`]);
+//! - the gauges: refreshed from the store and JetStream on every scrape.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use prometheus::{Encoder, HistogramVec, IntCounterVec, IntGaugeVec, Registry, TextEncoder};
+use daimyo_types::events::CloudEvent;
+use prometheus::{
+    CounterVec, Encoder, HistogramVec, IntCounterVec, IntGaugeVec, Registry, TextEncoder,
+};
 
 /// Every §15.4 instrument: exposition name, help and type.
 const INSTRUMENTS: [(&str, &str, &str); 13] = [
@@ -32,7 +45,7 @@ const INSTRUMENTS: [(&str, &str, &str); 13] = [
     ("daimyo_active_sessions", "Hot sessions.", "gauge"),
     (
         "daimyo_spend_usd_total",
-        "Recorded spend in USD cents by org, project and agent.",
+        "Recorded spend in USD by org, project and agent.",
         "counter",
     ),
     (
@@ -42,7 +55,7 @@ const INSTRUMENTS: [(&str, &str, &str); 13] = [
     ),
     (
         "daimyo_outbox_lag_seconds",
-        "Age of the oldest unpublished outbox row in seconds.",
+        "Seconds from an outbox row's commit to its JetStream acknowledgement.",
         "histogram",
     ),
     (
@@ -87,7 +100,7 @@ pub struct Metrics {
     registry: Registry,
     tasks_total: IntCounterVec,
     admission_rejections_total: IntCounterVec,
-    spend_usd_total: IntCounterVec,
+    spend_usd_total: CounterVec,
     lease_adoptions_total: IntCounterVec,
     workflow_steps_total: IntCounterVec,
     active_tasks: IntGaugeVec,
@@ -99,7 +112,6 @@ pub struct Metrics {
     nats_up: prometheus::IntGauge,
     task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
-    last_values: Arc<Mutex<HashMap<String, f64>>>,
 }
 
 impl Metrics {
@@ -122,10 +134,10 @@ impl Metrics {
             &["limit"],
         )
         .expect("metric names are valid");
-        let spend_usd_total = IntCounterVec::new(
+        let spend_usd_total = CounterVec::new(
             prometheus::Opts::new(
                 "daimyo_spend_usd_total",
-                "Recorded spend in USD cents by org, project and agent.",
+                "Recorded spend in USD by org, project and agent.",
             ),
             &["org", "project", "agent"],
         )
@@ -190,7 +202,7 @@ impl Metrics {
         let outbox_lag_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "daimyo_outbox_lag_seconds",
-                "Age of the oldest unpublished outbox row in seconds.",
+                "Seconds from an outbox row's commit to its JetStream acknowledgement.",
             ),
             &["org"],
         )
@@ -203,10 +215,12 @@ impl Metrics {
         registry
             .register(Box::new(nats_up.clone()))
             .expect("metric names are unique");
+        registry
+            .register(Box::new(spend_usd_total.clone()))
+            .expect("metric names are unique");
         for collector in [
             tasks_total.clone(),
             admission_rejections_total.clone(),
-            spend_usd_total.clone(),
             lease_adoptions_total.clone(),
             workflow_steps_total.clone(),
         ] {
@@ -247,7 +261,6 @@ impl Metrics {
             nats_up,
             task_duration_seconds,
             outbox_lag_seconds,
-            last_values: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -268,17 +281,11 @@ impl Metrics {
         self.task_duration_seconds
             .with_label_values(&[org, project, agent])
             .observe(duration_secs);
-        if let Some(usd) = spend_usd {
-            let cents = (usd * 100.0).round().max(0.0) as u64;
-            if cents > 0 {
-                self.spend_usd_total
-                    .with_label_values(&[org, project, agent])
-                    .inc_by(cents);
-            }
-            self.set_last(
-                format!("spend_usd{{org={org},project={project},agent={agent}}}"),
-                usd,
-            );
+        // A counter only grows: negative or non-finite spend is never added.
+        if let Some(usd) = spend_usd.filter(|usd| usd.is_finite() && *usd > 0.0) {
+            self.spend_usd_total
+                .with_label_values(&[org, project, agent])
+                .inc_by(usd);
         }
     }
 
@@ -289,7 +296,8 @@ impl Metrics {
             .inc();
     }
 
-    /// Records one lease adoption under `result` (`adopted` or `lost`).
+    /// Records one adoption claim under `result`: `adopted` when the claim
+    /// took the lease, `missed` when another writer got there first.
     pub fn observe_adoption(&self, result: &str) {
         self.lease_adoptions_total
             .with_label_values(&[result])
@@ -342,7 +350,7 @@ impl Metrics {
         self.nats_up.set(i64::from(up));
     }
 
-    /// Observes the outbox lag for `org` in seconds.
+    /// Observes one row's outbox lag for `org` in seconds.
     pub fn observe_outbox_lag(&self, org: &str, lag_secs: f64) {
         self.outbox_lag_seconds
             .with_label_values(&[org])
@@ -369,23 +377,19 @@ impl Metrics {
         body
     }
 
-    /// The last exact value recorded under `key`, for tests that need exact
-    /// spend assertions histograms cannot give.
-    #[cfg(test)]
-    pub fn last_value(&self, key: &str) -> Option<f64> {
-        self.last_values
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(key)
-            .copied()
-    }
+}
 
-    /// Records an exact last value under `key`.
-    fn set_last(&self, key: String, value: f64) {
-        self.last_values
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, value);
+impl daimyo_events::PublishObserver for Metrics {
+    /// Every acknowledged outbox row moves `outbox_lag_seconds`; a workflow
+    /// step event also counts one `workflow_steps_total{type,state}`.
+    fn published(&self, org: &str, lag: Duration, event: &CloudEvent) {
+        self.observe_outbox_lag(org, lag.as_secs_f64());
+        if event.r#type == daimyo_types::events::WORKFLOW_STEP_V1
+            && let (Some(step_type), Some(state)) =
+                (event.data["type"].as_str(), event.data["state"].as_str())
+        {
+            self.observe_workflow_step(step_type, state);
+        }
     }
 }
 
@@ -438,5 +442,75 @@ mod tests {
         ] {
             assert!(body.contains(name), "metrics expose {name}");
         }
+    }
+
+    #[test]
+    fn spend_counts_fractions_of_a_cent_in_usd() {
+        let metrics = Metrics::new();
+        let observe = |usd: f64| {
+            metrics.observe_terminal(TerminalObservation {
+                org: "o",
+                project: "p",
+                agent: "a",
+                state: "succeeded",
+                reason: "none",
+                duration_secs: 1.0,
+                spend_usd: Some(usd),
+            })
+        };
+        observe(0.001);
+        let spend = metrics.spend_usd_total.with_label_values(&["o", "p", "a"]);
+        assert!((spend.get() - 0.001).abs() < 1e-12, "{}", spend.get());
+        assert!(
+            metrics
+                .render()
+                .contains(r#"daimyo_spend_usd_total{agent="a",org="o",project="p"} 0.001"#),
+            "the exposition carries USD, not cents"
+        );
+        observe(0.0005);
+        observe(-1.0);
+        assert!((spend.get() - 0.0015).abs() < 1e-12, "{}", spend.get());
+    }
+
+    #[test]
+    fn published_rows_move_outbox_lag_and_workflow_steps() {
+        use daimyo_events::PublishObserver;
+
+        let metrics = Metrics::new();
+        let event = |kind: &str, data: serde_json::Value| {
+            CloudEvent::new(
+                "/orgs/o/projects/p".to_owned(),
+                "workflows/w/runs/r".to_owned(),
+                kind,
+                0,
+                data,
+            )
+        };
+        metrics.published(
+            "o",
+            Duration::from_millis(250),
+            &event(
+                daimyo_types::events::WORKFLOW_STEP_V1,
+                serde_json::json!({"type": "agent", "state": "succeeded"}),
+            ),
+        );
+        metrics.published(
+            "o",
+            Duration::from_secs(2),
+            &event(
+                daimyo_types::events::TASK_STATE_V1,
+                serde_json::json!({"state": "running"}),
+            ),
+        );
+        let lag = metrics.outbox_lag_seconds.with_label_values(&["o"]);
+        assert_eq!(lag.get_sample_count(), 2);
+        assert!((lag.get_sample_sum() - 2.25).abs() < 1e-9);
+        assert_eq!(
+            metrics
+                .workflow_steps_total
+                .with_label_values(&["agent", "succeeded"])
+                .get(),
+            1
+        );
     }
 }

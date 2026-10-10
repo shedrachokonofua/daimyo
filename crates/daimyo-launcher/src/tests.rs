@@ -97,6 +97,37 @@ fn the_task_pod_matches_the_spec() {
     insta::assert_yaml_snapshot!("task-pod", pod);
 }
 
+/// Regression (J-D10): the sidecar had no env, so it could neither continue
+/// the task's trace nor export its spans.
+#[test]
+fn the_sidecar_gets_the_task_trace_and_the_exporter() {
+    let spec = spec();
+    let cfg = KataConfig {
+        otlp_traces_endpoint: Some("http://collector:4318/v1/traces".to_owned()),
+        ..config()
+    };
+    let pod = manifest::task_objects(&spec, &cfg).pod;
+    let sidecar = pod
+        .spec
+        .unwrap()
+        .init_containers
+        .unwrap()
+        .into_iter()
+        .find(|container| container.name == SIDECAR_CONTAINER)
+        .expect("the native sidecar");
+    let vars: BTreeMap<String, String> = sidecar
+        .env
+        .expect("the sidecar has env")
+        .into_iter()
+        .map(|var| (var.name, var.value.expect("literal values only")))
+        .collect();
+    assert_eq!(vars[env::TRACEPARENT], spec.env[env::TRACEPARENT]);
+    assert_eq!(
+        vars[env::OTLP_TRACES_ENDPOINT],
+        "http://collector:4318/v1/traces"
+    );
+}
+
 #[test]
 fn the_agent_container_never_sees_the_grants() {
     let spec = spec();

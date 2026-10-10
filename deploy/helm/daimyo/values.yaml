@@ -227,6 +227,23 @@ service:
   # -- Metrics port (plan M2 Task D: `GET /metrics`, cluster-internal).
   metricsPort: 9090
 
+# -- Prometheus scraping of `GET /metrics` on the metrics port (spec §15.4).
+metrics:
+  # -- Annotate server pods with `prometheus.io/scrape`, `prometheus.io/port`
+  # and `prometheus.io/path`, for Prometheus setups that discover pods by
+  # annotation. Inert where nothing reads them.
+  podAnnotations: true
+  serviceMonitor:
+    # -- Create a Prometheus Operator `ServiceMonitor` (monitoring.coreos.com/v1)
+    # for the `metrics` port of the `-api` Service. Needs the operator's CRDs.
+    enabled: false
+    # -- Scrape interval.
+    interval: 30s
+    # -- Scrape timeout; the scrape refreshes the gauges from the store and JetStream.
+    scrapeTimeout: 10s
+    # -- Extra ServiceMonitor labels, e.g. the label the Prometheus resource's
+    # `serviceMonitorSelector` matches.
+    labels: {}
 # -- PodDisruptionBudget for `daimyo-server` (spec §18.4: tasks survive
 # replica loss via leases, but the API stays available during drains).
 pdb:

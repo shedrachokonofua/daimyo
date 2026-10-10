@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
 pub mod archive;
 pub mod config;
@@ -50,13 +49,20 @@ async fn main() -> ExitCode {
         return probe();
     }
     install_crypto_provider();
-    match run().await {
+    // JSON logs on stderr, and OTLP span export when the launcher passed an
+    // endpoint (§15.4). Never header values.
+    let endpoint = std::env::var(daimyo_types::contract::env::OTLP_TRACES_ENDPOINT).ok();
+    let telemetry = daimyo_telemetry::init("daimyo-sidecar", endpoint.as_deref());
+    let code = match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %error, "sidecar failed");
             ExitCode::FAILURE
         }
-    }
+    };
+    // Flushing blocks on the exporter's last batch.
+    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
+    code
 }
 
 /// `GET http://127.0.0.1:15000/readyz`: exit 0 on 2xx, 1 otherwise.
@@ -114,25 +120,18 @@ fn install_crypto_provider() {
 async fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("snapshot") => {
-            init_tracing();
-            snapshot::snapshot_command(&args[1..]).await
-        }
-        Some("restore") => {
-            init_tracing();
-            snapshot::restore_command(&args[1..]).await
-        }
+        Some("snapshot") => snapshot::snapshot_command(&args[1..]).await,
+        Some("restore") => snapshot::restore_command(&args[1..]).await,
         _ => serve(&args).await,
     }
 }
 
 /// Loads grants and serves until SIGTERM.
 async fn serve(args: &[String]) -> Result<(), Error> {
-    init_tracing();
     let grants_path = grants_arg(args);
     let config = SidecarConfig::load(grants_path.as_deref())?;
     tracing::info!(
-        task = %config.grants.task,
+        task_id = %config.grants.task,
         proxies = config.routes().count(),
         "sidecar starting"
     );
@@ -165,13 +164,3 @@ fn grants_arg(args: &[String]) -> Option<PathBuf> {
     }
 }
 
-/// JSON logs on stderr with method, path, status, bytes, and latency — never header values.
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .init();
-}

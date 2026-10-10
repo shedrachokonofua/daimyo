@@ -13,9 +13,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
 
 use config::{Config, Roles};
+
+/// The `service.name` the server's spans are exported under.
+const SERVICE: &str = "daimyo-server";
 
 /// The Daimyo control-plane server.
 #[derive(Debug, Parser)]
@@ -48,15 +50,33 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     install_crypto_provider();
-    init_tracing();
     let cli = Cli::parse();
-    match run(cli).await {
+    // One global subscriber (§15.4): JSON logs, plus OTLP span export when
+    // `[otel] endpoint` is set, so it is installed once the config is read.
+    let (telemetry, outcome) = match cli.command {
+        Command::Crds => (
+            daimyo_telemetry::init(SERVICE, None),
+            // Generated manifests only; no config is needed.
+            wiring::crds_yaml().map(|yaml| print!("{yaml}")),
+        ),
+        Command::Serve { roles, migrate } => match prepare(cli.config, roles) {
+            Ok((config, roles)) => {
+                let telemetry = daimyo_telemetry::init(SERVICE, config.otel.endpoint.as_deref());
+                (telemetry, serve(config, roles, migrate).await)
+            }
+            Err(error) => (daimyo_telemetry::init(SERVICE, None), Err(error)),
+        },
+    };
+    let code = match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %error, "daimyo-server failed");
             ExitCode::FAILURE
         }
-    }
+    };
+    // Flushing blocks on the exporter's last batch.
+    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
+    code
 }
 
 /// Installs the workspace-wide rustls crypto provider (aws-lc-rs) before any
@@ -72,26 +92,20 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Dispatches the subcommand.
-async fn run(cli: Cli) -> Result<(), Error> {
-    match cli.command {
-        Command::Crds => {
-            // Generated manifests only; no config is needed.
-            print!("{}", wiring::crds_yaml()?);
-            Ok(())
-        }
-        Command::Serve { roles, migrate } => {
-            let config_path = cli.config.ok_or(Error::Usage(
-                "--config or DAIMYO_CONFIG_FILE is required".to_owned(),
-            ))?;
-            let config = Config::load(&config_path)?;
-            let roles = match roles {
-                Some(list) => Roles::parse_list(&list.join(",")).map_err(Error::Usage)?,
-                None => config.roles(),
-            };
-            serve(config, roles, migrate).await
-        }
-    }
+/// Loads the configuration and resolves the roles `serve` starts.
+fn prepare(
+    config_path: Option<PathBuf>,
+    roles: Option<Vec<String>>,
+) -> Result<(Config, Roles), Error> {
+    let config_path = config_path.ok_or(Error::Usage(
+        "--config or DAIMYO_CONFIG_FILE is required".to_owned(),
+    ))?;
+    let config = Config::load(&config_path)?;
+    let roles = match roles {
+        Some(list) => Roles::parse_list(&list.join(",")).map_err(Error::Usage)?,
+        None => config.roles(),
+    };
+    Ok((config, roles))
 }
 
 /// Starts every selected role and waits for SIGTERM.
@@ -129,16 +143,6 @@ fn install_signal_handlers(shutdown: CancellationToken) {
     });
 }
 
-/// JSON logs on stderr; the level comes from `RUST_LOG`, defaulting to `info`.
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_current_span(false)
-        .with_span_list(false)
-        .init();
-}
 
 /// Every failure the server can report at startup.
 #[derive(Debug, thiserror::Error)]
