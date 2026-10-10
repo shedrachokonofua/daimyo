@@ -2,7 +2,7 @@
 
 **Goal.** Exercise every capability Daimyo has today, end to end, on the real aether cluster: real Kata VMs, real LiteLLM (`moira/flash` for every model call), real Keycloak, the real Deskplane MCP server, real S3, NATS and Postgres. Record pass/fail with evidence for each check, fix every defect found, and re-run until green.
 
-**Out of scope until built** (each gets added when its milestone lands): outcomes (§6.4), tool permission policies (§9.4), machines (§11b), files/S3 grant/memory (§11c), schedules (§12.6), script workflows (§11.5).
+**Out of scope until built** (each gets added when its milestone lands): outcomes (§6.4), tool permission policies (§9.4), files/S3 grant/memory (§11c), schedules (§12.6), script workflows (§11.5).
 
 ## Venues
 

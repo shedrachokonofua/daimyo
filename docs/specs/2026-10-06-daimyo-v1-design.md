@@ -19,7 +19,7 @@ v1 runs on Kubernetes with Kata pods, stores declarative configuration as CRDs, 
 
 1. Task any containerized agent, of any framework, behind one contract (§13), one Kata VM per task.
 2. Multi-tenant from day one: org → project → agent, with org isolation enforced in at least two independent layers.
-3. OIDC everywhere: humans and machines authenticate with OIDC; every task gets its own signed workload identity; no static secrets.
+3. OIDC everywhere: humans and services authenticate with OIDC; every task gets its own signed workload identity; no static secrets.
 4. No credential ever enters an agent container: per-task grants are held by a localhost sidecar that the agent calls.
 5. Durable, crash-safe task lifecycle with deadlines, budgets, quotas, and no silent loss of state or events.
 6. Workflows across agents and people: agent steps, approvals, event waits, timers, CEL conditions, parallel/map, loops, sub-workflows.
@@ -31,7 +31,7 @@ v1 runs on Kubernetes with Kata pods, stores declarative configuration as CRDs, 
 
 ### v1 non-goals
 
-Listed with their target version in §23. Most important: no Substrate backend, no network isolation or egress allowlists built into Daimyo, no product event bridge, no delegated OAuth or consent portal, no web console, no Slack.
+Listed with their target version in §23. Most important: no Substrate backend, no network isolation or egress allowlists built into Daimyo, no product event bridge, no delegated OAuth or consent portal, no web console, no Slack, no machines (§11b).
 
 ## 3. Context and constraints
 
@@ -77,7 +77,7 @@ Listed with their target version in §23. Most important: no Substrate backend, 
 flowchart TB
   subgraph Callers
     H[Humans: daimyoctl, MCP clients]
-    M[Machines: Kestra, CI, Foundry, ivy]
+    M[Services: Kestra, CI, Foundry, ivy]
     W[Webhooks: GitLab, product CI]
   end
   subgraph CS[daimyo-system namespace]
@@ -287,7 +287,7 @@ Every request carries a bearer JWT. The API accepts a token only if its `iss` is
 | Principal type | Source | Example |
 |---|---|---|
 | `User` | Human OIDC login (Keycloak) | `user:shdrch` |
-| `Service` | Machine OIDC: GitLab CI ID token, Kubernetes projected service-account token, OAuth client credentials | `ci:seven30/marrow`, `svc:kestra` |
+| `Service` | Service OIDC: GitLab CI ID token, Kubernetes projected service-account token, OAuth client credentials | `ci:seven30/marrow`, `svc:kestra` |
 | `Task` | A task token issued by Daimyo (§7.2), presented through the sidecar | `task:seven30/marrow/marrow/01J…` |
 
 There are no API keys.
@@ -630,37 +630,9 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 Cedar actions `session::create`, `session::use` (send messages), `session::read`, `session::close`. Baseline: only the creating principal may use, read, or close a session; org policies may widen this. A turn belongs to its session: reading a turn task, its events or its artifacts also needs `session::read` on the session (acting on one, `session::use`); session and task listings leave out sessions the principal may not read; and a create that carries a first message (REST `message`, an A2A `contextId` with no session yet) is `session::use` as well as `session::create`. A `Task` principal may create sessions only on agents in its revision's `calls`. Concurrent `hot` sessions per org are capped by `Org.spec.quotas.concurrentSessions`; a turn that would make a session hot beyond the cap is rejected with `quota-exceeded` (`limit: "sessions"`).
 
-## 11b. Machines (M7)
+## 11b. No machines
 
-A **machine** is a persistent, full Linux computer for an agent or a person: an Ubuntu Kata VM whose disk outlives its VM. Sandboxes (§10) stay as they are — disposable command runners. Machines add stop/resume, fork, SSH, Docker inside, and port URLs, at homelab scale (tens of concurrent machines on aether's Kata nodes). Desktops and browsers are not part of machines: any agent, Daimyo-managed or not, gets transient and persistent desktops and browsers with full computer use from Deskplane over MCP (§11b.2).
-
-### 11b.1 Model and lifecycle
-
-| Field | Meaning |
-|---|---|
-| `id`, org, project, owner | as for sessions; `name` unique per org |
-| `class` | a `MachineClass` (`ubuntu`, …): image by digest, resources, disk size, capabilities (`docker`) |
-| `state` | `provisioning` → `running` ⇄ `stopped` → `deleted`; `failed` on unrecoverable errors |
-| `disk` | a Ceph RBD PVC `machine-<id>-disk` (StorageClass `ceph-rbd`) holding the upper layer of an overlay root: the machine entrypoint (privileged inside the Kata guest) mounts `overlay(lower = class image root, upper = PVC)` and `pivot_root`s into it before exec'ing systemd, so everything written anywhere — packages, `/etc`, `/home`, Docker images — persists across stop/resume and is captured by snapshots |
-| `snapshots` | named `VolumeSnapshot`s (class `ceph-rbd`) |
-| `auto_stop` | idle minutes (no SSH/desktop/proxy traffic, no running agent) before stop; default 60, 0 = never |
-
-- **Running**: one Kata pod in `<org>-tasks` runs the class image with systemd as PID 1 (privileged inside the Kata guest only; the host sees an unprivileged VM) plus the Daimyo sidecar. Docker runs under systemd inside the VM.
-- **Stop** deletes the pod and keeps the PVC; **resume** starts a new pod on the same PVC (seconds). Stopped machines hold no grants.
-- **Fork** = `VolumeSnapshot` of the disk (or a named snapshot) → new PVC from the snapshot (RBD clone, copy-on-write) → new machine. Named snapshots: `snapshot create|list|delete|restore`.
-- Machines are never deleted implicitly; `delete` removes pod, PVC, and snapshots.
-
-### 11b.2 Access
-
-- **SSH/SCP**: `daimyoctl machine ssh <name>` and `scp` via `ProxyCommand daimyoctl machine tunnel <name> 22`. The tunnel is a WebSocket on the Daimyo API that authenticates the caller (Cedar `machine::connect`) and forwards bytes to the pod's sshd through the Kubernetes port-forward API. The owner's SSH public keys are injected at create time and on `machine keys add`.
-- **Port URLs**: `machine expose <name> <port> [--public]` serves `https://<name>-<port>.m.daimyo.home.shdr.ch` through one wildcard route to the Daimyo API, which reverse-proxies (HTTP + WebSocket) to the pod. Private by default (OIDC session cookie or bearer token with `machine::connect`); `--public` needs an org policy permit.
-- **Desktops, browsers, computer use, web data**: outside Daimyo, from MCP servers through `mcp` grants (§9.1). On aether that is Deskplane: transient and persistent desktop and browser sessions, low-level computer-use tools (screenshot, click, type, key, scroll, navigate), CDP for Playwright, a live watch and takeover URL, and its web data tools. A `machine prompt` task gets the Deskplane grant like any other task.
-- **Sharing and concurrency**: a machine has one owner; Cedar `machine::connect` / `machine::manage` (owner-only by default) can be granted by org Policies to other users or to specific agents' tasks. Several `machine prompt` tasks may run on one machine at once (each a separate harness process; default limit 4 per machine, `MachineClass.maxConcurrentPrompts`), sharing its files and Docker; `--workdir` or `--worktree <branch>` gives each agent its own directory or git worktree so concurrent agents don't overwrite each other. Agents in other tasks use a machine by invoking `machine prompt` as a delegated call (§7.3).
-
-### 11b.3 Interfaces, authorization, limits
-
-REST `/v1/orgs/{org}/machines` (create/list), `/v1/machines/{id}` (get/delete), `:stop`, `:resume`, `:fork`, `/snapshots`, `/keys`, `/expose`, `/tunnel` (WebSocket); MCP tools `machine_*`; `daimyoctl machine new|ls|get|ssh|scp|tunnel|stop|resume|fork|snapshot|expose|prompt|rm`. Cedar actions `machine::create|read|connect|manage|delete`; baseline owner-only. Limits: running machines per org (`Org.spec.quotas.runningMachines`, default 4), disks per org (default 20), disk size default 50 GiB (max 200 GiB). aether changes: wildcard DNS + certificate for `*.m.daimyo.home.shdr.ch` on the LAN Caddy, PVC/VolumeSnapshot quota for `<org>-tasks`, `pods/portforward` + `volumesnapshots` RBAC for `daimyo-server`, and `<org>-tasks` egress to each MCP server an org grants.
-
+Daimyo has no machines: no machine API, no machine classes, no SSH or port tunnelling, no sharing or fork of persistent computers. Persistent dev environments, desktops, browsers, and computer use are external systems reached as MCP servers, granted per agent with `mcp` grants (§9.1) — for example Coder for dev workspaces, or Deskplane for desktop and browser sessions with watch and takeover URLs. Daimyo has no API specific to any of them. Their tools get the same per-tool allowlists and tool permission policies (§9.4) as any MCP server; where the allowlist must be a hard boundary, use the server's own auth to enforce it as well (§9.1). On aether, `<org>-tasks` egress is opened to each MCP server an org grants.
 
 ## 11c. Files and memory (M7)
 
@@ -680,7 +652,7 @@ Each org bucket (`daimyo-<org>`) has fixed prefixes; Daimyo never proxies file b
 
 ### 11c.2 Files
 
-`POST /v1/orgs/{org}/files` returns a presigned upload for a key under a prefix the caller may write (default `users/<sub>/`), with optional metadata `{project, expiresAt, contentType}` recorded in `files`; `GET /v1/orgs/{org}/files?prefix=` lists; `GET …/files/{key}` returns a presigned download; `DELETE` removes. Expiry is an S3 lifecycle rule plus a sweeper. Tasks, sessions, and machines accept `files: [{key | prefix, path}]`, copied into `/workspace/inputs/<path>` before the agent starts (presigned GETs, same mechanism as session restore). MCP: `files_upload` (inline ≤ 10 MiB, else returns a presigned URL), `files_list`, `files_get`; `session_send` and `task_create` accept `files`. Cedar actions `file::read|write|delete`; baseline: owner and project members.
+`POST /v1/orgs/{org}/files` returns a presigned upload for a key under a prefix the caller may write (default `users/<sub>/`), with optional metadata `{project, expiresAt, contentType}` recorded in `files`; `GET /v1/orgs/{org}/files?prefix=` lists; `GET …/files/{key}` returns a presigned download; `DELETE` removes. Expiry is an S3 lifecycle rule plus a sweeper. Tasks and sessions accept `files: [{key | prefix, path}]`, copied into `/workspace/inputs/<path>` before the agent starts (presigned GETs, same mechanism as session restore). MCP: `files_upload` (inline ≤ 10 MiB, else returns a presigned URL), `files_list`, `files_get`; `session_send` and `task_create` accept `files`. Cedar actions `file::read|write|delete`; baseline: owner and project members.
 
 ### 11c.3 Memory
 
@@ -1051,7 +1023,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | **M4 — Workflows and triggers** | workflow engine with all step types, approvals, timers, event waits, webhooks, trigger consumer | `staging-attack` tasks end to end from a CI webhook, including human triage and issue filing; crash-resume tests pass |
 | **M5 — Interfaces and quality** | A2A facade, MCP, full `daimyoctl`, conformance attestations, TypeScript SDK, canary endpoints, offline evaluation workflow | Marrow is invoked over A2A and MCP; an evaluation workflow compares two Marrow config bundle versions by score |
 | **M6 — Sessions** | Session model and lifecycle (§11a), sidecar snapshot/restore, contract `session` field and SDK hooks, REST/A2A/MCP/`daimyoctl chat` surfaces, session quotas and Cedar actions | From a phone, Open WebUI (over MCP, via Tailscale → LAN Caddy) holds a three-turn conversation with a session-enabled agent; after the idle TTL the session is `cold` with no pod; the next message resumes with `/workspace` contents and the last checkpoint intact |
-| **M7 — Machines, MCP grants, declarative agents, files, memory, tool policies, durable tasks** | Durable tasks (§8.7): continuous journal, resume after pod loss, replay-safe tools, session fork; Machines (§11b): persistent disks, stop/resume, fork and snapshots, SSH tunnel, port URLs, `ubuntu` class (systemd + Docker), `machine prompt`; generic `mcp` grants (§9.1) with tool allowlists; declarative harness agents (§6.3); outcomes (§6.4); tool permission policies with phone approvals (§9.4); `s3` grant, files, and mounts (§11c.1–2); memory stores with versions, search, and dreams (§11c.3) | On aether: create an `ubuntu` machine, SSH in, `docker run hello-world` inside, stop and resume with files intact, fork and see the fork diverge, expose a port and load it over HTTPS from the phone via Tailscale, run `machine prompt --agent claude-code` streaming events to `daimyoctl`; an agent with an `mcp` grant for a browser MCP server opens a browser session and scrapes a page, a disallowed tool is refused, and an `ask` tool pauses until approved from the phone; a `researcher` harness agent defined only by `kubectl apply` answers over MCP from the phone in a session with an attached PDF, uses `aws s3 cp` on its home prefix, writes a memory note that a later session finds via `memory_search`, and a dream proposes a consolidated store applied after approval; a task with an outcome rubric iterates until the grader passes |
+| **M7 — MCP grants, declarative agents, files, memory, tool policies, durable tasks** | Durable tasks (§8.7): continuous journal, resume after pod loss, replay-safe tools, session fork; generic `mcp` grants (§9.1) with tool allowlists; declarative harness agents (§6.3); outcomes (§6.4); tool permission policies with phone approvals (§9.4); `s3` grant, files, and mounts (§11c.1–2); memory stores with versions, search, and dreams (§11c.3) | On aether: an agent with an `mcp` grant for a browser MCP server opens a browser session and scrapes a page, a disallowed tool is refused, and an `ask` tool pauses until approved from the phone; a `researcher` harness agent defined only by `kubectl apply` answers over MCP from the phone in a session with an attached PDF, uses `aws s3 cp` on its home prefix, writes a memory note that a later session finds via `memory_search`, and a dream proposes a consolidated store applied after approval; a task with an outcome rubric iterates until the grader passes |
 | **M8 — Script workflows and schedules** | Script workflows (§11.5) with the `workflow-runner` agent, deterministic call keys, save/rerun, `workflows watch`; schedules (§12.6) on agents and workflows | On aether: an agent submits a script over MCP that fans out 20 echo tasks in two phases with an adversarial-review phase, the runner VM is killed mid-task and the workflow completes without re-running finished calls; the script is saved and rerun with new input; a `*/5 * * * *` schedule fires on time across a server restart with no duplicate task |
 
 **v1 is done** when M1–M8 acceptance passes on aether and Marrow and Siege run in production on Daimyo.
