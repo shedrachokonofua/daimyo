@@ -745,3 +745,94 @@ Tester: RerunK. Second disposable install, on the build that carries the session
 | K-D8 log noise | PASS (0 lines) | not repeated |
 | K-D10 shared signer key | PASS (4/4 relays, 0 × 401) | not repeated |
 | K1b / K3 / K7 | PASS (K-D7 transitions 88-212 ms instead of 30 s) | K1a PASS via the harness probes |
+
+---
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabAK. The two K items the `ecb75b8` re-run left open: K-D13 (the `30fa883` label reap of the grants Secret
+and config ConfigMap, which is in `280b110` but was not in the `ecb75b8` images) and the past-expiry behaviour on the
+final build. Everything else in this area was already verified by a tester on `ecb75b8` or earlier (see the summary
+table above).
+
+### Past-expiry deadlines on 280b110 — PASS (spot check, prod)
+
+`echo.say {"text":"kd6 spot","sleepMs":600000}` with `deadline: "10s"`, key `staba-kd6-280b110` → task
+`01M4KC9YJQFK5Y0PCY8GBA4S7J` (org `qa`): admitted 17:03:25.787, deadline 17:03:35.783 → **`timed_out` / `timeout`**
+at 17:03:36.259 (**0.48 s after the deadline**). Events: `admitted` → `timed_out` only — no `starting`, no `running`,
+no text event, no cancel grace. No pod, no `-grants` Secret and no `-config` ConfigMap labelled
+`daimyo.shdr.ch/task=01M4KC9YJQ…` remain in `qa-tasks`, and `grants_issued` has **0 unrevoked rows** for the task.
+Same outcome as the `e7be2e6` K8/kd6b checks (5 s tasks ended 0.45–0.75 s past their deadline with `[admitted>timed_out]`
+only); recorded here because those ran before `280b110`.
+
+### K-D13 — orphan task-object reap — FAIL (pods reaped; Secrets and ConfigMaps blocked by RBAC)
+
+Disposable install `scripts/e2e-aether.sh --keep --m3 --tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2`
+(id `9d2d128a`, org `e2e9d2d1`, ns `daimyo-e2e-9d2d128a` / `org-e2e9d2d1` / `e2e9d2d1-tasks`, deploy token 77,
+fake LiteLLM only, no model spend). Server `daimyo-server@sha256:ad56e4ae…` — byte-identical to prod `280b110` —
+sidecar `daimyo-sidecar@sha256:2573c67f…`. The harness's own probes passed (E2E GREEN, including its adoption probe).
+The drill agent `s-ak-deadline` is the install's `echo` spec with `operations[0].deadline: 25s` (image agents at
+250m; the install's echo uses 256Mi/512Mi).
+
+**The kd6b scenario, reproduced:** `s-ak-deadline.say {"text":"kd13 crash drill","sleepMs":600000}` → task
+`01M4KCKQPWKAR28PYFGKKFAS6J`, admitted 17:08:46.40, deadline 17:09:11.43. The pod
+`task-01m4kckqpwkar28pyfgkkfas6j` existed (PodInitializing) when the single server replica `…-vs9wl` was
+force-killed at 17:08:53. The replacement `…-7nh7v` (up 17:08:56, `sweeper started` + `sweep complete
+finished=0` at 17:08:56.12) logged `adopted task … state=Admitted lease_owner=Some("…vs9wl-1")` at 17:09:17.13 and
+`supervision ended terminal=Some(TimedOut)` at 17:09:17.34. The row is `timed_out` / `timeout` with
+**`backend_handle IS NULL`** (confirmed in the install's Postgres) — the exact precondition: the replica that created
+the pod died before persisting the handle, so no handle-driven finish can reach the objects.
+
+**What the reap did:**
+
+- The pod was gone by 17:19:53 (still `Completed` at 17:15:16; its containers had already been stopped at ~17:14 by
+  `activeDeadlineSeconds` — event `DeadlineExceeded`). **But no server path deleted it**: the sweeper logged
+  `sweep complete finished=0` at 17:13:56, 17:18:56 and 17:23:56, the only other log lines in the window are
+  `task object reap skipped`, and the server pod never restarted. The deletion is unattributed — every peer running
+  at the time (Main, DeployCleanup, SweepSessions, StabCD, StabE, StabFG, StabHI, StabJ) confirmed they issued no
+  deletes in `e2e9d2d1-tasks`. (Objects carry no `ownerReference`, so it was not owner garbage collection; a fresh
+  task's pod, Secret and ConfigMap were all checked and have none.)
+- The `-grants` Secret and `-config` ConfigMap were **never reaped** and were still present at 17:21:25, both
+  carrying `daimyo.shdr.ch/task=01M4KCKQPWKAR28PYFGKKFAS6J` (13 minutes after the task ended; two full sweep
+  cycles had run). They disappeared together with the pod in the same unattributed deletion, not by a reaper.
+
+**Why the reap cannot work:** every sweep cycle logs
+
+```
+WARN task object reap skipped: objects unlistable namespace=e2e9d2d1-tasks
+error="kubernetes api: ApiError: secrets is forbidden: User \"system:serviceaccount:daimyo-e2e-9d2d128a:daimyo-server\"
+cannot list resource \"secrets\" in API group \"\" in the namespace \"e2e9d2d1-tasks\": Forbidden"
+```
+
+`KataBackend::task_objects` lists pods, then Secrets, then ConfigMaps and returns on the first error
+(`crates/daimyo-launcher/src/kata.rs`, `fn task_objects`), and `reap_orphan_task_objects` skips the whole
+namespace when that fails (`crates/daimyo-engine/src/completion.rs`). The chart's tasks-namespace Role grants
+`list` on `pods` only — `secrets` and `configmaps` get `create/get/delete`
+(`deploy/helm/daimyo` templates; Role `daimyo-e2e-9d2d128a-tasks` in this install). So the `30fa883` reap deletes
+nothing anywhere: the missing `list` aborts it before even the pods are considered.
+
+**Prod has the identical gap** (read-only check, no drill run against prod): Role `qa-tasks/daimyo-tasks` grants
+`["pods"]=[create,get,list,watch,delete]` but `["secrets"]=[create,get,delete]` and
+`["configmaps"]=[create,get,delete]` — no `list`. A server crash mid-start in prod would leak the same objects.
+
+**The handle-driven path is fine** (control): canceling a running echo task (`01M4KDMFPA6CPVBC7R70TA0F94`) deleted its
+pod, `-grants` Secret and `-config` ConfigMap — `No resources found` 75 s after the cancel. Only the
+handle-less crash path is broken, which is exactly what K-D13 is about.
+
+### New defect
+
+| # | Severity | Title |
+|---|---|---|
+| K-D16 | major | The orphan task-object reap never runs: it lists Secrets, and the tasks-namespace Role grants no `list` on secrets or configmaps, so every cycle skips the whole namespace. Pods, grants Secrets and config ConfigMaps of a task whose server died before recording `backend_handle` are never reaped (K-D13's `30fa883` fix is a no-op). Prod `qa-tasks` has the same Role. |
+
+### Cleanup
+
+- Agent `s-ak-deadline` deleted from `org-e2e9d2d1` (a first attempt named `k-deadline` was also deleted); the
+  shared `echo` agent was left as the harness created it.
+- Both drill tasks are terminal (`01M4KCKQ…` timed out, `01M4KDMF…` canceled) with 0 unrevoked grants. The leaked
+  Secret and ConfigMap of `01M4KCKQ…` were removed by the unattributed deletion above; nothing of mine remains in
+  `e2e9d2d1-tasks`.
+- **The disposable install `9d2d128a` is left up on purpose**: the leaked objects were deleted out from under the
+  drill, so the namespace is preserved for a follow-up look. Deploy token 77, namespaces `daimyo-e2e-9d2d128a`,
+  `org-e2e9d2d1`, `e2e9d2d1-tasks`, Org `e2e9d2d1` and ClusterRole/Binding `daimyo-e2e-9d2d128a-server` remain;
+  the shared CRDs were not touched. Tear it down once the leak question is settled.

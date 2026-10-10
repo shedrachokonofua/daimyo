@@ -507,3 +507,26 @@ correct behavior; the restart was a transient.
   ResourceQuota `a-e2e-block` died with its namespace; the shared CRDs were not touched. Deploy tokens 66/68 from the
   two aborted installs (see the blockers note) were also deleted; tokens 73–75 belong to other testers.
 - The Mac-side port-forward (28491) and the registry watcher were stopped.
+
+---
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabAK. Prod server `daimyo-server@sha256:ad56e4ae…` (`280b110`, which contains `a158a62`), org `qa`,
+principal `user:service-account-daimyo-smoke`. The only area-A item still pending re-verification was N1 (A12's
+event-count cap stays BLOCKED: `Caps` is still hard-coded, unchanged since the re-run).
+
+### N1 — event over the 64 KiB cap now carries a failure message — PASS (fixed)
+
+`echo.say` with `text` = 70 KiB of `E` (request body 71 715 B), key `staba-n1-280b110` → task
+`01M4KC8M19TKE4QZ8GPSC3VSME`: admitted 17:02:42.10 → **`failed` / `limits`** at 17:02:58.08 with
+`failureMessage: "agent event 1 is 71705 bytes, over the 65536 byte limit"` and `result: null`.
+
+On `e7be2e6` the same request (`01M4JSWB6XRT9S0ZDNYDCR67EH`) failed `limits` with `failureMessage: null` and the
+detail only in the server log. `a158a62` puts the byte counts in the task API (and the oversized event is still not
+stored: the task ended 16 s after admission, the same shape as the re-run's 4 stored events).
+
+### Cleanup
+
+No new objects: the shared `echo` agent in `org-qa` was used as found and left as found. Both tasks of this re-test
+(`01M4KC8M…` and the past-expiry spot check `01M4KC9Y…`, recorded in the K file) are terminal.

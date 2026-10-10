@@ -192,3 +192,133 @@ Deskplane still cannot serve `scrape`; no Daimyo model task was spent on it. Evi
 
 ### Re-run cleanup
 Deleted from `org-qa`: the Agents `d-codex-notools`, `d-ops-claude`, `d-ops-codex`, `d-turns-omp`, `d-turns-codex`, `d-rev`, `d-cmprompt`, `d-noep`, `d-claude`, and the ConfigMap `d-prompt-cm`. Deleted from `qa-tasks`: the probe pods `d2-mcp-probe`, `d2-mcp-probe2`, `d2-mcp-probe3`. Verified afterwards: no `d-*` Agent, ConfigMap or ConfigBundle left in `org-qa` (only `a-*`/`e-*` from other areas), no `d2-*` pods in `qa-tasks`, and `agents`/`agent_endpoints` rows for `d-*` are 0 (the 51 `revisions` rows are D-12). All 16 re-run task pods ended with their tasks. Re-run manifests are kept on the tester Mac in `/tmp/daimyo-d2/`.
+
+---
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabCD. Prod server `daimyo-server@sha256:ad56e4ae39114056fb20bf2ea61c2b3efd49d9256fe1cbca82ea35bf0ab20c63`
+(commit `280b110`), sidecar `daimyo-sidecar@sha256:2573c67f21dcb54d901d9027561e7547b0478e629b5b99a7ae160a97ceb5434d`
+(the `ecb75b8` build), harness images `280b110` (claude-code `…@sha256:594a483ece5394856f9ff8d689b8d7a4128a55b180a49dbab862e0a0e17da366`,
+codex `…@sha256:ac9f76e65e791f6335bf06cc25f13b73c25cd67267a0c95f32551488246e811b`,
+omp `…@sha256:995082c4ce2d303cfd12d79597eded099c5d14fbc5973a4425dd42c8c2344b04`),
+migrations 0019. Venue: prod org `qa` (`org-qa` / `qa-tasks`) for every check except
+D-1 (malformed CEL), which the prod rules defer to a disposable install
+(`daimyo-e2e-stab00cd`, org `e2estab0`, `--tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2`,
+`E2E GREEN`, torn down afterwards).
+
+Model discipline: `moira/flash` only, one model task at a time (the four harness
+tasks and the session turn below ran strictly sequentially), `budgetUsd: 0.25`
+per agent (`0` for the budget probe), harness `maxTurns: 6` (ordinary agents) /
+`2` (turns agents). All agents in `org-qa` carried `daimyo.shdr.ch/instance:
+daimyo` + `daimyo.shdr.ch/campaign: e2e` and an `s<area>-`-style name
+(`sd-*`/`sc-*`): `sd-turns-codex`, `sd-turns-omp` (maxTurns 2, bash only),
+`sd-budget0` (claude-code, budget 0, no tools), `sc-mcph` and `sc-sess`
+(claude-code, the C-area probes; see the C evidence file). All six compiled
+`Compiled=True/Valid, Ready=True/Valid` within seconds and are deleted again
+(see Cleanup).
+
+### D-5 `maxTurns: 2` on the 280b110 harness images — PASS (codex and omp)
+
+Same five-commands prompt as the campaign ("Run these five shell commands
+strictly one at a time, each in its own separate tool call … `echo step-1` …
+`echo step-5`").
+
+- codex `sd-turns-codex`, task `01M4KC9XT7WS0YTCJS2XJVQM8V` → exactly two `exec`
+  tool calls (`echo step-1`, `echo step-2`), then
+  `reasoning "codex error: error_max_turns (maxTurns 2)"`, then
+  **`failed/agent_error`** with `failureMessage "codex: error_max_turns
+  (maxTurns 2)"` (9 events). Ledger `usd 0.000000`.
+- omp `sd-turns-omp`, task `01M4KCM1MP73XTVJPTF6TRP81N` → two `bash` tool calls
+  (`call_5734` step-1, `call_45167` step-2; each id appears once as `tool_call`
+  and once as `tool_result`, so the D-6 duplicate fix holds on these images),
+  then `reasoning "omp error: error_max_turns (maxTurns 2)"`, then
+  **`failed/agent_error`** with `failureMessage "omp: error_max_turns (maxTurns
+  2)"` (10 events). Ledger `usd 0.000000`.
+
+First pass: both harnesses ran all five steps (codex looped until cancelled).
+The re-run proved the `625e47d` fix; this proves it again on the `280b110`
+images both CLIs actually launched from.
+
+### Budget failure reason on the 280b110 harness images — PASS
+
+Agent `sd-budget0` (claude-code, `moira/flash`, `budgetUsd: 0`, no tools),
+task `01M4KCNKYBDPNEQ69S2F1E67PF` ("What is 17 * 23?") created 17:09:48 →
+**`failed`** with **`failureReason=budget`** and
+`failureMessage="claude-code: model budget exceeded: Budget has been
+exceeded! Key=key (sk-...90gA) Current cost: 0.0, Max budget: 0.0"`,
+`endedAt=17:10:06` — 18 s, no retries. The transcript carries the same text as
+a `reasoning` event before the terminal `failed/budget` state event. Both
+`grants_issued` rows (`models`, `daimyo_api`) are revoked.
+
+### Model-error surfacing on the 280b110 harness images — PASS
+
+- Every failure above is visible in the task API: `GET /v1/tasks/{id}` returns
+  `failureMessage` (`codex: error_max_turns (maxTurns 2)`,
+  `omp: error_max_turns (maxTurns 2)`, the budget-exceeded text), and each
+  terminal `daimyo.task.state.v1` event carries the same text in `message`
+  (D-8 stays fixed).
+- Model API errors surface as `reasoning` events instead of silent retries
+  (D-10 stays fixed): the budget task's stream shows
+  `reasoning "claude-code error: model budget exceeded: …"` before the terminal
+  state, and both maxTurns tasks show the `error_max_turns` reasoning event.
+
+### D-12 deleting an Agent retires its revisions (006a484) — PASS
+
+Agent `sd-revgone` (omp) compiled to r-1, ready.
+`kubectl delete agent sd-revgone -n org-qa` → `agents` row 0,
+`agent_endpoints` rows 0, and the revision row is now
+`r-1 | ready f | retired t` — retired, not left ready (first pass: left ready;
+re-run: 51 orphaned `d-*` rows, migration 0018's backfill).
+Re-created with identical spec → **fresh r-2** (`r-1` stays retired, unused),
+`Ready=True/Valid`: no pinning of the deleted agent's r-1, numbering continues
+on the retired rows as designed. The second incarnation was deleted again
+afterwards (`agents` 0, revisions `r-1` retired, `r-2` retired).
+
+### D-1 malformed `promptTemplate` CEL (0da7f0c) — PASS in the disposable install
+
+Prod rules forbid malformed CEL in prod, so this ran in
+`daimyo-e2e-stab00cd` (server/sidecar images exactly what prod runs,
+`--tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2`). The install's
+`[harness.images]` section is empty, so no harness kind compiles there
+(`HarnessImageMissing`); harness CEL is therefore exercised through an image
+agent, which compiles the same `promptTemplate` CEL layer: agent `s-badtpl`
+(echo image, `operations: [{name: t, promptTemplate: 'input.(( +'}]` — the
+first pass's crashing expression verbatim) → **`Compiled=False/...`,
+`Ready=False/CelInvalid`** with the parser diagnostics
+(`Syntax error: no viable alternative at input '.('`, `mismatched input
+'<EOF>' …`), and **the server pod never restarted** (`restartCount 0`,
+`/readyz` 200 throughout, no `config watch task panicked` line). First pass:
+`antlr4rust … entered unreachable code` in `daimyo_config::controller` and both
+prod replicas CrashLoopBackOff until the CR was deleted by hand. The panic
+path (config-controller watch) is shared by harness and image agents, so this
+covers the first-pass repro; the `CelInvalid` condition is the expected
+Ready=False reason the defect asked for. `s-badtpl` deleted afterwards.
+
+### D5 Deskplane `scrape` via an mcp grant — BLOCKED(environment), unchanged
+
+No Daimyo model task spent. From a plain curl pod in `qa-tasks`
+(`sd-mcp-probe`, deleted afterwards), direct to
+`deskplane-mcp.deskplane.svc:8100/mcp`: `initialize` → 200 with a fresh
+`mcp-session-id`; `tools/call scrape {url:"https://example.com/"}` (default
+engine) → ~12 SSE `: ping` keepalives, then
+`{"error":{"code":"pool_unavailable","message":"browser pool unavailable:
+DeskplaneError: session 'd2hvxh26' not ready after 180s (last phase=Pulling,
+message='scheduling pod')"}}` after 185 s. The spawned session pod
+`deskplane/dp-s-d2hvxh26` stayed `Pending`: `0/8 nodes are available:
+1 Insufficient memory, 7 node(s) didn't match Pod's node affinity/selector`.
+Same root cause as the first pass and the re-run; outside Daimyo.
+
+### Cleanup
+
+Deleted from `org-qa`: the Agents `sc-mcph`, `sd-turns-codex`, `sd-turns-omp`,
+`sd-budget0`, `sc-sess`, `sd-revgone` (twice). Verified afterwards: no `sc-*`
+or `sd-*` Agent left in `org-qa` (only other areas' agents and the standing
+`echo` agent), no `sc-*`/`sd-*` pods, Secrets or ConfigMaps in `qa-tasks`.
+Task pods and grant Secrets of every `sc-*`/`sd-*` task ended with their
+tasks; every one of my tasks' `grants_issued` rows is revoked and its LiteLLM
+key 404s. The probe pod `sd-mcp-probe` in `qa-tasks` is deleted. The
+disposable install `daimyo-e2e-stab00cd` is torn down (namespaces
+`daimyo-e2e-stab00cd` / `org-e2estab0` / `e2estab0-tasks` gone, Org `e2estab0`
+gone, deploy token revoked). Re-run manifests are kept on the tester Mac in
+`/tmp/daimyo-stab-cd/`.

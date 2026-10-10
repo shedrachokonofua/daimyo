@@ -486,3 +486,67 @@ Policy `f-workflows` applied with **two statements, both `@id`-annotated** (`@id
 ### Cleanup (re-run)
 - prod `org-qa`: all six runs terminal (`f-expire`, `f-mcp`, `f-wait`, `f-wait2`, `f-fail` succeeded; `f-cancel` canceled); no orphan task pods in `qa-tasks`. Deleted Workflows `f-expire`, `f-mcp`, `f-wait`, `f-wait2`, `f-fail`, `f-cancel`; Agents `f-echo`, `f-trig`; Policy `f-workflows`; pod `f-nats-pub` in `daimyo-system`. Mirror deletes confirmed: `agents`/`workflows`/`policies` rows for `f-%` in org qa = 0 (no trigger-neutralizing dance needed anymore — CR deletes really remove the rows).
 - disposable: namespaces `daimyo-e2e-45c3a523`, `org-e2e45c3a`, `e2e45c3a-tasks`, Org `e2e45c3a`, ClusterRoleBinding `daimyo-e2e-45c3a523-server`, GitLab deploy token 69 (`daimyo-e2e-45c3a523`) all deleted. Shared CRDs untouched.
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabFG, 17:05–17:40 UTC. Prod server verified at the 280b110 build: `daimyo-server@sha256:ad56e4ae39114056fb20bf2ea61c2b3efd49d9256fe1cbca82ea35bf0ab20c63` (= `280b11081fd18ba24b606ad2aedf21dc58ac38c2`). Echo steps only — no model was used. All CRs `sf-`-prefixed, labelled `daimyo.shdr.ch/instance: daimyo` + `daimyo.shdr.ch/campaign: e2e`, in `org-qa`; Policy `sf-workflows` (three `@id`-annotated statements: User workflow::start|read|cancel, User approval::read|resolve, Service trigger::start|read); Workflows `sf-pipe` (two echo steps with CEL between them), `sf-approve` (approval + condition branch + 2 s timer) and `sf-trigwf` (trigger on `daimyo.qa.ext.sf-go`). Prod NATS publishes ran from pod `sg-nats-pub` (`natsio/nats-box`) in `daimyo-system` labelled `app.kubernetes.io/name: daimyo`, `app.kubernetes.io/component: migrate`, connecting as user `org-qa` to `nats://daimyo-nats:4222`.
+
+| Check | Result |
+|---|---|
+| Workflow/approval CloudEvent `subject` is the resource path (80e005e, J-D14) | **PASS** |
+| D-H17: a run whose advance lease expired is adopted (4074957) | **PASS** (disposable install) |
+| D-N1: a disposable install of 280b110 comes up clean | **PASS** (incidental) |
+
+### 80e005e — CloudEvent subject is the resource path
+
+The first pass recorded every workflow event's CloudEvent `subject` as the NATS subject (D15); the re-run fixed the sequences but the envelope `subject` stayed the NATS subject (J-D14). On 280b110 the envelope `subject` is the resource path while the NATS routing key is unchanged.
+
+**SSE** on run `01M4KCP8FZBA1JCATYHAE9AVK5` (`sf-pipe`, input `{"topic":"kumquat"}`, started 17:10:09, `succeeded` in 24 s with output `echo:word kumquat`), 7 frames:
+
+| type | subject | sequence |
+|---|---|---|
+| `daimyo.workflow.run.v1` | `workflows/sf-pipe/runs/01M4KCP8FZBA1JCATYHAE9AVK5` | 1, 2, 7 |
+| `daimyo.workflow.step.v1` | `…/steps/steps.first` | 3, 4 |
+| `daimyo.workflow.step.v1` | `…/steps/steps.ask` | 5, 6 |
+
+**Outbox** (all `published_at` set — the outbox drained) for the three runs, NATS routing key vs envelope subject:
+
+| NATS subject (routing key, unchanged) | envelope `subject` |
+|---|---|
+| `daimyo.qa.workflows.qa.sf-pipe.<run>.state` | `workflows/sf-pipe/runs/<run>` |
+| `daimyo.qa.workflows.qa.sf-pipe.<run>.step.steps.first` | `workflows/sf-pipe/runs/<run>/steps/steps.first` |
+| `daimyo.qa.workflows.qa.sf-approve.<run>.step.steps.route.then.ok` | `workflows/sf-approve/runs/<run>/steps/steps.route.then.ok` |
+| `daimyo.qa.approvals.01M4KCQ86QJ2QSGM2MZFS1NH8V` | `approvals/01M4KCQ86QJ2QSGM2MZFS1NH8V` |
+
+Approval `01M4KCQ86QJ2QSGM2MZFS1NH8V` (`sf-approve` run `01M4KCQ7ZMT7W0PD462AT90F9D`): open `sequence 1` → resolved `sequence 2`, both with envelope subject `approvals/<id>`; the run then succeeded through the `then` branch. Nested step paths keep their dots (`steps.route.then.ok`).
+
+**Trigger-started run**: event `01M4KDSFGO1BG00000000000001` (`{"go":true,"n":9}`) published on `daimyo.qa.ext.sf-go` → run `01M4KDYYMC8GAN1NJPNEZM3J29`, principal `trigger:daimyo.qa.ext.sf-go`, `succeeded`; its 5 events carry `workflows/sf-trigwf/runs/<run>` and `…/steps/steps.only`, sequences 1–5, all published.
+
+**Live JetStream frames** (direct reads from `WORKFLOWS-qa` via `$JS.API.STREAM.MSG.GET`, not just the outbox): stream seq 140 `daimyo.qa.workflows.qa.sf-pipe.<run>.step.steps.first` → body `type daimyo.workflow.step.v1, subject workflows/sf-pipe/runs/<run>/steps/steps.first, sequence 4`; seq 145 → run event subject `workflows/sf-approve/runs/<run>`; seq 150 → `…/steps/steps.route`. The bytes on the stream match the outbox.
+
+**PASS.**
+
+### D-H17 — an expired advance lease is adopted (4074957)
+
+Disposable install `daimyo-e2e-dee280b1` (`scripts/e2e-aether.sh --keep --id dee280b1 --tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2`), org `e2edee28`, project `marrow`. The script's own probes went green first (`E2E GREEN: task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded`), and the resolved server image is exactly the prod digest `sha256:ad56e4ae…`. Workflow `sfg-drill` (one echo step, `sleepMs: 60000`) plus Policy `sfg-drill-pol` permitting `user:e2e`.
+
+The pre-fix failure was a run whose advance never committed: the claim cleared `needs_advance` and left a lease that then expired, and nothing ever revisited it, so the run stayed `pending` forever. Reproduced by injecting exactly that state into a live run and watching the engine:
+
+| run | injected state | observed |
+|---|---|---|
+| `01M4KDRD90ENXNPVF6YKXTM2NJ` | `needs_advance=f`, `lease_owner='dead-replica'`, `lease_expires_at` one minute in the past (17:27:51, injected 17:28:51) | adopted within one poll: by 17:28:51+≤25 s the lease was claimed and released (`lease_owner` and `lease_expires_at` both cleared); the step ran and the run `succeeded` at 17:30:03 |
+| `01M4KDVK3F3ZPWSTGDGQZT89WB` | `needs_advance=f`, `lease_owner='live-replica'`, `lease_expires_at` one hour ahead | **untouched** after 30 s — a live lease is never taken. Released afterwards; the run then `succeeded` |
+
+Both halves of the claim predicate are therefore live: an expired lease is the only trace the engine needs to adopt a run whose flag was cleared, and a lease that has not expired is left alone. (Before 4074957 the first row would have stayed `running` indefinitely.)
+
+Two kills of the install's server pod mid-workflow were also exercised. A manual kill cannot reliably land inside the advance transaction — the echo step's admission commits in the same second the run starts — so both landed just after the commit, and both runs still completed (`01M4KDJCEQDB5EJ0XEP9DBDSN9` and `01M4KDQD3Q13YAFDTWZ84KXVKY`, each `succeeded`, one step task each, no duplicates). The second kill's server log shows the task-engine side of the same story: `adoption scan candidates: 1` then `adopted task 01M4KDQD96X13DE0SS4ARA6XA7 state: Admitted` from the dead replica's lease.
+
+**PASS.**
+
+### D-N1 — incidental
+
+The disposable install came up with no intervention: migrations completed, the server rolled out healthy, and the script's probes passed. The signer-keys mount failure that crashlooped installs at `3862d45` (D-N1, fixed by `a72b797`) does not reproduce on 280b110.
+
+### Cleanup (stabilization re-test)
+- prod `org-qa`: all four runs terminal (`sf-pipe`, `sf-approve`, `sf-trigwf` succeeded; the approval resolved). Deleted Workflows `sf-pipe`, `sf-approve`, `sf-trigwf` and Policy `sf-workflows`. Mirror deletes confirmed: `agents`/`workflows`/`policies` rows for `sf-%`/`sg-%` in org qa = 0, and no live task of mine remains. Pod `sg-nats-pub` deleted from `daimyo-system`.
+- disposable: namespaces `daimyo-e2e-dee280b1`, `org-e2edee28`, `e2edee28-tasks`, Org `e2edee28`, ClusterRole and ClusterRoleBinding `daimyo-e2e-dee280b1-server`, and GitLab deploy token 82 all deleted (token confirmed gone from the active deploy-token list; no namespace, Org or ClusterRole matching the install remains). Shared CRDs untouched.

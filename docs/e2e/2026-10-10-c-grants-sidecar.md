@@ -618,3 +618,128 @@ Task `01M4K0QJ1VKYENMYT5BBX6S8ZZ` (same `c-r-grants` grants, sidecar `2de9bb10�
   **`kv/orgs/qa/gitlab` still holds the (now revoked) token value — Main resets it to the empty placeholder.**
 - LiteLLM: no orphan keys from my tasks (every key verified 404 after its task ended); the two model tasks
   settled at `usd 0.000000`.
+
+---
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabCD. Prod server `daimyo-server@sha256:ad56e4ae39114056fb20bf2ea61c2b3efd49d9256fe1cbca82ea35bf0ab20c63`
+(commit `280b110`), sidecar `daimyo-sidecar@sha256:2573c67f21dcb54d901d9027561e7547b0478e629b5b99a7ae160a97ceb5434d`
+(the `ecb75b8` build, which carries the `9e161ce` fixes forward), harness
+claude-code `…@sha256:594a483ece5394856f9ff8d689b8d7a4128a55b180a49dbab862e0a0e17da366`
+(`280b110`), migrations 0019. Venue: prod org `qa` (`org-qa` / `qa-tasks`) for
+the grant checks; a disposable install (`daimyo-e2e-stab00cd`, org `e2estab0`,
+`--tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2`, `E2E GREEN`, torn down
+afterwards) for the Org-change drill, which must mutate an Org CR.
+
+Model discipline: `moira/flash` only, one model task or session at a time,
+`budgetUsd: 0.25` per agent, harness `maxTurns: 6`. Agents in `org-qa` with
+`daimyo.shdr.ch/instance: daimyo` + `daimyo.shdr.ch/campaign: e2e`:
+`sc-mcph` (claude-code, bash only, model grant + mcp grant `web` →
+`http://deskplane-mcp.deskplane.svc:8100/mcp`, `tools: [search_web, scrape]`)
+and `sc-sess` (claude-code, bash only, model grant,
+`sessions: {enabled, idleTtl: 30m, maxLifetime: 2h}`). Both compiled
+`Compiled=True/Valid, Ready=True/Valid` and are deleted again (see Cleanup).
+
+### C-R1 MCP grant SSE headers (d40437f) — PASS on the prod sidecar
+
+Task `01M4KC6DX4VRD59C4HJX6686R5` on `sc-mcph` (**succeeded**; ledger
+`usd 0.009774`, `provisional=f`). The agent ran raw curl probes against
+`127.0.0.1:15006` and its own MCP tools, and reported every raw result
+verbatim:
+
+- `POST /web/mcp` `initialize` → **200, no 307, no `Location`**; the response
+  carries **all** upstream headers including
+  **`mcp-session-id: d663aa9699f2417e903ff296eec64a8f`**
+  (`server: uvicorn`, `cache-control`, `x-accel-buffering`,
+  `content-type: text/event-stream`). The exact header the re-run proved
+  missing is now relayed on the SSE path.
+- `tools/list` with that session id → 200 with exactly **`['scrape',
+  'search_web']`** (2, against 23 direct). `map_site` is not listed.
+- `tools/call search_web` through the sidecar: the agent's first curl used
+  the wrong argument shape (`count`; Deskplane's schema takes `limit`) and got
+  a pydantic validation error — i.e. the call reached the upstream. Through
+  its own agent tools the call worked end to end:
+  `mcp__web__search_web` → first result **"Daimyo - Wikipedia"**. The grant
+  registers and an allowed tool executes.
+- `tools/call map_site` through the sidecar → `-32001 "tool 'map_site' is
+  not in this grant's allowlist"`.
+
+The task's grants (`models`, `web`, `daimyo_api`) all revoked at the terminal
+state. This is the `9e161ce` C6 re-check scenario re-run against the prod
+`2573c67f` sidecar: C-R1 stays fixed, C6 stays PASS. The D7 no-auth direct
+path (allowlist advisory without client auth) is unchanged and remains the
+documented limitation.
+
+### C-R2 session grant mint loop (9e161ce) — PASS: one mint per session
+
+`grants_issued.task_id` holds the session id for session grants, so the check
+is a row count per session id. Two sessions on `sc-sess`:
+
+- Session `01M4KCPEHQEFVTF7B71MZJAD2F` (created 17:10:15, one model turn
+  `01M4KCPHQCB9VD9T27P93A1VZ6`, closed 17:13): `grants_issued` holds exactly
+  **2 rows** — `models` and `daimyo_api`, both with the same mint-ULID suffix
+  `01M4KCPETQB8GA8F03C8XVJPDY` — i.e. **one mint of the grant set**, against
+  hundreds of mints (658–1408 rows, ~2/s) for the re-run's `h-chat` sessions
+  on the old build. Closed cleanly: pod and Secret gone, both rows revoked,
+  close recorded `workspace_ref`
+  `sessions/qa/sc-sess/01M4KCPEHQEFVTF7B71MZJAD2F/workspace-1.tar.zst` with
+  `snapshot_seq 1`.
+- Session `01M4KD1EQN3BQ17F0FRFEZ9BXA` (created 17:16:15, `idleTtl 30m`, **no
+  turns at all**, closed 17:23:40): sampled repeatedly while `hot`
+  — always exactly **2 rows** (`models` + `daimyo_api`, one shared mint ULID
+  `01M4KD1EXMC2MR1K5SFVACZ9TM`), 0 unrevoked-growth at every sample. Closed
+  with the same clean teardown (pod/Secret gone, 2 rows, both revoked).
+
+Two caveats, both other testers' scope, recorded here so the counts read
+correctly:
+
+- The session's model turn (`01M4KCPHQCB9VD9T27P93A1VZ6`) ended
+  `failed/agent_error` on **`model API error 401: authentication_failed`**
+  (10 model calls failed in a row), because the prod sweeper is currently
+  revoking *live* session grants within ~5 min (StabE's SweepSessions finding,
+  fix in flight). Per Main, session model calls are BLOCKED on that fix; the
+  failure is surfaced correctly as a `reasoning` event
+  (`claude error: model API error 401 …`) plus the terminal
+  `failed/agent_error` state, which incidentally re-proves model-error
+  surfacing on the `280b110` images. The mint count is unaffected by the
+  sweeper bug (revocation touches `revoked_at`, minting adds rows).
+- The two rows' early `revoked_at` (while the session was still `hot`) is
+  that same sweeper bug — not a mint-loop re-mint: no new rows ever appeared
+  after the initial mint.
+
+### C-R3 an Org change recompiles its agents (5e25e0b) — PASS in the disposable install
+
+The drill mutates an Org CR, so it ran in `daimyo-e2e-stab00cd` (server and
+sidecar images exactly what prod runs). The install's rendered config has no
+`[harness.images]` section, so harness kinds cannot compile there; the Org
+watch → recompile path is harness-independent, so the drill uses an image
+agent with the same `secret.path` compile check: `s-xbackstop3` (echo image,
+http grant `gl` reading `orgs/e2e/http`, inside the install org's
+`spec.secrets.openbaoPath: orgs/e2e`) → `Compiled=True/Valid,
+Ready=True/Valid` (r-2; r-1 was an earlier SchemaMissing incarnation).
+
+1. `kubectl patch org e2estab0 --type=merge
+   -p '{"spec":{"secrets":{"openbaoPath":"orgs/other"}}}'`.
+2. Within 20 s the agent is **`Compiled=False/SecretOutsideOrg,
+   Ready=False/SecretOutsideOrg`**:
+   `grant gl: secret path "orgs/e2e/http" is outside the org's OpenBao path
+   orgs/other/`. The `revisions` row for the new r-3 carries the
+   `SecretOutsideOrg` conditions (no content compiled). First pass: the agent
+   stayed `Compiled=True/Valid Ready=True/Valid` with the stale revision 12 s
+   after the same patch — the window the broker's mint backstop had to cover.
+3. Org restored to `orgs/e2e` → the agent returns to
+   `Compiled=True/Valid, Ready=True/Valid` on the pre-existing Ready r-2
+   (the r-3 rejection row stays, not Ready, never routable).
+
+`s-xbackstop3` (and the harness-shape probes that could not compile in the
+install) deleted afterwards.
+
+### Cleanup
+
+- Prod `org-qa`: Agents `sc-mcph` and `sc-sess` deleted (0 `sc-*` remain); no
+  `sc-*` pods, Secrets or ConfigMaps remain in `qa-tasks`. Both sessions are
+  `closed`. Every `sc-*` task/session grant row is revoked.
+- Disposable `daimyo-e2e-stab00cd` torn down: namespaces
+  `daimyo-e2e-stab00cd` / `org-e2estab0` / `e2estab0-tasks` gone, Org
+  `e2estab0` gone, deploy token revoked, shared CRDs untouched.

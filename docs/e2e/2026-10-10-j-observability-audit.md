@@ -481,3 +481,157 @@ canceled / rejected) and no `task-01m4j…` pod of mine remains in `qa-tasks`. W
 `01M4JSGMX89HP509DMJDYG9BV1` canceled with its run. Nothing was written to prod Postgres (read-only queries
 only) and no disposable install was created. Archives, audit rows, ledger rows and NATS messages are the
 system's own records and stay.
+
+---
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabJ. Window 16:57–17:29Z. Prod: server
+`daimyo-server@sha256:ad56e4ae39114056fb20bf2ea61c2b3efd49d9256fe1cbca82ea35bf0ab20c63` (280b110, both
+replicas `daimyo-server-84c8997969-*`, up 53 min at start), sidecar `sha256:2573c67f…`, Prometheus job
+`daimyo-system/daimyo` 2 targets up. Disposable install `daimyo-e2e-sjadopts` (org `e2esjado`,
+`scripts/e2e-aether.sh --keep --id sjadopts --tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2`, E2E GREEN,
+server scaled to 2 replicas for the drill) and a throwaway one (`daimyo-e2e-b3a81ba4`, same tag, torn down
+by the script, EXIT 0).
+
+Objects created in `org-qa` (all labelled `daimyo.shdr.ch/instance: daimyo`, `daimyo.shdr.ch/campaign: e2e`):
+Agents `sj-echo` (echo `sha256:fcc30586…`, op `say`, 250m/512Mi/1Gi) and `sj-omp` (harness omp, moira/flash,
+budgetUsd 0.25, maxTurns 4, sessions, 500m/1Gi/1Gi); Workflow `sj-wf` (agent → approval → agent); Policies
+`sj-workflows` (workflow/task/approval for the smoke principal) and `sj-audit-admin` (`audit::verify`,
+temporary, removed immediately after the check). NATS reader pod `sj-nats-reader` in `daimyo-system`
+(labels `app.kubernetes.io/{name,instance}: daimyo`, `component: migrate`, nats-box 0.19.3, context `sj-qa`
+with Secret `daimyo-nats-auth` user `org-qa`) captured `daimyo.qa.>`. All deleted at the end.
+
+| ID | Check | Result |
+|---|---|---|
+| J4s | Traces in Tempo, server and sidecar spans joined, on 280b110 | **PASS** |
+| J1s | Session transcript archive on 280b110 | **PASS** |
+| J6s | Workflow/approval event subjects and sequences (J-D14, 80e005e) | **PASS** |
+| J3s | `daimyo_lease_adoptions_total` moves on a real adoption (disposable kill) | **PASS** |
+| J2s | Audit chain verifies after today's activity; temp admin Policy removed | **PASS** |
+| J2s-export | Daily export runs exactly once per org | **BLOCKED(time)** — now 17:29Z, before 2026-10-11 00:15Z |
+| J3s-snap | `daimyo_session_snapshots_total{org,outcome}` moves | **PASS** |
+
+### J4s — Traces (re-verified on 280b110)
+
+Two tasks, both trace ids derived as `sha256("daimyo.task.trace/<task id>")[:16]`, fetched from Tempo
+(Grafana proxy, datasource `P214B5B846CF3925F`, `GET /api/traces/<id>`):
+
+- `01M4KCSJ386AS7JS6YG2ANA9H9` (sj-echo, succeeded) → trace `e42b62389ac453100e8e0b0b66a4dc4f`: 2 spans,
+  `daimyo-server task` (root, attrs task_id/org/project/agent/operation/trace_id) → `daimyo-server task.supervise`.
+- `01M4KCT0PZSBB0BYXTXAEN4TPM` (sj-omp harness, result `{"text":"PONG"}`) → trace
+  `df04bedae74607f5fe7205398fc6550d`: 4 spans in one trace — `daimyo-server task` (root span
+  `25e331cf2979bee0`) → `daimyo-server task.supervise`, and `daimyo-sidecar sidecar.proxy`
+  (**parentSpanId = the server root `25e331cf2979bee0`**, attrs task_id/trace_id/method POST) →
+  `daimyo-sidecar proxy` (status 200). Server and sidecar spans are joined through the derived traceparent.
+
+### J1s — Session transcript archive (re-verified on 280b110)
+
+Session `01M4KCXNE64TAZP30F3QQXAY6F` on sj-omp, then `:close` at 17:25:57Z → S3
+`sessions/qa/sj-omp/2026/10/01M4KCXNE64TAZP30F3QQXAY6F/`:
+- `session.json` (692 B): session/org/project/agent/revision r-1/turn_operation ask/owner/state closed/
+  workspace_ref/turns/created_at/ended_at. Turns: turn 1 task `01M4KCXNHZRJEDNER30CTCA4WD` succeeded
+  (result `{"text":"ZEBRA"}`), turn 2 task `01M4KDBFFRJ4K5C4GRMD9XWHGV` failed `agent_error`.
+- `transcript.jsonl` (4719 B, 14 events): 2 `daimyo.session.v1` (hot, closed) + both turns' state and
+  event records in turn order (2 pending, 2 admitted, 2 starting, 2 running, 2 `daimyo.task.event.v1`,
+  1 succeeded, 1 failed).
+- the close also saved the workspace: `workspace_ref` =
+  `sessions/qa/sj-omp/01M4KCXNE64TAZP30F3QQXAY6F/workspace-1.tar.zst` (14 118 B, sha256 `c98bfb30…`,
+  Loki `"saved the session workspace"` at close).
+
+Turn 2 is the known sweeper bug (Main, SweepSessions): it failed `agent_error` with the task event
+`401 Authentication Error, Invalid proxy server token passed` — the session's model grant was revoked
+within minutes of creation, so a second model turn from a session cannot succeed. The transcript records
+that failure faithfully; the archive itself is complete. No further session model turns were attempted
+(marked BLOCKED per Main's instruction).
+
+### J6s — Workflow/approval subjects and sequences (J-D14 fixed, 80e005e)
+
+Workflow `sj-wf` run `01M4KCBS01BDMSC0J0JW8F22NF` (started 17:04:25Z, approval
+`01M4KCC6VHWT1SZ1W96S51YV9T` resolved accept at 17:10:06Z, run succeeded). Captured on `daimyo.qa.>`:
+
+| type | subject | seq | state |
+|---|---|---|---|
+| daimyo.workflow.run.v1 | `workflows/sj-wf/runs/01M4KCBS01BDMSC0J0JW8F22NF` | 1 | pending |
+| daimyo.workflow.run.v1 | `workflows/sj-wf/runs/01M4KCBS…` | 2 | running |
+| daimyo.workflow.step.v1 | `workflows/sj-wf/runs/01M4KCBS…/steps/steps.first` | 3, 4 | running, succeeded |
+| daimyo.workflow.step.v1 | `…/steps/steps.gate` | 5, 6 | running, succeeded |
+| daimyo.approval.v1 | `approvals/01M4KCC6VHWT1SZ1W96S51YV9T` | 1, 2 | open, resolved(accept) |
+| daimyo.workflow.step.v1 | `…/steps/steps.second` | 7, 8 | running, succeeded |
+| daimyo.workflow.run.v1 | `workflows/sj-wf/runs/01M4KCBS…` | 9 | succeeded |
+
+Every `subject` is the resource path (was the NATS subject on e7be2e6), the run and its steps share one
+contiguous sequence 1..9, and the approval has its own counter 1..2. **J-D14 fixed.**
+
+### J3s — `daimyo_lease_adoptions_total` moves (disposable kill)
+
+Install `daimyo-e2e-sjadopts` (org `e2esjado`, images at the 280b110 digests above), server scaled from the
+chart's 1 replica to 2. Baseline scrape: pod `…-6hhvg` held `daimyo_lease_adoptions_total{result="adopted"} 1`
+(the installer's own task-2 kill drill) and pod `…-jvgwz` held none.
+
+Then a slow echo task `01M4KDCSQZ7SQXPTWF4GKBVA8E` (`{"text":"sj-adopt","sleepMs":120000}`, pod
+`task-01m4kdcsqz7sqxptwf4gkbva8e` Running) and the supervising server pod `…-6hhvg` was deleted. The
+surviving replica's log:
+`{"message":"adopted task","task_id":"01M4KDCSQZ7SQXPTWF4GKBVA8E","state":"Running","lease_owner":"Some(\"daimyo-e2e-sjadopts-server-57f5d78f44-6hhvg-1\")","timestamp":"2026-10-10T17:23:22.677702Z"}`,
+and its live scrape then showed `daimyo_lease_adoptions_total{result="adopted"} 1` where it had been absent.
+The adopted task ended `succeeded` (its events stream closed on sequence 5). The counter moves on a real
+adoption. **J-D4's last unobserved metric confirmed.**
+
+### J2s — Audit chain after today's activity
+
+Temporary Policy `sj-audit-admin` (removed right after):
+`permit(principal == User::"user:service-account-daimyo-smoke", action == Action::"audit::verify", resource is Org)`.
+`GET /v1/orgs/qa/audit:verify` → `200 {"ok":true,"records":3127}` at 17:11Z, after the whole day's activity
+across every tester (1488 at the 11:56Z re-run). The chain still verifies. Policy deleted at 17:26Z and
+confirmed gone (`kubectl get policies -n org-qa` lists no `sj-`).
+
+### J2s-export — Daily export once per org: BLOCKED(time)
+
+Checked at 17:29Z, before the 2026-10-11 00:15Z tick. The only `audit day exported` lines in Loki are the
+2026-10-10 00:15:00Z run of the **old** build (pods `daimyo-server-7fdbc94b46-zhwfc` and `-c2gd9`, two lines
+per org — the pre-fix double export), and `audit_exports` is still empty (`select count(*) … → 0`): no
+export has run on 280b110 yet, so exactly-once cannot be observed. Same blocker as the re-run; the
+advisory-lock claim is unchanged in this build.
+
+### J3s-snap — `daimyo_session_snapshots_total{org,outcome}`
+
+The metric had no series at all at 16:57Z (Prometheus `query=daimyo_session_snapshots_total` → `[]`).
+At 17:27Z, after the session closes, live scrapes:
+
+| pod | series |
+|---|---|
+| daimyo-server-84c8997969-5prnt | `{org="qa",outcome="saved"} 10` |
+| daimyo-server-84c8997969-hrn2q | `{org="qa",outcome="saved"} 14`, `{org="qa",outcome="failed"} 2` |
+
+My own close is in there: Loki `"saved the session workspace","session":"01M4KCXNE64TAZP30F3QQXAY6F",
+"bytes":14118` at 17:25:59Z, and the session row's `workspace_ref` points at the stored object. The two
+`failed` are real too — Loki shows `"saving the workspace on close failed","session":"01M4KDANRZRD12KKVQ3HPZCSPZ"`
+twice (another tester's session; the error text is a tracer-provider log line the sidecar printed, not a
+secret). 12 qa sessions closed since 16:00Z and the `saved` total is 24, i.e. each close is counted on both
+replicas — the same double-count shape as the old J-D6, now on this counter. Recorded as an observation
+below, not re-tested further.
+
+### Observation (no new defect id)
+
+`daimyo_session_snapshots_total{outcome="saved"}` for org qa sums to 24 across the two replicas against 12
+closed sessions: a session's workspace save is counted once per replica. Same shape as J-D6 (terminal
+processing observed by both replicas), on a metric that did not exist at the re-run. Not filed — flagging
+for the report.
+
+### Cleanup
+
+Deleted from `org-qa` (verified: `kubectl get agents,workflows,policies,sandboxclasses -n org-qa | grep sj-`
+→ none): Agents sj-echo, sj-omp; Workflow sj-wf; Policies sj-workflows, sj-audit-admin (the temporary
+`audit::verify` admin, removed at 17:26Z immediately after the verify call). Reader pod `sj-nats-reader`
+deleted from `daimyo-system`. Session `01M4KCXNE64TAZP30F3QQXAY6F` closed; every task I created is terminal
+(sj-echo trace task succeeded, sj-omp PONG task succeeded, sj-wf's two step tasks succeeded, both session
+turns terminal) and no `task-01m4k…` pod of mine remains in `qa-tasks`. Workflow run
+`01M4KCBS01BDMSC0J0JW8F22NF` succeeded; approval `01M4KCC6VHWT1SZ1W96S51YV9T` resolved.
+
+Disposable installs: `daimyo-e2e-b3a81ba4` / `org-e2eb3a81` / `e2eb3a81-tasks` and deploy token 79 removed by
+the script's own teardown (EXIT 0, teardown proof clean). `daimyo-e2e-sjadopts` / `org-e2esjado` /
+`e2esjado-tasks`: the installer's idempotent re-run hit `AlreadyExists` on the kept namespaces and its
+teardown deleted them; verified gone (`kubectl get ns` → NotFound for all three), and both its deploy tokens
+are gone (token 80 revoked, token 84 created and deleted by that teardown; the active-token listing shows
+neither). The server was scaled back to 1 replica before teardown. Shared CRDs untouched. Prod Postgres was
+read-only. Archives, audit rows and NATS messages are the system's own records and stay.

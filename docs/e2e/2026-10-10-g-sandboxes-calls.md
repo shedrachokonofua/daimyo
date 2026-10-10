@@ -284,3 +284,55 @@ None. Every re-run check passed; the observations above (cwd `.` → 422 "path i
 ### Cleanup
 
 All G objects deleted from `org-qa` at 11:28:39 (labels `daimyo.shdr.ch/instance: daimyo`, `daimyo.shdr.ch/campaign: e2e`): SandboxClasses `g-shell`, `g-browser`, `browser`, `g-bad-max`, `g-bad-ws`, `g-bad-ttl`, `g-max24`; Policy `g-smoke-sandbox` (the temporary `g-deny-del` was deleted right after the deny test); Agents `g-probe`, `g-caller`, `g-caller-nocalls`; ConfigBundle `g-probe`. Mirror deletes verified in Postgres: `qa` sandbox_classes now only `j-shell, h-shell` (other testers), no `g-%` or `browser` rows; no `g-%` agents or policies. No live sandboxes: all 26 `qa` sandbox rows are `state=deleted` (every G sandbox deleted by API, by the agent's `finally`, or by my cleanup); all G tasks are terminal (01M4JRWYBPWF90VS7ZW3XY2DE7 succeeded, 01M4JS0SVGWA2Y0FMHV0CRMF07 succeeded, 01M4JS282FYEX3D4F7C7PPHNEV failed agent_error by design, 01M4JS32SJTRRPRGCDWQEBRM5Q canceled; children 01M4JS16EZYT6VK0E8D0PJ295F and 01M4JS3H9757D80AQAKTA7THVA succeeded). No disposable install was used (Main's e2e-aether.sh note does not affect this area); nothing to tear down outside org `qa`.
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabFG, 17:05–17:35 UTC. Prod org `qa`, public API, server `daimyo-server@sha256:ad56e4ae39114056fb20bf2ea61c2b3efd49d9256fe1cbca82ea35bf0ab20c63` (= `280b11081fd18ba24b606ad2aedf21dc58ac38c2`). No model was used: both agents run the `caller` image (`caller@sha256:dc18ba911840da41c2e2db313664c890e1c5a255e4f7ddf7d6d1e1d4ed5187eb`, the 280b110 tag) at 250m/512Mi/1Gi, attested once (attestation `01M4KCMQTXSRX6C7JY8WZWQJWZ`, kitVersion `campaign-stabfg-manual`, result pass); both CRs flipped `Ready=True` within seconds of the attestation. Agents `sg-caller` and `sg-bridge`, each `calls: [echo.say]` against the shared `echo` agent; `sg-bridge` also carries a trigger on `daimyo.qa.ext.sg-fire`. At most one model-free task family was live at a time.
+
+| Check | Result |
+|---|---|
+| Cancelling a parent mid-call cancels the child with `parent task <id> ended canceled` (61b7613) | **PASS** |
+| A parent that times out cascades the same way, naming `timed_out` | **PASS** |
+| An event-triggered task is not touched by an unrelated parent's end | **PASS** |
+
+The re-run recorded the opposite: parent `01M4JS32SJTRRPRGCDWQEBRM5Q` was canceled while its child was `admitted`, and the child ran to `succeeded`. On 280b110 the transition that ends a task flags its direct non-terminal calls in the same transaction.
+
+### Cancel mid-call
+
+Parent `01M4KCSAWQHYESXFPFNVVHAH74` (`sg-caller.relay`, "cascade like it is 1999"): `admitted` 17:11:49 → `running` 17:12:05. Its child `01M4KCSWP3TQ7YHEZBKR6H1MPP` (`echo.say`, principal `task:qa/qa/sg-caller/01M4KCSAWQHYESXFPFNVVHAH74`, trigger `api`) was `admitted` at 17:12:08. `POST /v1/tasks/01M4KCSAWQHYESXFPFNVVHAH74:cancel` at 17:12:13 → both terminal by 17:12:21:
+
+- parent: `canceled` / `failureReason: canceled`
+- child: `canceled` / `failureReason: canceled` / `failureMessage: "parent task 01M4KCSAWQHYESXFPFNVVHAH74 ended canceled"`
+
+### A timed-out parent cascades
+
+Parent `01M4KCXVCGHKC6YM50W6K0C1G8` (`sg-caller.relay`, "deadline doom two", `deadline: "25s"`): `admitted` 17:14:17 → `running` 17:14:32 → `canceling`/`timeout` at 17:14:42.889 (0.02 s after the 17:14:42.87 deadline) → `timed_out`/`timeout` at 17:14:42.958. Its child `01M4KCYAGNKHK4KYJ7EVGCPQJT` was `admitted` at 17:14:33, still starting its pod when the parent ended. The child's own event log:
+
+| sequence | data | at |
+|---|---|---|
+| 1 | `admitted` | 17:14:33.31 |
+| 2 | `starting` | 17:14:45.96 |
+| 3 | `running` | 17:14:46.19 |
+| 4 | `canceling`, `message: "parent task 01M4KCXVCGHKC6YM50W6K0C1G8 ended timed_out"` | 17:14:46.22 |
+| 6 | `canceled` / `reason: canceled`, same message | 17:14:46.27 |
+
+The child was flagged 3.3 s after the parent ended and reached `canceled` with `failureMessage: "parent task 01M4KCXVCGHKC6YM50W6K0C1G8 ended timed_out"`. The message names the state the parent actually ended in (`timed_out`, not `canceled`), and the cascade survived the child being mid-launch. No live task with that principal remained afterwards.
+
+(A first attempt with `deadline: "35s"`, parent `01M4KCTCWGQY9GS324KBSYKKNT`, finished its relay in 31 s and `succeeded` with its child — under the deadline, so no cascade was expected and none happened. It pins the timing: admission ~15 s, relay ~15 s, so 25 s is the deadline that lands while the child is live.)
+
+### An event-triggered task is not touched
+
+`sg-bridge` was started by an event instead of an API call, so its principal is the trigger subject rather than a task principal. Event `01M4KD5FIRE1BG000000000007` (`{"go":true}`) published on `daimyo.qa.ext.sg-fire` → task `01M4KDA24Z5E4BCJED7A57SN98`, principal `trigger:daimyo.qa.ext.sg-fire`, trigger kind `trigger`, `running` from ~17:21:20, with its own child `01M4KDAH0BFE1XGK81K1S1WZR0` (`echo.say`, principal `task:qa/qa/sg-bridge/<id>`) `admitted`.
+
+Overlapping it, parent `01M4KD9ZWHZM89SFKM9Y8EV1CK` (`sg-caller.relay`) was canceled at ~17:21:30 while its child `01M4KDAFBJX5D07AQ135P2PNWV` was `admitted`. Sixteen seconds later:
+
+| task | how started | result |
+|---|---|---|
+| parent `01M4KD9Z…` | API | `canceled` |
+| its child `01M4KDAF…` | the parent's call | `canceled`, "parent task 01M4KD9ZWHZM89SFKM9Y8EV1CK ended canceled" |
+| event-triggered `01M4KDA2…` | trigger on `sg-fire` | **`succeeded`** |
+| its child `01M4KDAH…` | the bridge's own call | **`succeeded`** |
+
+The cascade reached exactly the canceled task's direct call and nothing else: the event-triggered task and the call it had made both finished normally. (The same boundary held one level down in an earlier run: canceling the API-started bridge `01M4KD5EC4SRBVTVG44QCN7HK7` did cancel its own child `01M4KD5V2VV2N68X2SWKEKH8WM` with "parent task 01M4KD5EC4SRBVTVG44QCN7HK7 ended canceled" — a call is canceled by its own parent's end, whoever that parent is.)
+
+### Cleanup (stabilization re-test)
+Agents `sg-caller` and `sg-bridge` deleted from `org-qa`; mirror deletes confirmed (`agents` rows for `sg-%` in org qa = 0). Every task of mine is terminal: the two cascade parents and their children `canceled`, the timed-out parent `timed_out` and its child `canceled`, the event-triggered bridge and its child `succeeded`, and the two timing probes `succeeded`. No pods left behind; the NATS publisher pod `sg-nats-pub` was deleted. No disposable install was used for this item.

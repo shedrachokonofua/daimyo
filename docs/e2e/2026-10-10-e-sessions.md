@@ -424,3 +424,171 @@ Confirmed fixed: D4 (harness/SDK no longer crashes on interrupt or a dropped str
 
 - Prod `org-qa`: Agents `e-echo`, `e-ask`, `e-chat` and ConfigBundle `e-ask` deleted (mirrored rows gone); Policy `e-forbid-session-use` deleted (mirrored row gone, enforcement stopped). All my sessions are `closed`; the four pods their hung closes leaked were deleted by hand, and no `task-01m4j…` pod is left in `qa-tasks`. Attestation `01M4JS0HBGZENSNP0XVCKYAV9H` stays (no delete API), as do the S3 archives my sessions produced.
 - Disposable `daimyo-e2e-e7be2e62`: namespaces `daimyo-e2e-e7be2e62`, `org-e2ee7be2`, `e2ee7be2-tasks` deleted (verified gone), Org `e2ee7be2` deleted, ClusterRole/ClusterRoleBinding `daimyo-e2e-e7be2e62-server` deleted, GitLab deploy token 75 revoked; the failed first install's namespaces, Org, RBAC and deploy token 70 were removed the same way. Shared CRDs untouched. Both port-forwards killed; the S3 credential file on Coder removed.
+
+---
+
+## Stabilization re-test 2026-10-10 (280b110)
+
+Tester: StabE. Prod server `daimyo-server@sha256:ad56e4ae39114056fb20bf2ea61c2b3efd49d9256fe1cbca82ea35bf0ab20c63` (commit `280b11081fd18ba24b606ad2aedf21dc58ac38c2`, 2 replicas `daimyo-server-84c8997969-5prnt` / `-hrn2q`), sidecar `ecb75b8` build (`sha256:2573c67f…`), migrations 0019. Disposable install `daimyo-e2e-stab280e` (org `e2estab2`, project `marrow`, test issuer, fake LiteLLM, rustfs S3, echo `sha256:3497d830…`), created with `scripts/e2e-aether.sh --keep --id stab280e --tag 280b11081fd18ba24b606ad2aedf21dc58ac38c2` → `E2E GREEN`; the install's own `echo` Agent was then patched with `sessions: {enabled, idleTtl 45s, maxLifetime 1h}` (r-1 stayed Ready).
+
+Test agents (prod `org-qa`, labels `daimyo.shdr.ch/instance: daimyo`, `daimyo.shdr.ch/campaign: e2e`):
+- `se-echo`: echo-agent `sha256:fcc30586…`, bundle `echo` v1, op `say`, `sessions {enabled, idleTtl 2m, maxLifetime 2h}`, 250m/256Mi/512Mi, no grants. Compiled and Ready immediately.
+- `se-chat`: harness claude-code, `moira/flash`, tools bash+files, `maxTurns 6`, grant `{models:[moira/flash], budgetUsd: 0.25}`, `sessions {enabled, idleTtl 30m, maxLifetime 2h}`, 500m/1Gi/1Gi. Ready immediately.
+
+One model session was attempted (E5-a, two turns) and it spent nothing: the model gateway rejected every call. No 429 was seen.
+
+| Check | Result |
+|---|---|
+| E3 idle TTL → cold with a recorded workspace, cold resume restores it, cold again | **PASS** |
+| E3-b exec timeout / close answers promptly and tears down even when the snapshot cannot finish | **PASS** (close path; the supervisor cold path was not hung in this run) |
+| E9-a / E-D12 workspace saved and recorded at close, pod gone | **PASS** |
+| Long turn past the 30 s lease on 2 replicas | **PASS** |
+| E5-a harness interrupt/steer keeps the interrupted turn's context | **BLOCKED** (sweeper revokes session grants → LiteLLM 401; no model call completed) |
+| E7-a MCP `session_events_tail` without `waitSeconds` | **PASS** |
+| Session SSE ordering and `after` resume | **PASS** |
+| A2A sessions (UUID contextId, one session, `message/stream` SSE, trigger kind) | **PASS** |
+| Session authz (owner scope, `session::use` forbid, audit) | **PASS** |
+| Transcript archive in S3 | **PASS** |
+
+### E3 — idle → cold, resume, cold again — PASS
+
+Session `01M4KC5HJGEEEDPACF10K6PCD7` (`se-echo`, `idleTtl 60s`). Turn 1 `01M4KC5P7J39QWGN6V0GTDQS6C` succeeded `{"echo":{"text":"cold-one"}}`. With no further activity the row went **cold on its own**: `workspace_ref = sessions/qa/se-echo/01M4KC5HJGEEEDPACF10K6PCD7/workspace-1.tar.zst`, `snapshot_seq 1`, `pod_handle` null, `lease_owner` null. This is the transition the re-run never saw (`E3-a`: the exit code was misread, `snapshot_seq` stayed 0 and nothing went cold).
+
+Cold resume: `POST /messages` returned the session `hot` with `workspaceRef` already set, and the warm launch built the init container correctly:
+
+```
+restore-workspace: ["/daimyo-sidecar","restore","--url",
+  "https://s3.seaweed.home.shdr.ch/daimyo-qa/sessions/qa/se-echo/01M4KC5HJGEEEDPACF10K6PCD7/workspace-1.tar.zst?…",
+  "--dir","/workspace"]
+```
+
+It exited 0: `{"message":"restored workspace","bytes":92,"sha256":"4ea4d671…","dir":"/workspace"}` (E3-c fixed: no chmod of the mount root). The resume turn `01M4KC9KCYPZ4NDAWA6QQCH64H` succeeded. The 92-byte archive was empty of my marker because I wrote it into a pod that the supervisor had already replaced, so I repeated the cycle with the pod identity checked at each step:
+
+- resumed again (turn 4 `01M4KCHCXQDT1VMEAM1WGZEASS` succeeded), pod `task-01m4kc5hjgeeedpacf10k6pcd7` created `17:07:29Z`;
+- wrote `quince-3310` to `/workspace/rt-marker.txt` in that pod and confirmed the read-back;
+- idle 90 s → row **cold**, `workspace-3.tar.zst`, `snapshot_seq 3`, no pod;
+- resumed (turn 5 `01M4KCPBA1DPRQ7MWKB3CXYZFX` succeeded, 17 s) → `cat /workspace/rt-marker.txt` in the new pod returned **`quince-3310`**.
+
+So the saved workspace round-trips through a real cold resume, and the session goes cold a second time afterwards (`snapshot_seq` advanced 1 → 3 → 4 across the cycles).
+
+### E3-b — the exec timeout and close that does not wait — PASS
+
+The re-run's failure was a sidecar exec that never returned, wedging the supervisor and making `:close` commit `closed` but never answer, never delete the pod and never archive the transcript. `exec_in_sidecar` is now bounded by `snapshotTimeoutSecs` (120 s, `crates/daimyo-launcher/src/kata.rs` `tokio::time::timeout`), and `:close` commits and returns before the save (`9e161ce`).
+
+Disposable install, session `01M4KDHEHKPT7GK3CWWN5M4PF4` (alice, `idleTtl 45s`), marker `hang-marker` in `/workspace`. To make the snapshot unable to finish I applied a NetworkPolicy `se-hang-s3` in `e2estab2-tasks` selecting that session's pod with `policyTypes: [Egress]` and no egress rules, so the sidecar's PUT to `e2e-s3:9000` could not complete. (Stopping the rustfs process itself did not stall anything: the snapshot at 17:26:05 completed in seconds against a stopped process, so that path fails fast rather than hangs.)
+
+`:close` at 17:29:49, with the policy already applied, returned **200 in well under the 120 s bound** with `state: closed`, `endedAt: 2026-10-10T17:29:50.855880Z` — the caller is not held by the snapshot. The background save then completed anyway (`saved the session workspace … workspace-3.tar.zst`, 134 B, 17:29:52, `snapshot_seq 3`) and the pod was gone with `pod_handle` cleared. The transcript was archived (below). The policy was deleted afterwards.
+
+The same session also went cold twice on its own before that (`snapshot_seq` 0 → 1 at 17:26:05, 130 B; → 2 at 17:28:35, 131 B), each time with the pod deleted and the lease released, so the cold path tears down as well.
+
+### E9-a / E-D12 — the workspace is saved and recorded at close — PASS
+
+Every close in this run recorded the object on the row, which the re-run never managed (it stayed `snapshot_seq 0` / `workspace_ref` null because the exit code was always read as 1):
+
+| Session | close | row afterwards |
+|---|---|---|
+| `01M4KD05KR42W11HW91V9QZ2KX` (prod, marker `sierra-5546`) | 200 in 0.19 s | `closed`, `workspace-1.tar.zst`, `snapshot_seq 1`, no pod |
+| `01M4KCW4GVT7VRQRHNYHC47BFB` (prod, A2A) | 200 in 0.20 s | `closed`, `workspace-1.tar.zst`, `snapshot_seq 1`, pod gone within 25 s |
+| `01M4KCCKH8V25W35301P2C54P9` (prod, harness) | 200 | `closed`, `workspace-1.tar.zst`, `snapshot_seq 1`, pod gone within 30 s |
+| `01M4KDC3TSV63ASKZSXGNSYYJM`, `01M4KCWMHG98BS3B0SVMJJDJ7X`, `01M4KC5HJGEEEDPACF10K6PCD7` | 200 | all `closed` with `workspace_ref` set and `snapshot_seq` 1, 1 and 4 |
+
+A second `:close` returns `409 session … is closed`, and a message to a closed session returns 409 once the `session::use` forbid is lifted (below). No pod was left behind: `qa-tasks` has no `se-` pod.
+
+### Long turn past the 30 s lease, 2 replicas — PASS
+
+Prod, session `01M4KDC3TSV63ASKZSXGNSYYJM` (`idleTtl 0s`), turn `01M4KDC42YXF6F7VGVV98WBE6K` with `sleepMs: 75000`. Sampled every 20 s while it ran:
+
+```
+t=0s   hot  lease daimyo-server-84c8997969-5prnt-1  lease_in 27s  no pod yet
+t=20s  hot  lease …-5prnt-1  lease_in 27s  pod up
+t=40s  hot  lease …-5prnt-1  lease_in 27s
+t=60s  hot  lease …-5prnt-1  lease_in 26s
+t=80s  hot  lease …-5prnt-1  lease_in 26s
+```
+
+The lease was renewed continuously by the same replica and never lapsed, and the turn **succeeded** (`{"echo":{"text":"lease-hold","sleepMs":75000}}`) with the session still `hot` and the pod `2/2 Running`. On `e7be2e6` a turn longer than the 30 s lease ended `lost` without anyone touching the server (K-D11); the lease now survives the turn (`9e161ce`).
+
+### E5-a — harness interrupt/steer keeps context — BLOCKED
+
+Session `01M4KCCKH8V25W35301P2C54P9` (`se-chat`, one model session, budget 0.25, maxTurns 6). Turn 1 `01M4KCCKVHS89VV7TFPMPDDP1Z` ("The codeword for this session is QUINCE-7 … run `sleep 240`") reached `running` in 10 s. The steer `{"input":{"prompt":"Stop that sleep at once. What is the session codeword? Answer as codeword=<value>."},"interrupt":true}` was sent ~25 s later → turn 2 `01M4KCDR10069N2RKNKB8VAXH4`.
+
+What did work: the interrupted turn ended `canceled`/`canceled` within 10 s, the pod stayed `2/2 Running` with `restartCount 0` (no SDK crash, D4 still fixed), and the steer turn started. What did not: the steer turn produced no answer. Its events are `admitted`, `starting`, `running`, then at 17:11:39 `reasoning "claude error: model API error 401: authentication_failed"`, and at 17:14:05 `reasoning "claude-code error: 10 model calls failed in a row: model API error 401: authentication_failed (upstream 401: Authentication Error, Invalid proxy server token passed. Received API Key = sk-…Aq2A, Key Hash (Token) = 8af8c7c2…. Unable to find token in cache or LiteLLM_VerificationTokenTable")`, then `failed`/`agent_error`. Spend was $0 and no 429 occurred.
+
+Main diagnosed the cause while this ran: the revocation sweeper's orphan query treats a grant whose `task_id` has no `tasks` row as orphaned, and session grants are keyed by the session id, so it revokes live session grants (this session's set about 27 s after minting). That is being fixed (`SweepSessions`). The context-retention claim of E5-a therefore could not be observed and stays **BLOCKED(sweeper revokes session grants)**. The session was closed; its workspace was still saved (table above).
+
+### E7-a — MCP `session_events_tail` without `waitSeconds` — PASS
+
+Session `01M4KD05KR42W11HW91V9QZ2KX` (three succeeded turns, 19 stored events). `POST https://daimyo.home.shdr.ch/mcp?org=qa` `tools/call session_events_tail {sessionId, after: 0}` with **no `waitSeconds`** returned in 0.06 s:
+
+```
+events: 19   nextAfter: 19
+```
+
+The same call with no `?org=` query at all also returned all 19 in 0.10 s (`nextAfter 19`), so the `X-Daimyo-Org` requirement the re-run still saw (E7-c) is gone too: the org resolves without it. On `e7be2e6` this call returned `{"events":[],"nextAfter":null}` unless `waitSeconds` was passed.
+
+### Session SSE ordering — PASS
+
+`GET /v1/sessions/01M4KC5HJGEEEDPACF10K6PCD7/events` (live, so the stream stays open): the replay is `id:` 1..30, strictly increasing, `id` equal to `sequence`, `daimyo.session.v1 hot` first, then each turn's `pending` → `admitted` → `starting` → `running` → `succeeded` in turn order. Resuming with `?after=29` continued at `id: 30` and followed the live log (frames through id 37 as the next turn ran). A **closed** session replays and ends: `01M4KD05KR42W11HW91V9QZ2KX` returned HTTP 200, 20 frames, ids 1..20 strictly increasing, first frame `daimyo.session.v1`, last frame `daimyo.session.v1` (the close), and `next_sequence` is 21.
+
+### A2A sessions — PASS
+
+`message/send` to `/a2a/qa/qa/se-echo` with a UUID `contextId` `c9f3e2b1-d4d5-e6f7-a8b9-c0d1e2f3a4b7`, message `{kind:"message", role:"user", messageId, parts:[{kind:"data", data:{operation:"say", input:{text}}}]}` (the `kind` field is required on the message):
+
+- both messages returned `200` with `kind: task`, `contextId` echoed back, tasks `01M4KCW4MA4B16AJX30TD3WY0A` and `01M4KCW4RB6H5V5NF3VGFXNATX`;
+- both landed in the **one** session `01M4KCW4GVT7VRQRHNYHC47BFB` and both succeeded;
+- `tasks/get` returned the task with the same `contextId`;
+- the trigger is now `{"by":"user:service-account-daimyo-smoke","kind":"a2a"}` — the re-run's nit E7-b (`kind: api`) is fixed (`a158a62`);
+- `message/stream` with a second UUID returned **200 `text/event-stream`**: a `kind: task` frame, `kind: status-update` frames, then `completed`.
+
+### Session authz — PASS
+
+**Owner scope** (disposable, alice's session `01M4KDHEHKPT7GK3CWWN5M4PF4`, turn `01M4KDHY8NKWSXYW5F02YF3CKQ` succeeded `{"echo":{"text":"alice secret turn"}}`). With bob's token:
+
+```
+GET  /v1/sessions/{id}            -> 403 policy-denied {"policies":[]}
+GET  /v1/sessions/{id}/events     -> 403 policy-denied
+POST /v1/sessions/{id}/messages   -> 403 policy-denied
+POST /v1/sessions/{id}:close      -> 403 policy-denied
+GET  /v1/sessions?org=e2estab2    -> 200 {"items":[]}     (alice: 1 item)
+GET  /v1/tasks/{turn}             -> 403 policy-denied
+GET  /v1/tasks/{turn}/events      -> 403 policy-denied
+```
+
+**`session::use` forbid** (prod, Policy `se-forbid-session-use`: `forbid (principal, action == Action::"session::use", resource is Session) when { resource.agent == "se-echo" };`, mirrored Ready):
+
+```
+POST /v1/sessions/{id}/messages                                  -> 403 policies:["se-forbid-session-use#0"]
+POST …/agents/se-echo/sessions {"operation":"say","message":…}   -> 403 policies:["se-forbid-session-use#0"]
+GET  /v1/sessions/{id}  and  GET …/events                        -> 200 (session::read allowed)
+```
+
+Deleting the Policy CR retires it: the mirrored row count went to 0 and the next call was no longer denied (a send to the already-closed session returned `409 session … is closed` instead of 403).
+
+**Audit** (`audit` rows for `qa`, `session%`, last 40 min, while the forbid was active):
+
+```
+session::close   allow   8   {baseline-default-session-owner}
+session::create  allow  25   {baseline-default-session-create}
+session::read    allow 128   {baseline-default-session-owner}
+session::use     allow  18   {baseline-default-session-owner}
+session::use     deny    2   {se-forbid-session-use#0}
+```
+
+The disposable install shows the same coverage including the denials (`session::read deny 5`, `session::use deny 1`, `session::close deny 1`).
+
+### Transcript archive in S3 — PASS
+
+Prod, closed session `01M4KD05KR42W11HW91V9QZ2KX`, listed with the org bucket's credentials against `https://s3.seaweed.home.shdr.ch`:
+
+```
+s3://daimyo-qa/sessions/qa/se-echo/2026/10/01M4KD05KR42W11HW91V9QZ2KX/session.json       817 B
+s3://daimyo-qa/sessions/qa/se-echo/2026/10/01M4KD05KR42W11HW91V9QZ2KX/transcript.jsonl  5982 B
+```
+
+Disposable, `01M4KDHEHKPT7GK3CWWN5M4PF4` (rustfs layout): `sessions/marrow/echo/2026/10/01M4KDHEHKPT7GK3CWWN5M4PF4/{session.json,transcript.jsonl}` plus `sessions/marrow/echo/01M4KDHEHKPT7GK3CWWN5M4PF4/workspace-{1,2,3}.tar.zst`, all present after the close whose snapshot was blocked by the NetworkPolicy.
+
+### Cleanup (stabilization re-test)
+
+- Prod `org-qa`: Agents `se-echo` and `se-chat` deleted (mirrored rows gone: `select count(*) from agents where org_id='qa' and name like 'se-%'` = 0); Policy `se-forbid-session-use` deleted (mirrored row gone, enforcement stopped). All 11 of my `se-%` sessions are `closed` and no `se-` pod remains in `qa-tasks`. S3 archives left in place (no delete path exercised).
+- One session on `se-echo`, `01M4KD792CG46PFCVHWYM48NES`, was created at 17:19:26Z by someone else under the shared smoke identity (it had a turn before I looked). Main asked its owner to close it; it was already `closed` with `snapshot_seq 1` when I checked, so I left it.
+- Disposable `daimyo-e2e-stab280e`: namespaces `daimyo-e2e-stab280e`, `org-e2estab2`, `e2estab2-tasks` deleted and verified gone, Org `e2estab2` deleted, ClusterRole and ClusterRoleBinding `daimyo-e2e-stab280e-server` deleted, GitLab deploy token 81 revoked (GET now 404). The `se-hang-s3` NetworkPolicy was removed before the namespace delete. Shared CRDs untouched.
