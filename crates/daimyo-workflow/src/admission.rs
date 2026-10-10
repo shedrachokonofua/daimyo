@@ -12,6 +12,7 @@ use chrono::Utc;
 use daimyo_authz::{Action, Authorizer, AuthzRequest, Resource};
 use daimyo_store::idempotency;
 use daimyo_store::workflow_runs::{self, NewWorkflowRun};
+use daimyo_store::workflow_steps;
 use daimyo_store::workflows;
 use daimyo_types::crd::WorkflowSpec;
 use daimyo_types::ids::OrgName;
@@ -172,7 +173,11 @@ impl WorkflowAdmission {
             )));
         }
         let row = engine::cancel_run(&self.deps, id).await?;
-        WorkflowRunView::from_row(&row)
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let step_tasks = workflow_steps::list_tasks_by_run(&mut tx, id)
+            .await
+            .map_err(into_problem)?;
+        WorkflowRunView::from_row(&row, step_tasks)
     }
 
     /// Evaluates and audits one Cedar request; a cross-org request is refused
@@ -229,7 +234,10 @@ async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView,
         .await
         .map_err(into_problem)?
         .ok_or_else(|| not_found("workflow run", id))?;
-    WorkflowRunView::from_row(&row)
+    let step_tasks = workflow_steps::list_tasks_by_run(conn, id)
+        .await
+        .map_err(into_problem)?;
+    WorkflowRunView::from_row(&row, step_tasks)
 }
 
 /// Silence the unused import when admission builds a trigger payload itself.

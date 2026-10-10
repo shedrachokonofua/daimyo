@@ -25,4 +25,6 @@ pub use engine::{
 pub use error::TriggerError;
 pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef};
 pub use triggers::TriggerConsumer;
-pub use view::{ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, WorkflowRunView};
+pub use view::{
+    ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepTaskView, WorkflowRunView,
+};

@@ -41,6 +41,9 @@ pub struct RevisionDoc {
     /// The revision's content hash: the task fingerprint (§15.1).
     #[serde(default, rename = "contentHash")]
     pub content_hash: String,
+    /// When the revision was retired because its agent was deleted (§6.5).
+    #[serde(default, rename = "retiredAt", skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<String>,
 }
 
 /// An endpoint as the API returns it.

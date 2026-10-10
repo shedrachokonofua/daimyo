@@ -421,5 +421,25 @@ async fn evaluate_workflow_scores_both_endpoints() {
             "the canary `!` breaks exact equality"
         );
     }
+    // Each agent step records the endpoint its task was admitted on, so the
+    // run still says what each side ran after the endpoints move (§15.3).
+    let recorded: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT step_id, endpoint FROM workflow_steps \
+         WHERE workflow_run_id = $1 AND step_type = 'agent'",
+    )
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("steps");
+    for (step, endpoint) in &recorded {
+        let expected = match step.as_str() {
+            "taskA" => "stable",
+            "taskB" => "canary",
+            // Steps that name no endpoint record admission's default.
+            _ => "stable",
+        };
+        assert_eq!(endpoint.as_deref(), Some(expected), "step {step}");
+    }
+    assert_eq!(recorded.len(), 21, "read, then four agent steps per row");
     let _ = world.engine();
 }

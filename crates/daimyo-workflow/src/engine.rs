@@ -911,13 +911,15 @@ async fn start_step(
                             StartError::Step(format!("{path}.agent.operation: {err}"))
                         })?,
                         input: input.clone(),
-                        endpoint,
+                        endpoint: endpoint.clone(),
                         idempotency_key: key,
                         trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                     },
                 )
                 .await
                 .map_err(admission_error)?;
+            // Admission's default endpoint (§8.2) when the step names none.
+            let started_endpoint = endpoint.unwrap_or_else(|| "stable".to_owned());
             insert_step(
                 conn,
                 run,
@@ -926,7 +928,10 @@ async fn start_step(
                 "agent",
                 attempt,
                 Some(input),
-                Some(started.id.to_string()),
+                Some(StepTask {
+                    id: started.id.to_string(),
+                    endpoint: started_endpoint,
+                }),
                 None,
                 None,
             )
@@ -1231,6 +1236,12 @@ fn workflow_principal(run: &WorkflowRunRow) -> Result<Principal, Problem> {
     })
 }
 
+/// The task an `agent` step started and the endpoint it was admitted on.
+struct StepTask {
+    id: String,
+    endpoint: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn insert_step(
     conn: &mut PgConnection,
@@ -1240,10 +1251,14 @@ async fn insert_step(
     step_type: &str,
     attempt: i32,
     input: Option<Value>,
-    task_id: Option<String>,
+    task: Option<StepTask>,
     approval_id: Option<String>,
     timer_id: Option<String>,
 ) -> Result<(), Problem> {
+    let (task_id, endpoint) = match task {
+        Some(task) => (Some(task.id), Some(task.endpoint)),
+        None => (None, None),
+    };
     workflow_steps::insert(
         conn,
         &NewWorkflowStep {
@@ -1256,6 +1271,7 @@ async fn insert_step(
             task_id,
             approval_id,
             timer_id,
+            endpoint,
         },
         attempt,
     )

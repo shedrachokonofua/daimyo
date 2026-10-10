@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use daimyo_store::approvals::ApprovalRow;
 use daimyo_store::workflow_runs::WorkflowRunRow;
+use daimyo_store::workflow_steps::StepTaskRow;
 use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::task::TriggerInfo;
 use serde::{Deserialize, Serialize};
@@ -57,11 +58,36 @@ pub struct WorkflowRunView {
     pub updated_at: DateTime<Utc>,
     /// When the run reached a terminal state.
     pub ended_at: Option<DateTime<Utc>>,
+    /// The tasks the run's `agent` steps started, in step-path order.
+    pub step_tasks: Vec<StepTaskView>,
+}
+
+/// One task a workflow run's `agent` step started (§11.1), with the revision
+/// it ran: what the step ran even after its endpoint moved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepTaskView {
+    /// Dotted path locating the step, e.g. `evaluate.map[0].taskA`.
+    pub step_path: String,
+    /// The step id within its siblings.
+    pub step_id: String,
+    /// The step attempt that started the task.
+    pub attempt: i32,
+    /// The task the attempt started.
+    pub task_id: String,
+    /// The task's agent.
+    pub agent: String,
+    /// The endpoint the task was admitted on, when recorded.
+    pub endpoint: Option<String>,
+    /// The revision the task pinned.
+    pub revision: String,
+    /// The revision's content hash, the task's fingerprint (§15.1).
+    pub fingerprint: Option<String>,
 }
 
 impl WorkflowRunView {
-    /// Builds the view of a stored workflow run row.
-    pub fn from_row(row: &WorkflowRunRow) -> Result<Self, Problem> {
+    /// Builds the view of a stored workflow run row and its step tasks.
+    pub fn from_row(row: &WorkflowRunRow, step_tasks: Vec<StepTaskRow>) -> Result<Self, Problem> {
         Ok(Self {
             id: row.id.clone(),
             org: row.org_id.parse().map_err(into_problem)?,
@@ -75,6 +101,19 @@ impl WorkflowRunView {
             created_at: row.created_at,
             updated_at: row.updated_at,
             ended_at: row.ended_at,
+            step_tasks: step_tasks
+                .into_iter()
+                .map(|task| StepTaskView {
+                    step_path: task.step_path,
+                    step_id: task.step_id,
+                    attempt: task.attempt,
+                    task_id: task.task_id,
+                    agent: task.agent,
+                    endpoint: task.endpoint,
+                    revision: task.revision,
+                    fingerprint: task.content_hash,
+                })
+                .collect(),
         })
     }
 }

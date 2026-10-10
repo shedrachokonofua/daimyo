@@ -188,6 +188,7 @@ async fn workflow_run_lifecycle_with_steps_tasks_timers_and_waits() {
         task_id: None,
         approval_id: None,
         timer_id: None,
+        endpoint: Some("stable".to_owned()),
     };
     workflow_steps::insert(&mut conn, &step, 1)
         .await
@@ -466,4 +467,122 @@ async fn rls_denies_cross_org_access_to_workflow_tables() {
     let denied = workflows::upsert(&mut tx, "orga", "siege", "staging-attack", &json!({}), 1).await;
     assert!(denied.is_err(), "cross-org insert must be denied by RLS");
     tx.rollback().await.expect("rollback");
+}
+
+/// A run's step tasks name the revision each task pinned and its content
+/// hash, whatever the endpoint resolves to later (§15.3): `eval compare`
+/// reads fingerprints from here.
+#[tokio::test]
+async fn step_tasks_report_the_revision_each_task_pinned() {
+    use daimyo_store::{revisions, tasks};
+    use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+    use daimyo_types::task::TaskState;
+
+    let (_url, mut conn) = fresh_conn().await;
+    let run = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+    for (id, hash) in [("r-1", "hash-stable"), ("r-2", "hash-canary")] {
+        revisions::insert(&mut conn, "seven30", "marrow", id, hash, &json!({}))
+            .await
+            .expect("revision");
+    }
+    let mut started = Vec::new();
+    for (path, endpoint, revision) in [
+        ("evaluate.map[0].taskA", "stable", 1),
+        ("evaluate.map[0].taskB", "canary", 2),
+    ] {
+        let task = TaskId::generate();
+        tasks::insert(
+            &mut conn,
+            &tasks::NewTask {
+                id: task.clone(),
+                org: OrgName::new("seven30").unwrap(),
+                project: ProjectName::new("siege").unwrap(),
+                agent: AgentName::new("marrow").unwrap(),
+                operation: OperationName::new("shape").unwrap(),
+                revision: RevisionId::from_number(revision).unwrap(),
+                state: TaskState::Succeeded,
+                input: json!({}),
+                trigger: json!({"kind": "workflow", "by": "user:alice"}),
+                principal: "user:alice".to_owned(),
+                act: None,
+                deadline: Utc::now() + ChronoDuration::hours(1),
+                session_id: None,
+            },
+        )
+        .await
+        .expect("task");
+        workflow_steps::insert(
+            &mut conn,
+            &NewWorkflowStep {
+                workflow_run_id: run.to_owned(),
+                org: "seven30".to_owned(),
+                step_path: path.to_owned(),
+                step_id: path.rsplit('.').next().unwrap().to_owned(),
+                step_type: "agent".to_owned(),
+                input: None,
+                task_id: Some(task.to_string()),
+                approval_id: None,
+                timer_id: None,
+                endpoint: Some(endpoint.to_owned()),
+            },
+            1,
+        )
+        .await
+        .expect("step");
+        started.push(task.to_string());
+    }
+    // A step without a task is not listed.
+    workflow_steps::insert(
+        &mut conn,
+        &NewWorkflowStep {
+            workflow_run_id: run.to_owned(),
+            org: "seven30".to_owned(),
+            step_path: "evaluate".to_owned(),
+            step_id: "evaluate".to_owned(),
+            step_type: "map".to_owned(),
+            input: None,
+            task_id: None,
+            approval_id: None,
+            timer_id: None,
+            endpoint: None,
+        },
+        1,
+    )
+    .await
+    .expect("map step");
+
+    let listed = workflow_steps::list_tasks_by_run(&mut conn, run)
+        .await
+        .expect("list");
+    let seen: Vec<_> = listed
+        .iter()
+        .map(|task| {
+            (
+                task.step_path.as_str(),
+                task.task_id.as_str(),
+                task.endpoint.as_deref(),
+                task.revision.as_str(),
+                task.content_hash.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "evaluate.map[0].taskA",
+                started[0].as_str(),
+                Some("stable"),
+                "r-1",
+                Some("hash-stable"),
+            ),
+            (
+                "evaluate.map[0].taskB",
+                started[1].as_str(),
+                Some("canary"),
+                "r-2",
+                Some("hash-canary"),
+            ),
+        ]
+    );
 }

@@ -252,6 +252,34 @@ pub struct WorkflowRunDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub ended_at: Option<DateTime<Utc>>,
+    /// The tasks the run's `agent` steps started, in step-path order, each
+    /// with the revision it ran (not what its endpoint resolves to now).
+    #[serde(default)]
+    pub step_tasks: Vec<StepTaskDoc>,
+}
+
+/// One task a workflow run's `agent` step started (§11.1, §15.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StepTaskDoc {
+    /// Dotted path locating the step, e.g. `evaluate.map[0].taskA`.
+    pub step_path: String,
+    /// The step id within its siblings.
+    pub step_id: String,
+    /// The step attempt that started the task.
+    pub attempt: i32,
+    /// The task the attempt started.
+    pub task_id: String,
+    /// The task's agent.
+    pub agent: String,
+    /// The endpoint the task was admitted on, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// The revision the task pinned.
+    pub revision: String,
+    /// The revision's content hash, the task's fingerprint (§15.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// The body of `POST …/workflows/{workflow}/runs`.

@@ -3,10 +3,10 @@
 //! against a mock API server, plus `workflows start` against the §14.1
 //! start-a-workflow-run route.
 //!
-//! The mock serves the two `GET` routes `compare` issues
-//! (`/v1/workflow-runs/{id}`, `/v1/orgs/{org}/agents/{agent}`) with the
-//! evaluate workflow's output shape and the agent document shape the real
-//! API returns.
+//! The `eval compare` mock serves the workflow run (the evaluate workflow's
+//! output and its step tasks, shaped as the real API returns them) and an
+//! agent document whose endpoints have since moved, which `compare` must not
+//! consult.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -208,20 +208,60 @@ fn workflow_output() -> Value {
     })
 }
 
-/// An agent with two endpoints pinned to two revisions.
-fn agent_doc() -> Value {
-    json!({
-        "name": "marrow",
-        "project": "marrow",
-        "revisions": [
-            {"id": "r-1", "contentHash": "hash-stable", "ready": true},
-            {"id": "r-2", "contentHash": "hash-canary", "ready": true}
-        ],
-        "endpoints": [
-            {"name": "stable", "revision": "r-1"},
-            {"name": "canary", "revision": "r-2"}
-        ]
-    })
+/// The evaluate run's step tasks: `marrow` on `stable` ran r-1 and on
+/// `canary` ran r-2; the evaluator's own tasks (another agent) are ignored.
+fn step_tasks() -> Value {
+    const TASKS: [(&str, &str, &str, &str, &str); 5] = [
+        (
+            "evaluate.map[0].scoreA",
+            "score-evaluator",
+            "stable",
+            "r-9",
+            "hash-evaluator",
+        ),
+        (
+            "evaluate.map[0].taskA",
+            "marrow",
+            "stable",
+            "r-1",
+            "hash-stable",
+        ),
+        (
+            "evaluate.map[0].taskB",
+            "marrow",
+            "canary",
+            "r-2",
+            "hash-canary",
+        ),
+        (
+            "evaluate.map[1].taskA",
+            "marrow",
+            "stable",
+            "r-1",
+            "hash-stable",
+        ),
+        (
+            "evaluate.map[1].taskB",
+            "marrow",
+            "canary",
+            "r-2",
+            "hash-canary",
+        ),
+    ];
+    TASKS
+        .iter()
+        .map(|(path, agent, endpoint, revision, hash)| {
+            json!({
+                "stepPath": path, "stepId": path.rsplit('.').next().unwrap(),
+                "attempt": 1, "taskId": format!("task-{path}"), "agent": agent,
+                "endpoint": endpoint, "revision": revision, "fingerprint": hash,
+            })
+        })
+        .collect()
+}
+
+fn parse_tasks(value: Value) -> Vec<daimyoctl::eval::StepTask> {
+    serde_json::from_value(value).expect("step tasks parse")
 }
 
 #[test]
@@ -253,29 +293,25 @@ fn collect_scores_walks_the_output_shape() {
 #[test]
 fn summarize_groups_scores_by_fingerprint() {
     let records = daimyoctl::eval::collect_scores(&workflow_output());
-    let agent: daimyoctl::commands::AgentDoc =
-        serde_json::from_value(agent_doc()).expect("agent doc parses");
-    let summaries = daimyoctl::eval::summarize(&records, &agent).expect("summarize");
+    let summaries = daimyoctl::eval::summarize(&records, "marrow", &parse_tasks(step_tasks()))
+        .expect("summarize");
     assert_eq!(summaries.len(), 2, "two endpoints, two fingerprints");
     assert_eq!(summaries[0].fingerprint, "hash-stable");
+    assert_eq!(summaries[0].revisions, ["r-1"]);
     assert_eq!(summaries[0].mean, 1.0);
     assert_eq!(summaries[0].rows, 2);
     assert_eq!(summaries[1].fingerprint, "hash-canary");
+    assert_eq!(summaries[1].revisions, ["r-2"]);
     assert_eq!(summaries[1].mean, 0.5);
     assert_eq!(summaries[1].rows, 2);
 }
 
 #[test]
 fn summarize_merges_endpoints_sharing_one_fingerprint() {
-    let agent: daimyoctl::commands::AgentDoc = serde_json::from_value(json!({
-        "name": "marrow", "project": "marrow",
-        "revisions": [{"id": "r-1", "contentHash": "hash", "ready": true}],
-        "endpoints": [
-            {"name": "a", "revision": "r-1"},
-            {"name": "b", "revision": "r-1"}
-        ]
-    }))
-    .expect("agent doc parses");
+    let tasks = parse_tasks(json!([
+        {"agent": "marrow", "endpoint": "a", "revision": "r-1", "fingerprint": "hash"},
+        {"agent": "marrow", "endpoint": "b", "revision": "r-1", "fingerprint": "hash"}
+    ]));
     let summaries = daimyoctl::eval::summarize(
         &[
             daimyoctl::eval::ScoreRecord {
@@ -287,75 +323,62 @@ fn summarize_merges_endpoints_sharing_one_fingerprint() {
                 score: 0.0,
             },
         ],
-        &agent,
+        "marrow",
+        &tasks,
     )
     .expect("summarize");
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].fingerprint, "hash");
+    assert_eq!(summaries[0].endpoints, ["a", "b"]);
     assert_eq!(summaries[0].mean, 0.5);
     assert_eq!(summaries[0].rows, 2);
 }
 
 #[test]
-fn summarize_rejects_a_split_endpoint() {
-    let agent: daimyoctl::commands::AgentDoc = serde_json::from_value(json!({
-        "name": "marrow", "project": "marrow",
-        "revisions": [
-            {"id": "r-1", "contentHash": "hash-a", "ready": true},
-            {"id": "r-2", "contentHash": "hash-b", "ready": true}
-        ],
-        "endpoints": [
-            {"name": "stable", "revision": "r-1", "canaryRevision": "r-2", "canaryWeight": 50}
-        ]
-    }))
-    .expect("agent doc parses");
+fn summarize_rejects_an_endpoint_that_ran_two_contents() {
+    let tasks = parse_tasks(json!([
+        {"agent": "marrow", "endpoint": "stable", "revision": "r-1", "fingerprint": "hash-a"},
+        {"agent": "marrow", "endpoint": "stable", "revision": "r-2", "fingerprint": "hash-b"}
+    ]));
     let error = daimyoctl::eval::summarize(
         &[daimyoctl::eval::ScoreRecord {
             endpoint: "stable".to_owned(),
             score: 1.0,
         }],
-        &agent,
+        "marrow",
+        &tasks,
     )
-    .expect_err("a splitting endpoint has no single fingerprint");
-    assert!(error.to_string().contains("splits traffic"));
+    .expect_err("a split endpoint has no single fingerprint");
+    assert!(
+        error.to_string().contains("different content") && error.to_string().contains("r-1, r-2"),
+        "{error}"
+    );
 }
 
 #[test]
-fn a_full_canary_endpoint_resolves_to_the_canary_fingerprint() {
-    let agent: daimyoctl::commands::AgentDoc = serde_json::from_value(json!({
-        "name": "marrow", "project": "marrow",
-        "revisions": [
-            {"id": "r-1", "contentHash": "hash-a", "ready": true},
-            {"id": "r-2", "contentHash": "hash-b", "ready": true}
-        ],
-        "endpoints": [
-            {"name": "stable", "revision": "r-1", "canaryRevision": "r-2", "canaryWeight": 100}
-        ]
-    }))
-    .expect("agent doc parses");
-    let summaries = daimyoctl::eval::summarize(
+fn summarize_rejects_an_endpoint_the_run_never_used() {
+    let error = daimyoctl::eval::summarize(
         &[daimyoctl::eval::ScoreRecord {
-            endpoint: "stable".to_owned(),
-            score: 0.5,
+            endpoint: "blue".to_owned(),
+            score: 1.0,
         }],
-        &agent,
+        "marrow",
+        &parse_tasks(step_tasks()),
     )
-    .expect("summarize");
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].fingerprint, "hash-b");
+    .expect_err("no task ran on blue");
+    assert!(error.to_string().contains("no task of marrow"), "{error}");
 }
 
 #[test]
 fn render_prints_two_fingerprints_with_mean_scores() {
     let records = daimyoctl::eval::collect_scores(&workflow_output());
-    let agent: daimyoctl::commands::AgentDoc =
-        serde_json::from_value(agent_doc()).expect("agent doc parses");
-    let summaries = daimyoctl::eval::summarize(&records, &agent).expect("summarize");
+    let summaries = daimyoctl::eval::summarize(&records, "marrow", &parse_tasks(step_tasks()))
+        .expect("summarize");
     let json = daimyoctl::eval::render(&summaries, Format::Json);
     let parsed: Value = serde_json::from_str(&json).expect("json renders");
     assert_eq!(parsed.as_array().map(Vec::len), Some(2));
     let table = daimyoctl::eval::render(&summaries, Format::Table);
-    for line in ["hash-stable", "hash-canary", "1.00", "0.50"] {
+    for line in ["hash-stable", "hash-canary", "r-1", "r-2", "1.00", "0.50"] {
         assert!(table.contains(line), "table {table:?} names {line}");
     }
 }
@@ -382,7 +405,8 @@ fn workflow_run_doc() -> Value {
         },
         "createdAt": "2026-10-09T00:00:00Z",
         "updatedAt": "2026-10-09T00:01:00Z",
-        "endedAt": "2026-10-09T00:01:00Z"
+        "endedAt": "2026-10-09T00:01:00Z",
+        "stepTasks": step_tasks()
     })
 }
 
@@ -622,9 +646,24 @@ fn sandbox_paths_are_relative_to_the_workspace() {
     assert!(error.to_string().contains("outside /workspace"), "{error}");
 }
 
-/// Serves the two `GET` routes `eval compare` issues, then returns the base
-/// URL once the listener accepts connections.
+/// Serves the workflow run `eval compare` reads, and an agent document whose
+/// endpoints have since moved both `stable` and `canary` to a third revision:
+/// `compare` must report what the run's tasks ran, not where the endpoints
+/// point now.
 async fn mock_api() -> String {
+    let moved = json!({
+        "name": "marrow",
+        "project": "marrow",
+        "revisions": [
+            {"id": "r-3", "contentHash": "hash-moved", "ready": true},
+            {"id": "r-2", "contentHash": "hash-canary", "ready": true},
+            {"id": "r-1", "contentHash": "hash-stable", "ready": true}
+        ],
+        "endpoints": [
+            {"name": "stable", "revision": "r-3"},
+            {"name": "canary", "revision": "r-3"}
+        ]
+    });
     let app = Router::new()
         .route(
             "/v1/workflow-runs/{id}",
@@ -632,7 +671,10 @@ async fn mock_api() -> String {
         )
         .route(
             "/v1/orgs/{org}/agents/{agent}",
-            get(|| async { Json(json!({"items": [agent_doc()]})) }),
+            get(move || {
+                let moved = moved.clone();
+                async move { Json(json!({"items": [moved]})) }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -645,13 +687,33 @@ async fn mock_api() -> String {
 }
 
 #[tokio::test]
-async fn compare_end_to_end_prints_two_fingerprints_with_mean_scores() {
+async fn compare_reports_the_runs_revisions_after_the_endpoints_moved() {
     let server = mock_api().await;
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
     })
     .expect("client builds");
+    let summaries = daimyoctl::eval::compare_run(&client, "eval-run-1")
+        .await
+        .expect("compare succeeds");
+    let reported: Vec<(&str, Vec<String>, f64)> = summaries
+        .iter()
+        .map(|summary| {
+            (
+                summary.fingerprint.as_str(),
+                summary.revisions.clone(),
+                summary.mean,
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        vec![
+            ("hash-stable", vec!["r-1".to_owned()], 1.0),
+            ("hash-canary", vec!["r-2".to_owned()], 0.5),
+        ]
+    );
     let code = daimyoctl::eval::compare(&client, "eval-run-1", Format::Json)
         .await
         .expect("compare succeeds");

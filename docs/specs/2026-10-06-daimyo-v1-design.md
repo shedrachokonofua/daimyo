@@ -873,7 +873,7 @@ A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm
 ### 15.3 Quality loop (v1 subset)
 
 - **Versioning:** revisions + config bundles + fingerprints (above).
-- **Offline evaluation:** a dataset is a JSON Lines file in the org bucket; an evaluation is a `Workflow` that `map`s an operation over the dataset and runs an evaluator operation (an agent or job image, e.g. Strands Evals) on each output; scores are stored as task results and compared by fingerprint.
+- **Offline evaluation:** a dataset is a JSON Lines file in the org bucket; an evaluation is a `Workflow` that `map`s an operation over the dataset and runs an evaluator operation (an agent or job image, e.g. Strands Evals) on each output; scores are stored as task results and compared by fingerprint. `GET /v1/workflow-runs/{id}` lists the run's `stepTasks`: for each task an `agent` step started, its step path, task, agent, the endpoint it was admitted on, the revision it pinned, and that revision's `fingerprint`. `daimyoctl eval compare` attributes each score to the fingerprint its endpoint's tasks actually ran in that run, not to what the endpoint resolves to now; an endpoint that ran revisions of different content within the run (a canary split, a move mid-run) is rejected.
 - **Canary endpoints:** `Agent.spec.endpoints.canary` with `weight` routes that share of new tasks to another revision.
 
 ### 15.4 Telemetry

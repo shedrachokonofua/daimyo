@@ -155,6 +155,8 @@ pub struct NewWorkflowStep {
     pub approval_id: Option<String>,
     /// The timer created by a `timer` step, if any.
     pub timer_id: Option<String>,
+    /// The endpoint an `agent` step's task was admitted on (§15.3).
+    pub endpoint: Option<String>,
 }
 
 /// Inserts a step attempt in the `running` state.
@@ -166,9 +168,9 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         r#"
         INSERT INTO workflow_steps (
             workflow_run_id, org_id, step_path, step_id, step_type, state,
-            attempt, input, task_id, approval_id, timer_id
+            attempt, input, task_id, approval_id, timer_id, endpoint
         )
-        VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10)
+        VALUES ($1, $2, $3, $4, $5, 'running', $6, $7, $8, $9, $10, $11)
         "#,
         step.workflow_run_id,
         step.org,
@@ -179,7 +181,8 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         step.input,
         step.task_id,
         step.approval_id,
-        step.timer_id
+        step.timer_id,
+        step.endpoint
     )
     .execute(conn)
     .await?;
@@ -408,4 +411,66 @@ pub async fn list_running_with_tasks(conn: &mut PgConnection) -> Result<Vec<Work
     rows.into_iter()
         .map(|row| workflow_step_row!(row))
         .collect()
+}
+
+/// One task a workflow run's `agent` step started, with the revision it ran.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepTaskRow {
+    /// Dotted path locating the step (W2).
+    pub step_path: String,
+    /// The step id within its siblings.
+    pub step_id: String,
+    /// The step attempt that started the task (W4).
+    pub attempt: i32,
+    /// The task the attempt started.
+    pub task_id: String,
+    /// The task's agent.
+    pub agent: String,
+    /// The endpoint the task was admitted on; `None` for steps started
+    /// before endpoints were recorded.
+    pub endpoint: Option<String>,
+    /// The revision the task pinned.
+    pub revision: String,
+    /// The revision's content hash, the task's fingerprint (§15.1).
+    pub content_hash: Option<String>,
+}
+
+/// Lists the tasks a workflow run's steps started, each with the revision it
+/// pinned at admission (not what its endpoint resolves to now), ordered by
+/// path and attempt.
+pub async fn list_tasks_by_run(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+) -> Result<Vec<StepTaskRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT step.step_path, step.step_id, step.attempt, step.endpoint,
+               task.id AS "task_id!", task.agent, task.revision,
+               revision.content_hash AS "content_hash?"
+        FROM workflow_steps AS step
+        JOIN tasks AS task ON task.id = step.task_id
+        LEFT JOIN revisions AS revision
+            ON revision.org_id = task.org_id
+           AND revision.agent = task.agent
+           AND revision.id = task.revision
+        WHERE step.workflow_run_id = $1
+        ORDER BY step.step_path, step.attempt
+        "#,
+        workflow_run_id
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StepTaskRow {
+            step_path: row.step_path,
+            step_id: row.step_id,
+            attempt: row.attempt,
+            task_id: row.task_id,
+            agent: row.agent,
+            endpoint: row.endpoint,
+            revision: row.revision,
+            content_hash: row.content_hash,
+        })
+        .collect())
 }

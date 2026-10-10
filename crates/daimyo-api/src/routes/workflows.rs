@@ -11,7 +11,7 @@ use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::json;
 
-use crate::dto::{StartWorkflowRunRequest, WorkflowRunDoc};
+use crate::dto::{StartWorkflowRunRequest, StepTaskDoc, WorkflowRunDoc};
 use crate::extract::{Json, Path, Query};
 use crate::routes::tasks::AfterQuery;
 use crate::state::{ApiState, not_found};
@@ -232,6 +232,20 @@ fn workflow_doc(view: &daimyo_workflow::WorkflowRunView) -> WorkflowRunDoc {
         created_at: view.created_at,
         updated_at: view.updated_at,
         ended_at: view.ended_at,
+        step_tasks: view
+            .step_tasks
+            .iter()
+            .map(|task| StepTaskDoc {
+                step_path: task.step_path.clone(),
+                step_id: task.step_id.clone(),
+                attempt: task.attempt,
+                task_id: task.task_id.clone(),
+                agent: task.agent.clone(),
+                endpoint: task.endpoint.clone(),
+                revision: task.revision.clone(),
+                fingerprint: task.fingerprint.clone(),
+            })
+            .collect(),
     }
 }
 
