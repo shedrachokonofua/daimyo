@@ -174,3 +174,47 @@ async fn malformed_event_is_an_error() {
         items[0]
     );
 }
+
+/// A task stream outlives the unary timeout: the engine's client once had a
+/// 30 s total timeout that cut every longer task (it went `lost`).
+#[tokio::test]
+async fn stream_is_not_bounded_by_the_unary_timeout() {
+    let base = EchoAgent::spawn().await.unwrap();
+    let agent = A2aClient::new(daimyo_a2a::agent_http_client().unwrap(), base.clone())
+        .with_unary_timeout(Duration::from_millis(300));
+    let items = collect(
+        agent
+            .message_stream(&message(json!({"sleepMs": 1200})))
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            items.last(),
+            Some(StreamItem::Terminal(Terminal::Result(_)))
+        ),
+        "{items:?}"
+    );
+}
+
+/// Unary calls still give up: an agent that accepts and never answers.
+#[tokio::test]
+async fn unary_calls_time_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base: url::Url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let agent = A2aClient::new(daimyo_a2a::agent_http_client().unwrap(), base)
+        .with_unary_timeout(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    assert!(agent.card().await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

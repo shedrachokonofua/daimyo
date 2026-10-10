@@ -13,7 +13,7 @@ mod sse;
 
 pub mod testing;
 
-pub use client::{A2aClient, A2aStream, StreamItem, Terminal};
+pub use client::{A2aClient, A2aStream, StreamItem, Terminal, UNARY_TIMEOUT, agent_http_client};
 pub use error::A2aError;
 pub use protocol::{
     AgentCapabilities, AgentCard, AgentSkill, Artifact, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,

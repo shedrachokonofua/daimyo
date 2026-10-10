@@ -1,7 +1,6 @@
 //! Builds the services the roles need and runs them until shutdown.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use daimyo_api::{ApiState, StorePolicies};
@@ -80,12 +79,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         broker,
         archive: Some(archive),
         metrics: daimyo_engine::Metrics::new(),
-        a2a_http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| {
-                Error::Messaging(format!("the http client could not be built: {err}"))
-            })?,
+        // No total timeout: event streams last as long as the task.
+        a2a_http: daimyo_a2a::agent_http_client().map_err(|err| {
+            Error::Messaging(format!("the http client could not be built: {err}"))
+        })?,
         authz: authz_source(store.share()),
         cfg: engine_cfg.clone(),
         sandbox: Some(sandbox.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),

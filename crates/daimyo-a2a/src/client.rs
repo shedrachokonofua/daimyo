@@ -64,6 +64,24 @@ pub struct A2aClient {
     base: Url,
     next_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
     traceparent: Option<String>,
+    unary_timeout: std::time::Duration,
+}
+
+/// Bound on one unary call (agent card, readiness, `tasks/get`, `tasks/cancel`).
+pub const UNARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The HTTP client the engine talks to agents with.
+///
+/// It has no total request timeout: `message/stream` and `tasks/resubscribe`
+/// bodies last as long as the task (a 30 s total timeout cut every task
+/// longer than 30 s). Unary calls carry [`UNARY_TIMEOUT`] per request, a
+/// connection must open within 10 s, and a stream silent for 5 minutes is
+/// treated as dead (the SDKs write a keepalive comment every 15 s).
+pub fn agent_http_client() -> reqwest::Result<Client> {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(300))
+        .build()
 }
 
 impl A2aClient {
@@ -74,6 +92,7 @@ impl A2aClient {
             base,
             next_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             traceparent: None,
+            unary_timeout: UNARY_TIMEOUT,
         }
     }
 
@@ -83,11 +102,18 @@ impl A2aClient {
         self
     }
 
+    /// Overrides [`UNARY_TIMEOUT`] for unary calls; streams are never bounded.
+    pub fn with_unary_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.unary_timeout = timeout;
+        self
+    }
+
     /// Fetches `/.well-known/agent-card.json`.
     pub async fn card(&self) -> Result<AgentCard, A2aError> {
         Ok(self
             .http
             .get(self.url(&[".well-known", "agent-card.json"])?)
+            .timeout(self.unary_timeout)
             .send()
             .await?
             .error_for_status()?
@@ -100,6 +126,7 @@ impl A2aClient {
         Ok(self
             .http
             .get(self.url(&["readyz"])?)
+            .timeout(self.unary_timeout)
             .send()
             .await?
             .status()
@@ -168,6 +195,7 @@ impl A2aClient {
         let request = JsonRpcRequest::new(self.request_id(), method, params);
         let response = self
             .post(&request)
+            .timeout(self.unary_timeout)
             .send()
             .await?
             .error_for_status()?
