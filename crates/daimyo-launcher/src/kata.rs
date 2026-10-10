@@ -130,7 +130,7 @@ impl Backend for KataPodBackend {
     async fn exec_in_sidecar(
         &self,
         handle: &Handle,
-        argv: &[String],
+        args: &[String],
     ) -> Result<std::process::Output, LaunchError> {
         use kube::api::AttachParams;
         use tokio::io::AsyncReadExt;
@@ -140,7 +140,7 @@ impl Backend for KataPodBackend {
         let mut attached = pods
             .exec(
                 &handle.pod,
-                argv,
+                manifest::sidecar_argv(args),
                 &AttachParams {
                     container: Some(SIDECAR_CONTAINER.to_owned()),
                     stdin: false,

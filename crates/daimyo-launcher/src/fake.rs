@@ -17,7 +17,7 @@ use crate::spec::LaunchSpec;
 /// shared with other processes, so it stands in for the pod in engine tests.
 pub struct FakeBackend {
     agents: Mutex<HashMap<String, Url>>,
-    /// Commands [`Backend::exec_in_sidecar`] recorded, newest last.
+    /// Full argvs [`Backend::exec_in_sidecar`] would have run, newest last.
     execs: Mutex<Vec<(String, Vec<String>)>>,
 }
 
@@ -30,7 +30,8 @@ impl FakeBackend {
         }
     }
 
-    /// The `(task, argv)` pairs [`Backend::exec_in_sidecar`] ran, oldest first.
+    /// The `(task, argv)` pairs [`Backend::exec_in_sidecar`] ran, oldest
+    /// first; each argv starts with the binary, as a pod would see it.
     pub fn execs(&self) -> Vec<(String, Vec<String>)> {
         self.execs.lock().expect("fake backend lock").clone()
     }
@@ -73,7 +74,7 @@ impl Backend for FakeBackend {
     async fn exec_in_sidecar(
         &self,
         handle: &Handle,
-        argv: &[String],
+        args: &[String],
     ) -> Result<std::process::Output, LaunchError> {
         let task = task_of(handle)?;
         if !self
@@ -87,15 +88,7 @@ impl Backend for FakeBackend {
         self.execs
             .lock()
             .expect("fake backend lock")
-            .push((task, argv.to_vec()));
-        // The sidecar image is distroless: an exec resolves no `PATH`, so
-        // only the binary's absolute path runs, as on a real pod.
-        if argv.first().map(String::as_str) != Some(crate::manifest::SIDECAR_BIN) {
-            return Err(LaunchError::Handle(format!(
-                "sidecar exited 1: exec {:?}: file not found",
-                argv.first().map(String::as_str).unwrap_or_default()
-            )));
-        }
+            .push((task, crate::manifest::sidecar_argv(args)));
         // A snapshot prints `{bytes, sha256}` (§11a.2). Tests assert the
         // recorded argv; the body only has to parse.
         let stdout = br#"{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#

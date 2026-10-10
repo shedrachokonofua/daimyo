@@ -1369,8 +1369,7 @@ async fn save_workspace(
         .presign_put(&bucket, &key, PRESIGN_TTL)
         .await
         .map_err(|err| err.to_string())?;
-    let argv = vec![
-        daimyo_launcher::SIDECAR_BIN.to_owned(),
+    let args = vec![
         "snapshot".to_owned(),
         "--url".to_owned(),
         url.to_string(),
@@ -1378,7 +1377,7 @@ async fn save_workspace(
         "/workspace".to_owned(),
     ];
     deps.backend
-        .exec_in_sidecar(&handle, &argv)
+        .exec_in_sidecar(&handle, &args)
         .await
         .map_err(|err| err.to_string())?;
     let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;

@@ -630,6 +630,57 @@ async fn an_interrupt_cancels_the_running_turn() {
 }
 
 #[tokio::test]
+async fn a_turn_running_when_its_replica_dies_ends_lost_on_adoption() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let first = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(first.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 30_000, "n": 1}))),
+        )
+        .await
+        .expect("created");
+    let (engine, _shutdown) = start(first);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running
+    })
+    .await;
+    // The replica dies mid-turn: no shutdown, no lease release. Its lease
+    // then runs out.
+    engine.abort();
+    let _ = engine.await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    // Another replica adopts the session; the pod is still there.
+    let second = deps_with(&harness, backend, false).await;
+    let (engine, shutdown) = start(second);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(first.state, TaskState::Lost, "{first:?}");
+    assert_eq!(first.failure_reason, Some(FailureReason::Lost), "{first:?}");
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+}
+
+#[tokio::test]
 async fn a_crashed_engine_is_adopted() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let created = harness

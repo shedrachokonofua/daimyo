@@ -33,14 +33,16 @@ pub trait Backend: Send + Sync {
     /// Deletes everything `start` created. A second call is a no-op.
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError>;
 
-    /// Runs `argv` inside the sidecar container and returns its output.
+    /// Runs the sidecar binary ([`crate::SIDECAR_BIN`]) with `args` inside
+    /// the sidecar container and returns its output.
     ///
-    /// Session snapshots use this: `daimyo-sidecar snapshot --url <presigned
-    /// PUT> --dir /workspace` (§11a.2). The command's stdout is the result;
-    /// a non-zero exit is [`LaunchError`].
+    /// The backend names the binary, so no caller can exec a bare command
+    /// the distroless image cannot resolve. Session snapshots pass
+    /// `snapshot --url <presigned PUT> --dir /workspace` (§11a.2). The
+    /// command's stdout is the result; a non-zero exit is [`LaunchError`].
     async fn exec_in_sidecar(
         &self,
         handle: &Handle,
-        argv: &[String],
+        args: &[String],
     ) -> Result<std::process::Output, LaunchError>;
 }

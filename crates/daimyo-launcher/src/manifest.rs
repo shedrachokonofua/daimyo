@@ -33,6 +33,17 @@ pub const SIDECAR_CONTAINER: &str = "daimyo-sidecar";
 /// The image is distroless: no shell and no `PATH` lookup, so every exec,
 /// probe and init-container command names the binary by this path (§11a.2).
 pub const SIDECAR_BIN: &str = "/daimyo-sidecar";
+
+/// The command line running the sidecar binary with `args`. Every exec,
+/// probe and init container builds its command here, so none can name the
+/// binary any other way.
+pub(crate) fn sidecar_argv<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    std::iter::once(SIDECAR_BIN)
+        .chain(args.iter().map(AsRef::as_ref))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Name of the agent container.
 pub const AGENT_CONTAINER: &str = "agent";
 
@@ -250,7 +261,7 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
         // Exec, not httpGet: kubelet httpGet targets the pod IP, which the
         // loopback-only sidecar never answers. `daimyo-sidecar probe` GETs
         // http://127.0.0.1:15000/readyz from inside the pod.
-        readiness_probe: Some(exec_probe(vec![SIDECAR_BIN.to_owned(), "probe".to_owned()])),
+        readiness_probe: Some(exec_probe(sidecar_argv(&["probe"]))),
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(mounts),
         resources: Some(small_resources()),
@@ -272,14 +283,13 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
         name: RESTORE_CONTAINER.to_owned(),
         image: Some(image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
-        command: Some(vec![
-            SIDECAR_BIN.to_owned(),
-            "restore".to_owned(),
-            "--url".to_owned(),
-            url,
-            "--dir".to_owned(),
-            WORKSPACE_MOUNT.to_owned(),
-        ]),
+        command: Some(sidecar_argv(&[
+            "restore",
+            "--url",
+            url.as_str(),
+            "--dir",
+            WORKSPACE_MOUNT,
+        ])),
         env: Some(vec![EnvVar {
             name: "DAIMYO_SIDECAR_SPOOL".to_owned(),
             value: Some(SPOOL_MOUNT.to_owned()),
