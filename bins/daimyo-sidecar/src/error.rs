@@ -41,6 +41,17 @@ pub enum Error {
         /// The header the credential would have been sent in.
         name: String,
     },
+    /// The extra CA bundle for https upstreams could not be loaded.
+    #[error("loading CA bundle {path}: {reason}")]
+    CaBundle {
+        /// The configured bundle path.
+        path: PathBuf,
+        /// Why it was rejected.
+        reason: String,
+    },
+    /// The TLS client configuration could not be built.
+    #[error("building the TLS client: {0}")]
+    Tls(rustls::Error),
     /// A listener address is not a loopback address.
     #[error("refusing to bind {addr}: sidecar listeners are loopback-only")]
     NonLoopback {

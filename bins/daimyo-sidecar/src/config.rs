@@ -17,6 +17,10 @@ pub const DEFAULT_GRANTS_FILE: &str = "/grants/grants.json";
 /// Environment variable overriding [`DEFAULT_GRANTS_FILE`].
 pub const GRANTS_FILE_ENV: &str = "DAIMYO_GRANTS_FILE";
 
+/// Environment variable naming an optional PEM bundle of extra CA
+/// certificates trusted for https upstreams, in addition to the system roots.
+pub const CA_BUNDLE_ENV: &str = "DAIMYO_SIDECAR_CA_BUNDLE";
+
 /// Loopback address every sidecar listener binds.
 pub const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -141,25 +145,29 @@ impl PathRule {
                     return None;
                 }
                 if matches!(access, GitAccess::Read)
-                    && (service == "git-receive-pack" || query == Some("service=git-receive-pack"))
+                    && (service == "git-receive-pack" || query.is_some_and(requests_push))
                 {
                     return None;
                 }
                 path.to_owned()
             }
             PathRule::Http { name, prefixes } => {
-                let rest = path.strip_prefix(&format!("/{name}"))?;
-                let rest = if rest.is_empty() { "/" } else { rest };
+                let path = normalize(path)?;
+                let rest = under_grant(&path, name)?;
                 prefixes
                     .iter()
-                    .any(|allowed| rest.starts_with(allowed.as_str()))
+                    .any(|allowed| within(rest, allowed))
                     .then(|| rest.to_owned())?
             }
             // The MCP grant names its server's Streamable HTTP URL in full,
             // so the requested `/<name>/mcp` maps onto that URL as-is: the
             // upstream path is the grant URL's own path.
             PathRule::Mcp { name } => {
-                path.strip_prefix(&format!("/{name}"))?;
+                let path = normalize(path)?;
+                let rest = under_grant(&path, name)?;
+                if rest != "/mcp" && rest != "/mcp/" {
+                    return None;
+                }
                 String::new()
             }
         };
@@ -168,6 +176,93 @@ impl PathRule {
             None => target,
         })
     }
+}
+
+/// Whether a git query asks for anything but the fetch service.
+///
+/// `git http-backend` reads `service` wherever it sits in the query and
+/// percent-decodes it, so every `service` parameter is decoded and checked;
+/// only `git-upload-pack` is a read.
+fn requests_push(query: &str) -> bool {
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(key, value)| key == "service" && value != "git-upload-pack")
+}
+
+/// `path` with empty and `.` segments dropped, or `None` when any segment is
+/// `..`.
+///
+/// Segments are checked percent-decoded and, once decoded, split on `/` and
+/// `\`, so `%2e%2e` or `a%2F..%2Fb` cannot smuggle a parent reference past
+/// the rule to an upstream that decodes them. A trailing slash is kept.
+fn normalize(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut normalized = String::with_capacity(path.len());
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        let decoded = percent_decode(segment);
+        if decoded.split(['/', '\\']).any(|part| part == "..") {
+            return None;
+        }
+        if decoded == "." {
+            continue;
+        }
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() || path.ends_with('/') {
+        normalized.push('/');
+    }
+    Some(normalized)
+}
+
+/// Percent-decodes `segment`; malformed escapes are kept as written.
+fn percent_decode(segment: &str) -> std::borrow::Cow<'_, str> {
+    if !segment.contains('%') {
+        return std::borrow::Cow::Borrowed(segment);
+    }
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+/// The part of a normalized `path` under `/<name>`, or `None` when the first
+/// segment is not exactly `name`; a bare `/<name>` yields `/`.
+fn under_grant<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix('/')?.strip_prefix(name)?;
+    match rest {
+        "" => Some("/"),
+        rest if rest.starts_with('/') => Some(rest),
+        _ => None,
+    }
+}
+
+/// Whether `path` is `prefix` or lies below it on a segment boundary, so
+/// `/allowed` covers `/allowed/x` but not `/allowedX`.
+fn within(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    prefix.is_empty()
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// One reverse proxy: a loopback port, its upstream, and the injected credential.
@@ -195,23 +290,24 @@ pub struct Listener {
     pub routes: Vec<ProxyRoute>,
 }
 
-/// The listeners a grants file implies: readiness plus one proxy per grant kind.
+/// The listeners a grants file implies: readiness plus one proxy port per
+/// grant kind, each serving every grant of its kind.
 #[derive(Debug)]
 pub struct SidecarConfig {
     /// Where the grants were loaded from; the proxy re-reads this file.
     pub grants_path: PathBuf,
     /// The loaded grants file.
     pub grants: GrantsFile,
-    /// Model grant proxy, when the file contains one.
-    pub model: Option<ProxyRoute>,
-    /// Git grant proxy, when the file contains one.
-    pub git: Option<ProxyRoute>,
-    /// Daimyo API grant proxy, when the file contains one.
-    pub daimyo_api: Option<ProxyRoute>,
-    /// Http grant proxy, when the file contains one.
-    pub http: Option<ProxyRoute>,
-    /// Mcp grant proxy, when the file contains one.
-    pub mcp: Option<ProxyRoute>,
+    /// Every grant's route, in grants-file order.
+    ///
+    /// `http` and `mcp` grants are told apart by their `/<grant-name>/`
+    /// prefix and `git` grants by their repository path, so all of them are
+    /// served. A `model` or Daimyo API grant forwards every path, so a later
+    /// one of the same kind replaces the earlier.
+    pub routes: Vec<ProxyRoute>,
+    /// Extra PEM CA bundle trusted for https upstreams beside the system roots
+    /// ([`CA_BUNDLE_ENV`]).
+    pub extra_ca: Option<PathBuf>,
 }
 
 impl SidecarConfig {
@@ -227,7 +323,11 @@ impl SidecarConfig {
                 path: path.clone(),
                 source,
             })?;
-        Self::from_grants_at(path, grants)
+        let mut config = Self::from_grants_at(path, grants)?;
+        config.extra_ca = std::env::var_os(CA_BUNDLE_ENV)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        Ok(config)
     }
 
     /// Builds the listener plan from an already-parsed grants file.
@@ -240,40 +340,36 @@ impl SidecarConfig {
 
     /// [`from_grants`](Self::from_grants) with the path the file was read from.
     pub fn from_grants_at(path: PathBuf, grants: GrantsFile) -> Result<Self, Error> {
-        let mut model = None;
-        let mut git = None;
-        let mut daimyo_api = None;
-        let mut http = None;
-        let mut mcp = None;
+        let mut routes: Vec<ProxyRoute> = Vec::with_capacity(grants.grants.len());
         for grant in &grants.grants {
-            match grant {
+            let route = match grant {
                 IssuedGrant::Model {
                     name,
                     upstream,
                     token,
                 } => {
-                    model = Some(route(
+                    route(
                         ports::MODEL,
                         name,
                         upstream,
                         Credential::bearer(token.clone()),
                         PathRule::Any,
                         None,
-                    )?);
+                    )?
                 }
                 IssuedGrant::DaimyoApi {
                     name,
                     upstream,
                     token,
                 } => {
-                    daimyo_api = Some(route(
+                    route(
                         ports::API,
                         name,
                         upstream,
                         Credential::bearer(token.clone()),
                         PathRule::Any,
                         None,
-                    )?);
+                    )?
                 }
                 IssuedGrant::Git {
                     name,
@@ -282,7 +378,7 @@ impl SidecarConfig {
                     access,
                     token,
                 } => {
-                    git = Some(route(
+                    route(
                         ports::GIT,
                         name,
                         upstream,
@@ -292,7 +388,7 @@ impl SidecarConfig {
                             access: *access,
                         },
                         None,
-                    )?);
+                    )?
                 }
                 IssuedGrant::Http {
                     name,
@@ -301,7 +397,7 @@ impl SidecarConfig {
                     header,
                     token,
                 } => {
-                    http = Some(route(
+                    route(
                         ports::HTTP,
                         name,
                         upstream,
@@ -311,7 +407,7 @@ impl SidecarConfig {
                             prefixes: path_prefixes.clone(),
                         },
                         None,
-                    )?);
+                    )?
                 }
                 IssuedGrant::Mcp {
                     name,
@@ -319,7 +415,7 @@ impl SidecarConfig {
                     credential,
                     tools,
                 } => {
-                    mcp = Some(route(
+                    route(
                         ports::MCP,
                         name,
                         upstream,
@@ -331,40 +427,44 @@ impl SidecarConfig {
                         },
                         PathRule::Mcp { name: name.clone() },
                         tools.clone(),
-                    )?);
+                    )?
                 }
+            };
+            if route.rule == PathRule::Any {
+                routes.retain(|earlier| earlier.bind != route.bind || earlier.rule != PathRule::Any);
             }
+            routes.push(route);
         }
         Ok(Self {
             grants_path: path,
             grants,
-            model,
-            git,
-            daimyo_api,
-            http,
-            mcp,
+            routes,
+            extra_ca: None,
         })
     }
 
-    /// The proxy routes this configuration serves, in port order.
+    /// The proxy routes this configuration serves, in grants-file order.
     pub fn routes(&self) -> impl Iterator<Item = &ProxyRoute> {
-        self.model
-            .as_ref()
-            .into_iter()
-            .chain(self.git.as_ref())
-            .chain(self.daimyo_api.as_ref())
-            .chain(self.http.as_ref())
-            .chain(self.mcp.as_ref())
+        self.routes.iter()
     }
 
-    /// The loopback listeners this configuration serves, one per grant kind.
+    /// The loopback listeners this configuration serves: one per grant kind,
+    /// carrying every route bound to that port.
     pub fn listeners(&self) -> Vec<Listener> {
-        self.routes()
-            .map(|route| Listener {
-                bind: route.bind,
-                routes: vec![route.clone()],
-            })
-            .collect()
+        let mut listeners: Vec<Listener> = Vec::new();
+        for route in &self.routes {
+            match listeners
+                .iter_mut()
+                .find(|listener| listener.bind == route.bind)
+            {
+                Some(listener) => listener.routes.push(route.clone()),
+                None => listeners.push(Listener {
+                    bind: route.bind,
+                    routes: vec![route.clone()],
+                }),
+            }
+        }
+        listeners
     }
 }
 
@@ -434,15 +534,31 @@ mod tests {
         serde_json::from_str(&json).unwrap()
     }
 
+    /// The route bound to `port`; panics when there is none.
+    fn route_on(config: &SidecarConfig, port: u16) -> &ProxyRoute {
+        config
+            .routes()
+            .find(|route| route.bind.port() == port)
+            .expect("a route on the port")
+    }
+
+    fn grants(listed: serde_json::Value) -> GrantsFile {
+        serde_json::from_value(serde_json::json!({
+            "task": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grants": listed,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn model_grant_binds_the_model_port() {
         let config =
             SidecarConfig::from_grants(grant_file("model", "http://litellm.internal:4000/v1"))
                 .unwrap();
-        let route = config.model.as_ref().unwrap();
+        let route = route_on(&config, ports::MODEL);
         assert_eq!(route.bind, SocketAddr::from(([127, 0, 0, 1], ports::MODEL)));
         assert_eq!(route.upstream, "http://litellm.internal:4000/v1");
-        assert!(config.daimyo_api.is_none());
+        assert!(config.routes().all(|route| route.bind.port() != ports::API));
         assert_eq!(route.rule, PathRule::Any);
         let mut headers = http::HeaderMap::new();
         route.credential.apply(&mut headers);
@@ -454,8 +570,8 @@ mod tests {
         let config =
             SidecarConfig::from_grants(grant_file("daimyo_api", "http://daimyo.internal:8080"))
                 .unwrap();
-        assert_eq!(config.daimyo_api.as_ref().unwrap().bind.port(), ports::API);
-        assert!(config.model.is_none());
+        assert_eq!(route_on(&config, ports::API).bind.port(), ports::API);
+        assert!(config.routes().all(|route| route.bind.port() != ports::MODEL));
     }
 
     #[test]
@@ -467,7 +583,11 @@ mod tests {
             token: SecretString::new("other"),
         });
         let config = SidecarConfig::from_grants(file).unwrap();
-        assert_eq!(config.model.unwrap().upstream, "http://second.internal/");
+        assert_eq!(config.routes().count(), 1);
+        assert_eq!(
+            route_on(&config, ports::MODEL).upstream,
+            "http://second.internal/"
+        );
     }
 
     #[test]
@@ -475,7 +595,7 @@ mod tests {
         let config =
             SidecarConfig::from_grants(grant_file("model", "https://litellm.internal/v1")).unwrap();
         assert_eq!(
-            config.model.as_ref().unwrap().upstream,
+            route_on(&config, ports::MODEL).upstream,
             "https://litellm.internal/v1"
         );
     }
@@ -568,7 +688,7 @@ mod tests {
         }))
         .unwrap();
         let config = SidecarConfig::from_grants(file).unwrap();
-        let route = config.git.as_ref().unwrap();
+        let route = route_on(&config, ports::GIT);
         assert_eq!(route.bind.port(), ports::GIT);
         let mut headers = http::HeaderMap::new();
         route.credential.apply(&mut headers);
@@ -597,7 +717,7 @@ mod tests {
         }))
         .unwrap();
         let config = SidecarConfig::from_grants(file).unwrap();
-        let route = config.http.as_ref().unwrap();
+        let route = route_on(&config, ports::HTTP);
         assert_eq!(route.bind.port(), ports::HTTP);
         assert_eq!(
             route.rule,
@@ -640,6 +760,161 @@ mod tests {
         };
         // `http://relative` is absolute; a scheme-relative URL cannot be a `url::Url`.
         assert!(SidecarConfig::from_grants(file).is_ok());
+    }
+
+    /// D5: every grant of a kind is served on that kind's port, not just the last.
+    #[test]
+    fn every_http_mcp_and_git_grant_is_routed() {
+        let config = SidecarConfig::from_grants(grants(serde_json::json!([
+            {"kind": "http", "name": "ga", "upstream": "https://a.internal/api",
+             "path_prefixes": ["/projects"], "header": "PRIVATE-TOKEN", "token": "a"},
+            {"kind": "http", "name": "gb", "upstream": "https://b.internal",
+             "path_prefixes": ["/v1"], "header": "authorization", "token": "b"},
+            {"kind": "mcp", "name": "web", "upstream": "https://web.internal/mcp"},
+            {"kind": "mcp", "name": "docs", "upstream": "https://docs.internal/mcp"},
+            {"kind": "git", "name": "one", "upstream": "https://gitlab.internal",
+             "repo": "so/one", "access": "read", "token": "g"},
+            {"kind": "git", "name": "two", "upstream": "https://gitlab.internal",
+             "repo": "so/two", "access": "write", "token": "g"},
+        ])))
+        .unwrap();
+        let listeners = config.listeners();
+        let on = |port: u16| {
+            listeners
+                .iter()
+                .find(|listener| listener.bind.port() == port)
+                .unwrap()
+        };
+        assert_eq!(listeners.len(), 3, "one listener per kind");
+        let pick = |port: u16, path: &str| {
+            on(port)
+                .routes
+                .iter()
+                .find(|route| route.rule.target(path).is_some())
+                .map(|route| route.upstream.to_string())
+        };
+        assert_eq!(
+            pick(ports::HTTP, "/ga/projects/1"),
+            Some("https://a.internal/api".into())
+        );
+        assert_eq!(pick(ports::HTTP, "/gb/v1/tasks"), Some("https://b.internal/".into()));
+        assert_eq!(pick(ports::HTTP, "/gb/projects"), None);
+        assert_eq!(pick(ports::MCP, "/web/mcp"), Some("https://web.internal/mcp".into()));
+        assert_eq!(pick(ports::MCP, "/docs/mcp"), Some("https://docs.internal/mcp".into()));
+        assert_eq!(
+            pick(ports::GIT, "/so/one.git/info/refs?service=git-upload-pack"),
+            Some("https://gitlab.internal/".into())
+        );
+        assert_eq!(
+            pick(ports::GIT, "/so/two.git/git-receive-pack"),
+            Some("https://gitlab.internal/".into())
+        );
+        assert_eq!(pick(ports::GIT, "/so/one.git/git-receive-pack"), None);
+    }
+
+    /// D11: `..` never reaches an http upstream, in any spelling.
+    #[test]
+    fn http_rule_refuses_parent_segments() {
+        let rule = PathRule::Http {
+            name: "echo".into(),
+            prefixes: vec!["/allowed".into()],
+        };
+        for path in [
+            "/echo/allowed/../denied",
+            "/echo/allowed/..",
+            "/echo/allowed/%2e%2e/denied",
+            "/echo/allowed/%2E%2E/denied",
+            "/echo/allowed/.%2e/denied",
+            "/echo/allowed/x%2F..%2F..%2Fdenied",
+            "/echo/allowed/x%5C..%5Cdenied",
+            "/echo/../echo/allowed/x",
+        ] {
+            assert_eq!(rule.target(path), None, "{path}");
+        }
+        assert_eq!(
+            rule.target("/echo/allowed/./x?q=1"),
+            Some("/allowed/x?q=1".into()),
+            "single-dot and empty segments are normalized away"
+        );
+        assert_eq!(rule.target("/echo//allowed//x"), Some("/allowed/x".into()));
+        assert_eq!(rule.target("/echo/allowed/x/"), Some("/allowed/x/".into()));
+    }
+
+    /// D11: prefixes match whole segments only.
+    #[test]
+    fn http_rule_matches_prefixes_on_segment_boundaries() {
+        let rule = PathRule::Http {
+            name: "echo".into(),
+            prefixes: vec!["/allowed".into(), "/tree/".into()],
+        };
+        assert_eq!(rule.target("/echo/allowed"), Some("/allowed".into()));
+        assert_eq!(rule.target("/echo/allowed/x"), Some("/allowed/x".into()));
+        assert_eq!(rule.target("/echo/allowedX"), None);
+        assert_eq!(rule.target("/echo/allowedX/y"), None);
+        assert_eq!(rule.target("/echo/tree"), Some("/tree".into()));
+        assert_eq!(rule.target("/echo/tree/a"), Some("/tree/a".into()));
+        assert_eq!(rule.target("/echo/treeX"), None);
+        assert_eq!(rule.target("/echoX/allowed"), None);
+        let root = PathRule::Http {
+            name: "echo".into(),
+            prefixes: vec!["/".into()],
+        };
+        assert_eq!(root.target("/echo/anything"), Some("/anything".into()));
+        assert_eq!(root.target("/echo"), Some("/".into()));
+        assert_eq!(root.target("/echoX/anything"), None);
+    }
+
+    /// D11: the mcp rule forwards exactly `/<name>/mcp`.
+    #[test]
+    fn mcp_rule_forwards_only_its_endpoint() {
+        let rule = PathRule::Mcp {
+            name: "tools".into(),
+        };
+        assert_eq!(rule.target("/tools/mcp"), Some(String::new()));
+        assert_eq!(rule.target("/tools/mcp/"), Some(String::new()));
+        assert_eq!(rule.target("/tools/mcp?x=1"), Some("?x=1".into()));
+        for path in [
+            "/toolsX/mcp",
+            "/tools/other",
+            "/tools",
+            "/tools/mcp/extra",
+            "/tools/mcp/../../x",
+            "/tools/mcpX",
+            "/other/mcp",
+        ] {
+            assert_eq!(rule.target(path), None, "{path}");
+        }
+    }
+
+    /// D12: a read grant refuses `service=git-receive-pack` wherever it sits in the query.
+    #[test]
+    fn git_read_access_parses_the_service_param() {
+        let rule = PathRule::Git {
+            repo: "e2e/probe".into(),
+            access: GitAccess::Read,
+        };
+        for query in [
+            "service=git-receive-pack&x=1",
+            "x=1&service=git-receive-pack",
+            "service=git%2Dreceive-pack",
+            "service=git-upload-pack&service=git-receive-pack",
+            "service=git-receive-pack&service=git-upload-pack",
+        ] {
+            let path = format!("/e2e/probe.git/info/refs?{query}");
+            assert_eq!(rule.target(&path), None, "{query}");
+        }
+        assert_eq!(
+            rule.target("/e2e/probe.git/info/refs?service=git-upload-pack&x=1"),
+            Some("/e2e/probe.git/info/refs?service=git-upload-pack&x=1".into())
+        );
+        let write = PathRule::Git {
+            repo: "e2e/probe".into(),
+            access: GitAccess::Write,
+        };
+        assert_eq!(
+            write.target("/e2e/probe.git/info/refs?service=git-receive-pack&x=1"),
+            Some("/e2e/probe.git/info/refs?service=git-receive-pack&x=1".into())
+        );
     }
 
     #[test]

@@ -65,6 +65,10 @@ tower = "0.5.3"
 tower-service = "0.3.3"
 # HTTPS for the sidecar's upstream connections (§9.1).
 hyper-rustls = { version = "0.27.10", default-features = false }
+# System trust roots for the sidecar's https upstreams.
+rustls-native-certs = "0.8.4"
+# Test-only certificates for the sidecar's TLS upstream tests (aws-lc-rs only).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # Every TLS dependency in this workspace uses aws-lc-rs as its rustls crypto
 # provider: reqwest's `rustls` feature only offers aws-lc-rs, and kube, sqlx
 # and async-nats are pinned to their aws-lc-rs variants below. Unifying on one

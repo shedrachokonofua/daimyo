@@ -137,7 +137,11 @@ async fn start(
 
 /// [`start`] after the caller took the [`SERVER`] lock itself.
 pub(crate) async fn start_without_lock(grants: GrantsFile) -> (CancellationToken, ServerHandle) {
-    let config = SidecarConfig::from_grants(grants).unwrap();
+    start_config(SidecarConfig::from_grants(grants).unwrap()).await
+}
+
+/// [`start_without_lock`] for an already-built configuration.
+async fn start_config(config: SidecarConfig) -> (CancellationToken, ServerHandle) {
     let shutdown = CancellationToken::new();
     let handle = spawn_server(config, shutdown.clone());
     let ready = format!("http://127.0.0.1:{}/readyz", ports::READINESS);
@@ -459,4 +463,202 @@ async fn shutdown_releases_the_ports() {
         StdListener::bind(("127.0.0.1", port))
             .unwrap_or_else(|error| panic!("port {port} still held after shutdown: {error}"));
     }
+}
+
+/// A test CA and a leaf certificate for `127.0.0.1` it signed.
+struct TestPki {
+    ca_pem: String,
+    leaf: rustls::pki_types::CertificateDer<'static>,
+    leaf_key: rustls::pki_types::PrivateKeyDer<'static>,
+}
+
+fn test_pki() -> TestPki {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "daimyo sidecar test CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+    TestPki {
+        ca_pem: ca.pem(),
+        leaf: leaf.der().clone(),
+        leaf_key: rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+    }
+}
+
+/// A one-request-per-connection HTTPS server: records each request head and
+/// answers `tls-ok`. Returns its port and the recorded heads.
+fn spawn_tls_upstream(pki: &TestPki) -> (u16, Arc<Mutex<Vec<String>>>) {
+    use std::io::Read;
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![pki.leaf.clone()], pki.leaf_key.clone_key())
+        .unwrap(),
+    );
+    let listener = StdListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let Ok(connection) = rustls::ServerConnection::new(Arc::clone(&config)) else {
+                continue;
+            };
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match tls.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            // A client that refused the certificate never sends a request.
+            if !head.ends_with(b"\r\n\r\n") {
+                continue;
+            }
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&head).into_owned());
+            let _ = tls.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\ntls-ok",
+            );
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+    (port, seen)
+}
+
+/// One http grant per `(name, upstream, prefix)`, all sending `PRIVATE-TOKEN`.
+fn http_grants(grants: &[(&str, &str, &str)]) -> GrantsFile {
+    GrantsFile::new(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        grants
+            .iter()
+            .map(|(name, upstream, prefix)| IssuedGrant::Http {
+                name: (*name).into(),
+                upstream: upstream.parse().unwrap(),
+                path_prefixes: vec![(*prefix).into()],
+                header: "PRIVATE-TOKEN".into(),
+                token: SecretString::new(format!("{name}-{GRANT_TOKEN}")),
+            })
+            .collect(),
+    )
+}
+
+/// GETs `path` on the sidecar's http port; returns the status and body.
+async fn get_http_port(path: &str) -> (StatusCode, Bytes) {
+    let request = Request::builder()
+        .uri(format!("http://127.0.0.1:{}{path}", ports::HTTP))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    let status = response.status();
+    (status, response.into_body().collect().await.unwrap().to_bytes())
+}
+
+/// D3: an https upstream is reached over TLS, its certificate checked
+/// against the system roots plus the configured extra CA bundle.
+#[tokio::test]
+async fn https_upstream_is_proxied_over_verified_tls() {
+    let _server = SERVER.lock().await;
+    let pki = test_pki();
+    let (port, seen) = spawn_tls_upstream(&pki);
+    let ca_path = std::env::temp_dir().join(format!(
+        "daimyo-sidecar-ca-{}-{port}.pem",
+        std::process::id()
+    ));
+    std::fs::write(&ca_path, &pki.ca_pem).unwrap();
+    let grants = || http_grants(&[("secure", &format!("https://127.0.0.1:{port}/api"), "/projects")]);
+
+    let mut config = SidecarConfig::from_grants(grants()).unwrap();
+    config.extra_ca = Some(ca_path.clone());
+    let (shutdown, handle) = start_config(config).await;
+    let (status, body) = get_http_port("/secure/projects/1?state=opened").await;
+    shutdown.cancel();
+    handle.join().unwrap();
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(&body[..], b"tls-ok");
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.starts_with("get /api/projects/1?state=opened http/1.1\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("private-token: secure-{GRANT_TOKEN}\r\n")),
+        "{head}"
+    );
+
+    // Without the test CA the certificate is untrusted: no request reaches it.
+    let (shutdown, handle) = start_config(SidecarConfig::from_grants(grants()).unwrap()).await;
+    let (status, _) = get_http_port("/secure/projects/1").await;
+    shutdown.cancel();
+    handle.join().unwrap();
+    std::fs::remove_file(&ca_path).unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(seen.lock().unwrap().len(), 1, "an untrusted upstream got a request");
+}
+
+/// D5 and D11 on a live sidecar: two http grants are both served on the http
+/// port, each under its own name, and neither `..` nor a prefix lacking a
+/// segment boundary crosses from one grant's allowed paths to another path.
+#[tokio::test]
+async fn every_http_grant_routes_under_its_own_name() {
+    let first = Arc::new(Upstream::plain(b"first"));
+    let second = Arc::new(Upstream::plain(b"second"));
+    let first_base = spawn_upstream(Arc::clone(&first)).await;
+    let second_base = spawn_upstream(Arc::clone(&second)).await;
+    let (shutdown, handle, _server) = start(http_grants(&[
+        ("ga", &format!("{first_base}/base"), "/allowed"),
+        ("gb", &second_base, "/v1"),
+    ]))
+    .await;
+
+    let (status, body) = get_http_port("/ga/allowed/x?q=1").await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, &b"first"[..]));
+    assert_eq!(first.path.lock().unwrap().as_deref(), Some("/base/allowed/x?q=1"));
+    assert_eq!(
+        first.headers.lock()["private-token"],
+        format!("ga-{GRANT_TOKEN}")
+    );
+
+    let (status, body) = get_http_port("/gb/v1/tasks").await;
+    assert_eq!((status, &body[..]), (StatusCode::OK, &b"second"[..]));
+    assert_eq!(second.path.lock().unwrap().as_deref(), Some("/v1/tasks"));
+    assert_eq!(
+        second.headers.lock()["private-token"],
+        format!("gb-{GRANT_TOKEN}")
+    );
+
+    for path in [
+        "/ga/allowed/../denied",
+        "/ga/allowed/%2e%2e/denied",
+        "/ga/allowedX",
+        "/ga/v1/tasks",
+        "/gb/allowed/x",
+        "/gc/v1/tasks",
+    ] {
+        let (status, _) = get_http_port(path).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(first.path.lock().unwrap().as_deref(), Some("/base/allowed/x?q=1"));
+    assert_eq!(second.path.lock().unwrap().as_deref(), Some("/v1/tasks"));
+
+    shutdown.cancel();
+    handle.join().unwrap();
 }

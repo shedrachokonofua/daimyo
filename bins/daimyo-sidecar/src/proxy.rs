@@ -10,26 +10,35 @@
 //! `http` (port [`ports::HTTP`](daimyo_types::contract::ports::HTTP), named path prefixes) as new
 //! modules beside this one; both reuse [`forward`].
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 
 use crate::config::{Listener, ProxyRoute};
+use crate::error::Error;
 
 /// The Anthropic API key header, a client credential the proxy strips.
 pub(crate) const X_API_KEY: http::HeaderName = http::HeaderName::from_static("x-api-key");
 
+/// The upstream connector: TLS for `https` upstreams, cleartext for `http`.
+pub type Connector = HttpsConnector<HttpConnector>;
+
 /// Shared upstream client. Cheap to clone; the connection pool is reused.
-pub type ProxyClient = Client<HttpConnector, Incoming>;
+pub type ProxyClient = Client<Connector, Incoming>;
 
 /// An upstream client for bodies the MCP allowlist read whole (§9.1).
-pub type BufferedClient = Client<HttpConnector, Full<Bytes>>;
+pub type BufferedClient = Client<Connector, Full<Bytes>>;
 
 /// The W3C trace-context header the proxy continues (§15.4).
 const TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
@@ -78,14 +87,75 @@ pub fn trace<B>(request: &mut Request<B>, task: &str, root: Option<&str>) -> tra
     span
 }
 
-/// Builds the upstream client used by every proxy listener.
-pub fn client() -> ProxyClient {
-    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+/// The upstream clients every proxy listener shares, built once at startup.
+#[derive(Clone)]
+pub struct Clients {
+    /// Streams request bodies through unbuffered.
+    pub streaming: ProxyClient,
+    /// Sends bodies the MCP allowlist read whole (§9.1).
+    pub buffered: BufferedClient,
 }
 
-/// Builds the upstream client the MCP allowlist path uses.
-pub fn buffered_client() -> BufferedClient {
-    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+impl Clients {
+    /// Builds both clients over one connector trusting `tls`'s roots.
+    pub fn new(tls: rustls::ClientConfig) -> Self {
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .build();
+        Self {
+            streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
+            buffered: Client::builder(TokioExecutor::new()).build(connector),
+        }
+    }
+}
+
+/// The TLS client configuration for https upstreams (§9.1).
+///
+/// Trusts the system roots plus every certificate in `extra_ca`, a PEM
+/// bundle for upstreams behind a private CA. A system root that does not
+/// parse is skipped with a warning; an unreadable or empty `extra_ca` fails
+/// startup, since the operator asked for it. The aws-lc-rs provider is
+/// named explicitly so the config never depends on a process default.
+pub fn tls_config(extra_ca: Option<&Path>) -> Result<rustls::ClientConfig, Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for error in &native.errors {
+        tracing::warn!(%error, "could not load a system CA certificate");
+    }
+    let (_, skipped) = roots.add_parsable_certificates(native.certs);
+    if skipped > 0 {
+        tracing::warn!(skipped, "skipped unparsable system CA certificates");
+    }
+    if let Some(path) = extra_ca {
+        let ca_error = |reason: String| Error::CaBundle {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let certs = CertificateDer::pem_file_iter(path)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+            .map_err(|error| ca_error(error.to_string()))?;
+        if certs.is_empty() {
+            return Err(ca_error("no certificates in the bundle".to_owned()));
+        }
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|error| ca_error(error.to_string()))?;
+        }
+    }
+    if roots.is_empty() {
+        tracing::warn!("no trusted CA certificates; https upstreams will fail");
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(Error::Tls)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(config)
 }
 
 /// Forwards `request` through the first route of `listener` whose rule accepts it.
@@ -94,7 +164,7 @@ pub fn buffered_client() -> BufferedClient {
 /// carries no grant material (§9.2).
 pub async fn dispatch(
     listener: &Listener,
-    client: &ProxyClient,
+    clients: &Clients,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let path = request
@@ -104,7 +174,7 @@ pub async fn dispatch(
         .unwrap_or_else(|| "/".to_owned());
     for route in &listener.routes {
         if let Some(target) = route.rule.target(&path) {
-            return forward(route, &target, client, request).await;
+            return forward(route, &target, clients, request).await;
         }
     }
     problem(StatusCode::FORBIDDEN, "forbidden")
@@ -121,7 +191,7 @@ pub async fn dispatch(
 pub async fn forward(
     route: &ProxyRoute,
     target: &str,
-    client: &ProxyClient,
+    clients: &Clients,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
@@ -141,7 +211,7 @@ pub async fn forward(
         return crate::mcp::forward(
             route,
             target,
-            &buffered_client(),
+            &clients.buffered,
             upstream_uri,
             request,
             tools,
@@ -152,7 +222,7 @@ pub async fn forward(
     forward_plain(
         route,
         target,
-        client,
+        &clients.streaming,
         upstream_uri,
         request,
         method,

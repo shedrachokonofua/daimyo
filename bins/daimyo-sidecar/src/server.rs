@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
 use crate::error::Error;
 use crate::grants::GrantsWatch;
-use crate::proxy::{self, ProxyBody, ProxyClient};
+use crate::proxy::{self, Clients, ProxyBody};
 
 /// How long a draining connection may outlive SIGTERM before the process exits.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -36,7 +36,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Readiness stays not-ready until every proxy listener is bound, so a probe that
 /// sees 200 observes the full set of ports.
 pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result<(), Error> {
-    let client = proxy::client();
+    let client = Clients::new(proxy::tls_config(config.extra_ca.as_deref())?);
     let (drain_tx, drain_rx) = watch::channel(false);
     let grants = Arc::new(GrantsWatch::new(
         config.grants_path.clone(),
@@ -261,7 +261,7 @@ async fn drive<Svc, B>(
 async fn proxy_request(
     listener: Arc<Listener>,
     grants: Arc<GrantsWatch>,
-    client: ProxyClient,
+    client: Clients,
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let span = proxy::trace(&mut request, grants.task().as_str(), proxy::task_root());
