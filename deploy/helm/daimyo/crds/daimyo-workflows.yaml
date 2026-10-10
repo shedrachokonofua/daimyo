@@ -1,3 +1,5 @@
+---
+apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: workflows.daimyo.shdr.ch
@@ -1712,5 +1714,3 @@ spec:
     storage: true
     subresources:
       status: {}
----
-apiVersion: apiextensions.k8s.io/v1
