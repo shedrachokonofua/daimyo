@@ -122,6 +122,10 @@ pub async fn read_artifact(
     task: &TaskId,
     name: &str,
 ) -> Result<futures::stream::BoxStream<'static, object_store::Result<Bytes>>, Problem> {
+    daimyo_archive::validate_name(name).map_err(|_| {
+        Problem::new(ProblemKind::InvalidInput)
+            .with_detail(format!("artifact name {name:?} is invalid"))
+    })?;
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = crate::admission::load_row(&mut tx, task).await?;
     let view = authorize_artifact_read(deps, principal, &row, name).await?;
@@ -143,6 +147,10 @@ pub async fn read_artifact(
             daimyo_archive::ArchiveError::Store(object_store::Error::NotFound { .. }) => {
                 Problem::new(ProblemKind::NotFound)
                     .with_detail(format!("artifact {name:?} of task {task} does not exist"))
+            }
+            daimyo_archive::ArchiveError::InvalidName { .. } => {
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("artifact name {name:?} is invalid"))
             }
             other => unavailable(other),
         })

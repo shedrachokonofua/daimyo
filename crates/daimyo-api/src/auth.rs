@@ -41,10 +41,17 @@ pub async fn authenticate(
             Ok(org) => org,
             Err(problem) => return crate::problem_response(problem),
         },
+        // A user token names no org, and a cross-org list (`/v1/tasks`,
+        // `/v1/approvals`, `/v1/sessions`) has none in its path: the caller
+        // must say which org to list, which is a request defect, not a
+        // failed authentication.
         OrgSource::Unknown => {
             return crate::problem_response(
-                Problem::new(ProblemKind::Unauthenticated)
-                    .with_detail("no organization could be determined for this request"),
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(
+                        "this request names no organization: pass ?org=<org> to list within one organization",
+                    )
+                    .with_extra("reason", serde_json::json!("org-required")),
             );
         }
     };

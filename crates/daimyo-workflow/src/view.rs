@@ -123,6 +123,8 @@ pub struct ApprovalView {
     pub description: Option<String>,
     /// Users and groups that may resolve the approval.
     pub assignees: Vec<String>,
+    /// JSON Schema form the resolution values validate against.
+    pub form: Value,
     /// Allowed decision strings.
     pub decisions: Vec<String>,
     /// Current state (`open`, `resolved`, `expired`, `canceled`).
@@ -151,6 +153,7 @@ impl ApprovalView {
             title: row.title.clone(),
             description: row.description.clone(),
             assignees: row.assignees.clone(),
+            form: row.form.clone(),
             decisions: row.decisions.clone(),
             state: row.state.as_str().to_owned(),
             decision: row.decision.clone(),

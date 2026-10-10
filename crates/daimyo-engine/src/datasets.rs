@@ -60,6 +60,13 @@ where
             }
             daimyo_archive::ArchiveError::TooLarge => Problem::new(ProblemKind::InvalidInput)
                 .with_detail("dataset exceeds the 1 GiB limit"),
+            daimyo_archive::ArchiveError::InvalidJsonLines { line, detail } => {
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!(
+                        "dataset is not JSON Lines: line {line} is not valid JSON ({detail})"
+                    ))
+                    .with_extra("line", json!(line))
+            }
             other => unavailable(other),
         })?;
 
@@ -94,6 +101,7 @@ pub async fn read_dataset(
     org: &OrgName,
     name: &str,
 ) -> Result<futures::stream::BoxStream<'static, object_store::Result<Bytes>>, Problem> {
+    daimyo_archive::validate_name(name).map_err(|_| invalid_name(name))?;
     authorize_dataset(deps, principal, org, name, Action::DatasetRead).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("dataset storage is not configured")
@@ -108,10 +116,84 @@ pub async fn read_dataset(
                 Problem::new(ProblemKind::NotFound)
                     .with_detail(format!("dataset {name:?} of org {org} does not exist"))
             }
+            daimyo_archive::ArchiveError::InvalidName { .. } => invalid_name(name),
             other => unavailable(other),
         })
 }
 
+/// One dataset a list returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetEntry {
+    /// Dataset name.
+    pub name: String,
+    /// Bytes stored.
+    pub size: u64,
+    /// When the dataset was last written.
+    pub updated: chrono::DateTime<chrono::Utc>,
+}
+
+/// Default page size of a dataset list.
+const DEFAULT_LIST_LIMIT: usize = 100;
+/// Largest page size of a dataset list.
+const MAX_LIST_LIMIT: usize = 1000;
+
+/// Lists the org's datasets the principal may read (`dataset::read` per
+/// dataset), by name after `cursor`, at most `limit` per page. Returns the
+/// page and the cursor of the next one.
+pub async fn list_datasets(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<(Vec<DatasetEntry>, Option<String>), Problem> {
+    let archive = deps.archive.as_ref().ok_or_else(|| {
+        Problem::new(ProblemKind::Unavailable).with_detail("dataset storage is not configured")
+    })?;
+    let limit = limit
+        .map_or(DEFAULT_LIST_LIMIT, |limit| limit as usize)
+        .clamp(1, MAX_LIST_LIMIT);
+    let authorizer = deps.authz.authorizer(principal.org()).await?;
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let bucket = org_bucket(&mut tx, org.as_str()).await?;
+    drop(tx);
+    let listed = archive.list_datasets(&bucket).await.map_err(unavailable)?;
+    let mut page: Vec<DatasetEntry> = listed
+        .into_iter()
+        .filter(|meta| cursor.is_none_or(|cursor| meta.name.as_str() > cursor))
+        .filter(|meta| {
+            authorizer
+                .authorize(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::DatasetRead,
+                    resource: Resource::Dataset {
+                        org: org.clone(),
+                        name: meta.name.clone(),
+                    },
+                    context: daimyo_authz::AuthzContext::default(),
+                })
+                .allowed
+        })
+        .take(limit + 1)
+        .map(|meta| DatasetEntry {
+            name: meta.name,
+            size: meta.size,
+            updated: meta.updated,
+        })
+        .collect();
+    let next = if page.len() > limit {
+        page.truncate(limit);
+        page.last().map(|entry| entry.name.clone())
+    } else {
+        None
+    };
+    Ok((page, next))
+}
+
+/// The problem for a dataset name outside `^[A-Za-z0-9._-]{1,128}$`.
+fn invalid_name(name: &str) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(format!("dataset name {name:?} is invalid"))
+}
 /// Authorizes a dataset read or write through Cedar on the dataset.
 async fn authorize_dataset(
     deps: &EngineDeps,

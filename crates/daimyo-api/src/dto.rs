@@ -282,6 +282,9 @@ pub struct ApprovalDoc {
     pub description: Option<String>,
     /// Users and groups that may resolve the approval.
     pub assignees: Vec<String>,
+    /// JSON Schema form the resolution values validate against (§11.4).
+    #[schema(value_type = Object)]
+    pub form: Value,
     /// Allowed decision strings.
     pub decisions: Vec<String>,
     /// Current state (`open`, `resolved`, `expired`, `canceled`).
@@ -358,4 +361,17 @@ pub struct DatasetDoc {
     pub name: String,
     /// Bytes stored.
     pub size: u64,
+}
+
+/// One dataset as `GET /v1/orgs/{org}/datasets` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetSummaryDoc {
+    /// Dataset name in the org bucket.
+    pub name: String,
+    /// Bytes stored.
+    pub size: u64,
+    /// When the dataset was last written.
+    #[schema(value_type = String, format = DateTime)]
+    pub updated: DateTime<Utc>,
 }

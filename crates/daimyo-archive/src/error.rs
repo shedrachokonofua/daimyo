@@ -45,6 +45,14 @@ pub enum ArchiveError {
         /// The rejected key.
         key: String,
     },
+    /// A dataset body is not JSON Lines.
+    #[error("dataset line {line} is not valid JSON: {detail}")]
+    InvalidJsonLines {
+        /// The 1-based number of the first invalid line.
+        line: usize,
+        /// The parser's complaint.
+        detail: String,
+    },
 }
 
 /// The archive's result alias.

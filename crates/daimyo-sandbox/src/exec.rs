@@ -106,8 +106,10 @@ pub async fn read_file(
     relative: &str,
 ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
     let site = target.site("read_file");
+    let guest = path::guest_path(relative);
+    preflight(target, &site, &guest, relative, Expect::File).await?;
     let attached = target
-        .attach(&site, ["cat", "--", &path::guest_path(relative)], false)
+        .attach(&site, ["cat", "--", &guest], false)
         .await?;
     Ok(Box::pin(collect_stdout(site, attached)))
 }
@@ -149,6 +151,9 @@ pub async fn get_archive(
         None => WORKSPACE.to_owned(),
     };
     let site = target.site("get_archive");
+    if let Some(relative) = relative {
+        preflight(target, &site, &dir, relative, Expect::Directory).await?;
+    }
     let attached = target
         .attach(&site, ["tar", "-c", "-C", &dir, "."], false)
         .await?;
@@ -294,6 +299,83 @@ fn drive(
             _ => None,
         };
         yield Ok(ExecEvent::Exit { exit_code, timed_out });
+    }
+}
+
+/// What a read expects at its path.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// A regular file (or anything that is not a directory).
+    File,
+    /// A directory.
+    Directory,
+}
+
+/// Exit code of the preflight check when the path does not exist.
+const PATH_MISSING: i32 = 20;
+/// Exit code of the preflight check when the path is the wrong kind.
+const PATH_WRONG_KIND: i32 = 21;
+
+/// The shell check run before a read streams: it exits [`PATH_MISSING`] or
+/// [`PATH_WRONG_KIND`] so the caller answers 404 or 422 before any body byte.
+fn preflight_script(guest: &str, expect: Expect) -> String {
+    let quoted = shell_quote(guest);
+    let kind = match expect {
+        Expect::File => format!("[ -d {quoted} ] && exit {PATH_WRONG_KIND}"),
+        Expect::Directory => format!("[ -d {quoted} ] || exit {PATH_WRONG_KIND}"),
+    };
+    format!("[ -e {quoted} ] || exit {PATH_MISSING}; {kind}; exit 0")
+}
+
+/// The error a preflight exit `code` means for `relative`, if any.
+fn preflight_error(code: Option<i32>, relative: &str, expect: Expect) -> Option<SandboxError> {
+    match code {
+        Some(0) => None,
+        Some(PATH_MISSING) => Some(SandboxError::PathNotFound {
+            path: relative.to_owned(),
+        }),
+        Some(PATH_WRONG_KIND) => Some(SandboxError::Invalid {
+            detail: match expect {
+                Expect::File => format!("{relative} is a directory, not a file"),
+                Expect::Directory => format!("{relative} is not a directory"),
+            },
+        }),
+        Some(code) => Some(SandboxError::Exec(format!(
+            "path check exited with status {code}"
+        ))),
+        None => Some(SandboxError::Exec(
+            "path check finished without an exit status".to_owned(),
+        )),
+    }
+}
+
+/// Checks `guest` exists and is the expected kind before a read streams, so a
+/// missing path is a 404 problem rather than a 200 whose body aborts.
+async fn preflight(
+    target: Target<'_>,
+    site: &Site,
+    guest: &str,
+    relative: &str,
+    expect: Expect,
+) -> Result<()> {
+    let mut attached = target
+        .attach(site, ["sh", "-c", &preflight_script(guest, expect)], false)
+        .await?;
+    let status = attached.take_status();
+    let stdout = attached.stdout();
+    let stderr = attached.stderr();
+    let _ = tokio::join!(drain_head(stdout), drain_head(stderr));
+    let status = match status {
+        Some(status) => status.await,
+        None => None,
+    };
+    let code = match &status {
+        None => None,
+        Some(status) => exit_code_of(Some(status)).or(Some(-1)),
+    };
+    match preflight_error(code, relative, expect) {
+        Some(err) => Err(site.fail(err)),
+        None => Ok(()),
     }
 }
 
@@ -629,5 +711,30 @@ mod tests {
                 "the tasks Role grants pods/exec {granted:?} but exec needs {needed:?}"
             );
         }
+    }
+
+    /// The preflight distinguishes missing paths (404) and wrong kinds (422)
+    /// before a read streams any byte (D-H6).
+    #[test]
+    fn preflight_maps_missing_paths_and_wrong_kinds() {
+        let root = std::env::temp_dir().join(format!("daimyo-preflight-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("file.txt"), b"x").unwrap();
+        let run = |name: &str, expect: Expect| {
+            let guest = root.join(name);
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(preflight_script(guest.to_str().unwrap(), expect))
+                .status()
+                .unwrap();
+            preflight_error(status.code(), name, expect).map(|err| err.problem().status())
+        };
+        assert_eq!(run("file.txt", Expect::File), None);
+        assert_eq!(run("missing.txt", Expect::File), Some(404));
+        assert_eq!(run("dir", Expect::File), Some(422));
+        assert_eq!(run("dir", Expect::Directory), None);
+        assert_eq!(run("missing", Expect::Directory), Some(404));
+        assert_eq!(run("file.txt", Expect::Directory), Some(422));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

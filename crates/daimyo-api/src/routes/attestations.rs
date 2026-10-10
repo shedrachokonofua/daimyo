@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
 use daimyo_store::attestations::{self, AttestationResult};
 use daimyo_types::ids::OrgName;
+use daimyo_types::problem::{Problem, ProblemKind};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{ApiState, not_found, unavailable, unavailable_store};
@@ -140,17 +141,8 @@ pub async fn create_attestation(
                 .with_detail("attestation::write is not permitted for this principal"),
         );
     }
-    if body.image_digest.trim().is_empty() {
-        return crate::problem_response(
-            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::InvalidInput)
-                .with_detail("imageDigest must not be empty"),
-        );
-    }
-    if body.contract.trim().is_empty() {
-        return crate::problem_response(
-            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::InvalidInput)
-                .with_detail("contract must not be empty"),
-        );
+    if let Err(problem) = validate_attestation(&body) {
+        return crate::problem_response(problem);
     }
     let mut tx = match state.store().org_tx(&path.org).await {
         Ok(tx) => tx,
@@ -279,6 +271,70 @@ async fn recheck_for_attestation(state: &ApiState, org: &OrgName) {
         .await
         {
             tracing::warn!(error = %err, agent = %agent, "attestation recheck failed");
+        }
+    }
+}
+
+/// Contract versions the conformance kit can attest (`daimyo-conformance`'s
+/// `CONTRACT_VERSION`).
+const KNOWN_CONTRACTS: &[&str] = &["v1"];
+
+/// Rejects an attestation whose digest is not `sha256:<64 lowercase hex>` or
+/// whose contract is not a known version.
+fn validate_attestation(body: &CreateAttestationRequest) -> Result<(), Problem> {
+    let digest_ok = body.image_digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    });
+    if !digest_ok {
+        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+            "imageDigest {:?} is not sha256:<64 lowercase hex digits>",
+            body.image_digest
+        )));
+    }
+    if !KNOWN_CONTRACTS.contains(&body.contract.as_str()) {
+        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+            "contract {:?} is not a known contract version (known: {})",
+            body.contract,
+            KNOWN_CONTRACTS.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(digest: &str, contract: &str) -> CreateAttestationRequest {
+        CreateAttestationRequest {
+            image_digest: digest.to_owned(),
+            contract: contract.to_owned(),
+            result: AttestationVerdict::Pass,
+            kit_version: "1".to_owned(),
+            report: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn attestations_need_a_sha256_digest_and_a_known_contract() {
+        let good = format!("sha256:{}", "a1".repeat(32));
+        assert!(validate_attestation(&body(&good, "v1")).is_ok());
+        for digest in [
+            "",
+            "not-a-digest",
+            "sha256:abc",
+            &format!("sha512:{}", "a1".repeat(32)),
+            &format!("sha256:{}", "G1".repeat(32)),
+        ] {
+            let problem = validate_attestation(&body(digest, "v1")).unwrap_err();
+            assert_eq!(problem.status(), 422, "{digest}");
+        }
+        for contract in ["", "v999", "anything"] {
+            let problem = validate_attestation(&body(&good, contract)).unwrap_err();
+            assert_eq!(problem.status(), 422, "{contract}");
         }
     }
 }

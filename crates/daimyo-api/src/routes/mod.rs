@@ -97,6 +97,7 @@ fn authenticated_routes() -> Routes {
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::get_agent))
+        .route("/v1/orgs/{org}/datasets", get(datasets::list_datasets))
         .route(
             "/v1/orgs/{org}/datasets/{name}",
             get(datasets::get_dataset).put(datasets::put_dataset),
@@ -155,7 +156,6 @@ fn public_routes() -> Routes {
         )
         .route("/healthz", get(meta::healthz))
         .route("/readyz", get(meta::readyz))
-        .route("/metrics", get(metrics::metrics))
 }
 
 /// Every path the router mounts, in axum syntax (`{*rest}` for wildcards).

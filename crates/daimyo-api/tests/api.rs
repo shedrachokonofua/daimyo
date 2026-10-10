@@ -236,6 +236,8 @@ async fn jwks(
 struct Fixture {
     /// The axum router under test.
     app: Router,
+    /// The metrics-only router the server binds to the metrics port.
+    metrics: Router,
     /// The store the fixture migrated.
     store: Store,
     /// The test issuer the fixture's user tokens come from.
@@ -311,22 +313,33 @@ impl Fixture {
             daimyo_sandbox::SandboxConfig::default(),
             Arc::new(sandbox_policies()),
         ));
-        let state = ApiState::new(
-            deps,
-            signer.clone(),
-            nats,
-            Url::parse(BASE_URL).unwrap(),
-            sandbox,
-            daimyo_api::WorkflowSetup {
-                deps: workflow_deps(&store),
-                authz: Arc::new(BaselineAuthz),
-                secrets: Arc::new(StaticSecrets::new()),
-            },
-        )
+        let api_state = |workflow| {
+            ApiState::new(
+                deps.clone(),
+                signer.clone(),
+                nats.clone(),
+                Url::parse(BASE_URL).unwrap(),
+                sandbox.clone(),
+                workflow,
+            )
+        };
+        let state = api_state(daimyo_api::WorkflowSetup {
+            deps: workflow_deps(&store),
+            authz: Arc::new(BaselineAuthz),
+            secrets: Arc::new(StaticSecrets::new()),
+        })
         .await
         .expect("the api state builds");
+        let metrics_state = api_state(daimyo_api::WorkflowSetup {
+            deps: workflow_deps(&store),
+            authz: Arc::new(BaselineAuthz),
+            secrets: Arc::new(StaticSecrets::new()),
+        })
+        .await
+        .expect("the metrics state builds");
         Self {
             app: router(state),
+            metrics: daimyo_api::routes::metrics::metrics_router(metrics_state),
             store,
             issuer,
             task_issuer,
@@ -931,7 +944,15 @@ async fn metrics_expose_every_section_15_4_name() {
         .insert("idempotency-key", "k-metrics".parse().unwrap());
     assert_eq!(fixture.call(created).await.status(), StatusCode::OK);
 
-    let response = fixture.call(request("GET", "/metrics", None, None)).await;
+    // `/metrics` is served only on the metrics listener, never the API (D-H21).
+    let public = fixture.call(request("GET", "/metrics", None, None)).await;
+    assert_eq!(public.status(), StatusCode::NOT_FOUND);
+    let response = fixture
+        .metrics
+        .clone()
+        .oneshot(request("GET", "/metrics", None, None))
+        .await
+        .expect("the metrics router answers");
     assert_eq!(response.status(), StatusCode::OK);
     let body = String::from_utf8(raw_body(response).await).expect("metrics are text");
     for name in [
@@ -1518,6 +1539,118 @@ async fn an_unknown_dataset_is_not_found() {
         .call(request("GET", &dataset_path(&name), Some(&token), None))
         .await;
     assert_eq!(get.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn datasets_list_by_name_with_a_cursor() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let prefix = format!("list-{}", ulid::Ulid::generate());
+    for suffix in ["a", "b", "c"] {
+        let put = fixture
+            .call(raw_request(
+                "PUT",
+                &dataset_path(&format!("{prefix}-{suffix}")),
+                &token,
+                b"{\"x\":1}\n".to_vec(),
+            ))
+            .await;
+        assert_eq!(put.status(), StatusCode::OK);
+    }
+
+    let list = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/datasets?limit=1000"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let page = json_body(list).await;
+    let mine: Vec<&Value> = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["name"].as_str().is_some_and(|name| name.starts_with(&prefix)))
+        .collect();
+    assert_eq!(mine.len(), 3, "{page}");
+    assert_eq!(mine[0]["name"], json!(format!("{prefix}-a")));
+    assert_eq!(mine[0]["size"], json!(8));
+    assert!(mine[0]["updated"].is_string(), "{page}");
+
+    let next = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/datasets?limit=1&cursor={prefix}-a"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let page = json_body(next).await;
+    assert_eq!(page["items"][0]["name"], json!(format!("{prefix}-b")));
+    assert_eq!(page["nextCursor"], json!(format!("{prefix}-b")));
+}
+
+#[tokio::test]
+async fn a_dataset_that_is_not_json_lines_is_rejected_naming_the_line() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let name = format!("eval-{}.jsonl", ulid::Ulid::generate());
+    let put = fixture
+        .call(raw_request(
+            "PUT",
+            &dataset_path(&name),
+            &token,
+            b"{\"ok\":1}\nthis is not json\n".to_vec(),
+        ))
+        .await;
+    assert_eq!(put.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let problem = json_body(put).await;
+    assert_eq!(problem["line"], json!(2), "{problem}");
+    // Nothing was committed.
+    let get = fixture
+        .call(request("GET", &dataset_path(&name), Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn invalid_dataset_and_artifact_names_are_unprocessable_on_get() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let get = fixture
+        .call(request("GET", &dataset_path("bad%20name"), Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let get = fixture
+        .call(request("GET", &dataset_path(".."), Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let task = seeded_task(&fixture).await;
+    let get = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}/artifacts/bad%20name"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(get.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn cross_org_lists_without_an_org_are_unprocessable_not_unauthenticated() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    for path in ["/v1/tasks", "/v1/approvals?assignee=me&state=open"] {
+        let response = fixture.call(request("GET", path, Some(&token), None)).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        let problem = json_body(response).await;
+        assert_eq!(problem["reason"], json!("org-required"), "{path}");
+    }
 }
 
 #[tokio::test]

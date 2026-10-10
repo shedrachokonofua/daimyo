@@ -1,21 +1,87 @@
-//! Org dataset routes: upload and read (`PUT`/`GET`) (§15.3).
+//! Org dataset routes: list, upload and read (`GET`/`PUT`/`GET`) (§15.3).
 //!
+//! `GET /v1/orgs/{org}/datasets` pages the datasets the caller may read;
 //! `PUT /v1/orgs/{org}/datasets/{name}` streams the request body into the
-//! org bucket's `datasets/` prefix through the engine (which authorizes and
-//! audits the write); `GET /v1/orgs/{org}/datasets/{name}` streams it back.
-//! A dataset is a JSON Lines file in the org bucket.
+//! org bucket's `datasets/` prefix through the engine (which validates it as
+//! JSON Lines, authorizes and audits the write);
+//! `GET /v1/orgs/{org}/datasets/{name}` streams it back.
 
 use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::OrgName;
 use futures::{StreamExt, TryStreamExt};
 
-use crate::dto::DatasetDoc;
+use crate::dto::{DatasetDoc, DatasetSummaryDoc, Page};
+
+/// Path parameters of the dataset list route.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+pub struct DatasetsPath {
+    /// The organization whose datasets are listed.
+    #[param(value_type = String)]
+    pub org: OrgName,
+}
+
+/// Query parameters of the dataset list route.
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+pub struct DatasetListQuery {
+    /// Maximum number of datasets (default 100, at most 1000).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `GET /v1/orgs/{org}/datasets`.
+///
+/// Lists, by name, the datasets the caller holds `dataset::read` on.
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/datasets",
+    tag = "datasets",
+    params(("org" = String, Path, description = "Organization"), DatasetListQuery),
+    responses(
+        (status = 200, description = "One page of datasets.", body = Page<DatasetSummaryDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_datasets(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<DatasetsPath>,
+    Query(query): Query<DatasetListQuery>,
+) -> Response {
+    match daimyo_engine::list_datasets(
+        &state.engine,
+        &principal,
+        &path.org,
+        query.limit,
+        query.cursor.as_deref(),
+    )
+    .await
+    {
+        Ok((entries, next_cursor)) => Json(Page {
+            items: entries
+                .into_iter()
+                .map(|entry| DatasetSummaryDoc {
+                    name: entry.name,
+                    size: entry.size,
+                    updated: entry.updated,
+                })
+                .collect(),
+            next_cursor,
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
 
 /// Path parameters of the dataset routes.
 #[derive(serde::Deserialize, utoipa::IntoParams)]

@@ -20,6 +20,12 @@ pub enum SandboxError {
         /// The sandbox id that was looked up.
         id: String,
     },
+    /// No such file or directory inside the sandbox workspace.
+    #[error("path {path} not found in the sandbox")]
+    PathNotFound {
+        /// The workspace-relative path.
+        path: String,
+    },
     /// No such sandbox class, or one whose image is not a digest.
     #[error("sandbox class {class} is not ready")]
     ClassNotReady {
@@ -65,6 +71,8 @@ impl SandboxError {
                 Problem::new(ProblemKind::PolicyDenied).with_extra("policies", json!(policies))
             }
             SandboxError::NotFound { .. } => Problem::new(ProblemKind::NotFound),
+            SandboxError::PathNotFound { path } => Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("path {path} not found in the sandbox")),
             SandboxError::ClassNotReady { class } => Problem::new(ProblemKind::NotFound)
                 .with_detail(format!("sandbox class {class} is not ready")),
             SandboxError::Invalid { detail } => {

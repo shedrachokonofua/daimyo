@@ -9,11 +9,12 @@
 mod archive;
 mod audit;
 mod error;
+mod jsonl;
 mod record;
 mod session;
 mod store;
 
-pub use archive::{MAX_ARTIFACT_BYTES, TaskArchive};
+pub use archive::{DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, validate_name};
 pub use audit::{AuditExporter, ExportReport};
 pub use error::{ArchiveError, Result};
 pub use record::{

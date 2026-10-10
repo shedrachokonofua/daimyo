@@ -101,7 +101,7 @@ impl TaskArchive {
         validate_name(name)?;
         let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
         let key = artifact_key(task, name);
-        let size = write_capped(&store, &key, body, max.min(MAX_ARTIFACT_BYTES)).await?;
+        let size = write_capped(&store, &key, body, max.min(MAX_ARTIFACT_BYTES), None).await?;
         Ok(ArtifactRef {
             bucket: bucket.to_owned(),
             key,
@@ -125,8 +125,9 @@ impl TaskArchive {
     /// Stores a dataset under the org bucket's `datasets/` prefix.
     ///
     /// `name` must match `^[A-Za-z0-9._-]{1,128}$` and the body must stay
-    /// within [`MAX_DATASET_BYTES`]. A body that overruns the cap is rejected
-    /// before the object is committed, so no partial object is left behind.
+    /// within [`MAX_DATASET_BYTES`] and be JSON Lines. A body that overruns
+    /// the cap or has an invalid line is rejected before the object is
+    /// committed, so no partial object is left behind.
     pub async fn put_dataset(
         &self,
         bucket: &str,
@@ -135,7 +136,14 @@ impl TaskArchive {
     ) -> Result<u64> {
         validate_name(name)?;
         let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
-        write_capped(&store, &format!("datasets/{name}"), body, MAX_DATASET_BYTES).await
+        write_capped(
+            &store,
+            &format!("datasets/{name}"),
+            body,
+            MAX_DATASET_BYTES,
+            Some(crate::jsonl::JsonLines::default()),
+        )
+        .await
     }
 
     /// Reads a dataset back as a byte stream.
@@ -150,6 +158,31 @@ impl TaskArchive {
         Ok(result.into_stream())
     }
 
+    /// Lists the org bucket's datasets, sorted by name.
+    pub async fn list_datasets(&self, bucket: &str) -> Result<Vec<DatasetMeta>> {
+        let store = self.stores.for_bucket(bucket)?;
+        let prefix = Path::from("datasets");
+        let mut listing = store.list(Some(&prefix));
+        let mut datasets = Vec::new();
+        while let Some(meta) = listing.next().await {
+            let meta = meta?;
+            let Some(name) = meta
+                .location
+                .prefix_match(&prefix)
+                .and_then(|mut parts| parts.next().map(|part| part.as_ref().to_owned()))
+            else {
+                continue;
+            };
+            datasets.push(DatasetMeta {
+                name,
+                size: meta.size,
+                updated: meta.last_modified,
+            });
+        }
+        datasets.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(datasets)
+    }
+
     /// Reads a JSON document out of a bucket.
     pub async fn read_json(&self, bucket: &str, key: &str) -> Result<serde_json::Value> {
         let store = self.stores.for_bucket(bucket)?;
@@ -158,12 +191,24 @@ impl TaskArchive {
     }
 }
 
+/// One stored dataset as listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetMeta {
+    /// Dataset name.
+    pub name: String,
+    /// Bytes stored.
+    pub size: u64,
+    /// When the object was last written.
+    pub updated: chrono::DateTime<chrono::Utc>,
+}
+
 /// Writes `body` to `key`, aborting without committing once `limit` is passed.
 async fn write_capped<S>(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     body: S,
     limit: u64,
+    mut lines: Option<crate::jsonl::JsonLines>,
 ) -> Result<u64>
 where
     S: futures::Stream<Item = std::io::Result<Bytes>>,
@@ -185,10 +230,22 @@ where
             abort(&mut writer, key).await;
             return Err(ArchiveError::TooLarge);
         }
+        if let Some(lines) = lines.as_mut()
+            && let Err(error) = lines.feed(&chunk)
+        {
+            abort(&mut writer, key).await;
+            return Err(error);
+        }
         if let Err(error) = writer.write_all(&chunk).await {
             abort(&mut writer, key).await;
             return Err(ArchiveError::Body(error));
         }
+    }
+    if let Some(lines) = lines
+        && let Err(error) = lines.finish()
+    {
+        abort(&mut writer, key).await;
+        return Err(error);
     }
     if let Err(error) = writer.shutdown().await {
         // The object was not committed; drop whatever partial state exists.
@@ -220,7 +277,7 @@ async fn put_bytes(store: &Arc<dyn ObjectStore>, key: &str, bytes: Bytes) -> Res
 ///
 /// The pattern admits `.` and `..`, which name no artifact and would read as a
 /// path segment, so they are rejected on top of it.
-fn validate_name(name: &str) -> Result<()> {
+pub fn validate_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 128
         && name != "."

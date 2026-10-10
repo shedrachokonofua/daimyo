@@ -665,6 +665,10 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
     .await;
     let items = page.get("items").and_then(Value::as_array).expect("items");
     assert_eq!(items.len(), 2, "two triage tasks are open: {page}");
+    // Clients render and validate the resolution from the form (§11.4).
+    for item in items {
+        assert_eq!(item["form"]["required"], json!(["notes"]), "{item}");
+    }
     let first = items[0]
         .get("id")
         .and_then(Value::as_str)

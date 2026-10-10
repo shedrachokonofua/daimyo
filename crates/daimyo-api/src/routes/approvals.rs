@@ -114,6 +114,7 @@ fn task_doc(view: &daimyo_workflow::ApprovalView) -> ApprovalDoc {
         title: view.title.clone(),
         description: view.description.clone(),
         assignees: view.assignees.clone(),
+        form: view.form.clone(),
         decisions: view.decisions.clone(),
         state: view.state.clone(),
         decision: view.decision.clone(),
