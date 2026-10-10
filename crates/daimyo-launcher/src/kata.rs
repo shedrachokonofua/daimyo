@@ -242,7 +242,12 @@ impl KataPodBackend {
     /// up, then probes the agent's `/readyz` directly (P5).
     async fn wait_ready(&self, handle: &PodHandle) -> Result<Url, LaunchError> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
-        let deadline = Instant::now() + self.start_timeout;
+        // A task whose deadline arrives first stops waiting then: the engine
+        // times it out instead of letting the pod start late (§8.5).
+        let until_deadline = (handle.deadline - Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        let deadline = Instant::now() + self.start_timeout.min(until_deadline);
         loop {
             match pods.get(&handle.pod).await {
                 Ok(pod) if pod_failed(&pod) => {
@@ -326,7 +331,19 @@ where
             let name = object.meta().name.clone().unwrap_or_default();
             api.get(&name).await.map_err(LaunchError::Kubernetes)
         }
-        Err(error) => Err(LaunchError::Kubernetes(error)),
+        Err(error) => Err(create_error(error)),
+    }
+}
+
+/// Maps a rejected create: a `ResourceQuota` admission denial ("exceeded
+/// quota", 403) is a transient lack of capacity, never a broken task; every
+/// other rejection is a Kubernetes error.
+pub(crate) fn create_error(error: kube::Error) -> LaunchError {
+    match error {
+        kube::Error::Api(status) if status.code == 403 && status.message.contains("exceeded quota") => {
+            LaunchError::Capacity(status.message.clone())
+        }
+        error => LaunchError::Kubernetes(error),
     }
 }
 
