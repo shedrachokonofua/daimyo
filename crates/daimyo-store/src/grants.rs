@@ -133,9 +133,14 @@ pub struct SweepCandidate {
     pub org_id: String,
 }
 
-/// Lists unrevoked grants whose task is terminal or whose expiry has passed.
+/// Lists unrevoked grants the sweep must revoke (§9.3, §11a.2): past their
+/// expiry, or owned by a terminal task, a closed session, or an id in
+/// neither `tasks` nor `sessions`.
 ///
-/// A grant whose task row is gone counts as terminal: nothing will finish it.
+/// A grant whose owner row is gone counts as terminal: nothing will finish
+/// it. A live session's grants are keyed by the session id and have no task
+/// row; they stay until the session closes or they expire. A superseded set
+/// is revoked by the session supervisor's handoff, not here.
 pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepCandidate>> {
     let rows = sqlx::query!(
         r#"
@@ -143,8 +148,10 @@ pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepC
                g.expires_at, g.revoked_at
         FROM grants_issued g
         LEFT JOIN tasks r ON r.id = g.task_id
+        LEFT JOIN sessions s ON s.id = g.task_id
         WHERE g.revoked_at IS NULL
-          AND (g.expires_at <= now() OR r.id IS NULL OR r.state = ANY($1::text[]))
+          AND (g.expires_at <= now() OR r.state = ANY($1::text[])
+               OR s.state = 'closed' OR (r.id IS NULL AND s.id IS NULL))
         ORDER BY g.id
         "#,
         &terminal_states()

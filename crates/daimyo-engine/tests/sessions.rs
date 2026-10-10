@@ -2332,3 +2332,41 @@ async fn a_snapshot_that_exits_zero_with_noise_is_saved_and_the_session_goes_col
         deps.metrics.render()
     );
 }
+
+/// A session's grants are keyed by its id, which has no task row; the sweep
+/// once revoked a hot session's set on its next pass. A session idle across
+/// several sweeps keeps its single set.
+#[tokio::test]
+async fn a_hot_session_idle_across_sweeps_keeps_its_single_grant_set() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(30 * 60), 5).await;
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(harness.deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let finish: daimyo_broker::FinishTasks = Arc::new(|_: &TaskId| Box::pin(async {}));
+    for _ in 0..5 {
+        let report = harness
+            .deps
+            .broker
+            .sweep(&harness.deps.store, &finish)
+            .await
+            .expect("sweep");
+        assert_eq!(
+            report.revoked, 0,
+            "a hot session's grants survive the sweep"
+        );
+        tokio::time::sleep(harness.deps.cfg.poll_interval * 20).await;
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(harness.keys.created(), 1, "one grant set per pod launch");
+    assert!(
+        harness.keys.deleted().is_empty(),
+        "{:?}",
+        harness.keys.deleted()
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-1"]);
+}

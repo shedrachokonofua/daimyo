@@ -712,3 +712,95 @@ async fn reaper_and_sweeper_both_run_in_one_process() {
     sweeper.await.unwrap().expect("sweeper exits cleanly");
     reaper.await.unwrap();
 }
+
+/// Plants one model grant owned by `owner` (a task or session id) directly.
+async fn mint_owned(store: &Store, owner: &str, key_id: &str) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::grants::insert(
+        &mut tx,
+        "seven30",
+        &daimyo_store::grants::GrantRow {
+            id: format!("{owner}:models:{key_id}"),
+            task_id: owner.to_owned(),
+            name: "models".into(),
+            kind: "model".into(),
+            external_ref: Some(key_id.to_owned()),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("insert grant");
+    tx.commit().await.expect("commit");
+}
+/// Inserts a session row in `state`; session ids share the task id format.
+async fn insert_session(store: &Store, id: &str, state: &str) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, \
+         state, idle_ttl_s, max_lifetime_s, expires_at) \
+         VALUES ($1, 'seven30', 'marrow', 'marrow', 'r-1', 'chat', 'user:shdrch', $2, 600, 3600, \
+         now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(state)
+    .execute(&mut *tx)
+    .await
+    .expect("insert session");
+    tx.commit().await.expect("commit");
+}
+async fn open_keys(store: &Store) -> Vec<String> {
+    let mut tx = store.engine_tx().await.unwrap();
+    sqlx::query_scalar(
+        "SELECT external_ref FROM grants_issued WHERE revoked_at IS NULL ORDER BY external_ref",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+}
+/// Session grants are keyed by the session id, which has no task row; the
+/// sweep once took that for an orphan and revoked a hot session's set
+/// seconds after it was minted (prod, session 01M4KCCKH8V25W35301P2C54P9).
+#[tokio::test]
+async fn sweep_keeps_live_session_grants_and_revokes_closed_orphan_and_terminal_ones() {
+    let harness = harness().await;
+    let hot = TaskId::generate().to_string();
+    let cold = TaskId::generate().to_string();
+    let closed = TaskId::generate().to_string();
+    let orphan = TaskId::generate().to_string();
+    let terminal = context();
+    insert_session(&harness.store, &hot, "hot").await;
+    insert_session(&harness.store, &cold, "cold").await;
+    insert_session(&harness.store, &closed, "closed").await;
+    let mut tx = harness.store.engine_tx().await.unwrap();
+    insert_task(&mut tx, &terminal, TaskState::Succeeded, None).await;
+    tx.commit().await.unwrap();
+    mint_owned(&harness.store, &hot, "key-hot").await;
+    mint_owned(&harness.store, &cold, "key-cold").await;
+    mint_owned(&harness.store, &closed, "key-closed").await;
+    mint_owned(&harness.store, &orphan, "key-orphan").await;
+    mint_owned(&harness.store, terminal.id.as_str(), "key-terminal").await;
+    let finish = finish_recording(Arc::new(Mutex::new(Vec::new())));
+    for _ in 0..3 {
+        harness
+            .broker
+            .sweep(&harness.store, &finish)
+            .await
+            .expect("sweep");
+    }
+    let mut deleted = harness.models.deleted.lock().clone();
+    deleted.sort();
+    assert_eq!(
+        deleted,
+        vec![
+            "key-closed".to_owned(),
+            "key-orphan".to_owned(),
+            "key-terminal".to_owned()
+        ]
+    );
+    assert_eq!(
+        open_keys(&harness.store).await,
+        vec!["key-cold".to_owned(), "key-hot".to_owned()],
+        "a live session's grants survive the sweep"
+    );
+}
