@@ -279,11 +279,17 @@ mirror_configmap "$WORK/test-issuer.yaml" test-issuer-app "$ROOT/deploy/e2e/test
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/e2e-s3 --timeout=240s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-s3-init --timeout=300s >/dev/null
 
-log "creating litellm + postgres secrets"
+log "creating litellm + postgres + s3 secrets"
 "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
   --from-literal=admin-key=e2e-fake-admin >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-postgres \
   --from-literal=password=daimyo >/dev/null
+# Storage credentials reach the server from this Secret (values
+# `secrets.s3`), never from the rendered ConfigMap. The e2e S3 is the
+# in-namespace rustfs with the dev-stack well-knowns; never real credentials.
+"${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-s3 \
+  --from-literal=AWS_ACCESS_KEY_ID=minioadmin \
+  --from-literal=AWS_SECRET_ACCESS_KEY=minioadmin >/dev/null
 
 # --- 5. chart ----------------------------------------------------------------
 # `daimyo.fullname` is the release itself when it contains "daimyo" (ours

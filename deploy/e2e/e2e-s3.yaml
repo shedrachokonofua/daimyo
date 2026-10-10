@@ -6,7 +6,8 @@
 # `daimyo-e2e` is created by the `e2e-s3-init` Job after the server is up
 # (an initContainer would deadlock: it gates the server it needs to talk
 # to). Credentials are the dev-stack well-knowns (minioadmin), passed to the
-# server through `config.storage.*` --set overrides, never committed.
+# server through the `daimyo-e2e-s3` Secret (`scripts/e2e-aether.sh` creates
+# it; values `secrets.s3`), never committed and never in the ConfigMap.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

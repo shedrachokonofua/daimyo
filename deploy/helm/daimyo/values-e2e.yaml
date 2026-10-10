@@ -43,6 +43,11 @@ secrets:
   postgres: daimyo-e2e-postgres
   postgresApi: daimyo-e2e-postgres
   postgresEngine: daimyo-e2e-postgres
+  # -- Existing Secret with the e2e S3 credentials, created by
+  # `scripts/e2e-aether.sh` (keys `AWS_ACCESS_KEY_ID` /
+  # `AWS_SECRET_ACCESS_KEY`, dev-stack well-knowns). The server reads them
+  # from env, so no credential ever renders into the ConfigMap.
+  s3: daimyo-e2e-s3
 
 secretFiles:
   litellmAdminKey:
@@ -88,11 +93,10 @@ config:
     imagePullSecrets:
       - daimyo-e2e-registry
   # The archive path writes here: the in-namespace rustfs (deploy/e2e/e2e-s3.yaml,
-  # bucket daimyo-e2e, dev-stack well-knowns). Never real credentials.
+  # bucket daimyo-e2e). Credentials come from the `secrets.s3` Secret, never
+  # from values. Never real credentials.
   storage:
     endpoint: http://e2e-s3:9000
-    accessKeyId: minioadmin
-    secretAccessKey: minioadmin
     region: us-east-1
 
 orgs:

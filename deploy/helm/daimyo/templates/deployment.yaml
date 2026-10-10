@@ -1,7 +1,9 @@
 {{- /* Deployment daimyo-server (spec §18.1, §18.4).
        /etc/daimyo/daimyo.toml is rendered by the `render-config`
        initContainer (see _dbinit.tpl): the ConfigMap holds placeholders,
-       the Secrets hold the passwords. */ -}}
+       the Secrets hold the passwords. S3 credentials never touch the
+       ConfigMap: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` come from
+       the `secrets.s3` Secret, which the server's storage defaults read. */ -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -59,10 +61,20 @@ spec:
             - name: metrics
               containerPort: 9090
               protocol: TCP
-          {{- with .Values.extraEnv }}
           env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.s3 }}
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.s3 }}
+                  key: AWS_SECRET_ACCESS_KEY
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           volumeMounts:
             - name: config
               mountPath: /etc/daimyo

@@ -1,7 +1,14 @@
 {{- /* daimyo.toml template rendered from .Values.config (keys:
        bins/daimyo-server/src/config.rs). Database URLs carry
        `__DB_PASSWORD_<owner|api|engine>__` placeholders that the
-       `render-config` initContainer substitutes from Secrets. */ -}}
+       `render-config` initContainer substitutes from Secrets. S3
+       credentials are never rendered here: the server defaults
+       `accessKeyId`/`secretAccessKey` from `AWS_ACCESS_KEY_ID` /
+       `AWS_SECRET_ACCESS_KEY`, which the Deployment injects from the
+       `secrets.s3` Secret. Storage credentials passed as values are
+       rejected below. */ -}}
+{{- if hasKey .Values.config.storage "accessKeyId" }}{{ fail "config.storage.accessKeyId was removed: put the credential in the secrets.s3 Secret (keys AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)" }}{{- end }}
+{{- if hasKey .Values.config.storage "secretAccessKey" }}{{ fail "config.storage.secretAccessKey was removed: put the credential in the secrets.s3 Secret (keys AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)" }}{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -86,8 +93,6 @@ data:
 
     [storage]
     endpoint = {{ .Values.config.storage.endpoint | quote }}
-    accessKeyId = {{ .Values.config.storage.accessKeyId | quote }}
-    secretAccessKey = {{ .Values.config.storage.secretAccessKey | quote }}
     region = {{ .Values.config.storage.region | quote }}
 
     [otel]

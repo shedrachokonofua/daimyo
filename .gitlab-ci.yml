@@ -190,6 +190,18 @@ build:
   script:
     - cargo build --workspace
 
+# Chart render tests (POSIX sh + awk + helm, alpine/helm image): the S3
+# secret must never render into a ConfigMap. When the peer RevisionAndRbac
+# `helm-rbac` job lands on main, merge the two script lists into one
+# `helm-test` job.
+helm-test:
+  stage: check
+  image:
+    name: docker.io/alpine/helm:4.3.0
+    entrypoint: [""]
+  script:
+    - sh deploy/helm/storage-secret-test.sh
+
 rust-test:
   stage: test
   extends: .cargo-job

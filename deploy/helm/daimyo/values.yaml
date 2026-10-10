@@ -56,6 +56,11 @@ secrets:
   postgresApi: daimyo-postgres-api
   # -- Existing Secret with the `daimyo_engine` role password. Key: `password`.
   postgresEngine: daimyo-postgres-engine
+  # -- Existing Secret with the S3 credentials. Keys: `AWS_ACCESS_KEY_ID` /
+  # `AWS_SECRET_ACCESS_KEY` (the same layout as `cnpg.backup.credentialsSecret`).
+  # The server container reads them as env vars, which the storage config
+  # defaults pick up, so they never appear in the rendered ConfigMap.
+  s3: daimyo-s3
 
 # -- Image for the `render-config` initContainer that substitutes the DB
 # passwords from Secrets into the TOML template. Any `sh`-compatible image
@@ -151,13 +156,13 @@ config:
   # -- Socket address of the cluster-internal metrics listener (`GET /metrics`, Q7).
   metricsListen: 0.0.0.0:9090
   # -- S3-compatible object storage for archives, artifacts and audit exports (Q5).
+  # Only non-secret settings live here. Credentials come from the `secrets.s3`
+  # Secret (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars, read by
+  # the server's storage defaults); they are never values and never land in
+  # the ConfigMap.
   storage:
     # -- S3 API endpoint.
     endpoint: https://s3.home.shdr.ch
-    # -- Access key id (value comes from the `daimyo-s3` Secret; never commit it here).
-    accessKeyId: daimyo
-    # -- Secret access key (same; the chart never renders credential values).
-    secretAccessKey: ""
     # -- Signing region.
     region: us-east-1
   # -- OpenTelemetry OTLP/HTTP export (§15.4); null stays local-only.
