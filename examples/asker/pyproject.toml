@@ -1,0 +1,9 @@
+[project]
+name = "asker"
+version = "0.1.0"
+description = "Daimyo asker agent: operation ask blocks awaiting input, then returns the answer."
+requires-python = ">=3.12"
+dependencies = ["daimyo-agent-sdk==0.1.0"]
+
+[tool.uv.sources]
+daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }
