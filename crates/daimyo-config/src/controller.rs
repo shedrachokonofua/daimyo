@@ -1,6 +1,6 @@
 //! The config controller: mirror CRDs, compile revisions, publish status (§6.1–6.2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration as StdDuration;
 
@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use sqlx::PgConnection;
@@ -633,6 +634,8 @@ impl Controller {
     /// labelled [`INSTANCE_LABEL`] with this install's instance (§18), and
     /// an object is reconciled once per `metadata.generation`: status-only
     /// updates, the controller's own patches among them, do not retrigger it.
+    /// A reconcile that fails or waits on a missing dependency (a bundle
+    /// version, ConfigMap or harness image) is retried with backoff.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
         // Reject a bad instance before taking the lock.
         watcher_config(&self.config.instance)?;
@@ -798,7 +801,7 @@ async fn refresh_unattested_agents(
     Ok(())
 }
 
-type WatchFut = Pin<Box<dyn Future<Output = Result<(), ControllerError>> + Send>>;
+type WatchFut = Pin<Box<dyn Future<Output = Result<Settled, ControllerError>> + Send>>;
 
 fn mirror_org_owned(
     store: Store,
@@ -806,7 +809,10 @@ fn mirror_org_owned(
     org: Org,
     _config: ControllerConfig,
 ) -> WatchFut {
-    Box::pin(async move { mirror_org(&store, client, &org).await })
+    Box::pin(async move {
+        mirror_org(&store, client, &org).await?;
+        Ok(Settled::Done)
+    })
 }
 
 fn apply_project_owned(
@@ -815,7 +821,10 @@ fn apply_project_owned(
     project: Project,
     _config: ControllerConfig,
 ) -> WatchFut {
-    Box::pin(async move { apply_project(&store, client, &project).await })
+    Box::pin(async move {
+        apply_project(&store, client, &project).await?;
+        Ok(Settled::Done)
+    })
 }
 
 fn apply_bundle_owned(
@@ -824,7 +833,10 @@ fn apply_bundle_owned(
     bundle: ConfigBundle,
     config: ControllerConfig,
 ) -> WatchFut {
-    Box::pin(async move { apply_bundle(&store, client, &bundle, &config).await })
+    Box::pin(async move {
+        apply_bundle(&store, client, &bundle, &config).await?;
+        Ok(Settled::Done)
+    })
 }
 
 fn apply_agent_owned(
@@ -842,7 +854,10 @@ fn apply_sandbox_class_owned(
     class: SandboxClass,
     _config: ControllerConfig,
 ) -> WatchFut {
-    Box::pin(async move { apply_sandbox_class(&store, client, &class).await })
+    Box::pin(async move {
+        apply_sandbox_class(&store, client, &class).await?;
+        Ok(Settled::Done)
+    })
 }
 fn apply_workflow_owned(
     store: Store,
@@ -859,7 +874,10 @@ fn apply_policy_owned(
     policy: Policy,
     _config: ControllerConfig,
 ) -> WatchFut {
-    Box::pin(async move { apply_policy(&store, client, &policy).await })
+    Box::pin(async move {
+        apply_policy(&store, client, &policy).await?;
+        Ok(Settled::Done)
+    })
 }
 
 /// The label selector scoping every watch to `instance` (§18).
@@ -913,57 +931,183 @@ fn object_key<K: Resource>(object: &K) -> ObjectKey {
     )
 }
 
-/// Decides which watch events need a reconcile.
+/// What one successful reconcile left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The object's current generation is fully reconciled.
+    Done,
+    /// Reconciled, but the result waits on something outside the object's
+    /// own spec (a bundle version, a ConfigMap, a harness image). Its
+    /// generation is not marked reconciled, and it is retried with backoff
+    /// until that dependency appears.
+    Waiting,
+}
+
+/// Reasons that name a missing dependency rather than a bad spec: the same
+/// generation can become valid without being edited, so it is retried.
+pub const DEPENDENCY_REASONS: &[&str] = &[
+    compile::reason::BUNDLE_VERSION_MISSING,
+    compile::reason::SCHEMA_REF_MISSING,
+    compile::reason::PROMPT_REF_MISSING,
+    compile::reason::HARNESS_IMAGE_MISSING,
+];
+
+/// Whether `conditions` say a reconcile waits on a missing dependency.
+pub fn waits_on_dependency(conditions: &[Condition]) -> bool {
+    conditions.iter().any(|condition| {
+        condition.status != "True" && DEPENDENCY_REASONS.contains(&condition.reason.as_str())
+    })
+}
+
+/// The first retry delay; each further attempt doubles it.
+const RETRY_INITIAL: StdDuration = StdDuration::from_secs(2);
+/// The longest delay between two retries of one object.
+const RETRY_MAX: StdDuration = StdDuration::from_secs(300);
+
+/// The delay before retry number `attempt` (1-based).
+fn retry_delay(attempt: u32) -> StdDuration {
+    RETRY_INITIAL
+        .saturating_mul(1 << attempt.saturating_sub(1).min(16))
+        .min(RETRY_MAX)
+}
+
+/// The `(uid, generation)` a reconcile is about.
+type Revision = (Option<String>, Option<i64>);
+
+fn revision_of<K: Resource>(object: &K) -> Revision {
+    let meta = object.meta();
+    (meta.uid.clone(), meta.generation)
+}
+
+/// One object waiting for its next attempt.
+#[derive(Debug)]
+struct Retry<K> {
+    /// The latest observed object, so a retry sees its current status.
+    object: K,
+    attempt: u32,
+    due: Instant,
+}
+
+/// Decides which watch events need a reconcile, and when to retry.
 ///
 /// An object is reconciled once per `(uid, metadata.generation)`: status and
 /// metadata-only updates (the controller's own status patches among them)
 /// leave the generation alone and are skipped, while a spec change or a
-/// recreated object (new uid) is reconciled. Objects outside this install's
-/// instance label or outside `org-*` namespaces are never admitted.
+/// recreated object (new uid) is reconciled at once. A reconcile that failed
+/// or [`Settled::Waiting`] is retried with exponential backoff
+/// ([`RETRY_INITIAL`] doubling up to [`RETRY_MAX`]) until it settles
+/// [`Settled::Done`] or a newer generation replaces it. Objects outside this
+/// install's instance label or outside `org-*` namespaces are never admitted.
 #[derive(Debug)]
-struct GenerationGate {
+struct WatchQueue<K> {
     instance: String,
-    reconciled: HashMap<ObjectKey, (Option<String>, Option<i64>)>,
+    reconciled: HashMap<ObjectKey, Revision>,
+    retries: HashMap<ObjectKey, Retry<K>>,
 }
 
-impl GenerationGate {
+impl<K: Resource + Clone> WatchQueue<K> {
     fn new(instance: &str) -> Self {
         Self {
             instance: instance.to_owned(),
             reconciled: HashMap::new(),
+            retries: HashMap::new(),
         }
     }
 
-    /// Whether `object` needs a reconcile.
-    fn admit<K: Resource>(&self, object: &K) -> bool {
-        let meta = object.meta();
-        has_instance(meta, &self.instance)
-            && in_org_namespace(object)
-            && self.reconciled.get(&object_key(object))
-                != Some(&(meta.uid.clone(), meta.generation))
+    /// Handles an applied object; returns it when it needs a reconcile now.
+    fn observe(&mut self, object: K) -> Option<K> {
+        let key = object_key(&object);
+        if !has_instance(object.meta(), &self.instance) || !in_org_namespace(&object) {
+            // Out of scope (or it left the selector): drop all state.
+            self.reconciled.remove(&key);
+            self.retries.remove(&key);
+            return None;
+        }
+        let revision = revision_of(&object);
+        if self.reconciled.get(&key) == Some(&revision) {
+            return None;
+        }
+        if let Some(retry) = self.retries.get_mut(&key)
+            && revision_of(&retry.object) == revision
+        {
+            // Same generation already scheduled (e.g. our own status patch
+            // of a waiting object): keep the backoff, refresh the object.
+            retry.object = object;
+            return None;
+        }
+        self.retries.remove(&key);
+        Some(object)
     }
 
-    /// Records that `object`'s current generation was reconciled.
-    fn reconciled<K: Resource>(&mut self, object: &K) {
-        let meta = object.meta();
-        self.reconciled
-            .insert(object_key(object), (meta.uid.clone(), meta.generation));
+    /// Drops a deleted object.
+    fn delete(&mut self, object: &K) {
+        let key = object_key(object);
+        self.reconciled.remove(&key);
+        self.retries.remove(&key);
     }
 
-    /// Drops `object` after it was deleted or left the selector.
-    fn forget<K: Resource>(&mut self, object: &K) {
-        self.reconciled.remove(&object_key(object));
+    /// Records the result of reconciling `object`; `None` means it failed.
+    fn settle(&mut self, object: K, settled: Option<Settled>, now: Instant) {
+        let key = object_key(&object);
+        if settled == Some(Settled::Done) {
+            self.retries.remove(&key);
+            self.reconciled.insert(key, revision_of(&object));
+            return;
+        }
+        self.reconciled.remove(&key);
+        let attempt = self
+            .retries
+            .get(&key)
+            .filter(|retry| revision_of(&retry.object) == revision_of(&object))
+            .map_or(1, |retry| retry.attempt.saturating_add(1));
+        // A retry keeps the freshest object observed meanwhile.
+        let object = match self.retries.remove(&key) {
+            Some(retry) if revision_of(&retry.object) == revision_of(&object) => retry.object,
+            _ => object,
+        };
+        self.retries.insert(
+            key,
+            Retry {
+                object,
+                attempt,
+                due: now + retry_delay(attempt),
+            },
+        );
+    }
+
+    /// When the next retry is due, if any is scheduled.
+    fn next_due(&self) -> Option<Instant> {
+        self.retries.values().map(|retry| retry.due).min()
+    }
+
+    /// The objects whose retry is due at `now`. They stay scheduled until
+    /// [`Self::settle`] records the attempt's result.
+    fn take_due(&mut self, now: Instant) -> Vec<K> {
+        self.retries
+            .values_mut()
+            .filter(|retry| retry.due <= now)
+            .map(|retry| {
+                // Not due again before it is settled.
+                retry.due = now + RETRY_MAX;
+                retry.object.clone()
+            })
+            .collect()
     }
 }
 
-/// How long a failed reconcile waits before it is retried.
-const RETRY_INTERVAL: StdDuration = StdDuration::from_secs(30);
+/// Sleeps until `due`, or forever when nothing is scheduled.
+async fn sleep_until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Watches one kind of this install's CRs and reconciles each admitted event.
 ///
-/// Failed reconciles are retried every [`RETRY_INTERVAL`] until they pass or
-/// a newer event for the object replaces them; the generation gate would
-/// otherwise leave them unreconciled until the next spec change.
+/// Reconciles that fail or settle [`Settled::Waiting`] are retried with
+/// backoff (see [`WatchQueue`]); the generation gate would otherwise leave
+/// them unreconciled until the next spec change.
 async fn watch_kind<K>(
     client: kube::Client,
     store: Store,
@@ -981,24 +1125,20 @@ where
 {
     let api: Api<K> = Api::all(client.clone());
     let mut stream = Box::pin(watcher::watcher(api, watcher_config(&config.instance)?));
-    let mut gate = GenerationGate::new(&config.instance);
-    let mut failed: BTreeMap<ObjectKey, K> = BTreeMap::new();
-    let mut retry = tokio::time::interval(RETRY_INTERVAL);
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut queue = WatchQueue::new(&config.instance);
     loop {
-        let admitted = tokio::select! {
+        let next = queue.next_due();
+        let batch = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            _ = retry.tick() => std::mem::take(&mut failed).into_values().collect(),
+            () = sleep_until(next) => queue.take_due(Instant::now()),
             event = stream.next() => {
                 let Some(event) = event else { return Ok(()) };
                 match event {
                     Ok(Event::Apply(object) | Event::InitApply(object)) => {
-                        failed.remove(&object_key(&object));
-                        vec![object]
+                        queue.observe(object).into_iter().collect()
                     }
                     Ok(Event::Delete(object)) => {
-                        failed.remove(&object_key(&object));
-                        gate.forget(&object);
+                        queue.delete(&object);
                         Vec::new()
                     }
                     Ok(Event::Init | Event::InitDone) => Vec::new(),
@@ -1010,11 +1150,8 @@ where
                 }
             }
         };
-        for object in admitted {
-            if !gate.admit(&object) {
-                continue;
-            }
-            match on_apply(
+        for object in batch {
+            let settled = match on_apply(
                 store.share(),
                 client.clone(),
                 object.clone(),
@@ -1022,7 +1159,17 @@ where
             )
             .await
             {
-                Ok(()) => gate.reconciled(&object),
+                Ok(settled) => {
+                    if settled == Settled::Waiting {
+                        tracing::info!(
+                            kind = %K::kind(&()),
+                            namespace = object.namespace().unwrap_or_default(),
+                            name = %object.name_any(),
+                            "reconcile waits on a missing dependency; retrying"
+                        );
+                    }
+                    Some(settled)
+                }
                 Err(err) => {
                     tracing::warn!(
                         kind = %K::kind(&()),
@@ -1031,9 +1178,10 @@ where
                         error = %err,
                         "reconcile failed; retrying"
                     );
-                    failed.insert(object_key(&object), object);
+                    None
                 }
-            }
+            };
+            queue.settle(object, settled, Instant::now());
         }
     }
 }
@@ -1104,14 +1252,16 @@ pub async fn apply_project(
     Ok(())
 }
 
-/// Mirrors every version of a bundle, then recompiles this install's agents
-/// that pin it from their stored spec, patching an agent's status only when
-/// it changed.
+/// Mirrors every version of a bundle, then recompiles every live `Agent` of
+/// this install that pins it, patching an agent's status only when it
+/// changed.
 ///
-/// An agent whose live object is gone, carries another instance label, or is
-/// at a different generation than the stored row is skipped: the agent watch
-/// reconciles its current spec (which reads the bundle versions mirrored
-/// here), so a stale stored spec is never compiled over a newer one.
+/// Agents are read from the cluster, not the store, so an agent whose first
+/// reconcile ran before this bundle existed (and so may not be compiled or
+/// stored yet) still recompiles here. Each compiles from its live spec and
+/// generation; the store's generation guard keeps a concurrent reconcile of
+/// a newer generation from being reverted. A failing agent does not stop
+/// the others; the first error is returned so the bundle is retried.
 pub async fn apply_bundle(
     store: &Store,
     client: kube::Client,
@@ -1123,60 +1273,33 @@ pub async fn apply_bundle(
     let name = bundle.name_any();
     let mut tx = store.engine_tx().await?;
     mirror_versions(&mut tx, org.as_str(), &name, &bundle.spec).await?;
-    let agents = daimyo_store::agents::list(&mut tx, org.as_str()).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-    let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
     let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
-    for row in agents {
-        let spec: AgentSpec = match serde_json::from_value(row.spec) {
-            Ok(spec) => spec,
+    let agents = api
+        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
+        .await?;
+    let mut first_error = None;
+    for agent in agents
+        .into_iter()
+        .filter(|agent| pins_bundle(&agent.spec, &name))
+    {
+        match reconcile_live_agent(store, client.clone(), &agent, Some(&bundle.spec), config).await
+        {
+            Ok((outcome, patched)) => tracing::info!(
+                agent = %agent.name_any(),
+                ?outcome,
+                patched,
+                "recompiled after bundle change"
+            ),
             Err(err) => {
-                tracing::warn!(agent = %row.name, error = %err, "stored agent spec is unreadable");
-                continue;
+                tracing::warn!(agent = %agent.name_any(), error = %err, "recompile after bundle change failed");
+                first_error.get_or_insert(err);
             }
-        };
-        if spec
-            .config
-            .as_ref()
-            .is_none_or(|config_ref| config_ref.bundle != name)
-        {
-            continue;
         }
-        let Ok(agent_name) = AgentName::new(&row.name) else {
-            tracing::warn!(agent = %row.name, "stored agent name is invalid");
-            continue;
-        };
-        let Some(live) = api.get_opt(agent_name.as_str()).await? else {
-            continue;
-        };
-        if !has_instance(&live.metadata, &config.instance)
-            || live.metadata.generation.unwrap_or(1) != row.generation
-        {
-            continue;
-        }
-        let (outcome, conditions) = reconcile_agent(
-            store,
-            &schemas,
-            &org,
-            &agent_name,
-            row.generation,
-            &spec,
-            Some(&bundle.spec),
-            config,
-        )
-        .await?;
-        if outcome == ReconcileOutcome::Superseded {
-            continue;
-        }
-        let patched = patch_status(
-            &api,
-            agent_name.as_str(),
-            live.status.as_ref(),
-            status_from(&conditions),
-        )
-        .await?;
-        tracing::info!(agent = %agent_name, ?outcome, patched, "recompiled after bundle change");
+    }
+    if let Some(err) = first_error {
+        return Err(err);
     }
 
     let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
@@ -1190,13 +1313,39 @@ pub async fn apply_bundle(
     Ok(())
 }
 
+/// Whether `agent` pins a version of bundle `name`.
+fn pins_bundle(agent: &AgentSpec, name: &str) -> bool {
+    agent
+        .config
+        .as_ref()
+        .is_some_and(|config_ref| config_ref.bundle == name)
+}
+
 /// Reconciles one watched agent and writes its status conditions back.
+///
+/// Settles [`Settled::Waiting`] when the result names a missing dependency
+/// (see [`DEPENDENCY_REASONS`]), so the watch retries it until the bundle
+/// version, ConfigMap or harness image appears.
 pub async fn apply_agent(
     store: &Store,
     client: kube::Client,
     agent: &Agent,
     config: &ControllerConfig,
-) -> Result<(), ControllerError> {
+) -> Result<Settled, ControllerError> {
+    let (outcome, _patched) = reconcile_live_agent(store, client, agent, None, config).await?;
+    Ok(outcome)
+}
+
+/// Compiles `agent` at its live generation (with `bundle` when the caller
+/// has it) and patches its status over the live status if it changed.
+/// Returns how the reconcile settled and whether a patch was sent.
+async fn reconcile_live_agent(
+    store: &Store,
+    client: kube::Client,
+    agent: &Agent,
+    bundle: Option<&ConfigBundleSpec>,
+    config: &ControllerConfig,
+) -> Result<(Settled, bool), ControllerError> {
     let namespace = agent.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
     let name = agent.name_any();
@@ -1214,24 +1363,31 @@ pub async fn apply_agent(
         &agent_name,
         generation,
         &agent.spec,
-        None,
+        bundle,
         config,
     )
     .await?;
     if outcome == ReconcileOutcome::Superseded {
-        // Generations only grow per object, so a newer stored row means the
-        // Agent was deleted and recreated; the stored spec stays until the
-        // new object's generation catches up.
+        // Within one object generations only grow, so a newer stored row
+        // means either a concurrent reconcile of a newer generation (which
+        // owns the result) or a deleted and recreated Agent, whose stored
+        // spec stays until the new object's generation catches up.
         tracing::warn!(
             agent = %name,
             generation,
             "stored agent row has a newer generation than the Agent; not reconciled"
         );
-        return Ok(());
+        return Ok((Settled::Done, false));
     }
     let api: Api<Agent> = Api::namespaced(client, &namespace);
-    patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
-    Ok(())
+    let patched =
+        patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
+    let settled = if waits_on_dependency(&conditions) {
+        Settled::Waiting
+    } else {
+        Settled::Done
+    };
+    Ok((settled, patched))
 }
 
 /// Mirrors one sandbox class into the store (S1).
@@ -1286,11 +1442,14 @@ pub async fn apply_sandbox_class(
 /// mirrored — the engine refuses to start it — and the status carries
 /// `Ready=False` with reason `CelInvalid` (naming the expression path) or
 /// `WorkflowInvalid`.
+///
+/// A form whose ConfigMap is missing settles [`Settled::Waiting`], so the
+/// watch retries it until the ConfigMap appears.
 pub async fn apply_workflow(
     store: &Store,
     client: kube::Client,
     workflow: &Workflow,
-) -> Result<(), ControllerError> {
+) -> Result<Settled, ControllerError> {
     let namespace = workflow.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
     let name = workflow.name_any();
@@ -1312,6 +1471,11 @@ pub async fn apply_workflow(
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     failures.extend(crate::cel::validate_workflow(&workflow.spec));
+    let settled = if waits_on_dependency(&failures) {
+        Settled::Waiting
+    } else {
+        Settled::Done
+    };
     let status = if failures.is_empty() {
         ready_status("workflow mirrored")
     } else {
@@ -1319,7 +1483,7 @@ pub async fn apply_workflow(
     };
     let api: Api<Workflow> = Api::namespaced(client, &namespace);
     patch_status(&api, &name, workflow.status.as_ref(), status).await?;
-    Ok(())
+    Ok(settled)
 }
 
 /// Mirrors one policy's Cedar text for `AuthzSource` (§6.1).
@@ -1474,7 +1638,10 @@ mod tests {
     use daimyo_types::crd::{Agent, AgentSpec, Condition, Status};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    use super::{GenerationGate, INSTANCE_LABEL, instance_selector, status_update, watcher_config};
+    use super::{
+        INSTANCE_LABEL, Instant, RETRY_INITIAL, RETRY_MAX, Settled, WatchQueue, compile,
+        instance_selector, retry_delay, status_update, waits_on_dependency, watcher_config,
+    };
 
     fn agent(instance: Option<&str>, uid: &str, generation: i64) -> Agent {
         let spec: AgentSpec =
@@ -1520,42 +1687,164 @@ mod tests {
 
     #[test]
     fn status_only_update_is_not_reconciled_again() {
-        let mut gate = GenerationGate::new("daimyo");
+        let now = Instant::now();
+        let mut queue = WatchQueue::new("daimyo");
         let first = agent(Some("daimyo"), "uid-1", 1);
-        assert!(gate.admit(&first));
-        gate.reconciled(&first);
+        let run = queue
+            .observe(first.clone())
+            .expect("first event reconciles");
+        queue.settle(run, Some(Settled::Done), now);
 
         // Our own status patch: new resourceVersion and status, same generation.
         let mut patched = first.clone();
         patched.metadata.resource_version = Some("2".to_owned());
         patched.status = Some(ready("agent reconciled"));
         assert!(
-            !gate.admit(&patched),
+            queue.observe(patched).is_none(),
             "a status-only update must not reconcile"
         );
+        assert_eq!(queue.next_due(), None, "nothing is scheduled");
 
         // A spec change bumps the generation.
         let changed = agent(Some("daimyo"), "uid-1", 2);
-        assert!(gate.admit(&changed));
-        gate.reconciled(&changed);
-        assert!(!gate.admit(&changed));
+        let run = queue.observe(changed.clone()).expect("new generation");
+        queue.settle(run, Some(Settled::Done), now);
+        assert!(queue.observe(changed.clone()).is_none());
 
         // A recreated object is new even at a generation seen before.
-        assert!(gate.admit(&agent(Some("daimyo"), "uid-2", 2)));
+        assert!(queue.observe(agent(Some("daimyo"), "uid-2", 2)).is_some());
 
         // A deleted object is forgotten.
-        gate.forget(&changed);
-        assert!(gate.admit(&changed));
+        queue.delete(&changed);
+        assert!(queue.observe(changed).is_some());
     }
 
     #[test]
     fn other_instances_and_unlabelled_objects_are_ignored() {
-        let gate = GenerationGate::new("daimyo");
-        assert!(!gate.admit(&agent(None, "uid-1", 1)));
-        assert!(!gate.admit(&agent(Some("daimyo-e2e-abc"), "uid-1", 1)));
+        let mut queue = WatchQueue::new("daimyo");
+        assert!(queue.observe(agent(None, "uid-1", 1)).is_none());
+        assert!(
+            queue
+                .observe(agent(Some("daimyo-e2e-abc"), "uid-1", 1))
+                .is_none()
+        );
         let mut elsewhere = agent(Some("daimyo"), "uid-1", 1);
         elsewhere.metadata.namespace = Some("default".to_owned());
-        assert!(!gate.admit(&elsewhere));
+        assert!(queue.observe(elsewhere).is_none());
+    }
+
+    /// The aether regression: an Agent compiled before its ConfigBundle was
+    /// mirrored settled `BundleVersionMissing` and was never revisited.
+    #[test]
+    fn waiting_on_a_dependency_is_retried_with_backoff_until_done() {
+        let t0 = Instant::now();
+        let mut queue = WatchQueue::new("daimyo");
+        let first = agent(Some("daimyo"), "uid-1", 1);
+        let run = queue.observe(first.clone()).expect("first event");
+        queue.settle(run, Some(Settled::Waiting), t0);
+        assert_eq!(queue.next_due(), Some(t0 + RETRY_INITIAL));
+
+        // Our own BundleVersionMissing status patch neither reconciles at
+        // once nor resets the backoff; the retry sees the fresh status.
+        let mut patched = first.clone();
+        patched.metadata.resource_version = Some("2".to_owned());
+        patched.status = Some(Status {
+            conditions: vec![Condition::new(
+                "Ready",
+                "False",
+                compile::reason::BUNDLE_VERSION_MISSING,
+                "bundle echo has no version 1",
+            )],
+        });
+        assert!(queue.observe(patched.clone()).is_none());
+        assert_eq!(queue.next_due(), Some(t0 + RETRY_INITIAL));
+
+        assert!(queue.take_due(t0).is_empty(), "not due yet");
+        let due = queue.take_due(t0 + RETRY_INITIAL);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].status, patched.status);
+
+        // Still waiting: the delay doubles.
+        let t1 = t0 + RETRY_INITIAL;
+        queue.settle(due[0].clone(), Some(Settled::Waiting), t1);
+        assert_eq!(queue.next_due(), Some(t1 + RETRY_INITIAL * 2));
+
+        // The bundle landed: the retry settles Done and the generation is
+        // now reconciled, so the next status-only event is skipped.
+        let t2 = t1 + RETRY_INITIAL * 2;
+        let due = queue.take_due(t2);
+        assert_eq!(due.len(), 1);
+        queue.settle(due[0].clone(), Some(Settled::Done), t2);
+        assert_eq!(queue.next_due(), None);
+        assert!(queue.observe(patched).is_none());
+    }
+
+    #[test]
+    fn a_failed_or_waiting_object_is_replaced_by_its_next_generation() {
+        let t0 = Instant::now();
+        let mut queue = WatchQueue::new("daimyo");
+        let run = queue
+            .observe(agent(Some("daimyo"), "uid-1", 1))
+            .expect("first");
+        queue.settle(run, None, t0);
+        assert!(queue.next_due().is_some());
+        let run = queue
+            .observe(agent(Some("daimyo"), "uid-1", 2))
+            .expect("a new generation reconciles at once");
+        assert_eq!(queue.next_due(), None, "the stale retry is dropped");
+        queue.settle(run, Some(Settled::Done), t0);
+        assert_eq!(queue.next_due(), None);
+    }
+
+    #[test]
+    fn retry_delay_doubles_up_to_the_cap() {
+        assert_eq!(retry_delay(1), RETRY_INITIAL);
+        assert_eq!(retry_delay(2), RETRY_INITIAL * 2);
+        assert_eq!(retry_delay(3), RETRY_INITIAL * 4);
+        assert_eq!(retry_delay(40), RETRY_MAX);
+    }
+
+    #[test]
+    fn missing_dependencies_wait_and_spec_errors_do_not() {
+        let missing = [
+            Condition::new(
+                "Compiled",
+                "False",
+                compile::reason::BUNDLE_VERSION_MISSING,
+                "revision failed validation",
+            ),
+            Condition::new(
+                "Ready",
+                "False",
+                compile::reason::BUNDLE_VERSION_MISSING,
+                "no version",
+            ),
+        ];
+        assert!(waits_on_dependency(&missing));
+        for reason in [
+            compile::reason::SCHEMA_REF_MISSING,
+            compile::reason::PROMPT_REF_MISSING,
+            compile::reason::HARNESS_IMAGE_MISSING,
+        ] {
+            assert!(waits_on_dependency(&[Condition::new(
+                "Ready", "False", reason, "missing"
+            )]));
+        }
+        assert!(!waits_on_dependency(&[Condition::new(
+            "Ready",
+            "False",
+            compile::reason::IMAGE_NOT_DIGEST,
+            "tag"
+        )]));
+        assert!(!waits_on_dependency(&[Condition::new(
+            "Ready",
+            "False",
+            compile::reason::ATTESTATION_MISSING,
+            "the attestation recheck handles this"
+        )]));
+        assert!(!waits_on_dependency(&[Condition::new(
+            "Ready", "True", "Valid", "ready"
+        )]));
     }
 
     #[test]

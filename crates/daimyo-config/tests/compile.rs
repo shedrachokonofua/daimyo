@@ -20,7 +20,7 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, Revision
 use daimyo_config::reason;
 use daimyo_config::{
     ControllerConfig, HarnessImages, InMemorySchemas, ReconcileOutcome, compile_revision,
-    reconcile_agent, resolve_endpoint,
+    reconcile_agent, resolve_endpoint, waits_on_dependency,
 };
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -198,6 +198,98 @@ async fn same_inputs_keep_the_revision() {
             && condition.status == "True"
             && condition.reason == reason::VALID
     }));
+}
+
+/// The aether regression: an Agent reconciled before its ConfigBundle is
+/// mirrored waits on the bundle, and the retry at the same generation (the
+/// agent watch, which reads the store) or the bundle's recompile (which
+/// passes the bundle) makes it Ready once the bundle lands.
+#[tokio::test]
+async fn agent_before_bundle_becomes_ready_once_the_bundle_lands() {
+    let store = fresh_store().await;
+    let spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        None,
+        &open_config(),
+    )
+    .await
+    .expect("agent before bundle");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Compiled { ready: false, .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        conditions
+            .iter()
+            .any(|condition| condition.reason == reason::BUNDLE_VERSION_MISSING),
+        "{conditions:?}"
+    );
+    assert!(
+        waits_on_dependency(&conditions),
+        "a missing bundle version must be retried, not settled"
+    );
+
+    // The bundle watch mirrors the version; the agent's retry (no bundle
+    // passed, as the agent watch does) compiles at the same generation.
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::config_bundles::upsert_version(
+        &mut tx,
+        "seven30",
+        "marrow",
+        1,
+        &json!({"prompt": "hi"}),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        None,
+        &open_config(),
+    )
+    .await
+    .expect("retry after the bundle landed");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+        "{outcome:?}"
+    );
+    assert!(!waits_on_dependency(&conditions), "{conditions:?}");
+    assert!(
+        conditions
+            .iter()
+            .any(|condition| { condition.r#type == "Ready" && condition.status == "True" })
+    );
+
+    // The bundle's own recompile of the live agent agrees.
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        Some(&bundle(&[(1, json!({"prompt": "hi"}))])),
+        &open_config(),
+    )
+    .await
+    .expect("bundle recompile");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Unchanged { .. }),
+        "{outcome:?}"
+    );
+    assert!(!waits_on_dependency(&conditions));
 }
 
 /// The stale-spec race: a bundle reconcile that read generation 1 must not
