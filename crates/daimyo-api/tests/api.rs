@@ -1779,7 +1779,11 @@ async fn sandbox_get_and_delete_round_trip() {
     // back as such but is not usable, so the delete reports the conflict.
     assert_eq!(get.status(), StatusCode::OK);
     let body = json_body(get).await;
-    assert_eq!(body.get("state").and_then(Value::as_str), Some("failed"), "{body}");
+    assert_eq!(
+        body.get("state").and_then(Value::as_str),
+        Some("failed"),
+        "{body}"
+    );
 
     let delete = fixture
         .call(request(
