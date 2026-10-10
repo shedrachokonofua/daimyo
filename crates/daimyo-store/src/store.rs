@@ -13,6 +13,9 @@ use daimyo_types::ids::{IdError, OrgName};
 use crate::error::{Result, StoreError};
 use crate::lock::{AdvisoryLockGuard, LockKey};
 
+/// The migrations in `./migrations`, embedded at build time.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 /// Daimyo's database access: one RLS-enforced pool for request handlers and one
 /// `BYPASSRLS` pool for the cross-org loops (P6).
 pub struct Store {
@@ -46,7 +49,7 @@ impl Store {
             .max_connections(1)
             .connect(owner_url)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
         pool.close().await;
         Ok(())
     }
@@ -147,16 +150,17 @@ where
 /// ULID timestamp is older than [`TEST_DATABASE_MAX_AGE`], so a long-lived dev
 /// server does not accumulate them.
 pub async fn create_test_database(admin_url: &str) -> Result<String> {
-    // The migration fingerprint: the ordered file names the binary was built
-    // with. Rebuilding on drift keeps a stale template from ever serving a
-    // test whose code expects a newer schema.
-    const MIGRATION_VERSIONS: &str = concat!(
-        "0001_init.sql\n",
-        "0002_engine_columns.sql\n",
-        "0003_audit_ledger.sql\n",
-        "0004_sandboxes.sql\n",
-        "0005_workflows.sql\n",
-    );
+    // The migration fingerprint: the version and checksum of every migration
+    // the binary embeds. Rebuilding on drift (a new, renumbered or edited
+    // migration) keeps a stale template from ever serving a test whose code
+    // expects another schema.
+    let migration_versions: String = MIGRATOR
+        .iter()
+        .map(|m| {
+            let checksum: String = m.checksum.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{:04} {checksum}\n", m.version)
+        })
+        .collect();
     const TEMPLATE: &str = "daimyo_test_template";
     let name = format!(
         "daimyo_test_{}",
@@ -183,7 +187,7 @@ pub async fn create_test_database(admin_url: &str) -> Result<String> {
         .fetch_optional(&mut conn)
         .await
         .unwrap_or(None);
-        if current.as_deref() != Some(MIGRATION_VERSIONS) {
+        if current.as_deref() != Some(migration_versions.as_str()) {
             // No other backend may be connected to a database that is dropped
             // or used as a template source, so evict everyone first. The
             // template is only ever touched here, under this lock, so the only
@@ -218,7 +222,7 @@ pub async fn create_test_database(admin_url: &str) -> Result<String> {
                 "INSERT INTO daimyo_test_template_meta (id, versions) VALUES (1, $1) \
                  ON CONFLICT (id) DO UPDATE SET versions = EXCLUDED.versions",
             )
-            .bind(MIGRATION_VERSIONS)
+            .bind(&migration_versions)
             .execute(&mut template)
             .await?;
             template.close().await?;
