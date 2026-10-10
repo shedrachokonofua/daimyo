@@ -6,7 +6,7 @@
 //! and the row. Every mutation appends an audit row.
 
 use base64::Engine as _;
-use base64::engine::general_purpose::BASE64_STANDARD;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Duration, Utc};
 use daimyo_authz::{Action, AuthzRequest, Resource};
 use daimyo_types::files::{self, ObjectKey};
@@ -771,7 +771,7 @@ pub async fn upload_inline(
     body: &str,
     request_id: Option<&str>,
 ) -> Result<String, Problem> {
-    let body = BASE64_STANDARD
+    let body = STANDARD
         .decode(body)
         .map_err(|_| invalid("the inline body is not valid base64".to_owned()))?;
     if body.len() > MAX_INLINE_BYTES {
@@ -847,11 +847,12 @@ pub async fn upload_inline(
         .stores()
         .for_bucket(&bucket)
         .map_err(|err| *unavailable(err))?;
+    let size = body.len() as i64;
     use object_store::ObjectStoreExt;
     store
         .put(
             &object_store::path::Path::from(key.as_str()),
-            bytes::Bytes::from(body),
+            bytes::Bytes::from(body).into(),
         )
         .await
         .map_err(|err| *unavailable(err))?;
@@ -861,7 +862,7 @@ pub async fn upload_inline(
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), body.len() as i64)
+    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), size)
         .await
         .map_err(|err| *unavailable(err))?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
