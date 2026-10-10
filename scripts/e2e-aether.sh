@@ -16,8 +16,8 @@
 #   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
 #
 # Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
-# python3 (+PyYAML for ConfigMap mirroring), and `glab` authenticated to
-# `gitlab.home.shdr.ch` (for digests + the disposable deploy token).
+# python3 (+PyYAML for ConfigMap mirroring), openssl (the signer key), and
+# `glab` authenticated to `gitlab.home.shdr.ch` (digests + deploy token).
 # Images are never built here: they come from CI (`main` or the given tag).
 #
 # What it verifies (spec §21 M1 row + §22):
@@ -291,6 +291,16 @@ log "creating litellm + postgres + s3 secrets"
   --from-literal=AWS_ACCESS_KEY_ID=minioadmin \
   --from-literal=AWS_SECRET_ACCESS_KEY=minioadmin >/dev/null
 
+# One ES256 signing key per install, shared by every server replica and
+# restart (values-e2e.yaml mounts it as `config.signer.pemDir`): in-memory
+# keys differ per process, so tokens one process signs would 401 on another.
+# The file stem is the org name and the `kid`.
+log "creating signer key secret (org $ORG)"
+openssl ecparam -name prime256v1 -genkey -noout \
+  | openssl pkcs8 -topk8 -nocrypt -out "$WORK/signer.pem"
+"${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-signer \
+  --from-file="${ORG}.pem=$WORK/signer.pem" >/dev/null
+
 # --- 5. chart ----------------------------------------------------------------
 # `daimyo.fullname` is the release itself when it contains "daimyo" (ours
 # does: `daimyo-e2e-<id>`), else `<release>-daimyo`. Derive it the same way
@@ -304,7 +314,6 @@ log "rendering chart (release $RELEASE, fullname $FULLNAME)"
   -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
   --namespace "$SYS_NS" \
   --set "orgs[0].name=${ORG}" \
-  --set "config.signer.orgs[0]=${ORG}" \
   --set image.repository="${REGISTRY}/daimyo-server" \
   --set "image.tag=${SERVER_DIGEST}" \
   --set image.pullPolicy=IfNotPresent \

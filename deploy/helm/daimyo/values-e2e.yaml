@@ -11,8 +11,10 @@
 #
 # One replica, the in-chart PostgreSQL StatefulSet (CNPG's generated passwords
 # need Secrets the e2e script would have to pre-create), single-replica NATS
-# without persistence, the `local` signer and `static` secrets, the `kata`
-# launcher, and exactly one org.
+# without persistence, the `local` signer with one per-install key from the
+# `daimyo-e2e-signer` Secret (shared by every replica and restart, so task
+# tokens stay verifiable), `static` secrets, the `kata` launcher, and exactly
+# one org.
 
 replicaCount: 1
 
@@ -82,10 +84,11 @@ config:
     kind: local
     address: null
     tokenFile: null
-    # The e2e org is created after boot, so it is never in the store's org
-    # list when the signer generates keys: pin it here (overridden per run
-    # with --set config.signer.orgs[0]).
-    orgs: [e2e0]
+    # `<org>.pem` (PKCS#8 P-256) per org, mounted from the `daimyo-e2e-signer`
+    # Secret the e2e script generates once per install. In-memory keys differ
+    # per process: a second replica or a restart would then sign task tokens
+    # the other process rejects (401).
+    pemDir: /etc/daimyo/signer
   litellm:
     # Overridden per run: the fake LiteLLM Service in the system namespace.
     upstream: http://daimyo-e2e-fake-litellm:4000
@@ -133,6 +136,16 @@ nats:
           enabled: false
   natsBox:
     enabled: false
+
+# The signer keys (`config.signer.pemDir`): one Secret, one `<org>.pem` key.
+extraVolumes:
+  - name: signer-keys
+    secret:
+      secretName: daimyo-e2e-signer
+extraVolumeMounts:
+  - name: signer-keys
+    mountPath: /etc/daimyo/signer
+    readOnly: true
 
 resources:
   requests:
