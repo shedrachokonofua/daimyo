@@ -1,8 +1,39 @@
 //! PostgreSQL advisory locks gating the singleton loops (D17).
+//!
+//! A session-level lock lives exactly as long as the session holding it. When
+//! that session dies (a Postgres restart or failover, `pg_terminate_backend`,
+//! a network blip) the server releases the lock and another replica takes
+//! it, while the process that held it has not noticed. Each
+//! [`AdvisoryLockGuard`] therefore watches its dedicated connection: every
+//! [`LOCK_CHECK_EVERY`] it asks the server whether this session still holds the
+//! key, and when the check fails, times out or answers no, the guard reports
+//! the lock lost through [`AdvisoryLockGuard::lost`]. Every singleton loop
+//! races its work against `lost()` and goes back to acquiring when it fires,
+//! so two replicas never run one loop for longer than one check.
+use std::time::Duration;
 
 use sqlx::postgres::PgConnection;
+use tokio::task::JoinHandle;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
 use crate::error::Result;
+
+/// How often a guard checks that its session still holds the lock.
+///
+/// Bounds how long a replica keeps running a singleton loop after its session
+/// died and another replica could take the lock.
+pub const LOCK_CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// How long one check may take before the lock counts as lost: a session
+/// behind a dead network path never answers.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Whether this session holds the bigint advisory lock `$1`: `pg_locks`
+/// splits a bigint key into `classid` (high 32 bits) and `objid` (low 32
+/// bits), with `objsubid = 1`.
+const STILL_HELD: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+     WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted \
+     AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1)";
 
 /// The singleton loops that may only run on one replica at a time (D17).
 ///
@@ -38,20 +69,34 @@ impl LockKey {
     }
 }
 
-/// A held session-level advisory lock; the lock is released when the guard is
-/// dropped (explicitly with [`AdvisoryLockGuard::release`], otherwise by the
-/// connection closing).
+/// A held session-level advisory lock.
+///
+/// The lock is released by [`AdvisoryLockGuard::release`], or by the
+/// connection closing when the guard is dropped. A background task owns the
+/// connection and checks the lock every [`LOCK_CHECK_EVERY`]; once the session is
+/// gone, [`AdvisoryLockGuard::lost`] resolves and the holder must stop the
+/// work the lock gates.
 pub struct AdvisoryLockGuard {
-    conn: Option<PgConnection>,
     key: LockKey,
+    /// Cancelled by the watcher once the lock is no longer held.
+    lost: CancellationToken,
+    /// Asks the watcher to hand the connection back for the unlock.
+    stop: CancellationToken,
+    /// The watcher; yields the connection back, or `None` when the lock was lost.
+    watch: Option<JoinHandle<Option<PgConnection>>>,
 }
 
 impl AdvisoryLockGuard {
-    /// Wraps a connection that already holds `key`.
+    /// Wraps a connection that already holds `key` and starts watching it.
     pub(crate) fn new(conn: PgConnection, key: LockKey) -> Self {
+        let lost = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let watch = tokio::spawn(watch(conn, key, stop.clone(), lost.clone()));
         Self {
-            conn: Some(conn),
             key,
+            lost,
+            stop,
+            watch: Some(watch),
         }
     }
 
@@ -60,21 +105,80 @@ impl AdvisoryLockGuard {
         self.key
     }
 
+    /// Resolves once the lock is lost: the session holding it died, or no
+    /// longer holds it. Never resolves while the lock is held.
+    pub fn lost(&self) -> WaitForCancellationFuture<'_> {
+        self.lost.cancelled()
+    }
+
+    /// Whether the lock has been lost (see [`AdvisoryLockGuard::lost`]).
+    pub fn is_lost(&self) -> bool {
+        self.lost.is_cancelled()
+    }
+
     /// Releases the lock now instead of waiting for the connection to close.
+    ///
+    /// A lost lock has nothing left to release and returns `Ok`.
     pub async fn release(mut self) -> Result<()> {
-        if let Some(mut conn) = self.conn.take() {
-            let _: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
-                .bind(self.key.as_i64())
-                .fetch_one(&mut conn)
-                .await?;
-        }
+        let Some(watch) = self.watch.take() else {
+            return Ok(());
+        };
+        self.stop.cancel();
+        // The watcher hands the connection back between checks.
+        let Ok(Some(mut conn)) = watch.await else {
+            return Ok(());
+        };
+        let _: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.key.as_i64())
+            .fetch_one(&mut conn)
+            .await?;
         Ok(())
     }
 }
 
 impl Drop for AdvisoryLockGuard {
     fn drop(&mut self) {
-        // Closing the connection releases every session-level lock it holds.
-        drop(self.conn.take());
+        // Aborting the watcher drops its connection, and closing the
+        // connection releases every session-level lock it holds.
+        if let Some(watch) = self.watch.take() {
+            watch.abort();
+        }
+    }
+}
+
+/// Checks every [`LOCK_CHECK_EVERY`] that `conn` still holds `key`.
+///
+/// Returns the connection when `stop` is cancelled. When a check fails,
+/// times out or finds the lock gone, cancels `lost`, drops the connection
+/// (closing the session, so a lock the server still credits it with goes
+/// too) and returns `None`.
+async fn watch(
+    mut conn: PgConnection,
+    key: LockKey,
+    stop: CancellationToken,
+    lost: CancellationToken,
+) -> Option<PgConnection> {
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return Some(conn),
+            () = tokio::time::sleep(LOCK_CHECK_EVERY) => {}
+        }
+        let held = tokio::time::timeout(
+            CHECK_TIMEOUT,
+            sqlx::query_scalar::<_, bool>(STILL_HELD)
+                .bind(key.as_i64())
+                .fetch_one(&mut conn),
+        )
+        .await;
+        let cause = match held {
+            Ok(Ok(true)) => continue,
+            Ok(Ok(false)) => "the session no longer holds the lock".to_owned(),
+            Ok(Err(err)) => format!("the lock connection failed: {err}"),
+            Err(_) => format!("the lock check took longer than {CHECK_TIMEOUT:?}"),
+        };
+        tracing::warn!(lock = ?key, %cause, "advisory lock lost");
+        lost.cancel();
+        return None;
     }
 }

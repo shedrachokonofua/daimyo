@@ -973,6 +973,8 @@ The chart selects the mode with `openbao.auth` (`kubernetes` by default once `op
 ### 18.4 High availability and upgrades
 
 - Two `daimyo-server` replicas; API traffic on both; singleton loops gated by PostgreSQL advisory locks (D17); tasks survive replica loss via leases (§8.5).
+- A lock holder checks every second that its session still holds the lock; when the session dies (a PostgreSQL restart or failover), the loop stops and competes for the lock again, so two replicas never run one singleton loop side by side.
+- `/readyz` depends only on PostgreSQL, checked within 500 ms (readiness probe timeout 2 s). NATS state comes from a background probe every 5 s and is reported in the body and as `daimyo_nats_up`; a NATS outage never makes a replica NotReady.
 - PostgreSQL via CNPG with continuous backup to S3; NATS JetStream with 3 replicas per stream.
 - Rolling upgrades: migrations run before the new version serves; the previous version must tolerate the new schema (expand-then-contract migrations).
 - CRD API `v1alpha1` in v1; conversion webhooks are introduced only when `v1beta1` exists.

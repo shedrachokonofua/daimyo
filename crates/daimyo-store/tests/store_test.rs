@@ -16,7 +16,7 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, Revision
 use daimyo_types::task::{FailureReason, TaskState};
 
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
-use daimyo_store::{LockKey, Store};
+use daimyo_store::{LOCK_CHECK_EVERY, LockKey, Store};
 
 /// The maintenance database URL; tests create their own database inside it.
 fn base_url() -> String {
@@ -341,6 +341,62 @@ async fn advisory_lock_is_exclusive_across_pools() {
             .is_some(),
         "the lock is free again after release"
     );
+}
+
+/// The E2E K-D12 regression: when the session holding an advisory lock dies
+/// (a Postgres blip; here `pg_terminate_backend`), the server frees the lock
+/// for another replica and the guard reports it lost, so the loop it gates
+/// stops instead of running beside the new holder.
+#[tokio::test]
+async fn a_guard_whose_session_dies_reports_the_lock_lost() {
+    let owner_url = fresh_database().await;
+    Store::migrate(&owner_url).await.expect("migrate");
+    let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
+    let holder = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let other = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let guard = holder
+        .try_advisory_lock(LockKey::Timers)
+        .await
+        .expect("lock")
+        .expect("the holder takes the lock");
+    assert!(
+        tokio::time::timeout(LOCK_CHECK_EVERY * 2, guard.lost())
+            .await
+            .is_err(),
+        "a held lock is not reported lost"
+    );
+    assert!(!guard.is_lost());
+
+    let mut admin = PgConnection::connect(&owner_url).await.expect("connect");
+    // The timeout makes `pg_terminate_backend` wait until the session is gone.
+    let terminated: i64 = sqlx::query_scalar(
+        "SELECT count(pg_terminate_backend(pid, 5000)) FROM pg_locks \
+         WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND ((classid::bigint << 32) | objid::bigint) = $1 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .bind(LockKey::Timers.as_i64())
+    .fetch_one(&mut admin)
+    .await
+    .expect("terminate the holder's session");
+    assert_eq!(terminated, 1, "one session held the lock");
+    assert!(
+        other
+            .try_advisory_lock(LockKey::Timers)
+            .await
+            .expect("lock")
+            .is_some(),
+        "the server freed the lock for another replica"
+    );
+
+    tokio::time::timeout(LOCK_CHECK_EVERY * 5, guard.lost())
+        .await
+        .expect("the guard reports its terminated session as lost");
+    assert!(guard.is_lost());
+    guard
+        .release()
+        .await
+        .expect("releasing a lost lock is a no-op");
 }
 
 /// The database name at the end of a URL.

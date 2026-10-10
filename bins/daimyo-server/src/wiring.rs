@@ -123,6 +123,22 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     let mut tasks = tokio::task::JoinSet::new();
 
     if roles.api {
+        // `/readyz` reports the NATS status this checker keeps and never
+        // waits on NATS itself (§18): a NATS outage must not make pods NotReady.
+        let nats_health = Arc::new(daimyo_api::NatsHealth::new());
+        let (checker_health, checker_nats, checker_metrics) =
+            (nats_health.clone(), nats.clone(), deps.metrics.clone());
+        spawn_supervised(&mut tasks, "nats health", &shutdown, move |shutdown| {
+            let (health, nats, metrics) = (
+                checker_health.clone(),
+                checker_nats.clone(),
+                checker_metrics.clone(),
+            );
+            async move {
+                health.run(nats, metrics, shutdown).await;
+                Ok(())
+            }
+        });
         let api_state = ApiState::new(
             deps.clone(),
             signer.clone(),
@@ -138,7 +154,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         .await
         .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?
         .with_attestation_gating(config.require_attestations)
-        .with_mcp_allowed_hosts(config.mcp_hosts());
+        .with_mcp_allowed_hosts(config.mcp_hosts())
+        .with_nats_health(nats_health);
         let router = daimyo_api::router_with_logging(api_state);
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await

@@ -65,7 +65,9 @@ impl OutboxPublisher {
     /// Holds [`LockKey::Outbox`] and publishes until `shutdown` is cancelled.
     ///
     /// A replica that does not win the lock waits and retries, so it takes
-    /// over when the holder stops. Each pass publishes up to 100 due rows with
+    /// over when the holder stops. A holder whose lock is lost (its session
+    /// died, D17) stops publishing and goes back to acquiring, so two
+    /// replicas never publish side by side. Each pass publishes up to 100 due rows with
     /// `Nats-Msg-Id` set to the CloudEvent id and marks them published only
     /// after JetStream acks; a crash in between is deduplicated by the stream
     /// window (§12.2). A row that fails to publish is retried with backoff
@@ -93,21 +95,34 @@ impl OutboxPublisher {
             };
             info!("outbox publisher holds the lock");
             backoff = IDLE;
-            while !shutdown.is_cancelled() {
-                match publish_batch(&self.store, &self.nats, self.observer.as_deref()).await {
-                    Ok(0) => sleep_or_shutdown(&shutdown, IDLE).await,
-                    Ok(_) => backoff = IDLE,
-                    Err(err) => {
-                        warn!(error = %err, "outbox batch failed; backing off");
-                        sleep_or_shutdown(&shutdown, backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                    }
-                }
+            let lost = tokio::select! {
+                () = guard.lost() => true,
+                () = self.publish_until(&shutdown) => false,
+            };
+            if lost {
+                warn!("outbox publisher lost its lock; stopping and re-acquiring");
+                continue;
             }
             if let Err(err) = guard.release().await {
                 warn!(error = %err, "releasing the outbox lock failed");
             }
             return;
+        }
+    }
+
+    /// Publishes batches until `shutdown` is cancelled; the caller holds the lock.
+    async fn publish_until(&self, shutdown: &CancellationToken) {
+        let mut backoff = IDLE;
+        while !shutdown.is_cancelled() {
+            match publish_batch(&self.store, &self.nats, self.observer.as_deref()).await {
+                Ok(0) => sleep_or_shutdown(shutdown, IDLE).await,
+                Ok(_) => backoff = IDLE,
+                Err(err) => {
+                    warn!(error = %err, "outbox batch failed; backing off");
+                    sleep_or_shutdown(shutdown, backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
         }
     }
 }

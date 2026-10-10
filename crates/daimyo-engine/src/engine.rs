@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use daimyo_store::LockKey;
+use daimyo_store::{AdvisoryLockGuard, LockKey};
 use daimyo_types::ids::TaskId;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -108,28 +108,48 @@ impl Engine {
 ///
 /// The lock is taken once and held for the life of the loop, so a second
 /// replica neither scans nor opens a lock connection per round. If another
-/// replica holds it, this one waits and retries.
+/// replica holds it, this one waits and retries. If the lock is lost (its
+/// session died), adoption stops and this replica competes for it again.
 async fn adoption_loop(
     deps: Arc<EngineDeps>,
     shutdown: CancellationToken,
     adopted: mpsc::Sender<TaskId>,
 ) {
-    let guard = loop {
-        if shutdown.is_cancelled() {
+    loop {
+        let guard = loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            match deps.store.try_advisory_lock(LockKey::Adoption).await {
+                Ok(Some(guard)) => break guard,
+                Ok(None) => {}
+                Err(err) => warn!(error = %err, "adoption lock failed"),
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
+            }
+        };
+        info!(replica = %deps.cfg.replica_id, "holding the adoption lock");
+        if !adopt_while_held(&deps, &shutdown, &adopted, &guard).await {
+            let _ = guard.release().await;
             return;
         }
-        match deps.store.try_advisory_lock(LockKey::Adoption).await {
-            Ok(Some(guard)) => break guard,
-            Ok(None) => {}
-            Err(err) => warn!(error = %err, "adoption lock failed"),
-        }
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
-        }
-    };
-    info!(replica = %deps.cfg.replica_id, "holding the adoption lock");
+        warn!(replica = %deps.cfg.replica_id, "lost the adoption lock; stopping adoption and re-acquiring");
+    }
+}
 
+/// Scans and adopts every adoption interval while `guard` holds the lock.
+///
+/// Returns `true` once the lock is lost and `false` on shutdown. Loss is
+/// checked between scans, never inside one: a scan whose claims committed
+/// always hands its tasks to a supervisor.
+async fn adopt_while_held(
+    deps: &EngineDeps,
+    shutdown: &CancellationToken,
+    adopted: &mpsc::Sender<TaskId>,
+    guard: &AdvisoryLockGuard,
+) -> bool {
     // The first scan runs immediately: a task whose lease already expired
     // must not wait out a full interval before it is adopted.
     let mut first = true;
@@ -139,8 +159,12 @@ async fn adoption_loop(
         } else {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                () = guard.lost() => return true,
                 _ = tokio::time::sleep(deps.cfg.adoption_interval) => {}
             }
+        }
+        if guard.is_lost() {
+            return true;
         }
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
@@ -199,7 +223,7 @@ async fn adoption_loop(
             Err(err) => warn!(error = %err, "adoption scan failed"),
         };
     }
-    let _ = guard.release().await;
+    false
 }
 
 /// Spawns a supervisor per claimed task.

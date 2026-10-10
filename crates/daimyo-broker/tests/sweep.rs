@@ -280,12 +280,12 @@ async fn harness() -> Harness {
 
 /// Mints the model grant directly, bypassing LiteLLM, so the test controls the key id.
 async fn mint_model(
-    harness: &Harness,
+    store: &Store,
     task: &TaskContext,
     key_id: &str,
     expires_at: chrono::DateTime<Utc>,
 ) {
-    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let mut tx = store.engine_tx().await.expect("tx");
     daimyo_store::grants::insert(
         &mut tx,
         task.org.as_str(),
@@ -322,7 +322,7 @@ async fn sweep_revokes_expired_and_terminal_task_grants_exactly_once() {
     insert_task(&mut tx, &expired, TaskState::Running, None).await;
     tx.commit().await.unwrap();
     mint_model(
-        &harness,
+        &harness.store,
         &expired,
         "key-expired",
         Utc::now() - chrono::Duration::minutes(1),
@@ -341,7 +341,7 @@ async fn sweep_revokes_expired_and_terminal_task_grants_exactly_once() {
     .await;
     tx.commit().await.unwrap();
     mint_model(
-        &harness,
+        &harness.store,
         &terminal,
         "key-terminal",
         Utc::now() + chrono::Duration::hours(1),
@@ -354,7 +354,7 @@ async fn sweep_revokes_expired_and_terminal_task_grants_exactly_once() {
     insert_task(&mut tx, &live, TaskState::Running, None).await;
     tx.commit().await.unwrap();
     mint_model(
-        &harness,
+        &harness.store,
         &live,
         "key-live",
         Utc::now() + chrono::Duration::hours(1),
@@ -416,7 +416,7 @@ async fn sweep_ignores_a_grant_whose_task_is_still_running() {
     insert_task(&mut tx, &task, TaskState::Running, None).await;
     tx.commit().await.unwrap();
     mint_model(
-        &harness,
+        &harness.store,
         &task,
         "key-live",
         Utc::now() + chrono::Duration::hours(1),
@@ -471,13 +471,13 @@ async fn sweeper_holds_the_lock_and_stops_on_shutdown() {
 
 /// Plants a terminal task whose model grant was never revoked: the state a
 /// replica leaves when it dies after the terminal commit and before revoking.
-async fn crashed_task(harness: &Harness, key_id: &str) -> TaskContext {
+async fn crashed_task(store: &Store, key_id: &str) -> TaskContext {
     let task = context();
-    let mut tx = harness.store.engine_tx().await.unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
     insert_task(&mut tx, &task, TaskState::Failed, None).await;
     tx.commit().await.unwrap();
     mint_model(
-        harness,
+        store,
         &task,
         key_id,
         Utc::now() + chrono::Duration::hours(1),
@@ -532,7 +532,7 @@ fn spawn_sweeper(
 #[tokio::test]
 async fn sweeper_revokes_a_crashed_tasks_grants_within_one_interval() {
     let harness = harness().await;
-    let task = crashed_task(&harness, "key-crashed").await;
+    let task = crashed_task(&harness.store, "key-crashed").await;
     let shutdown = CancellationToken::new();
     let broker = Arc::new(harness.broker);
     let sweeper = spawn_sweeper(&broker, &harness.store, Duration::from_secs(10), &shutdown);
@@ -555,7 +555,7 @@ async fn sweeper_revokes_a_crashed_tasks_grants_within_one_interval() {
 #[tokio::test]
 async fn sweeper_retries_the_lock_until_the_holder_lets_go() {
     let harness = harness().await;
-    let task = crashed_task(&harness, "key-waiting").await;
+    let task = crashed_task(&harness.store, "key-waiting").await;
     let held = harness
         .store
         .try_advisory_lock(daimyo_store::LockKey::Sweeps)
@@ -592,12 +592,94 @@ async fn sweeper_retries_the_lock_until_the_holder_lets_go() {
     sweeper.await.unwrap().expect("sweeper exits cleanly");
 }
 
+/// How many sessions of this test database hold the advisory lock `$1`.
+const LOCK_HOLDERS: &str = "SELECT count(*) FROM pg_locks \
+     WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+     AND ((classid::bigint << 32) | objid::bigint) = $1 \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+
+/// Terminates the sessions of this test database holding the advisory lock
+/// `$1`, waiting until they are gone, and counts them.
+const TERMINATE_LOCK_HOLDERS: &str = "SELECT count(pg_terminate_backend(pid, 5000)) \
+     FROM pg_locks \
+     WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+     AND ((classid::bigint << 32) | objid::bigint) = $1 \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+
+/// Runs `sql` with `key` bound as `$1` and returns its count.
+async fn count_for_lock(store: &Store, sql: &'static str, key: daimyo_store::LockKey) -> i64 {
+    let mut conn = store.engine_conn().await.unwrap();
+    sqlx::query_scalar(sql)
+        .bind(key.as_i64())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+}
+
+/// The E2E K-D12 regression: when the session holding the sweeper's lock
+/// dies and another replica takes the lock, the sweeper stops sweeping
+/// instead of running beside the new holder, and takes the lock back and
+/// sweeps once that replica lets go.
+#[tokio::test]
+async fn a_sweeper_whose_lock_session_dies_stops_and_reacquires() {
+    let harness = harness().await;
+    let shutdown = CancellationToken::new();
+    let broker = Arc::new(harness.broker);
+    let sweeper = spawn_sweeper(
+        &broker,
+        &harness.store,
+        Duration::from_millis(100),
+        &shutdown,
+    );
+    let key = daimyo_store::LockKey::Sweeps;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while count_for_lock(&harness.store, LOCK_HOLDERS, key).await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the sweeper takes its lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A Postgres blip: the session holding the sweeper's lock dies.
+    assert_eq!(
+        count_for_lock(&harness.store, TERMINATE_LOCK_HOLDERS, key).await,
+        1
+    );
+    let other_replica = harness
+        .store
+        .try_advisory_lock(key)
+        .await
+        .unwrap()
+        .expect("another replica takes the freed lock");
+    // Long enough for the sweeper's guard to notice the dead session.
+    tokio::time::sleep(daimyo_store::LOCK_CHECK_EVERY * 3).await;
+
+    let task = crashed_task(&harness.store, "key-after-blip").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        open_grants(&harness.store, &task).await,
+        1,
+        "a sweeper that lost its lock no longer sweeps"
+    );
+    assert!(!sweeper.is_finished(), "the sweeper retries its lock");
+
+    other_replica.release().await.unwrap();
+    assert!(
+        revoked_within(&harness.store, &task, Duration::from_secs(5)).await,
+        "the sweeper takes its lock back and sweeps"
+    );
+
+    shutdown.cancel();
+    sweeper.await.unwrap().expect("sweeper exits cleanly");
+}
+
 /// The E2E D8 regression: the sandbox reaper and the grant sweeper run side
 /// by side in one process, each under its own lock.
 #[tokio::test]
 async fn reaper_and_sweeper_both_run_in_one_process() {
     let harness = harness().await;
-    let task = crashed_task(&harness, "key-side-by-side").await;
+    let task = crashed_task(&harness.store, "key-side-by-side").await;
     let shutdown = CancellationToken::new();
 
     // The reaper starts first, as it does in the server's wiring.

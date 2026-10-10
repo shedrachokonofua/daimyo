@@ -59,43 +59,44 @@ pub async fn healthz() -> Response {
     json_response(json!({ "status": "ok" }))
 }
 
-/// How long `/readyz` waits for NATS before reporting it unavailable.
-const NATS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long `/readyz` waits for the database before reporting it unreachable:
+/// well inside the chart's 2 s readiness timeout.
+const DATABASE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `GET /readyz` — the database is reachable.
 ///
-/// Readiness depends only on Postgres: the outbox and the engine tolerate a
-/// NATS outage, so NATS state is reported in the body and as
-/// `daimyo_nats_up`, never as a failed probe (a NATS outage must not take
-/// every API replica out of the Service).
+/// Readiness depends only on Postgres, checked within
+/// [`DATABASE_CHECK_TIMEOUT`]: the outbox and the engine tolerate a NATS
+/// outage, so NATS state is reported in the body and as `daimyo_nats_up`,
+/// never as a failed probe (a NATS outage must not take every API replica
+/// out of the Service). The NATS state is the background checker's last
+/// probe ([`crate::NatsHealth`]); `/readyz` never waits on NATS.
 #[utoipa::path(get, path = "/readyz", tag = "meta", responses((status = 200, description = "The database is reachable; `checks.nats` reports NATS.", body = crate::dto::JsonDoc), (status = 503, description = "The database is unreachable.", body = crate::dto::JsonDoc)))]
 pub async fn readyz(State(state): State<Arc<ApiState>>) -> Response {
-    let database = match state.store().engine_tx().await {
-        Ok(mut tx) => sqlx::query("SELECT 1")
-            .execute(&mut *tx)
-            .await
-            .map(|_| ())
-            .map_err(|err| err.to_string()),
-        Err(err) => Err(err.to_string()),
-    };
-    let nats = match tokio::time::timeout(
-        NATS_PROBE_TIMEOUT,
-        state.nats.default_context().query_account(),
-    )
-    .await
-    {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("timed out".to_owned()),
-    };
-    state.engine.metrics.set_nats_up(nats.is_ok());
-    let (status, body) = readiness(database, nats);
+    let database = tokio::time::timeout(DATABASE_CHECK_TIMEOUT, database_check(&state))
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {DATABASE_CHECK_TIMEOUT:?}")));
+    let (status, body) = readiness(database, state.nats_health().status());
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
         Json(body),
     )
         .into_response()
+}
+
+/// `SELECT 1` in an engine transaction.
+async fn database_check(state: &ApiState) -> Result<(), String> {
+    let mut tx = state
+        .store()
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    sqlx::query("SELECT 1")
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// The probe status and body for the database and NATS check results.
@@ -117,7 +118,6 @@ fn readiness(
         json!(if nats.is_ok() { "ok" } else { "unavailable" }),
     );
     if let Err(err) = &nats {
-        tracing::warn!(error = %err, "nats is unavailable; readiness unaffected");
         checks.insert("natsError".to_owned(), json!(err));
     }
     let status = if ready {

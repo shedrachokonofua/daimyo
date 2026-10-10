@@ -254,6 +254,8 @@ struct Fixture {
     issuer: TestIssuer,
     /// The task-token issuer the fixture's task tokens come from.
     task_issuer: Arc<TaskTokenIssuer>,
+    /// The NATS status `/readyz` reports; tests feed it probe outcomes.
+    nats_health: Arc<daimyo_api::NatsHealth>,
 }
 
 /// The fixture's default signer: a local key for each test org.
@@ -362,6 +364,8 @@ impl Fixture {
         })
         .await
         .expect("the api state builds");
+        let nats_health = Arc::new(daimyo_api::NatsHealth::new());
+        let state = state.with_nats_health(nats_health.clone());
         let metrics_state = api_state(daimyo_api::WorkflowSetup {
             deps: workflow_deps(&store),
             authz: Arc::new(BaselineAuthz),
@@ -375,6 +379,7 @@ impl Fixture {
             store,
             issuer,
             task_issuer,
+            nats_health,
         }
     }
 
@@ -632,6 +637,38 @@ async fn json_body(response: axum::response::Response) -> Value {
 /// The task path of the fixture's agent.
 fn tasks_path() -> String {
     format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks")
+}
+
+/// The E2E K5c regression: with NATS unavailable, `/readyz` still answers
+/// ready within 100 ms. It reports the background checker's last probe (fed
+/// here, while the real NATS is up) instead of probing NATS itself.
+#[tokio::test]
+async fn readyz_answers_promptly_while_nats_is_unavailable() {
+    let fixture = Fixture::new().await;
+    fixture
+        .nats_health
+        .record(Err("connection refused".to_owned()));
+    // The first call opens the pool's database connection.
+    let warm = fixture.call(request("GET", "/readyz", None, None)).await;
+    assert_eq!(warm.status(), StatusCode::OK);
+
+    let started = std::time::Instant::now();
+    let response = fixture.call(request("GET", "/readyz", None, None)).await;
+    let elapsed = started.elapsed();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["status"], json!("ready"));
+    assert_eq!(body["checks"]["database"], json!("ok"));
+    assert_eq!(body["checks"]["nats"], json!("unavailable"));
+    assert_eq!(body["checks"]["natsError"], json!("connection refused"));
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "readyz took {elapsed:?} with NATS unavailable"
+    );
+
+    fixture.nats_health.record(Ok(()));
+    let body = json_body(fixture.call(request("GET", "/readyz", None, None)).await).await;
+    assert_eq!(body["checks"]["nats"], json!("ok"));
 }
 
 #[tokio::test]

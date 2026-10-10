@@ -111,7 +111,9 @@ impl Broker {
     /// sweep resumes on another replica when the holder dies. The holder
     /// sweeps as soon as it takes the lock and then every `every`: grants a
     /// crashed replica left behind are revoked within one interval of the
-    /// next replica starting. On shutdown the lock is released.
+    /// next replica starting. A holder whose lock is lost (its session died,
+    /// D17) stops sweeping and goes back to retrying the lock. On shutdown
+    /// the lock is released.
     pub async fn task_sweeper(
         self: Arc<Self>,
         store: daimyo_store::Store,
@@ -123,10 +125,16 @@ impl Broker {
             match store.try_advisory_lock(LockKey::Sweeps).await {
                 Ok(Some(guard)) => {
                     tracing::info!(every_secs = every.as_secs(), "sweeper started");
-                    self.sweep_until(&store, every, &finish, &shutdown).await;
-                    guard.release().await?;
-                    tracing::info!("sweeper stopped");
-                    return Ok(());
+                    let lost = tokio::select! {
+                        () = guard.lost() => true,
+                        () = self.sweep_until(&store, every, &finish, &shutdown) => false,
+                    };
+                    if !lost {
+                        guard.release().await?;
+                        tracing::info!("sweeper stopped");
+                        return Ok(());
+                    }
+                    tracing::warn!("sweeper lost its lock; stopping until it takes it again");
                 }
                 Ok(None) => tracing::info!("sweep lock is held by another replica; retrying"),
                 Err(error) => tracing::warn!(error = %error, "sweeper could not take its lock"),

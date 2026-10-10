@@ -685,7 +685,9 @@ impl Controller {
     /// Runs until `shutdown` is cancelled.
     ///
     /// Holds [`LockKey::Controller`] for the whole loop (D17). A replica that
-    /// cannot take the lock waits and retries until shutdown. `Org` is
+    /// cannot take the lock waits and retries until shutdown; a holder whose
+    /// lock is lost (its session died) stops every watch and the attestation
+    /// recheck and goes back to acquiring. `Org` is
     /// cluster-scoped; `Project`, `Agent`, `ConfigBundle`, `SandboxClass`,
     /// `Workflow` and `Policy` are watched in namespaces matching `org-*`,
     /// and namespace `org-<org>` is the org. Every watch selects only CRs
@@ -699,31 +701,53 @@ impl Controller {
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
         // Reject a bad instance before taking the lock.
         watcher_config(&self.config.instance)?;
-        let guard = loop {
-            if shutdown.is_cancelled() {
+        loop {
+            let guard = loop {
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                if let Some(guard) = self.store.try_advisory_lock(LockKey::Controller).await? {
+                    break guard;
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(StdDuration::from_secs(2)) => {}
+                }
+            };
+            tracing::info!(instance = %self.config.instance, "config controller holds the lock");
+            let mut tasks = self.spawn_loops(&shutdown);
+            let lost = loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break false,
+                    () = guard.lost() => break true,
+                    joined = tasks.join_next() => if joined.is_none() { break false },
+                }
+            };
+            if !lost {
+                drop(guard);
                 return Ok(());
             }
-            if let Some(guard) = self.store.try_advisory_lock(LockKey::Controller).await? {
-                break guard;
-            }
-            tokio::select! {
-                () = shutdown.cancelled() => return Ok(()),
-                () = tokio::time::sleep(StdDuration::from_secs(2)) => {}
-            }
-        };
-        tracing::info!(instance = %self.config.instance, "config controller holds the lock");
+            tracing::warn!(
+                instance = %self.config.instance,
+                "config controller lost its lock; stopping its watches and re-acquiring"
+            );
+            tasks.shutdown().await;
+        }
+    }
 
+    /// Spawns the watches and the attestation recheck the lock holder runs.
+    fn spawn_loops(&self, shutdown: &CancellationToken) -> JoinSet<()> {
         // Each watch runs supervised: a panic or an error (the store or the
         // API server briefly unreachable) restarts that kind's watch after a
         // backoff, and never stops the controller or its siblings.
         let mut tasks = JoinSet::new();
-        self.spawn_watch(&mut tasks, &shutdown, apply_org_owned);
-        self.spawn_watch(&mut tasks, &shutdown, apply_project_owned);
-        self.spawn_watch(&mut tasks, &shutdown, apply_bundle_owned);
-        self.spawn_watch(&mut tasks, &shutdown, apply_agent_owned);
-        self.spawn_watch(&mut tasks, &shutdown, apply_sandbox_class_owned);
-        self.spawn_watch(&mut tasks, &shutdown, apply_workflow_owned);
-        self.spawn_watch(&mut tasks, &shutdown, apply_policy_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_org_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_project_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_bundle_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_agent_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_sandbox_class_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_workflow_owned);
+        self.spawn_watch(&mut tasks, shutdown, apply_policy_owned);
         // The attestation recheck (M5, F3): revisions compiled before their
         // attestation arrived become `Ready` without a spec change.
         let (client, store, config, recheck_shutdown) = (
@@ -743,15 +767,7 @@ impl Controller {
             })
             .await;
         });
-
-        loop {
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                joined = tasks.join_next() => if joined.is_none() { break },
-            }
-        }
-        drop(guard);
-        Ok(())
+        tasks
     }
 
     /// Spawns the supervised watch of `K`.

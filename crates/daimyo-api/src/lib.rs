@@ -13,6 +13,7 @@
 mod auth;
 mod dto;
 mod extract;
+mod health;
 pub mod routes;
 mod state;
 
@@ -24,6 +25,7 @@ pub use dto::{
     AgentView, CreateTaskRequest, EndpointView, ListTasksQuery, Page, ProblemDoc, RevisionView,
     TaskView,
 };
+pub use health::{NATS_CHECK_EVERY, NatsHealth};
 pub use routes::router;
 pub use state::{ApiState, BaselineAuthz, StoreAuthz, StorePolicies, WorkflowSetup};
 use std::sync::Arc;

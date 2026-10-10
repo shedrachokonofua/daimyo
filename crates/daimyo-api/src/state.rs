@@ -73,6 +73,9 @@ pub struct ApiState {
     mcp_allowed_hosts: Vec<String>,
     /// Creates, addresses and closes sessions (§11a, §14.1).
     sessions: daimyo_engine::session::Sessions,
+    /// The last NATS probe `/readyz` reports; the server's background
+    /// checker writes it (see [`crate::NatsHealth::run`]).
+    nats_health: Arc<crate::NatsHealth>,
 }
 
 /// The workflow services the HTTP layer needs (M4 Task C).
@@ -158,6 +161,7 @@ impl ApiState {
             mcp_allowed_hosts,
             require_attestations: true,
             sessions: daimyo_engine::session::Sessions::new(engine.clone()),
+            nats_health: Arc::new(crate::NatsHealth::new()),
         })
     }
 
@@ -173,6 +177,18 @@ impl ApiState {
     /// Whether revisions need a passing attestation to be `Ready`.
     pub fn require_attestations(&self) -> bool {
         self.require_attestations
+    }
+
+    /// Shares `health` as the NATS status `/readyz` reports; the server
+    /// passes the one its background checker writes.
+    pub fn with_nats_health(mut self, health: Arc<crate::NatsHealth>) -> Self {
+        self.nats_health = health;
+        self
+    }
+
+    /// The NATS status `/readyz` reports.
+    pub fn nats_health(&self) -> &crate::NatsHealth {
+        &self.nats_health
     }
 
     /// The admission service of the engine.

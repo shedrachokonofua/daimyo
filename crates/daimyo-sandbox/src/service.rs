@@ -395,17 +395,29 @@ impl SandboxService {
     ///
     /// A replica that cannot take the lock waits and retries until `shutdown`
     /// (D17); expiry is re-checked on every pass, so a sandbox is reaped at most
-    /// a [`REAPER_INTERVAL`] late.
+    /// a [`REAPER_INTERVAL`] late. A holder whose lock is lost (its session
+    /// died) stops reaping and goes back to retrying the lock.
     pub async fn task_reaper(self: Arc<Self>, shutdown: CancellationToken) {
         loop {
             if shutdown.is_cancelled() {
                 return;
             }
             match self.store.try_advisory_lock(LockKey::SandboxReaper).await {
-                Ok(Some(_guard)) => {
+                Ok(Some(guard)) => {
                     tracing::info!("sandbox reaper holds its lock");
-                    self.reap_loop(&shutdown).await;
-                    return;
+                    let lost = tokio::select! {
+                        () = guard.lost() => true,
+                        () = self.reap_loop(&shutdown) => false,
+                    };
+                    if !lost {
+                        if let Err(err) = guard.release().await {
+                            tracing::warn!(error = %err, "releasing the sandbox reaper lock failed");
+                        }
+                        return;
+                    }
+                    tracing::warn!(
+                        "sandbox reaper lost its lock; stopping until it takes it again"
+                    );
                 }
                 Ok(None) => {}
                 Err(err) => {

@@ -263,16 +263,23 @@ async fn timer_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
     }
 }
 
+/// Takes [`LockKey::Timers`] for one round and fires due timers under it.
+///
+/// A round whose lock is lost mid-way (its session died) abandons its
+/// uncommitted transaction; the next round competes for the lock again.
 async fn timer_round(deps: &WorkflowDeps) {
     tokio::time::sleep(POLL).await;
     let Ok(guard) = deps.store.try_advisory_lock(LockKey::Timers).await else {
         return;
     };
-    let Some(_guard) = guard else {
+    let Some(guard) = guard else {
         return;
     };
-    if let Err(err) = fire_due_timers(deps).await {
-        warn!(error = %err.detail.unwrap_or(err.title), "workflow timers failed to fire");
+    tokio::select! {
+        () = guard.lost() => warn!("workflow timer lock lost; abandoning this round"),
+        fired = fire_due_timers(deps) => if let Err(err) = fired {
+            warn!(error = %err.detail.unwrap_or(err.title), "workflow timers failed to fire");
+        },
     }
 }
 
