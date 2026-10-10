@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_a2a::{
@@ -46,6 +46,7 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Map, Value, json};
 
+use crate::extract::Path;
 use crate::state::ApiState;
 
 /// `message/send`: create a task and block until it is terminal (§14.2).

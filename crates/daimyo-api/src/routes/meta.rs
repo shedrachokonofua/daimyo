@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::OrgName;
 use serde_json::{Value, json};
 
+use crate::extract::Path;
 use crate::state::ApiState;
 
 /// `GET /orgs/{org}/.well-known/openid-configuration` — the org's issuer

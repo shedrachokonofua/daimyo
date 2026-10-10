@@ -3,8 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_engine::{CreateTask, ListTasks, TaskView};
@@ -14,6 +13,7 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::TriggerKind;
 use serde_json::json;
 
+use crate::extract::{Json, Path, Query};
 use crate::dto::{CreateTaskRequest, ListTasksQuery, Page, TaskView as TaskDoc};
 use crate::state::{ApiState, not_found};
 
@@ -202,7 +202,9 @@ pub async fn cancel_task(
 /// `GET /v1/tasks/{id}/events` — the task's CloudEvents as SSE (§12.5).
 ///
 /// `Last-Event-ID` (or the `after` query parameter) resumes the replay; the
-/// SSE `id` is the per-task sequence and `event` the CloudEvent type.
+/// SSE `id` is the per-task sequence and `event` the CloudEvent type. The
+/// stream ends after the terminal state event, or at once when the task has
+/// ended and nothing is left after the resume point.
 #[utoipa::path(
     get,
     path = "/v1/tasks/{id}/events",
@@ -222,8 +224,7 @@ pub async fn task_events(
     headers: HeaderMap,
     Query(query): Query<AfterQuery>,
 ) -> Response {
-    let after = query.after.or_else(|| last_event_id(&headers)).or(Some(0));
-    let after = after.map(|value| value.saturating_sub(0));
+    let after = query.after.or_else(|| last_event_id(&headers));
 
     // Reads are authorized through the engine, which checks the task's own org.
     if let Err(problem) = state.admission().get(&principal, &task).await {

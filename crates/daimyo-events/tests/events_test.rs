@@ -629,6 +629,138 @@ async fn task_event_stream_replays_then_tails_without_a_gap() {
     );
 }
 
+/// Resuming at or past the terminal event of an ended task has nothing left to
+/// yield, so the stream completes at once instead of tailing forever.
+#[tokio::test]
+async fn task_event_stream_resumed_after_the_end_of_an_ended_task_closes() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let task = new_task(&org, TaskState::Pending);
+    let task_id = task.id.clone();
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        tasks::insert(&mut tx, &task).await.expect("insert");
+        tasks::transition(
+            &mut tx,
+            &task_id,
+            TaskState::Pending,
+            TaskState::Running,
+            None,
+            TaskPatch::default(),
+            state_event(&org, &task_id, "running"),
+            &subject(&org, &task_id, TaskSubjectKind::State),
+        )
+        .await
+        .expect("to running");
+        tasks::transition(
+            &mut tx,
+            &task_id,
+            TaskState::Running,
+            TaskState::Succeeded,
+            None,
+            TaskPatch {
+                ended: true,
+                ..TaskPatch::default()
+            },
+            state_event(&org, &task_id, "succeeded"),
+            &subject(&org, &task_id, TaskSubjectKind::State),
+        )
+        .await
+        .expect("to succeeded");
+        tx.commit().await.expect("commit");
+    }
+    // Sequence 2 is the terminal event: resume exactly there and beyond it.
+    for after in [2, 99] {
+        let mut events = std::pin::pin!(task_event_stream(
+            store.share(),
+            nats.clone(),
+            org.clone(),
+            task_id.clone(),
+            Some(after),
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "after = {after} completes within 1s with no events, got {ended:?}"
+        );
+    }
+    // A resume before the end still yields the rest, then completes.
+    let mut events = std::pin::pin!(task_event_stream(
+        store.share(),
+        nats.clone(),
+        org.clone(),
+        task_id.clone(),
+        Some(1),
+    ));
+    assert_eq!(next_event(&mut events).await.sequence, 2);
+    let ended = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+    assert!(matches!(ended, Ok(None)), "then completes, got {ended:?}");
+}
+
+/// Same for a workflow run: an ended run resumed at or past its last event
+/// completes at once.
+#[tokio::test]
+async fn workflow_event_stream_resumed_after_the_end_of_an_ended_run_closes() {
+    let org = unique_org();
+    let nats = router().await;
+    let js = nats.for_org(&org);
+    ensure_streams(js, &org).await.expect("streams");
+    let project = ProjectName::new("marrow").unwrap();
+    let run = TaskId::generate().to_string();
+    let event = CloudEvent::new(
+        source(&org, &project),
+        format!("workflows/attack/runs/{run}"),
+        daimyo_types::events::WORKFLOW_RUN_V1,
+        0,
+        json!({"state": "succeeded"}),
+    );
+    let ack = js
+        .publish(
+            format!("daimyo.{org}.workflows.{project}.attack.{run}.state"),
+            serde_json::to_vec(&event).unwrap().into(),
+        )
+        .await
+        .expect("publish")
+        .await
+        .expect("ack");
+    for after in [ack.sequence, ack.sequence + 100] {
+        let mut events = std::pin::pin!(daimyo_events::workflow_event_stream(
+            nats.clone(),
+            org.clone(),
+            project.clone(),
+            "attack".to_owned(),
+            run.clone(),
+            Some(after),
+            true,
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+        assert!(
+            matches!(ended, Ok(None)),
+            "after = {after} completes within 1s with no events, got {ended:?}"
+        );
+    }
+    // A fresh stream still replays the run's events, then completes.
+    let mut events = std::pin::pin!(daimyo_events::workflow_event_stream(
+        nats.clone(),
+        org.clone(),
+        project.clone(),
+        "attack".to_owned(),
+        run.clone(),
+        None,
+        true,
+    ));
+    let (sequence, replayed) = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("event arrives")
+        .expect("stream open")
+        .expect("event");
+    assert_eq!(sequence, ack.sequence);
+    assert_eq!(replayed.id, event.id);
+    let ended = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+    assert!(matches!(ended, Ok(None)), "then completes, got {ended:?}");
+}
+
 /// Appends a progress event and publishes nothing; the caller publishes.
 async fn append_progress(store: &Store, org: &OrgName, task: &TaskId, event: &CloudEvent) {
     let mut tx = store.engine_tx().await.expect("tx");
@@ -802,6 +934,7 @@ async fn workflow_sequences(
         "triage".to_owned(),
         run.to_owned(),
         after,
+        false,
     ));
     tokio::time::timeout(
         Duration::from_secs(20),

@@ -38,6 +38,9 @@ const TAIL_INACTIVE: Duration = Duration::from_secs(60);
 struct Tail {
     stream: JsStream,
     consumer: String,
+    /// Messages matching the filter that the consumer had yet to deliver when
+    /// it was created.
+    pending: u64,
     messages: PullStream,
 }
 
@@ -62,10 +65,12 @@ impl Tail {
             })
             .await?;
         let name = consumer.cached_info().name.clone();
+        let pending = consumer.cached_info().num_pending;
         let messages = consumer.messages().await?;
         Ok(Self {
             stream,
             consumer: name,
+            pending,
             messages,
         })
     }
@@ -131,6 +136,11 @@ async fn drive(
 ) -> Result<()> {
     let mut seen = HashSet::new();
     let mut cursor = after;
+    // Read before the replay: the terminal state event commits in the same
+    // transaction as the terminal state (§8.1), so when the task had already
+    // ended, the replay below sees every event it will ever have.
+    let row = task_row(&store, &task).await?;
+    let ended = row.state.is_terminal();
     loop {
         let mut tx_db = store.engine_tx().await?;
         let rows = task_events::list_after(&mut tx_db, &task, cursor, PAGE).await?;
@@ -153,7 +163,12 @@ async fn drive(
         }
     }
 
-    let mut tail = open_tail(&store, &nats, &org, &task).await?;
+    // A resume at or past the terminal event of an ended task has nothing
+    // left to yield; tailing would hold the connection open forever.
+    if ended {
+        return Ok(());
+    }
+    let mut tail = open_tail(&nats, &org, &task, &row).await?;
     loop {
         match tail.next().await {
             Some(Some(Ok(message))) => {
@@ -182,8 +197,10 @@ async fn drive(
                     return Ok(());
                 }
                 // Nothing live arrived. A terminal event committed before the
-                // consumer attached is still only in PostgreSQL.
-                if replay_new(&store, &task, &mut cursor, &mut seen, &tx).await? {
+                // consumer attached is still only in PostgreSQL. The state is
+                // read before that replay, so an ended task is fully replayed.
+                let ended = task_row(&store, &task).await?.state.is_terminal();
+                if replay_new(&store, &task, &mut cursor, &mut seen, &tx).await? || ended {
                     return Ok(());
                 }
             }
@@ -222,22 +239,34 @@ async fn replay_new(
     }
 }
 
-async fn open_tail(store: &Store, nats: &NatsRouter, org: &OrgName, task: &TaskId) -> Result<Tail> {
+/// The task's row, or [`Error::TaskNotFound`].
+async fn task_row(store: &Store, task: &TaskId) -> Result<tasks::TaskRow> {
     let mut db = store.engine_tx().await?;
     let row = tasks::get(&mut db, task)
         .await?
         .ok_or_else(|| Error::TaskNotFound(task.to_string()))?;
     drop(db);
+    Ok(row)
+}
+
+async fn open_tail(
+    nats: &NatsRouter,
+    org: &OrgName,
+    task: &TaskId,
+    row: &tasks::TaskRow,
+) -> Result<Tail> {
     let project = ProjectName::new(row.project.clone()).map_err(|err| {
         Error::Store(daimyo_store::StoreError::invalid_id(
             "project",
-            row.project,
+            row.project.clone(),
             err,
         ))
     })?;
     let agent = AgentName::new(row.agent.clone()).map_err(|err| {
         Error::Store(daimyo_store::StoreError::invalid_id(
-            "agent", row.agent, err,
+            "agent",
+            row.agent.clone(),
+            err,
         ))
     })?;
     let filter = format!("daimyo.{org}.tasks.{project}.{agent}.{task}.>");
@@ -272,6 +301,9 @@ const WORKFLOW_TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_
 /// events. Items carry the stream sequence first, because workflow
 /// CloudEvents carry no per-run sequence. The stream ends after yielding the
 /// terminal `daimyo.workflow.run.v1` state event, or once the reader goes away.
+/// `ended` says the run was already terminal when the caller read it: the
+/// stream then also ends once nothing is left after `after`, instead of
+/// tailing a subject that will never publish again.
 pub fn workflow_event_stream(
     nats: NatsRouter,
     org: OrgName,
@@ -279,10 +311,12 @@ pub fn workflow_event_stream(
     workflow: String,
     run: String,
     after: Option<u64>,
+    ended: bool,
 ) -> impl futures::Stream<Item = Result<(u64, CloudEvent)>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        if let Err(err) = drive_workflow(nats, org, project, workflow, run, after, tx.clone()).await
+        if let Err(err) =
+            drive_workflow(nats, org, project, workflow, run, after, ended, tx.clone()).await
         {
             let _ = tx.send(Err(err)).await;
         }
@@ -290,6 +324,8 @@ pub fn workflow_event_stream(
     ReceiverStream::new(rx)
 }
 
+// Each argument is one part of the subject or the resume point.
+#[allow(clippy::too_many_arguments)]
 async fn drive_workflow(
     nats: NatsRouter,
     org: OrgName,
@@ -297,6 +333,7 @@ async fn drive_workflow(
     workflow: String,
     run: String,
     after: Option<u64>,
+    ended: bool,
     tx: tokio::sync::mpsc::Sender<Result<(u64, CloudEvent)>>,
 ) -> Result<()> {
     let js = nats.for_org(&org);
@@ -317,6 +354,11 @@ async fn drive_workflow(
         deliver,
     )
     .await?;
+    // An ended run with nothing pending after `after` (a resume at or past its
+    // terminal event) has nothing left to yield.
+    if ended && tail.pending == 0 {
+        return Ok(());
+    }
     loop {
         match tail.next().await {
             Some(Some(Ok(message))) => {
@@ -333,8 +375,9 @@ async fn drive_workflow(
             Some(Some(Err(err))) => return Err(err),
             Some(None) => return Ok(()),
             None => {
-                // No live event yet; the run may still be advancing.
-                if tx.is_closed() {
+                // No live event yet: a running run may still be advancing,
+                // but an ended one has delivered everything it published.
+                if ended || tx.is_closed() {
                     return Ok(());
                 }
             }
@@ -350,5 +393,10 @@ fn is_terminal_workflow_event(event: &CloudEvent) -> bool {
         .data
         .get("state")
         .and_then(|value| value.as_str())
-        .is_some_and(|state| WORKFLOW_TERMINAL.contains(&state))
+        .is_some_and(workflow_state_is_terminal)
+}
+
+/// Whether a workflow run in `state` has ended.
+pub fn workflow_state_is_terminal(state: &str) -> bool {
+    WORKFLOW_TERMINAL.contains(&state)
 }

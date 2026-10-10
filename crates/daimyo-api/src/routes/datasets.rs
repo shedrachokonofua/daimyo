@@ -10,13 +10,14 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::OrgName;
 use futures::{StreamExt, TryStreamExt};
 
 use crate::dto::{DatasetDoc, DatasetSummaryDoc, Page};
+use crate::extract::{Path, Query};
 
 /// Path parameters of the dataset list route.
 #[derive(serde::Deserialize, utoipa::IntoParams)]

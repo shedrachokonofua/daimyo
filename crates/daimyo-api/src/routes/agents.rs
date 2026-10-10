@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
 use daimyo_store::agents;
@@ -11,6 +11,7 @@ use daimyo_types::ids::{AgentName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use utoipa::IntoParams;
 
+use crate::extract::Path;
 use crate::dto::{AgentView, Page, RevisionView};
 use crate::state::{ApiState, agent_endpoints, agent_revisions, not_found, unavailable};
 

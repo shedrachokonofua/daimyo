@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::TaskId;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
+use crate::extract::Path;
 
 /// Path parameters of the artifact routes.
 #[derive(serde::Deserialize, utoipa::IntoParams)]

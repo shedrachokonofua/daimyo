@@ -10,8 +10,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use daimyo_types::crd::WebhookVerify;
@@ -20,6 +19,7 @@ use daimyo_types::ids::OrgName;
 use daimyo_types::problem::{Problem, ProblemKind};
 use sha2::{Digest, Sha256};
 
+use crate::extract::{Path, Bytes};
 use crate::dto::WebhookAccepted;
 use crate::state::{ApiState, not_found};
 
@@ -52,7 +52,7 @@ pub async fn receive_webhook(
     State(state): State<Arc<ApiState>>,
     Path(path): Path<WebhookPath>,
     headers: HeaderMap,
-    body: Bytes,
+    Bytes(body): Bytes,
 ) -> Response {
     let spec = match state.org_spec(&path.org).await {
         Ok(spec) => spec,

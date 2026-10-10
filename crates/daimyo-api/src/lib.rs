@@ -12,6 +12,7 @@
 
 mod auth;
 mod dto;
+mod extract;
 pub mod routes;
 mod state;
 

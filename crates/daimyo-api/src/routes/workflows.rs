@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::{OrgName, ProjectName};
@@ -12,6 +11,7 @@ use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::json;
 
+use crate::extract::{Json, Path, Query};
 use crate::dto::{StartWorkflowRunRequest, WorkflowRunDoc};
 use crate::routes::tasks::AfterQuery;
 use crate::state::{ApiState, not_found};
@@ -130,7 +130,8 @@ pub async fn cancel_workflow_run(
 ///
 /// `Last-Event-ID` (or the `after` query parameter) resumes after that JetStream
 /// stream sequence; the SSE `id` is the stream sequence. The stream ends after
-/// the terminal `daimyo.workflow.run.v1` event.
+/// the terminal `daimyo.workflow.run.v1` event, or at once when the run has
+/// ended and nothing is left after the resume point.
 #[utoipa::path(
     get,
     path = "/v1/workflow-runs/{id}/events",
@@ -167,6 +168,7 @@ pub async fn workflow_run_events(
         view.workflow.clone(),
         id,
         after,
+        daimyo_events::workflow_state_is_terminal(&view.state),
     );
     let frames = stream.map(|item| {
         Ok::<_, std::convert::Infallible>(match item {

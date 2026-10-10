@@ -7,8 +7,7 @@
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
@@ -17,6 +16,7 @@ use daimyo_types::ids::OrgName;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::{Deserialize, Serialize};
 
+use crate::extract::{Json, Path, Query};
 use crate::state::{ApiState, not_found, unavailable, unavailable_store};
 
 /// Path parameters of the attestation routes.
