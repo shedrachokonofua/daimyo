@@ -406,6 +406,37 @@ pub enum WorkflowsAction {
         /// The workflow run id.
         id: String,
     },
+    /// Follow a workflow run until it ends (§11.5).
+    Watch {
+        /// The workflow run id.
+        id: String,
+    },
+    /// Run an ad-hoc script (§11.5).
+    Run {
+        /// `<org>/<project>`.
+        target: String,
+        /// The script source file.
+        #[arg(long)]
+        source: PathBuf,
+        /// `typescript` (default) or `python`.
+        #[arg(long)]
+        language: Option<String>,
+        /// Workflow name; generated when absent.
+        #[arg(long)]
+        name: Option<String>,
+        /// File holding the input as JSON.
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+    },
+    /// Save a run's script as a named workflow (§11.5).
+    Save {
+        /// `<org>/<project>`.
+        target: String,
+        /// The workflow run whose script is saved.
+        run: String,
+        /// The workflow name to store it as.
+        name: String,
+    },
 }
 
 /// The `approvals` subcommands.

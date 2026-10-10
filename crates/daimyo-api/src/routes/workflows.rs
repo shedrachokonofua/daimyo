@@ -200,7 +200,7 @@ fn cancel_target(segment: &str) -> Option<String> {
 }
 
 /// The optional idempotency key, or `None` when the header is absent or empty.
-fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Option<String> {
     headers
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok())
@@ -218,7 +218,7 @@ fn last_event_id(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// The workflow engine's view, re-shaped as the API's document.
-fn workflow_doc(view: &daimyo_workflow::WorkflowRunView) -> WorkflowRunDoc {
+pub(crate) fn workflow_doc(view: &daimyo_workflow::WorkflowRunView) -> WorkflowRunDoc {
     WorkflowRunDoc {
         id: view.id.clone(),
         org: view.org.to_string(),

@@ -836,6 +836,60 @@ pub async fn workflows(
                 )
                 .await?;
         }
+        WorkflowsAction::Watch { id } => {
+            client
+                .follow(
+                    &format!("/v1/workflow-runs/{id}/events"),
+                    None,
+                    |_sequence, event_type, data| {
+                        print_event(event_type, data, format);
+                        client::workflow_frame_is_terminal(event_type, data)
+                    },
+                )
+                .await?;
+        }
+        WorkflowsAction::Run {
+            target,
+            source,
+            language,
+            name,
+            file,
+        } => {
+            let (org, project) = parse_org_project(&target)?;
+            let source = std::fs::read_to_string(&source)
+                .with_context(|| format!("the script {} could not be read", source.display()))?;
+            let input = match file {
+                Some(file) => {
+                    serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| {
+                        format!("the input file {} could not be read", file.display())
+                    })?)
+                    .context("the input file is not valid JSON")?
+                }
+                None => Value::Object(Default::default()),
+            };
+            let run: WorkflowRunDoc = client
+                .post(
+                    &format!("/v1/orgs/{org}/projects/{project}/workflow-scripts:run"),
+                    Some(&json!({
+                        "source": source,
+                        "language": language,
+                        "name": name,
+                        "input": input,
+                    })),
+                )
+                .await?;
+            print_json(&run, format);
+        }
+        WorkflowsAction::Save { target, run, name } => {
+            let (org, project) = parse_org_project(&target)?;
+            let saved: WorkflowRunDoc = client
+                .post(
+                    &format!("/v1/orgs/{org}/projects/{project}/workflow-scripts:save"),
+                    Some(&json!({"workflowRunId": run, "name": name})),
+                )
+                .await?;
+            print_json(&saved, format);
+        }
         WorkflowsAction::Cancel { id } => {
             let run: WorkflowRunDoc = client
                 .post(&format!("/v1/workflow-runs/{id}:cancel"), None)
@@ -1339,4 +1393,15 @@ pub async fn audit(
             })
         }
     }
+}
+
+/// Parses `<org>/<project>`.
+fn parse_org_project(target: &str) -> Result<(String, String)> {
+    let mut parts = target.split('/');
+    let org = parts.next().context("the target has no org")?;
+    let project = parts.next().context("the target has no project")?;
+    if parts.next().is_some() {
+        anyhow::bail!("the target {target:?} has more than org/project");
+    }
+    Ok((org.to_owned(), project.to_owned()))
 }

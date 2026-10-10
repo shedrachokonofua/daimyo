@@ -56,6 +56,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_close",
     "workflow_start",
     "workflow_run_get",
+    "workflow_run_script",
+    "workflow_save",
     "approvals_list",
     "approval_resolve",
     "sandbox_create",
@@ -548,6 +550,12 @@ fn handler_for(name: &str) -> Handler {
         "workflow_run_get" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(workflow_run_get(ctx)) as _
         }),
+        "workflow_run_script" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(workflow_run_script(ctx)) as _
+        }),
+        "workflow_save" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_save(ctx)) as _)
+        }
         "approvals_list" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(approvals_list(ctx)) as _)
         }
@@ -728,6 +736,33 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "idempotencyKey": { "type": "string" },
                 },
                 "required": ["org", "project", "workflow", "input"],
+            }),
+        ),
+        "workflow_run_script" => (
+            "Runs an ad-hoc script workflow and returns the workflow run.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "source": { "type": "string" },
+                    "language": { "type": "string", "enum": ["typescript", "python"] },
+                    "name": { "type": "string" },
+                    "input": {},
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["org", "project", "source"],
+            }),
+        ),
+        "workflow_save" => (
+            "Stores a workflow run's script as a named workflow.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflowRunId": { "type": "string" },
+                    "name": { "type": "string" },
+                },
+                "required": ["workflowRunId", "name"],
             }),
         ),
         "workflow_run_get" => (
@@ -1352,6 +1387,93 @@ async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     }
 }
 
+/// Arguments of `workflow_run_script` (§11.5).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunScriptArgs {
+    org: daimyo_types::ids::OrgName,
+    project: daimyo_types::ids::ProjectName,
+    source: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    input: Value,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+/// `workflow_run_script {org, project, source, language?, name?, input?}` (§11.5).
+async fn workflow_run_script(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: WorkflowRunScriptArgs = parse_args(ctx)?;
+    let language = match args.language.as_deref() {
+        None => None,
+        Some("typescript") => Some(daimyo_types::crd::ScriptLanguage::Typescript),
+        Some("python") => Some(daimyo_types::crd::ScriptLanguage::Python),
+        Some(other) => {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("language {other:?} is not typescript or python")));
+        }
+    };
+    let (state, principal) = ctx.service.parts();
+    match state.workflow_admission() {
+        Some(admission) => {
+            let view = admission
+                .run_script(
+                    principal,
+                    daimyo_workflow::RunScript {
+                        org: args.org,
+                        project: args.project,
+                        name: args.name,
+                        source: args.source,
+                        language,
+                        input: args.input,
+                        idempotency_key: args.idempotency_key,
+                        trigger: daimyo_types::task::TriggerInfo::new(
+                            daimyo_types::task::TriggerKind::Mcp,
+                            principal.sub(),
+                        ),
+                    },
+                )
+                .await?;
+            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "workflow_run_script",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
+/// Arguments of `workflow_save` (§11.5).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct WorkflowSaveArgs {
+    workflow_run_id: String,
+    name: String,
+}
+
+/// `workflow_save {workflow_run_id, name}` (§11.5).
+async fn workflow_save(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: WorkflowSaveArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.workflow_admission() {
+        Some(admission) => {
+            let view = admission
+                .save_script(principal, &args.workflow_run_id, &args.name)
+                .await?;
+            Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "workflow_save",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
 /// Arguments of `workflow_run_get` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1727,6 +1849,8 @@ mod tests {
             "session_close" => SessionCloseArgs,
             "workflow_start" => WorkflowStartArgs,
             "workflow_run_get" => WorkflowRunGetArgs,
+            "workflow_run_script" => WorkflowRunScriptArgs,
+            "workflow_save" => WorkflowSaveArgs,
             "approvals_list" => ApprovalsListArgs,
             "approval_resolve" => ApprovalResolveArgs,
             "sandbox_create" => SandboxCreateArgs,

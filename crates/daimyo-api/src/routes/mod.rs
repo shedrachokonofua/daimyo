@@ -12,6 +12,7 @@ pub mod meta;
 pub mod metrics;
 pub mod openapi;
 pub mod sandboxes;
+pub mod scripts;
 pub mod sessions;
 pub mod tasks;
 pub mod webhooks;
@@ -91,6 +92,22 @@ fn authenticated_routes() -> Routes {
         .route(
             "/v1/workflow-runs/{id}/events",
             get(workflows::workflow_run_events),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/workflow-scripts:run",
+            post(scripts::run_script),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/workflow-scripts:save",
+            post(scripts::save_script),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/workflow-runs/script-calls",
+            post(scripts::report_script_call),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/workflow-runs/script-calls/{step_path}",
+            post(scripts::poll_script_call),
         )
         .route("/v1/approvals", get(approvals::list_approvals))
         .route("/v1/approvals/{id}", post(approvals::resolve_approval))

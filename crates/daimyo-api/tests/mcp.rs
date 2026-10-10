@@ -50,6 +50,8 @@ const EXPECTED_TOOLS: &[&str] = &[
     "session_close",
     "workflow_start",
     "workflow_run_get",
+    "workflow_run_script",
+    "workflow_save",
     "approvals_list",
     "approval_resolve",
     "sandbox_create",
