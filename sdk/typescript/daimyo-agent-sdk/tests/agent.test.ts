@@ -566,3 +566,37 @@ describe("event stream keepalive", () => {
     expect(statusOf(last(frames))["state"]).toBe("completed");
   });
 });
+
+describe("event stream cancel", () => {
+  test("a client that disconnects mid-stream does not crash the agent", async () => {
+    // Cancelling a session turn closes the engine's stream while the agent is
+    // still waiting; keepalives and later frames must not throw into an
+    // unhandled rejection (that killed the harness process on aether).
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      const agent = new Agent("echo", { config: {}, keepaliveMs: 10 });
+      agent.operation("say", { inputSchema: { type: "object" }, outputSchema: { type: "object" } })(
+        async () => {
+          await Bun.sleep(150);
+          return { ok: true };
+        },
+      );
+      const res = await agent.fetch(
+        new Request("http://agent/", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(streamRequest({})),
+        }),
+      );
+      const reader = res.body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      await Bun.sleep(250);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  });
+});

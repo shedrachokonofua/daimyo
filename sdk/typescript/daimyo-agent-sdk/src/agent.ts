@@ -371,16 +371,31 @@ export class Agent {
     };
     const alreadyDone = task.done;
     if (!alreadyDone) task.subscribers.add(sink);
+    // Set when the client goes away (engine reconnect, cancel, interrupt).
+    // The writer loop must stop then: enqueueing on a cancelled stream
+    // throws, and an unhandled rejection kills the agent process.
+    let cancelled = false;
+    const write = (controller: ReadableStreamDefaultController<Uint8Array>, text: string) => {
+      if (cancelled) return false;
+      try {
+        controller.enqueue(new TextEncoder().encode(text));
+        return true;
+      } catch {
+        cancelled = true;
+        return false;
+      }
+    };
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
         void (async () => {
           try {
-            for (const frame of replayed) controller.enqueue(new TextEncoder().encode(frame));
+            for (const frame of replayed) if (!write(controller, frame)) return;
             if (alreadyDone) {
               controller.close();
               return;
             }
             for (;;) {
+              if (cancelled) return;
               const next = queue.shift();
               if (next === undefined) {
                 if (task.done && queue.length === 0) {
@@ -395,23 +410,32 @@ export class Agent {
                 });
                 const woke = await Promise.race([pending.promise, quiet]);
                 clearTimeout(timer);
+                if (cancelled) return;
                 // An SSE comment: ignored by every consumer, keeps the stream warm.
-                if (woke === "quiet") controller.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+                if (woke === "quiet" && !write(controller, ": keepalive\n\n")) return;
                 continue;
               }
               if (next === null) {
                 controller.close();
                 return;
               }
-              controller.enqueue(new TextEncoder().encode(next));
+              if (!write(controller, next)) return;
             }
+          } catch {
+            // A close racing a cancel; nothing left to deliver to.
           } finally {
             task.subscribers.delete(sink);
           }
         })();
       },
       cancel: () => {
+        cancelled = true;
         task.subscribers.delete(sink);
+        if (waiter) {
+          const wake = waiter;
+          waiter = null;
+          wake();
+        }
       },
     });
     return new Response(stream, { headers: { "content-type": "text/event-stream" } });
