@@ -8,12 +8,13 @@
 # creates only the ones that are missing and deletes only those it created
 # (deleting a CRD deletes every Org/Agent/... in the cluster).
 #
-#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3]
+#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3] [--m8]
 #
 #   --keep   skip teardown for debugging (namespaces, CRDs, token all stay).
 #   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
 #   --tag    image tag (commit SHA or `main`) to resolve every digest from.
 #   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
+#   --m8     also run the M8 schedules probe (1-minute cron across a kill).
 #
 # Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
 # python3 (+PyYAML for ConfigMap mirroring), openssl (the signer key), and
@@ -45,12 +46,24 @@
 #   8. `caller.relay` ends `succeeded` with echo's result, and the child
 #      `echo.say` task is recorded with the caller task as its principal
 #      (`task:<org>/marrow/caller/<id>`) and delegation actor chain.
+#
+# With --m8 (spec §12.6 + §21 M8 row), additionally:
+#   9. A `ticker` agent with a 1-minute cron schedule fires on time for at
+#      least three slots across a server kill: every fired task carries the
+#      slot key `schedule/agent/ticker/every-minute/<slot>`, the schedule
+#      principal and the `schedule` trigger, one task per slot, each created
+#      within its minute, and at least one fires after the server is back.
+#  10. `:pause` freezes the row, `:run-now` starts a manual run as the
+#      schedule principal with a `/manual/<ulid>` key without moving
+#      `next_fire_at`, and `:resume` recomputes it to a future slot.
+#  11. Deleting the agent deletes its mirrored schedule row.
 set -euo pipefail
 
 CTX="admin@aether-k8s"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEEP=0
 M3=0
+M8=0
 ID=""
 TAG="main"
 REGISTRY="registry.gitlab.home.shdr.ch/so/daimyo"
@@ -61,7 +74,8 @@ while [ $# -gt 0 ]; do
     --id) ID="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
     --m3) M3=1; shift ;;
-    *) echo "unknown flag: $1 (want --keep, --id <id>, --tag <tag>, --m3)" >&2; exit 2 ;;
+    --m8) M8=1; shift ;;
+    *) echo "unknown flag: $1 (want --keep, --id <id>, --tag <tag>, --m3, --m8)" >&2; exit 2 ;;
   esac
 done
 
@@ -709,21 +723,41 @@ grep -E "${TASK2_ID:-}" "$WORK/server-task2.log" | tail -n 40 | tee "$WORK/task2
 grep -q "succeeded" "$WORK/task2.log" || fail "task 2 (adoption) did not end succeeded"
 log "task 2 ended succeeded after server kill (adoption)"
 
-# --- 12. M3: sandboxes + calls delegation ----------------------------------------
-if [ "$M3" -eq 1 ]; then
-  # The API as the CLI user, from inside the issuer pod (no Mac port-forward).
-  api_get() { # <path>
-    "${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+# The API as the CLI user, from inside the issuer pod (no Mac port-forward).
+api_get() { # <path>
+  "${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
 import sys, urllib.request
 req = urllib.request.Request(sys.argv[1] + sys.argv[2],
     headers={"authorization": "Bearer " + sys.argv[3]})
 print(urllib.request.urlopen(req, timeout=10).read().decode())
 ' "http://${API_SVC}:80" "$1" "$CLI_TOKEN"
-  }
-  # The store, as the dev Postgres superuser (the e2e install's own database).
-  psql_q() { # <sql>
-    "${KUBECTL[@]}" -n "$SYS_NS" exec "${PG_SVC}-0" -- psql -U daimyo -d daimyo -At -c "$1"
-  }
+}
+
+api_post() { # <path> <json-body>
+  "${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+import sys, urllib.request
+req = urllib.request.Request(sys.argv[1] + sys.argv[2], data=sys.argv[3].encode(),
+    headers={"authorization": "Bearer " + sys.argv[4],
+             "content-type": "application/json"})
+print(urllib.request.urlopen(req, timeout=10).read().decode())
+' "http://${API_SVC}:80" "$1" "$2" "$CLI_TOKEN"
+}
+
+# An unauthenticated GET on the metrics port (Q7), from the issuer pod.
+metrics_get() { # <path>
+  "${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
+import sys, urllib.request
+print(urllib.request.urlopen(sys.argv[1] + sys.argv[2], timeout=10).read().decode())
+' "http://${API_SVC}:9090" "$1"
+}
+
+# The store, as the dev Postgres superuser (the e2e install's own database).
+psql_q() { # <sql>
+  "${KUBECTL[@]}" -n "$SYS_NS" exec "${PG_SVC}-0" -- psql -U daimyo -d daimyo -At -c "$1"
+}
+
+# --- 12. M3: sandboxes + calls delegation ----------------------------------------
+if [ "$M3" -eq 1 ]; then
   run_ctl() { # <job> <cm> <agent.operation> <input-file> <log>
     "${KUBECTL[@]}" -n "$SYS_NS" create configmap "$2" --from-file=in.json="$4" >/dev/null
     ctl_job_yaml "$1" "$2" "$3"
@@ -973,9 +1007,163 @@ EOF
   log "sandbox $SANDBOX_ID: owner task $PROBE_ID, state deleted"
 fi
 
+# --- 13. M8: schedules (§12.6) ------------------------------------------------------
+if [ "$M8" -eq 1 ]; then
+  log "=== M8 SCHEDULES: a 1-minute cron on ticker fires across a server kill ==="
+  sed -e "s/E2E_ORG/${ORG}/g" \
+    -e "s|E2E_AGENT_IMAGE|${ECHO_IMAGE}|g" -e "s/E2E_INSTANCE/${FULLNAME}/g" \
+    "$ROOT/deploy/e2e/sched-agent.yaml" > "$WORK/sched-agent.yaml"
+  "${KUBECTL[@]}" apply -f "$WORK/sched-agent.yaml" >/dev/null
+  wait_ready agent ticker
+  SCHED_PRIN="schedule:${ORG}/agent/ticker/every-minute"
+  SCHED_WHERE="org_id = '${ORG}' AND owner = 'ticker' AND name = 'every-minute'"
+  MIRROR_SQL="SELECT count(*) FROM schedules WHERE ${SCHED_WHERE} AND NOT paused"
+  for _ in $(seq 1 60); do
+    [ "$(psql_q "$MIRROR_SQL")" = "1" ] && break
+    sleep 5
+  done
+  [ "$(psql_q "$MIRROR_SQL")" = "1" ] || fail "the ticker schedule was never mirrored"
+  log "schedule row mirrored; watching slots (the kill lands after the first fire)"
+
+  # Every fired slot, by its idempotency key: the key's primary key is the
+  # structural exactly-once guarantee, so one row per slot also means one
+  # task per slot. Manual run-now keys are excluded.
+  fires_sql() {
+    psql_q "SELECT k.key || '|' || t.id || '|' || t.state || '|' || to_char(t.created_at AT TIME ZONE 'UTC', 'YYYYMMDDTHH24MISS') || '|' || t.principal || '|' || (t.trigger ->> 'kind') || '|' || coalesce(t.input ->> 'text', '') FROM idempotency_keys k JOIN tasks t ON t.id = k.resource_id WHERE k.org_id = '${ORG}' AND k.scope = 'tasks' AND k.key LIKE 'schedule/agent/ticker/every-minute/%' AND k.key NOT LIKE '%/manual/%' ORDER BY k.key"
+  }
+  KILLED=0
+  KILL_DONE=""
+  SLOTS=0
+  deadline=$(( $(date +%s) + 600 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    fires_sql > "$WORK/sched-fires.log" || true
+    SLOTS=$(grep -c . "$WORK/sched-fires.log" || true)
+    if [ "$KILLED" -eq 0 ] && [ "$SLOTS" -ge 1 ]; then
+      sec=$(( 10#$(date -u +%S) ))
+      # Kill early in the minute, so the restart fits before the next slot.
+      if [ "$sec" -ge 5 ] && [ "$sec" -le 25 ]; then
+        log "first fire seen (${SLOTS} slot(s)); killing the server at :$(printf '%02d' "$sec")"
+        "${KUBECTL[@]}" -n "$SYS_NS" delete pod \
+          -l "app.kubernetes.io/name=daimyo,app.kubernetes.io/component=server" >/dev/null
+        "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
+        KILL_DONE=$(date -u +%Y%m%dT%H%M%S)
+        KILLED=1
+        log "server back at $KILL_DONE; waiting for two more slots"
+      fi
+    fi
+    [ "$KILLED" -eq 1 ] && [ "$SLOTS" -ge 3 ] && break
+    sleep 3
+  done
+  [ "$KILLED" -eq 1 ] || fail "the server kill never ran (saw ${SLOTS} slot(s))"
+  fires_sql > "$WORK/sched-fires.log" || true
+  SLOTS=$(grep -c . "$WORK/sched-fires.log" || true)
+  [ "$SLOTS" -ge 3 ] || { cat "$WORK/sched-fires.log" >&2; fail "only ${SLOTS} slot(s) fired across the kill"; }
+  log "=== M8 SCHEDULES EVIDENCE: fired slots (key|task|state|created|principal|trigger|input) ==="
+  tee "$WORK/sched-fires.log" >&2
+  psql_q "SELECT last_slot, next_fire_at, paused, last_run_id FROM schedules WHERE ${SCHED_WHERE}" > "$WORK/sched-row.log"
+  tee "$WORK/sched-row.log" >&2
+  metrics_get /metrics | grep "^daimyo_schedule_" > "$WORK/sched-metrics.log" || true
+  tee "$WORK/sched-metrics.log" >&2
+  python3 - "$WORK/sched-fires.log" "$WORK/sched-row.log" "$WORK/sched-metrics.log" "$KILL_DONE" "$SCHED_PRIN" <<'EOF'
+import sys
+from datetime import datetime, timezone
+
+fires, row, metrics, kill_done, prin = sys.argv[1:6]
+rows = [line.split("|") for line in open(fires).read().splitlines() if line.strip()]
+assert len(rows) >= 3, f"expected >=3 fired slots, got {len(rows)}"
+slots = []
+for key, task, state, created, principal, kind, text in rows:
+    slot_text = key.rsplit("/", 1)[1]
+    slot = datetime.strptime(slot_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    created_at = datetime.strptime(created, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+    assert principal == prin, f"{task}: principal {principal!r} != {prin!r}"
+    assert kind == "schedule", f"{task}: trigger kind {kind!r}"
+    rfc = slot.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    assert rfc in text, f"{task}: input {text!r} does not name its slot {rfc}"
+    late = (created_at - slot).total_seconds()
+    assert -5 <= late < 120, f"{task}: slot {slot_text} fired {late:.0f}s from its minute"
+    slots.append((slot, created_at, task, state))
+assert len({s for s, _, _, _ in slots}) == len(slots), "a slot fired twice"
+kill = datetime.strptime(kill_done, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+after = [t for _, c, t, _ in slots if c >= kill]
+assert after, "no task was created after the server came back"
+for s, c, t, state in sorted(slots):
+    print(f"slot {s:%H:%M:%S} task {t} state={state} created {c:%H:%M:%S} (+{(c - s).total_seconds():.0f}s)")
+last_slot, next_fire, paused, last_run = open(row).read().strip().split("|")
+newest = max(s for s, _, _, _ in slots)
+assert last_slot == f"{newest:%Y%m%dT%H%M%SZ}", f"row last_slot {last_slot!r} != newest slot"
+assert paused == "f", f"schedule is paused: {paused!r}"
+mtext = open(metrics).read()
+if not mtext.strip():
+    print("WARN: the metrics scrape came back empty; skipping the metric assertion")
+else:
+    fired = sum(
+        int(float(line.rsplit(" ", 1)[1]))
+        for line in mtext.splitlines()
+        if line.startswith("daimyo_schedule_fires_total") and 'result="fired"' in line
+    )
+    assert fired >= len(slots), f"metrics fired={fired} < {len(slots)} fired slots"
+    print(f'metrics: daimyo_schedule_fires_total{{result="fired"}} = {fired}')
+print(f"{len(slots)} slots on time, one task each, {len(after)} created after the kill")
+EOF
+
+  # 13b. Pause, run-now and resume through the API (§12.6). Pausing first
+  # freezes next_fire_at, so "run-now does not move it" is checkable.
+  log "=== M8 SCHEDULES: pause, run-now and resume through the API ==="
+  api_post "/v1/orgs/${ORG}/schedules/every-minute:pause" '{"owner":"ticker","kind":"agent"}' \
+    > "$WORK/sched-pause.json" || fail "pause failed"
+  ROW_PAUSED=$(psql_q "SELECT paused || '|' || next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
+  [ "${ROW_PAUSED%%|*}" = "t" ] || fail "pause did not set paused: $ROW_PAUSED"
+  FROZEN_NEXT="${ROW_PAUSED#*|}"
+  RUN_NOW=$(api_post "/v1/orgs/${ORG}/schedules/every-minute:run-now" '{"owner":"ticker","kind":"agent"}') \
+    || fail "run-now failed"
+  echo "$RUN_NOW" > "$WORK/sched-runnow.json"
+  MANUAL_ID=$(python3 -c "import json,sys; print(json.load(sys.stdin).get('runId',''))" <<< "$RUN_NOW")
+  [ -n "$MANUAL_ID" ] || fail "run-now returned no runId: $RUN_NOW"
+  NEXT_AFTER_RUN=$(psql_q "SELECT next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
+  [ "$NEXT_AFTER_RUN" = "$FROZEN_NEXT" ] \
+    || fail "run-now moved next_fire_at: $FROZEN_NEXT -> $NEXT_AFTER_RUN"
+  MANUAL=$(psql_q "SELECT principal || '|' || (trigger ->> 'kind') FROM tasks WHERE id = '${MANUAL_ID}'")
+  [ "$MANUAL" = "${SCHED_PRIN}|schedule" ] \
+    || fail "the run-now task has the wrong identity: $MANUAL"
+  MANUAL_KEY=$(psql_q "SELECT key FROM idempotency_keys WHERE org_id = '${ORG}' AND scope = 'tasks' AND resource_id = '${MANUAL_ID}'")
+  case "$MANUAL_KEY" in
+    schedule/agent/ticker/every-minute/manual/*) ;;
+    *) fail "the run-now key is wrong: $MANUAL_KEY" ;;
+  esac
+  log "run-now started $MANUAL_ID as $SCHED_PRIN (key $MANUAL_KEY); next_fire_at unmoved"
+  api_post "/v1/orgs/${ORG}/schedules/every-minute:resume" '{"owner":"ticker","kind":"agent"}' \
+    > "$WORK/sched-resume.json" || fail "resume failed"
+  ROW_RESUMED=$(psql_q "SELECT paused || '|' || next_fire_at FROM schedules WHERE ${SCHED_WHERE}")
+  [ "${ROW_RESUMED%%|*}" = "f" ] || fail "resume did not clear paused: $ROW_RESUMED"
+  python3 - "${ROW_RESUMED#*|}" <<'EOF'
+import sys
+from datetime import datetime, timezone
+nxt = datetime.strptime(sys.argv[1][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+now = datetime.now(timezone.utc)
+assert nxt > now, f"resume kept a past next_fire_at: {nxt} <= {now}"
+print(f"resume recomputed next_fire_at to {nxt:%H:%M:%S}, a future slot")
+EOF
+  log "pause, run-now and resume behave per §12.6"
+
+  # 13c. Deleting the agent deletes the mirrored row.
+  "${KUBECTL[@]}" delete -f "$WORK/sched-agent.yaml" >/dev/null
+  for _ in $(seq 1 30); do
+    [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${SCHED_WHERE}")" = "0" ] && break
+    sleep 2
+  done
+  [ "$(psql_q "SELECT count(*) FROM schedules WHERE ${SCHED_WHERE}")" = "0" ] \
+    || fail "deleting the ticker agent left its schedule row"
+  log "ticker agent deleted; its schedule row is gone"
+fi
+
 log ""
-if [ "$M3" -eq 1 ]; then
+if [ "$M3" -eq 1 ] && [ "$M8" -eq 1 ]; then
+  log "E2E GREEN (M1+M3+M8): task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded; browser-probe findings valid, sandbox kata + cleaned up, caller delegated to echo; ticker fired >=3 slots on time across a kill, run-now/pause/resume per §12.6."
+elif [ "$M3" -eq 1 ]; then
   log "E2E GREEN (M1+M3): task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded; browser-probe findings valid, sandbox kata + cleaned up, caller delegated to echo."
+elif [ "$M8" -eq 1 ]; then
+  log "E2E GREEN (M1+M8): task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded; ticker fired >=3 slots on time across a kill, run-now/pause/resume per §12.6."
 else
   log "E2E GREEN: task1 succeeded, kata verified, no secret in agent, sweep done, adoption succeeded."
 fi

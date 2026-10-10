@@ -1,0 +1,43 @@
+# Ticker agent for the M8 schedules gate (§12.6).
+#
+# The echo image with one operation and one 1-minute schedule, rendered per
+# run with `E2E_ORG`, `E2E_INSTANCE` and `E2E_AGENT_IMAGE` the way
+# org-agent.yaml is. The gate watches three slots fire across a server kill
+# and deletes this agent afterwards, which deletes the mirrored schedule row.
+#
+# The schedule input is CEL over `{scheduledAt}`, so every tick's task input
+# names its own slot: the gate matches tasks to slots without trusting the
+# schedule row alone.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: ticker
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  project: marrow
+  description: Echoes one tick per minute.
+  contract: v1
+  image: E2E_AGENT_IMAGE
+  resources: {cpu: "250m", memory: 256Mi, workspace: 512Mi}
+  operations:
+    - name: say
+      inputSchema: {type: object}
+      outputSchema:
+        type: object
+        required: [echo]
+        properties: {echo: {type: object}}
+  config: {bundle: echo, version: 1}
+  grants:
+    - name: models
+      model: {models: [e2e-fake], budgetUsd: 1}
+  endpoints:
+    stable: {revision: latest}
+  schedules:
+    - name: every-minute
+      cron: "* * * * *"
+      timezone: UTC
+      operation: say
+      input: '{"text": "tick " + scheduledAt}'
