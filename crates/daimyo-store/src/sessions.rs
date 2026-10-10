@@ -270,6 +270,26 @@ pub async fn set_pod_handle(
     Ok(())
 }
 
+/// Takes the session's pod for its release: clears `pod_handle` and returns
+/// what it held, in one statement (§11a.2).
+///
+/// The row lock serializes racing takers and the second one re-reads the
+/// cleared row, so of every replica releasing one session exactly one gets
+/// the handle; the others get `None` and leave the pod alone.
+pub async fn take_pod_handle(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Value>> {
+    let taken = sqlx::query_scalar!(
+        "UPDATE sessions AS s SET pod_handle = NULL, updated_at = now() \
+         FROM (SELECT id, pod_handle FROM sessions \
+               WHERE id = $1 AND pod_handle IS NOT NULL FOR UPDATE) AS held \
+         WHERE s.id = held.id \
+         RETURNING held.pod_handle AS \"pod_handle?\"",
+        id.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(taken.flatten())
+}
+
 /// Records the agent's last `checkpoint` event state.
 pub async fn set_checkpoint(
     conn: &mut PgConnection,

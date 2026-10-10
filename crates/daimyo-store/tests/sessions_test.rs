@@ -158,9 +158,20 @@ async fn session_crud_round_trips() {
         row.pod_handle,
         Some(json!({"pod": "seven30-tasks/session-01j"}))
     );
-    sessions::set_pod_handle(&mut conn, &session.parse().unwrap(), None)
+    // Exactly one taker gets the handle; the row is cleared by the take.
+    let taken = sessions::take_pod_handle(&mut conn, &session.parse().unwrap())
         .await
-        .expect("clear handle");
+        .expect("take");
+    assert_eq!(taken, Some(json!({"pod": "seven30-tasks/session-01j"})));
+    let again = sessions::take_pod_handle(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("take again");
+    assert_eq!(again, None, "a second taker finds nothing");
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert!(row.pod_handle.is_none());
 
     // Checkpoint events and saved workspaces.
     sessions::set_checkpoint(

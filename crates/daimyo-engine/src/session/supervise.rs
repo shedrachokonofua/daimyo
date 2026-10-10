@@ -291,12 +291,10 @@ impl Guard {
             self.check_lease()?;
             self.reload().await?;
             if self.row.state == SessionState::Closed {
-                // The closing call saves and tears down as well. Each side
-                // saves before it tears down, so one save lands first.
-                if let Err(err) = self.snapshot().await {
-                    warn!(session = %self.row.id, error = %err, "saving the workspace on close failed");
-                }
-                self.tear_down().await;
+                // The closing call releases the pod as well; whichever side
+                // takes it saves and tears down, the other leaves it alone.
+                // Trying here covers a closing replica that died first.
+                release_pod(&self.deps, &self.session()?).await;
                 return Ok(());
             }
             if self.row.expires_at <= Utc::now() {
@@ -936,7 +934,10 @@ impl Guard {
 
     /// Packs `/workspace` through the sidecar and records the new object (§11a.2).
     async fn snapshot(&mut self) -> Result<(), String> {
-        if let Some((key, seq)) = save_workspace(&self.deps, &self.row).await? {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(());
+        };
+        if let Some((key, seq)) = save_workspace(&self.deps, &self.row, &handle).await? {
             self.row.workspace_ref = Some(key);
             self.row.snapshot_seq = seq;
         }
@@ -1102,10 +1103,10 @@ impl Guard {
         Ok(())
     }
 
-    /// Closes a session whose lifetime ran out (§11a.2).
+    /// Closes a session whose lifetime ran out (§11a.2), then releases its
+    /// pod like any close: the save, the teardown and the revocation happen
+    /// once, on whichever side takes the pod.
     async fn close_expired(&mut self) -> Result<(), String> {
-        self.snapshot().await.ok();
-        self.tear_down().await;
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1113,17 +1114,27 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        sessions::transition(&mut tx, &session, self.row.state, SessionState::Closed)
+        let moved = sessions::transition(&mut tx, &session, self.row.state, SessionState::Closed)
             .await
             .map_err(|e| e.to_string())?;
-        // The closed event follows the turns it ends in the session log.
-        let ended = end_open_turns(&mut tx, &session).await?;
-        self.emit(&mut tx, SessionState::Closed).await?;
+        // A close that committed first ends the turns and logs the event.
+        let ended = if moved {
+            // The closed event follows the turns it ends in the session log.
+            let ended = end_open_turns(&mut tx, &session).await?;
+            self.emit(&mut tx, SessionState::Closed).await?;
+            ended
+        } else {
+            Vec::new()
+        };
         tx.commit().await.map_err(|e| e.to_string())?;
-        for task in &ended {
-            crate::completion::settle_terminal(&self.deps, task).await;
+        self.row.state = SessionState::Closed;
+        release_pod(&self.deps, &session).await;
+        if moved {
+            for task in &ended {
+                crate::completion::settle_terminal(&self.deps, task).await;
+            }
+            super::transcript::archive(&self.deps, &session).await;
         }
-        super::transcript::archive(&self.deps, &session).await;
         Ok(())
     }
 
@@ -1514,11 +1525,9 @@ pub(super) async fn end_open_turns(
     Ok(ended)
 }
 
-/// Finishes what a committed close left (§11a.2): the workspace is saved,
-/// then the pod deleted and the grants revoked, here, whether or not a
-/// supervisor holds the session; the turns [`end_open_turns`] ended are
-/// settled and the session is archived. A failed or timed-out save is
-/// logged and counted, and the pod still goes.
+/// Finishes what a committed close left (§11a.2): the pod is released
+/// ([`release_pod`]) whether or not a supervisor holds the session, the
+/// turns [`end_open_turns`] ended are settled and the session is archived.
 ///
 /// It runs off the closing request: the close has committed, and the save
 /// alone may take up to [`EngineConfig::snapshot_timeout`].
@@ -1531,20 +1540,47 @@ pub(super) fn release_closed(deps: &Arc<EngineDeps>, session: SessionId, ended: 
 
 /// [`release_closed`]'s work, awaited.
 async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
+    release_pod(deps, session).await;
+    for task in ended {
+        crate::completion::settle_terminal(deps, task).await;
+    }
+    super::transcript::archive(deps, session).await;
+}
+
+/// Releases a closed session's pod exactly once across replicas: takes the
+/// pod handle ([`sessions::take_pod_handle`]), saves the workspace through
+/// it, deletes the pod and revokes the grants. A caller that finds the pod
+/// already taken (the closing call and the supervisor both try) does
+/// nothing; the sweep revokes a closed session's grants if no one releases
+/// it. A failed or timed-out save is logged and counted, and the pod still
+/// goes.
+async fn release_pod(deps: &EngineDeps, session: &SessionId) {
+    let taken = match deps.store.engine_tx().await {
+        Ok(mut tx) => match sessions::take_pod_handle(&mut tx, session).await {
+            Ok(handle) => tx.commit().await.ok().and(handle),
+            Err(err) => {
+                warn!(%session, error = %err, "taking the closed session's pod failed");
+                None
+            }
+        },
+        Err(err) => {
+            warn!(%session, error = %err, "taking the closed session's pod failed");
+            None
+        }
+    };
+    let Some(handle) = taken.map(Handle) else {
+        return;
+    };
     let row = match deps.store.engine_tx().await {
         Ok(mut tx) => sessions::get(&mut tx, session).await.ok().flatten(),
         Err(_) => None,
     };
     if let Some(row) = &row
-        && let Err(err) = save_workspace(deps, row).await
+        && let Err(err) = save_workspace(deps, row, &handle).await
     {
         warn!(%session, error = %err, "saving the workspace on close failed");
     }
-    tear_down_pod(deps, session, row.and_then(|row| row.pod_handle)).await;
-    for task in ended {
-        crate::completion::settle_terminal(deps, task).await;
-    }
-    super::transcript::archive(deps, session).await;
+    tear_down_pod(deps, session, Some(handle.0)).await;
 }
 
 /// Packs the session's `/workspace` through its pod's sidecar into the org
@@ -1553,10 +1589,8 @@ async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) 
 async fn save_workspace(
     deps: &EngineDeps,
     row: &sessions::SessionRow,
+    handle: &Handle,
 ) -> Result<Option<(String, i32)>, String> {
-    let Some(handle) = row.pod_handle.clone().map(Handle) else {
-        return Ok(None);
-    };
     let Some(archive) = &deps.archive else {
         return Ok(None);
     };
@@ -1583,7 +1617,7 @@ async fn save_workspace(
     ];
     let recorded = match deps
         .backend
-        .exec_in_sidecar(&handle, &args, deps.cfg.snapshot_timeout)
+        .exec_in_sidecar(handle, &args, deps.cfg.snapshot_timeout)
         .await
     {
         // The exec status says the command exited 0; the result line on

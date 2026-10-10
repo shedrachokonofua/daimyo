@@ -2370,3 +2370,104 @@ async fn a_hot_session_idle_across_sweeps_keeps_its_single_grant_set() {
     );
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-1"]);
 }
+
+/// A [`FakeBackend`] shared by two replicas that counts sidecar execs and
+/// pod deletions; each exec takes a moment, as an upload does, so two
+/// releases of one close would overlap.
+struct CountingBackend {
+    inner: FakeBackend,
+    execs: std::sync::atomic::AtomicUsize,
+    finishes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Backend for CountingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.finishes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// The qa double save (24 saves for 12 closes): the closing call's release
+/// and the supervisor that saw the session closed each saved the workspace
+/// and deleted the pod. With replica A supervising and the close made on
+/// replica B, the pod is now saved once and deleted once.
+#[tokio::test]
+async fn a_close_on_another_replica_saves_and_tears_down_once() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(CountingBackend {
+        inner: FakeBackend::new(),
+        execs: std::sync::atomic::AtomicUsize::new(0),
+        finishes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let first = deps_with(&harness, backend.clone(), true).await;
+    let second = deps_with(&harness, backend.clone(), true).await;
+    let created = Sessions::new(first.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine_a, shutdown_a) = start(first.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let handle = Handle(harness.row(&created.id).await.pod_handle.expect("a pod"));
+    let (engine_b, shutdown_b) = start(second.clone());
+
+    Sessions::new(second.clone())
+        .close(&harness.principal(), &created.id)
+        .await
+        .expect("closed");
+    until_pod_gone(backend.as_ref(), &handle).await;
+    let row = until_row(&harness, &created.id, |row| row.workspace_ref.is_some()).await;
+    // Both sides have had time to try: A polls every 20 ms, and a second
+    // save would take 300 ms.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    shutdown_a.cancel();
+    shutdown_b.cancel();
+    engine_a.await.expect("stops");
+    engine_b.await.expect("stops");
+
+    let ordering = std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(backend.execs.load(ordering), 1, "one save per close");
+    assert_eq!(backend.finishes.load(ordering), 1, "one teardown per close");
+    assert_eq!(row.snapshot_seq, 1, "{row:?}");
+    let saved = |deps: &EngineDeps| {
+        deps.metrics
+            .render()
+            .contains(r#"daimyo_session_snapshots_total{org="seven30",outcome="saved"} 1"#)
+    };
+    assert!(
+        saved(&first) ^ saved(&second),
+        "exactly one replica counts the save"
+    );
+    assert_eq!(
+        harness.keys.deleted(),
+        vec!["key-1"],
+        "the grants are revoked once"
+    );
+}

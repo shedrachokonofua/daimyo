@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sessions AS s SET pod_handle = NULL, updated_at = now() FROM (SELECT id, pod_handle FROM sessions WHERE id = $1 AND pod_handle IS NOT NULL FOR UPDATE) AS held WHERE s.id = held.id RETURNING held.pod_handle AS \"pod_handle?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pod_handle?",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "pod_handle"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ab0aa563293072f52a5b06637c1fc5e397c3adcdeb933e39cfc6732d83b70205"
+}
