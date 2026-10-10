@@ -1,10 +1,4 @@
-# Generated from the kube-derive CRD structs in crates/daimyo-types/src/crd.rs
-# (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) via
-# `CustomResourceExt::crd` — the same call the `daimyo-server crds` subcommand
-# (bins/daimyo-server/src/wiring.rs: `crds_yaml`) makes, also available as
-# `cargo run -p daimyo-types --example crds`. Re-running either must reproduce
-# these files. Do not edit by hand. Installed by Helm 3 (crds/ directory, not
-# templated).
+---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -237,6 +231,36 @@ spec:
                     name:
                       description: Grant name; also the `DAIMYO_HTTP_<NAME>_URL` variable name.
                       type: string
+                    s3:
+                      description: A prefix-scoped credential for the org bucket (section 9.1).
+                      nullable: true
+                      properties:
+                        prefixes:
+                          description: The prefixes the grant may reach.
+                          items:
+                            description: |-
+                              One prefix an s3 grant allows (section 9.1, section 11c.2).
+
+                              `prefix` is a section 11c.1 prefix and may contain the placeholders
+                              `<self>` and `<owner>`, which the broker resolves when it mints the grant.
+                            properties:
+                              access:
+                                description: Whether the prefix may be written.
+                                enum:
+                                - read
+                                - write
+                                type: string
+                              prefix:
+                                description: The object-key prefix, with optional `<self>` and `<owner>` placeholders.
+                                type: string
+                            required:
+                            - access
+                            - prefix
+                            type: object
+                          type: array
+                      required:
+                      - prefixes
+                      type: object
                   required:
                   - name
                   type: object

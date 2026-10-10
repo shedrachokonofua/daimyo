@@ -256,6 +256,23 @@ pub mod env {
             .collect();
         Some(serde_json::to_string(&servers).expect("the JSON list is serializable"))
     }
+
+    /// `AWS_ENDPOINT_URL` for an `s3` grant: the sidecar endpoint (section 9.1).
+    pub const AWS_ENDPOINT_URL: &str = "AWS_ENDPOINT_URL";
+    /// `AWS_REGION` for an `s3` grant.
+    pub const AWS_REGION: &str = "AWS_REGION";
+    /// `AWS_ACCESS_KEY_ID` for an `s3` grant. A dummy: the sidecar never
+    /// forwards it and re-signs with the server-held credential (section 9.1).
+    pub const AWS_ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
+    /// `AWS_SECRET_ACCESS_KEY` for an `s3` grant. A dummy, like the key id.
+    pub const AWS_SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
+    /// The dummy credentials an `s3` grant puts in the agent environment.
+    ///
+    /// They authenticate the agent to its own sidecar only. The sidecar
+    /// strips them and re-signs upstream, so they grant nothing elsewhere.
+    pub const S3_DUMMY_KEY: &str = "daimyo";
+    /// The dummy secret paired with [`S3_DUMMY_KEY`].
+    pub const S3_DUMMY_SECRET: &str = "daimyo";
 }
 
 /// The ports the sidecar and the agent listen on (§9, §13.1).
@@ -270,6 +287,8 @@ pub mod ports {
     pub const HTTP: u16 = 15004;
     /// Sidecar mcp grant proxy port.
     pub const MCP: u16 = 15006;
+    /// Sidecar s3 grant proxy port (section 9.1).
+    pub const S3: u16 = 15007;
     /// Sidecar readiness port.
     pub const READINESS: u16 = 15000;
     /// Agent A2A and readiness port.

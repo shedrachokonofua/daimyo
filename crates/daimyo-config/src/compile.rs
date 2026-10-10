@@ -808,6 +808,7 @@ mod tests {
             git: None,
             http: None,
             mcp: None,
+            s3: None,
         }];
         spec
     }

@@ -275,6 +275,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
                 git: None,
                 http: None,
                 mcp: None,
+                s3: None,
             }],
             sandboxes: Vec::new(),
             calls: Vec::new(),

@@ -691,6 +691,7 @@ fn model_grant() -> GrantSpec {
         git: None,
         http: None,
         mcp: None,
+        s3: None,
     }
 }
 
@@ -2309,6 +2310,7 @@ async fn a_grant_mint_failure_ends_the_task_in_failed_start_without_an_orphan_ke
             },
         }),
         mcp: None,
+        s3: None,
     };
     let mut tx = harness.store.engine_tx().await.expect("tx");
     seed_agent_with_grants(
@@ -2691,6 +2693,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                 git: None,
                 http: None,
                 mcp: None,
+                s3: None,
             },
             GrantSpec {
                 name: "web".to_owned(),
@@ -2704,6 +2707,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                     }),
                     tools: Some(vec!["browser_open".to_owned()]),
                 }),
+                s3: None,
             },
         ],
         sandboxes: Vec::new(),

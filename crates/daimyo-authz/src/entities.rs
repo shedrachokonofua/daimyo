@@ -314,6 +314,25 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             org_entity(org.as_str()),
             child("Dataset", name, org.as_str(), "Org", org.as_str()),
         ],
+        Resource::File {
+            org,
+            key,
+            owner,
+            project,
+            prefix,
+        } => vec![
+            org_entity(org.as_str()),
+            with_attrs(
+                "File",
+                key,
+                &[
+                    ("owner", str_expr(owner)),
+                    ("project", str_expr(project)),
+                    ("prefix", str_expr(prefix)),
+                ],
+                &[("Org", org.as_str())],
+            ),
+        ],
         Resource::Session {
             org,
             project,
@@ -367,6 +386,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::SandboxClass { class, .. } => uid("SandboxClass", class),
         Resource::Artifact { id, .. } => uid("Artifact", id),
         Resource::Dataset { name, .. } => uid("Dataset", name),
+        Resource::File { key, .. } => uid("File", key),
         Resource::Session { session, .. } => uid("Session", session.as_str()),
     }
 }

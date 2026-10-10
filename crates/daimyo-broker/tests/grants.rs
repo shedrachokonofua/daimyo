@@ -169,6 +169,7 @@ fn git_grant(access: GitAccess) -> GrantSpec {
         }),
         http: None,
         mcp: None,
+        s3: None,
     }
 }
 
@@ -189,6 +190,7 @@ fn http_grant() -> GrantSpec {
             },
         }),
         mcp: None,
+        s3: None,
     }
 }
 
@@ -213,6 +215,7 @@ fn mcp_secret_grant() -> GrantSpec {
             }),
             tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
         }),
+        s3: None,
     }
 }
 
@@ -230,6 +233,7 @@ fn mcp_task_token_grant() -> GrantSpec {
             }),
             tools: None,
         }),
+        s3: None,
     }
 }
 
@@ -245,6 +249,7 @@ fn mcp_unauthenticated_grant() -> GrantSpec {
             auth: None,
             tools: Some(vec!["scrape".into(), "search_web".into()]),
         }),
+        s3: None,
     }
 }
 

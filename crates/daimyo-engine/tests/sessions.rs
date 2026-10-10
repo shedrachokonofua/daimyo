@@ -306,6 +306,7 @@ async fn seed(
             git: None,
             http: None,
             mcp: None,
+            s3: None,
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),

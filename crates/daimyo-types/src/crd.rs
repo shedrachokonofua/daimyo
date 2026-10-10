@@ -621,6 +621,38 @@ pub struct McpGrant {
     pub tools: Option<Vec<String>>,
 }
 
+/// The access an s3 prefix grants (section 9.1). write includes read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum S3Access {
+    /// Read objects and list under the prefix.
+    Read,
+    /// Read and write objects under the prefix.
+    Write,
+}
+
+/// One prefix an s3 grant allows (section 9.1, section 11c.2).
+///
+/// `prefix` is a section 11c.1 prefix and may contain the placeholders
+/// `<self>` and `<owner>`, which the broker resolves when it mints the grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct S3Prefix {
+    /// The object-key prefix, with optional `<self>` and `<owner>` placeholders.
+    pub prefix: String,
+    /// Whether the prefix may be written.
+    pub access: S3Access,
+}
+
+/// An s3 grant declaration (section 9.1).
+///
+/// The credential is the org bucket server-held key and never enters the VM;
+/// the sidecar re-signs each request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct S3Grant {
+    /// The prefixes the grant may reach.
+    pub prefixes: Vec<S3Prefix>,
+}
+
 /// A grant an agent declares; exactly one of the variants is set (§6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GrantSpec {
@@ -638,6 +670,9 @@ pub struct GrantSpec {
     /// An MCP server credential with an optional tool allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpGrant>,
+    /// A prefix-scoped credential for the org bucket (section 9.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<S3Grant>,
 }
 
 impl GrantSpec {

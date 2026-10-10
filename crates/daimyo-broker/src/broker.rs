@@ -37,11 +37,30 @@ const KIND_HTTP: &str = "http";
 /// `grants_issued.kind` for an mcp grant.
 const KIND_MCP: &str = "mcp";
 
+/// `grants_issued.kind` for an s3 grant (§9.1).
+const KIND_S3: &str = "s3";
+
 /// Key of the org's GitLab bot token inside `orgs/<org>/gitlab` (Q1).
 const GITLAB_TOKEN_KEY: &str = "token";
 
 /// `grants_issued.kind` and grants-file name of the implicit Daimyo API grant.
 const KIND_DAIMYO_API: &str = "daimyo_api";
+
+/// The server-held S3 credential an `s3` grant is re-signed with (§9.1).
+///
+/// It never enters the task VM: the sidecar holds it and re-signs each
+/// request the agent makes to `127.0.0.1:15007`.
+#[derive(Clone, Debug)]
+pub struct S3Upstream {
+    /// S3 API endpoint, path-style.
+    pub endpoint: Url,
+    /// Access key id.
+    pub access_key_id: String,
+    /// Secret access key.
+    pub secret_access_key: String,
+    /// Signing region.
+    pub region: String,
+}
 
 /// Where the broker sends model, git and Daimyo API grants.
 #[derive(Clone, Debug)]
@@ -52,6 +71,9 @@ pub struct BrokerConfig {
     pub api_upstream: Url,
     /// Git host base URL used when the org sets no `spec.git.baseUrl` (Q2).
     pub git_upstream: Url,
+    /// The server-held S3 credential an `s3` grant is re-signed with (§9.1):
+    /// endpoint, access key id, secret, region. `None` refuses to mint one.
+    pub storage: Option<S3Upstream>,
 }
 
 impl BrokerConfig {
@@ -62,6 +84,7 @@ impl BrokerConfig {
             litellm_upstream,
             api_upstream,
             git_upstream,
+            storage: None,
         }
     }
 }
@@ -174,8 +197,8 @@ impl Broker {
     ) -> Result<Vec<IssuedGrant>> {
         let mut issued = Vec::with_capacity(grants.len() + 1);
         for spec in grants {
-            match (&spec.model, &spec.git, &spec.http, &spec.mcp) {
-                (Some(model), None, None, None) => {
+            match (&spec.model, &spec.git, &spec.http, &spec.mcp, &spec.s3) {
+                (Some(model), None, None, None, None) => {
                     let (key_id, token) = self
                         .models
                         .create(ModelKeyRequest::new(
@@ -194,7 +217,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, Some(git_grant), None, None) => {
+                (None, Some(git_grant), None, None, None) => {
                     let token = self
                         .secrets
                         .read(&gitlab_secret_path(&task.org), GITLAB_TOKEN_KEY)
@@ -208,7 +231,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, None, Some(http), None) => {
+                (None, None, Some(http), None, None) => {
                     let token = self
                         .secrets
                         .read(&http.secret.path, &http.secret.key)
@@ -222,7 +245,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, None, None, Some(mcp)) => {
+                (None, None, None, Some(mcp), None) => {
                     let credential = self
                         .mcp_credential(task, mcp, operation, act.clone())
                         .await?;
@@ -233,6 +256,11 @@ impl Broker {
                         credential,
                         tools: mcp.tools.clone(),
                     });
+                }
+                (None, None, None, None, Some(s3)) => {
+                    let grant = self.s3_grant(conn, task, spec, s3).await?;
+                    recorder.record(conn, &spec.name, KIND_S3, None).await?;
+                    issued.push(grant);
                 }
                 _ => {
                     return Err(BrokerError::AmbiguousGrant {
@@ -442,6 +470,160 @@ fn gitlab_secret_path(org: &OrgName) -> String {
     format!("orgs/{org}/gitlab")
 }
 
+impl Broker {
+    /// Resolves an `s3` grant into the concrete grant the sidecar holds (§9.1).
+    ///
+    /// `<self>` and `<owner>` are replaced here, so the sidecar only ever
+    /// sees prefixes it can compare literally. `<owner>` is the `sub` of the
+    /// principal that created the task.
+    async fn s3_grant(
+        &self,
+        conn: &mut PgConnection,
+        task: &TaskContext,
+        spec: &GrantSpec,
+        s3: &daimyo_types::crd::S3Grant,
+    ) -> Result<IssuedGrant> {
+        let storage = self.cfg.storage.as_ref().ok_or_else(|| {
+            BrokerError::Model(format!(
+                "grant {}: the server has no S3 credential to mint an s3 grant",
+                spec.name
+            ))
+        })?;
+        let bucket = org_bucket(conn, &task.org).await?.ok_or_else(|| {
+            BrokerError::Model(format!(
+                "grant {}: org {} has no storage bucket",
+                spec.name, task.org
+            ))
+        })?;
+        let owner = task_owner(conn, &task.id).await?;
+        let prefixes = resolve_s3_prefixes(&s3.prefixes, task, owner.as_deref())
+            .map_err(|reason| BrokerError::Model(format!("grant {}: {reason}", spec.name)))?;
+        Ok(IssuedGrant::S3 {
+            name: spec.name.clone(),
+            endpoint: storage.endpoint.clone(),
+            bucket,
+            region: storage.region.clone(),
+            prefixes,
+            access_key_id: storage.access_key_id.clone(),
+            secret_access_key: SecretString::new(storage.secret_access_key.clone()),
+        })
+    }
+}
+
+/// The org's bucket: `spec.storage.bucket` of the mirrored org row (§11c.1).
+async fn org_bucket(conn: &mut PgConnection, org: &OrgName) -> Result<Option<String>> {
+    let bucket = daimyo_store::orgs::get(conn, org.as_str())
+        .await?
+        .and_then(|row| {
+            row.spec
+                .get("storage")
+                .and_then(|storage| storage.get("bucket"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    Ok(bucket)
+}
+
+/// The `sub` of the principal that created the task, when the row exists.
+async fn task_owner(conn: &mut PgConnection, task: &TaskId) -> Result<Option<String>> {
+    let owner = daimyo_store::tasks::get(conn, task)
+        .await?
+        .map(|row| row.principal);
+    Ok(owner)
+}
+
+/// Replaces `<self>` and `<owner>` in an `s3` grant's prefixes (§11c.2).
+///
+/// `<self>` expands to the task's own `agents/<agent>/`, `tasks/<id>/` and,
+/// for a session turn, `sessions/<id>/`. `<owner>` expands to the creating
+/// caller's `users/<sub>/`. A prefix that names an unknown placeholder, or
+/// that is not a §11c.1 prefix once resolved, is refused.
+fn resolve_s3_prefixes(
+    prefixes: &[daimyo_types::crd::S3Prefix],
+    task: &TaskContext,
+    owner: Option<&str>,
+) -> std::result::Result<Vec<daimyo_types::crd::S3Prefix>, String> {
+    if prefixes.is_empty() {
+        return Err("an s3 grant needs at least one prefix".to_owned());
+    }
+    let mut resolved = Vec::new();
+    for prefix in prefixes {
+        if prefix.prefix.contains('<') && !known_placeholders(&prefix.prefix) {
+            return Err(format!(
+                "prefix {:?} has an unknown placeholder",
+                prefix.prefix
+            ));
+        }
+        for one in expand_prefix(&prefix.prefix, task, owner)? {
+            daimyo_types::files::normalize(&one)
+                .map_err(|err| format!("prefix {one:?} is not a valid object prefix: {err}"))?;
+            if !daimyo_types::files::PREFIXES
+                .iter()
+                .any(|root| one.starts_with(root))
+            {
+                return Err(format!("prefix {one:?} is outside the org storage layout"));
+            }
+            resolved.push(daimyo_types::crd::S3Prefix {
+                prefix: one,
+                access: prefix.access,
+            });
+        }
+    }
+    Ok(resolved)
+}
+
+/// Whether every `<…>` in `prefix` is `<self>` or `<owner>`.
+fn known_placeholders(prefix: &str) -> bool {
+    let mut rest = prefix;
+    while let Some(start) = rest.find('<') {
+        let Some(end) = rest[start..].find('>').map(|at| start + at) else {
+            return false;
+        };
+        if !matches!(&rest[start..=end], "<self>" | "<owner>") {
+            return false;
+        }
+        rest = &rest[end + 1..];
+    }
+    true
+}
+
+/// Expands one declared prefix into the concrete prefixes it names.
+fn expand_prefix(
+    prefix: &str,
+    task: &TaskContext,
+    owner: Option<&str>,
+) -> std::result::Result<Vec<String>, String> {
+    let owner = owner
+        .and_then(|owner| owner.strip_prefix("user:"))
+        .filter(|sub| !sub.is_empty());
+    if prefix.contains("<owner>") && owner.is_none() {
+        return Err(format!(
+            "prefix {prefix:?} uses <owner> but the task has no user owner"
+        ));
+    }
+    let mut out = vec![prefix.to_owned()];
+    if prefix.contains("<self>") {
+        let mut selves = vec![
+            format!("agents/{}/", task.agent),
+            format!("tasks/{}/", task.id),
+        ];
+        if let Some(session) = &task.session {
+            selves.push(format!("sessions/{}/", session.id));
+        }
+        out = selves
+            .into_iter()
+            .map(|replacement| prefix.replace("<self>", &replacement))
+            .collect();
+    }
+    if let Some(owner) = owner.filter(|_| prefix.contains("<owner>")) {
+        out = out
+            .into_iter()
+            .map(|one| one.replace("<owner>", &format!("users/{owner}/")))
+            .collect();
+    }
+    Ok(out)
+}
+
 /// Checks every grant before anything is minted: each sets exactly one kind,
 /// and every secret it reads lies under the org's OpenBao path (§7.5, §9.1).
 ///
@@ -456,6 +638,7 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
             spec.git.is_some(),
             spec.http.is_some(),
             spec.mcp.is_some(),
+            spec.s3.is_some(),
         ];
         if kinds.iter().filter(|set| **set).count() != 1 {
             return Err(BrokerError::AmbiguousGrant {

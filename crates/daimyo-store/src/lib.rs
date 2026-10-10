@@ -12,6 +12,7 @@ pub mod audit;
 pub mod config_bundles;
 pub mod endpoints;
 pub mod event_waits;
+pub mod files;
 pub mod grants;
 pub mod idempotency;
 pub mod ledger;

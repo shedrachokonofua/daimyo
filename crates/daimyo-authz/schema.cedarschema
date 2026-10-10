@@ -70,6 +70,13 @@ entity Artifact in [Org] = {
 };
 
 entity Dataset in [Org] = { "name": String, "org": String };
+entity File in [Org] = {
+  "name": String,
+  "org": String,
+  "owner": String,
+  "project": String,
+  "prefix": String,
+};
 entity Session in [Org, Agent] = {
   "name": String,
   "org": String,
@@ -97,6 +104,9 @@ action
   "attestation::write",
   "dataset::read",
   "dataset::write",
+  "file::read",
+  "file::write",
+  "file::delete",
   "session::create",
   "session::use",
   "session::read",
@@ -104,7 +114,7 @@ action
   "audit::verify"
 appliesTo {
   principal: [User, Service, Task],
-  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, Session],
+  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, File, Session],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,

@@ -98,7 +98,8 @@ impl std::fmt::Debug for Credential {
 }
 
 /// Which requests one grant forwards (§9.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+
+#[derive(Clone, Debug)]
 pub enum PathRule {
     /// Every path (the model and Daimyo API grants).
     Any,
@@ -122,6 +123,37 @@ pub enum PathRule {
         /// Grant name the requests are namespaced under.
         name: String,
     },
+    /// The org bucket, re-signed per request (§9.1). The rule carries the
+    /// concrete prefixes and the server-held credential; [`crate::s3`]
+    /// decides each request.
+    S3(crate::s3::S3Route),
+}
+
+impl PartialEq for PathRule {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Any, Self::Any) => true,
+            (
+                Self::Git { repo, access },
+                Self::Git {
+                    repo: other_repo,
+                    access: other_access,
+                },
+            ) => repo == other_repo && access == other_access,
+            (
+                Self::Http { name, prefixes },
+                Self::Http {
+                    name: other_name,
+                    prefixes: other_prefixes,
+                },
+            ) => name == other_name && prefixes == other_prefixes,
+            (Self::Mcp { name }, Self::Mcp { name: other_name }) => name == other_name,
+            (Self::S3(route), Self::S3(other_route)) => {
+                route.bucket == other_route.bucket && route.prefixes == other_route.prefixes
+            }
+            _ => false,
+        }
+    }
 }
 
 impl PathRule {
@@ -162,6 +194,7 @@ impl PathRule {
             // The MCP grant names its server's Streamable HTTP URL in full,
             // so the requested `/<name>/mcp` maps onto that URL as-is: the
             // upstream path is the grant URL's own path.
+            PathRule::S3(_) => return None,
             PathRule::Mcp { name } => {
                 let path = normalize(path)?;
                 let rest = under_grant(&path, name)?;
@@ -412,6 +445,28 @@ impl SidecarConfig {
                         name: name.clone(),
                         prefixes: path_prefixes.clone(),
                     },
+                    None,
+                )?,
+                IssuedGrant::S3 {
+                    name,
+                    endpoint,
+                    bucket,
+                    region,
+                    prefixes,
+                    access_key_id,
+                    secret_access_key,
+                } => route(
+                    ports::S3,
+                    name,
+                    endpoint,
+                    Credential::none(),
+                    PathRule::S3(crate::s3::S3Route {
+                        bucket: bucket.clone(),
+                        region: region.clone(),
+                        prefixes: prefixes.clone(),
+                        access_key_id: access_key_id.clone(),
+                        secret_access_key: secret_access_key.clone(),
+                    }),
                     None,
                 )?,
                 IssuedGrant::Mcp {

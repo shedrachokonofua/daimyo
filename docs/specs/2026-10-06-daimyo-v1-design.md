@@ -317,9 +317,9 @@ A task's calls end with it: when a task is cancelled, times out, or is lost, eve
 
 ### 7.4 Authorization: Cedar
 
-Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`.
+Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`, `File`.
 
-Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`).
+Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `file::read`, `file::write`, `file::delete`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`).
 
 Built-in baseline policies (always on):
 
@@ -658,7 +658,23 @@ Each org bucket (`daimyo-<org>`) has fixed prefixes; Daimyo never proxies file b
 
 ### 11c.2 Files
 
-`POST /v1/orgs/{org}/files` returns a presigned upload for a key under a prefix the caller may write (default `users/<sub>/`), with optional metadata `{project, expiresAt, contentType}` recorded in `files`; `GET /v1/orgs/{org}/files?prefix=` lists; `GET …/files/{key}` returns a presigned download; `DELETE` removes. Expiry is an S3 lifecycle rule plus a sweeper. Tasks and sessions accept `files: [{key | prefix, path}]`, copied into `/workspace/inputs/<path>` before the agent starts (presigned GETs, same mechanism as session restore). MCP: `files_upload` (inline ≤ 10 MiB, else returns a presigned URL), `files_list`, `files_get`; `session_send` and `task_create` accept `files`. Cedar actions `file::read|write|delete`; baseline: owner and project members.
+`POST /v1/orgs/{org}/files` returns a presigned PUT for a key under a prefix the caller may write, with optional metadata `{project, expiresAt, contentType}` recorded in `files`; the caller uploads the bytes to that URL, and `POST …/files/{key}:complete` records the size. `GET /v1/orgs/{org}/files?prefix=` lists the caller's visible files; `GET …/files/{key}` returns a presigned GET; `DELETE` removes the object and the row. Keys are single objects, never directories.
+
+**Keys and prefixes.** A key is a normalized object key: no leading `/`, no empty, `.` or `..` segment, no `%`, `\`, `?`, `#` or whitespace, at most 1024 bytes, and it must begin with one of the §11c.1 prefixes (`agents/<agent>/home/`, `memory/<store>/`, `sessions/<id>/`, `tasks/<id>/`, `projects/<project>/`, `users/<sub>/`, `datasets/`). Percent-decoding is applied once before the check and must not change the key, so `%2e%2e`, `%2f` and double-encoding cannot escape a prefix. `tasks/`, `sessions/`, `memory/` and `datasets/` are written by the engine, not through this API. The default key, when the body omits one, is `users/<caller sub>/<ulid>`.
+
+**Authorization.** Cedar actions `file::read`, `file::write`, `file::delete` on a `File` resource whose attributes are `prefix`, `owner` (the creating principal) and `project`. Baseline: a user or service may read, write and delete objects it owns and objects under `projects/<project>/` for a project it can `agent::read`; a task may read any object its caller could read and may write only under `agents/<its agent>/home/` and `tasks/<its id>/`. Anything else needs an org `Policy`.
+
+**Expiry.** `expiresAt` is at most 30 days out. A sweeper under `LockKey::Sweeps` deletes expired rows and their objects every 5 minutes; the org bucket also carries an S3 lifecycle rule per prefix.
+
+**Inputs.** Tasks and sessions accept `files: [{key | prefix, path}]` (at most 32 entries, 1 GiB total). Each `path` is relative, rejects `..`, and lands at `/workspace/inputs/<path>`; a `prefix` copies every object under it, preserving the remainder of the key. The copies happen before the agent starts, through presigned GETs fetched by the restore init container — the same mechanism as session restore (§11a). A key the caller may not read, or that does not exist, fails admission with `policy-denied` or `not-found` and starts no pod.
+
+**Quotas (§17).** One object is at most 1 GiB; an org holds at most 100 GiB and 100,000 files. A presigned upload that would exceed either is `quota-exceeded` (429).
+
+**MCP and CLI.** `files_upload` stores an inline body up to 10 MiB and otherwise returns the presigned URL; `files_list` and `files_get` mirror the routes. `task_create` and `session_send` accept `files`. `daimyoctl files ls|put|get|rm`.
+
+**Audit and archive.** Every upload, completion and delete appends an audit row. A task's `files` inputs are named in its archive `task.json` (§15.1).
+
+**`s3` grant (§9.1).** `s3: {prefixes: [{prefix, access: read | write}]}`. A prefix is one of the §11c.1 prefixes and may use the placeholders `<self>` (this task's own `agents/<agent>`, `tasks/<id>` and, for a session turn, `sessions/<id>`) and `<owner>` (the creating caller's `users/<sub>`). The broker resolves the placeholders at mint time, so the sidecar only ever sees concrete prefixes. The sidecar serves an S3-compatible endpoint on `127.0.0.1:15007`; the agent gets `AWS_ENDPOINT_URL=http://127.0.0.1:15007`, `AWS_REGION`, and dummy `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` that the sidecar never forwards. It parses path-style and virtual-hosted requests, checks the bucket is the org bucket and the key is inside a granted prefix with a sufficient access (`write` includes `read`; `ListObjectsV2` needs `read` on the requested prefix; multipart upload needs `write`), re-signs with SigV4 using the server-held credential, and streams the body. Anything else — another bucket, a `..` segment, a percent-encoded slash or dot, a prefix the grant does not name — is a 403 S3 `AccessDenied` and is never forwarded.
 
 ### 11c.3 Memory
 
@@ -924,6 +940,11 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Workflow run timeout | 24 h | 30 d |
 | Event and workflow stream retention | 30 d | — |
 | Archive / artifact retention | 365 d / 180 d | — |
+| Org file object size | — | 1 GiB |
+| Org files total | — | 100 GiB / 100,000 objects |
+| File inputs per task | — | 32 entries / 1 GiB |
+| File `expiresAt` | — | 30 d |
+| MCP inline file upload | — | 10 MiB |
 
 A requested task deadline must be greater than zero and at most the maximum; anything else is `invalid-input` (422), never clamped. An operation's `deadline` still shortens a longer requested one.
 

@@ -1028,6 +1028,7 @@ fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
             },
         }),
         mcp: None,
+        s3: None,
     }
 }
 

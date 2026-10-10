@@ -8,6 +8,7 @@
 pub mod contract;
 pub mod crd;
 pub mod events;
+pub mod files;
 pub mod grants;
 pub mod ids;
 pub mod principal;

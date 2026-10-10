@@ -135,6 +135,57 @@ permit (
   resource is Dataset
 );
 
+// Files (§11c.2): a user or service may read, write and delete objects it
+// owns and objects under `projects/<project>/`. A task may read any object
+// its caller could read and may write only under its own agent home and its
+// own task prefix. Anything else needs an org Policy.
+@id("baseline-file-owner")
+permit (
+  principal is User,
+  action in [Action::"file::read", Action::"file::write", Action::"file::delete"],
+  resource is File
+)
+when { resource.owner == principal.sub };
+
+@id("baseline-file-owner-service")
+permit (
+  principal is Service,
+  action in [Action::"file::read", Action::"file::write", Action::"file::delete"],
+  resource is File
+)
+when { resource.owner == principal.sub };
+
+@id("baseline-file-project")
+permit (
+  principal is User,
+  action in [Action::"file::read", Action::"file::write", Action::"file::delete"],
+  resource is File
+)
+when { resource.prefix == "projects/" && resource.project != "" };
+
+@id("baseline-file-project-service")
+permit (
+  principal is Service,
+  action in [Action::"file::read", Action::"file::write", Action::"file::delete"],
+  resource is File
+)
+when { resource.prefix == "projects/" && resource.project != "" };
+
+@id("baseline-file-task-read")
+permit (
+  principal is Task,
+  action == Action::"file::read",
+  resource is File
+);
+
+@id("baseline-file-task-write")
+permit (
+  principal is Task,
+  action == Action::"file::write",
+  resource is File
+)
+when { resource.prefix == "agents/" || resource.prefix == "tasks/" };
+
 // Rule 3: approval::resolve requires the principal to match an assignee,
 // either by user id or by one of the user's groups.
 @id("baseline-approval-assignee")

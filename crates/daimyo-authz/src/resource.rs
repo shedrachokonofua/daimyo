@@ -122,6 +122,19 @@ pub enum Resource {
         /// The dataset name.
         name: String,
     },
+    /// An org file (§11c.2).
+    File {
+        /// The owning organization.
+        org: OrgName,
+        /// The object key.
+        key: String,
+        /// The principal `sub` that owns the file.
+        owner: String,
+        /// The project the file belongs to, when it has one.
+        project: String,
+        /// The §11c.1 prefix the key lives under.
+        prefix: String,
+    },
     /// A conversation session owned by a principal (§11a.5).
     Session {
         /// The owning organization.
@@ -184,6 +197,7 @@ impl fmt::Display for Resource {
             Self::SandboxClass { org, class } => write!(f, "orgs/{org}/sandbox-classes/{class}"),
             Self::Artifact { org, id, task } => write!(f, "orgs/{org}/tasks/{task}/artifacts/{id}"),
             Self::Dataset { org, name } => write!(f, "orgs/{org}/datasets/{name}"),
+            Self::File { org, key, .. } => write!(f, "orgs/{org}/files/{key}"),
             Self::Session {
                 org,
                 project,

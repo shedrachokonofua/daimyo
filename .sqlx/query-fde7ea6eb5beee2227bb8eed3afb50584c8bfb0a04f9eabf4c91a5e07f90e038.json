@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE files\n        SET size_bytes = $3\n        WHERE org_id = $1 AND key = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fde7ea6eb5beee2227bb8eed3afb50584c8bfb0a04f9eabf4c91a5e07f90e038"
+}

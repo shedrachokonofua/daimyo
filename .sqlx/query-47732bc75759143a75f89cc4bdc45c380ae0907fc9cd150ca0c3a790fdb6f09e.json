@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM files\n        WHERE org_id = $1 AND key = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "47732bc75759143a75f89cc4bdc45c380ae0907fc9cd150ca0c3a790fdb6f09e"
+}

@@ -16,6 +16,7 @@ pub mod error;
 pub mod grants;
 pub mod mcp;
 pub mod proxy;
+pub mod s3;
 pub mod server;
 pub mod snapshot;
 
@@ -79,7 +80,11 @@ fn probe() -> ExitCode {
     };
     if write!(
         stream,
-        "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        "GET /readyz HTTP/1.1\r
+Host: localhost\r
+Connection: close\r
+\r
+"
     )
     .is_err()
     {

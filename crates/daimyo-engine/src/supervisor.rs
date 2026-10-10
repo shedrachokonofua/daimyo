@@ -1320,6 +1320,33 @@ fn agent_env(
     }
     // One local reverse-proxy URL per `http` grant (§9.1, §13.3).
     vars.extend(env::http_grant_vars(&grants.grants));
+    // An `s3` grant points the AWS SDK at the sidecar (§9.1). The
+    // credentials are dummies the sidecar strips; the real key stays server-side.
+    if grants
+        .grants
+        .iter()
+        .any(|grant| matches!(grant, IssuedGrant::S3 { .. }))
+    {
+        let region = grants.grants.iter().find_map(|grant| match grant {
+            IssuedGrant::S3 { region, .. } => Some(region.clone()),
+            _ => None,
+        });
+        vars.insert(
+            env::AWS_ENDPOINT_URL.to_owned(),
+            format!("http://127.0.0.1:{}", ports::S3),
+        );
+        vars.insert(
+            env::AWS_ACCESS_KEY_ID.to_owned(),
+            env::S3_DUMMY_KEY.to_owned(),
+        );
+        vars.insert(
+            env::AWS_SECRET_ACCESS_KEY.to_owned(),
+            env::S3_DUMMY_SECRET.to_owned(),
+        );
+        if let Some(region) = region {
+            vars.insert(env::AWS_REGION.to_owned(), region);
+        }
+    }
     vars
 }
 

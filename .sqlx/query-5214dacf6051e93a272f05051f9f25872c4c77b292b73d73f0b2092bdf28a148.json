@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO files (org_id, key, owner, project, content_type, expires_at)\n        VALUES ($1, $2, $3, $4, $5, $6)\n        ON CONFLICT (org_id, key) DO UPDATE\n        SET project = EXCLUDED.project,\n            content_type = EXCLUDED.content_type,\n            expires_at = EXCLUDED.expires_at,\n            size_bytes = NULL\n        WHERE files.owner = EXCLUDED.owner\n        RETURNING key\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "files",
+            "name": "key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5214dacf6051e93a272f05051f9f25872c4c77b292b73d73f0b2092bdf28a148"
+}

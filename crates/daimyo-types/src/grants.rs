@@ -90,6 +90,27 @@ pub enum IssuedGrant {
         /// The tool allowlist; `None` forwards every tool.
         tools: Option<Vec<String>>,
     },
+    /// The org bucket, proxied on port 15007 (section 9.1).
+    ///
+    /// The prefixes are concrete: the broker resolved `<self>` and `<owner>`
+    /// at mint time. `credential` is the server-held key the sidecar re-signs
+    /// with; it never reaches the agent.
+    S3 {
+        /// Grant name from the agent spec.
+        name: String,
+        /// Upstream S3 endpoint, path-style.
+        endpoint: url::Url,
+        /// The org bucket every request must name.
+        bucket: String,
+        /// Signing region.
+        region: String,
+        /// Concrete prefixes and the access each allows.
+        prefixes: Vec<crate::crd::S3Prefix>,
+        /// Access key id of the server-held credential.
+        access_key_id: String,
+        /// Secret access key of the server-held credential.
+        secret_access_key: SecretString,
+    },
 }
 
 /// The header an `mcp` grant's sidecar route sends to its server (§9.1).

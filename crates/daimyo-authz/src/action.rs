@@ -42,6 +42,12 @@ pub enum Action {
     DatasetRead,
     /// `dataset::write` — upload an org dataset.
     DatasetWrite,
+    /// `file::read` — read an org file (section 11c.2).
+    FileRead,
+    /// `file::write` — upload an org file (section 11c.2).
+    FileWrite,
+    /// `file::delete` — delete an org file (section 11c.2).
+    FileDelete,
     /// `session::create` — create a session against a turn operation.
     SessionCreate,
     /// `session::use` — send messages to a session.
@@ -76,6 +82,9 @@ impl Action {
             Self::ArtifactWrite => "artifact::write",
             Self::DatasetRead => "dataset::read",
             Self::DatasetWrite => "dataset::write",
+            Self::FileRead => "file::read",
+            Self::FileWrite => "file::write",
+            Self::FileDelete => "file::delete",
             Self::SessionCreate => "session::create",
             Self::SessionUse => "session::use",
             Self::SessionRead => "session::read",
