@@ -1,7 +1,11 @@
 //! The workflow engine: advance loop, timers and crash resume (§11.3, W3).
 //!
-//! [`WorkflowEngine::run`] claims workflow runs flagged `needs_advance` and
-//! re-evaluates each one inside a transaction. Agent steps start tasks through
+//! [`WorkflowEngine::run`] claims workflow runs flagged `needs_advance` or
+//! whose advance lease expired, and re-evaluates each one inside a
+//! transaction. The advance releases the lease when it commits, re-flagging
+//! the run when it has more to do, so consecutive steps never wait out a
+//! lease; an advance that fails or dies leaves its lease to expire and the
+//! run is adopted. Agent steps start tasks through
 //! [`crate::TaskLauncher`]; completion arrives later via
 //! [`WorkflowEngine::on_task_terminal`]. Timers fire under [`LockKey::Timers`].
 //! A crash resumes from the last committed step: a step that already has a
@@ -274,6 +278,10 @@ pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Prob
 }
 
 /// Advances one workflow run to its next durable state.
+///
+/// An advance that leaves the run active releases its lease in the same
+/// commit, re-flagging the run when there is more to do at once. Container
+/// steps whose children settled are recorded before the next steps start.
 pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
     let Some(run) = workflow_runs::get_for_update(&mut tx, id)
@@ -330,22 +338,37 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         .map_err(into_problem)?;
     // Reconcile anything already started before asking the graph for new work.
     if reconcile(&mut tx, deps, &run, &spec, &rows).await? {
-        workflow_runs::flag_for_advance(&mut tx, &run.id)
+        workflow_runs::release_lease(&mut tx, &run.id, true)
             .await
             .map_err(into_problem)?;
         tx.commit().await.map_err(into_problem)?;
         return Ok(());
     }
     let indexed = graph::index_steps(&rows);
-    let directive = graph::next(&spec, &run.input, &indexed, Utc::now()).map_err(into_problem)?;
+    let now = Utc::now();
+    let settled =
+        graph::settled_containers(&spec, &run.input, &indexed, now).map_err(into_problem)?;
+    let directive = graph::next(&spec, &run.input, &indexed, now).map_err(into_problem)?;
+    for container in &settled {
+        let Some(row) = indexed.get(&container.path) else {
+            continue;
+        };
+        match &container.outcome {
+            Ok(output) => complete_step(&mut tx, &run, row, output).await?,
+            Err(error) => fail_step(&mut tx, &run, row, error).await?,
+        }
+    }
     match directive {
         Directive::Wait => {
-            workflow_runs::clear_lease(&mut tx, &run.id)
+            // Nothing else wakes a run that only waits out a retry backoff.
+            for wake in graph::retry_wakeups(&spec, &indexed, now) {
+                arm_retry_timer(&mut tx, &run, &wake).await?;
+            }
+            workflow_runs::release_lease(&mut tx, &run.id, false)
                 .await
                 .map_err(into_problem)?;
         }
         Directive::Succeed { output } => {
-            close_open_containers(&mut tx, &run, &rows).await?;
             finish_run(
                 &mut tx,
                 &run,
@@ -378,13 +401,37 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                 )
                 .await?;
             }
-            workflow_runs::flag_for_advance(&mut tx, &run.id)
+            workflow_runs::release_lease(&mut tx, &run.id, true)
                 .await
                 .map_err(into_problem)?;
         }
     }
     tx.commit().await.map_err(into_problem)?;
     Ok(())
+}
+
+/// Arms a timer that flags the run when a failed attempt's backoff elapses.
+///
+/// The id names the attempt, so every advance spent waiting arms it once.
+async fn arm_retry_timer(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    wake: &graph::RetryWake,
+) -> Result<(), Problem> {
+    let id = format!("retry/{}/{}/{}", run.id, wake.path, wake.attempt);
+    if timers::get(conn, &id).await.map_err(into_problem)?.is_some() {
+        return Ok(());
+    }
+    timers::insert(
+        conn,
+        &id,
+        &run.org_id,
+        wake.at,
+        KIND_WORKFLOW_STEP,
+        &format!("{}/{}", run.id, wake.path),
+    )
+    .await
+    .map_err(into_problem)
 }
 
 async fn load_spec(conn: &mut PgConnection, run: &WorkflowRunRow) -> Result<WorkflowSpec, Problem> {
@@ -406,24 +453,6 @@ async fn load_spec(conn: &mut PgConnection, run: &WorkflowRunRow) -> Result<Work
     serde_json::from_value(row.spec).map_err(into_problem)
 }
 
-/// Marks still-running container steps succeeded once the graph is done.
-async fn close_open_containers(
-    conn: &mut PgConnection,
-    run: &WorkflowRunRow,
-    rows: &[WorkflowStepRow],
-) -> Result<(), Problem> {
-    for row in rows {
-        if row.state == WorkflowStepState::Running
-            && matches!(
-                row.step_type.as_str(),
-                "condition" | "parallel" | "map" | "loop"
-            )
-        {
-            complete_step(conn, run, row, &json!({})).await?;
-        }
-    }
-    Ok(())
-}
 /// Completes running steps whose task, approval, timer or event wait already finished.
 async fn reconcile(
     conn: &mut PgConnection,
@@ -844,13 +873,9 @@ async fn start_step(
                 None,
             )
             .await?;
-            // A condition records its choice and completes immediately; the
-            // chosen branch is a child path the next advance starts.
-            let row = workflow_steps::get(conn, &run.id, path, attempt)
-                .await
-                .map_err(into_problem)?
-                .ok_or_else(|| into_problem("condition step vanished"))?;
-            complete_step(conn, run, &row, &json!({"taken": taken})).await?;
+            // A condition records its choice; the chosen branch is a child
+            // path the next advance starts, and the row stays running until
+            // that branch settles (`graph::settled_containers`).
         }
         StepKind::Map(map) => {
             let items = graph::eval_input(&map.items, &scope, &format!("{path}.map.items"))
@@ -868,14 +893,9 @@ async fn start_step(
                 None,
             )
             .await?;
-            // The row exists so the next advance reads the item list, but it
-            // must not stay running: the graph treats a running container as
-            // a wait and would never start the elements.
-            let row = workflow_steps::get(conn, &run.id, path, attempt)
-                .await
-                .map_err(into_problem)?
-                .ok_or_else(|| into_problem("map step vanished"))?;
-            complete_step(conn, run, &row, &json!({})).await?;
+            // The row records the item list the next advance starts elements
+            // from; it stays running until every element settles
+            // (`graph::settled_containers`).
         }
         StepKind::Parallel(_) | StepKind::Loop(_) => {
             insert_step(
@@ -891,11 +911,6 @@ async fn start_step(
                 None,
             )
             .await?;
-            let row = workflow_steps::get(conn, &run.id, path, attempt)
-                .await
-                .map_err(into_problem)?
-                .ok_or_else(|| into_problem("container step vanished"))?;
-            complete_step(conn, run, &row, &json!({})).await?;
         }
     }
     Ok(())

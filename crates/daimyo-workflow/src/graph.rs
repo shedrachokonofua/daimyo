@@ -433,6 +433,13 @@ fn step_status(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<StepStatus, String> {
     if is_container(&step.kind) {
+        // A container row fails on its own only when the step times out; it
+        // then behaves like any failed step instead of re-walking children.
+        if let Some(row) = steps.get(path)
+            && row.state == WorkflowStepState::Failed
+        {
+            return retry_or_fail(path, step, row, now);
+        }
         return container_status(path, step, scope, steps, now);
     }
     match steps.get(path) {
@@ -456,18 +463,7 @@ fn retry_or_fail(
     row: &WorkflowStepRow,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<StepStatus, String> {
-    let max = step
-        .retry
-        .as_ref()
-        .map(|retry| retry.max_attempts)
-        .unwrap_or(1);
-    if (row.attempt as u32) < max {
-        let delay = backoff(step, row.attempt);
-        let ready_at = row
-            .ended_at
-            .unwrap_or(row.started_at)
-            .checked_add_signed(delay)
-            .unwrap_or(now);
+    if let Some(ready_at) = retry_ready_at(step, row) {
         if now < ready_at {
             return Ok(StepStatus::Running);
         }
@@ -481,6 +477,28 @@ fn retry_or_fail(
             .clone()
             .unwrap_or_else(|| format!("step {path} failed")),
     })
+}
+
+/// When the attempt after the failed `row` may start, or `None` once the
+/// step's attempts are used up.
+fn retry_ready_at(
+    step: &WorkflowStep,
+    row: &WorkflowStepRow,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let max = step
+        .retry
+        .as_ref()
+        .map(|retry| retry.max_attempts)
+        .unwrap_or(1);
+    if (row.attempt as u32) >= max {
+        return None;
+    }
+    let ended = row.ended_at.unwrap_or(row.started_at);
+    Some(
+        ended
+            .checked_add_signed(backoff(step, row.attempt))
+            .unwrap_or(ended),
+    )
 }
 
 /// Backoff before the attempt that follows `failed_attempt` (W4):
@@ -796,4 +814,93 @@ fn children_after<'a>(step: &'a WorkflowStep, rest: &[&str]) -> &'a [WorkflowSte
             .unwrap_or(&[]),
         _ => &[],
     }
+}
+
+/// A running container step whose children settled.
+///
+/// A `map` or `condition` row stays `running` while its children run; the
+/// engine records the container's own outcome once they finish.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settled {
+    /// The container's step path.
+    pub path: String,
+    /// The container output, or why it failed.
+    pub outcome: Result<Value, String>,
+}
+
+/// The running container rows in `steps` whose children all finished, or one
+/// of which failed for good.
+///
+/// The engine records these before it applies [`next`], so a later step's
+/// scope sees the container's output as `steps.<id>.output`: the element
+/// outputs of a `map`, the chosen branch's outputs of a `condition`.
+pub fn settled_containers(
+    spec: &WorkflowSpec,
+    input: &Value,
+    steps: &BTreeMap<String, WorkflowStepRow>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<Settled>, String> {
+    let mut settled = Vec::new();
+    for (path, row) in steps {
+        if row.state != WorkflowStepState::Running {
+            continue;
+        }
+        let Some(step) = find_step(spec, path) else {
+            continue;
+        };
+        if !is_container(&step.kind) {
+            continue;
+        }
+        let scope = scope_for(input, steps, path)?;
+        let outcome = match container_status(path, step, &scope, steps, now)? {
+            StepStatus::Succeeded { output, .. } => {
+                Ok(output.get("output").cloned().unwrap_or(Value::Null))
+            }
+            StepStatus::Failed { error } => Err(error),
+            StepStatus::Descend(Walk::Failed { path: child, error }) => {
+                Err(format!("{child}: {error}"))
+            }
+            StepStatus::Pending { .. } | StepStatus::Running | StepStatus::Descend(_) => continue,
+        };
+        settled.push(Settled {
+            path: path.clone(),
+            outcome,
+        });
+    }
+    Ok(settled)
+}
+
+/// A failed attempt waiting out its retry backoff (W4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetryWake {
+    /// The step path.
+    pub path: String,
+    /// The attempt that becomes ready.
+    pub attempt: i32,
+    /// When it becomes ready.
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Failed attempts in `steps` whose retry backoff has not elapsed at `now`.
+///
+/// A run that only waits out a backoff has nothing else to wake it, so the
+/// engine arms a timer for each.
+pub fn retry_wakeups(
+    spec: &WorkflowSpec,
+    steps: &BTreeMap<String, WorkflowStepRow>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<RetryWake> {
+    steps
+        .iter()
+        .filter(|(_, row)| row.state == WorkflowStepState::Failed)
+        .filter_map(|(path, row)| {
+            let step = find_step(spec, path)?;
+            let at = retry_ready_at(step, row)?;
+            (at > now).then(|| RetryWake {
+                path: path.clone(),
+                attempt: row.attempt + 1,
+                at,
+            })
+        })
+        .collect()
 }

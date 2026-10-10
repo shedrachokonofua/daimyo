@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use daimyo_authz::Authorizer;
@@ -23,6 +24,7 @@ use daimyo_workflow::{
     WorkflowAdmission, WorkflowDeps, WorkflowEngine,
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 const ORG: &str = "seven30";
 const PROJECT: &str = "siege";
@@ -323,6 +325,64 @@ impl World {
             .expect("row")
             .state
     }
+
+    async fn run_row(&self, id: &str) -> workflow_runs::WorkflowRunRow {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflow_runs::get(&mut tx, id)
+            .await
+            .expect("get")
+            .expect("row")
+    }
+
+    /// Runs the real engine loops (claim, timers, reconcile) until dropped.
+    fn spawn_engine(&self) -> EngineGuard {
+        let shutdown = CancellationToken::new();
+        tokio::spawn(self.engine().run(shutdown.clone()));
+        EngineGuard(shutdown)
+    }
+
+    /// Polls until the run is terminal or `within` passes.
+    async fn settle(&self, id: &str, within: Duration) -> WorkflowRunState {
+        let deadline = Instant::now() + within;
+        loop {
+            let state = self.run_row(id).await.state;
+            if state.is_terminal() || Instant::now() >= deadline {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Polls until the latest attempt at `path` has a task, or panics.
+    async fn task_of(&self, id: &str, path: &str, within: Duration) -> String {
+        let deadline = Instant::now() + within;
+        loop {
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let rows = workflow_steps::list_by_run(&mut tx, id)
+                .await
+                .expect("steps");
+            drop(tx);
+            if let Some(task) = rows
+                .into_iter()
+                .filter(|row| row.step_path == path && row.state == WorkflowStepState::Running)
+                .max_by_key(|row| row.attempt)
+                .and_then(|row| row.task_id)
+            {
+                return task;
+            }
+            assert!(Instant::now() < deadline, "{path} never started a task");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Stops the spawned engine loops when the test ends.
+struct EngineGuard(CancellationToken);
+
+impl Drop for EngineGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 fn spec(steps: Value) -> Value {
@@ -593,6 +653,212 @@ async fn crash_between_start_and_commit_does_not_duplicate_the_task() {
         .expect("steps");
     assert_eq!(rows.len(), 1);
     assert!(rows[0].task_id.is_some());
+}
+
+#[tokio::test]
+async fn an_expired_lease_is_adopted_even_though_its_claim_cleared_the_flag() {
+    let world = World::new(&[("siege/attack", json!({"ok": true}))]).await;
+    world
+        .mirror(
+            "adopted",
+            spec(json!([
+                agent("attack", "attack", "{}"),
+                agent("again", "attack", "{}")
+            ])),
+        )
+        .await;
+    let orphan = world.start("adopted", json!({})).await;
+    let leased = world.start("adopted", json!({})).await;
+    // A replica claimed `orphan` and died before its advance committed: the
+    // claim cleared the flag and left a lease that has since expired.
+    // `leased` is held by a replica that is still alive.
+    let now = chrono::Utc::now();
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    for (id, owner, expires) in [
+        (&orphan, "dead-pod", now - chrono::Duration::minutes(1)),
+        (&leased, "live-pod", now + chrono::Duration::hours(1)),
+    ] {
+        sqlx::query(
+            "UPDATE workflow_runs SET needs_advance = false, lease_owner = $2, \
+             lease_expires_at = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(expires)
+        .execute(&mut *tx)
+        .await
+        .expect("simulate claim");
+    }
+    tx.commit().await.expect("commit");
+    let _engine = world.spawn_engine();
+    let state = world.settle(&orphan, Duration::from_secs(10)).await;
+    assert_eq!(state, WorkflowRunState::Succeeded, "the orphan is adopted");
+    assert_eq!(
+        step_state(&world.store, &orphan, "steps.again").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+    let adopted = world.run_row(&orphan).await;
+    assert_ne!(adopted.lease_owner.as_deref(), Some("dead-pod"));
+    let live = world.run_row(&leased).await;
+    assert_eq!(live.state, WorkflowRunState::Pending, "a live lease is kept");
+    assert_eq!(live.lease_owner.as_deref(), Some("live-pod"));
+}
+
+#[tokio::test]
+async fn consecutive_steps_advance_without_waiting_out_the_lease() {
+    let world = World::new(&[
+        ("siege/slow", json!({"done": true})),
+        ("siege/attack", json!({"ok": true})),
+    ])
+    .await;
+    world.launcher.hold("siege/slow");
+    world
+        .mirror(
+            "prompt",
+            spec(json!([
+                {"id": "pause", "timer": {"duration": "1s"}},
+                agent("first", "slow", "{}"),
+                agent("second", "attack", "{}"),
+                agent("third", "attack", "{}")
+            ])),
+        )
+        .await;
+    let id = world.start("prompt", json!({})).await;
+    let _engine = world.spawn_engine();
+    let started = Instant::now();
+    // The 1 s timer fires and the next step starts well inside one 30 s lease.
+    let task = world
+        .task_of(&id, "steps.first", Duration::from_secs(5))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the timer step took {:?}",
+        started.elapsed()
+    );
+    world.launcher.complete(&task, json!({"done": true}));
+    world.engine().on_task_terminal(&task).await.expect("flag");
+    let finished = Instant::now();
+    let state = world.settle(&id, Duration::from_secs(5)).await;
+    assert_eq!(
+        state,
+        WorkflowRunState::Succeeded,
+        "the run reacts to the terminal task and runs two more steps in {:?}",
+        finished.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_retry_starts_when_its_backoff_elapses() {
+    let world = World::new(&[("siege/flaky", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/flaky");
+    world
+        .mirror(
+            "backoff",
+            spec(json!([{
+                "id": "work",
+                "agent": {"agent": "siege", "operation": "flaky", "input": "{}"},
+                "retry": {"maxAttempts": 2, "backoff": {"initial": "1s", "max": "1s"}}
+            }])),
+        )
+        .await;
+    let id = world.start("backoff", json!({})).await;
+    let _engine = world.spawn_engine();
+    let task = world
+        .task_of(&id, "steps.work", Duration::from_secs(5))
+        .await;
+    world.launcher.release("siege/flaky");
+    world.launcher.fail(&task);
+    world.engine().on_task_terminal(&task).await.expect("flag");
+    let failed = Instant::now();
+    let state = world.settle(&id, Duration::from_secs(6)).await;
+    assert_eq!(
+        state,
+        WorkflowRunState::Succeeded,
+        "attempt 2 after a 1 s backoff, {:?} after the failure",
+        failed.elapsed()
+    );
+    assert!(failed.elapsed() >= Duration::from_secs(1), "the backoff held");
+    assert_eq!(world.launcher.starts().len(), 2);
+}
+
+#[tokio::test]
+async fn container_steps_run_until_their_children_settle() {
+    let world = World::new(&[("siege/item", json!({"seen": true}))]).await;
+    world.launcher.hold("siege/item");
+    world
+        .mirror(
+            "containers",
+            spec(json!([
+                {
+                    "id": "each",
+                    "map": {
+                        "items": "input.items",
+                        "maxConcurrency": 2,
+                        "steps": [agent("item", "item", "{\"item\": item}")]
+                    }
+                },
+                {"id": "gate", "condition": "true", "then": [agent("file", "item", "{}")]}
+            ])),
+        )
+        .await;
+    let id = world.start("containers", json!({"items": ["a", "b"]})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("elements started");
+    assert_eq!(
+        step_state(&world.store, &id, "steps.each").await,
+        Some(WorkflowStepState::Running),
+        "the map runs while its elements do"
+    );
+    for index in 0..2 {
+        let path = format!("steps.each.map[{index}].item");
+        let task = world.task_of(&id, &path, Duration::from_secs(1)).await;
+        world.launcher.complete(&task, json!({"seen": index}));
+    }
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("map settles, branch starts");
+    assert_eq!(
+        step_state(&world.store, &id, "steps.each").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+    assert_eq!(
+        step_output(&world.store, &id, "steps.each").await,
+        Some(json!([
+            {"item": {"output": {"seen": 0}, "state": "succeeded"}},
+            {"item": {"output": {"seen": 1}, "state": "succeeded"}}
+        ])),
+        "the map output is its element outputs"
+    );
+    assert_eq!(
+        step_state(&world.store, &id, "steps.gate").await,
+        Some(WorkflowStepState::Running),
+        "the condition runs while its branch does"
+    );
+    let task = world
+        .task_of(&id, "steps.gate.then.file", Duration::from_secs(1))
+        .await;
+    world.launcher.complete(&task, json!({"filed": true}));
+    assert_eq!(world.drain(&id, 4).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_state(&world.store, &id, "steps.gate").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+
+    // An element that fails for good fails the map, then the run.
+    let failing = world.start("containers", json!({"items": ["a", "b"]})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &failing)
+        .await
+        .expect("elements started");
+    let task = world
+        .task_of(&failing, "steps.each.map[0].item", Duration::from_secs(1))
+        .await;
+    world.launcher.fail(&task);
+    assert_eq!(world.drain(&failing, 4).await, WorkflowRunState::Failed);
+    assert_eq!(
+        step_state(&world.store, &failing, "steps.each").await,
+        Some(WorkflowStepState::Failed)
+    );
 }
 
 #[tokio::test]

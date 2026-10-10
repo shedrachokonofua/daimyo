@@ -3,6 +3,11 @@
 //! A workflow run pins the `Workflow` generation it started with. The
 //! `needs_advance` flag drives the W3 advance loop: step completions set it
 //! and the loop claims flagged runs with `FOR UPDATE SKIP LOCKED`.
+//!
+//! A claim takes a lease that the advance releases when it commits, so a
+//! non-terminal run whose lease is set is being advanced right now or its
+//! advance never committed (the replica crashed, or the advance failed);
+//! once the lease expires any replica adopts it, flagged or not.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -233,9 +238,14 @@ pub async fn flag_for_advance(conn: &mut PgConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Claims up to `limit` runs flagged for advance, taking the lease for
-/// `owner` until `expires_at` (`FOR UPDATE SKIP LOCKED`, so two replicas
-/// never advance the same run).
+/// Claims up to `limit` runs for advance, taking the lease for `owner`
+/// until `expires_at` (`FOR UPDATE SKIP LOCKED`, so two replicas never
+/// advance the same run).
+///
+/// A run is claimable when it is flagged and unleased, or when its lease
+/// expired: that advance never committed, and the flag was cleared by its
+/// claim, so the expired lease is the only trace of the pending work.
+/// A live lease is never taken.
 pub async fn claim_for_advance(
     conn: &mut PgConnection,
     owner: &str,
@@ -250,8 +260,9 @@ pub async fn claim_for_advance(
         WHERE id IN (
             SELECT id
             FROM workflow_runs
-            WHERE needs_advance AND state IN ('pending', 'running')
-              AND (lease_expires_at IS NULL OR lease_expires_at < now())
+            WHERE state IN ('pending', 'running')
+              AND ((needs_advance AND lease_expires_at IS NULL)
+                   OR lease_expires_at < now())
             ORDER BY id
             FOR UPDATE SKIP LOCKED
             LIMIT $3
@@ -334,15 +345,20 @@ pub async fn list_by_workflow(
     rows.into_iter().map(|row| workflow_run_row!(row)).collect()
 }
 
-/// Clears the advance lease, so another replica can claim the run at once.
-pub async fn clear_lease(conn: &mut PgConnection, id: &str) -> Result<()> {
+/// Ends an advance: releases the lease and, when `again`, flags the run so
+/// the next round takes it at once instead of waiting out the lease.
+///
+/// A flag a completion set while the advance ran is kept.
+pub async fn release_lease(conn: &mut PgConnection, id: &str, again: bool) -> Result<()> {
     sqlx::query!(
         r#"
         UPDATE workflow_runs
-        SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+        SET lease_owner = NULL, lease_expires_at = NULL,
+            needs_advance = needs_advance OR $2, updated_at = now()
         WHERE id = $1
         "#,
-        id
+        id,
+        again
     )
     .execute(conn)
     .await?;
