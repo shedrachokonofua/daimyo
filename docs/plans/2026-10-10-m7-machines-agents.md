@@ -46,6 +46,36 @@
 **Owns:** `IssuedGrant::S3` + broker mint, sidecar S3 endpoint (15007; SigV4 verify-free proxy that parses bucket/key from path-style and virtual-host requests, enforces prefixes with `self`/`owner` placeholders, re-signs with `aws-sigv4`, streams; handles ListObjectsV2 prefix checks, multipart upload, presign-free), launcher env (`AWS_ENDPOINT_URL`, dummy keys), files API + `files` table + lifecycle sweeper, mounts (`files: [{key|prefix, path}]` through the restore init container), MCP `files_*`, `session_send`/`task_create` `files`, Cedar `file::*`, `daimyoctl files`.
 **Tests:** `aws s3 cp`/`ls`/multipart through the sidecar inside a test container (or the Rust `aws-sdk-s3` client in-process) against dev S3; prefix escape → AccessDenied; placeholder resolution; mount copies files before the agent starts; presigned upload/download round trip.
 
+### Built
+
+| Piece | Where | Sha |
+|---|---|---|
+| `IssuedGrant::S3`, broker mint resolving `<self>`/`<owner>` to concrete prefixes, launcher `AWS_ENDPOINT_URL`/`AWS_REGION`/dummy keys | `daimyo-types` grants+crd, `daimyo-broker`, supervisor + session env | `119e81f` |
+| Sidecar S3 endpoint on `127.0.0.1:15007`: path-style and virtual-hosted parsing, bucket + prefix + access check, `ListObjectsV2` prefix check, SigV4 re-sign, 403 `AccessDenied` otherwise | `bins/daimyo-sidecar/src/s3.rs` | `119e81f` |
+| Bodies stream in **both** directions: the signature carries `UNSIGNED-PAYLOAD` instead of a digest, and a request whose `Content-Length` passes the §17 cap is refused before its body is read | `s3.rs::forward` | `ae29c52` |
+| Files API: presigned upload / list / download / `:complete` / delete, `files` table (0022), quotas (1 GiB object, 100 GiB + 100 000 per org), 30-day `expiresAt` cap, audit row per mutation | `daimyo-api/src/routes/files.rs`, `daimyo-engine/src/files.rs`, `daimyo-store/src/files.rs` | `9f48e43` |
+| Expiry sweeper: runs on the broker sweep tick **under `LockKey::Sweeps`** (new `SweepTick` hook on `task_sweeper`), deletes the object and the row, audits each delete as `daimyo:sweeper` | `daimyo-broker/src/sweep.rs`, `wiring.rs`, `files.rs::sweep_expired` | `ae29c52` |
+| Cedar `file::read/write/delete`; **stricter task rule**: a task reads what its caller could read and writes only `agents/<agent>/home/` + `tasks/<id>/` | `daimyo-authz` baseline+schema+entities | `1b31acb` |
+| Task file inputs end to end: `files: [{key\|prefix, path}]` on `task_create`, admission checks shape + read authz + existence + the 1 GiB total, `tasks.files` (0027), presigned at **launch** so a queued or adopted task gets fresh URLs, `fetch-inputs` init container after `restore-workspace`, sidecar `inputs` command writes `/workspace/inputs`, `task.json` names them | `daimyo-types/src/files.rs`, `admission.rs`, `supervisor.rs`, `daimyo-launcher`, `bins/daimyo-sidecar/src/inputs.rs`, `daimyo-archive` | `2472482`, `3f79eb2` |
+| Session turn inputs: `session_send` takes `files`, validated exactly as a task's; a pod launch presigns the next pending turn's inputs; a turn carrying inputs the live pod never fetched **snapshots and relaunches** it rather than serving the turn without them | `daimyo-engine/src/session/mod.rs` + `supervise.rs` | `bf4b4b4`, `fd7408a` |
+| MCP `files_upload` (inline base64 body to the 10 MiB cap, else the presigned PUT), `files_list`, `files_get`; `task_create` and `session_send` take `files` | `daimyo-api/src/routes/mcp.rs` | `da79871` |
+| `daimyoctl files ls\|put\|get\|rm`: listing and deletion through the API, uploads and downloads straight to the bucket through the presigned URL | `bins/daimyoctl` | `e7dc394` |
+
+**Decisions worth keeping:**
+
+- Cedar 4.13 has no string-prefix match (`startsWith` is not an extension function), so a `File` entity carries `prefixes` — every directory prefix of its key — and the task rules test `resource.prefixes.contains(principal.agent_home)`.
+- A task's caller is the **outermost link of its token's act chain**. `row_act` names the creator only when the stored chain does not already head with them: a task creator's chain already does (`act_chain` names the actor first), a user or service creator stores none. The Task entity exposes it as `caller`.
+- The files API authorizes against the **row's** owner, not the requester's `sub`; using the requester made the owner rule trivially true for every object.
+- Existence and size come from a 1-byte ranged GET, not a prefix LIST: it needs only object-level access, which is all a scoped credential may have.
+- Inputs are presigned at launch, never at admission — a presigned URL lives 10 minutes and a task may queue longer.
+- A session pod carries the inputs of the turn it is about to serve and remembers them; a later turn with different inputs restarts the pod. An input is never silently dropped.
+
+### Open
+
+- A live `aws s3 cp`/multipart round trip through the sidecar against dev S3. The sidecar's bucket, prefix, `..`, encoded-slash and read-only rules are unit-tested; the re-signed streaming path is exercised only by the presigned-URL tests so far.
+- Disposable-install verification with the in-install e2e S3.
+- Prefix-entry inputs (`prefix:` rather than `key:`) are implemented but untested: they need a bucket LIST, and the dev S3 credential the engine tests use appears to lack `s3:ListBucket`.
+
 ## Task G — Memory stores (§11c.3)
 
 **Owns:** migration (`memory_stores`, `memory_versions`, `memory_chunks` with pgvector), store modules, `Agent.spec.memory`, mount + periodic diff sync in the sidecar (write-back on turn end and every 60 s while hot), system-prompt note for harness agents, `DAIMYO_MEMORY` env, REST/CLI/MCP `memory_*`, indexer loop (chunk, embed through LiteLLM embedding alias, FTS), `memory_search` built-in MCP tool in the sidecar (hybrid BM25 + vector with RRF), built-in `dreamer` harness agent + `memory dream` command producing a candidate version set gated by an approval.
