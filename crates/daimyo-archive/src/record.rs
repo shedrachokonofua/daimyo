@@ -1,8 +1,11 @@
-//! The task record written to the archive and the references it returns.
+//! The task and session records written to the archive and the references it returns.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{
+    AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
+};
+use daimyo_types::session::SessionState;
 use daimyo_types::task::{FailureReason, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -178,6 +181,79 @@ pub(crate) fn task_prefix(key: &TaskKey) -> String {
         key.created_at.format("%m"),
         key.task
     )
+}
+
+/// One turn as a session's archive lists it (§11a.3).
+///
+/// The turn's own archive lives under its task prefix (§15.1); this names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedTurn {
+    /// The turn number, from 1.
+    pub turn: u32,
+    /// The task the turn ran as.
+    pub task: TaskId,
+    /// The state the turn ended in.
+    pub state: TaskState,
+    /// Why the turn failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<FailureReason>,
+    /// When the turn was queued.
+    pub created_at: DateTime<Utc>,
+    /// When the turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Everything the archive keeps about one closed session (§11a.2, §15.1).
+///
+/// The transcript itself, every event across the turns, is written next to it
+/// as `transcript.jsonl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// The session.
+    pub session: SessionId,
+    /// Owning org.
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    pub project: ProjectName,
+    /// The agent the session is an instance of.
+    pub agent: AgentName,
+    /// The revision the session was pinned to when it closed.
+    pub revision: RevisionId,
+    /// The operation every turn invoked.
+    pub turn_operation: OperationName,
+    /// The principal that owns the session.
+    pub owner: String,
+    /// The state the session ended in.
+    pub state: SessionState,
+    /// S3 key of the last saved workspace, when one was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ref: Option<String>,
+    /// The agent's last `checkpoint` event state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Value>,
+    /// The turns, oldest first.
+    pub turns: Vec<ArchivedTurn>,
+    /// When the session was created; selects the `<yyyy>/<mm>` partition.
+    pub created_at: DateTime<Utc>,
+    /// When the session closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl SessionRecord {
+    /// The session's partition prefix:
+    /// `sessions/<project>/<agent>/<yyyy>/<mm>/<session_id>`.
+    pub fn prefix(&self) -> String {
+        format!(
+            "sessions/{}/{}/{:04}/{:02}/{}",
+            self.project,
+            self.agent,
+            self.created_at.format("%Y"),
+            self.created_at.format("%m"),
+            self.session
+        )
+    }
 }
 
 /// The object key of an artifact of a task.

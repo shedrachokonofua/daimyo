@@ -202,7 +202,8 @@ fn request(key: Option<&str>) -> CreateSandbox {
 /// Counts the outbox events a sandbox has emitted.
 async fn events(store: &Store, sandbox: &str) -> Vec<Value> {
     let mut tx = store.engine_tx().await.expect("tx");
-    let rows: Vec<(Value,)> = sqlx::query_as("SELECT event FROM outbox WHERE org_id = $1")
+    let rows: Vec<(Value,)> =
+        sqlx::query_as("SELECT event FROM outbox WHERE org_id = $1 ORDER BY id")
         .bind(ORG)
         .fetch_all(&mut *tx)
         .await
@@ -494,6 +495,19 @@ async fn state_changes_are_emitted_to_the_outbox() {
             .iter()
             .all(|event| event["subject"] == format!("sandboxes/{}", row.id)),
         "every event names its sandbox"
+    );
+    // §12.1: `sequence` is the per-sandbox event sequence, and every event
+    // names the sandbox's class.
+    let sequences: Vec<i64> = events
+        .iter()
+        .map(|event| event["sequence"].as_i64().expect("sequence"))
+        .collect();
+    assert_eq!(sequences, vec![1, 2], "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["data"]["class"] == row.class.as_str()),
+        "every event names the class: {events:?}"
     );
 }
 

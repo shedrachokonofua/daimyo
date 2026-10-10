@@ -330,15 +330,13 @@ pub async fn session_events(
     headers: HeaderMap,
     Query(query): Query<crate::routes::tasks::AfterQuery>,
 ) -> Response {
-    let view = match state.sessions().get(&principal, &session).await {
-        Ok(view) => view,
-        Err(problem) => return crate::problem_response(problem),
-    };
+    // Reading the session authorizes the stream.
+    if let Err(problem) = state.sessions().get(&principal, &session).await {
+        return crate::problem_response(problem);
+    }
     let after = query.after.or_else(|| last_event_id(&headers));
     let stream = daimyo_engine::session::session_event_stream(
         state.store().share(),
-        state.nats.clone(),
-        view.org.clone(),
         session,
         after.filter(|value| *value > 0),
     );

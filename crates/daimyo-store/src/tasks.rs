@@ -258,6 +258,28 @@ pub async fn get(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRo
     row.map(|row| task_row!(row)).transpose()
 }
 
+/// Reads one task row and locks it for the rest of the transaction.
+///
+/// A terminal transition waits for the lock, so a caller that finds the task
+/// non-terminal here commits its work before the task can end.
+pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
+               input, result, blocked, trigger, principal, act, deadline, lease_owner,
+               lease_expires_at, backend_handle, session_id, created_at, updated_at,
+               ended_at, next_sequence, a2a_task_id
+        FROM tasks
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+        task.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| task_row!(row)).transpose()
+}
+
 /// Lists tasks newest first, filtered and paginated by keyset on the task id.
 pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Vec<TaskRow>> {
     let rows = sqlx::query!(

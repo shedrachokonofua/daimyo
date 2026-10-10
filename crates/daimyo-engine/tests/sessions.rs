@@ -19,7 +19,8 @@ use daimyo_types::crd::{
     ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, SessionsSpec,
 };
 use daimyo_types::grants::SecretString;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId};
+use daimyo_types::events::CloudEvent;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::SessionState;
@@ -1090,20 +1091,9 @@ async fn the_event_stream_opens_on_a_queued_turn() {
         .create(&principal, &harness.create(Some(json!({"hello": "world"}))))
         .await
         .expect("created");
-    let nats = daimyo_events::NatsRouter::connect(&daimyo_events::NatsConfig {
-        default: daimyo_events::NatsConn {
-            url: std::env::var("DAIMYO_TEST_NATS_URL")
-                .unwrap_or_else(|_| "nats://localhost:4222".to_owned()),
-            auth: daimyo_events::NatsAuth::None,
-        },
-        orgs: Default::default(),
-    })
-    .await
-    .expect("nats connects");
+
     let mut stream = Box::pin(daimyo_engine::session::session_event_stream(
         harness.deps.store.share(),
-        nats,
-        harness.org.clone(),
         created.id.clone(),
         None,
     ));
@@ -1126,6 +1116,218 @@ async fn the_event_stream_opens_on_a_queued_turn() {
         Some("pending"),
         "a queued turn is visible before any supervisor drives it"
     );
+}
+
+/// Every event the session stream yields until it has been quiet for 2 s.
+async fn replay(harness: &Harness, id: &SessionId, after: Option<i64>) -> Vec<CloudEvent> {
+    use futures::StreamExt;
+
+    let mut stream = Box::pin(daimyo_engine::session::session_event_stream(
+        harness.deps.store.share(),
+        id.clone(),
+        after,
+    ));
+    let mut events = Vec::new();
+    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await
+    {
+        events.push(item.expect("no stream error"));
+    }
+    events
+}
+
+/// The session's turns, oldest first.
+async fn turn_ids(harness: &Harness, id: &SessionId) -> Vec<TaskId> {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, id).await.unwrap();
+    conn.close().await.unwrap();
+    turns.iter().map(|turn| turn.task_id().unwrap()).collect()
+}
+
+/// Appends progress events `{"i": i}` for `range` to a turn's task, as the
+/// supervisor relays agent events.
+async fn progress(harness: &Harness, task: &TaskId, range: std::ops::Range<i64>) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    for i in range {
+        daimyo_store::task_events::append_progress(
+            &mut conn,
+            task,
+            CloudEvent::new(
+                format!("/orgs/{ORG}/projects/{PROJECT}"),
+                format!("agents/{AGENT}/tasks/{task}"),
+                daimyo_types::events::TASK_EVENT_V1,
+                0,
+                json!({"i": i}),
+            ),
+            "daimyo.seven30.tasks.test",
+        )
+        .await
+        .unwrap();
+    }
+    conn.close().await.unwrap();
+}
+
+fn progress_index(event: &CloudEvent) -> Option<i64> {
+    (event.r#type == daimyo_types::events::TASK_EVENT_V1)
+        .then(|| event.data["i"].as_i64())
+        .flatten()
+}
+
+#[tokio::test]
+async fn the_session_stream_replays_in_order_with_stable_ids() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let first = turn_ids(&harness, &created.id).await.remove(0);
+    // Twelve events, so a sequence compared as text ("10" < "2") would show.
+    progress(&harness, &first, 0..12).await;
+    send(&sessions, &harness, &created.id, 2).await;
+    // Events of turn 1 that land after turn 2 queued follow it in the log.
+    progress(&harness, &first, 12..14).await;
+    let second = turn_ids(&harness, &created.id).await.remove(1);
+
+    let events = replay(&harness, &created.id, None).await;
+    let sequences: Vec<i64> = events.iter().map(|event| event.sequence).collect();
+    assert_eq!(sequences, (1..=events.len() as i64).collect::<Vec<_>>());
+    assert_eq!(events.len(), 17, "{events:#?}");
+
+    // The session's creation comes first; its subject is the resource path.
+    assert_eq!(events[0].r#type, daimyo_types::events::SESSION_V1);
+    assert_eq!(events[0].data["state"], "hot");
+    assert_eq!(
+        events[0].subject,
+        format!("agents/{AGENT}/sessions/{}", created.id)
+    );
+    // Each queued turn carries its turn number and names its task.
+    for (index, turn, task) in [(1, 1, &first), (14, 2, &second)] {
+        assert_eq!(events[index].data["state"], "pending");
+        assert_eq!(events[index].data["turn"], turn);
+        assert_eq!(events[index].subject, format!("agents/{AGENT}/tasks/{task}"));
+    }
+    let order: Vec<i64> = events.iter().filter_map(progress_index).collect();
+    assert_eq!(order, (0..14).collect::<Vec<_>>(), "turn events keep their order");
+    assert_eq!(progress_index(&events[13]), Some(11));
+    assert_eq!(progress_index(&events[15]), Some(12));
+
+    // A second read returns the same events: same ids, same times.
+    let again = replay(&harness, &created.id, None).await;
+    let key = |events: &[CloudEvent]| {
+        events
+            .iter()
+            .map(|event| (event.id.clone(), event.time, event.sequence))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(key(&again), key(&events));
+    // A resume starts right after the event it names.
+    let resumed = replay(&harness, &created.id, Some(5)).await;
+    assert_eq!(key(&resumed), key(&events[5..]));
+}
+
+#[tokio::test]
+async fn a_live_session_stream_delivers_every_event_then_ends_on_close() {
+    use futures::StreamExt;
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let task = turn_ids(&harness, &created.id).await.remove(0);
+    let mut stream = Box::pin(daimyo_engine::session::session_event_stream(
+        harness.deps.store.share(),
+        created.id.clone(),
+        None,
+    ));
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(
+            tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("the replay")
+                .expect("open")
+                .expect("no error"),
+        );
+    }
+    progress(&harness, &task, 0..20).await;
+    sessions
+        .close(&harness.principal(), &created.id)
+        .await
+        .expect("closed");
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("the stream ends after the close")
+    {
+        seen.push(item.expect("no error"));
+    }
+    let order: Vec<i64> = seen.iter().filter_map(progress_index).collect();
+    assert_eq!(order, (0..20).collect::<Vec<_>>(), "every live event, once");
+    let last = seen.last().expect("events");
+    assert_eq!(last.r#type, daimyo_types::events::SESSION_V1);
+    assert_eq!(last.data["state"], "closed");
+    // The session's own events carry increasing per-session sequences.
+    assert!(last.sequence > seen[0].sequence);
+    let sequences: Vec<i64> = seen.iter().map(|event| event.sequence).collect();
+    assert_eq!(sequences, (1..=seen.len() as i64).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_closed_session_is_archived_with_its_transcript() {
+    use object_store::ObjectStoreExt as _;
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = deps_with(&harness, Arc::new(FakeBackend::new()), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let task = turn_ids(&harness, &created.id).await.remove(0);
+    progress(&harness, &task, 0..3).await;
+    sessions
+        .close(&harness.principal(), &created.id)
+        .await
+        .expect("closed");
+
+    let row = harness.row(&created.id).await;
+    let prefix = format!(
+        "sessions/{PROJECT}/{AGENT}/{}/{}",
+        row.created_at.format("%Y/%m"),
+        created.id
+    );
+    let store = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env())
+        .for_bucket("daimyo-dev")
+        .expect("store");
+    let read = |name: &'static str| {
+        let store = store.clone();
+        let key = format!("{prefix}/{name}");
+        async move {
+            store
+                .get(&object_store::path::Path::from(key))
+                .await
+                .expect("the archive object exists")
+                .bytes()
+                .await
+                .expect("body")
+        }
+    };
+    let record: Value = serde_json::from_slice(&read("session.json").await).unwrap();
+    assert_eq!(record["session"], created.id.to_string());
+    assert_eq!(record["state"], "closed");
+    assert_eq!(record["turns"][0]["turn"], 1);
+    assert_eq!(record["turns"][0]["task"], task.to_string());
+    assert_eq!(record["turns"][0]["state"], "canceled");
+
+    let transcript: Vec<CloudEvent> = String::from_utf8(read("transcript.jsonl").await.to_vec())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let streamed = replay(&harness, &created.id, None).await;
+    assert_eq!(transcript, streamed, "the transcript is the session stream");
+    assert_eq!(transcript.last().unwrap().data["state"], "closed");
 }
 
 #[allow(dead_code)]

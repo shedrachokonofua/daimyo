@@ -15,7 +15,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::error::{ArchiveError, Result};
 use crate::record::{
-    ArchiveRef, ArtifactRef, TaskKey, TaskRecord, artifact_key, events_jsonl, task_prefix,
+    ArchiveRef, ArtifactRef, SessionRecord, TaskKey, TaskRecord, artifact_key, events_jsonl,
+    task_prefix,
 };
 use crate::store::ObjectStores;
 
@@ -84,6 +85,33 @@ impl TaskArchive {
         })
     }
 
+    /// Writes a closed session's archive and returns where it landed (§15.1).
+    ///
+    /// Layout: `sessions/<project>/<agent>/<yyyy>/<mm>/<session_id>/` holding
+    /// `session.json` (the record) and `transcript.jsonl` (every event across
+    /// the turns, in session order). Each turn's own archive stays under its
+    /// task prefix.
+    pub async fn write_session(
+        &self,
+        bucket: &str,
+        record: &SessionRecord,
+        transcript: &[CloudEvent],
+    ) -> Result<ArchiveRef> {
+        let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
+        let prefix = record.prefix();
+        put_json(&store, &format!("{prefix}/session.json"), record).await?;
+        put_bytes(
+            &store,
+            &format!("{prefix}/transcript.jsonl"),
+            Bytes::from(events_jsonl(transcript)?),
+        )
+        .await?;
+        Ok(ArchiveRef {
+            bucket: bucket.to_owned(),
+            prefix,
+        })
+    }
+
     /// Stores an artifact under the task's `artifacts/` prefix.
     ///
     /// `name` must match `^[A-Za-z0-9._-]{1,128}$` and the body must stay within
@@ -120,6 +148,19 @@ impl TaskArchive {
         let store = self.stores.for_bucket(bucket)?;
         let result = store.get(&Path::from(artifact_key(task, name))).await?;
         Ok(result.into_stream())
+    }
+
+    /// Deletes a stored artifact; one that is already gone is not an error.
+    ///
+    /// The engine drops an artifact whose upload finished after its task
+    /// ended, so the bucket holds no artifact the archive's events omit.
+    pub async fn delete_artifact(&self, bucket: &str, task: &TaskKey, name: &str) -> Result<()> {
+        validate_name(name)?;
+        let store = self.stores.for_bucket(bucket)?;
+        match store.delete(&Path::from(artifact_key(task, name))).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Stores a dataset under the org bucket's `datasets/` prefix.

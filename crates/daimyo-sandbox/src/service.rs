@@ -439,7 +439,7 @@ impl SandboxService {
             daimyo_store::idempotency::insert(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
                 .await?;
         }
-        self.emit(&mut tx, org, &id, SandboxState::Creating, &req.class)
+        self.emit(&mut tx, org, &id, SandboxState::Creating)
             .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
@@ -455,7 +455,7 @@ impl SandboxService {
             &self.cfg,
         );
         if let Err(err) = self.launch(&id, org, pod).await {
-            self.fail(&id, org, &req.class).await;
+            self.fail(&id, org).await;
             return Err(err);
         }
         let mut tx = self.store.org_tx(org).await?;
@@ -727,14 +727,14 @@ impl SandboxService {
         )
         .await?;
         if changed {
-            self.emit(&mut tx, org, id, SandboxState::Ready, "").await?;
+            self.emit(&mut tx, org, id, SandboxState::Ready).await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         Ok(())
     }
 
     /// Records `failed` when a pod could not be started.
-    async fn fail(&self, id: &str, org: &OrgName, class: &str) {
+    async fn fail(&self, id: &str, org: &OrgName) {
         let Ok(mut tx) = self.store.org_tx(org).await else {
             return;
         };
@@ -749,7 +749,7 @@ impl SandboxService {
         .unwrap_or(false);
         if changed
             && let Err(err) = self
-                .emit(&mut tx, org, id, SandboxState::Failed, class)
+                .emit(&mut tx, org, id, SandboxState::Failed)
                 .await
         {
             tracing::warn!(sandbox = %id, error = %err, "could not record the failure event");
@@ -773,7 +773,7 @@ impl SandboxService {
             sandboxes::transition(&mut tx, &row.id, row.state, SandboxState::Deleting, None).await?
         };
         if changed {
-            self.emit(&mut tx, &org, &row.id, SandboxState::Deleting, &row.class)
+            self.emit(&mut tx, &org, &row.id, SandboxState::Deleting)
                 .await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
@@ -796,7 +796,7 @@ impl SandboxService {
         )
         .await?;
         if changed {
-            self.emit(&mut tx, &org, &row.id, SandboxState::Deleted, &row.class)
+            self.emit(&mut tx, &org, &row.id, SandboxState::Deleted)
                 .await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
@@ -831,23 +831,23 @@ impl SandboxService {
 
     /// Appends a `daimyo.sandbox.v1` event to the outbox (§12.1).
     ///
-    /// Sandboxes have no per-resource event log (§12.2 defines no sandbox
-    /// stream), so the CloudEvent `sequence` stays 0 and the outbox row id is
-    /// the publication order.
+    /// The sequence and the class come from the sandbox row, which the caller
+    /// has just inserted or transitioned in the same transaction: the
+    /// per-sandbox sequence counts up from 1 and every event names the class.
     async fn emit(
         &self,
         conn: &mut sqlx::PgConnection,
         org: &OrgName,
         id: &str,
         state: SandboxState,
-        class: &str,
     ) -> Result<()> {
+        let head = sandboxes::next_event(conn, id).await?;
         let event = CloudEvent::new(
             format!("/orgs/{org}"),
             format!("sandboxes/{id}"),
             SANDBOX_V1,
-            0,
-            json!({ "id": id, "state": state.as_str(), "class": class }),
+            head.sequence,
+            json!({ "id": id, "state": state.as_str(), "class": head.class }),
         );
         daimyo_store::outbox::insert(conn, org.as_str(), &sandbox_subject(org, id), &json!(event))
             .await?;

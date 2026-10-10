@@ -5,6 +5,11 @@
 //! the baseline encodes as `task::read`); every write appends a
 //! `daimyo.task.artifact.v1` event and an audit row in the same transaction.
 //! Reads require `artifact::read` on the artifact.
+//!
+//! Artifacts are written while the task runs. The archive (§15.1) is written
+//! once, on the terminal state, from the task's events, so a write to a task
+//! that has ended is refused with `409 conflict`: accepting it would add an
+//! event and an object the archive never records.
 
 use bytes::Bytes;
 use daimyo_authz::{Action, AuthzRequest, Resource};
@@ -30,7 +35,9 @@ pub struct ArtifactWritten {
 ///
 /// The body streams straight into the org bucket; the task row, the
 /// `daimyo.task.artifact.v1` event and the audit row commit in one database
-/// transaction, so a failed write leaves no event behind.
+/// transaction, so a failed write leaves no event behind. A task in a
+/// terminal state takes no artifacts: the request is refused before the
+/// upload, and an upload that finishes after the task ended is deleted again.
 pub async fn write_artifact<S>(
     deps: &EngineDeps,
     principal: &Principal,
@@ -46,6 +53,9 @@ where
     let row = crate::admission::load_row(&mut tx, task).await?;
     let view = authorize_artifact_write(deps, principal, &row, name, request_id).await?;
     authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionUse).await?;
+    if row.state.is_terminal() {
+        return Err(ended(task, row.state));
+    }
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
     })?;
@@ -78,8 +88,24 @@ where
         })?;
 
     // The event and the audit row join one transaction after the bytes land:
-    // a failed commit leaves an orphan object, never a missing event.
+    // a failed commit leaves an orphan object, never a missing event. The
+    // task row stays locked until the commit, so the task cannot end between
+    // this check and the event; one that ended during the upload loses the
+    // object again.
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let current = daimyo_store::tasks::get_for_update(&mut tx, task)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+        })?;
+    if current.state.is_terminal() {
+        drop(tx);
+        if let Err(err) = archive.delete_artifact(&bucket, &key, name).await {
+            tracing::warn!(%task, name, error = %err, "deleting a late artifact failed");
+        }
+        return Err(ended(task, current.state));
+    }
     let events = TaskEvents::new(&view.org, &view.project, &view.agent, task);
     daimyo_store::task_events::append_progress(
         &mut tx,
@@ -325,6 +351,12 @@ fn denied(decision: daimyo_authz::Decision) -> Problem {
         .with_extra("policies", json!(decision.policy_ids))
 }
 
+/// The `409` for an artifact written to a task that has already ended.
+fn ended(task: &TaskId, state: daimyo_types::task::TaskState) -> Problem {
+    Problem::new(ProblemKind::Conflict).with_detail(format!(
+        "task {task} is {state}; artifacts are accepted only until the task ends"
+    ))
+}
 fn unavailable(err: impl std::fmt::Display) -> Problem {
     tracing::warn!(error = %err, "store error during artifact request");
     Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed")

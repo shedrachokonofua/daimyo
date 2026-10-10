@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT te.task_id, te.sequence, te.event\n           FROM tasks t JOIN task_events te ON te.task_id = t.id\n           WHERE t.session_id = $1\n             AND NOT EXISTS (\n                 SELECT 1 FROM session_events se\n                 WHERE se.session_id = $1 AND se.task_id = te.task_id\n                   AND se.task_sequence = te.sequence)\n           ORDER BY t.created_at, t.id, te.sequence",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task_events",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "task_events",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "event",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "task_events",
+            "name": "event"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "977f70e4161a8c202210b98abb1c45e62056aebe25745f5ffd638367561b2ac0"
+}

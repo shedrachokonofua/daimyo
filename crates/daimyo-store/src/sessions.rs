@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
+use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId};
 use daimyo_types::session::SessionState;
 
@@ -515,4 +516,168 @@ pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<T
     .fetch_all(conn)
     .await?;
     rows.into_iter().map(|row| crate::task_row!(row)).collect()
+}
+
+/// Appends an event to the session's log, and to the outbox when `subject`
+/// is given (§12.1, §14.1).
+///
+/// The session row is locked first and the turns' task events the log lacks
+/// are copied in, so the event lands after everything its transaction can
+/// see. The event takes the log's next sequence, which is also its CloudEvent
+/// `sequence`: a `daimyo.session.v1` event published on `subject` carries the
+/// same id and sequence the session SSE replays. Returns the event as stored.
+pub async fn append_event(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    mut event: CloudEvent,
+    subject: Option<&str>,
+) -> Result<CloudEvent> {
+    let (org, next) = lock_log(conn, session).await?;
+    let next = copy_turn_events(conn, session, &org, next).await?;
+    event.sequence = next;
+    let payload = serde_json::to_value(&event).expect("event is serializable");
+    sqlx::query!(
+        "INSERT INTO session_events (session_id, org_id, sequence, event) VALUES ($1, $2, $3, $4)",
+        session.as_str(),
+        org,
+        next,
+        payload
+    )
+    .execute(&mut *conn)
+    .await?;
+    set_next_sequence(conn, session, next + 1).await?;
+    if let Some(subject) = subject {
+        sqlx::query!(
+            "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
+            org,
+            subject,
+            payload
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(event)
+}
+
+/// Copies the turns' task events the session log does not hold yet.
+///
+/// Readers call this before reading the log, so a turn's events appear
+/// without waiting for the next session event. The session row is locked only
+/// when something is due, so an idle log costs one indexed read.
+pub async fn sync_log(conn: &mut PgConnection, session: &SessionId) -> Result<()> {
+    let due = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM tasks t JOIN task_events te ON te.task_id = t.id
+               WHERE t.session_id = $1
+                 AND NOT EXISTS (
+                     SELECT 1 FROM session_events se
+                     WHERE se.session_id = $1 AND se.task_id = te.task_id
+                       AND se.task_sequence = te.sequence)
+           ) AS "due!""#,
+        session.as_str()
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !due {
+        return Ok(());
+    }
+    let (org, next) = lock_log(conn, session).await?;
+    let next = copy_turn_events(conn, session, &org, next).await?;
+    set_next_sequence(conn, session, next).await
+}
+
+/// The session log after `after`, oldest first, at most `limit` events.
+///
+/// Each event's `sequence` is its log sequence, the session SSE id.
+pub async fn log_after(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<CloudEvent>> {
+    let rows = sqlx::query!(
+        "SELECT sequence, event FROM session_events WHERE session_id = $1 AND sequence > $2 \
+         ORDER BY sequence LIMIT $3",
+        session.as_str(),
+        after,
+        limit
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let mut event: CloudEvent =
+                serde_json::from_value(row.event).map_err(|_| StoreError::InvalidValue {
+                    entity: "session event",
+                    value: "not a CloudEvent".to_owned(),
+                })?;
+            event.sequence = row.sequence;
+            Ok(event)
+        })
+        .collect()
+}
+
+/// Locks the session row; returns its org and the log's next sequence.
+async fn lock_log(conn: &mut PgConnection, session: &SessionId) -> Result<(String, i64)> {
+    let row = sqlx::query!(
+        "SELECT org_id, next_sequence FROM sessions WHERE id = $1 FOR UPDATE",
+        session.as_str()
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "session",
+        id: session.to_string(),
+    })?;
+    Ok((row.org_id, row.next_sequence))
+}
+
+/// Copies the missing turn events from `next` on, turns in queue order and
+/// each turn's events in its own order; returns the next free sequence.
+async fn copy_turn_events(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    mut next: i64,
+) -> Result<i64> {
+    let missing = sqlx::query!(
+        r#"SELECT te.task_id, te.sequence, te.event
+           FROM tasks t JOIN task_events te ON te.task_id = t.id
+           WHERE t.session_id = $1
+             AND NOT EXISTS (
+                 SELECT 1 FROM session_events se
+                 WHERE se.session_id = $1 AND se.task_id = te.task_id
+                   AND se.task_sequence = te.sequence)
+           ORDER BY t.created_at, t.id, te.sequence"#,
+        session.as_str()
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for row in missing {
+        sqlx::query!(
+            "INSERT INTO session_events (session_id, org_id, sequence, event, task_id, task_sequence) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            session.as_str(),
+            org,
+            next,
+            row.event,
+            row.task_id,
+            row.sequence
+        )
+        .execute(&mut *conn)
+        .await?;
+        next += 1;
+    }
+    Ok(next)
+}
+
+async fn set_next_sequence(conn: &mut PgConnection, session: &SessionId, next: i64) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET next_sequence = $2 WHERE id = $1",
+        session.as_str(),
+        next
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }

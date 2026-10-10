@@ -1108,7 +1108,8 @@ async fn session_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result
             .with_detail(format!("waitSeconds must be at most {MAX_WAIT_SECONDS}")));
     }
     let (state, principal) = ctx.service.parts();
-    let session = state.sessions().get(principal, &args.session_id).await?;
+    // Reading the session authorizes the stream.
+    state.sessions().get(principal, &args.session_id).await?;
     let wait = Duration::from_secs(args.wait_seconds.unwrap_or(0).min(MAX_WAIT_SECONDS));
     let deadline = tokio::time::Instant::now() + wait;
     // One pass only: the session stream stays open while the session does,
@@ -1116,8 +1117,6 @@ async fn session_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result
     // events first; whatever arrived before the deadline ends the call.
     let mut stream = daimyo_engine::session::session_event_stream(
         state.store().share(),
-        state.nats.clone(),
-        session.org.clone(),
         args.session_id.clone(),
         args.after.filter(|value| *value > 0),
     );

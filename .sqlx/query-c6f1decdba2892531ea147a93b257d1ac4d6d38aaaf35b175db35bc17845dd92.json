@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE approvals SET next_sequence = next_sequence + 1 WHERE id = $1\n           RETURNING next_sequence - 1 AS \"sequence!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sequence!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c6f1decdba2892531ea147a93b257d1ac4d6d38aaaf35b175db35bc17845dd92"
+}

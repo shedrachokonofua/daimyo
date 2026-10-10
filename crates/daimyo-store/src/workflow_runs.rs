@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 
 /// The lifecycle of a workflow run (§11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -381,4 +381,23 @@ pub async fn get_for_update(conn: &mut PgConnection, id: &str) -> Result<Option<
     .fetch_optional(conn)
     .await?;
     row.map(|row| workflow_run_row!(row)).transpose()
+}
+
+/// Reserves the run's next CloudEvent sequence (§12.1).
+///
+/// A run's state events and its steps' events share this one sequence, as a
+/// task's state and progress events share the task's. One UPDATE in the
+/// caller's transaction, so concurrent emitters never share a number.
+pub async fn next_sequence(conn: &mut PgConnection, id: &str) -> Result<i64> {
+    sqlx::query_scalar!(
+        r#"UPDATE workflow_runs SET next_sequence = next_sequence + 1 WHERE id = $1
+           RETURNING next_sequence - 1 AS "sequence!""#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "workflow run",
+        id: id.to_owned(),
+    })
 }

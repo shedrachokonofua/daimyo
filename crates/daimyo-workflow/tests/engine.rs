@@ -1135,6 +1135,27 @@ async fn approval_resolve_checks_authz_validation_and_expiry() {
     assert_eq!(resolved.decision.as_deref(), Some("accept"));
     let state = world.drain(&id, 4).await;
     assert_eq!(state, WorkflowRunState::Succeeded);
+    // §12.1: the approval's events (open, then resolved) carry its own
+    // per-approval sequence.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = outbox::fetch_unpublished(&mut tx, 1000)
+        .await
+        .expect("outbox");
+    drop(tx);
+    let approval_events: Vec<(String, i64)> = rows
+        .iter()
+        .filter(|row| row.subject.ends_with(&format!(".approvals.{approval_id}")))
+        .map(|row| {
+            (
+                row.event["data"]["state"].as_str().unwrap_or("").to_owned(),
+                row.event["sequence"].as_i64().expect("sequence"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        approval_events,
+        vec![("open".to_owned(), 1), ("resolved".to_owned(), 2)]
+    );
 
     // Expiry: a second approval past its deadline becomes `expired` and the step fails.
     world
@@ -1902,4 +1923,17 @@ async fn state_changes_land_in_the_outbox() {
         .collect();
     assert!(types.iter().any(|t| t == "daimyo.workflow.run.v1"));
     assert!(types.iter().any(|t| t == "daimyo.workflow.step.v1"));
+    // §12.1: a run's state and step events share one per-run sequence that
+    // counts 1, 2, 3, … in the order they were written.
+    let sequences: Vec<i64> = rows
+        .iter()
+        .filter(|row| row.subject.contains(&format!(".{id}.")))
+        .map(|row| row.event["sequence"].as_i64().expect("sequence"))
+        .collect();
+    assert!(sequences.len() >= 3, "{sequences:?}");
+    assert_eq!(
+        sequences,
+        (1..=sequences.len() as i64).collect::<Vec<_>>(),
+        "run events carry a contiguous per-run sequence"
+    );
 }

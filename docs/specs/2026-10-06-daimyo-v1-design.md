@@ -704,7 +704,7 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.session.v1` | A session changes state (§11a) |
 | `daimyo.audit.v1` | An audit record is written |
 
-`source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence.
+`source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`, `agents/marrow/sessions/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence: it starts at 1 and increases with every event of the resource. A workflow run's state and step events share the run's sequence, as a task's state, progress and artifact events share the task's; a session's events take their position in the session's event log (§14.1).
 
 ### 12.2 Subjects and streams (per org account)
 
@@ -806,7 +806,7 @@ Progress is sent as A2A `status-update` events whose data part is one event of t
 
 The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. A2A task state `failed` maps to run `failed` with reason `agent_error`, its data part's `message` kept as the task's failure message; a failed data part with `"reason": "budget"` (the agent's model budget ran out) maps to reason `budget` instead. A JSON-RPC error answer to `message/stream` is an agent-reported failure too (`agent_error`, with the error's message).
 
-Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/tasks/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event. stdout and stderr are captured for debugging only and are never parsed as events.
+Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/tasks/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event; uploads are accepted until the task ends (§15.1). stdout and stderr are captured for debugging only and are never parsed as events.
 
 ### 13.5 Cancellation and deadline
 
@@ -852,7 +852,7 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
 | `GET` | `/v1/sessions?org=&agent=&state=`, `/v1/sessions/{id}` |
 | `POST` | `/v1/sessions/{id}/messages` (body `{input, interrupt?}`; returns the turn's task) |
-| `GET` | `/v1/sessions/{id}/events` (SSE across all turns; `id` = session-wide sequence) |
+| `GET` | `/v1/sessions/{id}/events` (SSE across all turns; `id` = session-wide sequence). The stream is the session's append-only event log: its `daimyo.session.v1` events, a `pending` `daimyo.task.state.v1` per queued turn (`data.turn` = turn number), and each turn's task events in turn order, each turn's in its own sequence. Events keep their stored ids, so replays and the published events deduplicate |
 | `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade` |
 
 An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`.
@@ -875,7 +875,9 @@ The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so
 
 ### 15.1 Task archive
 
-On every terminal state the engine writes `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/` in the org bucket: `task.json` (task row, revision, resolved config bundle, grants issued without secrets, cost, timings, failure reason), `events.jsonl` (all CloudEvents), `input.json`, `result.json`, and stored artifacts. The task's **fingerprint** is the revision's content hash, which covers the image digest and the resolved config bundle; tasks with equal fingerprints and inputs are directly comparable. Archive objects are retained 365 days; artifacts 180 days.
+On every terminal state the engine writes `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/` in the org bucket: `task.json` (task row, revision, resolved config bundle, grants issued without secrets, cost, timings, failure reason), `events.jsonl` (all CloudEvents), `input.json`, `result.json`, and stored artifacts. The archive is written once, so a task takes artifacts only until it ends: a `PUT …/artifacts/{name}` on a terminal task is rejected with `409 conflict` (an upload that finishes after the task ended is deleted again). The task's **fingerprint** is the revision's content hash, which covers the image digest and the resolved config bundle; tasks with equal fingerprints and inputs are directly comparable. Archive objects are retained 365 days; artifacts 180 days.
+
+When a session closes (§11a.2) the engine writes `sessions/<project>/<agent>/<yyyy>/<mm>/<session_id>/` in the org bucket: `session.json` (session row, pinned revision, owner, last workspace and checkpoint, turns with their task ids and end states) and `transcript.jsonl` (the session's event log, exactly as `GET /v1/sessions/{id}/events` replays it). Each turn keeps its own task archive.
 
 ### 15.2 Audit
 

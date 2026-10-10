@@ -1140,6 +1140,44 @@ async fn a_task_token_writes_only_its_own_artifacts() {
 }
 
 #[tokio::test]
+async fn an_ended_task_takes_no_artifacts() {
+    let fixture = Fixture::new().await;
+    let task = seeded_task(&fixture).await;
+    let token = fixture.token("alice");
+    // The archive (§15.1) is written once on the terminal state, so a late
+    // artifact would be missing from it: the write is refused instead.
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("end the task");
+    tx.commit().await.expect("commit");
+
+    let path = format!("/v1/tasks/{task}/artifacts/late.txt");
+    let put = fixture
+        .call(raw_request("PUT", &path, &token, b"too late".to_vec()))
+        .await;
+    assert_eq!(put.status(), StatusCode::CONFLICT);
+
+    let get = fixture
+        .call(request("GET", &path, Some(&token), None))
+        .await;
+    assert_eq!(get.status(), StatusCode::NOT_FOUND, "no object is stored");
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    let events = daimyo_store::task_events::list_after(&mut tx, &task, None, 100)
+        .await
+        .expect("events");
+    let _ = tx.commit().await;
+    assert!(
+        events
+            .iter()
+            .all(|row| row.event.r#type != "daimyo.task.artifact.v1"),
+        "no artifact event is appended"
+    );
+}
+
+#[tokio::test]
 async fn metrics_expose_every_section_15_4_name() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");

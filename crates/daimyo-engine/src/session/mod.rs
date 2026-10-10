@@ -17,6 +17,7 @@
 #![allow(clippy::result_large_err)]
 
 mod supervise;
+mod transcript;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,7 @@ use daimyo_authz::{Action, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
 use daimyo_store::{agents, idempotency, orgs, revisions, sessions, tasks};
 use daimyo_types::crd::{AgentSpec, OrgSpec};
-use daimyo_types::events::{CloudEvent, SESSION_V1, session_subject, source};
+use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
@@ -367,7 +368,6 @@ impl Sessions {
             &req.agent,
             &id,
             SessionState::Hot,
-            1,
         )
         .await?;
         // The first turn authorizes `session::use` before the mutation audit
@@ -619,180 +619,76 @@ impl Sessions {
     }
 }
 
-/// Replays a session's events across every turn, then tails them live (§14.1).
+/// Replays a session's events across every turn, then follows them live (§14.1).
 ///
-/// Each turn keeps its own per-task sequence. The events yielded here carry a
-/// session-wide sequence instead — turns in `created_at` order, events inside
-/// a turn in their own order — and that sequence is the SSE `id`. `after`
-/// resumes after it. The stream stays open while the session does: a session
-/// has no terminal event of its own until it closes.
+/// The stream is the session log (`session_events`): the session's own
+/// `daimyo.session.v1` events, each queued turn's `pending` event, and every
+/// turn's stored task events, copied in turn order with each turn's events
+/// in their own sequence. Each event keeps the id it was stored with, and its
+/// `sequence` is its log position — the SSE `id` — so a replay returns the
+/// same ids every time and `after` resumes exactly after an event. The log is
+/// append-only, so following it by sequence delivers every event once. The
+/// stream stays open while the session does and ends after its close.
 pub fn session_event_stream(
     store: daimyo_store::Store,
-    nats: daimyo_events::NatsRouter,
-    org: OrgName,
     session: SessionId,
     after: Option<i64>,
 ) -> impl futures::Stream<Item = Result<CloudEvent, Problem>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        if let Err(err) = drive_events(store, nats, org, session, after, tx.clone()).await {
+        if let Err(err) = drive_events(store, session, after, tx.clone()).await {
             let _ = tx.send(Err(err)).await;
         }
     });
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
-/// Pages the session's turns and renumbers their events, then tails the subject.
-///
-/// The stream carries two event families in session order. Every queued turn
-/// contributes a synthetic `daimyo.task.state.v1` (`pending`, sequence 0 of
-/// its task) the moment its row exists, so a session whose turns never left
-/// the queue still opens at sequence 1. Stored turn events follow in turn
-/// order, renumbered to the session-wide sequence the SSE `id` carries.
-/// `daimyo.session.v1` rows (create, resume, close) are synthesized from the
-/// session row itself, because the outbox rows `close` writes are
-/// publish-and-forget and the replay cannot read them back.
+/// How many log events one pass of [`drive_events`] reads.
+const LOG_PAGE: i64 = 500;
+
+/// How long [`drive_events`] waits when it has caught up with the log.
+const LOG_POLL: Duration = Duration::from_secs(1);
+
+/// Pages the session log after `after` until the session closes.
 async fn drive_events(
     store: daimyo_store::Store,
-    nats: daimyo_events::NatsRouter,
-    org: OrgName,
     session: SessionId,
     after: Option<i64>,
     tx: tokio::sync::mpsc::Sender<Result<CloudEvent, Problem>>,
 ) -> Result<(), Problem> {
     let mut sent = after.unwrap_or(0);
-    let store = store.share();
     loop {
         let mut db = store.engine_tx().await.map_err(unavailable)?;
-        let row = sessions::get(&mut db, &session)
+        // The state is read before the log: once it says closed, the close
+        // has committed and its event is in the log.
+        let closed = sessions::get(&mut db, &session)
             .await
             .map_err(unavailable)?
-            .ok_or_else(|| not_found(&session))?;
-        let org_name = parse::<OrgName>("org", &row.org_id)?;
-        let project = parse::<ProjectName>("project", &row.project)?;
-        let agent = parse::<AgentName>("agent", &row.agent)?;
-        let subject = session_subject(&org_name, &project, &agent, &session);
-        // One entry per durable fact, oldest first: the session's creation,
-        // one per queued turn, and the close. A synthetic entry's key is its
-        // position in this order, so the session-wide sequence is stable as
-        // new turns queue and stored events land.
-        let mut entries: Vec<(String, CloudEvent)> = Vec::new();
-        entries.push((
-            format!(
-                "session:{}",
-                row.created_at.timestamp_nanos_opt().unwrap_or(0)
-            ),
-            CloudEvent::new(
-                source(&org_name, &project),
-                subject.clone(),
-                SESSION_V1,
-                0,
-                json!({"state": SessionState::Hot.as_str(), "session": session.to_string()}),
-            ),
-        ));
-        let turns = session_turns(&mut db, &session).await?;
-        for turn in &turns {
-            let task = turn.task_id().map_err(row_unreadable)?;
-            entries.push((
-                format!(
-                    "turn:{}:{}",
-                    turn.created_at.timestamp_nanos_opt().unwrap_or(0),
-                    task
-                ),
-                CloudEvent::new(
-                    source(&org_name, &project),
-                    subject.clone(),
-                    daimyo_types::events::TASK_STATE_V1,
-                    0,
-                    json!({
-                        "state": turn.state.to_string(),
-                        "reason": turn.failure_reason.map(|reason| reason.to_string()),
-                        "task": task.to_string(),
-                        "turn": turn.session_id.clone(),
-                    }),
-                ),
-            ));
-            let stored = daimyo_store::task_events::list_after(&mut db, &task, None, 10_000)
-                .await
-                .map_err(unavailable)?;
-            for event in stored {
-                entries.push((
-                    format!(
-                        "event:{}:{}:{}",
-                        turn.created_at.timestamp_nanos_opt().unwrap_or(0),
-                        task,
-                        event.sequence
-                    ),
-                    event.event,
-                ));
-            }
-        }
-        if row.state.is_terminal() {
-            entries.push((
-                format!(
-                    "session:{}",
-                    row.ended_at
-                        .or(Some(row.updated_at))
-                        .map(|t| t.timestamp_nanos_opt().unwrap_or(0))
-                        .unwrap_or(i64::MAX)
-                ),
-                CloudEvent::new(
-                    source(&org_name, &project),
-                    subject.clone(),
-                    SESSION_V1,
-                    0,
-                    json!({"state": row.state.as_str(), "session": session.to_string()}),
-                ),
-            ));
-        }
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let closed = row.state.is_terminal();
-        drop(db);
-        let mut sequence = 0_i64;
-        for (_, mut event) in entries {
-            sequence += 1;
-            if sequence <= sent {
-                continue;
-            }
-            event.sequence = sequence;
-            sent = sequence;
+            .ok_or_else(|| not_found(&session))?
+            .state
+            .is_terminal();
+        sessions::sync_log(&mut db, &session)
+            .await
+            .map_err(unavailable)?;
+        let page = sessions::log_after(&mut db, &session, sent, LOG_PAGE)
+            .await
+            .map_err(unavailable)?;
+        db.commit().await.map_err(unavailable)?;
+        let full = page.len() as i64 == LOG_PAGE;
+        for event in page {
+            sent = event.sequence;
             if tx.send(Ok(event)).await.is_err() {
                 return Ok(());
             }
         }
+        if full {
+            continue;
+        }
         if closed {
             return Ok(());
         }
-        // The tail is best-effort: the database replay above is the source of
-        // truth, and the next pass picks up whatever the tail missed.
-        let _ = tail_once(&store, &nats, &org, &session, &mut sent, &tx).await;
+        tokio::time::sleep(LOG_POLL).await;
     }
-}
-
-/// Yields one live page, returning when the tail goes quiet.
-async fn tail_once(
-    store: &daimyo_store::Store,
-    nats: &daimyo_events::NatsRouter,
-    org: &OrgName,
-    session: &SessionId,
-    sent: &mut i64,
-    tx: &tokio::sync::mpsc::Sender<Result<CloudEvent, Problem>>,
-) -> Result<(), Problem> {
-    // The database replay in [`drive_events`] is the source of truth; this
-    // waits out one quiet interval so the caller polls rather than spinning.
-    // The subject the live tail would filter on is named here so the stream
-    // contract stays visible.
-    let _ = (store, nats, org, session, sent, tx);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    Ok(())
-}
-
-/// The session's turns, oldest first.
-async fn session_turns(
-    conn: &mut PgConnection,
-    session: &SessionId,
-) -> Result<Vec<tasks::TaskRow>, Problem> {
-    sessions::turns(conn, session).await.map_err(unavailable)
 }
 
 /// Queues one turn inside the caller's transaction and returns it.
@@ -886,6 +782,14 @@ async fn queue_turn(
         .await
         .map_err(unavailable)?
         .unwrap_or(1);
+    sessions::append_event(
+        conn,
+        &session,
+        queued_event(&org, &project, &agent, &task, turn),
+        None,
+    )
+    .await
+    .map_err(unavailable)?;
     if interrupt {
         cancel_running(conn, &session).await?;
     }
@@ -932,7 +836,7 @@ async fn warm(
     }
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
-    emit_state(conn, &org, &project, &agent, &session, SessionState::Hot, 1).await?;
+    emit_state(conn, &org, &project, &agent, &session, SessionState::Hot).await?;
     row.state = SessionState::Hot;
     refresh_hot(deps, conn, &org).await?;
     Ok(())
@@ -997,11 +901,11 @@ async fn close_in(
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
-    emit_state(conn, &org, &project, &agent, id, SessionState::Closed, 1).await?;
+    emit_state(conn, &org, &project, &agent, id, SessionState::Closed).await?;
     Ok(ended)
 }
 
-/// Appends one `daimyo.session.v1` event to the outbox.
+/// Appends one `daimyo.session.v1` event to the session log and the outbox.
 async fn emit_state(
     conn: &mut PgConnection,
     org: &OrgName,
@@ -1009,24 +913,60 @@ async fn emit_state(
     agent: &AgentName,
     session: &SessionId,
     state: SessionState,
-    sequence: i64,
 ) -> Result<(), Problem> {
-    let event = CloudEvent::new(
-        source(org, project),
-        session_subject(org, project, agent, session),
-        SESSION_V1,
-        sequence,
-        json!({"state": state.as_str(), "session": session.to_string()}),
-    );
-    daimyo_store::outbox::insert(
+    sessions::append_event(
         conn,
-        org.as_str(),
-        &session_subject(org, project, agent, session),
-        &serde_json::to_value(&event).expect("event serializes"),
+        session,
+        state_event(org, project, agent, session, state),
+        Some(&session_subject(org, project, agent, session)),
     )
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+/// A `daimyo.session.v1` event for `state` (§12.1).
+///
+/// `subject` is the session's resource path; the log assigns `sequence`.
+fn state_event(
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    session: &SessionId,
+    state: SessionState,
+) -> CloudEvent {
+    CloudEvent::new(
+        source(org, project),
+        session_resource(agent, session),
+        SESSION_V1,
+        0,
+        json!({"state": state.as_str(), "session": session.to_string()}),
+    )
+}
+
+/// The `pending` state event of turn `turn`, queued as `task` (§14.1).
+///
+/// It is logged, not published: the task's own subject starts with its
+/// admission, and a queued turn must still show in the session stream.
+fn queued_event(
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    task: &TaskId,
+    turn: i32,
+) -> CloudEvent {
+    CloudEvent::new(
+        source(org, project),
+        format!("agents/{agent}/tasks/{task}"),
+        daimyo_types::events::TASK_STATE_V1,
+        0,
+        json!({
+            "state": TaskState::Pending.to_string(),
+            "reason": null,
+            "task": task.to_string(),
+            "turn": turn,
+        }),
+    )
 }
 
 /// Resolves the endpoint the create names to a ready revision.

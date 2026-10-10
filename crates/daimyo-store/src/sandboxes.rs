@@ -356,3 +356,34 @@ pub async fn get_class(
         updated_at: row.updated_at,
     }))
 }
+
+/// What a sandbox's next CloudEvent carries from its row (§12.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxEventHead {
+    /// The per-sandbox event sequence reserved for the event.
+    pub sequence: i64,
+    /// The sandbox's class, which every `daimyo.sandbox.v1` event names.
+    pub class: String,
+}
+
+/// Reserves the sandbox's next event sequence and returns it with the class.
+///
+/// One UPDATE in the caller's transaction, so concurrent emitters never share
+/// a sequence and a rolled-back transition leaves no gap.
+pub async fn next_event(conn: &mut PgConnection, id: &str) -> Result<SandboxEventHead> {
+    let row = sqlx::query!(
+        r#"UPDATE sandboxes SET next_sequence = next_sequence + 1 WHERE id = $1
+           RETURNING next_sequence - 1 AS "sequence!", class"#,
+        id
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "sandbox",
+        id: id.to_owned(),
+    })?;
+    Ok(SandboxEventHead {
+        sequence: row.sequence,
+        class: row.class,
+    })
+}

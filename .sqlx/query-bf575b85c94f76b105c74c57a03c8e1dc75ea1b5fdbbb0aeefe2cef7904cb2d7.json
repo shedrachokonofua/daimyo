@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM tasks t JOIN task_events te ON te.task_id = t.id\n               WHERE t.session_id = $1\n                 AND NOT EXISTS (\n                     SELECT 1 FROM session_events se\n                     WHERE se.session_id = $1 AND se.task_id = te.task_id\n                       AND se.task_sequence = te.sequence)\n           ) AS \"due!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "due!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bf575b85c94f76b105c74c57a03c8e1dc75ea1b5fdbbb0aeefe2cef7904cb2d7"
+}

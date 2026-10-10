@@ -3,9 +3,11 @@
 //! Every state change inserts one CloudEvent into `outbox` in the same
 //! transaction. Subjects follow §12.2: workflow events live under
 //! `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` and approvals
-//! under `daimyo.<org>.approvals.>`.
+//! under `daimyo.<org>.approvals.>`. Each event's `sequence` is its
+//! resource's next one (§12.1): a run's state and step events share the
+//! run's counter, an approval has its own.
 
-use daimyo_store::outbox;
+use daimyo_store::{approvals, outbox, workflow_runs};
 use daimyo_types::events::{APPROVAL_V1, CloudEvent, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1};
 use daimyo_types::ids::{OrgName, ProjectName};
 use serde_json::{Value, json};
@@ -15,19 +17,20 @@ use crate::error::into_problem;
 use daimyo_types::problem::Problem;
 
 /// Inserts one workflow or approval event into the outbox.
-pub async fn emit(
+async fn emit(
     conn: &mut PgConnection,
     org: &OrgName,
     project: &ProjectName,
     subject: &str,
     event_type: &str,
+    sequence: i64,
     data: Value,
 ) -> Result<(), Problem> {
     let event = CloudEvent::new(
         daimyo_types::events::source(org, project),
         subject,
         event_type,
-        0,
+        sequence,
         data,
     );
     let payload = serde_json::to_value(&event).map_err(into_problem)?;
@@ -115,12 +118,16 @@ pub(crate) async fn emit_run(
     state: &str,
     failure: Option<&str>,
 ) -> Result<(), Problem> {
+    let sequence = workflow_runs::next_sequence(conn, run)
+        .await
+        .map_err(into_problem)?;
     emit(
         conn,
         org,
         project,
         &run_subject(org.as_str(), project.as_str(), workflow, run),
         WORKFLOW_RUN_V1,
+        sequence,
         run_data(run, workflow, state, failure),
     )
     .await
@@ -140,12 +147,18 @@ pub(crate) async fn emit_step(
     output: Option<&Value>,
     error: Option<&str>,
 ) -> Result<(), Problem> {
+    // Step events share their run's sequence, so one counter orders a run's
+    // whole history across its state and step subjects.
+    let sequence = workflow_runs::next_sequence(conn, run)
+        .await
+        .map_err(into_problem)?;
     emit(
         conn,
         org,
         project,
         &step_subject(org.as_str(), project.as_str(), workflow, run, step_path),
         WORKFLOW_STEP_V1,
+        sequence,
         step_data(run, step_path, step_type, state, attempt, output, error),
     )
     .await
@@ -162,12 +175,16 @@ pub(crate) async fn emit_approval(
     state: &str,
     decision: Option<&str>,
 ) -> Result<(), Problem> {
+    let sequence = approvals::next_sequence(conn, id)
+        .await
+        .map_err(into_problem)?;
     emit(
         conn,
         org,
         project,
         &approval_subject(org.as_str(), id),
         APPROVAL_V1,
+        sequence,
         approval_data(id, workflow_run_id, step_path, state, decision),
     )
     .await

@@ -1,8 +1,9 @@
 //! Task archive and audit export to S3-compatible object storage.
 //!
-//! [`TaskArchive`] writes a finished task to its org bucket (§15.1) and stores
-//! the task's artifacts; [`AuditExporter`] writes one UTC day of the audit chain
-//! to `audit/<yyyy>/<mm>/<dd>.jsonl` and reports whether the chain verifies
+//! [`TaskArchive`] writes a finished task, and a closed session's transcript,
+//! to its org bucket (§15.1) and stores the task's artifacts;
+//! [`AuditExporter`] writes one UTC day of the audit chain to
+//! `audit/<yyyy>/<mm>/<dd>.jsonl` and reports whether the chain verifies
 //! (§15.2).
 #![warn(missing_docs)]
 
@@ -18,7 +19,8 @@ pub use archive::{DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, validate_name};
 pub use audit::{AuditExporter, ExportReport};
 pub use error::{ArchiveError, Result};
 pub use record::{
-    ArchiveRef, ArchivedGrant, ArchivedRevision, ArtifactRef, Cost, TaskKey, TaskRecord, Timings,
+    ArchiveRef, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, Cost, SessionRecord,
+    TaskKey, TaskRecord, Timings,
 };
 pub use session::{
     DEFAULT_PRESIGN_TTL, MAX_WORKSPACE_BYTES, SessionWorkspace, session_workspace_key,

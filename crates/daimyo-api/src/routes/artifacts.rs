@@ -41,7 +41,8 @@ pub struct ArtifactDoc {
 ///
 /// The task itself (through the sidecar) or users with `task::read`/owner rule
 /// per §7.4 may write; the engine emits the `daimyo.task.artifact.v1` event
-/// and audits the write.
+/// and audits the write. A task that has ended takes no artifacts (`409`):
+/// its archive was written on the terminal state (§15.1).
 #[utoipa::path(
     put,
     path = "/v1/tasks/{id}/artifacts/{name}",
@@ -52,6 +53,7 @@ pub struct ArtifactDoc {
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The task has ended.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

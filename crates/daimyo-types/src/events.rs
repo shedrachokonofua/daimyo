@@ -97,6 +97,11 @@ pub fn session_subject(
     format!("daimyo.{org}.sessions.{project}.{agent}.{session}")
 }
 
+/// A session's resource path, the `subject` of its CloudEvents (§12.1).
+pub fn session_resource(agent: &AgentName, session: &SessionId) -> String {
+    format!("agents/{agent}/sessions/{session}")
+}
+
 /// A CloudEvents 1.0 envelope with Daimyo's fixed attributes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CloudEvent {
@@ -195,6 +200,11 @@ mod tests {
         assert_eq!(
             session_subject(&org, &project, &agent, &session),
             "daimyo.seven30.sessions.marrow.marrow.01JA0EXK2CHVARG90P8QW3S7D5"
+        );
+        // The CloudEvent `subject` is the resource path, not the NATS subject.
+        assert_eq!(
+            session_resource(&agent, &session),
+            "agents/marrow/sessions/01JA0EXK2CHVARG90P8QW3S7D5"
         );
     }
 

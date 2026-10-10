@@ -1012,12 +1012,14 @@ impl Guard {
         sessions::transition(&mut tx, &session, self.row.state, SessionState::Closed)
             .await
             .map_err(|e| e.to_string())?;
-        self.emit(&mut tx, SessionState::Closed).await?;
+        // The closed event follows the turns it ends in the session log.
         let ended = end_open_turns(&mut tx, &session).await?;
+        self.emit(&mut tx, SessionState::Closed).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         for task in &ended {
             crate::completion::settle_terminal(&self.deps, task).await;
         }
+        super::transcript::archive(&self.deps, &session).await;
         Ok(())
     }
 
@@ -1105,30 +1107,17 @@ impl Guard {
         org_bucket(&self.deps, &self.row.org_id).await
     }
 
-    /// Records a session state change on the outbox.
+    /// Records a session state change on the session log and the outbox.
     async fn emit(&self, conn: &mut sqlx::PgConnection, state: SessionState) -> Result<(), String> {
-        let event = daimyo_types::events::CloudEvent::new(
-            daimyo_types::events::source(&self.org()?, &self.project()?),
-            daimyo_types::events::session_subject(
-                &self.org()?,
-                &self.project()?,
-                &self.agent()?,
-                &self.session()?,
-            ),
-            daimyo_types::events::SESSION_V1,
-            1,
-            json!({"state": state.as_str()}),
-        );
-        daimyo_store::outbox::insert(
+        let (org, project, agent, session) =
+            (self.org()?, self.project()?, self.agent()?, self.session()?);
+        sessions::append_event(
             conn,
-            self.org()?.as_str(),
-            &daimyo_types::events::session_subject(
-                &self.org()?,
-                &self.project()?,
-                &self.agent()?,
-                &self.session()?,
-            ),
-            &serde_json::to_value(&event).map_err(|e| e.to_string())?,
+            &session,
+            super::state_event(&org, &project, &agent, &session, state),
+            Some(&daimyo_types::events::session_subject(
+                &org, &project, &agent, &session,
+            )),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1334,7 +1323,8 @@ pub(super) async fn end_open_turns(
 /// Finishes what a committed close left (§11a.2): the workspace is saved,
 /// then the pod deleted and the grants revoked, here, whether or not a
 /// supervisor holds the session; the turns [`end_open_turns`] ended are
-/// settled. A failed save is logged and the pod still goes.
+/// settled and the session is archived. A failed save is logged and the pod
+/// still goes.
 pub(super) async fn release_closed(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
     let row = match deps.store.engine_tx().await {
         Ok(mut tx) => sessions::get(&mut tx, session).await.ok().flatten(),
@@ -1349,6 +1339,7 @@ pub(super) async fn release_closed(deps: &Arc<EngineDeps>, session: &SessionId, 
     for task in ended {
         crate::completion::settle_terminal(deps, task).await;
     }
+    super::transcript::archive(deps, session).await;
 }
 
 /// Packs the session's `/workspace` through its pod's sidecar into the org

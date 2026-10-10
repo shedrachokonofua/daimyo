@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workflow_runs SET next_sequence = next_sequence + 1 WHERE id = $1\n           RETURNING next_sequence - 1 AS \"sequence!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sequence!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "05f6f9ece6dc50f7e94df92f0819f6d2ae2ef644abc37935e65b642d53c4ae29"
+}

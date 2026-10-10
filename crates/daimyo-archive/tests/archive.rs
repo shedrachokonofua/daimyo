@@ -15,15 +15,16 @@ use object_store::path::Path;
 use serde_json::{Value, json};
 
 use daimyo_archive::{
-    ArchiveError, ArchivedGrant, ArchivedRevision, ArtifactRef, AuditExporter, Cost, ExportReport,
-    ObjectStores, StorageConfig, TaskArchive, TaskRecord, Timings,
+    ArchiveError, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, AuditExporter, Cost,
+    ExportReport, ObjectStores, SessionRecord, StorageConfig, TaskArchive, TaskRecord, Timings,
 };
 use daimyo_store::Store;
 use daimyo_store::audit::{self, AuditRecord, ChainBreak, Decision};
 use daimyo_store::grants::GrantRow;
 use daimyo_types::events::{CloudEvent, TASK_EVENT_V1, TASK_STATE_V1};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
-use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::session::SessionState;
 use daimyo_types::task::TaskState;
 
 /// The bucket the dev stack exposes.
@@ -273,6 +274,83 @@ async fn events_are_one_cloud_event_per_line_in_order() {
         })
         .collect();
     assert_eq!(sequences, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_closed_session_lays_out_its_record_and_transcript() {
+    let session = daimyo_types::ids::SessionId::generate();
+    let task = TaskId::generate();
+    let created_at = Utc::now();
+    let record = SessionRecord {
+        session: session.clone(),
+        org: OrgName::new("seven30").unwrap(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("marrow").unwrap(),
+        revision: RevisionId::new("r-1").unwrap(),
+        turn_operation: OperationName::new("chat").unwrap(),
+        owner: "user:shdrch".to_owned(),
+        state: SessionState::Closed,
+        workspace_ref: None,
+        checkpoint: None,
+        turns: vec![ArchivedTurn {
+            turn: 1,
+            task: task.clone(),
+            state: TaskState::Succeeded,
+            failure_reason: None,
+            created_at,
+            ended_at: Some(created_at),
+        }],
+        created_at,
+        ended_at: Some(created_at),
+    };
+    let transcript = events(&task);
+    let reference = archive()
+        .write_session(BUCKET, &record, &transcript)
+        .await
+        .expect("write");
+
+    assert_eq!(
+        reference.prefix,
+        format!(
+            "sessions/marrow/marrow/{}/{session}",
+            created_at.format("%Y/%m")
+        )
+    );
+    assert_eq!(
+        keys_under(&reference.prefix).await,
+        vec![
+            reference.key("session.json"),
+            reference.key("transcript.jsonl")
+        ]
+    );
+    let stored = read_json(&reference.key("session.json")).await;
+    assert_eq!(stored["state"], "closed");
+    assert_eq!(stored["turns"][0]["turn"], 1);
+    assert_eq!(stored["turns"][0]["task"], task.to_string());
+
+    let store = ObjectStores::new(&storage())
+        .for_bucket(BUCKET)
+        .expect("store");
+    let bytes = store
+        .get(&Path::from(reference.key("transcript.jsonl")))
+        .await
+        .expect("object")
+        .bytes()
+        .await
+        .expect("body");
+    let ids: Vec<String> = String::from_utf8(bytes.to_vec())
+        .expect("utf8")
+        .lines()
+        .map(|line| serde_json::from_str::<CloudEvent>(line).expect("event").id)
+        .collect();
+    assert_eq!(
+        ids,
+        transcript
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>(),
+        "the transcript is the events, one per line, in order"
+    );
 }
 
 #[tokio::test]
