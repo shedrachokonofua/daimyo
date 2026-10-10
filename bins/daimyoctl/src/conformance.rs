@@ -22,7 +22,8 @@ use crate::output::Format;
 pub enum ConformanceRuntime {
     /// Run the image with the local Docker daemon.
     Docker,
-    /// Run the image as a pod with a fake-sidecar container.
+    /// Run the image as a pod beside `daimyo-sidecar conformance`; the kit
+    /// dials the pod IP in-cluster and port-forwards otherwise.
     Kubernetes,
     /// Check an already-running agent over HTTP.
     Url,

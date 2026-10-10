@@ -166,15 +166,19 @@ pub enum Command {
         /// The namespace conformance pods land in (with `--runtime kubernetes`).
         #[arg(long)]
         namespace: Option<String>,
-        /// The `runtimeClassName` of conformance pods.
+        /// The `runtimeClassName` of conformance pods (default `kata`).
+        /// Run inside the cluster, the kit dials the pod IP; outside it, the
+        /// kit port-forwards, which a Kata pod may refuse (`connection
+        /// refused`: the agent listens inside the guest VM). There, name a
+        /// runc class, or pass `""` for the cluster's default runtime.
         #[arg(long)]
         runtime_class: Option<String>,
         /// An `imagePullSecret` for the pod, repeatable.
         #[arg(long)]
         pull_secret: Vec<String>,
-        /// The fake-sidecar image of conformance pods (with
-        /// `--runtime kubernetes`); defaults to the daimyo-sidecar image
-        /// matching this build.
+        /// The daimyo-sidecar image conformance pods run as
+        /// `daimyo-sidecar conformance` (with `--runtime kubernetes`);
+        /// defaults to the image matching this build.
         #[arg(long, default_value_t = daimyo_conformance::default_sidecar_image())]
         sidecar_image: String,
         /// Post the report as an attestation for `--org`.

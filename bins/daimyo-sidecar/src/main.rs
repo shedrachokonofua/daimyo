@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod archive;
 pub mod config;
+pub mod conformance;
 pub mod error;
 pub mod grants;
 pub mod mcp;
@@ -115,21 +116,21 @@ fn install_crypto_provider() {
 /// Dispatches a subcommand, or serves the proxy until SIGTERM.
 ///
 /// `snapshot` and `restore` are one-shot: the engine runs `snapshot` through
-/// `pods/exec`, and `restore` is the session init container. With no
-/// subcommand the process is the native sidecar.
+/// `pods/exec`, and `restore` is the session init container. `conformance`
+/// serves the conformance kit's fake upstreams behind in-memory grants
+/// (§13.7). With no subcommand the process is the native sidecar.
 async fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("snapshot") => snapshot::snapshot_command(&args[1..]).await,
         Some("restore") => snapshot::restore_command(&args[1..]).await,
-        _ => serve(&args).await,
+        Some("conformance") => serve(conformance::from_env().await?).await,
+        _ => serve(SidecarConfig::load(grants_arg(&args).as_deref())?).await,
     }
 }
 
-/// Loads grants and serves until SIGTERM.
-async fn serve(args: &[String]) -> Result<(), Error> {
-    let grants_path = grants_arg(args);
-    let config = SidecarConfig::load(grants_path.as_deref())?;
+/// Serves `config` until SIGTERM.
+async fn serve(config: SidecarConfig) -> Result<(), Error> {
     tracing::info!(
         task_id = %config.grants.task,
         proxies = config.routes().count(),

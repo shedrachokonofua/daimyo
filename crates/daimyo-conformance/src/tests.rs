@@ -156,3 +156,191 @@ async fn the_kit_names_the_broken_agents_failures() {
         "the broken agent resubscribes correctly"
     );
 }
+
+/// Which agent events [`event_filter`] removes from the echo agent's streams.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strip {
+    /// From every stream: an event-less agent, like a `job=True` one.
+    Every,
+    /// From `tasks/resubscribe` only: a replay that drops seen events.
+    Resubscribe,
+}
+
+/// A proxy in front of the echo agent that removes its agent events (the
+/// non-final status updates carrying data) from the streams `strip` names.
+async fn event_filter(upstream: url::Url, strip: Strip) -> url::Url {
+    use axum::body::{Body, Bytes};
+    use axum::http::{HeaderMap, Method, Uri, header};
+    use futures::StreamExt as _;
+
+    let http = reqwest::Client::new();
+    let base = upstream.as_str().trim_end_matches('/').to_owned();
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+            let http = http.clone();
+            let url = format!(
+                "{base}{}",
+                uri.path_and_query().map_or("/", |path| path.as_str())
+            );
+            async move {
+                let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let filter = match strip {
+                    Strip::Every => true,
+                    Strip::Resubscribe => rpc["method"] == "tasks/resubscribe",
+                };
+                let mut request = http.request(method, url).body(body);
+                for name in [header::CONTENT_TYPE, header::ACCEPT] {
+                    if let Some(value) = headers.get(&name) {
+                        request = request.header(name, value);
+                    }
+                }
+                let response = request.send().await.expect("the echo agent answers");
+                let status = response.status();
+                let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+                let sse = content_type
+                    .as_ref()
+                    .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
+                let body = if filter && sse {
+                    let frames = futures::stream::unfold(
+                        (response.bytes_stream(), Vec::<u8>::new()),
+                        |(mut upstream, mut buffer)| async move {
+                            loop {
+                                if let Some(end) =
+                                    buffer.windows(2).position(|window| window == b"\n\n")
+                                {
+                                    let frame: Vec<u8> = buffer.drain(..end + 2).collect();
+                                    if is_agent_event(&frame) {
+                                        continue;
+                                    }
+                                    return Some((
+                                        Ok::<_, std::io::Error>(Bytes::from(frame)),
+                                        (upstream, buffer),
+                                    ));
+                                }
+                                match upstream.next().await {
+                                    Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
+                                    _ if buffer.is_empty() => return None,
+                                    _ => {
+                                        let rest = std::mem::take(&mut buffer);
+                                        return Some((Ok(Bytes::from(rest)), (upstream, buffer)));
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    Body::from_stream(frames)
+                } else {
+                    Body::from_stream(response.bytes_stream())
+                };
+                let mut reply = axum::response::Response::new(body);
+                *reply.status_mut() = status;
+                if let Some(value) = content_type {
+                    reply.headers_mut().insert(header::CONTENT_TYPE, value);
+                }
+                reply
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://{address}").parse().unwrap()
+}
+
+/// Whether one SSE frame is an agent event: a non-final status update whose
+/// message carries a data part.
+fn is_agent_event(frame: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(frame);
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data.trim()).ok())
+        .any(|value| {
+            let result = &value["result"];
+            result["kind"] == "status-update"
+                && result["final"] == false
+                && result["status"]["message"]["parts"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["kind"] == "data"))
+        })
+}
+
+/// The echo spec without a long-running input: resubscribe replays a
+/// completed sample task.
+fn completed_only_spec() -> ConformanceSpec {
+    ConformanceSpec::from_yaml_str(
+        r#"
+operations:
+  - name: say
+    inputSchema: { type: object }
+    outputSchema: { type: object }
+    sampleInput: { text: hello }
+configBundle: {}
+"#,
+    )
+    .unwrap()
+}
+
+/// Runs the suite against the echo agent behind an [`event_filter`].
+async fn filtered_report(spec: ConformanceSpec, strip: Strip) -> crate::report::Report {
+    let echo = EchoAgent::start().await.unwrap();
+    let filtered = event_filter(echo.url().clone(), strip).await;
+    Conformance::new(spec)
+        .with_timeouts(Timeouts::for_tests())
+        .run(&UrlRuntime::new(filtered), "echo:latest")
+        .await
+}
+
+#[tokio::test]
+async fn an_event_less_agent_resubscribes_a_completed_task() {
+    let report = filtered_report(completed_only_spec(), Strip::Every).await;
+    let outcomes = outcomes(&report);
+    assert_eq!(
+        outcomes["events"],
+        CheckStatus::Skip,
+        "{}",
+        report.to_human()
+    );
+    assert_eq!(
+        outcomes["resubscribe"],
+        CheckStatus::Pass,
+        "{}",
+        report.to_human()
+    );
+    assert!(report.passed(), "{}", report.to_human());
+}
+
+#[tokio::test]
+async fn an_event_less_agent_resubscribes_a_running_task() {
+    let report = filtered_report(echo_spec(), Strip::Every).await;
+    assert_eq!(
+        outcomes(&report)["resubscribe"],
+        CheckStatus::Pass,
+        "{}",
+        report.to_human()
+    );
+    assert!(report.passed(), "{}", report.to_human());
+}
+
+#[tokio::test]
+async fn a_replay_that_drops_a_completed_tasks_event_fails() {
+    let report = filtered_report(completed_only_spec(), Strip::Resubscribe).await;
+    assert_eq!(outcomes(&report)["resubscribe"], CheckStatus::Fail);
+    assert!(
+        detail(&report, "resubscribe").contains("events replayed: 0 of 1"),
+        "{}",
+        detail(&report, "resubscribe")
+    );
+}
+
+#[tokio::test]
+async fn a_replay_that_drops_a_running_tasks_event_fails() {
+    let report = filtered_report(echo_spec(), Strip::Resubscribe).await;
+    assert_eq!(outcomes(&report)["resubscribe"], CheckStatus::Fail);
+    assert!(
+        detail(&report, "resubscribe").contains("events replayed: 0 of 1"),
+        "{}",
+        detail(&report, "resubscribe")
+    );
+}

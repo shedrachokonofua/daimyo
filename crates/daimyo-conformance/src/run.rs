@@ -421,7 +421,13 @@ impl Conformance {
                 return failed(format!("message/stream for the long task: {error}"));
             }
         };
-        let task_id = match self.await_started(&mut stream, op, errors).await {
+        // What the long task's own stream carries; the resubscribe replay
+        // plus live tail must carry as much.
+        let mut seen = Carried {
+            started: true,
+            ..Carried::default()
+        };
+        let task_id = match self.await_started(&mut stream, op, errors, &mut seen).await {
             Ok(task_id) => task_id,
             Err(detail) => return failed(detail),
         };
@@ -431,10 +437,10 @@ impl Conformance {
             .poll_status(http, base, "busy", self.timeouts.busy)
             .await;
         let (cancel_check, cancel_passed) = self
-            .await_canceled(&mut stream, client, &task_id, op, errors)
+            .await_canceled(&mut stream, client, &task_id, op, errors, &mut seen)
             .await;
         collector.finish();
-        let resubscribe = collector.result().await;
+        let resubscribe = resubscribe_check(&collector.replay().await, &seen);
         let idle_after = if cancel_passed {
             Some(
                 self.poll_status(http, base, "idle", self.timeouts.busy)
@@ -447,19 +453,21 @@ impl Conformance {
         (status, cancel_check, resubscribe)
     }
 
-    /// Awaits the stream's opening task id within the busy bound.
+    /// Awaits the stream's opening task id within the busy bound, counting
+    /// the events it passes into `seen`.
     async fn await_started(
         &self,
         stream: &mut daimyo_a2a::A2aStream,
         op: &str,
         errors: &mut Vec<String>,
+        seen: &mut Carried,
     ) -> std::result::Result<String, String> {
         let start = Instant::now();
         loop {
             let wait = remaining(start, self.timeouts.busy);
             match tokio::time::timeout(wait, stream.next()).await {
                 Ok(Some(Ok(StreamItem::Started { task_id }))) => return Ok(task_id),
-                Ok(Some(Ok(StreamItem::Event(_)))) => {}
+                Ok(Some(Ok(StreamItem::Event(_)))) => seen.events += 1,
                 Ok(Some(Ok(StreamItem::Terminal(_)))) => {
                     return Err(format!("the long task of {op} ended before it started"));
                 }
@@ -486,7 +494,8 @@ impl Conformance {
         }
     }
 
-    /// Cancels the task and requires a `canceled` terminal within 60 s (§13.5).
+    /// Cancels the task and requires a `canceled` terminal within 60 s (§13.5),
+    /// recording the events and terminal the stream carries into `seen`.
     ///
     /// Returns the check and whether it passed; the main flow needs the
     /// outcome to decide whether the trailing idle is required.
@@ -497,6 +506,7 @@ impl Conformance {
         task_id: &str,
         op: &str,
         errors: &mut Vec<String>,
+        seen: &mut Carried,
     ) -> (CheckResult, bool) {
         let fail = |detail: String| (CheckResult::fail("cancel", detail), false);
         if let Err(error) = client.cancel(task_id).await {
@@ -507,6 +517,7 @@ impl Conformance {
             let wait = remaining(start, self.timeouts.cancel);
             match tokio::time::timeout(wait, stream.next()).await {
                 Ok(Some(Ok(StreamItem::Terminal(Terminal::Canceled)))) => {
+                    seen.terminal = Some(Terminal::Canceled);
                     return (
                         CheckResult::pass(
                             "cancel",
@@ -516,12 +527,12 @@ impl Conformance {
                     );
                 }
                 Ok(Some(Ok(StreamItem::Terminal(other)))) => {
-                    return fail(format!(
-                        "the terminal was {}, want canceled",
-                        terminal_kind(&other)
-                    ));
+                    let kind = terminal_kind(&other);
+                    seen.terminal = Some(other);
+                    return fail(format!("the terminal was {kind}, want canceled"));
                 }
-                Ok(Some(Ok(_))) => {}
+                Ok(Some(Ok(StreamItem::Event(_)))) => seen.events += 1,
+                Ok(Some(Ok(StreamItem::Started { .. }))) => {}
                 Ok(Some(Err(error))) => {
                     errors.push(format!("{op}: {error}"));
                     return fail(format!(
@@ -586,8 +597,8 @@ impl Conformance {
         }
     }
 
-    /// Resubscribes to a completed sample task and requires the replay when
-    /// no long-running input exists.
+    /// Resubscribes to a completed sample task when no long-running input
+    /// exists; see [`resubscribe_check`].
     async fn resubscribe_completed(
         &self,
         client: &A2aClient,
@@ -600,41 +611,19 @@ impl Conformance {
             return CheckResult::skip("resubscribe", "no completed task to resubscribe".to_owned());
         };
         let task_id = record.task_id.as_deref().unwrap_or_default();
-        let want_terminal = record.terminal.as_ref();
-        let mut stream = match client.resubscribe(task_id).await {
+        let stream = match client.resubscribe(task_id).await {
             Ok(stream) => stream,
             Err(error) => {
                 return CheckResult::fail("resubscribe", format!("tasks/resubscribe: {error}"));
             }
         };
-        let start = Instant::now();
-        let (mut saw_started, mut saw_event, mut saw_terminal) = (false, false, false);
-        while start.elapsed() < self.timeouts.busy {
-            match tokio::time::timeout(remaining(start, self.timeouts.busy), stream.next()).await {
-                Ok(Some(Ok(StreamItem::Started { task_id: id }))) if id == task_id => {
-                    saw_started = true;
-                }
-                Ok(Some(Ok(StreamItem::Event(_)))) => saw_event = true,
-                Ok(Some(Ok(StreamItem::Terminal(terminal)))) => {
-                    saw_terminal = want_terminal == Some(&terminal);
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if saw_started && saw_event && saw_terminal {
-            CheckResult::pass(
-                "resubscribe",
-                format!("replayed task {task_id} and its terminal event"),
-            )
-        } else {
-            CheckResult::fail(
-                "resubscribe",
-                format!(
-                    "the replay of {task_id} was incomplete (started: {saw_started}, event: {saw_event}, terminal: {saw_terminal})"
-                ),
-            )
-        }
+        let replay = collect_replay(stream, task_id, self.timeouts.busy, None).await;
+        let seen = Carried {
+            started: true,
+            events: record.events,
+            terminal: record.terminal.clone(),
+        };
+        resubscribe_check(&replay, &seen)
     }
 
     /// The secret checks: no canary in the agent's env or readable files.
@@ -920,11 +909,94 @@ impl CheckRun {
     }
 }
 
-/// Consumes a resubscribe stream in the background while the main flow runs:
-/// the task id must reopen and at least one event must replay.
+/// What one task stream carried: the task's own stream, or its
+/// `tasks/resubscribe` replay plus live tail.
+#[derive(Debug, Default)]
+struct Carried {
+    /// The stream opened the task under its id.
+    started: bool,
+    /// Events the stream carried.
+    events: usize,
+    /// The terminal the stream ended with, if it ended.
+    terminal: Option<Terminal>,
+}
+
+/// How long a resubscribe stream may trail the main flow's terminal.
+const RESUBSCRIBE_DRAIN: Duration = Duration::from_secs(2);
+
+/// Reads a resubscribe stream until its terminal, an error, its end, or
+/// `window`. Once `finished` is set (the main flow is done with the task),
+/// the stream gets [`RESUBSCRIBE_DRAIN`] more to deliver its terminal.
+async fn collect_replay(
+    mut stream: daimyo_a2a::A2aStream,
+    task_id: &str,
+    window: Duration,
+    finished: Option<&std::sync::atomic::AtomicBool>,
+) -> Carried {
+    let mut replay = Carried::default();
+    let mut deadline = Instant::now() + window;
+    let mut draining = false;
+    loop {
+        if !draining && finished.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            draining = true;
+            deadline = deadline.min(Instant::now() + RESUBSCRIBE_DRAIN);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(200));
+        match tokio::time::timeout(wait, stream.next()).await {
+            Ok(Some(Ok(StreamItem::Started { task_id: id }))) => {
+                replay.started |= id == task_id;
+            }
+            Ok(Some(Ok(StreamItem::Event(_)))) => replay.events += 1,
+            Ok(Some(Ok(StreamItem::Terminal(terminal)))) => {
+                replay.terminal = Some(terminal);
+                break;
+            }
+            Ok(Some(Err(_)) | None) => break,
+            Err(_) => {}
+        }
+    }
+    replay
+}
+
+/// The resubscribe check: the replay must reopen the task and carry what
+/// the task's own stream carried — at least as many events (none for an
+/// event-less job agent) and, when that stream ended, the same terminal.
+fn resubscribe_check(replay: &Carried, seen: &Carried) -> CheckResult {
+    let terminal = match (&seen.terminal, &replay.terminal) {
+        (None, _) => "not required",
+        (Some(_), None) => "missing",
+        (Some(want), Some(got)) if want == got => "matched",
+        (Some(_), Some(_)) => "different",
+    };
+    let events_ok = replay.events >= seen.events;
+    let terminal_ok = matches!(terminal, "not required" | "matched");
+    let summary = format!(
+        "task reopened: {}, events replayed: {} of {}, terminal: {terminal}",
+        replay.started, replay.events, seen.events
+    );
+    if replay.started && events_ok && terminal_ok {
+        CheckResult::pass(
+            "resubscribe",
+            format!("tasks/resubscribe replayed the task ({summary})"),
+        )
+    } else {
+        CheckResult::fail(
+            "resubscribe",
+            format!("the replay was incomplete ({summary})"),
+        )
+    }
+}
+
+/// Consumes a resubscribe stream in the background while the main flow runs
+/// the long task to its terminal.
 struct ResubscribeCollector {
-    handle: tokio::task::JoinHandle<(bool, bool)>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: tokio::task::JoinHandle<Carried>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ResubscribeCollector {
@@ -932,65 +1004,26 @@ impl ResubscribeCollector {
     fn spawn(client: &A2aClient, task_id: &str, window: Duration) -> Self {
         let task_id = task_id.to_owned();
         let client = client.clone();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop.clone();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
         let handle = tokio::spawn(async move {
-            let mut stream = match client.resubscribe(&task_id).await {
-                Ok(stream) => stream,
-                Err(_) => return (false, false),
-            };
-            let (mut saw_started, mut saw_event) = (false, false);
-            let start = Instant::now();
-            while start.elapsed() < window && !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                match tokio::time::timeout(
-                    Duration::from_millis(200).min(remaining(start, window)),
-                    stream.next(),
-                )
-                .await
-                {
-                    Ok(Some(Ok(StreamItem::Started { task_id: id }))) if id == task_id => {
-                        saw_started = true;
-                    }
-                    Ok(Some(Ok(StreamItem::Event(_)))) => saw_event = true,
-                    Ok(Some(Ok(StreamItem::Terminal(_)))) => break,
-                    Ok(Some(_)) | Ok(None) | Err(_) => {
-                        if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                }
-                if saw_started && saw_event {
-                    // The replay is proven; the live tail carries the terminal
-                    // the main flow waits for.
-                    break;
-                }
+            match client.resubscribe(&task_id).await {
+                Ok(stream) => collect_replay(stream, &task_id, window, Some(&flag)).await,
+                Err(_) => Carried::default(),
             }
-            (saw_started, saw_event)
         });
-        Self { handle, stop }
+        Self { handle, finished }
     }
 
-    /// Tells the collector the main flow is done waiting.
+    /// Tells the collector the main flow is done with the task.
     fn finish(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The resubscribe check from what the collector saw.
-    async fn result(self) -> CheckResult {
-        let (saw_started, saw_event) = self.handle.await.unwrap_or((false, false));
-        if saw_started && saw_event {
-            CheckResult::pass(
-                "resubscribe",
-                "tasks/resubscribe replayed the task and its events".to_owned(),
-            )
-        } else {
-            CheckResult::fail(
-                "resubscribe",
-                format!(
-                    "the replay was incomplete (task reopened: {saw_started}, event replayed: {saw_event})"
-                ),
-            )
-        }
+    /// What the resubscribe stream carried.
+    async fn replay(self) -> Carried {
+        self.handle.await.unwrap_or_default()
     }
 }
 

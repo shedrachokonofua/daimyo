@@ -275,9 +275,13 @@ async fn proxy_request(
 ///
 /// Falls back to the listener built at startup when the reloaded file cannot
 /// be turned into routes, so a bad rewrite does not open or drop the port.
+/// Fixed in-memory grants never change, so their listener is kept as built.
 fn refreshed(listener: &Listener, grants: &GrantsWatch) -> Listener {
+    let Some(path) = grants.path() else {
+        return listener.clone();
+    };
     let current = grants.current();
-    match SidecarConfig::from_grants_at(listener_path(grants), current) {
+    match SidecarConfig::from_grants_at(path.to_path_buf(), current) {
         Ok(config) => config
             .listeners()
             .into_iter()
@@ -288,11 +292,6 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch) -> Listener {
             listener.clone()
         }
     }
-}
-
-/// The path [`GrantsWatch`] is watching; recovered from the watch itself.
-fn listener_path(grants: &GrantsWatch) -> std::path::PathBuf {
-    grants.path().to_path_buf()
 }
 
 /// Answers one readiness probe: 200 on `/readyz` once bound, 503 before, 404 otherwise.

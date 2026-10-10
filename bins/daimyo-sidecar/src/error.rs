@@ -91,4 +91,10 @@ pub enum Error {
         /// Why it was rejected.
         source: std::io::Error,
     },
+    /// `daimyo-sidecar conformance` started without one of its canary tokens.
+    #[error("conformance mode needs a non-empty {name}")]
+    MissingCanary {
+        /// The unset environment variable.
+        name: &'static str,
+    },
 }

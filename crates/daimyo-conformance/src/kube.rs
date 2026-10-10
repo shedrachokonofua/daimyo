@@ -1,17 +1,30 @@
 //! Runs the agent image in Kubernetes: one pod with a fake-sidecar container.
 //!
-//! The pod carries the agent container (the image under test) and a sidecar
-//! container running the fake sidecar, so `127.0.0.1:15001/15003` are the
-//! contract ports (§13.3). The kit reaches the agent through a local TCP
-//! listener backed by port-forward sessions, and execs via `pods/exec`.
+//! The pod carries the agent container (the image under test) and a native
+//! sidecar running `daimyo-sidecar conformance`: the real proxy on the
+//! contract ports `127.0.0.1:15001/15003` (§13.3) in front of in-pod fake
+//! upstreams, with the run's canaries as its in-memory grants. No grants
+//! file or Secret exists; the canaries sit only in the sidecar container's
+//! environment, so they can reach the agent only through the sidecar.
+//!
+//! The kit execs via `pods/exec` and reaches the agent's port by
+//! [`Transport`]: the pod IP when it runs inside the cluster, else a local
+//! listener backed by port-forward sessions. Port-forward enters the pod's
+//! network namespace on the node, and a Kata pod's agent listens inside the
+//! guest VM, so the runtime may refuse it (`connection refused`, seen on
+//! aether). Outside the cluster, a runc `runtimeClassName` avoids that.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use daimyo_types::contract::env::{CONFORMANCE_API_TOKEN, CONFORMANCE_MODEL_TOKEN};
+use daimyo_types::contract::ports;
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMap, Container, ContainerPort, EnvVar, HTTPGetAction, LocalObjectReference,
-    Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements, SeccompProfile, SecurityContext,
-    Volume, VolumeMount,
+    Capabilities, ConfigMap, Container, ContainerPort, EnvVar, ExecAction, HTTPGetAction,
+    LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements,
+    SeccompProfile, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -30,10 +43,16 @@ use crate::runtime::{
 pub const AGENT_CONTAINER: &str = "agent";
 /// The fake-sidecar container's name.
 pub const SIDECAR_CONTAINER: &str = "fake-sidecar";
-/// Env var carrying the fake model's canary into the sidecar container.
-pub const FAKE_MODEL_TOKEN_ENV: &str = "DAIMYO_FAKE_MODEL_TOKEN";
-/// Env var carrying the fake API's canary into the sidecar container.
-pub const FAKE_API_TOKEN_ENV: &str = "DAIMYO_FAKE_API_TOKEN";
+/// The daimyo-sidecar binary in its image.
+pub const SIDECAR_BIN: &str = "/daimyo-sidecar";
+/// The daimyo-sidecar subcommand serving the kit's fakes behind the proxy.
+pub const SIDECAR_CONFORMANCE_MODE: &str = "conformance";
+/// Set by kubelet in every pod; its presence means the kit runs in-cluster.
+pub const SERVICE_HOST_ENV: &str = "KUBERNETES_SERVICE_HOST";
+/// How long an in-cluster run waits for the pod to get an IP.
+const POD_IP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often an in-cluster run polls the pod for its IP.
+const POD_IP_POLL: Duration = Duration::from_secs(1);
 
 /// The registry repository of the daimyo-sidecar image.
 pub const SIDECAR_IMAGE_REPOSITORY: &str = "registry.gitlab.home.shdr.ch/so/daimyo/daimyo-sidecar";
@@ -56,35 +75,61 @@ pub fn default_sidecar_image() -> String {
 pub struct KubeConformanceConfig {
     /// Namespace the pod and its ConfigMaps land in.
     pub namespace: String,
-    /// `runtimeClassName` for the pod.
+    /// `runtimeClassName` for the pod; empty runs it on the cluster's
+    /// default runtime (usually runc), which port-forward can reach.
     pub runtime_class: String,
     /// `imagePullSecrets` for private registries.
     pub image_pull_secrets: Vec<String>,
-    /// Image running the fake sidecar (the kit's fake services as a server).
+    /// The daimyo-sidecar image, run as `daimyo-sidecar conformance`.
     pub fake_sidecar_image: String,
-    /// Agent container port the kit forwards to.
+    /// Agent container port the kit connects to.
     pub agent_port: u16,
-    /// Model port the sidecar serves in the pod.
-    pub model_port: u16,
-    /// Daimyo API port the sidecar serves in the pod.
-    pub api_port: u16,
     /// Service account name; empty (`""`) for none.
     pub service_account: String,
+    /// How the kit reaches the agent's port.
+    pub transport: Transport,
+}
+
+/// How the kit reaches the agent container's port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// Dial the pod IP directly: the kit runs inside the cluster network.
+    PodIp,
+    /// Tunnel through the API server's `pods/portforward`. A Kata pod may
+    /// refuse it, because the agent listens inside the guest VM.
+    PortForward,
+}
+
+impl Transport {
+    /// [`Transport::PodIp`] when the kit runs in a pod
+    /// ([`SERVICE_HOST_ENV`] is set), else [`Transport::PortForward`].
+    pub fn detect() -> Self {
+        Self::for_service_host(std::env::var(SERVICE_HOST_ENV).ok().as_deref())
+    }
+
+    /// The transport for a [`SERVICE_HOST_ENV`] value: in-cluster when set
+    /// and non-empty.
+    pub fn for_service_host(service_host: Option<&str>) -> Self {
+        match service_host {
+            Some(host) if !host.trim().is_empty() => Self::PodIp,
+            _ => Self::PortForward,
+        }
+    }
 }
 
 impl Default for KubeConformanceConfig {
-    /// `kata` runtime class, the §13.3 sidecar ports and the daimyo-sidecar
-    /// image matching this build.
+    /// `kata` runtime class, the §13.3 agent port, the daimyo-sidecar image
+    /// matching this build, and the [`Transport`] this process's
+    /// environment implies.
     fn default() -> Self {
         Self {
             namespace: "daimyo-conformance".to_owned(),
             runtime_class: "kata".to_owned(),
             image_pull_secrets: Vec::new(),
             fake_sidecar_image: default_sidecar_image(),
-            agent_port: daimyo_types::contract::ports::AGENT,
-            model_port: daimyo_types::contract::ports::MODEL,
-            api_port: daimyo_types::contract::ports::API,
+            agent_port: ports::AGENT,
             service_account: String::new(),
+            transport: Transport::detect(),
         }
     }
 }
@@ -139,13 +184,14 @@ impl KubernetesRuntime {
 #[async_trait::async_trait]
 impl AgentRuntime for KubernetesRuntime {
     /// Stores the canary for the sidecar container and reports the in-pod
-    /// contract endpoints at `127.0.0.1`.
+    /// contract endpoints at `127.0.0.1`, where `daimyo-sidecar conformance`
+    /// binds them.
     async fn prepare(&self, canary: Canary) -> Result<SidecarEndpoints> {
         *self.canary.lock().expect("kube locks are clean") = Some(canary);
         Ok(SidecarEndpoints {
             host: "127.0.0.1".to_owned(),
-            model_port: self.cfg.model_port,
-            api_port: self.cfg.api_port,
+            model_port: ports::MODEL,
+            api_port: ports::API,
         })
     }
 
@@ -154,8 +200,8 @@ impl AgentRuntime for KubernetesRuntime {
         true
     }
 
-    /// Materializes each mount as a ConfigMap, creates the pod, and forwards
-    /// the agent port to a loopback URL.
+    /// Materializes each mount as a ConfigMap, creates the pod, and resolves
+    /// the agent's URL by the configured [`Transport`].
     async fn start(
         &self,
         image: &str,
@@ -192,13 +238,20 @@ impl AgentRuntime for KubernetesRuntime {
             pods.create(&PostParams::default(), &pod)
                 .await
                 .map_err(Error::Kubernetes)?;
-            port_forward(
-                self.client.clone(),
-                &self.cfg.namespace,
-                &name,
-                self.cfg.agent_port,
-            )
-            .await
+            match self.cfg.transport {
+                Transport::PodIp => {
+                    let ip = wait_for_pod_ip(&pods, &name, POD_IP_TIMEOUT).await?;
+                    Ok((pod_ip_url(ip, self.cfg.agent_port)?, None))
+                }
+                Transport::PortForward => port_forward(
+                    self.client.clone(),
+                    &self.cfg.namespace,
+                    &name,
+                    self.cfg.agent_port,
+                )
+                .await
+                .map(|(url, forward)| (url, Some(forward))),
+            }
         }
         .await;
         let (base_url, forward) = match started {
@@ -274,10 +327,11 @@ impl KubernetesRuntime {
 }
 
 /// Builds the conformance pod: the agent container under test plus the
-/// fake-sidecar container. Pure, so the snapshot test pins it.
+/// `daimyo-sidecar conformance` native sidecar. Pure, so the snapshot test
+/// pins it.
 ///
 /// The canary tokens land only in the sidecar container's environment; the
-/// agent container receives no secret.
+/// agent container receives no secret, and no grants file is mounted.
 pub fn pod_manifest(
     image: &str,
     env: &BTreeMap<String, String>,
@@ -336,12 +390,12 @@ pub fn pod_manifest(
     let [model_token, api_token] = canary.tokens();
     let sidecar_env = vec![
         EnvVar {
-            name: FAKE_MODEL_TOKEN_ENV.to_owned(),
+            name: CONFORMANCE_MODEL_TOKEN.to_owned(),
             value: Some(model_token.to_owned()),
             ..Default::default()
         },
         EnvVar {
-            name: FAKE_API_TOKEN_ENV.to_owned(),
+            name: CONFORMANCE_API_TOKEN.to_owned(),
             value: Some(api_token.to_owned()),
             ..Default::default()
         },
@@ -354,7 +408,9 @@ pub fn pod_manifest(
             ..ObjectMeta::default()
         },
         spec: Some(PodSpec {
-            runtime_class_name: Some(cfg.runtime_class.clone()),
+            runtime_class_name: Some(cfg.runtime_class.trim())
+                .filter(|class| !class.is_empty())
+                .map(str::to_owned),
             restart_policy: Some("Never".to_owned()),
             automount_service_account_token: Some(false),
             service_account_name: Some(cfg.service_account.clone()),
@@ -370,44 +426,43 @@ pub fn pod_manifest(
                 }),
                 ..Default::default()
             }),
-            containers: vec![
-                Container {
-                    name: AGENT_CONTAINER.to_owned(),
-                    image: Some(image.to_owned()),
-                    image_pull_policy: Some("IfNotPresent".to_owned()),
-                    env: Some(agent_env),
-                    volume_mounts: Some(agent_mounts),
-                    ports: Some(vec![ContainerPort {
-                        container_port: i32::from(cfg.agent_port),
-                        protocol: Some("TCP".to_owned()),
-                        ..Default::default()
-                    }]),
-                    readiness_probe: Some(http_probe("/readyz", cfg.agent_port)),
-                    security_context: Some(restricted()),
+            // Native sidecar: an init container that stays up, started (its
+            // proxy and fakes bound) before the agent runs, as in a task pod.
+            init_containers: Some(vec![Container {
+                name: SIDECAR_CONTAINER.to_owned(),
+                image: Some(cfg.fake_sidecar_image.clone()),
+                image_pull_policy: Some("IfNotPresent".to_owned()),
+                command: Some(vec![
+                    SIDECAR_BIN.to_owned(),
+                    SIDECAR_CONFORMANCE_MODE.to_owned(),
+                ]),
+                env: Some(sidecar_env),
+                restart_policy: Some("Always".to_owned()),
+                // Exec, not httpGet: the sidecar listens on loopback only.
+                startup_probe: Some(Probe {
+                    failure_threshold: Some(30),
+                    ..sidecar_probe()
+                }),
+                readiness_probe: Some(sidecar_probe()),
+                resources: Some(small_resources()),
+                security_context: Some(restricted()),
+                ..Default::default()
+            }]),
+            containers: vec![Container {
+                name: AGENT_CONTAINER.to_owned(),
+                image: Some(image.to_owned()),
+                image_pull_policy: Some("IfNotPresent".to_owned()),
+                env: Some(agent_env),
+                volume_mounts: Some(agent_mounts),
+                ports: Some(vec![ContainerPort {
+                    container_port: i32::from(cfg.agent_port),
+                    protocol: Some("TCP".to_owned()),
                     ..Default::default()
-                },
-                Container {
-                    name: SIDECAR_CONTAINER.to_owned(),
-                    image: Some(cfg.fake_sidecar_image.clone()),
-                    image_pull_policy: Some("IfNotPresent".to_owned()),
-                    env: Some(sidecar_env),
-                    ports: Some(vec![
-                        ContainerPort {
-                            container_port: i32::from(cfg.model_port),
-                            protocol: Some("TCP".to_owned()),
-                            ..Default::default()
-                        },
-                        ContainerPort {
-                            container_port: i32::from(cfg.api_port),
-                            protocol: Some("TCP".to_owned()),
-                            ..Default::default()
-                        },
-                    ]),
-                    resources: Some(small_resources()),
-                    security_context: Some(restricted()),
-                    ..Default::default()
-                },
-            ],
+                }]),
+                readiness_probe: Some(http_probe("/readyz", cfg.agent_port)),
+                security_context: Some(restricted()),
+                ..Default::default()
+            }],
             volumes: Some(volumes),
             ..PodSpec::default()
         }),
@@ -423,6 +478,20 @@ fn http_probe(path: &str, port: u16) -> Probe {
             port: IntOrString::Int(i32::from(port)),
             scheme: Some("HTTP".to_owned()),
             ..Default::default()
+        }),
+        period_seconds: Some(2),
+        timeout_seconds: Some(1),
+        failure_threshold: Some(3),
+        ..Default::default()
+    }
+}
+
+/// The sidecar's exec probe: `daimyo-sidecar probe` GETs its loopback
+/// `/readyz`, which answers 200 once the proxy and fakes are bound.
+fn sidecar_probe() -> Probe {
+    Probe {
+        exec: Some(ExecAction {
+            command: Some(vec![SIDECAR_BIN.to_owned(), "probe".to_owned()]),
         }),
         period_seconds: Some(2),
         timeout_seconds: Some(1),
@@ -465,8 +534,42 @@ fn small_resources() -> ResourceRequirements {
     }
 }
 
+/// Polls the pod until it has an IP, failing when it ends or `bound` passes.
+async fn wait_for_pod_ip(pods: &Api<Pod>, name: &str, bound: Duration) -> Result<IpAddr> {
+    let start = Instant::now();
+    loop {
+        let pod = pods.get(name).await.map_err(Error::Kubernetes)?;
+        let status = pod.status.unwrap_or_default();
+        if let Some(ip) = status.pod_ip.as_deref().filter(|ip| !ip.is_empty()) {
+            return ip
+                .parse()
+                .map_err(|error| Error::Runtime(format!("pod {name} IP {ip:?}: {error}")));
+        }
+        if let Some(phase @ ("Failed" | "Succeeded")) = status.phase.as_deref() {
+            return Err(Error::Runtime(format!(
+                "pod {name} ended ({phase}) before it got an IP"
+            )));
+        }
+        if start.elapsed() >= bound {
+            return Err(Error::Runtime(format!(
+                "pod {name} had no IP within {}s",
+                bound.as_secs()
+            )));
+        }
+        tokio::time::sleep(POD_IP_POLL).await;
+    }
+}
+
+/// The agent's base URL at the pod IP.
+fn pod_ip_url(ip: IpAddr, port: u16) -> Result<Url> {
+    format!("http://{}", SocketAddr::new(ip, port))
+        .parse()
+        .map_err(|error| Error::Runtime(format!("pod IP URL: {error}")))
+}
+
 /// Forwards the pod's agent port to a loopback URL: each accepted TCP
 /// connection opens its own port-forward session and is spliced onto it.
+/// A Kata pod may refuse these sessions; see the module docs.
 async fn port_forward(
     client: Client,
     namespace: &str,
@@ -510,7 +613,8 @@ struct KubeInstance {
     namespace: String,
     name: String,
     config_maps: Vec<String>,
-    forward: tokio::task::JoinHandle<()>,
+    /// The port-forward listener; `None` when the kit dials the pod IP.
+    forward: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[async_trait::async_trait]
@@ -561,7 +665,9 @@ impl AgentInstance for KubeInstance {
     }
 
     async fn stop(&self) -> Result<()> {
-        self.forward.abort();
+        if let Some(forward) = &self.forward {
+            forward.abort();
+        }
         delete_all(&self.client, &self.namespace, &self.name, &self.config_maps).await
     }
 }
@@ -804,7 +910,12 @@ mod tests {
                 .all(|var| var.value_from.is_none()),
             "the agent environment must not reference secrets"
         );
-        let sidecar = &spec.containers[1];
+        assert_eq!(
+            spec.containers.len(),
+            1,
+            "only the agent is a main container"
+        );
+        let sidecar = &spec.init_containers.as_ref().unwrap()[0];
         assert_eq!(sidecar.name, SIDECAR_CONTAINER);
         let sidecar_env: BTreeMap<&str, &str> = sidecar
             .env
@@ -813,8 +924,178 @@ mod tests {
             .iter()
             .map(|var| (var.name.as_str(), var.value.as_deref().unwrap_or("")))
             .collect();
-        assert_eq!(sidecar_env[FAKE_MODEL_TOKEN_ENV], "model-canary");
-        assert_eq!(sidecar_env[FAKE_API_TOKEN_ENV], "api-canary");
+        assert_eq!(sidecar_env[CONFORMANCE_MODEL_TOKEN], "model-canary");
+        assert_eq!(sidecar_env[CONFORMANCE_API_TOKEN], "api-canary");
+    }
+
+    #[test]
+    fn the_sidecar_runs_conformance_mode_without_a_grants_file() {
+        let pod = pod_manifest(
+            "registry.example/echo@sha256:0123",
+            &test_env(),
+            &test_config(),
+            "daimyo-conformance-x",
+            &Canary::generate(),
+            &[],
+        );
+        let spec = pod.spec.as_ref().unwrap();
+        let sidecar = &spec.init_containers.as_ref().unwrap()[0];
+        assert_eq!(
+            sidecar.command.as_deref(),
+            Some(&["/daimyo-sidecar".to_owned(), "conformance".to_owned()][..])
+        );
+        assert_eq!(
+            sidecar.restart_policy.as_deref(),
+            Some("Always"),
+            "a native sidecar, up before the agent starts"
+        );
+        let probe = sidecar.startup_probe.as_ref().unwrap().exec.as_ref();
+        assert_eq!(
+            probe.unwrap().command.as_deref(),
+            Some(&["/daimyo-sidecar".to_owned(), "probe".to_owned()][..])
+        );
+        assert!(
+            sidecar.volume_mounts.is_none(),
+            "the sidecar needs no grants volume"
+        );
+        assert!(
+            spec.volumes.as_ref().unwrap().is_empty(),
+            "no grants Secret or file backs the conformance pod"
+        );
+    }
+
+    #[test]
+    fn an_empty_runtime_class_uses_the_cluster_default() {
+        let cfg = KubeConformanceConfig {
+            runtime_class: String::new(),
+            ..test_config()
+        };
+        let pod = pod_manifest(
+            "registry.example/echo@sha256:0123",
+            &test_env(),
+            &cfg,
+            "daimyo-conformance-x",
+            &Canary::generate(),
+            &[],
+        );
+        assert_eq!(pod.spec.unwrap().runtime_class_name, None);
+    }
+
+    #[test]
+    fn the_transport_follows_where_the_kit_runs() {
+        assert_eq!(
+            Transport::for_service_host(Some("10.96.0.1")),
+            Transport::PodIp
+        );
+        assert_eq!(
+            Transport::for_service_host(Some(" ")),
+            Transport::PortForward
+        );
+        assert_eq!(Transport::for_service_host(None), Transport::PortForward);
+    }
+
+    #[test]
+    fn pod_ip_urls_bracket_ipv6() {
+        assert_eq!(
+            pod_ip_url("10.42.0.7".parse().unwrap(), 8080)
+                .unwrap()
+                .as_str(),
+            "http://10.42.0.7:8080/"
+        );
+        assert_eq!(
+            pod_ip_url("fd00::7".parse().unwrap(), 8080)
+                .unwrap()
+                .as_str(),
+            "http://[fd00::7]:8080/"
+        );
+    }
+
+    /// A fake API server that accepts the ConfigMaps and the pod, and reports
+    /// the pod at `10.42.0.7`; every DELETE path is recorded.
+    async fn accepting_api() -> (Client, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use axum::extract::Path;
+        use axum::http::{Method, StatusCode, Uri};
+        let deleted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let not_found = {
+            let deleted = deleted.clone();
+            move |method: Method, uri: Uri| {
+                let deleted = deleted.clone();
+                async move {
+                    if method == Method::DELETE {
+                        deleted.lock().push(uri.path().to_owned());
+                    }
+                    (
+                        StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({
+                            "kind": "Status", "apiVersion": "v1", "metadata": {},
+                            "status": "Failure", "reason": "NotFound", "code": 404,
+                        })),
+                    )
+                }
+            }
+        };
+        let created =
+            |body: axum::Json<serde_json::Value>| async move { (StatusCode::CREATED, body) };
+        let pod = |Path((ns, name)): Path<(String, String)>| async move {
+            axum::Json(serde_json::json!({
+                "apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "namespace": ns},
+                "status": {"phase": "Pending", "podIP": "10.42.0.7"},
+            }))
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/configmaps",
+                axum::routing::post(created),
+            )
+            .route("/api/v1/namespaces/{ns}/pods", axum::routing::post(created))
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}",
+                axum::routing::get(pod).fallback(not_found.clone()),
+            )
+            .fallback(not_found);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the fake API binds");
+        let address = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let config = kube::Config::new(
+            format!("http://{address}")
+                .parse()
+                .expect("the fake API URL parses"),
+        );
+        (
+            Client::try_from(config).expect("the kube client builds"),
+            deleted,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_in_cluster_run_dials_the_pod_ip() {
+        let (client, deleted) = accepting_api().await;
+        let runtime = KubernetesRuntime::new(
+            client,
+            KubeConformanceConfig {
+                transport: Transport::PodIp,
+                ..KubeConformanceConfig::default()
+            },
+        );
+        runtime.prepare(Canary::generate()).await.unwrap();
+        let agent = runtime
+            .start("agent:latest", BTreeMap::new(), Vec::new())
+            .await
+            .expect("the pod starts");
+        assert_eq!(agent.base_url().as_str(), "http://10.42.0.7:8080/");
+        agent.stop().await.expect("stop deletes the pod");
+        let deleted = deleted.lock().clone();
+        assert!(
+            deleted
+                .iter()
+                .any(|path| path.contains("/pods/daimyo-conformance-")),
+            "the pod was deleted: {deleted:?}"
+        );
     }
 
     #[test]

@@ -294,8 +294,10 @@ pub struct Listener {
 /// grant kind, each serving every grant of its kind.
 #[derive(Debug)]
 pub struct SidecarConfig {
-    /// Where the grants were loaded from; the proxy re-reads this file.
-    pub grants_path: PathBuf,
+    /// Where the grants were loaded from; the proxy re-reads this file so a
+    /// renewal rewriting the Secret takes effect. `None` for grants built in
+    /// memory ([`SidecarConfig::fixed`]), which are never re-read.
+    pub grants_path: Option<PathBuf>,
     /// The loaded grants file.
     pub grants: GrantsFile,
     /// Every grant's route, in grants-file order.
@@ -340,6 +342,17 @@ impl SidecarConfig {
 
     /// [`from_grants`](Self::from_grants) with the path the file was read from.
     pub fn from_grants_at(path: PathBuf, grants: GrantsFile) -> Result<Self, Error> {
+        Self::plan(Some(path), grants)
+    }
+
+    /// The listener plan for grants held only in memory: no file backs them,
+    /// so the proxy never re-reads them (`daimyo-sidecar conformance`).
+    pub fn fixed(grants: GrantsFile) -> Result<Self, Error> {
+        Self::plan(None, grants)
+    }
+
+    /// Builds the routes of `grants`, recording the file they came from.
+    fn plan(path: Option<PathBuf>, grants: GrantsFile) -> Result<Self, Error> {
         let mut routes: Vec<ProxyRoute> = Vec::with_capacity(grants.grants.len());
         for grant in &grants.grants {
             let route = match grant {

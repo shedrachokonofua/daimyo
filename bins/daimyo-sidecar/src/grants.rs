@@ -3,7 +3,8 @@
 //! A renewal rewrites `/grants/grants.json` in place. Checking the mtime on
 //! each proxied request is enough: the file is tiny, and a rewrite that lands
 //! between requests is visible on the next one. A failed re-read keeps the
-//! last good copy so a half-written Secret does not drop every grant.
+//! last good copy so a half-written Secret does not drop every grant. Grants
+//! built in memory (`daimyo-sidecar conformance`) have no file and stay fixed.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -13,7 +14,8 @@ use daimyo_types::ids::TaskId;
 
 /// The grants the proxy is currently enforcing, refreshed from disk.
 pub struct GrantsWatch {
-    path: PathBuf,
+    /// The grants file; `None` for fixed in-memory grants.
+    path: Option<PathBuf>,
     /// The pod's task; a renewal never changes it.
     task: TaskId,
     state: Mutex<Loaded>,
@@ -27,9 +29,13 @@ struct Loaded {
 }
 
 impl GrantsWatch {
-    /// Watches `path`, which is where the sidecar loaded its grants from.
-    pub fn new(path: PathBuf, grants: GrantsFile) -> Self {
-        let bytes = std::fs::read(&path).unwrap_or_default();
+    /// Watches `path`, which is where the sidecar loaded its grants from;
+    /// `None` keeps `grants` fixed.
+    pub fn new(path: Option<PathBuf>, grants: GrantsFile) -> Self {
+        let bytes = path
+            .as_deref()
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_default();
         Self {
             path,
             task: grants.task.clone(),
@@ -42,25 +48,29 @@ impl GrantsWatch {
         &self.task
     }
 
-    /// The file this watch re-reads.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// The file this watch re-reads; `None` for fixed grants.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// The grants to enforce for this request.
     ///
     /// Re-reads the file when its bytes differ from the loaded copy. A read
     /// or parse failure is logged and the previous grants stay in force; the
-    /// bad bytes are remembered so the same failure is not re-parsed.
+    /// bad bytes are remembered so the same failure is not re-parsed. Fixed
+    /// grants are returned as they are.
     pub fn current(&self) -> GrantsFile {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bytes = match std::fs::read(&self.path) {
+        let Some(path) = self.path.as_deref() else {
+            return state.grants.clone();
+        };
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                tracing::warn!(path = %self.path.display(), %error, "keeping previous grants");
+                tracing::warn!(path = %path.display(), %error, "keeping previous grants");
                 return state.grants.clone();
             }
         };
@@ -69,12 +79,12 @@ impl GrantsWatch {
         }
         match serde_json::from_slice::<GrantsFile>(&bytes) {
             Ok(grants) => {
-                tracing::info!(path = %self.path.display(), "reloaded grants");
+                tracing::info!(path = %path.display(), "reloaded grants");
                 state.grants = grants;
                 state.bytes = bytes;
             }
             Err(error) => {
-                tracing::warn!(path = %self.path.display(), %error, "keeping previous grants");
+                tracing::warn!(path = %path.display(), %error, "keeping previous grants");
                 state.bytes = bytes;
             }
         }
@@ -107,7 +117,7 @@ mod tests {
         let path = dir.join("grants.json");
         std::fs::write(&path, file("first-token")).unwrap();
         let loaded: GrantsFile = serde_json::from_str(&file("first-token")).unwrap();
-        let watch = GrantsWatch::new(path.clone(), loaded);
+        let watch = GrantsWatch::new(Some(path.clone()), loaded);
 
         assert_eq!(token_of(&watch.current()), "first-token");
         // A same-content read does not replace the loaded grants.
@@ -122,5 +132,13 @@ mod tests {
         assert_eq!(token_of(&watch.current()), "renewed-token");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixed_grants_need_no_file() {
+        let loaded: GrantsFile = serde_json::from_str(&file("fixed-token")).unwrap();
+        let watch = GrantsWatch::new(None, loaded);
+        assert!(watch.path().is_none());
+        assert_eq!(token_of(&watch.current()), "fixed-token");
     }
 }

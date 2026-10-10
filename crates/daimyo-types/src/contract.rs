@@ -206,6 +206,12 @@ pub mod env {
     /// OTLP/HTTP traces endpoint the sidecar exports its proxy spans to,
     /// set on the sidecar container only when the server exports (§15.4).
     pub const OTLP_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+    /// The conformance kit's model canary, on the `daimyo-sidecar conformance`
+    /// container only (§13.7): the credential its proxy injects upstream.
+    pub const CONFORMANCE_MODEL_TOKEN: &str = "DAIMYO_FAKE_MODEL_TOKEN";
+    /// The conformance kit's Daimyo API canary, on the `daimyo-sidecar
+    /// conformance` container only (§13.7).
+    pub const CONFORMANCE_API_TOKEN: &str = "DAIMYO_FAKE_API_TOKEN";
 
     /// Environment variable name for an `http` grant (`DAIMYO_HTTP_<GRANT>_URL`).
     pub fn http_grant_url(name: &str) -> String {
