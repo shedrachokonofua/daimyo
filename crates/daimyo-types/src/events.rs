@@ -102,6 +102,21 @@ pub fn session_resource(agent: &AgentName, session: &SessionId) -> String {
     format!("agents/{agent}/sessions/{session}")
 }
 
+/// A workflow run's resource path, the `subject` of its run events (§12.1).
+pub fn workflow_run_resource(workflow: &str, run: &str) -> String {
+    format!("workflows/{workflow}/runs/{run}")
+}
+
+/// A workflow step's resource path, the `subject` of its step events (§12.1).
+pub fn workflow_step_resource(workflow: &str, run: &str, step_path: &str) -> String {
+    format!("workflows/{workflow}/runs/{run}/steps/{step_path}")
+}
+
+/// An approval's resource path, the `subject` of its CloudEvents (§12.1).
+pub fn approval_resource(approval: &str) -> String {
+    format!("approvals/{approval}")
+}
+
 /// A CloudEvents 1.0 envelope with Daimyo's fixed attributes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CloudEvent {
@@ -205,6 +220,23 @@ mod tests {
         assert_eq!(
             session_resource(&agent, &session),
             "agents/marrow/sessions/01JA0EXK2CHVARG90P8QW3S7D5"
+        );
+    }
+
+    #[test]
+    fn workflow_and_approval_resources_are_paths() {
+        let run = "01JA0EXK2CHVARG90P8QW3S7D5";
+        assert_eq!(
+            workflow_run_resource("release", run),
+            "workflows/release/runs/01JA0EXK2CHVARG90P8QW3S7D5"
+        );
+        assert_eq!(
+            workflow_step_resource("release", run, "steps.deploy"),
+            "workflows/release/runs/01JA0EXK2CHVARG90P8QW3S7D5/steps/steps.deploy"
+        );
+        assert_eq!(
+            approval_resource(run),
+            "approvals/01JA0EXK2CHVARG90P8QW3S7D5"
         );
     }
 

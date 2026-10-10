@@ -8,7 +8,10 @@
 //! run's counter, an approval has its own.
 
 use daimyo_store::{approvals, outbox, workflow_runs};
-use daimyo_types::events::{APPROVAL_V1, CloudEvent, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1};
+use daimyo_types::events::{
+    APPROVAL_V1, CloudEvent, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, approval_resource,
+    workflow_run_resource, workflow_step_resource,
+};
 use daimyo_types::ids::{OrgName, ProjectName};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -16,19 +19,22 @@ use sqlx::PgConnection;
 use crate::error::into_problem;
 use daimyo_types::problem::Problem;
 
-/// Inserts one workflow or approval event into the outbox.
+/// Inserts one workflow or approval event into the outbox: published on the
+/// NATS `subject`, with the resource path as the envelope `subject` (§12.1).
+#[allow(clippy::too_many_arguments)]
 async fn emit(
     conn: &mut PgConnection,
     org: &OrgName,
     project: &ProjectName,
     subject: &str,
+    resource: &str,
     event_type: &str,
     sequence: i64,
     data: Value,
 ) -> Result<(), Problem> {
     let event = CloudEvent::new(
         daimyo_types::events::source(org, project),
-        subject,
+        resource,
         event_type,
         sequence,
         data,
@@ -126,6 +132,7 @@ pub(crate) async fn emit_run(
         org,
         project,
         &run_subject(org.as_str(), project.as_str(), workflow, run),
+        &workflow_run_resource(workflow, run),
         WORKFLOW_RUN_V1,
         sequence,
         run_data(run, workflow, state, failure),
@@ -157,6 +164,7 @@ pub(crate) async fn emit_step(
         org,
         project,
         &step_subject(org.as_str(), project.as_str(), workflow, run, step_path),
+        &workflow_step_resource(workflow, run, step_path),
         WORKFLOW_STEP_V1,
         sequence,
         step_data(run, step_path, step_type, state, attempt, output, error),
@@ -183,6 +191,7 @@ pub(crate) async fn emit_approval(
         org,
         project,
         &approval_subject(org.as_str(), id),
+        &approval_resource(id),
         APPROVAL_V1,
         sequence,
         approval_data(id, workflow_run_id, step_path, state, decision),

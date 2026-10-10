@@ -680,7 +680,7 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.session.v1` | A session changes state (§11a) |
 | `daimyo.audit.v1` | An audit record is written |
 
-`source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`, `agents/marrow/sessions/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence: it starts at 1 and increases with every event of the resource. A workflow run's state and step events share the run's sequence, as a task's state, progress and artifact events share the task's; a session's events take their position in the session's event log (§14.1).
+`source` is `/orgs/<org>/projects/<project>`, `subject` is the resource path (for example `agents/marrow/tasks/01J…`, `agents/marrow/sessions/01J…`, `workflows/release/runs/01J…`, `workflows/release/runs/01J…/steps/steps.deploy`, `approvals/01J…`), `id` is a ULID, extension `sequence` is the per-resource event sequence: it starts at 1 and increases with every event of the resource. A workflow run's state and step events share the run's sequence, as a task's state, progress and artifact events share the task's; a session's events take their position in the session's event log (§14.1).
 
 ### 12.2 Subjects and streams (per org account)
 

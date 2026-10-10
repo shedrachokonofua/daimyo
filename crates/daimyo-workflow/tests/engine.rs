@@ -1156,6 +1156,13 @@ async fn approval_resolve_checks_authz_validation_and_expiry() {
         approval_events,
         vec![("open".to_owned(), 1), ("resolved".to_owned(), 2)]
     );
+    // §12.1: the envelope `subject` is the approval's resource path.
+    for row in rows
+        .iter()
+        .filter(|row| row.subject.ends_with(&format!(".approvals.{approval_id}")))
+    {
+        assert_eq!(row.event["subject"], format!("approvals/{approval_id}"));
+    }
 
     // Expiry: a second approval past its deadline becomes `expired` and the step fails.
     world
@@ -1936,4 +1943,18 @@ async fn state_changes_land_in_the_outbox() {
         (1..=sequences.len() as i64).collect::<Vec<_>>(),
         "run events carry a contiguous per-run sequence"
     );
+    // §12.1: the envelope `subject` is the resource path, not the NATS subject.
+    let run_resource = format!("workflows/events/runs/{id}");
+    let step_resource = format!("{run_resource}/steps/steps.attack");
+    for row in rows
+        .iter()
+        .filter(|row| row.subject.contains(&format!(".{id}.")))
+    {
+        let subject = row.event["subject"].as_str().expect("subject");
+        match row.event["type"].as_str().expect("type") {
+            "daimyo.workflow.run.v1" => assert_eq!(subject, run_resource),
+            "daimyo.workflow.step.v1" => assert_eq!(subject, step_resource),
+            other => panic!("unexpected event type {other}"),
+        }
+    }
 }
