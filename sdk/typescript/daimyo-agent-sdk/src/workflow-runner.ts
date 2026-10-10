@@ -183,7 +183,7 @@ function globalsFor(scope: { org: string; project: string }, input: RunnerInput)
 }
 
 /** Reports one call and waits until the engine says it is done (§11.5). */
-async function durableCall(
+export async function durableCall(
   scope: { org: string; project: string },
   workflowRunId: string,
   site: CallSite,
@@ -196,7 +196,14 @@ async function durableCall(
     const { promise, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, wait);
     await promise;
-    outcome = await postCall(scope, `script-calls/${outcome.stepPath}`, { workflowRunId });
+    // The step path carries `/` and a leading `.` (`./0`, `review/0`): sent
+    // raw, the URL parser folds `/./` away and the extra segment misses the
+    // route, so the path travels as one encoded segment the server decodes.
+    outcome = await postCall(
+      scope,
+      `script-calls/${encodeURIComponent(outcome.stepPath)}`,
+      { workflowRunId },
+    );
   }
   return outcome.output;
 }
