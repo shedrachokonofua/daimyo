@@ -62,27 +62,44 @@ pub trait Backend: Send + Sync {
     async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
     -> Result<(), LaunchError>;
 
-    /// Every pod in `namespace` carrying the task label
-    /// ([`crate::manifest::LABEL_TASK`]), whatever created it.
+    /// Every pod, grants Secret and config ConfigMap in `namespace` carrying
+    /// the task label ([`crate::manifest::LABEL_TASK`]), whatever created it.
     ///
-    /// The sweep reaps from this list the pods of terminal tasks and closed
-    /// sessions, including those no handle was ever recorded for (a start
-    /// that failed after the pod was created). Backends without pods answer
-    /// an empty list.
-    async fn task_pods(&self, _namespace: &str) -> Result<Vec<TaskPod>, LaunchError> {
+    /// The sweep reaps from this list the objects of terminal tasks and
+    /// closed sessions, including those no handle was ever recorded for (a
+    /// start that failed, or a server that crashed, after the objects were
+    /// created). Backends without such objects answer an empty list.
+    async fn task_objects(&self, _namespace: &str) -> Result<Vec<TaskObject>, LaunchError> {
         Ok(Vec::new())
     }
 
-    /// Deletes the pod `name` in `namespace`; a missing pod is success.
-    async fn delete_pod(&self, _namespace: &str, _name: &str) -> Result<(), LaunchError> {
+    /// Deletes `object` from `namespace`; a missing object is success.
+    async fn delete_task_object(
+        &self,
+        _namespace: &str,
+        _object: &TaskObject,
+    ) -> Result<(), LaunchError> {
         Ok(())
     }
 }
 
-/// One labelled pod [`Backend::task_pods`] found.
+/// What kind of object a [`TaskObject`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskObjectKind {
+    /// The task pod.
+    Pod,
+    /// The grants Secret.
+    Secret,
+    /// The config ConfigMap.
+    ConfigMap,
+}
+
+/// One labelled object [`Backend::task_objects`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskPod {
-    /// The pod's name.
+pub struct TaskObject {
+    /// The object's kind.
+    pub kind: TaskObjectKind,
+    /// The object's name.
     pub name: String,
     /// The task (or session) id its task label carries.
     pub task: String,

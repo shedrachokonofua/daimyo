@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use url::Url;
 
-use crate::backend::{Backend, Handle, TaskPod};
+use crate::backend::{Backend, Handle, TaskObject, TaskObjectKind};
 use crate::error::LaunchError;
 use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
 use crate::spec::{KataConfig, LaunchSpec, agent_url};
@@ -160,32 +160,68 @@ impl Backend for KataPodBackend {
         Ok(())
     }
 
-    async fn task_pods(&self, namespace: &str) -> Result<Vec<TaskPod>, LaunchError> {
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
-        let list = pods
-            .list(&ListParams::default().labels(manifest::LABEL_TASK))
-            .await
-            .map_err(LaunchError::Kubernetes)?;
-        Ok(list
-            .items
-            .into_iter()
-            .filter_map(|pod| {
-                let task = pod.labels().get(manifest::LABEL_TASK)?.clone();
-                Some(TaskPod {
-                    name: pod.name_any(),
-                    task,
-                })
-            })
-            .collect())
+    async fn task_objects(&self, namespace: &str) -> Result<Vec<TaskObject>, LaunchError> {
+        let mut objects = labelled::<Pod>(&self.client, namespace, TaskObjectKind::Pod).await?;
+        objects.extend(labelled::<Secret>(&self.client, namespace, TaskObjectKind::Secret).await?);
+        objects.extend(
+            labelled::<ConfigMap>(&self.client, namespace, TaskObjectKind::ConfigMap).await?,
+        );
+        Ok(objects)
     }
 
-    async fn delete_pod(&self, namespace: &str, name: &str) -> Result<(), LaunchError> {
-        delete(
-            &Api::<Pod>::namespaced(self.client.clone(), namespace),
-            name,
-        )
-        .await
+    async fn delete_task_object(
+        &self,
+        namespace: &str,
+        object: &TaskObject,
+    ) -> Result<(), LaunchError> {
+        let client = self.client.clone();
+        match object.kind {
+            TaskObjectKind::Pod => {
+                delete(&Api::<Pod>::namespaced(client, namespace), &object.name).await
+            }
+            TaskObjectKind::Secret => {
+                delete(&Api::<Secret>::namespaced(client, namespace), &object.name).await
+            }
+            TaskObjectKind::ConfigMap => {
+                delete(
+                    &Api::<ConfigMap>::namespaced(client, namespace),
+                    &object.name,
+                )
+                .await
+            }
+        }
     }
+}
+
+/// The objects of kind `K` in `namespace` that carry the task label.
+async fn labelled<K>(
+    client: &Client,
+    namespace: &str,
+    kind: TaskObjectKind,
+) -> Result<Vec<TaskObject>, LaunchError>
+where
+    K: Resource<Scope = k8s_openapi::NamespaceResourceScope>
+        + Clone
+        + serde::de::DeserializeOwned
+        + std::fmt::Debug,
+    K::DynamicType: Default,
+{
+    let list = Api::<K>::namespaced(client.clone(), namespace)
+        .list(&ListParams::default().labels(manifest::LABEL_TASK))
+        .await
+        .map_err(LaunchError::Kubernetes)?;
+    Ok(list
+        .items
+        .into_iter()
+        .filter_map(|object| {
+            let task = object.labels().get(manifest::LABEL_TASK)?.clone();
+            Some(TaskObject {
+                kind,
+                name: object.name_any(),
+                task,
+            })
+        })
+        .collect())
 }
 
 impl KataPodBackend {

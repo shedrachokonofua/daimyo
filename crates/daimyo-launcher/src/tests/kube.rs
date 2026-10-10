@@ -372,49 +372,73 @@ async fn finish_is_idempotent_when_everything_is_already_gone() {
     backend.finish(&handle()).await.unwrap();
 }
 
-/// Labelled pods are found by the task label alone, so the sweep can reap a
-/// pod whose start failed before any handle was recorded.
+/// Labelled pods, grants Secrets and config ConfigMaps are found by the task
+/// label alone, so the sweep can reap the objects of a start that failed (or
+/// a server that crashed) before any handle was recorded.
 #[tokio::test]
-async fn labelled_task_pods_are_listed_and_deleted_without_a_handle() {
+async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
+    let objects = manifest::task_objects(&spec(), &config());
     let mut failed = pending_pod();
     failed.status = Some(k8s_openapi::api::core::v1::PodStatus {
         phase: Some("Failed".to_owned()),
         ..Default::default()
     });
-    let list = json!({
-        "kind": "PodList",
-        "apiVersion": "v1",
-        "metadata": {},
-        "items": [failed],
-    });
+    let list = |kind: &str, item: serde_json::Value| {
+        json!({"kind": kind, "apiVersion": "v1", "metadata": {}, "items": [item]}).to_string()
+    };
     let (client, mut seen) = recording(vec![
-        Step::Body(StatusCode::OK, list.to_string()),
+        Step::Body(StatusCode::OK, list("PodList", json!(failed))),
+        Step::Body(StatusCode::OK, list("SecretList", json!(objects.secret))),
+        Step::Body(
+            StatusCode::OK,
+            list("ConfigMapList", json!(objects.config_map)),
+        ),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
         Step::Body(StatusCode::OK, status("Success", 200)),
     ]);
     let backend = KataPodBackend::new(client, config());
-    let pods = backend.task_pods("seven30-tasks").await.unwrap();
+    let found = backend.task_objects("seven30-tasks").await.unwrap();
     let name = format!("task-{}", TASK.to_lowercase());
-    assert_eq!(
-        pods,
-        vec![crate::TaskPod {
-            name: name.clone(),
-            task: TASK.to_owned(),
-        }]
-    );
-    backend.delete_pod("seven30-tasks", &name).await.unwrap();
-    let seen = paths(&mut seen, 2).await;
-    assert!(
-        seen[0].starts_with("GET")
-            && seen[0].contains("/namespaces/seven30-tasks/pods")
-            && seen[0].contains("labelSelector=daimyo.shdr.ch"),
-        "{seen:?}"
-    );
-    assert!(
-        seen[1].starts_with(&format!(
-            "DELETE /api/v1/namespaces/seven30-tasks/pods/{name}?"
-        )),
-        "{seen:?}"
-    );
+    let object = |kind, name: String| crate::TaskObject {
+        kind,
+        name,
+        task: TASK.to_owned(),
+    };
+    let expected = vec![
+        object(crate::TaskObjectKind::Pod, name.clone()),
+        object(crate::TaskObjectKind::Secret, format!("{name}-grants")),
+        object(crate::TaskObjectKind::ConfigMap, format!("{name}-config")),
+    ];
+    assert_eq!(found, expected);
+    for object in &found {
+        backend
+            .delete_task_object("seven30-tasks", object)
+            .await
+            .unwrap();
+    }
+    let seen = paths(&mut seen, 6).await;
+    for (index, kind) in ["pods", "secrets", "configmaps"].into_iter().enumerate() {
+        assert!(
+            seen[index].starts_with(&format!("GET /api/v1/namespaces/seven30-tasks/{kind}?"))
+                && seen[index].contains("labelSelector=daimyo.shdr.ch"),
+            "{seen:?}"
+        );
+    }
+    for (index, path) in [
+        format!("pods/{name}"),
+        format!("secrets/{name}-grants"),
+        format!("configmaps/{name}-config"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            seen[3 + index]
+                .starts_with(&format!("DELETE /api/v1/namespaces/seven30-tasks/{path}?")),
+            "{seen:?}"
+        );
+    }
 }
 
 fn handle() -> Handle {

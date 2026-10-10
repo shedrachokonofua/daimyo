@@ -2134,24 +2134,34 @@ async fn a_start_failure_ends_the_task_in_failed_start() {
     );
 }
 
-/// A backend whose start creates a labelled pod and then fails, as a pod
-/// that never became ready does, so no handle is ever recorded.
+/// A backend whose start creates the labelled pod, grants Secret and config
+/// ConfigMap and then fails, as a pod that never became ready does (or a
+/// server crashing mid-start), so no handle is ever recorded.
 struct OrphaningBackend {
-    pods: Mutex<Vec<(String, daimyo_launcher::TaskPod)>>,
-    deleted: Mutex<Vec<(String, String)>>,
+    objects: Mutex<Vec<(String, daimyo_launcher::TaskObject)>>,
+    deleted: Mutex<Vec<(String, daimyo_launcher::TaskObject)>>,
 }
 
 #[async_trait]
 impl Backend for OrphaningBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         let id = spec.task.id.to_string();
-        self.pods.lock().expect("lock").push((
-            spec.namespace.clone(),
-            daimyo_launcher::TaskPod {
-                name: format!("task-{}", id.to_lowercase()),
-                task: id,
-            },
-        ));
+        let name = format!("task-{}", id.to_lowercase());
+        let mut objects = self.objects.lock().expect("lock");
+        for (kind, suffix) in [
+            (daimyo_launcher::TaskObjectKind::Secret, "-grants"),
+            (daimyo_launcher::TaskObjectKind::ConfigMap, "-config"),
+            (daimyo_launcher::TaskObjectKind::Pod, ""),
+        ] {
+            objects.push((
+                spec.namespace.clone(),
+                daimyo_launcher::TaskObject {
+                    kind,
+                    name: format!("{name}{suffix}"),
+                    task: id.clone(),
+                },
+            ));
+        }
         Err(LaunchError::Handle(
             "the pod failed before it was ready".to_owned(),
         ))
@@ -2177,46 +2187,50 @@ impl Backend for OrphaningBackend {
     ) -> Result<(), LaunchError> {
         Ok(())
     }
-    async fn task_pods(
+    async fn task_objects(
         &self,
         namespace: &str,
-    ) -> Result<Vec<daimyo_launcher::TaskPod>, LaunchError> {
+    ) -> Result<Vec<daimyo_launcher::TaskObject>, LaunchError> {
         Ok(self
-            .pods
+            .objects
             .lock()
             .expect("lock")
             .iter()
             .filter(|(ns, _)| ns == namespace)
-            .map(|(_, pod)| pod.clone())
+            .map(|(_, object)| object.clone())
             .collect())
     }
-    async fn delete_pod(&self, namespace: &str, name: &str) -> Result<(), LaunchError> {
-        self.pods
+    async fn delete_task_object(
+        &self,
+        namespace: &str,
+        object: &daimyo_launcher::TaskObject,
+    ) -> Result<(), LaunchError> {
+        self.objects
             .lock()
             .expect("lock")
-            .retain(|(ns, pod)| !(ns == namespace && pod.name == name));
+            .retain(|(ns, kept)| !(ns == namespace && kept == object));
         self.deleted
             .lock()
             .expect("lock")
-            .push((namespace.to_owned(), name.to_owned()));
+            .push((namespace.to_owned(), object.clone()));
         Ok(())
     }
 }
 
-/// The E2E I regression: a `failed/start` task records no backend handle, so
-/// the handle-driven finish never deleted its `Failed` pod. The sweep's reap
-/// deletes it by label, and leaves pods of ids it does not know alone.
+/// The E2E I and K-D13 regression: a `failed/start` task records no backend
+/// handle, so the handle-driven finish never deleted its `Failed` pod, grants
+/// Secret or config ConfigMap. The sweep's reap deletes all three by label,
+/// and leaves objects of ids it does not know alone.
 #[tokio::test]
-async fn the_sweep_reaps_the_labelled_pod_of_a_terminal_task_without_a_handle() {
+async fn the_sweep_reaps_the_labelled_objects_of_a_terminal_task_without_a_handle() {
     let harness = Harness::new(None).await;
+    let foreign = daimyo_launcher::TaskObject {
+        kind: daimyo_launcher::TaskObjectKind::Secret,
+        name: "foreign".to_owned(),
+        task: "not-a-daimyo-id".to_owned(),
+    };
     let backend = Arc::new(OrphaningBackend {
-        pods: Mutex::new(vec![(
-            format!("{ORG}-tasks"),
-            daimyo_launcher::TaskPod {
-                name: "foreign".to_owned(),
-                task: "not-a-daimyo-id".to_owned(),
-            },
-        )]),
+        objects: Mutex::new(vec![(format!("{ORG}-tasks"), foreign.clone())]),
         deleted: Mutex::new(Vec::new()),
     });
     let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
@@ -2234,16 +2248,42 @@ async fn the_sweep_reaps_the_labelled_pod_of_a_terminal_task_without_a_handle() 
     assert_eq!(row.failure_reason, Some(FailureReason::Start));
     assert_eq!(row.backend_handle, None, "a failed start records no handle");
 
-    assert_eq!(daimyo_engine::reap_orphan_pods(&deps).await, 1);
-    let pod = format!("task-{}", created.id.to_string().to_lowercase());
+    assert_eq!(daimyo_engine::reap_orphan_task_objects(&deps).await, 3);
+    let mut deleted: Vec<(daimyo_launcher::TaskObjectKind, String)> = backend
+        .deleted
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(ns, object)| {
+            assert_eq!(ns, &format!("{ORG}-tasks"));
+            assert_eq!(object.task, created.id.to_string());
+            (object.kind, object.name.clone())
+        })
+        .collect();
+    deleted.sort();
+    let name = format!("task-{}", created.id.to_string().to_lowercase());
     assert_eq!(
-        *backend.deleted.lock().expect("lock"),
-        vec![(format!("{ORG}-tasks"), pod)]
+        deleted,
+        vec![
+            (daimyo_launcher::TaskObjectKind::Pod, name.clone()),
+            (
+                daimyo_launcher::TaskObjectKind::Secret,
+                format!("{name}-grants")
+            ),
+            (
+                daimyo_launcher::TaskObjectKind::ConfigMap,
+                format!("{name}-config")
+            ),
+        ]
     );
     assert_eq!(
-        daimyo_engine::reap_orphan_pods(&deps).await,
+        daimyo_engine::reap_orphan_task_objects(&deps).await,
         0,
-        "the foreign pod is not a terminal task's"
+        "the foreign Secret is not a terminal task's"
+    );
+    assert_eq!(
+        *backend.objects.lock().expect("lock"),
+        vec![(format!("{ORG}-tasks"), foreign)]
     );
 }
 

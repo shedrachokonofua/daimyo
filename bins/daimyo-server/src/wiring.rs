@@ -805,7 +805,7 @@ fn finish_tasks(deps: Arc<EngineDeps>) -> daimyo_broker::FinishTasks {
 }
 
 /// Runs the broker sweep plus provisional-ledger reconciliation and the
-/// orphan-pod reap until shutdown.
+/// orphan task-object reap until shutdown.
 ///
 /// The sweep itself holds `LockKey::Sweeps`, so only one replica sweeps;
 /// reconciliation and the reap run on every replica but are idempotent.
@@ -832,10 +832,11 @@ async fn sweep_loop(
                 break;
             }
             daimyo_engine::reconcile_provisional(&reconcile_deps, 5).await;
-            // Pods no handle-driven finish reaches: failed starts, closed sessions.
-            let reaped = daimyo_engine::reap_orphan_pods(&reconcile_deps).await;
+            // Task objects no handle-driven finish reaches: failed starts,
+            // crashes mid-start, closed sessions.
+            let reaped = daimyo_engine::reap_orphan_task_objects(&reconcile_deps).await;
             if reaped > 0 {
-                tracing::info!(reaped, "sweep reaped orphan task pods");
+                tracing::info!(reaped, "sweep reaped orphan task objects");
             }
         }
     });

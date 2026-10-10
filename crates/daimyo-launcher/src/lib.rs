@@ -14,7 +14,7 @@ mod kata;
 mod manifest;
 mod spec;
 
-pub use backend::{Backend, Handle, TaskPod};
+pub use backend::{Backend, Handle, TaskObject, TaskObjectKind};
 pub use error::LaunchError;
 pub use fake::FakeBackend;
 pub use kata::{KataPodBackend, START_TIMEOUT};

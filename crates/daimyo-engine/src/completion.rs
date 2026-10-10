@@ -98,21 +98,23 @@ pub async fn cleanup_task_sandboxes(deps: &Arc<EngineDeps>, task: &TaskId) {
     cleaner.delete_owned_by_task(task).await;
 }
 
-/// How long past a session's close its pod is left to the close path, on top
-/// of [`EngineConfig::snapshot_timeout`](crate::EngineConfig::snapshot_timeout):
+/// How long past a session's close its objects are left to the close path, on
+/// top of [`EngineConfig::snapshot_timeout`](crate::EngineConfig::snapshot_timeout):
 /// the close snapshots the workspace before deleting the pod itself.
 const SESSION_REAP_MARGIN: chrono::Duration = chrono::Duration::seconds(60);
 
-/// Deletes the labelled pods no finish will reach; returns how many (§8.4, §9.3).
+/// Deletes the labelled task objects no finish will reach; returns how many
+/// (§8.4, §9.3).
 ///
 /// The handle-driven finish only sees tasks that recorded a backend handle,
-/// so a pod created by a start that then failed (`failed/start`) outlived its
-/// task. This walks every org's tasks namespace and deletes each pod whose
+/// so the pod, grants Secret and config ConfigMap of a start that then failed
+/// (`failed/start`), or of a server that crashed mid-start, outlived the
+/// task. This walks every org's tasks namespace and deletes each object whose
 /// `daimyo.shdr.ch/task` label names a terminal task with no handle, or a
-/// session closed longer ago than the snapshot timeout plus a margin. Pods of
-/// unknown or live ids are left alone. Failures are logged; the next sweep
+/// session closed longer ago than the snapshot timeout plus a margin. Objects
+/// of unknown or live ids are left alone. Failures are logged; the next sweep
 /// retries.
-pub async fn reap_orphan_pods(deps: &Arc<EngineDeps>) -> usize {
+pub async fn reap_orphan_task_objects(deps: &Arc<EngineDeps>) -> usize {
     let orgs = match deps.store.engine_tx().await {
         Ok(mut tx) => {
             let orgs = daimyo_store::orgs::list(&mut tx).await;
@@ -124,7 +126,7 @@ pub async fn reap_orphan_pods(deps: &Arc<EngineDeps>) -> usize {
     let orgs = match orgs {
         Ok(orgs) => orgs,
         Err(err) => {
-            warn!(error = %err, "pod reap skipped: orgs unreadable");
+            warn!(error = %err, "task object reap skipped: orgs unreadable");
             return 0;
         }
     };
@@ -134,21 +136,37 @@ pub async fn reap_orphan_pods(deps: &Arc<EngineDeps>) -> usize {
             continue;
         };
         let namespace = daimyo_types::crd::tasks_namespace(&org);
-        let pods = match deps.backend.task_pods(&namespace).await {
-            Ok(pods) => pods,
+        let objects = match deps.backend.task_objects(&namespace).await {
+            Ok(objects) => objects,
             Err(err) => {
-                warn!(%namespace, error = %err, "pod reap skipped: pods unlistable");
+                warn!(%namespace, error = %err, "task object reap skipped: objects unlistable");
                 continue;
             }
         };
-        for pod in pods {
-            if !owner_is_done(deps, &pod.task).await {
+        // A task owns up to three objects; read its row once.
+        let mut done = std::collections::HashMap::new();
+        for object in objects {
+            let owner_done = match done.get(&object.task) {
+                Some(owner_done) => *owner_done,
+                None => {
+                    let owner_done = owner_is_done(deps, &object.task).await;
+                    done.insert(object.task.clone(), owner_done);
+                    owner_done
+                }
+            };
+            if !owner_done {
                 continue;
             }
-            match deps.backend.delete_pod(&namespace, &pod.name).await {
+            match deps.backend.delete_task_object(&namespace, &object).await {
                 Ok(()) => reaped += 1,
                 Err(err) => {
-                    warn!(%namespace, pod = %pod.name, error = %err, "pod reap failed");
+                    warn!(
+                        %namespace,
+                        kind = ?object.kind,
+                        name = %object.name,
+                        error = %err,
+                        "task object reap failed"
+                    );
                 }
             }
         }
@@ -156,8 +174,8 @@ pub async fn reap_orphan_pods(deps: &Arc<EngineDeps>) -> usize {
     reaped
 }
 
-/// Whether the task or session `id` is done with its pod and no other path
-/// will delete it.
+/// Whether the task or session `id` is done with its objects and no other
+/// path will delete them.
 async fn owner_is_done(deps: &Arc<EngineDeps>, id: &str) -> bool {
     let Ok(mut tx) = deps.store.engine_tx().await else {
         return false;
