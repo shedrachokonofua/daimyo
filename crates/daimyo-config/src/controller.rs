@@ -167,6 +167,15 @@ pub async fn reconcile_agent(
         return Ok((ReconcileOutcome::Superseded, Vec::new()));
     }
 
+    daimyo_store::schedules::replace_owner(
+        &mut tx,
+        org.as_str(),
+        daimyo_store::schedules::KIND_AGENT,
+        agent_name.as_str(),
+        agent.project.as_str(),
+        &crate::schedules::entries(&agent.schedules, chrono::Utc::now()),
+    )
+    .await?;
     if let (Some(bundle), Some(config_ref)) = (bundle, &agent.config) {
         mirror_versions(&mut tx, org.as_str(), &config_ref.bundle, bundle).await?;
     }
@@ -175,6 +184,7 @@ pub async fn reconcile_agent(
     let compiled =
         compile_revision(agent, contents.as_ref(), schemas, &config.harness_images).await;
     let mut spec_failures = crate::cel::validate_agent_cel(agent);
+    spec_failures.extend(crate::schedules::conditions(&agent.schedules, true));
     // Grant secrets stay inside the org's OpenBao path (§7.5); the broker
     // refuses the same paths again at mint.
     let openbao_path = daimyo_store::orgs::openbao_path(&mut tx, org.as_str()).await?;
@@ -1833,6 +1843,15 @@ pub async fn apply_workflow(
     let (stored, mut failures) =
         crate::forms::resolve_workflow_forms(&workflow.spec, &schemas).await;
     let mut tx = store.engine_tx().await?;
+    daimyo_store::schedules::replace_owner(
+        &mut tx,
+        org.as_str(),
+        daimyo_store::schedules::KIND_WORKFLOW,
+        &name,
+        workflow.spec.project.as_str(),
+        &crate::schedules::entries(&workflow.spec.schedules, chrono::Utc::now()),
+    )
+    .await?;
     daimyo_store::workflows::upsert(
         &mut tx,
         org.as_str(),
@@ -1844,6 +1863,10 @@ pub async fn apply_workflow(
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     failures.extend(crate::cel::validate_workflow(&workflow.spec));
+    failures.extend(crate::schedules::conditions(
+        &workflow.spec.schedules,
+        false,
+    ));
     let settled = if waits_on_dependency(&failures) {
         Settled::Waiting
     } else {

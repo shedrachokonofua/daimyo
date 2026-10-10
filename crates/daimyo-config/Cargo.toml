@@ -11,6 +11,7 @@ publish.workspace = true
 daimyo-types.workspace = true
 daimyo-expr.workspace = true
 daimyo-authz.workspace = true
+daimyo-cron.workspace = true
 async-trait.workspace = true
 daimyo-store.workspace = true
 daimyo-supervise.workspace = true

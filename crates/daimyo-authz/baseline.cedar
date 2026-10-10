@@ -315,3 +315,103 @@ permit (
 when {
   resource.owner == principal.sub
 };
+
+// Schedules (section 12.6): org users and services may read, pause, resume
+// and run the schedules of their own org. Rule 1 still confines them to it,
+// and any org forbid overrides these permits.
+@id("baseline-default-schedule-read")
+permit (
+  principal is User,
+  action == Action::"schedule::read",
+  resource is Agent
+);
+@id("baseline-default-schedule-read-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::read",
+  resource is Agent
+);
+@id("baseline-default-schedule-read-workflow")
+permit (
+  principal is User,
+  action == Action::"schedule::read",
+  resource is Workflow
+);
+@id("baseline-default-schedule-read-workflow-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::read",
+  resource is Workflow
+);
+@id("baseline-default-schedule-pause")
+permit (
+  principal is User,
+  action == Action::"schedule::pause",
+  resource is Agent
+);
+@id("baseline-default-schedule-pause-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::pause",
+  resource is Agent
+);
+@id("baseline-default-schedule-pause-workflow")
+permit (
+  principal is User,
+  action == Action::"schedule::pause",
+  resource is Workflow
+);
+@id("baseline-default-schedule-pause-workflow-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::pause",
+  resource is Workflow
+);
+@id("baseline-default-schedule-resume")
+permit (
+  principal is User,
+  action == Action::"schedule::resume",
+  resource is Agent
+);
+@id("baseline-default-schedule-resume-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::resume",
+  resource is Agent
+);
+@id("baseline-default-schedule-resume-workflow")
+permit (
+  principal is User,
+  action == Action::"schedule::resume",
+  resource is Workflow
+);
+@id("baseline-default-schedule-resume-workflow-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::resume",
+  resource is Workflow
+);
+@id("baseline-default-schedule-run")
+permit (
+  principal is User,
+  action == Action::"schedule::run",
+  resource is Agent
+);
+@id("baseline-default-schedule-run-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::run",
+  resource is Agent
+);
+@id("baseline-default-schedule-run-workflow")
+permit (
+  principal is User,
+  action == Action::"schedule::run",
+  resource is Workflow
+);
+@id("baseline-default-schedule-run-workflow-service")
+permit (
+  principal is Service,
+  action == Action::"schedule::run",
+  resource is Workflow
+);

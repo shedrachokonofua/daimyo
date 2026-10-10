@@ -1,5 +1,3 @@
----
-apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: agents.daimyo.shdr.ch
@@ -399,6 +397,51 @@ spec:
                 items:
                   type: string
                 type: array
+              schedules:
+                default: []
+                description: Cron schedules (section 12.6).
+                items:
+                  description: One cron schedule on an agent or a workflow (section 12.6).
+                  properties:
+                    cron:
+                      description: '5-field cron: minute hour day-of-month month day-of-week.'
+                      type: string
+                    endpoint:
+                      description: Endpoint to resolve the revision from; stable when absent.
+                      nullable: true
+                      type: string
+                    input:
+                      description: CEL over scheduledAt building the input; absent means an empty object.
+                      nullable: true
+                      type: string
+                    jitter:
+                      description: Upper bound of the per-slot delay, from 0s to 1h.
+                      nullable: true
+                      pattern: ^[0-9]+(s|m|h|d)$
+                      type: string
+                    name:
+                      description: Schedule name, unique within its owner.
+                      type: string
+                    operation:
+                      description: Operation to run; required on an agent schedule, absent on a workflow.
+                      nullable: true
+                      pattern: ^[a-z][a-z0-9-]{0,62}$
+                      type: string
+                    overlap:
+                      description: Behaviour while the previous fire is still running; skip when absent.
+                      enum:
+                      - skip
+                      - allow
+                      type: string
+                    timezone:
+                      description: IANA timezone the cron is evaluated in; UTC when absent.
+                      nullable: true
+                      type: string
+                  required:
+                  - cron
+                  - name
+                  type: object
+                type: array
               sessions:
                 description: Session support (§11a.1); absent means one-shot tasks only.
                 nullable: true
@@ -491,3 +534,5 @@ spec:
     storage: true
     subresources:
       status: {}
+---
+apiVersion: apiextensions.k8s.io/v1

@@ -73,6 +73,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
         sandboxes: Vec::new(),
         calls: Vec::new(),
         triggers: Vec::new(),
+        schedules: Vec::new(),
         endpoints: BTreeMap::from([(
             "stable".to_owned(),
             EndpointSpec {
