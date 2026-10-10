@@ -32,6 +32,9 @@ pub struct KataPodBackend {
     cfg: KataConfig,
     /// How long [`Backend::start`] waits for readiness. Tests shorten it.
     start_timeout: Duration,
+    /// The `(namespace, kind)` listings already reported forbidden, so the
+    /// reaper logs a missing `list` permission once per process, not per sweep.
+    forbidden: std::sync::Mutex<std::collections::BTreeSet<(String, TaskObjectKind)>>,
 }
 
 impl KataPodBackend {
@@ -43,6 +46,7 @@ impl KataPodBackend {
             http: reqwest::Client::new(),
             cfg,
             start_timeout,
+            forbidden: Default::default(),
         }
     }
 
@@ -161,12 +165,57 @@ impl Backend for KataPodBackend {
     }
 
     async fn task_objects(&self, namespace: &str) -> Result<Vec<TaskObject>, LaunchError> {
-        let mut objects = labelled::<Pod>(&self.client, namespace, TaskObjectKind::Pod).await?;
-        objects.extend(labelled::<Secret>(&self.client, namespace, TaskObjectKind::Secret).await?);
-        objects.extend(
-            labelled::<ConfigMap>(&self.client, namespace, TaskObjectKind::ConfigMap).await?,
-        );
-        Ok(objects)
+        // Each kind is listed independently: a kind the role may not list
+        // (403) is skipped so the others are still reaped.
+        let listings = [
+            (
+                TaskObjectKind::Pod,
+                labelled::<Pod>(&self.client, namespace, TaskObjectKind::Pod).await,
+            ),
+            (
+                TaskObjectKind::Secret,
+                labelled::<Secret>(&self.client, namespace, TaskObjectKind::Secret).await,
+            ),
+            (
+                TaskObjectKind::ConfigMap,
+                labelled::<ConfigMap>(&self.client, namespace, TaskObjectKind::ConfigMap).await,
+            ),
+        ];
+        let mut objects = Vec::new();
+        let mut listed = false;
+        let mut failure = None;
+        for (kind, listing) in listings {
+            match listing {
+                Ok(found) => {
+                    listed = true;
+                    objects.extend(found);
+                }
+                Err(LaunchError::Kubernetes(kube::Error::Api(status))) if status.code == 403 => {
+                    listed = true;
+                    let first = self
+                        .forbidden
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((namespace.to_owned(), kind));
+                    if first {
+                        tracing::warn!(
+                            %namespace,
+                            ?kind,
+                            message = %status.message,
+                            "task objects of this kind are not listable; skipping them"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%namespace, ?kind, error = %error, "task objects unlistable");
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) if !listed => Err(error),
+            _ => Ok(objects),
+        }
     }
 
     async fn delete_task_object(

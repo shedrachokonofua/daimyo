@@ -451,3 +451,45 @@ fn handle() -> Handle {
         "deadline": "2026-10-06T21:15:00Z",
     }))
 }
+
+/// A role that may list pods but not Secrets (403) still has its pods
+/// reaped: each kind is listed on its own (K-D16).
+#[tokio::test]
+async fn a_forbidden_kind_is_skipped_and_the_listable_ones_are_reaped() {
+    let mut failed = pending_pod();
+    failed.status = Some(k8s_openapi::api::core::v1::PodStatus {
+        phase: Some("Failed".to_owned()),
+        ..Default::default()
+    });
+    let list = |kind: &str, items: serde_json::Value| {
+        json!({"kind": kind, "apiVersion": "v1", "metadata": {}, "items": items}).to_string()
+    };
+    let (client, mut seen) = recording(vec![
+        Step::Body(StatusCode::OK, list("PodList", json!([failed]))),
+        Step::Body(StatusCode::FORBIDDEN, status("Forbidden", 403)),
+        Step::Body(StatusCode::OK, list("ConfigMapList", json!([]))),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    let found = backend.task_objects("seven30-tasks").await.unwrap();
+    let name = format!("task-{}", TASK.to_lowercase());
+    assert_eq!(
+        found,
+        vec![crate::TaskObject {
+            kind: crate::TaskObjectKind::Pod,
+            name: name.clone(),
+            task: TASK.to_owned(),
+        }]
+    );
+    backend
+        .delete_task_object("seven30-tasks", &found[0])
+        .await
+        .unwrap();
+    let seen = paths(&mut seen, 4).await;
+    assert!(
+        seen[3].starts_with(&format!(
+            "DELETE /api/v1/namespaces/seven30-tasks/pods/{name}?"
+        )),
+        "{seen:?}"
+    );
+}
