@@ -1,7 +1,7 @@
 //! Inbound bearer authentication (§7.1, P1).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ use crate::error::AuthError;
 use crate::jwk::Jwks;
 use crate::jwt;
 use crate::jwt::issuer_eq;
+use crate::signer::Signer;
 
 /// Minimum time between JWKS refreshes for one issuer (§7.1).
 pub const MIN_JWKS_REFRESH: Duration = Duration::from_secs(30);
@@ -46,30 +47,111 @@ impl IssuerConfig {
     }
 }
 
-/// Verifies task tokens against Daimyo's own JWKS, without an HTTP fetch.
-#[derive(Clone, Debug)]
+/// Verifies task tokens against each org's own JWKS, read from the signer.
+///
+/// Every org has its own issuer and signing key (§7.2), and OpenBao Transit
+/// numbers key versions per key, so two orgs routinely publish the same `kid`
+/// (`"1"`). Keys are therefore held per org and a token is only ever checked
+/// against the keys of the org it is presented for. An org seen for the first
+/// time, e.g. one created after boot, is loaded on demand; an unknown `kid`
+/// reloads the org's keys, but never more often than [`MIN_JWKS_REFRESH`].
 pub struct TaskTokenVerifier {
     /// Issuer base URL; an org's issuer is `<base>/orgs/<org>`.
     pub base_url: Url,
-    keys: Jwks,
+    signer: Arc<dyn Signer>,
+    keys: Mutex<HashMap<OrgName, CachedOrgKeys>>,
+}
+
+/// One org's task-token keys and when the signer last published them.
+#[derive(Clone)]
+struct CachedOrgKeys {
+    keys: Arc<Jwks>,
+    fetched_at: DateTime<Utc>,
 }
 
 impl TaskTokenVerifier {
-    /// Verifies task tokens against an already-fetched JWKS for every org under `base_url`.
-    pub fn new(base_url: Url, keys: Jwks) -> Self {
-        Self { base_url, keys }
+    /// Verifies task tokens for every org under `base_url` with the keys `signer` publishes.
+    pub fn new(base_url: Url, signer: Arc<dyn Signer>) -> Self {
+        Self {
+            base_url,
+            signer,
+            keys: Mutex::new(HashMap::new()),
+        }
     }
 
     /// The issuer URL Daimyo publishes for `org`.
     pub fn issuer_url(&self, org: &OrgName) -> Url {
         issuer_url(&self.base_url, org)
     }
+
+    /// Loads `org`'s keys from the signer now, replacing any cached set.
+    pub async fn load(&self, org: &OrgName) -> Result<(), AuthError> {
+        self.fetch(org, Utc::now()).await.map(drop)
+    }
+
+    /// `org`'s keys, reloaded from the signer when the org is not cached yet,
+    /// or when `kid` is unknown and the last load is at least
+    /// [`MIN_JWKS_REFRESH`] old.
+    async fn keys_for(
+        &self,
+        org: &OrgName,
+        kid: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Arc<Jwks>, AuthError> {
+        if let Some(cached) = self.cached(org)
+            && (cached.keys.find(kid).is_some()
+                || !jwt::elapsed_at_least(cached.fetched_at, now, MIN_JWKS_REFRESH))
+        {
+            return Ok(cached.keys);
+        }
+        self.fetch(org, now).await
+    }
+
+    async fn fetch(&self, org: &OrgName, now: DateTime<Utc>) -> Result<Arc<Jwks>, AuthError> {
+        let document = self
+            .signer
+            .jwks(org)
+            .await
+            .map_err(|err| AuthError::JwksUnavailable(err.to_string()))?;
+        let keys = Arc::new(
+            Jwks::from_value(&document)
+                .map_err(|err| AuthError::JwksUnavailable(err.to_string()))?,
+        );
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                org.clone(),
+                CachedOrgKeys {
+                    keys: keys.clone(),
+                    fetched_at: now,
+                },
+            );
+        Ok(keys)
+    }
+
+    fn cached(&self, org: &OrgName) -> Option<CachedOrgKeys> {
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(org)
+            .cloned()
+    }
+}
+
+impl std::fmt::Debug for TaskTokenVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskTokenVerifier")
+            .field("base_url", &self.base_url.as_str())
+            .finish_non_exhaustive()
+    }
 }
 
 /// JWKS cache plus task-token verification (§7.1).
 ///
-/// Each external issuer keeps one JWKS document. An unknown `kid` refreshes it,
-/// but never more often than [`MIN_JWKS_REFRESH`].
+/// Each external issuer keeps one JWKS document, and each org its own task
+/// key set. An unknown `kid` refreshes the set, but never more often than
+/// [`MIN_JWKS_REFRESH`].
 pub struct Authenticator {
     http: reqwest::Client,
     task_issuer: TaskTokenVerifier,
@@ -113,7 +195,7 @@ impl Authenticator {
             .and_then(Value::as_str)
             .ok_or(AuthError::InvalidClaims)?;
         if issuer_eq(iss, self.task_issuer.issuer_url(org).as_str()) {
-            return self.verify_task(org, bearer);
+            return self.verify_task(org, bearer).await;
         }
         let mut matching = issuers
             .iter()
@@ -154,13 +236,12 @@ impl Authenticator {
         map_external(org, issuer, &claims)
     }
 
-    fn verify_task(&self, org: &OrgName, bearer: &str) -> Result<Principal, AuthError> {
+    /// Verifies a task token with `org`'s keys only: a `kid` another org
+    /// publishes never matches, even when the two orgs share the same `kid`.
+    async fn verify_task(&self, org: &OrgName, bearer: &str) -> Result<Principal, AuthError> {
         let kid = jwt::unverified_kid(bearer)?.ok_or(AuthError::UnknownKey)?;
-        let key = self
-            .task_issuer
-            .keys
-            .find(&kid)
-            .ok_or(AuthError::UnknownKey)?;
+        let keys = self.task_issuer.keys_for(org, &kid, (self.now)()).await?;
+        let key = keys.find(&kid).ok_or(AuthError::UnknownKey)?;
         let claims: Value = jwt::verify_es256(
             bearer,
             key,

@@ -91,12 +91,15 @@ async fn mount_jwks(server: &MockServer, route: &str, keys: &Jwks) {
         .await;
 }
 
-fn authenticator(keys: Jwks) -> Authenticator {
+fn authenticator() -> Authenticator {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
+    let verifier = TaskTokenVerifier::new(
+        Url::parse("https://daimyo.example").unwrap(),
+        Arc::new(LocalSigner::generate([])),
+    );
     Authenticator::new(http, verifier)
 }
 
@@ -119,7 +122,7 @@ async fn user_token_maps_to_user_principal_with_groups() {
         &user_claims(issuer.issuer.as_str(), Utc::now().timestamp() + 600, None),
     );
 
-    let principal = authenticator(Jwks::empty())
+    let principal = authenticator()
         .authenticate(&org(), &[issuer], &token)
         .await
         .unwrap();
@@ -161,7 +164,7 @@ async fn keycloak_rs256_token_verifies_and_hs256_confusion_is_rejected() {
         &jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
     )
     .unwrap();
-    let auth = authenticator(Jwks::empty());
+    let auth = authenticator();
     let principal = auth
         .authenticate(&org(), std::slice::from_ref(&issuer), &token)
         .await
@@ -207,7 +210,7 @@ async fn service_prefix_maps_to_service_principal() {
         }),
     );
 
-    let principal = authenticator(Jwks::empty())
+    let principal = authenticator()
         .authenticate(&org(), &[issuer], &token)
         .await
         .unwrap();
@@ -256,7 +259,7 @@ async fn issuer_without_a_trailing_slash_still_matches() {
         ),
     );
 
-    let principal = authenticator(Jwks::empty())
+    let principal = authenticator()
         .authenticate(&org(), &[issuer], &token)
         .await
         .unwrap();
@@ -311,7 +314,7 @@ async fn required_claims_scope_a_shared_issuer_to_one_namespace() {
     )
     .await;
     let issuer = ci_issuer(&server, vec![("namespace_path", "seven30*")]);
-    let auth = authenticator(Jwks::empty());
+    let auth = authenticator();
 
     let own = compact(&minted.key, "gitlab-key", &ci_claims("seven30"));
     let nested = compact(&minted.key, "gitlab-key", &ci_claims("seven30/marrow"));
@@ -350,7 +353,7 @@ async fn required_claims_reject_a_missing_claim_and_exact_values_match() {
         },
     )
     .await;
-    let auth = authenticator(Jwks::empty());
+    let auth = authenticator();
 
     let exact = ci_issuer(&server, vec![("namespace_path", "seven30")]);
     let scoped = compact(&minted.key, "gitlab-key", &ci_claims("seven30"));
@@ -386,7 +389,7 @@ async fn rejects_wrong_audience_untrusted_issuer_expired_nbf_and_bad_signature()
     )
     .await;
     let issuer = user_issuer(&server);
-    let auth = authenticator(Jwks::empty());
+    let auth = authenticator();
     let now = Utc::now().timestamp();
 
     let wrong_aud = compact(
@@ -457,7 +460,7 @@ async fn unknown_kid_refreshes_jwks_once_inside_the_minimum_interval() {
     )
     .await;
     let issuer = user_issuer(&server);
-    let auth = authenticator(Jwks::empty());
+    let auth = authenticator();
     let now = Utc::now().timestamp();
     let old = compact(
         &first.key,
@@ -510,7 +513,7 @@ async fn unknown_kid_fetches_jwks_when_the_cache_is_cold() {
         &user_claims(issuer.issuer.as_str(), Utc::now().timestamp() + 600, None),
     );
 
-    authenticator(Jwks::empty())
+    authenticator()
         .authenticate(&org(), &[issuer], &token)
         .await
         .unwrap();
@@ -545,8 +548,7 @@ async fn issued_task_token_verifies_as_task_principal_with_deadline_grace() {
         .await
         .unwrap();
 
-    let keys = Jwks::from_value(&signer.jwks(&org()).await.unwrap()).unwrap();
-    let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), keys);
+    let verifier = TaskTokenVerifier::new(Url::parse("https://daimyo.example").unwrap(), signer);
     let principal = Authenticator::new(reqwest::Client::new(), verifier)
         .authenticate(&org(), &[], &token)
         .await
@@ -679,4 +681,207 @@ async fn local_signer_generates_a_key_for_unknown_orgs() {
     let (again, _) = signer.sign_es256(&late, b"other").await.unwrap();
     assert_eq!(again, kid);
     assert!(signer.jwks(&late).await.is_ok());
+}
+
+/// A signer whose orgs each pick their own `kid`, like OpenBao Transit, where
+/// every org's first key version is `"1"`. Orgs can be added after the
+/// verifier is built, and JWKS reads are counted.
+#[derive(Default)]
+struct PerOrgSigner {
+    keys: std::sync::Mutex<std::collections::HashMap<String, (String, SigningKey)>>,
+    jwks_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl PerOrgSigner {
+    fn add(&self, org: &OrgName, kid: &str) -> SigningKey {
+        let key = SigningKey::generate();
+        self.keys
+            .lock()
+            .unwrap()
+            .insert(org.to_string(), (kid.to_owned(), key.clone()));
+        key
+    }
+
+    fn jwks_reads(&self) -> usize {
+        self.jwks_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn lookup(&self, org: &OrgName) -> Result<(String, SigningKey), crate::error::SignerError> {
+        self.keys
+            .lock()
+            .unwrap()
+            .get(org.as_str())
+            .cloned()
+            .ok_or_else(|| crate::error::SignerError::NoKey(org.to_string()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Signer for PerOrgSigner {
+    async fn kid(&self, org: &OrgName) -> Result<String, crate::error::SignerError> {
+        Ok(self.lookup(org)?.0)
+    }
+
+    async fn sign_es256(
+        &self,
+        org: &OrgName,
+        signing_input: &[u8],
+    ) -> Result<(String, Vec<u8>), crate::error::SignerError> {
+        let (kid, key) = self.lookup(org)?;
+        let signature: p256::ecdsa::Signature = key.sign(signing_input);
+        Ok((kid, signature.to_bytes().to_vec()))
+    }
+
+    async fn jwks(&self, org: &OrgName) -> Result<Value, crate::error::SignerError> {
+        self.jwks_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (kid, key) = self.lookup(org)?;
+        Ok(Jwks {
+            keys: vec![Es256PublicJwk::from_verifying_key(kid, key.verifying_key())],
+        }
+        .to_value())
+    }
+}
+
+fn base_url() -> Url {
+    Url::parse("https://daimyo.example").unwrap()
+}
+
+fn task_authenticator(signer: Arc<PerOrgSigner>) -> Authenticator {
+    Authenticator::new(
+        reqwest::Client::new(),
+        TaskTokenVerifier::new(base_url(), signer),
+    )
+}
+
+async fn issue_task_token(signer: Arc<PerOrgSigner>, org: &OrgName) -> String {
+    TaskTokenIssuer::new(base_url(), signer)
+        .issue(TaskClaims {
+            org: org.clone(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            task: TaskId::generate(),
+            revision: RevisionId::new("r-1").unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            aud: "daimyo".into(),
+            exp: Utc::now() + TimeDelta::minutes(10),
+            act: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// Task claims for `org`, signed by hand with `key` under `kid`.
+fn forged_task_token(key: &SigningKey, kid: &str, org: &OrgName) -> String {
+    compact(
+        key,
+        kid,
+        &json!({
+            "iss": format!("https://daimyo.example/orgs/{org}"),
+            "aud": "daimyo",
+            "exp": Utc::now().timestamp() + 600,
+            "sub": format!("task:{org}/marrow/marrow/{}", TaskId::generate()),
+            "org": org.as_str(),
+            "project": "marrow",
+            "agent": "marrow",
+            "revision": "r-1",
+        }),
+    )
+}
+
+#[tokio::test]
+async fn task_tokens_of_orgs_sharing_a_kid_verify_for_their_own_org() {
+    // Every org's Transit key starts at version "1": the verifier must not
+    // resolve a `kid` across orgs.
+    let personal = OrgName::new("personal").unwrap();
+    let qa = OrgName::new("qa").unwrap();
+    let signer = Arc::new(PerOrgSigner::default());
+    signer.add(&personal, "1");
+    signer.add(&qa, "1");
+    let auth = task_authenticator(signer.clone());
+
+    for org in [&personal, &qa] {
+        let token = issue_task_token(signer.clone(), org).await;
+        let principal = auth.authenticate(org, &[], &token).await.unwrap();
+        assert!(
+            matches!(&principal, Principal::Task { org: got, .. } if got == org),
+            "{org}: {principal:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_token_signed_by_another_orgs_key_is_rejected() {
+    let personal = OrgName::new("personal").unwrap();
+    let qa = OrgName::new("qa").unwrap();
+    let seven30 = org();
+    let signer = Arc::new(PerOrgSigner::default());
+    let personal_key = signer.add(&personal, "1");
+    signer.add(&qa, "1");
+    signer.add(&seven30, "2");
+    let auth = task_authenticator(signer.clone());
+    // Load personal's keys first, so they are in the verifier.
+    let own = issue_task_token(signer.clone(), &personal).await;
+    auth.authenticate(&personal, &[], &own).await.unwrap();
+
+    // personal's key and kid, claiming qa's issuer and org: checked against
+    // qa's key "1", which is different key material.
+    let forged = forged_task_token(&personal_key, "1", &qa);
+    assert!(matches!(
+        auth.authenticate(&qa, &[], &forged).await,
+        Err(AuthError::BadSignature)
+    ));
+    // A kid only another org publishes is unknown to this org.
+    let forged = forged_task_token(&personal_key, "1", &seven30);
+    assert!(matches!(
+        auth.authenticate(&seven30, &[], &forged).await,
+        Err(AuthError::UnknownKey)
+    ));
+}
+
+#[tokio::test]
+async fn task_tokens_of_an_org_added_after_construction_verify() {
+    // org qa is created on a running server: its keys did not exist when the
+    // verifier was built, nor when its first token was presented.
+    let personal = OrgName::new("personal").unwrap();
+    let qa = OrgName::new("qa").unwrap();
+    let signer = Arc::new(PerOrgSigner::default());
+    signer.add(&personal, "1");
+    let auth = task_authenticator(signer.clone());
+    let own = issue_task_token(signer.clone(), &personal).await;
+    auth.authenticate(&personal, &[], &own).await.unwrap();
+
+    let early = forged_task_token(&SigningKey::generate(), "1", &qa);
+    assert!(matches!(
+        auth.authenticate(&qa, &[], &early).await,
+        Err(AuthError::JwksUnavailable(_))
+    ));
+
+    signer.add(&qa, "1");
+    let token = issue_task_token(signer.clone(), &qa).await;
+    let principal = auth.authenticate(&qa, &[], &token).await.unwrap();
+    assert!(matches!(principal, Principal::Task { org, .. } if org == qa));
+}
+
+#[tokio::test]
+async fn unknown_task_kid_refreshes_an_orgs_keys_at_most_every_interval() {
+    let qa = OrgName::new("qa").unwrap();
+    let signer = Arc::new(PerOrgSigner::default());
+    signer.add(&qa, "1");
+    let auth = task_authenticator(signer.clone());
+    let token = issue_task_token(signer.clone(), &qa).await;
+    auth.authenticate(&qa, &[], &token).await.unwrap();
+    auth.authenticate(&qa, &[], &token).await.unwrap();
+    assert_eq!(signer.jwks_reads(), 1);
+
+    // A fresh load is younger than MIN_JWKS_REFRESH: unknown kids reuse it.
+    let unknown = forged_task_token(&SigningKey::generate(), "2", &qa);
+    for _ in 0..3 {
+        assert!(matches!(
+            auth.authenticate(&qa, &[], &unknown).await,
+            Err(AuthError::UnknownKey)
+        ));
+    }
+    assert_eq!(signer.jwks_reads(), 1);
 }

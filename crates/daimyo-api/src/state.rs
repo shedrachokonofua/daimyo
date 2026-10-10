@@ -98,9 +98,9 @@ impl ApiState {
     /// Builds the shared state from the engine's dependencies and the pieces
     /// only the HTTP layer needs.
     ///
-    /// The task-token verifier is loaded from every org the store knows, so a
-    /// task token is verified by its `kid` and then scoped to the org its `iss`
-    /// names.
+    /// The task-token verifier reads each org's keys from `signer` and keeps
+    /// them per org; the orgs the store knows are loaded up front, and an org
+    /// created later is loaded on its first task token.
     pub async fn new(
         engine: Arc<EngineDeps>,
         signer: Arc<dyn Signer>,
@@ -496,8 +496,12 @@ impl PolicySource for StorePolicies {
     }
 }
 
-/// The verifier holds one key set for every org, because a task token is
-/// verified by `kid` and then scoped to the org its `iss` names.
+/// The task-token verifier, with the keys of every org the store knows
+/// already loaded.
+///
+/// Keys stay per org (§7.2): orgs publish overlapping `kid`s, so a task token
+/// is only checked against the keys of the org it is presented for. Orgs
+/// whose keys cannot be read now, or that are created later, load on demand.
 async fn task_token_verifier(
     store: &Store,
     signer: &Arc<dyn Signer>,
@@ -505,22 +509,16 @@ async fn task_token_verifier(
 ) -> Result<daimyo_identity::TaskTokenVerifier, Problem> {
     let mut tx = store.engine_tx().await.map_err(unavailable_store)?;
     let rows = orgs::list(&mut tx).await.map_err(unavailable_store)?;
-    let mut keys = Vec::new();
+    let verifier = daimyo_identity::TaskTokenVerifier::new(base_url, signer.clone());
     for row in rows {
         let Ok(org) = OrgName::new(row.org_id) else {
             continue;
         };
-        let Ok(document) = signer.jwks(&org).await else {
-            continue;
-        };
-        if let Ok(jwks) = daimyo_identity::Jwks::from_value(&document) {
-            keys.extend(jwks.keys);
+        if let Err(err) = verifier.load(&org).await {
+            tracing::warn!(%org, %err, "task-token keys not loaded at startup; loading on demand");
         }
     }
-    Ok(daimyo_identity::TaskTokenVerifier::new(
-        base_url,
-        daimyo_identity::Jwks { keys },
-    ))
+    Ok(verifier)
 }
 
 /// A 404 problem for `entity` named `id`.
