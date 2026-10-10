@@ -4,13 +4,42 @@
  * The controller renders it into the revision's bundle, so the runner reads
  * it from `DAIMYO_CONFIG` as `{"harness": {...}}`. See
  * `crates/daimyo-config/src/harness.rs` for the producer.
+ *
+ * Built-in tool groups carry a permission policy (§9.4): `false` leaves the
+ * group off, `true` enables it allowed, and `{policy, when?}` enables it with
+ * `allow`, `deny`, `ask` or `auto`. The runner turns each group into CLI
+ * flags — a denied group's tools are not given to the CLI at all, and an
+ * `ask`/`auto` group goes through the sidecar's decision endpoint, which the
+ * CLI's native permission hook calls.
  */
 
 /** The coding-agent CLI the harness runs. */
 export type HarnessKind = "claude-code" | "codex" | "omp";
 
+/** The policy a built-in tool group carries (§9.4). */
+export type ToolPolicyName = "allow" | "deny" | "ask" | "auto";
+
+/** The built-in tool groups (§6.3). */
+export type ToolGroup = "bash" | "files" | "web";
+
+/** One group's setting as the bundle carries it (§9.4). */
+export type HarnessToolSetting = boolean | { policy: ToolPolicyName; when?: string };
+
 /** Built-in tool groups the agent enables; everything else stays off. */
-export type HarnessTools = { bash: boolean; files: boolean; web: boolean };
+export type HarnessTools = Record<ToolGroup, HarnessToolSetting>;
+
+/** A group resolved to what the runner needs: whether the CLI gets it, and
+ * the policy the sidecar's decision endpoint applies to its calls (§9.4). */
+export type ResolvedTool = { enabled: boolean; policy: ToolPolicyName };
+
+/** Every group resolved, keyed by group name. */
+export type ResolvedTools = Record<ToolGroup, ResolvedTool>;
+
+/** The tool policies a `when` rule may carry (§9.4). */
+const POLICIES: readonly ToolPolicyName[] = ["allow", "deny", "ask", "auto"];
+
+/** The built-in groups, in declaration order. */
+export const TOOL_GROUPS: readonly ToolGroup[] = ["bash", "files", "web"];
 
 /** One served operation with its resolved schemas. */
 export type HarnessOperation = {
@@ -50,6 +79,49 @@ function string(value: unknown, what: string): string {
   return value;
 }
 
+/** Parses one group's setting: absent is off, a boolean is the toggle, and
+ * an object carries the policy (§9.4). */
+function toolSetting(value: unknown, what: string): HarnessToolSetting {
+  if (value === undefined) return false;
+  if (typeof value === "boolean") return value;
+  const setting = object(value, `tools.${what}`);
+  const policy = string(setting["policy"], `tools.${what}.policy`) as ToolPolicyName;
+  const when = setting["when"];
+  return {
+    policy,
+    when: when === undefined ? undefined : string(when, `tools.${what}.when`),
+  };
+}
+
+/** Resolves one group's setting: `false` is off, `true` is on and allowed,
+ * and a `deny` policy is off — the CLI never gets a denied tool (§9.4). */
+export function resolveTool(setting: HarnessToolSetting, what: string): ResolvedTool {
+  if (typeof setting === "boolean") return { enabled: setting, policy: "allow" };
+  if (!POLICIES.includes(setting.policy)) {
+    throw new Error(`harness config: tools.${what}.policy must be one of ${POLICIES.join(", ")}`);
+  }
+  return { enabled: setting.policy !== "deny", policy: setting.policy };
+}
+
+/** Every group of `tools` resolved (§9.4). */
+export function resolveTools(tools: HarnessTools): ResolvedTools {
+  return {
+    bash: resolveTool(tools.bash, "bash"),
+    files: resolveTool(tools.files, "files"),
+    web: resolveTool(tools.web, "web"),
+  };
+}
+
+/** Whether any enabled group's policy needs a per-call decision, so the
+ * runner points the CLI's permission hook at the sidecar (§9.4).
+ *
+ * A group the agent leaves `allow` still goes through the hook when the
+ * endpoint is there: an org-level policy can ask for a group the agent
+ * allows, and only the sidecar's engine sees both levels. */
+export function needsPermissionHook(tools: ResolvedTools): boolean {
+  return TOOL_GROUPS.some((group) => tools[group].enabled && (tools[group].policy === "ask" || tools[group].policy === "auto"));
+}
+
 /** Validates the `{"harness": {...}}` bundle; throws on any mismatch. */
 export function parseHarnessConfig(bundle: unknown): HarnessConfig {
   const harness = object(object(bundle, "the bundle")["harness"], "harness");
@@ -80,7 +152,11 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     model: string(harness["model"], "model"),
     systemPrompt: systemPrompt === undefined ? undefined : string(systemPrompt, "systemPrompt"),
     skills,
-    tools: { bash: tools["bash"] === true, files: tools["files"] === true, web: tools["web"] === true },
+    tools: {
+      bash: toolSetting(tools["bash"], "bash"),
+      files: toolSetting(tools["files"], "files"),
+      web: toolSetting(tools["web"], "web"),
+    },
     maxTurns: maxTurns as number | undefined,
     operations: operations.map((raw, index) => {
       const op = object(raw, `operations[${index}]`);

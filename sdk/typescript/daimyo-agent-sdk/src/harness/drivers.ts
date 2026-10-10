@@ -12,6 +12,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   claudeModelError,
   codexError,
@@ -23,13 +24,25 @@ import {
 } from "../adapters.ts";
 import type { McpServer } from "../env.ts";
 import { claudeMcpConfig, codexMcpToml, piOmpMcpJson } from "../mcp.ts";
-import type { HarnessConfig, HarnessKind } from "./config.ts";
+import { TOOL_GROUPS, resolveTools, type HarnessConfig, type HarnessKind } from "./config.ts";
 
 /**
  * The placeholder credential each CLI sends. The sidecar strips the
  * client's `Authorization` and `x-api-key` and injects the grant's key.
  */
 export const PLACEHOLDER_KEY = "daimyo-sidecar";
+
+/**
+ * The sidecar's tool-decision endpoint (§9.4): the MCP server name Claude
+ * Code's `--permission-prompt-tool` references, the tool that server
+ * exposes, and how long a parked call may wait for a person.
+ *
+ * `MCP_TOOL_TIMEOUT` must outlast the approval timeout the sidecar enforces,
+ * or the CLI cuts the call before the approval is resolved.
+ */
+export const PERMISSION_SERVER = "daimyo";
+export const PERMISSION_PROMPT_TOOL = `mcp__${PERMISSION_SERVER}__permission_prompt`;
+export const PERMISSION_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
 
 /** What the runner knows when it builds a driver. */
 export type DriverContext = {
@@ -45,6 +58,13 @@ export type DriverContext = {
   env: Record<string, string | undefined>;
   /** Override for the CLI executable (tests, dev shells). */
   binary?: string;
+  /**
+   * The sidecar's tool-decision base URL (`http://127.0.0.1:15008`) when the
+   * task carries tool permission policies (§9.4). Absent means the sidecar
+   * binds no decision port, so built-ins run as declared and no CLI
+   * permission hook is installed.
+   */
+  permissionUrl?: string;
 };
 
 /** One turn to run. */
@@ -162,12 +182,23 @@ export const CLAUDE_TOOL_GROUPS = {
 
 /** Claude Code built-ins enabled for `config`, always with `TodoWrite` and, with skills, `Skill`. */
 export function claudeBuiltins(config: HarnessConfig): string[] {
+  return [...claudeAlwaysTools(config), ...claudeGroupTools(config)];
+}
+
+/** The built-ins Claude Code always gets: `TodoWrite` and, with skills, `Skill`. */
+export function claudeAlwaysTools(config: HarnessConfig): string[] {
   const tools: string[] = ["TodoWrite"];
   if (Object.keys(config.skills).length > 0) tools.push("Skill");
-  for (const group of ["bash", "files", "web"] as const) {
-    if (config.tools[group]) tools.push(...CLAUDE_TOOL_GROUPS[group]);
-  }
   return tools;
+}
+
+/** The enabled groups' Claude Code tool names; a denied group contributes
+ * none, so the model never sees a tool its policy refuses (§9.4). */
+export function claudeGroupTools(config: HarnessConfig): string[] {
+  const resolved = resolveTools(config.tools);
+  return TOOL_GROUPS.filter((group) => resolved[group].enabled).flatMap((group) => [
+    ...CLAUDE_TOOL_GROUPS[group],
+  ]);
 }
 
 /**
@@ -196,6 +227,15 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "claude");
   const mcpPath = join(ctx.stateDir, "claude-mcp.json");
   const baseUrl = ctx.modelBaseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+  // With the sidecar's decision endpoint, every enabled group goes through
+  // Claude Code's permission prompt tool instead of being pre-approved: an
+  // org-level policy can ask for a group the agent allows, and only the
+  // sidecar's engine sees both levels (§9.4). The granted MCP servers stay
+  // pre-approved — the sidecar enforces their policies on the proxied call.
+  const hooked = ctx.permissionUrl !== undefined && claudeGroupTools(ctx.config).length > 0;
+  const servers: McpServer[] = hooked
+    ? [...ctx.mcpServers, { name: PERMISSION_SERVER, url: `${ctx.permissionUrl}/mcp` }]
+    : ctx.mcpServers;
   return {
     kind: "claude-code",
     schemaInPrompt: false,
@@ -203,14 +243,18 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
     prepare() {
       mkdirSync(home, { recursive: true });
       writeSkills(join(home, "skills"), ctx.config);
-      if (ctx.mcpServers.length > 0) writeFileSync(mcpPath, claudeMcpConfig(ctx.mcpServers));
+      if (servers.length > 0) writeFileSync(mcpPath, claudeMcpConfig(servers));
     },
     invocation(turn) {
       // `--json-schema` answers through the synthetic `StructuredOutput` tool,
       // which `--tools` would otherwise filter out.
-      const builtins = claudeBuiltins(ctx.config);
-      if (turn.outputSchema !== undefined) builtins.push("StructuredOutput");
-      const allowed = [...builtins, ...ctx.mcpServers.map((server) => `mcp__${server.name}`)];
+      const always = claudeAlwaysTools(ctx.config);
+      const builtins = [...always, ...claudeGroupTools(ctx.config)];
+      if (turn.outputSchema !== undefined) {
+        builtins.push("StructuredOutput");
+        always.push("StructuredOutput");
+      }
+      const allowed = [...(hooked ? always : builtins), ...ctx.mcpServers.map((server) => `mcp__${server.name}`)];
       const argv = [
         ctx.binary ?? "claude",
         "-p",
@@ -219,8 +263,11 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         "--verbose",
         "--model",
         ctx.config.model,
-        "--permission-mode",
-        "dontAsk",
+        // `dontAsk` refuses anything not pre-approved without asking, which
+        // is exactly what a permission hook must not do.
+        ...(hooked
+          ? ["--permission-prompt-tool", PERMISSION_PROMPT_TOOL]
+          : ["--permission-mode", "dontAsk"]),
         "--setting-sources",
         "user",
         "--tools",
@@ -228,7 +275,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         "--allowedTools",
         allowed.join(","),
       ];
-      if (ctx.mcpServers.length > 0) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
+      if (servers.length > 0) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
       else argv.push("--strict-mcp-config");
       if (ctx.config.systemPrompt !== undefined) argv.push("--append-system-prompt", ctx.config.systemPrompt);
       if (ctx.config.maxTurns !== undefined) argv.push("--max-turns", String(ctx.config.maxTurns));
@@ -255,6 +302,8 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
           DISABLE_AUTOUPDATER: "1",
           DISABLE_TELEMETRY: "1",
           DISABLE_ERROR_REPORTING: "1",
+          // A parked call waits for a person; the CLI must not cut it first.
+          MCP_TOOL_TIMEOUT: hooked ? String(PERMISSION_TOOL_TIMEOUT_MS) : undefined,
         }),
       };
     },
@@ -358,7 +407,13 @@ function codexDriver(ctx: DriverContext): HarnessDriver {
     nativeMaxTurns: false,
     prepare() {
       mkdirSync(home, { recursive: true });
-      const { bash, files, web } = ctx.config.tools;
+      // Codex exec has no approval channel a headless run can answer, so an
+      // `ask` or `auto` group cannot park: it is switched off, the same as a
+      // denied one (§9.4).
+      const tools = resolveTools(ctx.config.tools);
+      const bash = tools.bash.enabled && tools.bash.policy === "allow";
+      const files = tools.files.enabled && tools.files.policy === "allow";
+      const web = tools.web.enabled && tools.web.policy === "allow";
       const config = [
         `model = ${JSON.stringify(ctx.config.model)}`,
         `model_provider = "daimyo"`,
@@ -390,8 +445,15 @@ function codexDriver(ctx: DriverContext): HarnessDriver {
     },
     invocation(turn) {
       const argv = [ctx.binary ?? "codex", "exec", "--json", "--skip-git-repo-check", "--cd", ctx.workspace];
-      if (ctx.config.tools.bash || ctx.config.tools.files) argv.push("--dangerously-bypass-approvals-and-sandbox");
-      else argv.push("--sandbox", "read-only");
+      const tools = resolveTools(ctx.config.tools);
+      if (
+        (tools.bash.enabled && tools.bash.policy === "allow") ||
+        (tools.files.enabled && tools.files.policy === "allow")
+      ) {
+        argv.push("--dangerously-bypass-approvals-and-sandbox");
+      } else {
+        argv.push("--sandbox", "read-only");
+      }
       if (turn.outputSchema !== undefined) {
         writeFileSync(schemaPath, JSON.stringify(turn.outputSchema));
         argv.push("--output-schema", schemaPath);
@@ -453,6 +515,9 @@ export const OMP_TOOL_GROUPS = {
 function ompDriver(ctx: DriverContext): HarnessDriver {
   const agentDir = join(ctx.stateDir, "omp");
   const sessionDir = join(agentDir, "sessions");
+  // The extension ships with the SDK, so omp loads it straight from the
+  // image; it reads the endpoint from `DAIMYO_PERMISSION_URL`.
+  const permissionExtension = fileURLToPath(new URL("./permission-extension.ts", import.meta.url));
   return {
     kind: "omp",
     schemaInPrompt: true,
@@ -475,9 +540,10 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       writeSkills(join(agentDir, "skills"), ctx.config);
     },
     invocation(turn) {
+      const resolved = resolveTools(ctx.config.tools);
       const tools: string[] = [];
-      for (const group of ["bash", "files", "web"] as const) {
-        if (ctx.config.tools[group]) tools.push(...OMP_TOOL_GROUPS[group]);
+      for (const group of TOOL_GROUPS) {
+        if (resolved[group].enabled) tools.push(...OMP_TOOL_GROUPS[group]);
       }
       const argv = [
         ctx.binary ?? "omp",
@@ -491,7 +557,10 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         ctx.workspace,
       ];
       argv.push(...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]));
-      if (ctx.config.systemPrompt !== undefined) argv.push("--append-system-prompt", ctx.config.systemPrompt);
+      // The permission extension decides every built-in call through the
+      // sidecar's endpoint, so omp's own approval prompts never appear (§9.4).
+      if (ctx.permissionUrl !== undefined && tools.length > 0) argv.push("--extension", permissionExtension);
+      else argv.push("--auto-approve");
       if (turn.resume !== undefined) argv.push("--session-dir", sessionDir, "--resume", turn.resume);
       else if (turn.persist) argv.push("--session-dir", sessionDir);
       else argv.push("--no-session");
@@ -499,7 +568,12 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         argv,
         cwd: ctx.workspace,
         stdin: turn.prompt,
-        env: definedEnv({ ...ctx.env, PI_CODING_AGENT_DIR: agentDir, DAIMYO_MODEL_API_KEY: PLACEHOLDER_KEY }),
+        env: definedEnv({
+          ...ctx.env,
+          PI_CODING_AGENT_DIR: agentDir,
+          DAIMYO_MODEL_API_KEY: PLACEHOLDER_KEY,
+          DAIMYO_PERMISSION_URL: ctx.permissionUrl,
+        }),
       };
     },
     adapt: fromPiOmp,

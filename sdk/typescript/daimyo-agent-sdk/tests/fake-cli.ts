@@ -29,7 +29,9 @@ const stdin = await Bun.stdin.text();
 if (record) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|CODEX_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
+    // `MCP_` covers Claude Code's `MCP_TOOL_TIMEOUT`, which the runner raises
+    // so a tool call parked on an approval is not cut short (§9.4).
+    if (value !== undefined && /^(ANTHROPIC_|CLAUDE_|CODEX_|MCP_|PI_|DAIMYO_|DISABLE_|HOME$|TMPDIR$)/.test(key)) env[key] = value;
   }
   appendFileSync(record, `${JSON.stringify({ argv: process.argv.slice(2), stdin, cwd: process.cwd(), env, at: Date.now() })}\n`);
 }

@@ -56,6 +56,21 @@ const KILL_GRACE_MS = 10_000;
 /** Failed model calls in a row after which a task fails. */
 export const DEFAULT_MAX_MODEL_ERRORS = 10;
 
+/** The sidecar's tool-decision port (§9.4): `ports::DECISION`. */
+export const PERMISSION_PORT = 15008;
+
+/**
+ * The sidecar's tool-decision base URL when the task carries tool permission
+ * policies, else `undefined`: the sidecar binds the port only for a grants
+ * file with a policy block (§9.4). Probed once at startup, so an agent
+ * without policies pays nothing per tool call.
+ */
+export async function detectPermissionEndpoint(timeoutMs = 1500): Promise<string | undefined> {
+  const base = `http://127.0.0.1:${PERMISSION_PORT}`;
+  const response = await fetch(`${base}/readyz`, { signal: AbortSignal.timeout(timeoutMs) }).catch(() => undefined);
+  return response?.ok === true ? base : undefined;
+}
+
 /** How the runner is set up; every field but `config` defaults from the environment. */
 export type HarnessRunnerOptions = {
   config: HarnessConfig;
@@ -75,6 +90,13 @@ export type HarnessRunnerOptions = {
   binary?: string;
   /** Failed model calls in a row after which a task fails; {@link DEFAULT_MAX_MODEL_ERRORS}. */
   maxModelErrors?: number;
+  /**
+   * The sidecar's tool-decision base URL when the task carries tool
+   * permission policies (§9.4); see {@link detectPermissionEndpoint}. Absent
+   * means the sidecar binds no decision port, so built-in tools run as
+   * declared and no CLI permission hook is installed.
+   */
+  permissionUrl?: string;
 };
 
 /** A minimal async queue: the line reader pushes, the adapter pulls. */
@@ -181,6 +203,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     mcpServers: options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]),
     env: { ...env, HOME: home, TMPDIR: tmp },
     binary: options.binary ?? env["DAIMYO_HARNESS_BINARY"],
+    permissionUrl: options.permissionUrl,
   });
   driver.prepare();
   const sessions = new SessionMap(join(stateDir, "sessions.json"));

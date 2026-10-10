@@ -8,10 +8,14 @@
 
 import { loadConfig } from "../agent.ts";
 import { parseHarnessConfig } from "./config.ts";
-import { createHarnessAgent } from "./runner.ts";
+import { createHarnessAgent, detectPermissionEndpoint } from "./runner.ts";
 
 const config = parseHarnessConfig(loadConfig());
-const agent = createHarnessAgent({ config });
+// The sidecar binds its tool-decision port only when the task carries tool
+// permission policies (§9.4); probing once here is what tells the drivers
+// whether to install their CLI's permission hook.
+const permissionUrl = await detectPermissionEndpoint();
+const agent = createHarnessAgent({ config, permissionUrl });
 const port = Number(process.env["DAIMYO_AGENT_PORT"] ?? "8080");
 await agent.serve("0.0.0.0", port);
 console.error(`daimyo harness ${config.kind} (${config.model}) serving on :${port}`);

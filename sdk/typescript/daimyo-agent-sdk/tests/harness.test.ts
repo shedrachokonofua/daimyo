@@ -9,8 +9,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Agent } from "../src/agent.ts";
 import type { SessionHistoryEntry } from "../src/context.ts";
-import { parseHarnessConfig, type HarnessConfig, type HarnessKind } from "../src/harness/config.ts";
-import { CODEX_NO_MATCH_CATALOG, PLACEHOLDER_KEY } from "../src/harness/drivers.ts";
+import {
+  needsPermissionHook,
+  parseHarnessConfig,
+  resolveTools,
+  type HarnessConfig,
+  type HarnessKind,
+} from "../src/harness/config.ts";
+import {
+  CODEX_NO_MATCH_CATALOG,
+  PERMISSION_PROMPT_TOOL,
+  PERMISSION_TOOL_TIMEOUT_MS,
+  PLACEHOLDER_KEY,
+} from "../src/harness/drivers.ts";
 import { parseStructured, renderPrompt } from "../src/harness/prompt.ts";
 import { createHarnessAgent } from "../src/harness/runner.ts";
 import { claudeMcpConfig } from "../src/mcp.ts";
@@ -42,7 +53,10 @@ const TASK = {
   trigger: { kind: "api", by: "user:shdrch" },
 };
 
-type Overrides = { tools?: { bash: boolean; files: boolean; web: boolean }; maxTurns?: number };
+type Overrides = {
+  tools?: { bash?: unknown; files?: unknown; web?: unknown };
+  maxTurns?: number;
+};
 
 /** The rendered §6.3 researcher config for `kind`. */
 function harnessConfig(kind: HarnessKind = "claude-code", overrides: Overrides = {}): HarnessConfig {
@@ -97,6 +111,7 @@ function agentFor(
     maxModelErrors?: number;
     modelBaseUrl?: string;
     modelCall?: boolean;
+    permissionUrl?: string;
   } & Overrides = {},
 ): Agent {
   return createHarnessAgent({
@@ -105,6 +120,7 @@ function agentFor(
     modelBaseUrl: opts.modelBaseUrl ?? MODEL_BASE_URL,
     binary,
     maxModelErrors: opts.maxModelErrors,
+    permissionUrl: opts.permissionUrl,
     env: {
       PATH: process.env["PATH"],
       HOME: dir,
@@ -732,5 +748,100 @@ describe("prompts", () => {
   test("the harness config is validated", () => {
     expect(() => parseHarnessConfig({ harness: { kind: "cursor" } })).toThrow("unknown kind");
     expect(() => parseHarnessConfig({})).toThrow("harness must be an object");
+  });
+});
+
+describe("tool permission policies (§9.4)", () => {
+  test("the bundle carries a group's policy and resolves it", () => {
+    const config = harnessConfig("claude-code", {
+      tools: { bash: { policy: "ask" }, files: { policy: "deny" }, web: true },
+    });
+    expect(config.tools.bash).toEqual({ policy: "ask", when: undefined });
+    const resolved = resolveTools(config.tools);
+    expect(resolved.bash).toEqual({ enabled: true, policy: "ask" });
+    expect(resolved.files).toEqual({ enabled: false, policy: "deny" });
+    expect(resolved.web).toEqual({ enabled: true, policy: "allow" });
+    expect(needsPermissionHook(resolved)).toBe(true);
+    expect(needsPermissionHook(resolveTools({ bash: true, files: false, web: false }))).toBe(false);
+    expect(() =>
+      resolveTools({ bash: { policy: "maybe" } as never, files: false, web: false }),
+    ).toThrow(/policy must be one of/);
+  });
+
+  test("claude asks the sidecar for a hooked group and never gets a denied one", async () => {
+    await run(
+      agentFor(`${FIXTURES}/claude-harness.jsonl`, {
+        tools: { bash: { policy: "ask" }, files: { policy: "deny" }, web: true },
+        permissionUrl: "http://127.0.0.1:15008",
+      }),
+      { prompt: "Summarize" },
+    );
+    const [call] = recorded();
+    if (call === undefined) throw new Error("the CLI was not launched");
+    expect(flag(call.argv, "--permission-prompt-tool")).toBe(PERMISSION_PROMPT_TOOL);
+    expect(call.argv).not.toContain("--permission-mode");
+    const tools = flag(call.argv, "--tools")?.split(",") ?? [];
+    expect(tools).toContain("Bash");
+    expect(tools).toContain("WebFetch");
+    expect(tools).not.toContain("Read");
+    const allowed = flag(call.argv, "--allowedTools")?.split(",") ?? [];
+    expect(allowed).not.toContain("Bash");
+    expect(allowed).toContain("TodoWrite");
+    expect(allowed).toContain("mcp__web");
+    expect(call.env["MCP_TOOL_TIMEOUT"]).toBe(String(PERMISSION_TOOL_TIMEOUT_MS));
+    const mcpConfig = JSON.parse(
+      readFileSync(join(dir, "workspace", ".daimyo", "harness", "claude-mcp.json"), "utf-8"),
+    );
+    expect(mcpConfig.mcpServers["daimyo"]).toEqual({ type: "http", url: "http://127.0.0.1:15008/mcp" });
+  });
+
+  test("claude without a decision endpoint pre-approves its groups as before", async () => {
+    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "Summarize" });
+    const [call] = recorded();
+    expect(flag(call?.argv ?? [], "--permission-mode")).toBe("dontAsk");
+    expect(call?.argv).not.toContain("--permission-prompt-tool");
+    expect(flag(call?.argv ?? [], "--allowedTools")?.split(",")).toContain("Bash");
+    expect(call?.env["MCP_TOOL_TIMEOUT"]).toBeUndefined();
+  });
+
+  test("codex switches off a group it cannot ask for", async () => {
+    await run(
+      agentFor(`${FIXTURES}/codex-exec.jsonl`, {
+        kind: "codex",
+        tools: { bash: { policy: "ask" }, files: true, web: false },
+        permissionUrl: "http://127.0.0.1:15008",
+      }),
+      { prompt: "Look around." },
+    );
+    const [call] = recorded();
+    const toml = readFileSync(join(dir, "workspace", ".daimyo", "harness", "codex", "config.toml"), "utf-8");
+    expect(toml).toContain("shell_tool = false");
+    expect(toml).not.toContain("apply_patch_freeform = false");
+    // Only `files` stays allowed, so the shell sandbox bypass is still needed.
+    expect(call?.argv).toContain("--dangerously-bypass-approvals-and-sandbox");
+  });
+
+  test("omp gates its built-ins through the sidecar extension", async () => {
+    await run(
+      agentFor(`${FIXTURES}/pi-omp.jsonl`, {
+        kind: "omp",
+        tools: { bash: { policy: "ask" }, files: true, web: { policy: "deny" } },
+        permissionUrl: "http://127.0.0.1:15008",
+      }),
+      { prompt: "Review this repository" },
+    );
+    const [call] = recorded();
+    expect(flag(call?.argv ?? [], "--tools")).toBe("bash,read,write,edit,glob,grep");
+    expect(call?.argv).toContain("--extension");
+    expect(call?.env["DAIMYO_PERMISSION_URL"]).toBe("http://127.0.0.1:15008");
+    expect(call?.argv).not.toContain("--auto-approve");
+  });
+
+  test("omp without a decision endpoint auto-approves as before", async () => {
+    await run(agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp" }), { prompt: "Review this repository" });
+    const [call] = recorded();
+    expect(call?.argv).toContain("--auto-approve");
+    expect(call?.argv).not.toContain("--extension");
+    expect(call?.env["DAIMYO_PERMISSION_URL"]).toBeUndefined();
   });
 });
