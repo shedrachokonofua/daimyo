@@ -490,6 +490,46 @@ async fn closing_an_unsupervised_hot_session_deletes_its_pod_and_ends_its_turns(
 }
 
 #[tokio::test]
+async fn closing_a_hot_session_saves_its_workspace() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    let handle = harness.row(&created.id).await.pod_handle.expect("a pod");
+
+    sessions
+        .close(&principal, &created.id)
+        .await
+        .expect("closed");
+    let row = harness.row(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert!(
+        row.workspace_ref.is_some(),
+        "close saved the workspace: {row:?}"
+    );
+    assert!(
+        backend
+            .execs()
+            .iter()
+            .any(|(_, argv)| argv[0] == daimyo_launcher::SIDECAR_BIN && argv[1] == "snapshot"),
+        "{:?}",
+        backend.execs()
+    );
+    assert_eq!(backend.locate(&Handle(handle)).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn upgrade_pins_the_current_revision_for_the_next_cold_start() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let sessions = harness.sessions();
@@ -705,13 +745,24 @@ impl Backend for BlockingBackend {
     }
 }
 
-/// Waits until `pred` holds for one of the session's turns.
+/// Waits up to 10 s until `pred` holds for one of the session's turns.
 async fn until_turn(
     harness: &Harness,
     id: &SessionId,
     pred: impl Fn(&daimyo_store::tasks::TaskRow) -> bool,
 ) -> Vec<daimyo_store::tasks::TaskRow> {
-    for _ in 0..100 {
+    until_turn_within(harness, id, Duration::from_secs(10), pred).await
+}
+
+/// Waits up to `limit` until `pred` holds for one of the session's turns.
+async fn until_turn_within(
+    harness: &Harness,
+    id: &SessionId,
+    limit: Duration,
+    pred: impl Fn(&daimyo_store::tasks::TaskRow) -> bool,
+) -> Vec<daimyo_store::tasks::TaskRow> {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
         let turns = daimyo_store::sessions::turns(&mut conn, id).await.unwrap();
         conn.close().await.unwrap();
@@ -1183,10 +1234,11 @@ async fn a_session_that_went_cold_is_supervised_again_by_the_same_engine() {
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
 }
 
-/// How [`FlakyBackend`] misbehaves, once.
+/// How [`FlakyBackend`] misbehaves.
 #[derive(Clone, Copy)]
 enum Flake {
-    /// The first start is refused, as a ResourceQuota refuses a pod.
+    /// Every start is refused until [`FlakyBackend::free_quota`], as a full
+    /// ResourceQuota refuses a pod.
     QuotaRejected,
     /// The first start hands back an address nothing listens on, so the
     /// supervisor's first turn fails mid-flight.
@@ -1198,12 +1250,14 @@ enum Flake {
     Partitioned,
 }
 
-/// A [`FakeBackend`] that fails once, as [`Flake`] says, then behaves.
+/// A [`FakeBackend`] that fails as [`Flake`] says, then behaves.
 struct FlakyBackend {
     inner: FakeBackend,
     flake: Flake,
     flaked: std::sync::atomic::AtomicBool,
     execs: std::sync::atomic::AtomicUsize,
+    quota_full: std::sync::atomic::AtomicBool,
+    starts: std::sync::atomic::AtomicUsize,
 }
 
 impl FlakyBackend {
@@ -1213,7 +1267,20 @@ impl FlakyBackend {
             flake,
             flaked: std::sync::atomic::AtomicBool::new(false),
             execs: std::sync::atomic::AtomicUsize::new(0),
+            quota_full: std::sync::atomic::AtomicBool::new(true),
+            starts: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Lets [`Flake::QuotaRejected`] starts through from now on.
+    fn free_quota(&self) {
+        self.quota_full
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many starts were asked for.
+    fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// True exactly once, for the first call of the flaky kind.
@@ -1226,7 +1293,11 @@ impl FlakyBackend {
 #[async_trait]
 impl Backend for FlakyBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if self.flakes_now(Flake::QuotaRejected) {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if matches!(self.flake, Flake::QuotaRejected)
+            && self.quota_full.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(LaunchError::Handle(
                 "pods \"task-x\" is forbidden: exceeded quota: qa-tasks, requested: requests.cpu=1"
                     .to_owned(),
@@ -1353,17 +1424,41 @@ async fn a_second_engine_supervises_a_session_whose_supervisor_failed() {
 }
 
 #[tokio::test]
-async fn a_pod_the_quota_refuses_fails_the_turn_and_the_next_message_retries() {
+async fn a_pod_the_quota_refuses_is_retried_until_it_starts() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = FlakyBackend::new(Flake::QuotaRejected);
-    let deps = deps_with(&harness, backend, false).await;
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    backend.free_quota();
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert!(backend.starts() > 1, "the refused start was retried");
+}
+
+#[tokio::test]
+async fn a_quota_that_stays_full_fails_the_turn_and_the_next_message_retries() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::new(Flake::QuotaRejected);
+    let deps = deps_with(&harness, backend.clone(), false).await;
     let sessions = Sessions::new(deps.clone());
     let created = sessions
         .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    let turns = until_turn(&harness, &created.id, |turn| {
+    // Ten refused starts with a doubling backoff from the 20 ms poll.
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(40), |turn| {
         numbered(turn, 1) && turn.state.is_terminal()
     })
     .await;
@@ -1374,6 +1469,7 @@ async fn a_pod_the_quota_refuses_fails_the_turn_and_the_next_message_retries() {
         Some(FailureReason::Start),
         "{first:?}"
     );
+    assert_eq!(backend.starts(), 10, "every attempt was a start");
     let row = harness.until(&created.id, SessionState::Cold).await;
     assert!(
         row.pod_handle.is_none() && row.lease_owner.is_none(),
@@ -1381,6 +1477,7 @@ async fn a_pod_the_quota_refuses_fails_the_turn_and_the_next_message_retries() {
     );
 
     // The quota freed up: the next message warms the session and runs.
+    backend.free_quota();
     send(&sessions, &harness, &created.id, 2).await;
     let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()

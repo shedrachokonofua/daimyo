@@ -48,6 +48,10 @@ const CANCEL_POLL: Duration = Duration::from_millis(250);
 /// The longest a session waits before it is claimed again after its
 /// supervisor failed; the wait doubles from the poll interval per failure.
 const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
+/// How many times in a row a session's pod may fail to start before its
+/// queued turns fail (`start`). With the default 250 ms poll the retries
+/// span about two minutes.
+const START_ATTEMPTS: u32 = 10;
 
 /// The session half of an engine replica.
 pub struct SessionEngine {
@@ -103,10 +107,12 @@ impl SessionEngine {
                         if held.values().any(|live| live == &session) {
                             continue;
                         }
+                        let failed = failures.get(&session).copied().unwrap_or(0);
                         let task = supervisors.spawn(supervise(
                             self.deps.clone(),
                             session.clone(),
                             shutdown.clone(),
+                            failed,
                         ));
                         held.insert(task.id(), session);
                     }
@@ -160,8 +166,10 @@ async fn supervise(
     deps: Arc<EngineDeps>,
     session: SessionId,
     shutdown: CancellationToken,
+    failed: u32,
 ) -> Result<(), String> {
     let mut guard = Guard::load(&deps, &session).await?;
+    guard.failed = failed;
     guard.run(&shutdown).await
 }
 
@@ -172,6 +180,8 @@ struct Guard {
     compiled: CompiledRevision,
     /// The next turn resumes a workspace this supervisor just restored.
     resumed: bool,
+    /// Supervisions of this session that failed in a row before this one.
+    failed: u32,
 }
 
 impl Guard {
@@ -196,6 +206,7 @@ impl Guard {
             row,
             compiled,
             resumed: false,
+            failed: 0,
         })
     }
 
@@ -215,6 +226,11 @@ impl Guard {
             self.touch_lease().await;
             self.reload().await?;
             if self.row.state == SessionState::Closed {
+                // The closing call saves and tears down as well. Each side
+                // saves before it tears down, so one save lands first.
+                if let Err(err) = self.snapshot().await {
+                    warn!(session = %self.row.id, error = %err, "saving the workspace on close failed");
+                }
                 self.tear_down().await;
                 return Ok(());
             }
@@ -270,6 +286,13 @@ impl Guard {
         let spec = self.launch_spec(grants, restore)?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
+            Err(err) if self.failed + 1 < START_ATTEMPTS => {
+                // Usually transient (a full ResourceQuota, a node short of
+                // memory): hand the grants back and let the run loop retry
+                // after a backoff, the turns still queued.
+                self.tear_down().await;
+                return Err(format!("session pod did not start: {err}"));
+            }
             Err(err) => {
                 self.fail_start(&err.to_string()).await?;
                 return Ok(None);
@@ -805,51 +828,10 @@ impl Guard {
 
     /// Packs `/workspace` through the sidecar and records the new object (§11a.2).
     async fn snapshot(&mut self) -> Result<(), String> {
-        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
-            return Ok(());
-        };
-        let Some(archive) = &self.deps.archive else {
-            return Ok(());
-        };
-        let seq = self.row.snapshot_seq + 1;
-        let key = daimyo_archive::session_workspace_key(
-            &self.row.project,
-            &self.row.agent,
-            self.session()?.as_ref(),
-            u64::try_from(seq).unwrap_or(0),
-        );
-        let bucket = self.bucket().await?;
-        let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
-        let url = workspace
-            .presign_put(&bucket, &key, PRESIGN_TTL)
-            .await
-            .map_err(|err| err.to_string())?;
-        let argv = vec![
-            daimyo_launcher::SIDECAR_BIN.to_owned(),
-            "snapshot".to_owned(),
-            "--url".to_owned(),
-            url.to_string(),
-            "--dir".to_owned(),
-            "/workspace".to_owned(),
-        ];
-        self.deps
-            .backend
-            .exec_in_sidecar(&handle, &argv)
-            .await
-            .map_err(|err| err.to_string())?;
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::set_workspace(&mut tx, &session, &key, seq)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        self.row.workspace_ref = Some(key);
-        self.row.snapshot_seq = seq;
+        if let Some((key, seq)) = save_workspace(&self.deps, &self.row).await? {
+            self.row.workspace_ref = Some(key);
+            self.row.snapshot_seq = seq;
+        }
         Ok(())
     }
 
@@ -938,8 +920,8 @@ impl Guard {
         Ok(())
     }
 
-    /// The pod did not start: a quota rejection, an image that never pulls,
-    /// a readiness timeout (§11a.2).
+    /// The pod did not start [`START_ATTEMPTS`] times in a row: a quota that
+    /// stays full, an image that never pulls, a pod that never gets ready.
     ///
     /// Nothing would ever run the queued turns, so each ends `failed`
     /// (`start`); the grants are revoked and the session goes `cold`, so the
@@ -1113,19 +1095,7 @@ impl Guard {
 
     /// The org bucket the workspace objects live in.
     async fn bucket(&self) -> Result<String, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let row = daimyo_store::orgs::get(&mut tx, self.org()?.as_str())
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "org is gone".to_owned())?;
-        let spec: daimyo_types::crd::OrgSpec =
-            serde_json::from_value(row.spec).map_err(|e| e.to_string())?;
-        Ok(spec.storage.bucket)
+        org_bucket(&self.deps, &self.row.org_id).await
     }
 
     /// Records a session state change on the outbox.
@@ -1352,22 +1322,83 @@ pub(super) async fn end_open_turns(
     Ok(ended)
 }
 
-/// Finishes what a committed close left: the pod is deleted and the grants
-/// revoked here, whether or not a supervisor holds the session, and the
-/// turns [`end_open_turns`] ended are settled.
+/// Finishes what a committed close left (§11a.2): the workspace is saved,
+/// then the pod deleted and the grants revoked, here, whether or not a
+/// supervisor holds the session; the turns [`end_open_turns`] ended are
+/// settled. A failed save is logged and the pod still goes.
 pub(super) async fn release_closed(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
-    let pod_handle = match deps.store.engine_tx().await {
-        Ok(mut tx) => sessions::get(&mut tx, session)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|row| row.pod_handle),
+    let row = match deps.store.engine_tx().await {
+        Ok(mut tx) => sessions::get(&mut tx, session).await.ok().flatten(),
         Err(_) => None,
     };
-    tear_down_pod(deps, session, pod_handle).await;
+    if let Some(row) = &row
+        && let Err(err) = save_workspace(deps, row).await
+    {
+        warn!(%session, error = %err, "saving the workspace on close failed");
+    }
+    tear_down_pod(deps, session, row.and_then(|row| row.pod_handle)).await;
     for task in ended {
         crate::completion::settle_terminal(deps, task).await;
     }
+}
+
+/// Packs the session's `/workspace` through its pod's sidecar into the org
+/// bucket and records the object (§11a.2). Returns the new key and
+/// sequence; `None` when the session has no pod or the replica no archive.
+async fn save_workspace(
+    deps: &EngineDeps,
+    row: &sessions::SessionRow,
+) -> Result<Option<(String, i32)>, String> {
+    let Some(handle) = row.pod_handle.clone().map(Handle) else {
+        return Ok(None);
+    };
+    let Some(archive) = &deps.archive else {
+        return Ok(None);
+    };
+    let session = row.session_id().map_err(|e| e.to_string())?;
+    let seq = row.snapshot_seq + 1;
+    let key = daimyo_archive::session_workspace_key(
+        &row.project,
+        &row.agent,
+        session.as_ref(),
+        u64::try_from(seq).unwrap_or(0),
+    );
+    let bucket = org_bucket(deps, &row.org_id).await?;
+    let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
+    let url = workspace
+        .presign_put(&bucket, &key, PRESIGN_TTL)
+        .await
+        .map_err(|err| err.to_string())?;
+    let argv = vec![
+        daimyo_launcher::SIDECAR_BIN.to_owned(),
+        "snapshot".to_owned(),
+        "--url".to_owned(),
+        url.to_string(),
+        "--dir".to_owned(),
+        "/workspace".to_owned(),
+    ];
+    deps.backend
+        .exec_in_sidecar(&handle, &argv)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
+    sessions::set_workspace(&mut tx, &session, &key, seq)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(Some((key, seq)))
+}
+
+/// The bucket an org's workspace objects live in.
+async fn org_bucket(deps: &EngineDeps, org: &str) -> Result<String, String> {
+    let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
+    let row = daimyo_store::orgs::get(&mut tx, org)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "org is gone".to_owned())?;
+    let spec: daimyo_types::crd::OrgSpec =
+        serde_json::from_value(row.spec).map_err(|e| e.to_string())?;
+    Ok(spec.storage.bucket)
 }
 
 /// The events a turn emits, named like a one-shot task's.
