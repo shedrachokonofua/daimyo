@@ -39,6 +39,40 @@ function summarizeToolResult(content: unknown, isError: boolean): string {
   return isError ? "error" : "ok";
 }
 
+/** Accepts each distinct model-error text once: a retrying CLI repeats the same upstream failure. */
+function distinctErrors(): (text: string) => boolean {
+  const seen = new Set<string>();
+  return (text) => {
+    if (seen.has(text)) return false;
+    seen.add(text);
+    return true;
+  };
+}
+
+/**
+ * The failure of one Claude Code model call: a `system`/`api_retry` line
+ * (Claude Code retries a failed request up to 10 times), or `undefined`.
+ */
+export function claudeModelError(line: JsonRecord): string | undefined {
+  if (line["type"] !== "system" || line["subtype"] !== "api_retry") return undefined;
+  const status = line["error_status"];
+  const error = stringField(line, "error") ?? "error";
+  return typeof status === "number" ? `model API error ${status}: ${error}` : `model API error: ${error}`;
+}
+
+/** The failure of one pi/omp model call: an assistant message that stopped with `error`, or `undefined`. */
+export function piOmpModelError(message: JsonRecord): string | undefined {
+  if (stringField(message, "role") !== "assistant" || stringField(message, "stopReason") !== "error") return undefined;
+  return (stringField(message, "errorMessage") ?? "model error").slice(0, 2000);
+}
+
+/** The failure a Codex `error` / `turn.failed` line reports, or `undefined`. */
+export function codexError(line: JsonRecord): string | undefined {
+  const type = line["type"];
+  if (type !== "error" && type !== "turn.failed") return undefined;
+  const err = record(line["error"]);
+  return stringField(line, "message") ?? (err ? stringField(err, "message") : undefined) ?? "failed";
+}
 
 /**
  * pi `pi --mode json` / omp `--mode rpc` session events.
@@ -48,11 +82,17 @@ function summarizeToolResult(content: unknown, isError: boolean): string {
  * `tool_execution_*`, `agent_end`, `agent_settled`). Only authoritative
  * records are mapped — `message_end` carries the full message, so deltas in
  * `message_update` are skipped — and the task ends at `agent_settled` with
- * the last assistant text as the result.
+ * the last assistant text as the result. A tool call appears both in the
+ * assistant message and as `tool_execution_start`, and its result both as
+ * `tool_execution_end` and as a `toolResult` message: each is emitted once,
+ * by id. A failed model call (the CLI retries it) is reported once per
+ * distinct upstream error as `reasoning`.
  */
 export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let lastAssistantText: string | null = null;
-  let toolDepth = 0;
+  const calls = new Set<string>();
+  const results = new Set<string>();
+  const fresh = distinctErrors();
   for await (const line of lines) {
     const event = record(line);
     if (!event) continue;
@@ -61,16 +101,25 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
       const message = record(event["message"]);
       if (!message) continue;
       if (stringField(message, "role") === "assistant") {
+        const failure = piOmpModelError(message);
+        if (failure !== undefined && fresh(failure)) {
+          yield { frame: "event", event: { type: "reasoning", text: `omp error: ${failure}` } };
+        }
         for (const emitted of messageToEvents(message)) {
           if (emitted["type"] === "text" && typeof emitted["text"] === "string") {
             lastAssistantText = emitted["text"] as string;
+          }
+          if (emitted["type"] === "tool_call") {
+            if (calls.has(emitted["id"] as string)) continue;
+            calls.add(emitted["id"] as string);
           }
           yield { frame: "event", event: emitted };
         }
       } else if (stringField(message, "role") === "toolResult") {
         const callId = stringField(message, "toolCallId") ?? "unknown";
+        if (results.has(callId)) continue;
+        results.add(callId);
         const isError = message["isError"] === true;
-        toolDepth = Math.max(0, toolDepth - 1);
         yield {
           frame: "event",
           event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(message["content"], isError) },
@@ -78,16 +127,18 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
       }
     } else if (type === "tool_execution_start") {
       const callId = stringField(event, "toolCallId") ?? crypto.randomUUID();
+      if (calls.has(callId)) continue;
+      calls.add(callId);
       const toolName = stringField(event, "toolName") ?? "tool";
-      toolDepth += 1;
       yield {
         frame: "event",
         event: { type: "tool_call", id: callId, name: toolName, args: event["args"] ?? {} },
       };
     } else if (type === "tool_execution_end") {
       const callId = stringField(event, "toolCallId") ?? "unknown";
+      if (results.has(callId)) continue;
+      results.add(callId);
       const isError = event["isError"] === true;
-      toolDepth = Math.max(0, toolDepth - 1);
       yield {
         frame: "event",
         event: { type: "tool_result", id: callId, ok: !isError, summary: summarizeToolResult(resultContent(event["result"]), isError) },
@@ -116,7 +167,7 @@ function messageToEvents(message: Record<string, unknown>): Array<Record<string,
     const kind = stringField(b, "type");
     if (kind === "text" && typeof b["text"] === "string") {
       events.push({ type: "text", text: b["text"] as string });
-    } else if (kind === "thinking" && typeof b["thinking"] === "string") {
+    } else if (kind === "thinking" && typeof b["thinking"] === "string" && b["thinking"]) {
       events.push({ type: "reasoning", text: b["thinking"] as string });
     } else if (kind === "toolCall") {
       events.push({
@@ -142,10 +193,13 @@ function resultContent(result: unknown): unknown {
  * `item.updated`, `item.completed`, `error`).
  *
  * Only `item.completed` items are mapped (started/updated are progress
- * noise); the final result is the last `agent_message` text.
+ * noise); the final result is the last `agent_message` text. Errors
+ * (`error`, then usually `turn.failed` with the same message) are reported
+ * once per distinct text as `reasoning`.
  */
 export async function* fromCodexExecJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let lastMessage: string | null = null;
+  const fresh = distinctErrors();
   for await (const line of lines) {
     const event = record(line);
     if (!event) continue;
@@ -215,13 +269,12 @@ export async function* fromCodexExecJson(lines: AsyncIterable<unknown>): AsyncGe
         yield { frame: "event", event: { type: "tool_result", id, ok: true, summary: query.slice(0, 200) } };
       } else if (itemType === "error") {
         const text = stringField(item, "message") ?? "error";
-        yield { frame: "event", event: { type: "reasoning", text: `codex error: ${text}` } };
+        if (fresh(text)) yield { frame: "event", event: { type: "reasoning", text: `codex error: ${text}` } };
       }
       // todo_list items are plan bookkeeping; turns carry no extra signal.
-    } else if (type === "error" || type === "turn.failed") {
-      const err = record(event["error"]);
-      const text = stringField(event, "message") ?? (err ? stringField(err, "message") : undefined) ?? "failed";
-      yield { frame: "event", event: { type: "reasoning", text: `codex error: ${text}` } };
+    } else {
+      const text = codexError(event);
+      if (text !== undefined && fresh(text)) yield { frame: "event", event: { type: "reasoning", text: `codex error: ${text}` } };
     }
   }
   yield { frame: "result", result: lastMessage ?? "" };
@@ -240,15 +293,21 @@ function codexFileKind(kind: string | undefined): "create" | "modify" | "delete"
  *
  * Assistant `tool_use` blocks map to `tool_call`; the matching user-side
  * `tool_result` blocks map to `tool_result`. The final `result` message
- * (subtype `success`) carries the task's result text.
+ * (subtype `success`) carries the task's result text. Empty thinking blocks
+ * are dropped, and a failed model call Claude Code retries (`api_retry`) is
+ * reported once per distinct error as `reasoning`.
  */
 export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
   let finalResult: unknown = "";
+  const fresh = distinctErrors();
   for await (const line of lines) {
     const event = record(line);
     if (!event) continue;
     const type = stringField(event, "type");
-    if (type === "assistant") {
+    const failure = claudeModelError(event);
+    if (failure !== undefined) {
+      if (fresh(failure)) yield { frame: "event", event: { type: "reasoning", text: `claude error: ${failure}` } };
+    } else if (type === "assistant") {
       const message = record(event["message"]);
       const blocks = message ? message["content"] : undefined;
       if (!Array.isArray(blocks)) continue;
@@ -259,7 +318,7 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
         if (kind === "text" && typeof b["text"] === "string") {
           const text = b["text"] as string;
           if (text) yield { frame: "event", event: { type: "text", text } };
-        } else if (kind === "thinking" && typeof b["thinking"] === "string") {
+        } else if (kind === "thinking" && typeof b["thinking"] === "string" && b["thinking"]) {
           yield { frame: "event", event: { type: "reasoning", text: b["thinking"] as string } };
         } else if (kind === "tool_use") {
           const id = stringField(b, "id") ?? crypto.randomUUID();
@@ -293,8 +352,9 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
       }
       break;
     }
-    // Deliberately ignored: system/init, stream_event deltas (assistant
-    // messages are authoritative), file-history snapshots.
+    // Deliberately ignored: system/init and other system notices,
+    // stream_event deltas (assistant messages are authoritative),
+    // file-history snapshots.
   }
   yield { frame: "result", result: finalResult };
 }

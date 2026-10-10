@@ -6,7 +6,8 @@
  * first call runs `Bash` with {@link TOOL_COMMAND}; when Claude Code offers
  * `StructuredOutput` (`--json-schema`), the next call submits
  * {@link STRUCTURED}; the last call answers with {@link FINAL_TEXT} plus the
- * command's output. Every other request (titles, summaries, token counts)
+ * command's output. `structured` replaces the submitted object (e.g. one
+ * that violates the schema). Every other request (titles, summaries, token counts)
  * gets a short text. Requests are recorded so tests can assert the model
  * alias and the placeholder credential.
  */
@@ -56,7 +57,12 @@ function toolResults(body: Record<string, unknown>): Array<[string, string]> {
   return results;
 }
 
-function reply(body: Record<string, unknown>): { blocks: Block[]; stop: string } {
+export type FakeAnthropicOptions = {
+  /** What the model submits through `StructuredOutput`; {@link STRUCTURED} by default. */
+  structured?: Record<string, unknown>;
+};
+
+function reply(body: Record<string, unknown>, opts: FakeAnthropicOptions): { blocks: Block[]; stop: string } {
   const tools = Array.isArray(body["tools"]) ? (body["tools"] as Array<Record<string, unknown>>) : [];
   if (!tools.some((tool) => tool["name"] === "Bash")) return { blocks: [{ type: "text", text: "ok" }], stop: "end_turn" };
   const messages = Array.isArray(body["messages"]) ? (body["messages"] as Array<Record<string, unknown>>) : [];
@@ -79,8 +85,9 @@ function reply(body: Record<string, unknown>): { blocks: Block[]; stop: string }
   const output = (bash[bash.length - 1]?.[1] ?? "").trim();
   const lastResult = results[results.length - 1]?.[0] ?? "";
   if (tools.some((tool) => tool["name"] === "StructuredOutput") && lastResult.startsWith("toolu_bash_")) {
+    const input = opts.structured ?? STRUCTURED;
     return {
-      blocks: [{ type: "tool_use", id: `toolu_structured_${messages.length}`, name: "StructuredOutput", input: STRUCTURED }],
+      blocks: [{ type: "tool_use", id: `toolu_structured_${messages.length}`, name: "StructuredOutput", input }],
       stop: "tool_use",
     };
   }
@@ -88,7 +95,7 @@ function reply(body: Record<string, unknown>): { blocks: Block[]; stop: string }
 }
 
 /** Starts the endpoint on an ephemeral port. */
-export function startFakeAnthropic(): FakeAnthropic {
+export function startFakeAnthropic(opts: FakeAnthropicOptions = {}): FakeAnthropic {
   const requests: RecordedRequest[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -100,7 +107,7 @@ export function startFakeAnthropic(): FakeAnthropic {
       if (url.pathname === "/v1/messages/count_tokens") return Response.json({ input_tokens: 42 });
       if (url.pathname !== "/v1/messages") return new Response("not found", { status: 404 });
       const model = typeof body["model"] === "string" ? body["model"] : "unknown";
-      const { blocks, stop } = reply(body);
+      const { blocks, stop } = reply(body, opts);
       const usage = { input_tokens: 25, output_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
       const id = `msg_fake_${requests.length}`;
       if (body["stream"] !== true) {

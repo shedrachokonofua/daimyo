@@ -53,6 +53,7 @@ export {
   Done,
   FileChange,
   Reasoning,
+  TaskFailure,
   Text,
   ToolCall,
   ToolResult,

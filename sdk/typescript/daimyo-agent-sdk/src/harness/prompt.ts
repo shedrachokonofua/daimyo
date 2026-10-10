@@ -16,7 +16,8 @@ import type { HarnessOperation } from "./config.ts";
  * - `history` (a cold-resumed session turn without a native session to
  *   resume) is replayed before the new message.
  * - A structured operation asks for a JSON object matching its output
- *   schema when the CLI has no native schema flag.
+ *   schema with `schemaInstructions` (every CLI whose own enforcement is
+ *   absent or depends on the model provider).
  */
 export function renderPrompt(
   operation: HarnessOperation,

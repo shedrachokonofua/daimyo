@@ -12,7 +12,15 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fromClaudeStreamJson, fromCodexExecJson, fromPiOmp, type AdapterOutput } from "../adapters.ts";
+import {
+  claudeModelError,
+  codexError,
+  fromClaudeStreamJson,
+  fromCodexExecJson,
+  fromPiOmp,
+  piOmpModelError,
+  type AdapterOutput,
+} from "../adapters.ts";
 import type { McpServer } from "../env.ts";
 import { claudeMcpConfig, codexMcpToml, piOmpMcpJson } from "../mcp.ts";
 import type { HarnessConfig, HarnessKind } from "./config.ts";
@@ -67,19 +75,40 @@ export type Observation = {
   error?: string;
   /** A structured result the CLI validated natively. */
   structured?: unknown;
+  /** Model calls started so far; counted only by drivers without a native turn limit. */
+  turns: number;
+  /** Model calls that failed in a row (a successful one resets it), and the latest failure. */
+  modelErrors: number;
+  modelError?: string;
+  /** The last structured answer submitted to the CLI's own schema check. */
+  attempt?: { id: string; output: unknown };
+  /** The CLI's schema check rejected {@link attempt}. */
+  rejected: boolean;
 };
+
+/** A fresh {@link Observation} for one CLI run. */
+export function newObservation(): Observation {
+  return { turns: 0, modelErrors: 0, rejected: false };
+}
 
 /** One harness kind. */
 export type HarnessDriver = {
   readonly kind: HarnessKind;
-  /** Whether the CLI enforces an output schema itself. */
-  readonly nativeSchema: boolean;
+  /**
+   * Whether the prompt must spell out a structured operation's output
+   * schema. Only Claude Code enforces it by itself (its `StructuredOutput`
+   * tool); Codex's `--output-schema` is a response format the model grant's
+   * provider may drop, so its prompt carries the schema too.
+   */
+  readonly schemaInPrompt: boolean;
+  /** Whether the CLI enforces `maxTurns` itself; otherwise the runner stops it from {@link Observation.turns}. */
+  readonly nativeMaxTurns: boolean;
   /** Writes skills, MCP config, and instructions. Idempotent. */
   prepare(): void;
   invocation(turn: Turn): Invocation;
   /** Maps raw JSON lines to vocabulary events and the final text. */
   adapt(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput>;
-  /** Records session ids, failures, and structured output from one raw line. */
+  /** Records session ids, failures, turns, model errors, and structured output from one raw line. */
   observe(line: Record<string, unknown>, into: Observation): void;
 };
 
@@ -113,6 +142,15 @@ function definedEnv(env: Record<string, string | undefined>): Record<string, str
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (value !== undefined) out[key] = value;
   return out;
+}
+
+/** The content blocks of a Claude Code `assistant`/`user` line. */
+function contentBlocks(line: Record<string, unknown>): Array<Record<string, unknown>> {
+  const message = line["message"];
+  if (typeof message !== "object" || message === null) return [];
+  const content = (message as Record<string, unknown>)["content"];
+  if (!Array.isArray(content)) return [];
+  return content.filter((block): block is Record<string, unknown> => typeof block === "object" && block !== null);
 }
 
 /** Claude Code built-in tools per declared group (§6.3), as Claude Code 2.1 names them. */
@@ -149,6 +187,10 @@ export function claudeBuiltins(config: HarnessConfig): string[] {
  *   `--strict-mcp-config` with only the granted servers.
  * - Sessions: `--resume <session_id>`; one-shot tasks run with
  *   `--no-session-persistence`.
+ * - Limits: `--max-turns` natively. A structured answer goes through the
+ *   `StructuredOutput` tool; its first rejection is recorded so the runner
+ *   ends the task with that answer (failing the engine's `schema` check)
+ *   instead of letting the model loop until `error_max_turns`.
  */
 function claudeDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "claude");
@@ -156,7 +198,8 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   const baseUrl = ctx.modelBaseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
   return {
     kind: "claude-code",
-    nativeSchema: true,
+    schemaInPrompt: false,
+    nativeMaxTurns: true,
     prepare() {
       mkdirSync(home, { recursive: true });
       writeSkills(join(home, "skills"), ctx.config);
@@ -218,6 +261,29 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
     adapt: fromClaudeStreamJson,
     observe(line, into) {
       if (typeof line["session_id"] === "string" && line["type"] === "system") into.sessionId = line["session_id"];
+      const failure = claudeModelError(line);
+      if (failure !== undefined) {
+        into.modelErrors += 1;
+        into.modelError = failure;
+        return;
+      }
+      if (line["type"] === "assistant") {
+        into.modelErrors = 0;
+        for (const block of contentBlocks(line)) {
+          if (block["type"] === "tool_use" && block["name"] === "StructuredOutput" && typeof block["id"] === "string") {
+            into.attempt = { id: block["id"], output: block["input"] ?? {} };
+          }
+        }
+        return;
+      }
+      if (line["type"] === "user") {
+        for (const block of contentBlocks(line)) {
+          if (block["type"] === "tool_result" && block["is_error"] === true && block["tool_use_id"] === into.attempt?.id) {
+            into.rejected = true;
+          }
+        }
+        return;
+      }
       if (line["type"] !== "result") return;
       if (typeof line["session_id"] === "string") into.sessionId = line["session_id"];
       if (line["is_error"] === true || (line["subtype"] !== undefined && line["subtype"] !== "success")) {
@@ -232,29 +298,83 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
 }
 
 /**
+ * A one-entry Codex model catalog whose slug no model alias starts with.
+ * Codex matches the model against its catalog by prefix (ignoring a
+ * `provider/` part), and a matched entry such as `gpt-5.2` brings an
+ * `apply_patch` tool no flag removes; with this catalog every alias gets
+ * Codex's fallback model settings, which have none.
+ */
+export const CODEX_NO_MATCH_CATALOG = {
+  models: [
+    {
+      slug: "daimyo-no-catalog-match",
+      display_name: "daimyo-no-catalog-match",
+      supported_reasoning_levels: [],
+      shell_type: "default",
+      visibility: "hide",
+      supported_in_api: true,
+      priority: 0,
+      base_instructions: "",
+      supports_reasoning_summaries: false,
+      support_verbosity: false,
+      truncation_policy: { mode: "tokens", limit: 10000 },
+      supports_parallel_tool_calls: false,
+      experimental_supported_tools: [],
+    },
+  ],
+};
+
+/** Codex items that are tool calls; Codex makes one per model call (`parallel_tool_calls: false`). */
+const CODEX_TOOL_ITEMS: Record<string, true> = { command_execution: true, file_change: true, mcp_tool_call: true, web_search: true };
+
+/**
  * Codex: `codex exec --json`, the prompt on stdin (`-`).
  *
  * `CODEX_HOME` under the state dir holds `config.toml` (a `daimyo` model
  * provider on the sidecar's OpenAI-compatible Responses API with a
  * placeholder key, the granted MCP servers, web search per `tools.web`),
- * `AGENTS.md` (the system prompt), and `skills/`. Codex has no per-tool
- * switches: with `bash` or `files` it runs without its own sandbox (the
- * Kata VM is the sandbox), otherwise in its read-only sandbox. `maxTurns`
- * has no Codex equivalent. Sessions resume with `codex exec resume <thread_id>`.
+ * `AGENTS.md` (the system prompt), and `skills/`.
+ *
+ * Tools: without `bash` the shell tools are switched off (features
+ * `shell_tool` and `unified_exec`); without `files` so is `apply_patch`
+ * (`include_apply_patch_tool`, feature `apply_patch_freeform`, and
+ * {@link CODEX_NO_MATCH_CATALOG}). With `bash` or `files` Codex runs without
+ * its own sandbox (the Kata VM is the sandbox), otherwise in its read-only
+ * sandbox as well.
+ *
+ * Codex has no turn limit: the runner counts model calls (the first, then
+ * one after each tool call) and stops it past `maxTurns`. `--output-schema`
+ * passes the output schema as the response format, and the prompt spells
+ * it out too for providers that drop the format. Sessions resume with
+ * `codex exec resume <thread_id>`.
  */
 function codexDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "codex");
   const schemaPath = join(ctx.stateDir, "codex-output-schema.json");
+  const catalogPath = join(home, "daimyo-model-catalog.json");
   return {
     kind: "codex",
-    nativeSchema: true,
+    schemaInPrompt: true,
+    nativeMaxTurns: false,
     prepare() {
       mkdirSync(home, { recursive: true });
+      const { bash, files, web } = ctx.config.tools;
       const config = [
         `model = ${JSON.stringify(ctx.config.model)}`,
         `model_provider = "daimyo"`,
         `approval_policy = "never"`,
-        `web_search = ${JSON.stringify(ctx.config.tools.web ? "live" : "disabled")}`,
+        `web_search = ${JSON.stringify(web ? "live" : "disabled")}`,
+      ];
+      if (!files) {
+        writeFileSync(catalogPath, JSON.stringify(CODEX_NO_MATCH_CATALOG));
+        config.push("include_apply_patch_tool = false", `model_catalog_json = ${JSON.stringify(catalogPath)}`);
+      }
+      const features = [
+        ...(bash ? [] : ["shell_tool = false", "unified_exec = false"]),
+        ...(files ? [] : ["apply_patch_freeform = false"]),
+      ];
+      if (features.length > 0) config.push("", "[features]", ...features);
+      config.push(
         "",
         "[model_providers.daimyo]",
         `name = "Daimyo model grant"`,
@@ -263,7 +383,7 @@ function codexDriver(ctx: DriverContext): HarnessDriver {
         `wire_api = "responses"`,
         "",
         codexMcpToml(ctx.mcpServers),
-      ];
+      );
       writeFileSync(join(home, "config.toml"), config.join("\n"));
       if (ctx.config.systemPrompt !== undefined) writeFileSync(join(home, "AGENTS.md"), ctx.config.systemPrompt);
       writeSkills(join(home, "skills"), ctx.config);
@@ -288,16 +408,22 @@ function codexDriver(ctx: DriverContext): HarnessDriver {
     },
     adapt: fromCodexExecJson,
     observe(line, into) {
-      if (line["type"] === "thread.started" && typeof line["thread_id"] === "string") into.sessionId = line["thread_id"];
-      if (line["type"] === "turn.failed" || line["type"] === "error") {
-        const error = line["error"];
-        const message =
-          typeof line["message"] === "string"
-            ? line["message"]
-            : typeof error === "object" && error !== null && typeof (error as Record<string, unknown>)["message"] === "string"
-              ? ((error as Record<string, unknown>)["message"] as string)
-              : "failed";
-        into.error = `codex: ${message}`;
+      const type = line["type"];
+      if (type === "thread.started" && typeof line["thread_id"] === "string") into.sessionId = line["thread_id"];
+      if (type === "turn.started") into.turns += 1;
+      if (type === "turn.completed") into.error = undefined;
+      if (type === "item.completed") {
+        into.modelErrors = 0;
+        const item = line["item"];
+        const itemType = typeof item === "object" && item !== null ? (item as Record<string, unknown>)["type"] : undefined;
+        if (typeof itemType === "string" && CODEX_TOOL_ITEMS[itemType] === true) into.turns += 1;
+      }
+      const failure = codexError(line);
+      if (failure === undefined) return;
+      into.error = `codex: ${failure}`;
+      if (type === "error") {
+        into.modelErrors += 1;
+        into.modelError = failure;
       }
     },
   };
@@ -319,13 +445,18 @@ export const OMP_TOOL_GROUPS = {
  * (the granted servers), and `skills/`. `--tools` enables the declared
  * groups, `--append-system-prompt` carries the system prompt, and
  * sessions live in `--session-dir` and resume with `--resume <id>`.
+ *
+ * omp has no turn limit: the runner counts model calls (`turn_start`; a
+ * failed call that omp retries is not a turn) and stops it past `maxTurns`.
+ * A failed call is an assistant message with `stopReason: "error"`.
  */
 function ompDriver(ctx: DriverContext): HarnessDriver {
   const agentDir = join(ctx.stateDir, "omp");
   const sessionDir = join(agentDir, "sessions");
   return {
     kind: "omp",
-    nativeSchema: false,
+    schemaInPrompt: true,
+    nativeMaxTurns: false,
     prepare() {
       mkdirSync(sessionDir, { recursive: true });
       const models = [
@@ -375,6 +506,20 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     observe(line, into) {
       if (line["type"] === "session" && typeof line["id"] === "string") into.sessionId = line["id"];
       if (line["type"] === "error" && typeof line["message"] === "string") into.error = `omp: ${line["message"]}`;
+      if (line["type"] === "turn_start") into.turns += 1;
+      const message = line["message"];
+      if (line["type"] !== "message_end" || typeof message !== "object" || message === null) return;
+      const record = message as Record<string, unknown>;
+      if (record["role"] !== "assistant") return;
+      const failure = piOmpModelError(record);
+      if (failure !== undefined) {
+        into.modelErrors += 1;
+        into.modelError = failure;
+      } else if (record["stopReason"] !== "aborted") {
+        into.modelErrors = 0;
+      }
+      // A call that never completed is retried in a new `turn_start`.
+      if (failure !== undefined || record["stopReason"] === "aborted") into.turns -= 1;
     },
   };
 }

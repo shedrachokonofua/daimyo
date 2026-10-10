@@ -61,6 +61,23 @@ describe("fromClaudeStreamJson", () => {
     expect(events[6]).toMatchObject({ type: "tool_result", ok: false });
     expect(result).toBe("The bug is the stubbed login in auth.py.");
   });
+
+  test("drops empty thinking blocks and reports each distinct api_retry error once", async () => {
+    async function* lines(): AsyncGenerator<unknown> {
+      yield { type: "system", subtype: "api_retry", attempt: 1, error_status: 429, error: "rate_limit" };
+      yield { type: "system", subtype: "api_retry", attempt: 2, error_status: 429, error: "rate_limit" };
+      yield { type: "system", subtype: "api_retry", attempt: 3, error_status: 529, error: "overloaded" };
+      yield { type: "assistant", message: { content: [{ type: "thinking", thinking: "" }, { type: "text", text: "391" }] } };
+      yield { type: "result", subtype: "success", result: "391" };
+    }
+    const { events, result } = await drain(fromClaudeStreamJson(lines()));
+    expect(events).toEqual([
+      { type: "reasoning", text: "claude error: model API error 429: rate_limit" },
+      { type: "reasoning", text: "claude error: model API error 529: overloaded" },
+      { type: "text", text: "391" },
+    ]);
+    expect(result).toBe("391");
+  });
 });
 
 describe("fromPiOmp", () => {
@@ -75,5 +92,13 @@ describe("fromPiOmp", () => {
     expect(events[4]).toMatchObject({ type: "tool_call", id: "call_def456", name: "read" });
     expect(events[5]).toMatchObject({ type: "tool_result", id: "call_def456", ok: true });
     expect(result).toBe("Hello, reviewing now.");
+  });
+
+  test("emits each tool call and tool result of a recorded omp stream once", async () => {
+    const { events } = await drain(fromPiOmp(fixtureLines(`${import.meta.dir}/../fixtures/omp-steps.jsonl`)));
+    const calls = events.filter((e) => e["type"] === "tool_call").map((e) => e["id"]);
+    const results = events.filter((e) => e["type"] === "tool_result").map((e) => e["id"]);
+    expect(calls).toEqual(["call_1", "call_2", "call_3", "call_4", "call_5"]);
+    expect(results).toEqual(calls);
   });
 });

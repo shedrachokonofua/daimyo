@@ -80,6 +80,22 @@ export class Blocked extends Error {
   }
 }
 
+/**
+ * Thrown by a handler to fail its task with a reason the engine records
+ * instead of `agent_error` (spec §8.6). The failed terminal data carries it
+ * as `{"message", "reason"}`; `budget` is the one agents may report (the
+ * model grant's budget is spent).
+ */
+export class TaskFailure extends Error {
+  readonly reason: "budget";
+
+  constructor(message: string, reason: "budget") {
+    super(message);
+    this.name = "TaskFailure";
+    this.reason = reason;
+  }
+}
+
 export function terminalData(result?: unknown, blocked?: Blocked): Record<string, unknown> {
   if (blocked) return { blocked: blocked.payload() };
   return { result };

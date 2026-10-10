@@ -38,7 +38,8 @@ USER root
 COPY sdk/typescript/daimyo-agent-sdk/tests /opt/daimyo/sdk/tests
 COPY sdk/typescript/daimyo-agent-sdk/fixtures /opt/daimyo/sdk/fixtures
 WORKDIR /opt/daimyo/sdk
-RUN HOME=/tmp bun test tests/harness.test.ts && HOME=/tmp omp --version > /omp-verified
+RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-omp.test.ts \
+    && HOME=/tmp omp --version > /omp-verified
 
 FROM runtime
 COPY --from=verify /omp-verified /opt/daimyo/omp-verified

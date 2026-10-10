@@ -43,7 +43,8 @@ USER root
 COPY sdk/typescript/daimyo-agent-sdk/tests /opt/daimyo/sdk/tests
 COPY sdk/typescript/daimyo-agent-sdk/fixtures /opt/daimyo/sdk/fixtures
 WORKDIR /opt/daimyo/sdk
-RUN HOME=/tmp bun test tests/harness.test.ts && codex --version > /codex-verified
+RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-codex.test.ts \
+    && codex --version > /codex-verified
 
 FROM runtime
 COPY --from=verify /codex-verified /opt/daimyo/codex-verified

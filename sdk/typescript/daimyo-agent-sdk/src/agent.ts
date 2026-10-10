@@ -9,7 +9,7 @@ import type { Json } from "./a2a.ts";
 import { parseTaskScope, TaskContext, type TaskScope } from "./context.ts";
 import type { SessionCheckpoint, SessionHistoryEntry } from "./context.ts";
 import { CONFIG } from "./env.ts";
-import { Blocked } from "./events.ts";
+import { Blocked, TaskFailure } from "./events.ts";
 
 /** An operation handler receives `(ctx, input)` and returns the result. */
 export type Handler = (ctx: TaskContext, input: unknown) => Promise<unknown>;
@@ -67,7 +67,7 @@ export const KEEPALIVE_MS = 15_000;
 type Outcome =
   | { kind: "result"; result: unknown }
   | { kind: "blocked"; blocked: Blocked }
-  | { kind: "failed"; message: string }
+  | { kind: "failed"; message: string; reason?: TaskFailure["reason"] }
   | { kind: "canceled" };
 
 type FrameSink = (frame: string | null) => void;
@@ -521,6 +521,7 @@ export class Agent {
       } catch (err) {
         if (err instanceof Blocked) outcome = { kind: "blocked", blocked: err };
         else if (signal.aborted) outcome = { kind: "canceled" };
+        else if (err instanceof TaskFailure) outcome = { kind: "failed", message: err.message, reason: err.reason };
         else outcome = { kind: "failed", message: err instanceof Error ? err.message || err.name : String(err) };
       } finally {
         settled = true;
@@ -592,7 +593,7 @@ export class Agent {
       data = { blocked: outcome.blocked.payload() };
     } else if (outcome.kind === "failed") {
       state = a2a.STATE_FAILED;
-      data = { message: outcome.message };
+      data = outcome.reason === undefined ? { message: outcome.message } : { message: outcome.message, reason: outcome.reason };
     } else {
       state = a2a.STATE_COMPLETED;
       data = { result: outcome.result };

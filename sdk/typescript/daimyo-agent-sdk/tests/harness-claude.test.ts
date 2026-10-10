@@ -43,7 +43,7 @@ afterAll(() => {
   rmSync(workspace, { recursive: true, force: true });
 });
 
-function researcher(): Agent {
+function researcher(modelBaseUrl: string = fake.url): Agent {
   return createHarnessAgent({
     config: parseHarnessConfig({
       harness: {
@@ -68,7 +68,7 @@ function researcher(): Agent {
       },
     }),
     workspace,
-    modelBaseUrl: fake.url,
+    modelBaseUrl,
     mcpServers: [],
     env: { PATH: process.env["PATH"], HOME: workspace },
   });
@@ -152,5 +152,38 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     const outcome = await ask(researcher(), "triage", "Triage the greeting.");
     expect(outcome.state).toBe("completed");
     expect(outcome.terminal).toEqual({ result: STRUCTURED });
+  }, 60_000);
+
+  test("a structured answer Claude Code rejects ends the task with that answer instead of looping", async () => {
+    // The engine's output-schema check then fails the task with `schema` (§6.3).
+    const invalid = startFakeAnthropic({ structured: { severity: 7, evidence: "x" } });
+    try {
+      const outcome = await ask(researcher(invalid.url), "triage", "Triage the greeting.");
+      expect(outcome.state).toBe("completed");
+      expect(outcome.terminal).toEqual({ result: { severity: 7, evidence: "x" } });
+      const submissions = invalid.requests.filter((request) => JSON.stringify(request.body["messages"] ?? []).includes("toolu_structured_"));
+      // Only the call after the rejection saw the attempt; the CLI was stopped before looping.
+      expect(submissions.length).toBeLessThanOrEqual(1);
+    } finally {
+      invalid.stop();
+    }
+  }, 60_000);
+
+  test("a spent model budget fails the task at once with reason budget", async () => {
+    const budget = "Budget has been exceeded! Current cost: 0.0012, Max budget: 0.0";
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ error: { message: budget, type: "budget_exceeded" } }, { status: 429 }),
+    });
+    try {
+      const started = Date.now();
+      const outcome = await ask(researcher(`http://127.0.0.1:${upstream.port}/v1`), "ask", "hi");
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(outcome.state).toBe("failed");
+      expect(outcome.terminal).toEqual({ message: `claude-code: model budget exceeded: ${budget}`, reason: "budget" });
+    } finally {
+      void upstream.stop(true);
+    }
   }, 60_000);
 });

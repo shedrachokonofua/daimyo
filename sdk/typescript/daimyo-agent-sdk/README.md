@@ -22,8 +22,9 @@ await agent.serve("0.0.0.0", 8080);
 ```
 
 Handlers receive `(ctx, input)` and return the result, or raise `Blocked`
-(task state `needs_review`). `ctx.emit` publishes one §13.4 vocabulary
-event. On `tasks/cancel` the SDK aborts `ctx.signal` (`ctx.cancelled` /
+(task state `needs_review`) or `TaskFailure(message, "budget")` (failure
+reason `budget` instead of `agent_error`). `ctx.emit` publishes one §13.4
+vocabulary event. On `tasks/cancel` the SDK aborts `ctx.signal` (`ctx.cancelled` /
 `ctx.waitCancelled()` observe it): pass `ctx.signal` to timers, `fetch`
 and child processes. A handler still running `cancelGrace` seconds
 (default 10) later is abandoned and the `canceled` terminal is sent
@@ -46,15 +47,20 @@ declarative agents (spec §6.3, `harness/<kind>/Dockerfile`):
 the revision's operations and drives Claude Code
 (`claude -p --output-format stream-json`), Codex (`codex exec --json`), or
 omp (`omp -p --mode json`) headless per task: model calls go to the
-sidecar's model grant (`DAIMYO_MODEL_BASE_URL`) with a placeholder key, MCP
-servers come from `DAIMYO_MCP_SERVERS`, only the declared built-in tools
-are enabled, and session turns resume the CLI's own session. CLI state
-lives under `<workspace>/.daimyo/harness`, so it survives a session going
-cold. `src/harness/main.ts` is the image entrypoint.
+sidecar's model grant (`DAIMYO_MODEL_BASE_URL`) with a placeholder key,
+through a loopback proxy in the runner that reads every failed model call,
+MCP servers come from `DAIMYO_MCP_SERVERS`, only the declared built-in tools
+are enabled, and session turns resume the CLI's own session. The runner
+enforces what a CLI does not: `maxTurns` (Codex, omp), failing after 10
+failed model calls in a row, failing with `budget` when LiteLLM reports the
+budget spent, and ending a structured operation with the answer Claude
+Code's schema check rejected (the engine then fails it with `schema`). CLI
+state lives under `<workspace>/.daimyo/harness`, so it survives a session
+going cold. `src/harness/main.ts` is the image entrypoint.
 
 ```sh
 bun test            # contract, adapter, and harness runner tests
-                    # (tests/harness-claude.test.ts drives the real `claude`
-                    # against a fake Anthropic endpoint when it is on PATH)
+                    # (tests/harness-{claude,codex,omp}.test.ts drive the real
+                    # CLIs against fake model endpoints when they are on PATH)
 bunx tsc --noEmit   # typecheck
 ```

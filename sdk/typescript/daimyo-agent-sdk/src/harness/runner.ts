@@ -9,6 +9,17 @@
  * validates that result against the operation's output schema, so an
  * invalid answer fails the task with `schema`.
  *
+ * Limits the CLI does not enforce itself are enforced here, from the
+ * stream: past `maxTurns` model calls, or after `maxModelErrors` failed
+ * model calls in a row (an upstream that keeps answering 429), the CLI is
+ * stopped and the task fails with the reason. When Claude Code's own schema
+ * check rejects a structured answer, the CLI is stopped and that answer is
+ * returned, so the engine fails the task with `schema` rather than the
+ * model looping until it runs out of turns. The CLI reaches the model
+ * through the runner's {@link startModelProxy}: an upstream answer saying
+ * the grant's budget is spent stops the CLI at once and fails the task
+ * with reason `budget` (§8.6).
+ *
  * Sessions (§11a): the CLI's native session id is stored per Daimyo session
  * in `<stateDir>/sessions.json` and the next turn resumes it natively. The
  * state dir defaults to `<workspace>/.daimyo/harness`, so the CLI's
@@ -18,21 +29,26 @@
  * transcript `history` in the prompt instead.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
 import { modelBaseUrl, workspace } from "../env.ts";
+import { TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
 import type { HarnessConfig, HarnessOperation } from "./config.ts";
-import { createDriver, type HarnessDriver, type Observation } from "./drivers.ts";
+import { createDriver, newObservation, type HarnessDriver, type Observation } from "./drivers.ts";
 import { parseStructured, renderPrompt } from "./prompt.ts";
+import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 
 /** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
+
+/** Failed model calls in a row after which a task fails. */
+export const DEFAULT_MAX_MODEL_ERRORS = 10;
 
 /** How the runner is set up; every field but `config` defaults from the environment. */
 export type HarnessRunnerOptions = {
@@ -51,6 +67,8 @@ export type HarnessRunnerOptions = {
   env?: Record<string, string | undefined>;
   /** The CLI executable; `DAIMYO_HARNESS_BINARY`, else the kind's default name. */
   binary?: string;
+  /** Failed model calls in a row after which a task fails; {@link DEFAULT_MAX_MODEL_ERRORS}. */
+  maxModelErrors?: number;
 };
 
 /** A minimal async queue: the line reader pushes, the adapter pulls. */
@@ -127,17 +145,24 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   const tmp = join(stateDir, "tmp");
   mkdirSync(home, { recursive: true });
   mkdirSync(tmp, { recursive: true });
+  // The CLI calls the model through the runner's proxy, which sees every
+  // upstream failure the CLI's stream reports without its message.
+  const proxy = startModelProxy(baseUrl);
   const driver = createDriver({
     config,
     stateDir,
     workspace: cwd,
-    modelBaseUrl: baseUrl,
+    modelBaseUrl: proxy.url,
     mcpServers: options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]),
     env: { ...env, HOME: home, TMPDIR: tmp },
     binary: options.binary ?? env["DAIMYO_HARNESS_BINARY"],
   });
   driver.prepare();
   const sessions = new SessionMap(join(stateDir, "sessions.json"));
+  const limits: Limits = {
+    maxTurns: config.maxTurns,
+    maxModelErrors: options.maxModelErrors ?? DEFAULT_MAX_MODEL_ERRORS,
+  };
 
   const agent = new Agent(options.name ?? `daimyo-harness-${config.kind}`, {
     description: `A declarative ${config.kind} agent (${config.model}).`,
@@ -148,15 +173,46 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     agent.operation(operation.name, {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
-    })((ctx, input) => runTurn(driver, sessions, operation, ctx, input));
+    })((ctx, input) => runTurn(driver, proxy, sessions, limits, operation, ctx, input));
   }
   return agent;
+}
+
+type Limits = { maxTurns?: number; maxModelErrors: number };
+
+/** Why the runner stopped a CLI before it finished; `budget` failures end with reason `budget` (§8.6). */
+type Halt = { kind: "failed"; reason: string; budget?: true } | { kind: "schema"; output: unknown };
+
+/** The limit `observation` breaks, if any; `upstream` is the latest failed model call the proxy saw. */
+function haltFor(driver: HarnessDriver, limits: Limits, observation: Observation, upstream?: UpstreamFailure): Halt | undefined {
+  if (observation.rejected && observation.attempt !== undefined) return { kind: "schema", output: observation.attempt.output };
+  if (!driver.nativeMaxTurns && limits.maxTurns !== undefined && observation.turns > limits.maxTurns) {
+    return { kind: "failed", reason: `error_max_turns (maxTurns ${limits.maxTurns})` };
+  }
+  if (observation.modelErrors >= limits.maxModelErrors) {
+    let error = observation.modelError ?? "error";
+    // Claude Code and Codex report only a status; name what the upstream said.
+    if (upstream !== undefined && !error.includes(upstream.message)) error += ` (upstream ${upstream.status}: ${upstream.message})`;
+    return { kind: "failed", reason: `${observation.modelErrors} model calls failed in a row: ${error}` };
+  }
+  return undefined;
+}
+
+/** SIGTERM, then SIGKILL after {@link KILL_GRACE_MS}. */
+function terminate(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }, KILL_GRACE_MS).unref();
 }
 
 /** Runs one task or session turn through the CLI. */
 async function runTurn(
   driver: HarnessDriver,
+  proxy: ModelProxy,
   sessions: SessionMap,
+  limits: Limits,
   operation: HarnessOperation,
   ctx: TaskContext,
   input: unknown,
@@ -165,7 +221,7 @@ async function runTurn(
   const resume = session === undefined ? undefined : sessions.get(session.id);
   const prompt = renderPrompt(operation, input, {
     history: session?.resumed === true && resume === undefined ? session.history : undefined,
-    schemaInstructions: !driver.nativeSchema,
+    schemaInstructions: driver.schemaInPrompt,
   });
   const invocation = driver.invocation({
     prompt,
@@ -195,10 +251,25 @@ async function runTurn(
     stderr = (stderr + chunk).slice(-4096);
   });
 
-  const observation: Observation = {};
+  const observation = newObservation();
+  let halt: Halt | undefined;
+  let upstream: UpstreamFailure | undefined;
   const lines = new LineQueue();
+  const stop = (reason: Halt): void => {
+    if (halt !== undefined) return;
+    halt = reason;
+    lines.close();
+    terminate(child);
+  };
+  const unwatch = proxy.watch((failure) => {
+    upstream = failure;
+    // A spent budget does not recover: fail now instead of letting the CLI retry.
+    if (failure.budget) stop({ kind: "failed", reason: `model budget exceeded: ${failure.message}`, budget: true });
+  });
   const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
   reader.on("line", (raw) => {
+    // Past a halt the CLI's output is no longer part of the task.
+    if (halt !== undefined) return;
     const trimmed = raw.trim();
     if (!trimmed.startsWith("{")) return;
     let line: unknown;
@@ -209,16 +280,12 @@ async function runTurn(
     }
     driver.observe(line as Record<string, unknown>, observation);
     lines.push(line);
+    const reason = haltFor(driver, limits, observation, upstream);
+    if (reason !== undefined) stop(reason);
   });
   reader.once("close", () => lines.close());
 
-  void ctx.waitCancelled().then(() => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    child.kill("SIGTERM");
-    setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    }, KILL_GRACE_MS).unref();
-  });
+  void ctx.waitCancelled().then(() => terminate(child));
 
   let text = "";
   for await (const output of driver.adapt(lines)) {
@@ -226,9 +293,16 @@ async function runTurn(
     else text = typeof output.result === "string" ? output.result : JSON.stringify(output.result);
   }
   const exit = await exited;
+  unwatch();
 
   if (session !== undefined && observation.sessionId !== undefined) sessions.set(session.id, observation.sessionId);
   if (ctx.cancelled) return { text };
+  if (halt?.kind === "schema") return halt.output;
+  if (halt?.kind === "failed") {
+    await ctx.emit({ type: "reasoning", text: `${driver.kind} error: ${halt.reason}` });
+    const message = `${driver.kind}: ${halt.reason}`;
+    throw halt.budget === true ? new TaskFailure(message, "budget") : new Error(message);
+  }
   if (exit.error !== undefined) throw new Error(`${driver.kind}: cannot start ${command}: ${exit.error.message}`);
   if (observation.error !== undefined) throw new Error(observation.error);
   if (exit.code !== 0) {

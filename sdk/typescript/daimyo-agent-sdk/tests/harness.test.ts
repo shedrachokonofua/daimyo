@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { Agent } from "../src/agent.ts";
 import type { SessionHistoryEntry } from "../src/context.ts";
 import { parseHarnessConfig, type HarnessConfig, type HarnessKind } from "../src/harness/config.ts";
-import { PLACEHOLDER_KEY } from "../src/harness/drivers.ts";
+import { CODEX_NO_MATCH_CATALOG, PLACEHOLDER_KEY } from "../src/harness/drivers.ts";
 import { parseStructured, renderPrompt } from "../src/harness/prompt.ts";
 import { createHarnessAgent } from "../src/harness/runner.ts";
 import { claudeMcpConfig } from "../src/mcp.ts";
@@ -42,16 +42,18 @@ const TASK = {
   trigger: { kind: "api", by: "user:shdrch" },
 };
 
+type Overrides = { tools?: { bash: boolean; files: boolean; web: boolean }; maxTurns?: number };
+
 /** The rendered §6.3 researcher config for `kind`. */
-function harnessConfig(kind: HarnessKind = "claude-code"): HarnessConfig {
+function harnessConfig(kind: HarnessKind = "claude-code", overrides: Overrides = {}): HarnessConfig {
   return parseHarnessConfig({
     harness: {
       kind,
       model: "moira/strong",
       systemPrompt: "You research topics and write cited reports.",
       skills: { "deep-research": { "SKILL.md": "---\nname: deep-research\n---\nSearch widely.", "refs/a.md": "a" } },
-      tools: { bash: true, files: true, web: true },
-      maxTurns: 200,
+      tools: overrides.tools ?? { bash: true, files: true, web: true },
+      maxTurns: overrides.maxTurns ?? 200,
       operations: [
         { name: "ask", inputSchema: ASK_INPUT, outputSchema: TEXT_OUTPUT, structured: false },
         {
@@ -85,13 +87,22 @@ afterEach(() => {
 /** A runner over the fake CLI replaying `transcript`. */
 function agentFor(
   transcript: string,
-  opts: { kind?: HarnessKind; exit?: number; sleepMs?: number; mcp?: boolean } = {},
+  opts: {
+    kind?: HarnessKind;
+    exit?: number;
+    sleepMs?: number;
+    mcp?: boolean;
+    maxModelErrors?: number;
+    modelBaseUrl?: string;
+    modelCall?: boolean;
+  } & Overrides = {},
 ): Agent {
   return createHarnessAgent({
-    config: harnessConfig(opts.kind),
+    config: harnessConfig(opts.kind, opts),
     workspace: join(dir, "workspace"),
-    modelBaseUrl: MODEL_BASE_URL,
+    modelBaseUrl: opts.modelBaseUrl ?? MODEL_BASE_URL,
     binary,
+    maxModelErrors: opts.maxModelErrors,
     env: {
       PATH: process.env["PATH"],
       HOME: dir,
@@ -100,6 +111,7 @@ function agentFor(
       FAKE_CLI_TRANSCRIPT: transcript,
       FAKE_CLI_EXIT: String(opts.exit ?? 0),
       FAKE_CLI_SLEEP_MS: String(opts.sleepMs ?? 0),
+      FAKE_CLI_MODEL_CALL: opts.modelCall === true ? "1" : undefined,
     },
   });
 }
@@ -240,7 +252,9 @@ describe("claude-code runner", () => {
       "Summarize\n\nFiles for this request (paths relative to the working directory):\n- notes.md\n- data/x.csv",
     );
     expect(call.cwd).toBe(join(dir, "workspace"));
-    expect(call.env["ANTHROPIC_BASE_URL"]).toBe("http://127.0.0.1:15001");
+    // The CLI reaches the sidecar's model port through the runner's model proxy.
+    expect(call.env["ANTHROPIC_BASE_URL"]).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    expect(call.env["ANTHROPIC_BASE_URL"]).not.toBe("http://127.0.0.1:15001");
     expect(call.env["ANTHROPIC_AUTH_TOKEN"]).toBe(PLACEHOLDER_KEY);
     expect(call.env["ANTHROPIC_API_KEY"]).toBeUndefined();
     for (const slot of ["ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) {
@@ -341,6 +355,83 @@ describe("claude-code runner", () => {
     expect(outcome.terminal).toEqual({ message: "claude: API Error: 401 invalid key" });
   });
 
+  test("a structured answer Claude Code's schema check rejects ends the task with that answer", async () => {
+    // Recorded: the real CLI rejected StructuredOutput {severity: "yellow"}
+    // against an enum, then the model looped until error_max_turns. The
+    // runner stops at the first rejection and returns the attempt, so the
+    // engine's output-schema check fails the task with `schema`.
+    const outcome = await run(agentFor(`${FIXTURES}/claude-harness-schema-rejected.jsonl`), { url: "https://x/1" }, {
+      operation: "triage",
+    });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { severity: "yellow", evidence: "x" } });
+    expect(outcome.events.map((event) => event["type"])).toEqual(["text", "tool_call", "tool_result", "tool_call", "tool_result"]);
+    expect(outcome.events[3]).toMatchObject({ name: "StructuredOutput" });
+    expect(outcome.events[4]).toMatchObject({ ok: false });
+  });
+
+  test("ten failed model calls in a row fail the task, the error reported once", async () => {
+    // Recorded: Claude Code's `api_retry` lines against an endpoint answering 429.
+    const outcome = await run(agentFor(`${FIXTURES}/claude-429.jsonl`), { prompt: "hi" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "claude-code: 10 model calls failed in a row: model API error 429: rate_limit" });
+    expect(outcome.events).toEqual([
+      { type: "reasoning", text: "claude error: model API error 429: rate_limit" },
+      { type: "reasoning", text: "claude-code error: 10 model calls failed in a row: model API error 429: rate_limit" },
+    ]);
+  });
+
+  test("the failure after repeated model errors names what the upstream said", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ error: { message: "litellm.RateLimitError: moira/flash is paused" } }, { status: 429 }),
+    });
+    try {
+      const agent = agentFor(`${FIXTURES}/claude-429.jsonl`, { modelBaseUrl: `http://127.0.0.1:${upstream.port}/v1`, modelCall: true });
+      const outcome = await run(agent, { prompt: "hi" });
+      expect(outcome.terminal).toEqual({
+        message:
+          "claude-code: 10 model calls failed in a row: model API error 429: rate_limit " +
+          "(upstream 429: litellm.RateLimitError: moira/flash is paused)",
+      });
+    } finally {
+      void upstream.stop(true);
+    }
+  });
+
+  test("fewer failed model calls in a row than the limit leave the task running", async () => {
+    const outcome = await run(agentFor(`${FIXTURES}/claude-429.jsonl`, { maxModelErrors: 11 }), { prompt: "hi" });
+    // The recording ends without a result: the CLI's own exit status decides.
+    expect(outcome.state).toBe("completed");
+    expect(outcome.events).toEqual([{ type: "reasoning", text: "claude error: model API error 429: rate_limit" }]);
+  });
+
+  test("a spent model budget stops the CLI at once and fails the task with reason budget", async () => {
+    // LiteLLM's answer once the grant's budgetUsd is spent; Claude Code would retry it for minutes.
+    const budget = "Budget has been exceeded! Current cost: 0.0012, Max budget: 0.0";
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ error: { message: budget, type: "budget_exceeded", code: "400" } }, { status: 429 }),
+    });
+    try {
+      const agent = agentFor(`${FIXTURES}/claude-429.jsonl`, {
+        modelBaseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+        modelCall: true,
+        sleepMs: 30_000,
+      });
+      const started = Date.now();
+      const outcome = await run(agent, { prompt: "hi" });
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(outcome.state).toBe("failed");
+      expect(outcome.terminal).toEqual({ message: `claude-code: model budget exceeded: ${budget}`, reason: "budget" });
+      expect(outcome.events).toEqual([{ type: "reasoning", text: `claude-code error: model budget exceeded: ${budget}` }]);
+    } finally {
+      void upstream.stop(true);
+    }
+  });
+
   test("a crashing CLI fails the task with its exit status", async () => {
     const transcript = join(dir, "empty.jsonl");
     writeFileSync(transcript, "");
@@ -384,10 +475,80 @@ describe("codex and omp runners", () => {
     expect(call?.env["DAIMYO_MODEL_API_KEY"]).toBe(PLACEHOLDER_KEY);
     const toml = readFileSync(join(home, "config.toml"), "utf-8");
     expect(toml).toContain('model = "moira/strong"');
-    expect(toml).toContain('base_url = "http://127.0.0.1:15001/v1"');
+    expect(toml).toMatch(/base_url = "http:\/\/127\.0\.0\.1:\d+\/v1"/);
+    expect(toml).not.toContain("15001");
     expect(toml).toContain('[mcp_servers.web]\nurl = "http://127.0.0.1:15006/web/mcp"');
     expect(readFileSync(join(home, "AGENTS.md"), "utf-8")).toBe("You research topics and write cited reports.");
     expect(existsSync(join(home, "skills", "deep-research", "SKILL.md"))).toBe(true);
+    // bash and files on: Codex keeps its shell and apply_patch.
+    expect(toml).not.toContain("[features]");
+    expect(toml).not.toContain("model_catalog_json");
+  });
+
+  test("codex: without bash and files neither its shell nor apply_patch is offered", async () => {
+    const tools = { bash: false, files: false, web: false };
+    await run(agentFor(`${FIXTURES}/codex-exec.jsonl`, { kind: "codex", tools }), { prompt: "Run cat /proc/version" });
+    const [call] = recorded();
+    expect(flag(call?.argv ?? [], "--sandbox")).toBe("read-only");
+    expect(call?.argv).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    const home = join(dir, "workspace", ".daimyo", "harness", "codex");
+    const toml = readFileSync(join(home, "config.toml"), "utf-8");
+    expect(toml).toContain("[features]\nshell_tool = false\nunified_exec = false\napply_patch_freeform = false\n");
+    expect(toml).toContain("include_apply_patch_tool = false\n");
+    const catalog = join(home, "daimyo-model-catalog.json");
+    expect(toml).toContain(`model_catalog_json = ${JSON.stringify(catalog)}\n`);
+    expect(JSON.parse(readFileSync(catalog, "utf-8"))).toEqual(CODEX_NO_MATCH_CATALOG);
+    // Top-level keys precede the first table.
+    expect(toml.indexOf("model_catalog_json")).toBeLessThan(toml.indexOf("["));
+  });
+
+  test("codex: bash without files keeps the shell but not apply_patch", async () => {
+    const tools = { bash: true, files: false, web: false };
+    await run(agentFor(`${FIXTURES}/codex-exec.jsonl`, { kind: "codex", tools }), { prompt: "hi" });
+    const toml = readFileSync(join(dir, "workspace", ".daimyo", "harness", "codex", "config.toml"), "utf-8");
+    expect(toml).toContain("[features]\napply_patch_freeform = false\n");
+    expect(toml).not.toContain("shell_tool");
+    expect(toml).toContain("include_apply_patch_tool = false\n");
+  });
+
+  test("codex: past maxTurns model calls the CLI is stopped and the task fails", async () => {
+    // Recorded: real Codex running `echo step-N` once per model call, then answering.
+    const outcome = await run(agentFor(`${FIXTURES}/codex-steps.jsonl`, { kind: "codex", maxTurns: 2 }), { prompt: "five steps" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "codex: error_max_turns (maxTurns 2)" });
+    expect(outcome.events.map((event) => event["type"])).toEqual(["tool_call", "tool_result", "tool_call", "tool_result", "reasoning"]);
+    expect(outcome.events[4]).toEqual({ type: "reasoning", text: "codex error: error_max_turns (maxTurns 2)" });
+  });
+
+  test("codex: a task within maxTurns model calls completes", async () => {
+    // Five tool calls and the answer are six model calls.
+    const outcome = await run(agentFor(`${FIXTURES}/codex-steps.jsonl`, { kind: "codex", maxTurns: 6 }), { prompt: "five steps" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { text: "Ran step-1 to step-5." } });
+  });
+
+  test("codex: a structured operation passes --output-schema, spells out the schema, and parses the answer", async () => {
+    // Recorded: real Codex sent the schema as the Responses `text.format`;
+    // a provider that drops it leaves the prompt as the model's only guide.
+    const outcome = await run(agentFor(`${FIXTURES}/codex-structured.jsonl`, { kind: "codex" }), { url: "https://x/3" }, {
+      operation: "triage",
+    });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { severity: "low", evidence: "none" } });
+    const [call] = recorded();
+    expect(call?.stdin).toBe(
+      "Triage https://x/3\n\nWhen you are done, reply with only a JSON object (no prose, no code fence) matching this JSON Schema:\n" +
+        JSON.stringify(TRIAGE_OUTPUT),
+    );
+    expect(JSON.parse(readFileSync(flag(call?.argv ?? [], "--output-schema") ?? "", "utf-8"))).toEqual(TRIAGE_OUTPUT);
+  });
+
+  test("codex: a failed model call is reported once and fails the task", async () => {
+    // Recorded: real Codex against an endpoint answering 429 (`error`, then `turn.failed`).
+    const outcome = await run(agentFor(`${FIXTURES}/codex-429.jsonl`, { kind: "codex", exit: 1 }), { prompt: "hi" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "codex: exceeded retry limit, last status: 429 Too Many Requests" });
+    expect(outcome.events).toEqual([{ type: "reasoning", text: "codex error: exceeded retry limit, last status: 429 Too Many Requests" }]);
   });
 
   test("codex: a session's next turn resumes the thread", async () => {
@@ -409,7 +570,7 @@ describe("codex and omp runners", () => {
     expect(call?.argv).toContain("--no-session");
     const agentDir = join(dir, "workspace", ".daimyo", "harness", "omp");
     expect(call?.env["PI_CODING_AGENT_DIR"]).toBe(agentDir);
-    expect(readFileSync(join(agentDir, "models.yml"), "utf-8")).toContain('baseUrl: "http://127.0.0.1:15001/v1"');
+    expect(readFileSync(join(agentDir, "models.yml"), "utf-8")).toMatch(/baseUrl: "http:\/\/127\.0\.0\.1:\d+\/v1"/);
     expect(JSON.parse(readFileSync(join(agentDir, "mcp.json"), "utf-8"))).toEqual({
       mcpServers: { web: { type: "http", url: "http://127.0.0.1:15006/web/mcp" } },
     });
@@ -432,6 +593,74 @@ describe("codex and omp runners", () => {
     expect(outcome.terminal).toEqual({ result: { severity: "low", evidence: "none" } });
     const [call] = recorded();
     expect(call?.stdin).toStartWith("Triage https://x/2\n\nWhen you are done, reply with only a JSON object");
+  });
+
+  test("omp: each tool call and tool result is emitted once", async () => {
+    // Recorded: real omp reports a call in the assistant message and as
+    // tool_execution_start, its result as tool_execution_end and a toolResult message.
+    const outcome = await run(agentFor(`${FIXTURES}/omp-steps.jsonl`, { kind: "omp" }), { prompt: "five steps" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { text: "Ran step-1 to step-5." } });
+    const types = outcome.events.map((event) => event["type"]);
+    expect(types).toEqual([...Array.from({ length: 5 }, () => ["tool_call", "tool_result"]).flat(), "text"]);
+    expect(outcome.events.filter((event) => event["type"] === "tool_call").map((event) => event["id"])).toEqual([
+      "call_1",
+      "call_2",
+      "call_3",
+      "call_4",
+      "call_5",
+    ]);
+  });
+
+  test("omp: past maxTurns model calls the CLI is stopped and the task fails", async () => {
+    const outcome = await run(agentFor(`${FIXTURES}/omp-steps.jsonl`, { kind: "omp", maxTurns: 2 }), { prompt: "five steps" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "omp: error_max_turns (maxTurns 2)" });
+    expect(outcome.events.map((event) => event["type"])).toEqual(["tool_call", "tool_result", "tool_call", "tool_result", "reasoning"]);
+  });
+
+  test("omp: a task within maxTurns model calls completes", async () => {
+    const outcome = await run(agentFor(`${FIXTURES}/omp-steps.jsonl`, { kind: "omp", maxTurns: 6 }), { prompt: "five steps" });
+    expect(outcome.state).toBe("completed");
+  });
+
+  test("omp: ten failed model calls in a row fail the task, the upstream error reported once", async () => {
+    // Recorded first attempt against an endpoint answering 429; omp retries
+    // it (auto_retry_start) and every retry fails the same way.
+    const upstream =
+      "429 litellm.RateLimitError: moira/flash is paused\nlitellm.RateLimitError: moira/flash is paused (type=rate_limit_error param=429)";
+    const outcome = await run(agentFor(`${FIXTURES}/omp-429.jsonl`, { kind: "omp", maxTurns: 2 }), { prompt: "hi" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: `omp: 10 model calls failed in a row: ${upstream}` });
+    expect(outcome.events).toEqual([
+      { type: "reasoning", text: `omp error: ${upstream}` },
+      { type: "reasoning", text: `omp error: 10 model calls failed in a row: ${upstream}` },
+    ]);
+  });
+
+  test("omp: a successful model call resets the count of failed ones", async () => {
+    const failed = { role: "assistant", content: [], stopReason: "error", errorMessage: "503 upstream busy" };
+    const lines = [
+      { type: "session", version: 3, id: "omp-r" },
+      { type: "turn_start" },
+      { type: "message_end", message: failed },
+      { type: "turn_start" },
+      { type: "message_end", message: failed },
+      { type: "turn_start" },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "391" }], stopReason: "stop" } },
+      { type: "turn_start" },
+      { type: "message_end", message: failed },
+      { type: "turn_start" },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "391" }], stopReason: "stop" } },
+    ];
+    const transcript = join(dir, "omp-flaky.jsonl");
+    writeFileSync(transcript, lines.map((line) => JSON.stringify(line)).join("\n"));
+    const outcome = await run(agentFor(transcript, { kind: "omp", maxModelErrors: 3, maxTurns: 2 }), { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { text: "391" } });
+    expect(outcome.events.filter((event) => event["type"] === "reasoning")).toEqual([
+      { type: "reasoning", text: "omp error: 503 upstream busy" },
+    ]);
   });
 });
 
