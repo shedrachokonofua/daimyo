@@ -7,6 +7,10 @@ use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
 
+/// The `Ready` reason of a revision retired because its agent was deleted
+/// (§6.5).
+pub const AGENT_DELETED: &str = "AgentDeleted";
+
 /// A CR kind the config controller mirrors into the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MirroredKind {
@@ -15,8 +19,9 @@ pub enum MirroredKind {
     /// `Project`: the `projects` row.
     Project,
     /// `Agent`: the `agents` row and its `agent_endpoints`. Revisions stay
-    /// (tasks and history name them); a recreated agent numbers its next
-    /// revision after the newest kept one.
+    /// (tasks and history name them) but are retired, so they never resolve
+    /// again; a recreated agent numbers its next revision after the newest
+    /// kept one and never reuses an id.
     Agent,
     /// `ConfigBundle`: every mirrored version.
     ConfigBundle,
@@ -66,8 +71,16 @@ pub async fn delete(
                 org_id,
                 name
             )
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
+            let ready = serde_json::to_value(daimyo_types::crd::Condition::new(
+                "Ready",
+                "False",
+                AGENT_DELETED,
+                "the agent was deleted; the revision is kept for history",
+            ))
+            .expect("a condition is JSON");
+            crate::revisions::retire_all(conn, org_id, name, &ready).await?;
         }
         MirroredKind::ConfigBundle => {
             sqlx::query!(

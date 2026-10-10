@@ -183,13 +183,26 @@ async fn a_deleted_agent_is_not_found_and_a_recreated_one_numbers_on() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
-        daimyo_store::revisions::list(&mut tx, ORG, "echo")
-            .await
+    let kept = daimyo_store::revisions::list(&mut tx, ORG, "echo")
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1, "revisions stay for history");
+    assert!(
+        !kept[0].ready && kept[0].retired_at.is_some(),
+        "but retired: {kept:?}"
+    );
+    assert!(
+        kept[0]
+            .conditions
+            .as_array()
             .unwrap()
-            .len(),
-        1,
-        "revisions stay for history"
+            .iter()
+            .any(|condition| {
+                condition["type"] == "Ready"
+                    && condition["status"] == "False"
+                    && condition["reason"] == daimyo_store::mirror::AGENT_DELETED
+            }),
+        "{kept:?}"
     );
 
     // Created again, the agent's next revision is not a reused id.
@@ -208,6 +221,18 @@ async fn a_deleted_agent_is_not_found_and_a_recreated_one_numbers_on() {
             .await
             .unwrap(),
         2
+    );
+    // The recreated agent's endpoint pinning the old r-1 resolves nothing.
+    daimyo_store::endpoints::upsert(&mut tx, ORG, "echo", "stable", "r-1", None, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(
+            resolve(&store, "echo").await,
+            Err(ResolveError::NotReady { .. })
+        ),
+        "a retired revision never resolves"
     );
 }
 

@@ -15,12 +15,16 @@ pub struct RevisionRow {
     pub content_hash: String,
     /// The compiled revision.
     pub compiled: Value,
-    /// Whether validation passed and tasks may pin this revision.
+    /// Whether validation passed and tasks may pin this revision. Always
+    /// `false` once the revision is retired.
     pub ready: bool,
     /// Status conditions as a JSON array.
     pub conditions: Value,
     /// When the revision was compiled.
     pub created_at: DateTime<Utc>,
+    /// When the revision's agent was deleted (§6.5). A retired revision is
+    /// kept for history but never resolves again, pinned or `latest`.
+    pub retired_at: Option<DateTime<Utc>>,
 }
 
 /// Inserts a revision row; an existing id is left untouched.
@@ -58,7 +62,7 @@ pub async fn get(
 ) -> Result<Option<RevisionRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, content_hash, compiled, ready, conditions, created_at
+        SELECT id, content_hash, compiled, ready, conditions, created_at, retired_at
         FROM revisions
         WHERE org_id = $1 AND agent = $2 AND id = $3
         "#,
@@ -75,10 +79,11 @@ pub async fn get(
         ready: row.ready,
         conditions: row.conditions,
         created_at: row.created_at,
+        retired_at: row.retired_at,
     }))
 }
 
-/// Reads the newest ready revision of an agent.
+/// Reads the newest ready revision of an agent; retired ones never count.
 pub async fn latest_ready(
     conn: &mut PgConnection,
     org_id: &str,
@@ -86,9 +91,9 @@ pub async fn latest_ready(
 ) -> Result<Option<RevisionRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, content_hash, compiled, ready, conditions, created_at
+        SELECT id, content_hash, compiled, ready, conditions, created_at, retired_at
         FROM revisions
-        WHERE org_id = $1 AND agent = $2 AND ready
+        WHERE org_id = $1 AND agent = $2 AND ready AND retired_at IS NULL
         ORDER BY revision_number(id) DESC, id DESC
         LIMIT 1
         "#,
@@ -104,14 +109,16 @@ pub async fn latest_ready(
         ready: row.ready,
         conditions: row.conditions,
         created_at: row.created_at,
+        retired_at: row.retired_at,
     }))
 }
 
-/// Lists every revision of an agent, newest revision number first.
+/// Lists every revision of an agent, retired ones included, newest revision
+/// number first.
 pub async fn list(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<Vec<RevisionRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, content_hash, compiled, ready, conditions, created_at
+        SELECT id, content_hash, compiled, ready, conditions, created_at, retired_at
         FROM revisions
         WHERE org_id = $1 AND agent = $2
         ORDER BY revision_number(id) DESC, id DESC
@@ -130,11 +137,14 @@ pub async fn list(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<
             ready: row.ready,
             conditions: row.conditions,
             created_at: row.created_at,
+            retired_at: row.retired_at,
         })
         .collect())
 }
 
 /// Marks a revision ready (or not) and records its conditions.
+///
+/// A retired revision is left alone: it never becomes ready again.
 pub async fn set_ready(
     conn: &mut PgConnection,
     org_id: &str,
@@ -147,7 +157,7 @@ pub async fn set_ready(
         r#"
         UPDATE revisions
         SET ready = $4, conditions = $5
-        WHERE org_id = $1 AND agent = $2 AND id = $3
+        WHERE org_id = $1 AND agent = $2 AND id = $3 AND retired_at IS NULL
         "#,
         org_id,
         agent,
@@ -158,4 +168,35 @@ pub async fn set_ready(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Retires every live revision of `agent` because the agent was deleted
+/// (§6.5): the rows stay for history, are no longer ready, and their `Ready`
+/// condition is replaced by `ready_condition`. Returns how many were retired.
+pub async fn retire_all(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    ready_condition: &Value,
+) -> Result<u64> {
+    let done = sqlx::query!(
+        r#"
+        UPDATE revisions
+        SET retired_at = now(),
+            ready = false,
+            conditions = COALESCE(
+                (SELECT jsonb_agg(condition)
+                 FROM jsonb_array_elements(conditions) AS condition
+                 WHERE condition->>'type' <> 'Ready'),
+                '[]'::jsonb
+            ) || jsonb_build_array($3::jsonb)
+        WHERE org_id = $1 AND agent = $2 AND retired_at IS NULL
+        "#,
+        org_id,
+        agent,
+        ready_condition
+    )
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
 }

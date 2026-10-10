@@ -115,7 +115,7 @@ pub struct RevisionView {
     pub id: RevisionId,
     /// SHA-256 of the revision's canonical content.
     pub content_hash: String,
-    /// Whether the revision is ready to run.
+    /// Whether the revision is ready to run; never for a retired revision.
     pub ready: bool,
     /// The conditions the compiler recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -124,6 +124,11 @@ pub struct RevisionView {
     /// When the revision was created.
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
+    /// When the revision was retired because its agent was deleted (§6.5).
+    /// A retired revision is kept for history and never runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub retired_at: Option<DateTime<Utc>>,
 }
 
 /// One endpoint of an agent, as the agents routes return it.

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE revisions\n        SET retired_at = now(),\n            ready = false,\n            conditions = COALESCE(\n                (SELECT jsonb_agg(condition)\n                 FROM jsonb_array_elements(conditions) AS condition\n                 WHERE condition->>'type' <> 'Ready'),\n                '[]'::jsonb\n            ) || jsonb_build_array($3::jsonb)\n        WHERE org_id = $1 AND agent = $2 AND retired_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "26a80755aa597d4935b50992e4c3a5c61f3f2466c9864569c09ac085f43f97e6"
+}

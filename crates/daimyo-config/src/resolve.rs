@@ -28,7 +28,8 @@ pub enum ResolveError {
         /// Endpoint name.
         endpoint: String,
     },
-    /// The endpoint names a revision that is missing or not ready.
+    /// The endpoint names a revision that is missing, not ready, or retired
+    /// (its agent was deleted, §6.5).
     #[error("endpoint {endpoint} of {agent} has no ready revision")]
     NotReady {
         /// Agent name.
@@ -44,8 +45,9 @@ pub enum ResolveError {
 /// was upserted, so this reads that row. When the row carries a canary,
 /// `rng` draws `0..100` and the canary wins when the draw is strictly below
 /// `canary_weight`: weight 0 never selects it, weight 100 always does. A
-/// canary that is not ready falls back to the stable revision. An agent
-/// with no mirrored row is [`ResolveError::AgentNotFound`].
+/// canary that is not ready falls back to the stable revision. A retired
+/// revision (one a deleted agent of the same name compiled) never resolves.
+/// An agent with no mirrored row is [`ResolveError::AgentNotFound`].
 pub async fn resolve_endpoint(
     conn: &mut PgConnection,
     org: &str,
@@ -71,7 +73,7 @@ pub async fn resolve_endpoint(
             picked
                 && revisions::get(conn, org, agent, canary)
                     .await?
-                    .is_some_and(|revision| revision.ready)
+                    .is_some_and(|revision| runnable(&revision))
         }
         _ => false,
     };
@@ -84,12 +86,18 @@ pub async fn resolve_endpoint(
 
     let revision = revisions::get(conn, org, agent, &id).await?;
     match revision {
-        Some(revision) if revision.ready => Ok(parse_revision(&revision.id)?),
+        Some(revision) if runnable(&revision) => Ok(parse_revision(&revision.id)?),
         _ => Err(ResolveError::NotReady {
             agent: agent.to_owned(),
             endpoint: endpoint.to_owned(),
         }),
     }
+}
+
+/// Whether new work may pin `revision`: ready, and not retired by a delete
+/// of its agent (§6.5).
+fn runnable(revision: &revisions::RevisionRow) -> bool {
+    revision.ready && revision.retired_at.is_none()
 }
 
 fn parse_revision(id: &str) -> Result<RevisionId, ResolveError> {
@@ -152,7 +160,7 @@ async fn current_ready(
     };
     Ok(revisions::get(conn, org, agent, &current)
         .await?
-        .filter(|row| row.ready)
+        .filter(runnable)
         .map(|row| row.id))
 }
 

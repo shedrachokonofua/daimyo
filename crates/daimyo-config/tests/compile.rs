@@ -566,6 +566,122 @@ async fn an_endpoint_removed_from_the_spec_is_deleted() {
     }
 }
 
+/// The aether regression (§6.5): an Agent deleted and created again under the
+/// same name with the same content compiles a fresh revision, and an endpoint
+/// pinning the deleted agent's `r-1` resolves nothing, even after an
+/// attestation recheck.
+#[tokio::test]
+async fn a_recreated_agent_never_resolves_a_retired_revision() {
+    let store = fresh_store().await;
+    let schemas = InMemorySchemas::new();
+    let spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    let bundles = bundle(&[(1, json!({"n": 1}))]);
+    let (first, _) = reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        Some(&bundles),
+        &open_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.revision().map(RevisionId::as_str), Some("r-1"));
+
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::mirror::delete(
+        &mut tx,
+        daimyo_store::mirror::MirroredKind::Agent,
+        org().as_str(),
+        agent_name().as_str(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Created again with the same content, `stable` pinned to the old `r-1`.
+    let mut pinned = spec.clone();
+    pinned.endpoints.insert(
+        "stable".to_owned(),
+        EndpointSpec {
+            revision: RevisionRef::Pinned(RevisionId::new("r-1").unwrap()),
+            weight: None,
+        },
+    );
+    let (recreated, _) = reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        1,
+        &pinned,
+        Some(&bundles),
+        &open_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recreated,
+        ReconcileOutcome::Compiled {
+            revision: RevisionId::new("r-2").unwrap(),
+            ready: true,
+        },
+        "the same content compiles afresh instead of reviving the retired r-1"
+    );
+    daimyo_config::recheck_attestations(&store, &org(), &agent_name(), false)
+        .await
+        .unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        agent_name().as_str(),
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await;
+    assert!(
+        matches!(resolved, Err(daimyo_config::ResolveError::NotReady { .. })),
+        "a retired pin resolves nothing: {resolved:?}"
+    );
+    let retired = daimyo_store::revisions::get(&mut tx, "seven30", "echo", "r-1")
+        .await
+        .unwrap()
+        .expect("r-1 is kept for history");
+    assert!(
+        !retired.ready && retired.retired_at.is_some(),
+        "{retired:?}"
+    );
+    drop(tx);
+
+    // Back on `latest`, the recreated agent runs its own revision.
+    reconcile_agent(
+        &store,
+        &schemas,
+        &org(),
+        &agent_name(),
+        2,
+        &spec,
+        Some(&bundles),
+        &open_config(),
+    )
+    .await
+    .unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        agent_name().as_str(),
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.as_str(), "r-2");
+}
+
 #[tokio::test]
 async fn canary_weight_boundaries_are_exact() {
     let store = fresh_store().await;

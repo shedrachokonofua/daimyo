@@ -386,6 +386,10 @@ pub async fn recheck_attestations(
     let rows = daimyo_store::revisions::list(&mut tx, org.as_str(), agent_name.as_str()).await?;
     let mut changed = 0;
     for row in &rows {
+        if row.retired_at.is_some() {
+            // A deleted agent's revision stays retired (§6.5).
+            continue;
+        }
         let Ok(compiled): Result<compile::CompiledRevision, _> =
             serde_json::from_value(row.compiled.clone())
         else {
@@ -549,6 +553,10 @@ async fn bundle_contents(
 }
 
 /// Walks an agent's revisions from `r-1` upward; agents accumulate few of them.
+///
+/// Retired revisions (a deleted agent's, §6.5) never match: an agent created
+/// again with the same content compiles a fresh revision instead of reviving
+/// a retired one.
 async fn find_by_hash(
     conn: &mut PgConnection,
     org: &str,
@@ -560,7 +568,7 @@ async fn find_by_hash(
     while let Ok(id) = RevisionId::from_number(number) {
         match daimyo_store::revisions::get(conn, org, agent, id.as_str()).await? {
             Some(row) => {
-                if row.content_hash == hash {
+                if row.content_hash == hash && row.retired_at.is_none() {
                     found = Some(row.id);
                 }
                 number += 1;

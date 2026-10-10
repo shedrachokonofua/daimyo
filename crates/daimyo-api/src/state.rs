@@ -605,10 +605,11 @@ pub(crate) async fn agent_revisions(
             Ok(RevisionView {
                 id: RevisionId::new(row.id).map_err(|err| unavailable(err.to_string()))?,
                 content_hash: row.content_hash,
-                ready: row.ready,
+                ready: row.ready && row.retired_at.is_none(),
                 conditions: serde_json::from_value(row.conditions)
                     .map_err(|err| unavailable(format!("stored conditions: {err}")))?,
                 created_at: row.created_at,
+                retired_at: row.retired_at,
             })
         })
         .collect()

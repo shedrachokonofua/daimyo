@@ -1608,6 +1608,40 @@ async fn a_deleted_agent_refuses_new_tasks_as_not_found() {
     assert_eq!(problem.status(), 404);
 }
 
+/// The aether regression: a deleted agent's revisions are retired, so an
+/// agent created again under the same name whose endpoint pins `r-1` runs
+/// nothing the deleted agent compiled.
+#[tokio::test]
+async fn a_recreated_agent_pinning_a_retired_revision_refuses_new_tasks() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::mirror::delete(
+        &mut tx,
+        daimyo_store::mirror::MirroredKind::Agent,
+        ORG,
+        AGENT,
+    )
+    .await
+    .expect("agent rows removed");
+    daimyo_store::agents::upsert(&mut tx, ORG, PROJECT, AGENT, &json!({}), 1)
+        .await
+        .expect("agent created again");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
+        .await
+        .expect("endpoint pins r-1");
+    tx.commit().await.expect("commit");
+    let problem = harness
+        .admission(Duration::from_secs(30))
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect_err("r-1 is retired");
+    assert_eq!(problem.kind, ProblemKind::RevisionNotReady);
+    assert_eq!(problem.status(), 409);
+}
+
 #[tokio::test]
 async fn killing_the_engine_mid_task_lets_another_replica_finish_it() {
     let harness = Harness::new(None).await;

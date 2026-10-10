@@ -843,6 +843,72 @@ async fn the_agents_route_lists_the_seeded_agent() {
 }
 
 #[tokio::test]
+async fn the_agent_view_lists_a_deleted_agents_revisions_as_retired() {
+    let fixture = Fixture::new().await;
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    daimyo_store::mirror::delete(
+        &mut tx,
+        daimyo_store::mirror::MirroredKind::Agent,
+        ORG,
+        AGENT,
+    )
+    .await
+    .expect("the agent is deleted");
+    // Created again: its first revision numbers after the retired r-1.
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(agent_spec()).unwrap(),
+        1,
+    )
+    .await
+    .expect("the agent is written again");
+    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-2", &compiled_revision())
+        .await
+        .expect("the revision is written");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-2", true, &json!([]))
+        .await
+        .expect("the revision is ready");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-2", None, None)
+        .await
+        .expect("the endpoint is written");
+    tx.commit().await.expect("commit");
+
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/agents/{AGENT}"),
+            Some(&fixture.token("alice")),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let revisions = body["items"][0]["revisions"]
+        .as_array()
+        .expect("revisions")
+        .clone();
+    let by_id = |id: &str| {
+        revisions
+            .iter()
+            .find(|revision| revision["id"] == id)
+            .unwrap_or_else(|| panic!("revision {id} is listed"))
+            .clone()
+    };
+    let retired = by_id("r-1");
+    assert_eq!(retired["ready"], false, "a retired revision is not ready");
+    assert!(
+        retired["retiredAt"].is_string(),
+        "and says when it retired: {retired}"
+    );
+    let live = by_id("r-2");
+    assert_eq!(live["ready"], true);
+    assert!(live.get("retiredAt").is_none(), "{live}");
+}
+
+#[tokio::test]
 async fn the_openid_configuration_is_served_without_a_token() {
     let fixture = Fixture::new().await;
     let response = fixture
