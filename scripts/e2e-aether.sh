@@ -845,8 +845,10 @@ for c in spec["containers"] + spec.get("initContainers", []):
 assert spec.get("automountServiceAccountToken") is False
 print("volumes:", [list(v.keys()) for v in spec.get("volumes", [])], "(no secret/projected)")
 with open(sys.argv[1] + ".sandbox", "w") as fh:
+    # Newline-terminated: `read` returns 1 at EOF without one, which set -e
+    # turns into a silent exit.
     fh.write(pod["metadata"]["labels"]["daimyo.shdr.ch/sandbox"] + " " + pod["metadata"]["name"]
-             + " " + spec.get("nodeName", ""))
+             + " " + spec.get("nodeName", "") + "\n")
 EOF
   read -r SANDBOX_ID SANDBOX_POD SANDBOX_NODE < "$WORK/sandboxpod.json.sandbox"
   [ -s "$WORK/sandbox-kernel.txt" ] || fail "could not exec into sandbox pod $SANDBOX_POD while it ran"
