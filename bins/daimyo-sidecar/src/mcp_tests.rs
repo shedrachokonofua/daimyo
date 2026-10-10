@@ -91,18 +91,48 @@ type ReplyBody = Either<
 >;
 
 /// Serves the fake MCP upstream on an ephemeral port and returns its base URL.
+///
+/// `/moved` answers 307 with this server's absolute `/mcp` URL, as Deskplane
+/// redirects; `/loop` redirects to itself forever. Both also answer with a
+/// trailing slash, so neither depends on how the sidecar joins the grant URL.
 async fn spawn_upstream(upstream: Arc<McpUpstream>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let moved = format!("{base}/mcp");
+    let moved_slash = moved.clone();
     let app = axum::Router::new()
         .route("/mcp", axum::routing::post(answer))
         .route("/mcp/", axum::routing::post(answer))
+        .route("/moved", axum::routing::any(move || redirect(moved.clone())))
+        .route("/moved/", axum::routing::any(move || redirect(moved_slash.clone())))
+        .route("/loop", axum::routing::any(|| redirect("/loop".to_owned())))
+        .route("/loop/", axum::routing::any(|| redirect("/loop/".to_owned())))
         .fallback(answer)
         .with_state(upstream);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    base
+}
+
+/// Serves a 307 to `location` on every path and returns its base URL.
+async fn spawn_redirector(location: String) -> String {
+    let app = axum::Router::new().fallback(move || redirect(location.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
     format!("http://127.0.0.1:{port}")
+}
+
+/// A 307 to `location`.
+async fn redirect(location: String) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(axum::http::header::LOCATION, location)
+        .body(axum::body::Body::empty())
+        .unwrap()
 }
 
 /// One fake MCP server request: record, then answer.
@@ -543,6 +573,119 @@ async fn no_secret_appears_in_the_logs() {
         !captured.contains("Bearer"),
         "an authorization value leaked: {captured}"
     );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// POSTs one JSON-RPC request through the sidecar; the status, headers and body.
+async fn post(body: &serde_json::Value) -> (StatusCode, http::HeaderMap, Bytes) {
+    let request = Request::builder()
+        .method(hyper::http::Method::POST)
+        .uri(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(body).unwrap())))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    (parts.status, parts.headers, body)
+}
+
+/// A grant URL that answers 307 to the real endpoint on the same origin: the
+/// agent sees the endpoint's 200, never the redirect, and the replay keeps
+/// the POST, its body and the credential.
+async fn assert_same_origin_redirect_is_followed(tools: Option<Vec<String>>) {
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let filtered = tools.is_some();
+    let (shutdown, handle, _server) = start(mcp_grants(&format!("{base}/moved"), tools)).await;
+
+    let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let (status, headers, body) = post(&request).await;
+    assert_eq!(status, StatusCode::OK, "the redirect was not followed");
+    assert_eq!(
+        headers.get(http::header::LOCATION),
+        None,
+        "the upstream's Location reached the agent"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let names: Vec<&str> = json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let expected = if filtered {
+        vec!["browser_open"]
+    } else {
+        vec!["browser_open", "browser_scrape", "desktop_delete"]
+    };
+    assert_eq!(names, expected);
+    assert_eq!(
+        *upstream.requests.lock().await,
+        vec![request],
+        "the POST and its body were replayed to the endpoint"
+    );
+    assert_eq!(
+        upstream.authorization.lock().await.as_deref(),
+        Some(format!("Bearer {MCP_TOKEN}").as_str()),
+        "the credential stays on a same-origin redirect"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn same_origin_redirect_is_followed_with_an_allowlist() {
+    assert_same_origin_redirect_is_followed(Some(vec!["browser_open".into()])).await;
+}
+
+#[tokio::test]
+async fn same_origin_redirect_is_followed_without_an_allowlist() {
+    assert_same_origin_redirect_is_followed(None).await;
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_is_refused_with_502() {
+    let elsewhere = McpUpstream::new();
+    let other = spawn_upstream(Arc::clone(&elsewhere)).await;
+    let redirector = spawn_redirector(format!("{other}/mcp")).await;
+    let (shutdown, handle, _server) = start(mcp_grants(&format!("{redirector}/mcp"), None)).await;
+
+    let (status, headers, body) = post(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(headers.get(http::header::LOCATION), None);
+    assert_eq!(&body[..], b"upstream redirect refused");
+    assert_eq!(
+        elsewhere.request_count().await,
+        0,
+        "the cross-origin target was never contacted"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn redirect_loop_is_bounded() {
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) =
+        start(unauthenticated_mcp_grants(&format!("{base}/loop"), None)).await;
+
+    let (status, headers, body) = post(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(headers.get(http::header::LOCATION), None);
+    assert_eq!(&body[..], b"upstream redirect refused");
+    assert_eq!(upstream.request_count().await, 0);
 
     shutdown.cancel();
     handle.join().unwrap();

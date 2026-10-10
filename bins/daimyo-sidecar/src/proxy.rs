@@ -68,8 +68,9 @@ pub async fn dispatch(
 /// The inbound `Authorization` and `x-api-key` headers are removed before the
 /// grant's credential is set, so a client can never override or observe it.
 /// Request and response bodies are streamed as frames and never buffered — except on the MCP
-/// grant, where a set tool allowlist needs the request body to decide, and
-/// the response body to filter `tools/list` (§9.1).
+/// grant, which reads the request body whole so a set tool allowlist can decide
+/// and a same-origin redirect can replay it, and reads JSON responses whole to
+/// filter `tools/list` (§9.1).
 pub async fn forward(
     route: &ProxyRoute,
     target: &str,
@@ -88,39 +89,29 @@ pub async fn forward(
         }
     };
 
-    // An MCP grant with a tool allowlist inspects JSON-RPC bodies (§9.1).
-    let Some(tools) = mcp_tools(route) else {
-        return forward_plain(
+    if matches!(route.rule, crate::config::PathRule::Mcp { .. }) {
+        let tools = route.tools.clone().filter(|tools| !tools.is_empty());
+        return crate::mcp::forward(
             route,
             target,
-            client,
+            &buffered_client(),
             upstream_uri,
             request,
-            method,
+            tools,
             started,
         )
         .await;
-    };
-    crate::mcp::forward_filtered(
+    }
+    forward_plain(
         route,
         target,
-        &buffered_client(),
+        client,
+        upstream_uri,
         request,
-        tools,
         method,
         started,
     )
     .await
-}
-
-/// The MCP grant's allowlist when `route` is an enforcing mcp route.
-fn mcp_tools(route: &ProxyRoute) -> Option<Vec<String>> {
-    // Only the mcp rule lands here with `tools` set; other kinds leave it None.
-    if matches!(route.rule, crate::config::PathRule::Mcp { .. }) {
-        route.tools.clone().filter(|tools| !tools.is_empty())
-    } else {
-        None
-    }
 }
 
 /// The unfiltered path every other grant takes.
@@ -170,7 +161,7 @@ enum ProxyBodyInner {
 
 impl ProxyBody {
     /// Streams an upstream response body without buffering it.
-    fn upstream(body: Incoming) -> Self {
+    pub(crate) fn upstream(body: Incoming) -> Self {
         Self {
             inner: ProxyBodyInner::Upstream(body),
         }
@@ -231,7 +222,9 @@ impl Body for ProxyBody {
 ///
 /// The request path is appended to the upstream's directory: an upstream of
 /// `http://gw/v1` and a request for `/chat/completions` yield
-/// `http://gw/v1/chat/completions`.
+/// `http://gw/v1/chat/completions`. An empty path addresses the upstream URL
+/// itself, as the mcp grant does: `http://mcp/mcp` stays `http://mcp/mcp`
+/// (§9.1), where a trailing slash would draw a redirect.
 pub fn join_upstream(
     base: &http::Uri,
     path_and_query: &str,
@@ -240,11 +233,16 @@ pub fn join_upstream(
         Some((path, query)) => (path, Some(query)),
         None => (path_and_query, None),
     };
-    let mut joined = base.path().trim_end_matches('/').to_owned();
-    if !path.starts_with('/') {
-        joined.push('/');
-    }
-    joined.push_str(path);
+    let mut joined = if path.is_empty() {
+        base.path().to_owned()
+    } else {
+        let mut joined = base.path().trim_end_matches('/').to_owned();
+        if !path.starts_with('/') {
+            joined.push('/');
+        }
+        joined.push_str(path);
+        joined
+    };
     if joined.is_empty() {
         joined.push('/');
     }
@@ -305,5 +303,25 @@ mod tests {
             join_upstream(&base, "/chat").unwrap(),
             "http://gw.internal/v1/chat"
         );
+    }
+
+    #[test]
+    fn an_empty_path_is_the_upstream_url_itself() {
+        let base: http::Uri = "http://deskplane-mcp.deskplane.svc:8100/mcp".parse().unwrap();
+        assert_eq!(
+            join_upstream(&base, "").unwrap(),
+            "http://deskplane-mcp.deskplane.svc:8100/mcp"
+        );
+        assert_eq!(
+            join_upstream(&base, "?session=1").unwrap(),
+            "http://deskplane-mcp.deskplane.svc:8100/mcp?session=1"
+        );
+        let slashed: http::Uri = "http://mcp.internal/mcp/".parse().unwrap();
+        assert_eq!(
+            join_upstream(&slashed, "").unwrap(),
+            "http://mcp.internal/mcp/"
+        );
+        let root: http::Uri = "http://mcp.internal:8100".parse().unwrap();
+        assert_eq!(join_upstream(&root, "").unwrap(), "http://mcp.internal:8100/");
     }
 }

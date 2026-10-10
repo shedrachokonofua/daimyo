@@ -1,5 +1,5 @@
 //! The MCP grant's tool allowlist, enforced on `tools/list` and `tools/call`
-//! (§9.1).
+//! (§9.1), and the grant's forwarding.
 //!
 //! A grant that sets `tools` only forwards JSON-RPC traffic the allowlist
 //! permits:
@@ -9,8 +9,13 @@
 //! - `tools/list` responses — JSON or SSE-framed — are filtered to the
 //!   allowed tools, so the agent never learns the rest exist.
 //!
-//! Everything else passes through untouched. With no allowlist the module is
-//! not consulted at all, so SSE and JSON responses stream unbuffered.
+//! Everything else passes through untouched. With no allowlist, SSE and JSON
+//! responses stream unbuffered.
+//!
+//! Every MCP request body is read whole (bounded), and the sidecar never
+//! relays an upstream redirect: same-origin redirects are followed here, and
+//! any other answers 502, so a `Location` naming the upstream never reaches
+//! the agent ([`send_following`]).
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Request, Response, StatusCode, header};
@@ -29,6 +34,9 @@ const METHOD_TOOLS_CALL: &str = "tools/call";
 /// How large a request or JSON response body may be to inspect (§9.1 tools
 /// lists are small; anything bigger is refused rather than truncated).
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// The most same-origin redirects one MCP request follows before a 502.
+const MAX_REDIRECTS: usize = 5;
 
 /// What the allowlist decided about one request body.
 #[derive(Debug)]
@@ -200,27 +208,31 @@ fn filter_tools_value(tools: &[String], entry: &Value) -> Option<Value> {
     Some(new_entry)
 }
 
-/// Forwards one MCP request with the allowlist enforced (§9.1).
+/// Forwards one MCP request to `upstream_uri` (§9.1).
 ///
-/// `tools` is non-empty (the caller checked). The request body is read
-/// whole (bounded) so denied calls can be answered locally; JSON responses
-/// are read whole to filter `tools/list`, and SSE responses stream through
-/// [`FilteredSseBody`], one frame at a time.
-pub async fn forward_filtered(
+/// The request body is read whole (bounded), so denied calls can be answered
+/// locally and a 307/308 redirect can replay it. `tools`, when set, is the
+/// non-empty allowlist: JSON responses are then read whole to filter
+/// `tools/list`, and SSE responses stream through [`FilteredSseBody`], one
+/// frame at a time. Without it, responses stream unbuffered.
+pub async fn forward(
     route: &crate::config::ProxyRoute,
     target: &str,
     client: &crate::proxy::BufferedClient,
+    upstream_uri: http::Uri,
     request: Request<Incoming>,
-    tools: Vec<String>,
-    method: http::Method,
+    tools: Option<Vec<String>>,
     started: std::time::Instant,
 ) -> Response<ProxyBody> {
+    let method = request.method().clone();
     let (mut parts, body) = request.into_parts();
     let Some(bytes) = read_bounded(body).await else {
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
         return too_large();
     };
-    if let Verdict::Denied(errors) = check_request(&tools, &bytes) {
+    if let Some(tools) = &tools
+        && let Verdict::Denied(errors) = check_request(tools, &bytes)
+    {
         // A denied call never reaches the upstream.
         crate::proxy::record(
             &method,
@@ -236,25 +248,19 @@ pub async fn forward_filtered(
     parts.headers.remove(header::HOST);
     route.credential.apply(&mut parts.headers);
     // `Mcp-Session-Id` and `Accept` pass through with every other header.
-    let mut upstream = Request::from_parts(parts, Full::new(bytes.clone()));
-    match crate::proxy::join_upstream(&route.upstream, target) {
-        Ok(uri) => *upstream.uri_mut() = uri,
-        Err(error) => {
-            crate::proxy::record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
-            tracing::debug!(error = %error, "rejecting request with an unjoinable target");
-            return crate::proxy::problem(StatusCode::BAD_GATEWAY, "bad gateway");
-        }
-    };
-
-    let response = match client.request(upstream).await {
+    let response = match send_following(client, &parts, bytes, upstream_uri).await {
         Ok(response) => response,
-        Err(error) => {
+        Err(refusal) => {
             crate::proxy::record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
-            tracing::debug!(error = %error, "upstream request failed");
-            return crate::proxy::problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            return crate::proxy::problem(StatusCode::BAD_GATEWAY, refusal.message());
         }
     };
     let status = response.status();
+    let Some(tools) = tools else {
+        let bytes = response.body().size_hint().lower();
+        crate::proxy::record(&method, target, status, bytes, started);
+        return response.map(ProxyBody::upstream);
+    };
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -293,6 +299,102 @@ pub async fn forward_filtered(
             Response::from_parts(parts, body)
         }
     }
+}
+
+/// Why the sidecar answered an MCP request with its own 502.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The upstream exchange failed.
+    Unreachable,
+    /// The upstream redirected off its origin, without a usable `Location`,
+    /// with a status no client follows, or more than [`MAX_REDIRECTS`] times.
+    Redirect,
+}
+
+impl Refusal {
+    /// The 502 body; it never names the upstream.
+    fn message(self) -> &'static str {
+        match self {
+            Refusal::Unreachable => "bad gateway",
+            Refusal::Redirect => "upstream redirect refused",
+        }
+    }
+}
+
+/// Sends the prepared request to `uri`, following same-origin redirects.
+///
+/// The sidecar never relays an upstream redirect (§9.1): its `Location`
+/// names the upstream, which would steer the agent past the allowlist. 307
+/// and 308 replay the method and body; 303, and 301/302 after a POST,
+/// continue as a body-less GET (HEAD stays HEAD), as HTTP clients do
+/// (RFC 9110 §15.4). The credential stays attached because the origin does.
+/// A cross-origin `Location`, a missing or unparseable one, any other 3xx
+/// but 304, or a chain past [`MAX_REDIRECTS`] is refused.
+async fn send_following(
+    client: &crate::proxy::BufferedClient,
+    parts: &http::request::Parts,
+    mut body: Bytes,
+    mut uri: http::Uri,
+) -> Result<Response<Incoming>, Refusal> {
+    let mut method = parts.method.clone();
+    let mut headers = parts.headers.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let mut request = Request::new(Full::new(body.clone()));
+        *request.method_mut() = method.clone();
+        *request.uri_mut() = uri.clone();
+        *request.version_mut() = parts.version;
+        *request.headers_mut() = headers.clone();
+        let response = client.request(request).await.map_err(|error| {
+            tracing::debug!(error = %error, "upstream request failed");
+            Refusal::Unreachable
+        })?;
+        let status = response.status();
+        match status.as_u16() {
+            301 | 302 | 303 | 307 | 308 => {}
+            300 | 305 | 306 | 309..=399 => {
+                tracing::debug!(status = status.as_u16(), "refusing an upstream redirect");
+                return Err(Refusal::Redirect);
+            }
+            _ => return Ok(response),
+        }
+        let Some(next) = redirect_target(&uri, response.headers()) else {
+            tracing::debug!(
+                status = status.as_u16(),
+                "refusing a cross-origin or unusable upstream redirect"
+            );
+            return Err(Refusal::Redirect);
+        };
+        let becomes_get = (status == StatusCode::SEE_OTHER && method != http::Method::HEAD)
+            || (matches!(status.as_u16(), 301 | 302) && method == http::Method::POST);
+        if becomes_get {
+            method = http::Method::GET;
+            body = Bytes::new();
+            for name in [
+                header::CONTENT_LENGTH,
+                header::CONTENT_TYPE,
+                header::CONTENT_ENCODING,
+                header::TRANSFER_ENCODING,
+            ] {
+                headers.remove(name);
+            }
+        }
+        uri = next;
+    }
+    tracing::debug!(max = MAX_REDIRECTS, "refusing an over-long upstream redirect chain");
+    Err(Refusal::Redirect)
+}
+
+/// The redirect's `Location` resolved against `current`, when it stays on
+/// `current`'s origin (scheme, host and port).
+fn redirect_target(current: &http::Uri, headers: &http::HeaderMap) -> Option<http::Uri> {
+    let location = headers.get(header::LOCATION)?.to_str().ok()?;
+    let base = url::Url::parse(&current.to_string()).ok()?;
+    let mut next = base.join(location).ok()?;
+    if next.origin() != base.origin() {
+        return None;
+    }
+    next.set_fragment(None);
+    next.as_str().parse().ok()
 }
 
 /// A streaming SSE body whose `data:` frames are filtered as they arrive.
@@ -536,5 +638,39 @@ mod tests {
         assert_eq!(find_frame_end(b"data: 1\n\nnext"), Some(9));
         assert_eq!(find_frame_end(b"data: 1\r\n\r\nrest"), Some(11));
         assert_eq!(find_frame_end(b"data: 1\nx"), None);
+    }
+
+    fn location(value: &str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(header::LOCATION, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn same_origin_redirects_resolve() {
+        let current: http::Uri = "http://deskplane-mcp.deskplane.svc:8100/mcp".parse().unwrap();
+        assert_eq!(
+            redirect_target(&current, &location("/mcp/")).unwrap(),
+            "http://deskplane-mcp.deskplane.svc:8100/mcp/"
+        );
+        assert_eq!(
+            redirect_target(&current, &location("http://deskplane-mcp.deskplane.svc:8100/mcp?a=1#f"))
+                .unwrap(),
+            "http://deskplane-mcp.deskplane.svc:8100/mcp?a=1"
+        );
+        let default_port: http::Uri = "http://mcp.internal/mcp".parse().unwrap();
+        assert_eq!(
+            redirect_target(&default_port, &location("http://mcp.internal:80/v2")).unwrap(),
+            "http://mcp.internal/v2"
+        );
+    }
+
+    #[test]
+    fn cross_origin_and_unusable_redirects_are_refused() {
+        let current: http::Uri = "http://mcp.internal:8100/mcp".parse().unwrap();
+        for refused in ["http://evil.example/mcp", "http://mcp.internal:8101/mcp", "https://mcp.internal:8100/mcp", "//evil.example/mcp", "http://[::1"] {
+            assert_eq!(redirect_target(&current, &location(refused)), None, "{refused}");
+        }
+        assert_eq!(redirect_target(&current, &http::HeaderMap::new()), None);
     }
 }
