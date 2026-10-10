@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use daimyo_api::routes::router;
-use daimyo_api::{ApiState, BaselineAuthz, WorkflowSetup};
+use daimyo_api::{ApiState, BaselineAuthz, StoreAuthz, WorkflowSetup};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
@@ -174,6 +174,7 @@ struct Fixture {
     app: axum::Router,
     issuer: TestIssuer,
     base: String,
+    store: Store,
 }
 
 impl Fixture {
@@ -226,7 +227,8 @@ impl Fixture {
             archive: None,
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
-            authz: Arc::new(BaselineAuthz),
+            // Org `Policy` rows apply, so a test can add a `forbid`.
+            authz: Arc::new(StoreAuthz::new(store.share())),
             cfg: EngineConfig::default(),
             sandbox: None,
             workflow: None,
@@ -261,7 +263,12 @@ impl Fixture {
         tokio::spawn(async move {
             axum::serve(listener, served).await.ok();
         });
-        Self { app, issuer, base }
+        Self {
+            app,
+            issuer,
+            base,
+            store,
+        }
     }
 
     async fn call(&self, request: Request<Body>) -> axum::response::Response {
@@ -560,6 +567,152 @@ async fn another_principal_cannot_read_the_session() {
         ))
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// Sends one message to `session` as `token` and returns the turn's task id.
+async fn send_message(fixture: &Fixture, token: &str, session: &str, key: &str) -> String {
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(token),
+        Some(json!({ "input": { "text": "alice turn" } })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", key.parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The ids of the `items` a list route answers to `token`.
+async fn listed(fixture: &Fixture, token: &str, path: &str) -> Vec<String> {
+    let response = fixture.call(request("GET", path, Some(token), None)).await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    json_body(response).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// D9: the baseline keeps a session to its owner, so another org member must
+/// neither list it nor read its turns, which are its transcript (§11a.5).
+#[tokio::test]
+async fn another_principal_neither_lists_the_session_nor_reads_its_turns() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    let session = create_session(&fixture, &alice, "key-private").await;
+    let turn = send_message(&fixture, &alice, &session, "turn-private").await;
+    let own = create_session(&fixture, &bob, "key-bob").await;
+    // Newer than bob's, so bob's one-item page has to look past it.
+    let newer = create_session(&fixture, &alice, "key-newer").await;
+
+    let sessions = format!("/v1/sessions?org={ORG}");
+    let alices = listed(&fixture, &alice, &sessions).await;
+    assert!(alices.contains(&session) && alices.contains(&newer), "{alices:?}");
+    assert!(!alices.contains(&own), "alice lists bob's session: {alices:?}");
+    let bobs = listed(&fixture, &bob, &sessions).await;
+    assert_eq!(bobs, vec![own.clone()], "bob lists only his own session");
+    let first = listed(&fixture, &bob, &format!("{sessions}&limit=1")).await;
+    assert_eq!(first, vec![own], "a page refills past unreadable sessions");
+
+    for path in [format!("/v1/tasks/{turn}"), format!("/v1/tasks/{turn}/events")] {
+        let response = fixture.call(request("GET", &path, Some(&bob), None)).await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ),
+            "bob reads alice's turn at {path}: {}",
+            response.status()
+        );
+        let response = fixture
+            .call(request("GET", &path, Some(&alice), None))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "alice reads {path}");
+    }
+
+    let tasks = format!("/v1/tasks?org={ORG}");
+    assert!(listed(&fixture, &alice, &tasks).await.contains(&turn));
+    let bobs = listed(&fixture, &bob, &tasks).await;
+    assert!(!bobs.contains(&turn), "bob lists alice's turn: {bobs:?}");
+
+    let read = rpc(&fixture.base, &bob, "tasks/get", json!({ "id": turn }), "g-1").await;
+    assert!(
+        read.get("error").is_some() && read.get("result").is_none(),
+        "A2A tasks/get answers alice's turn to bob: {read}"
+    );
+    let read = rpc(&fixture.base, &alice, "tasks/get", json!({ "id": turn }), "g-2").await;
+    assert!(read.get("error").is_none(), "{read}");
+}
+
+/// Adds an org policy row; the store-backed authorizer reads it per request.
+async fn add_policy(fixture: &Fixture, name: &str, text: &str) {
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.expect("an org transaction");
+    daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, 1)
+        .await
+        .expect("the policy is written");
+    tx.commit().await.expect("the policy commits");
+}
+
+/// D9: a create carrying a message queues a turn, which is `session::use`; a
+/// `forbid` on it refuses the create instead of running the turn (§11a.5).
+#[tokio::test]
+async fn a_forbid_on_session_use_refuses_a_create_with_a_message() {
+    let fixture = Fixture::new().await;
+    add_policy(
+        &fixture,
+        "forbid-session-use",
+        r#"forbid (principal, action == Action::"session::use", resource is Session);"#,
+    )
+    .await;
+    let alice = fixture.token("alice");
+
+    let mut create = request(
+        "POST",
+        &sessions_path(),
+        Some(&alice),
+        Some(json!({ "operation": OPERATION, "message": { "text": "first" } })),
+    );
+    create
+        .headers_mut()
+        .insert("idempotency-key", "key-forbid".parse().unwrap());
+    let response = fixture.call(create).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let problem = json_body(response).await;
+    assert_eq!(problem["policies"], json!(["forbid-session-use"]), "{problem}");
+
+    let context = daimyo_types::ids::SessionId::generate().to_string();
+    let sent = rpc(
+        &fixture.base,
+        &alice,
+        "message/send",
+        message("m-forbid", &context, "first"),
+        "1",
+    )
+    .await;
+    assert!(sent.get("error").is_some(), "A2A bypasses the forbid: {sent}");
+
+    assert!(
+        listed(&fixture, &alice, &format!("/v1/sessions?org={ORG}"))
+            .await
+            .is_empty(),
+        "a refused create leaves no session behind"
+    );
+    assert!(
+        listed(&fixture, &alice, &format!("/v1/tasks?org={ORG}"))
+            .await
+            .is_empty(),
+        "a refused create runs no turn"
+    );
+    // The forbid names `session::use` only: a create without a message stands.
+    create_session(&fixture, &alice, "key-no-message").await;
 }
 
 #[tokio::test]

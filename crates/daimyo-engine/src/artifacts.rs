@@ -45,6 +45,7 @@ where
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = crate::admission::load_row(&mut tx, task).await?;
     let view = authorize_artifact_write(deps, principal, &row, name).await?;
+    authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionUse).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
     })?;
@@ -124,6 +125,7 @@ pub async fn read_artifact(
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = crate::admission::load_row(&mut tx, task).await?;
     let view = authorize_artifact_read(deps, principal, &row, name).await?;
+    authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionRead).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
     })?;
@@ -166,6 +168,33 @@ async fn org_bucket(
             Problem::new(ProblemKind::Unavailable)
                 .with_detail(format!("organization {org_id} has no storage bucket"))
         })
+}
+
+/// A session turn's artifacts belong to the session's transcript (§11a.5):
+/// anyone but the turn itself also needs `action` on the turn's session.
+async fn authorize_turn_artifact(
+    deps: &EngineDeps,
+    conn: &mut sqlx::postgres::PgConnection,
+    principal: &Principal,
+    row: &daimyo_store::tasks::TaskRow,
+    view: &crate::TaskView,
+    action: Action,
+) -> Result<(), Problem> {
+    let Some(session) = &row.session_id else {
+        return Ok(());
+    };
+    if principal.task_id().is_some_and(|id| id == &view.id) {
+        return Ok(());
+    }
+    crate::session::authorize_turn(
+        deps,
+        conn,
+        principal,
+        action,
+        session,
+        &daimyo_authz::AuthzContext::default(),
+    )
+    .await
 }
 
 /// Authorizes an artifact write: the task itself, or `task::read` on the task.

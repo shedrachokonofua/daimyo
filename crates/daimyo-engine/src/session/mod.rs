@@ -209,7 +209,10 @@ impl Sessions {
         principal: &Principal,
         req: &CreateSession,
     ) -> Result<SessionView, Problem> {
-        self.open(principal, &SessionId::generate(), req).await
+        let (view, _) = self
+            .open(principal, &SessionId::generate(), req, req.message.as_ref())
+            .await?;
+        Ok(view)
     }
 
     /// Creates the session with the caller's id and queues its first turn (§14.2).
@@ -225,32 +228,28 @@ impl Sessions {
         req: &CreateSession,
     ) -> Result<TurnView, Problem> {
         let input = req.message.clone().unwrap_or_else(|| json!({}));
-        let view = self.open(principal, id, req).await?;
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let row = load_row(&mut tx, &view.id).await?;
-        let turn = queue_turn(
-            &self.deps,
-            &mut tx,
-            principal,
-            &row,
-            &input,
-            false,
-            &req.idempotency_key,
-        )
-        .await?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(turn)
+        let (_, turn) = self.open(principal, id, req, Some(&input)).await?;
+        turn.ok_or_else(|| unavailable("the first turn was not queued"))
     }
 
-    /// Creates a session and, when `message` is set, its first turn (§11a.2).
+    /// Creates a session and, when `first` is set, queues it as the first turn
+    /// in the same transaction (§11a.2).
+    ///
+    /// Queuing a turn is `session::use` on the session, exactly as in
+    /// [`Sessions::send`], so a `forbid` on `session::use` refuses a create
+    /// that carries a message and nothing is created (§11a.5). A repeated
+    /// `idempotency_key` answers with the session it created only to a
+    /// principal that may read it (or use it, when a message comes along).
     async fn open(
         &self,
         principal: &Principal,
         id: &SessionId,
         req: &CreateSession,
-    ) -> Result<SessionView, Problem> {
+        first: Option<&Value>,
+    ) -> Result<(SessionView, Option<TurnView>), Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = admission::caller_context(&mut tx, principal).await;
 
         if let Some(existing) = idempotency::get(
             &mut tx,
@@ -262,7 +261,17 @@ impl Sessions {
         .map_err(unavailable)?
         {
             let id = parse("session", &existing)?;
-            return load_view(&mut tx, &id).await;
+            let row = load_row(&mut tx, &id).await?;
+            if first.is_none() {
+                authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller)
+                    .await?;
+            }
+            let turn = self
+                .first_turn(&mut tx, principal, &row, &caller, first, &req.idempotency_key)
+                .await?;
+            let view = load_view(&mut tx, &id).await?;
+            tx.commit().await.map_err(unavailable)?;
+            return Ok((view, turn));
         }
 
         let revision = resolve(&mut tx, req, endpoint).await?;
@@ -275,7 +284,6 @@ impl Sessions {
                 .with_detail(format!("agent {} does not serve sessions", req.agent)));
         };
 
-        let caller = admission::caller_context(&mut tx, principal).await;
         let decision = authorize(
             &self.deps,
             principal,
@@ -372,22 +380,33 @@ impl Sessions {
         .await
         .map_err(unavailable)?;
 
-        if let Some(input) = &req.message {
-            let row = load_row(&mut tx, &id).await?;
-            queue_turn(
-                &self.deps,
-                &mut tx,
-                principal,
-                &row,
-                input,
-                false,
-                &req.idempotency_key,
-            )
+        let row = load_row(&mut tx, &id).await?;
+        let turn = self
+            .first_turn(&mut tx, principal, &row, &caller, first, &req.idempotency_key)
             .await?;
-        }
         let view = load_view(&mut tx, &id).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        Ok((view, turn))
+    }
+
+    /// Queues `first` on the session `row` describes once `session::use` on
+    /// it is allowed; `None` queues nothing and authorizes nothing.
+    async fn first_turn(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        row: &sessions::SessionRow,
+        caller: &daimyo_authz::AuthzContext,
+        first: Option<&Value>,
+        key: &str,
+    ) -> Result<Option<TurnView>, Problem> {
+        let Some(input) = first else {
+            return Ok(None);
+        };
+        authorize_session(&self.deps, principal, Action::SessionUse, row, caller).await?;
+        queue_turn(&self.deps, conn, principal, row, input, false, key)
+            .await
+            .map(Some)
     }
 
     /// Queues a turn, interrupting the running one when asked (§11a.3).
@@ -435,7 +454,12 @@ impl Sessions {
         authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await
     }
 
-    /// Lists sessions newest first, authorized against the requested scope.
+    /// Lists the sessions the principal may read, newest first.
+    ///
+    /// `agent::read` gates the requested scope; each session is then
+    /// `session::read` on that session, so a principal sees only the sessions
+    /// it may read — by the baseline, its own (§11a.5). Pages are refilled past
+    /// the sessions it may not read, so a page is short only at the end.
     pub async fn list(
         &self,
         principal: &Principal,
@@ -462,27 +486,41 @@ impl Sessions {
         .or_deny()?;
 
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let limit = i64::from(query.limit.max(1));
-        let rows = sessions::list(
-            &mut tx,
-            &sessions::SessionFilter {
-                org: Some(&org),
-                agent: query.agent.as_ref(),
-                state: query.state,
-                cursor: query.cursor.as_deref(),
-                limit,
-            },
-        )
-        .await
-        .map_err(unavailable)?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in &rows {
-            items.push(SessionView::from_row(row)?);
+        let limit = query.limit.max(1) as usize;
+        let mut items = Vec::with_capacity(limit);
+        let mut cursor = query.cursor.clone();
+        let mut next_cursor = None;
+        'pages: loop {
+            let rows = sessions::list(
+                &mut tx,
+                &sessions::SessionFilter {
+                    org: Some(&org),
+                    agent: query.agent.as_ref(),
+                    state: query.state,
+                    cursor: cursor.as_deref(),
+                    limit: limit as i64,
+                },
+            )
+            .await
+            .map_err(unavailable)?;
+            for row in &rows {
+                match authorize_session(&self.deps, principal, Action::SessionRead, row, &caller)
+                    .await
+                {
+                    Ok(view) => items.push(view),
+                    Err(problem) if problem.kind == ProblemKind::PolicyDenied => continue,
+                    Err(problem) => return Err(problem),
+                }
+                if items.len() == limit {
+                    next_cursor = Some(row.id.clone());
+                    break 'pages;
+                }
+            }
+            if rows.len() < limit {
+                break;
+            }
+            cursor = rows.last().map(|row| row.id.clone());
         }
-        let full = rows.len() == limit as usize;
-        let next_cursor = full
-            .then(|| rows.last().map(|row| row.id.clone()))
-            .flatten();
         Ok(Page { items, next_cursor })
     }
 
@@ -1070,6 +1108,26 @@ async fn load_row(
 
 async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionView, Problem> {
     SessionView::from_row(&load_row(conn, id).await?)
+}
+
+/// Authorizes `action` on the session a turn task belongs to (§11a.5).
+///
+/// A turn's input, result and events are the session's transcript, so reading
+/// a turn task is `session::read` and acting on one is `session::use` on its
+/// session, on top of the task's own check.
+pub(crate) async fn authorize_turn(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    action: Action,
+    session: &str,
+    caller: &daimyo_authz::AuthzContext,
+) -> Result<(), Problem> {
+    let id = parse::<SessionId>("session", session)?;
+    let row = load_row(conn, &id).await?;
+    authorize_session(deps, principal, action, &row, caller)
+        .await
+        .map(drop)
 }
 
 /// Authorizes `action` on the session the row describes.

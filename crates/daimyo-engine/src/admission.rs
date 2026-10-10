@@ -9,6 +9,7 @@
 // admission signature for no runtime gain.
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -328,7 +329,15 @@ impl Admission {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, task).await?;
         let caller = caller_context(&mut tx, principal).await;
-        let view = authorize_task(&self.deps, principal, Action::TaskCancel, &row, &caller).await?;
+        let view = authorize_task(
+            &self.deps,
+            &mut tx,
+            principal,
+            Action::TaskCancel,
+            &row,
+            &caller,
+        )
+        .await?;
         if view.state.is_terminal() {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
                 "task {task} is {state}, which is terminal",
@@ -368,11 +377,13 @@ impl Admission {
     }
 
     /// Reads one task, authorized against the task's own org.
+    ///
+    /// A session turn also needs `session::read` on its session (§11a.5).
     pub async fn get(&self, principal: &Principal, task: &TaskId) -> Result<TaskView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, task).await?;
         let caller = caller_context(&mut tx, principal).await;
-        authorize_task(&self.deps, principal, Action::TaskRead, &row, &caller).await
+        authorize_task(&self.deps, &mut tx, principal, Action::TaskRead, &row, &caller).await
     }
 
     /// Lists tasks, newest first, authorized against the requested scope.
@@ -381,7 +392,9 @@ impl Admission {
     /// `policy-denied`, not an empty page. A listing has no single task, so the
     /// check is `agent::read` on the agent scope it reads from: agents that may
     /// not be read have no tasks to list, and the baseline permits cover users
-    /// and services inside their own org exactly.
+    /// and services inside their own org exactly. Session turns are then left
+    /// out unless the principal may `session::read` their session (§11a.5);
+    /// pages are refilled past them, so a page is short only at the end.
     pub async fn list(
         &self,
         principal: &Principal,
@@ -405,25 +418,59 @@ impl Admission {
         .or_deny()?;
 
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let filter = tasks::TaskFilter {
-            org: Some(&org),
-            project: query.project.as_ref(),
-            agent: query.agent.as_ref(),
-            state: query.state,
-            cursor: query.cursor.as_deref(),
-            limit: i64::from(query.limit.max(1)),
-        };
-        let rows = tasks::list(&mut tx, &filter).await.map_err(unavailable)?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in &rows {
-            items.push(TaskView::from_row(row).map_err(row_unreadable)?);
+        let limit = query.limit.max(1) as usize;
+        let mut items = Vec::with_capacity(limit);
+        let mut readable: HashMap<String, bool> = HashMap::new();
+        let mut cursor = query.cursor.clone();
+        let mut next_cursor = None;
+        'pages: loop {
+            let filter = tasks::TaskFilter {
+                org: Some(&org),
+                project: query.project.as_ref(),
+                agent: query.agent.as_ref(),
+                state: query.state,
+                cursor: cursor.as_deref(),
+                limit: limit as i64,
+            };
+            let rows = tasks::list(&mut tx, &filter).await.map_err(unavailable)?;
+            for row in &rows {
+                if let Some(session) = &row.session_id {
+                    let allowed = match readable.get(session) {
+                        Some(allowed) => *allowed,
+                        None => {
+                            let allowed = match crate::session::authorize_turn(
+                                &self.deps,
+                                &mut tx,
+                                principal,
+                                Action::SessionRead,
+                                session,
+                                &caller,
+                            )
+                            .await
+                            {
+                                Ok(()) => true,
+                                Err(problem) if problem.kind == ProblemKind::PolicyDenied => false,
+                                Err(problem) => return Err(problem),
+                            };
+                            readable.insert(session.clone(), allowed);
+                            allowed
+                        }
+                    };
+                    if !allowed {
+                        continue;
+                    }
+                }
+                items.push(TaskView::from_row(row).map_err(row_unreadable)?);
+                if items.len() == limit {
+                    next_cursor = Some(row.id.clone());
+                    break 'pages;
+                }
+            }
+            if rows.len() < limit {
+                break;
+            }
+            cursor = rows.last().map(|row| row.id.clone());
         }
-        let next_cursor = rows.last().map(|row| row.id.clone());
-        let next_cursor = if rows.len() == query.limit.max(1) as usize {
-            next_cursor
-        } else {
-            None
-        };
         Ok(Page { items, next_cursor })
     }
 }
@@ -483,8 +530,14 @@ async fn cancel_unlaunched(
 }
 
 /// Authorizes `action` on the task the row describes, against the row's org.
+///
+/// A session turn is part of its session's transcript, so the session's own
+/// check applies too: `session::read` to read the turn, `session::use` for
+/// anything else (§11a.5). Without it every org member could read another
+/// principal's conversation through `/v1/tasks/{turn}`.
 async fn authorize_task(
     deps: &EngineDeps,
+    conn: &mut PgConnection,
     principal: &Principal,
     action: Action,
     row: &tasks::TaskRow,
@@ -506,6 +559,14 @@ async fn authorize_task(
     )
     .await?;
     decision.or_deny()?;
+    if let Some(session) = &row.session_id {
+        let session_action = match action {
+            Action::TaskRead => Action::SessionRead,
+            _ => Action::SessionUse,
+        };
+        crate::session::authorize_turn(deps, conn, principal, session_action, session, caller)
+            .await?;
+    }
     Ok(view)
 }
 

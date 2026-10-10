@@ -620,7 +620,7 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 ### 11a.5 Authorization and limits
 
-Cedar actions `session::create`, `session::use` (send messages), `session::read`, `session::close`. Baseline: only the creating principal may use, read, or close a session; org policies may widen this. A `Task` principal may create sessions only on agents in its revision's `calls`. Concurrent `hot` sessions per org are capped by `Org.spec.quotas.concurrentSessions`; a turn that would make a session hot beyond the cap is rejected with `quota-exceeded` (`limit: "sessions"`).
+Cedar actions `session::create`, `session::use` (send messages), `session::read`, `session::close`. Baseline: only the creating principal may use, read, or close a session; org policies may widen this. A turn belongs to its session: reading a turn task, its events or its artifacts also needs `session::read` on the session (acting on one, `session::use`); session and task listings leave out sessions the principal may not read; and a create that carries a first message (REST `message`, an A2A `contextId` with no session yet) is `session::use` as well as `session::create`. A `Task` principal may create sessions only on agents in its revision's `calls`. Concurrent `hot` sessions per org are capped by `Org.spec.quotas.concurrentSessions`; a turn that would make a session hot beyond the cap is rejected with `quota-exceeded` (`limit: "sessions"`).
 
 ## 11b. Machines (M7)
 
