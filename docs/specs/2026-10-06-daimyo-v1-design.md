@@ -484,11 +484,11 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 
 | Method | Path | Behavior |
 |---|---|---|
-| `POST` | `/v1/orgs/{org}/sandboxes` | Body `{class, ttl, labels}`; returns `{id, state}`; idempotent on `Idempotency-Key` |
-| `GET` | `/v1/sandboxes/{id}` | State, class, owner, expiry |
-| `POST` | `/v1/sandboxes/{id}/exec` | Body `{command: [..], cwd, env, timeoutSeconds, stdin: bool}`; response is an SSE stream of `stdout`, `stderr`, `exit` events whose data also names the kind (`{"type": "stdout", "data": …}`; `exit` carries `exitCode` and `timedOut`) |
+| `POST` | `/v1/orgs/{org}/sandboxes` | Body `{class, ttl, labels}`; returns `{id, state}`; idempotent on `Idempotency-Key`. The TTL is clamped to min(class `maxTtl`, 24 h) and, for a task owner, the task's deadline. A `SandboxClass` whose `maxTtl` exceeds 24 h, whose `workspace` exceeds 20 GiB, or whose `defaultTtl` exceeds its `maxTtl` is not Ready (reason `LimitExceeded`, §17) and cannot be created from |
+| `GET` | `/v1/sandboxes/{id}` | State, class, owner, expiry; answers in every state, so a deleted sandbox reads back with state `deleted` |
+| `POST` | `/v1/sandboxes/{id}/exec` | Body `{command: [..], cwd, env, timeoutSeconds, stdin: bool}`; response is an SSE stream of `stdout`, `stderr`, `exit` events whose data also names the kind (`{"type": "stdout", "data": …}`; `exit` carries `exitCode` and `timedOut`). With `Content-Type: application/octet-stream` the body streams as the command's stdin and the command comes from the query: `command` repeated once per argument, in order (`?command=wc&command=-l`), plus optional `cwd` and `timeoutSeconds` |
 | `GET`/`PUT` | `/v1/sandboxes/{id}/files/{path}` | Read or write one file, paths relative to `/workspace`, `..` rejected |
-| `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory |
+| `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory; an upload `tar` cannot extract is `invalid-input` (422) |
 | `DELETE` | `/v1/sandboxes/{id}` | Delete |
 
 Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives). The pod name derives from the sandbox id and is recorded with the row before the pod is created. A reaper under its own advisory lock (D17) deletes expired sandboxes and every pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or `deleted`, so a replica dying mid-create leaks no pod.

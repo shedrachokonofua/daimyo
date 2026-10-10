@@ -243,12 +243,15 @@ impl SandboxService {
     }
 
     /// Reads one sandbox after authorizing `sandbox::use`.
+    ///
+    /// Unlike the operations that need a running pod, a read answers in every
+    /// state, so a deleted sandbox reads back with state `deleted` (§10.1).
     pub async fn get(
         &self,
         principal: &Principal,
         id: &str,
     ) -> std::result::Result<SandboxView, Problem> {
-        self.usable(principal, id, Action::SandboxUse)
+        self.visible(principal, id, Action::SandboxUse)
             .await
             .map(|row| view(&row))
             .map_err(Into::into)
@@ -495,6 +498,18 @@ impl SandboxService {
 
     /// Authorizes `action` against the sandbox and requires it to be usable.
     async fn usable(&self, principal: &Principal, id: &str, action: Action) -> Result<SandboxRow> {
+        let row = self.visible(principal, id, action).await?;
+        if row.state != SandboxState::Ready {
+            return Err(SandboxError::Conflict {
+                id: row.id.clone(),
+                state: row.state.to_string(),
+            });
+        }
+        Ok(row)
+    }
+
+    /// Loads the sandbox and authorizes `action` against it, in any state.
+    async fn visible(&self, principal: &Principal, id: &str, action: Action) -> Result<SandboxRow> {
         let mut tx = self.store.org_tx(principal.org()).await?;
         let row = sandboxes::get(&mut tx, id)
             .await?
@@ -510,12 +525,6 @@ impl SandboxService {
             },
         )
         .await?;
-        if row.state != SandboxState::Ready {
-            return Err(SandboxError::Conflict {
-                id: row.id.clone(),
-                state: row.state.to_string(),
-            });
-        }
         Ok(row)
     }
 

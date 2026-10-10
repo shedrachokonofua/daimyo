@@ -1,14 +1,19 @@
 """Browser probe agent: operation ``probe`` checks a URL in a sandbox.
 
-Creates a ``browser`` sandbox, writes a Playwright script that loads the URL
+Creates a browser sandbox, writes a Playwright script that loads the URL
 and records its title and status, runs it, returns ``{findings: [...]}``
 matching the output schema, and deletes the sandbox.
+
+The sandbox class is the config bundle's ``sandboxClass`` value, else the
+``BROWSER_PROBE_SANDBOX_CLASS`` environment variable, else ``browser``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+from typing import Any
 
 from daimyo_agent_sdk import Agent, SandboxClient, Text
 from daimyo_agent_sdk.agent import load_config
@@ -20,6 +25,20 @@ agent = Agent(
     url="http://127.0.0.1:8080/",
     config=load_config(),
 )
+
+DEFAULT_SANDBOX_CLASS = "browser"
+SANDBOX_CLASS_ENV = "BROWSER_PROBE_SANDBOX_CLASS"
+
+
+def sandbox_class(config: Any, environ: dict[str, str] | None = None) -> str:
+    """The sandbox class to create: bundle ``sandboxClass``, env, then ``browser``."""
+    if isinstance(config, dict):
+        configured = config.get("sandboxClass")
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+    from_env = (os.environ if environ is None else environ).get(SANDBOX_CLASS_ENV, "").strip()
+    return from_env or DEFAULT_SANDBOX_CLASS
+
 
 PROBE_SCRIPT = """\
 from playwright.sync_api import sync_playwright
@@ -77,7 +96,7 @@ async def probe(ctx, payload: dict) -> dict:
     sandbox = SandboxClient(org=ctx.task.org)
     created = await asyncio.to_thread(
         sandbox.create,
-        "browser",
+        sandbox_class(ctx.config),
         None,
         {"probe": url},
         None,

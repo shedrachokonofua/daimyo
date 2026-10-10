@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use daimyo_types::crd::{
     AgentSpec, Condition, ConfigRef, Duration, GrantSpec, HarnessKind, OperationSpec, Resources,
-    SchemaRef,
+    SANDBOX_TTL_MAX_SECS, SandboxClassSpec, SchemaRef, WORKSPACE_MAX_BYTES,
 };
 use daimyo_types::ids::OperationName;
 
@@ -49,6 +49,9 @@ pub mod reason {
     pub const PROMPT_TEMPLATE_WITHOUT_HARNESS: &str = "PromptTemplateWithoutHarness";
     /// A grant reads an OpenBao secret outside the org's `spec.secrets.openbaoPath` (§7.5).
     pub const SECRET_OUTSIDE_ORG: &str = "SecretOutsideOrg";
+    /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
+    /// its `defaultTtl` exceeds its `maxTtl`.
+    pub const LIMIT_EXCEEDED: &str = "LimitExceeded";
     /// The object does not decode into the controller's types; the
     /// condition message is the decode error.
     pub const INVALID_SPEC: &str = "InvalidSpec";
@@ -620,6 +623,85 @@ pub fn validate_grant_secrets(agent: &AgentSpec, org_prefix: &str) -> Vec<Condit
         .collect()
 }
 
+/// The `Ready=False` condition of a `SandboxClass` the sandbox service must not
+/// create from (S1, §17), or `None` when the class is ready.
+///
+/// A class is not ready when its image is not pinned to a digest
+/// (`ImageNotDigest`); when `maxTtl` exceeds 24 h, `resources.workspace`
+/// exceeds 20 GiB or `defaultTtl` exceeds `maxTtl` (`LimitExceeded`); or when
+/// the workspace size is not a quantity (`InvalidSpec`). The message names
+/// every failure; the reason is the first one's.
+pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
+    let mut failures: Vec<(&'static str, String)> = Vec::new();
+    if !spec.image_is_digest() {
+        failures.push((
+            reason::IMAGE_NOT_DIGEST,
+            format!("image {:?} is not pinned to a sha256 digest", spec.image),
+        ));
+    }
+    let max_ttl = spec.max_ttl.as_secs();
+    if max_ttl > SANDBOX_TTL_MAX_SECS {
+        failures.push((
+            reason::LIMIT_EXCEEDED,
+            format!("maxTtl is {max_ttl}s; the maximum is {SANDBOX_TTL_MAX_SECS}s (24h)"),
+        ));
+    }
+    let default_ttl = spec.default_ttl.as_secs();
+    if default_ttl > max_ttl {
+        failures.push((
+            reason::LIMIT_EXCEEDED,
+            format!("defaultTtl ({default_ttl}s) exceeds maxTtl ({max_ttl}s)"),
+        ));
+    }
+    let workspace = &spec.resources.workspace;
+    match quantity_bytes(workspace) {
+        None => failures.push((
+            reason::INVALID_SPEC,
+            format!("resources.workspace {workspace:?} is not a Kubernetes quantity"),
+        )),
+        Some(bytes) if bytes > WORKSPACE_MAX_BYTES as f64 => failures.push((
+            reason::LIMIT_EXCEEDED,
+            format!("resources.workspace {workspace} exceeds the 20Gi maximum"),
+        )),
+        Some(_) => {}
+    }
+    let reason = failures.first()?.0;
+    let message = failures
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(Condition::new("Ready", "False", reason, message))
+}
+
+/// The bytes a Kubernetes quantity such as `20Gi`, `500M` or `1.5Gi` denotes;
+/// `None` when it does not parse.
+fn quantity_bytes(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, suffix) = value.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let scale = match suffix {
+        "" => 1.0,
+        "Ki" => 1024f64,
+        "Mi" => 1024f64.powi(2),
+        "Gi" => 1024f64.powi(3),
+        "Ti" => 1024f64.powi(4),
+        "Pi" => 1024f64.powi(5),
+        "Ei" => 1024f64.powi(6),
+        "m" => 1e-3,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        _ => return None,
+    };
+    Some(number * scale)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,5 +1189,58 @@ mod tests {
             "the example's MCP server takes no client auth"
         );
         assert!(crate::cel::validate_agent_cel(&example.spec).is_empty());
+    }
+
+    fn sandbox_class(max_ttl: &str, default_ttl: &str, workspace: &str) -> SandboxClassSpec {
+        SandboxClassSpec {
+            image: format!("registry.example/shell@{DIGEST}"),
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "1Gi".to_owned(),
+                workspace: workspace.to_owned(),
+            },
+            default_ttl: Duration::parse(default_ttl).unwrap(),
+            max_ttl: Duration::parse(max_ttl).unwrap(),
+        }
+    }
+
+    fn class_reason(spec: &SandboxClassSpec) -> Option<String> {
+        sandbox_class_not_ready(spec).map(|condition| {
+            assert_eq!(
+                (condition.r#type.as_str(), condition.status.as_str()),
+                ("Ready", "False")
+            );
+            condition.reason
+        })
+    }
+
+    #[test]
+    fn sandbox_class_within_limits_is_ready() {
+        assert_eq!(class_reason(&sandbox_class("24h", "1h", "20Gi")), None);
+        assert_eq!(class_reason(&sandbox_class("2h", "2h", "2Gi")), None);
+    }
+
+    #[test]
+    fn sandbox_class_over_the_limits_is_limit_exceeded() {
+        let limit = Some(reason::LIMIT_EXCEEDED.to_owned());
+        assert_eq!(class_reason(&sandbox_class("48h", "1h", "2Gi")), limit);
+        assert_eq!(class_reason(&sandbox_class("24h", "1h", "100Gi")), limit);
+        assert_eq!(class_reason(&sandbox_class("24h", "1h", "22G")), limit);
+        assert_eq!(class_reason(&sandbox_class("1h", "2h", "2Gi")), limit);
+        assert_eq!(
+            class_reason(&sandbox_class("24h", "1h", "lots")),
+            Some(reason::INVALID_SPEC.to_owned())
+        );
+    }
+
+    #[test]
+    fn sandbox_class_names_every_failure() {
+        let mut spec = sandbox_class("48h", "72h", "100Gi");
+        spec.image = "registry.example/shell:latest".to_owned();
+        let condition = sandbox_class_not_ready(&spec).expect("not ready");
+        assert_eq!(condition.reason, reason::IMAGE_NOT_DIGEST);
+        for part in ["sha256", "maxTtl is 172800s", "defaultTtl (259200s)", "100Gi"] {
+            assert!(condition.message.contains(part), "{}", condition.message);
+        }
     }
 }

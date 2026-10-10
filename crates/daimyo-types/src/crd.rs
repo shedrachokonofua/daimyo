@@ -1083,6 +1083,12 @@ pub struct ConfigBundleSpec {
     pub versions: Vec<BundleVersion>,
 }
 
+/// The longest TTL any sandbox may have, whatever its class says (§17).
+pub const SANDBOX_TTL_MAX_SECS: u64 = 24 * 3600;
+
+/// The largest `/workspace` volume a pod may request, in bytes (§17: 20 GiB).
+pub const WORKSPACE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
 /// `SandboxClass` spec (S1): the image, resources and TTLs of one sandbox class.
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[kube(

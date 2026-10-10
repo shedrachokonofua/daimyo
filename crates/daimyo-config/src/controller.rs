@@ -1613,9 +1613,10 @@ async fn reconcile_live_agent(
 
 /// Mirrors one sandbox class into the store (S1).
 ///
-/// A class whose image is not pinned to a digest is stored but reported
-/// `Ready=False` with reason `ImageNotDigest`, so the sandbox service refuses
-/// to create pods from it.
+/// A class whose image is not pinned to a digest, or that exceeds the §17
+/// maxima (see [`compile::sandbox_class_not_ready`]), is stored but reported
+/// `Ready=False` (`ImageNotDigest`, `LimitExceeded`, `InvalidSpec`), so the
+/// sandbox service refuses to create pods from it.
 pub async fn apply_sandbox_class(
     store: &Store,
     client: kube::Client,
@@ -1625,7 +1626,7 @@ pub async fn apply_sandbox_class(
     let org = org_from_namespace(&namespace)?;
     let name = class.name_any();
     let generation = class.metadata.generation.unwrap_or(1);
-    let digest = class.spec.image_is_digest();
+    let not_ready = compile::sandbox_class_not_ready(&class.spec);
     let mut tx = store.engine_tx().await?;
     daimyo_store::sandboxes::upsert_class(
         &mut tx,
@@ -1633,24 +1634,15 @@ pub async fn apply_sandbox_class(
         &name,
         &serde_json::to_value(&class.spec).expect("sandbox class spec is JSON"),
         generation,
-        digest,
+        not_ready.is_none(),
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-    let status = if digest {
-        ready_status("sandbox class mirrored")
-    } else {
-        Status {
-            conditions: vec![Condition::new(
-                "Ready",
-                "False",
-                compile::reason::IMAGE_NOT_DIGEST,
-                format!(
-                    "image {:?} is not pinned to a sha256 digest",
-                    class.spec.image
-                ),
-            )],
-        }
+    let status = match not_ready {
+        None => ready_status("sandbox class mirrored"),
+        Some(condition) => Status {
+            conditions: vec![condition],
+        },
     };
     let api: Api<SandboxClass> = Api::namespaced(client, &namespace);
     patch_status(&api, &name, class.status.as_ref(), status).await?;

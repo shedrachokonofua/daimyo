@@ -460,6 +460,54 @@ async fn a_task_principal_may_use_its_own_sandbox() {
     assert_eq!(view.owner, TASK);
 }
 
+/// §10.1: reading a deleted sandbox returns its document with state
+/// `deleted`, while operations that need the pod still refuse with 409.
+#[tokio::test]
+async fn a_deleted_sandbox_reads_back_as_deleted() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+    let id = "01J9Z8GYB2M3N4P5Q6R7S8TDEL";
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::insert(
+        &mut tx,
+        &sandboxes::NewSandbox {
+            id: id.to_owned(),
+            org: OrgName::new(ORG).unwrap(),
+            class: CLASS.to_owned(),
+            owner_kind: sandboxes::OwnerKind::Principal,
+            owner: "user:shdrch".to_owned(),
+            expires_at: Utc::now() + TimeDelta::hours(1),
+            labels: json!({"purpose": "e2e"}),
+        },
+    )
+    .await
+    .expect("insert");
+    sandboxes::transition(
+        &mut tx,
+        id,
+        SandboxState::Creating,
+        SandboxState::Deleted,
+        None,
+    )
+    .await
+    .expect("transition");
+    tx.commit().await.expect("commit");
+
+    let view = service
+        .get(&user(), id)
+        .await
+        .expect("a deleted sandbox still reads");
+    assert_eq!(view.state, "deleted");
+    assert_eq!(view.labels, json!({"purpose": "e2e"}));
+
+    let problem = service
+        .delete(&user(), id)
+        .await
+        .expect_err("a deleted sandbox cannot be deleted again");
+    assert_eq!(problem.kind, ProblemKind::Conflict);
+}
+
 #[tokio::test]
 async fn a_task_principal_may_only_create_classes_its_revision_lists() {
     let store = store().await;

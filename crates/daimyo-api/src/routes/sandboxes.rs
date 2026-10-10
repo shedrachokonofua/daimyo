@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::extract::{Json, Path, Query};
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use daimyo_sandbox::{CreateSandbox, ExecEvent, ExecRequest, SandboxError, SandboxView};
@@ -98,21 +98,54 @@ pub struct ArchiveQuery {
     pub path: Option<String>,
 }
 
-/// Query parameters of octet-stream exec: repeated `command` params form the
-/// argv; `cwd` and `timeoutSeconds` behave as in the JSON body.
-#[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+/// Query parameters of octet-stream exec: the argv is the `command` parameter
+/// repeated once per argument, in order (`?command=wc&command=-l`); `cwd` and
+/// `timeoutSeconds` behave as in the JSON body.
+///
+/// Parsed by [`OctetExecQuery::parse`], not axum's `Query`: `serde_urlencoded`
+/// cannot collect a repeated key into a `Vec`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct OctetExecQuery {
-    /// Command argv, one param per argument (or newline-joined).
-    #[serde(default)]
+    /// Command argv, one `command` parameter per argument, in order
+    /// (`?command=wc&command=-l`). Octet-stream requests only.
+    #[param(style = Form, explode, value_type = Option<Vec<String>>)]
     pub command: Vec<String>,
-    /// Working directory relative to `/workspace`.
-    #[serde(default)]
+    /// Working directory relative to `/workspace`. Octet-stream requests only.
     pub cwd: Option<String>,
-    /// How long the command may run, in seconds.
-    #[serde(default)]
-    #[param(value_type = Option<u64>)]
-    #[serde(rename = "timeoutSeconds")]
+    /// How long the command may run, in seconds. Octet-stream requests only.
+    #[param(rename = "timeoutSeconds", value_type = Option<u64>)]
     pub timeout_seconds: Option<u64>,
+}
+
+impl OctetExecQuery {
+    /// Parses the raw query string; every `command` occurrence appends one
+    /// argument, unknown parameters are ignored.
+    fn parse(raw: Option<&str>) -> Result<Self, Problem> {
+        let mut query = Self::default();
+        for (key, value) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+            match key.as_ref() {
+                "command" => query.command.push(value.into_owned()),
+                "cwd" => query.cwd = Some(value.into_owned()),
+                "timeoutSeconds" => {
+                    let seconds = value.parse().map_err(|_| {
+                        Problem::new(ProblemKind::InvalidInput)
+                            .with_detail("timeoutSeconds must be a non-negative integer")
+                            .with_extra(
+                                "errors",
+                                json!([{
+                                    "field": "timeoutSeconds",
+                                    "message": "expected a non-negative integer",
+                                }]),
+                            )
+                    })?;
+                    query.timeout_seconds = Some(seconds);
+                }
+                _ => {}
+            }
+        }
+        Ok(query)
+    }
 }
 
 /// The sandbox document the API returns (§10.1): the service view as-is.
@@ -302,12 +335,13 @@ pub async fn get_sandbox(
 /// `POST /v1/sandboxes/{id}/exec`.
 ///
 /// Two modes: `Content-Type: application/octet-stream` streams the request
-/// body as the command's stdin (the command comes from repeated `command`
-/// query parameters, with `cwd` and `timeoutSeconds` likewise optional query
-/// parameters); any other content type is JSON [`ExecBody`], whose `stdin`
-/// flag only attaches an immediately-EOF stdin (stdin bytes travel via the
-/// files/archive routes). The answer is an SSE stream of `stdout`, `stderr`
-/// and `exit` events; a refusal is problem JSON, not SSE.
+/// body as the command's stdin, and the command comes from the query: the
+/// `command` parameter repeated once per argument, in order
+/// (`?command=wc&command=-l`), with `cwd` and `timeoutSeconds` likewise
+/// optional query parameters. Any other content type is JSON [`ExecBody`],
+/// whose `stdin` flag only attaches an immediately-EOF stdin (stdin bytes
+/// travel via the files/archive routes). The answer is an SSE stream of
+/// `stdout`, `stderr` and `exit` events; a refusal is problem JSON, not SSE.
 #[utoipa::path(
     post,
     path = "/v1/sandboxes/{id}/exec",
@@ -328,7 +362,7 @@ pub async fn exec_sandbox(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<SandboxPath>,
     headers: HeaderMap,
-    Query(query): Query<OctetExecQuery>,
+    RawQuery(query): RawQuery,
     body: Body,
 ) -> Response {
     let content_type = headers
@@ -341,6 +375,10 @@ pub async fn exec_sandbox(
         .trim()
         .to_ascii_lowercase();
     if content_type == "application/octet-stream" {
+        let query = match OctetExecQuery::parse(query.as_deref()) {
+            Ok(query) => query,
+            Err(problem) => return crate::problem_response(problem),
+        };
         return exec_octet_stream(state, principal, path.id, query, body).await;
     }
     let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
@@ -612,11 +650,7 @@ async fn exec_octet_stream(
     query: OctetExecQuery,
     body: Body,
 ) -> Response {
-    let mut command = query.command;
-    // Callers that cannot repeat keys may join argv with newlines instead.
-    if command.len() == 1 && command[0].contains('\n') {
-        command = command[0].split('\n').map(str::to_owned).collect();
-    }
+    let command = query.command;
     if command.iter().any(|arg| arg.is_empty()) || command.is_empty() {
         return crate::problem_response(invalid_command());
     }
@@ -779,5 +813,30 @@ mod tests {
             BTreeMap::from([("GREETING".to_owned(), "hello".to_owned())])
         );
         assert!(!parsed.stdin);
+    }
+
+    /// Octet-stream exec takes its argv from the `command` parameter repeated
+    /// once per argument; `serde_urlencoded` refused this with "invalid type:
+    /// string, expected a sequence".
+    #[test]
+    fn octet_exec_query_collects_repeated_command_params() {
+        let query = OctetExecQuery::parse(Some(
+            "command=wc&command=-l&cwd=sub%2Fdir&timeoutSeconds=30&command=a+b",
+        ))
+        .expect("the query parses");
+        assert_eq!(
+            query,
+            OctetExecQuery {
+                command: vec!["wc".to_owned(), "-l".to_owned(), "a b".to_owned()],
+                cwd: Some("sub/dir".to_owned()),
+                timeout_seconds: Some(30),
+            }
+        );
+        let single = OctetExecQuery::parse(Some("command=cat")).expect("one argument parses");
+        assert_eq!(single.command, vec!["cat".to_owned()]);
+        assert_eq!(OctetExecQuery::parse(None).expect("empty"), OctetExecQuery::default());
+        let problem = OctetExecQuery::parse(Some("command=ls&timeoutSeconds=soon"))
+            .expect_err("a bad timeout is refused");
+        assert_eq!(problem.kind, ProblemKind::InvalidInput);
     }
 }

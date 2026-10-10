@@ -5,9 +5,10 @@ use daimyo_types::principal::Principal;
 
 /// Clamps `requested` for a principal creating a sandbox of `class`.
 ///
-/// The class default fills in an absent request; the class maximum and — for a
-/// task owner — the time left until the task's deadline cap it. `None` means the
-/// task has no time left, so no sandbox can be created for it.
+/// The class default fills in an absent request; the class maximum, the §17
+/// ceiling of 24 h (whatever the class says) and — for a task owner — the time
+/// left until the task's deadline cap it. `None` means the task has no time
+/// left, so no sandbox can be created for it.
 pub fn clamp_ttl(
     requested: Option<chrono::TimeDelta>,
     class: &daimyo_types::crd::SandboxClassSpec,
@@ -16,7 +17,8 @@ pub fn clamp_ttl(
     task_deadline: Option<DateTime<Utc>>,
 ) -> Option<TimeDelta> {
     let wanted = requested.unwrap_or_else(|| class.default_ttl.to_time_delta());
-    let mut ttl = wanted.min(class.max_ttl.to_time_delta());
+    let ceiling = TimeDelta::seconds(daimyo_types::crd::SANDBOX_TTL_MAX_SECS as i64);
+    let mut ttl = wanted.min(class.max_ttl.to_time_delta()).min(ceiling);
     if let Principal::Task { .. } = principal {
         let deadline = task_deadline?;
         let remaining = deadline - now;
@@ -105,6 +107,20 @@ mod tests {
             None,
         )
         .expect("ttl");
+        assert_eq!(ttl, TimeDelta::hours(24));
+    }
+
+    /// A class whose `maxTtl` exceeds §17 (one mirrored before validation, or
+    /// a request past it) still yields at most 24 h.
+    #[test]
+    fn the_ttl_never_exceeds_the_24h_ceiling() {
+        let mut lax = class();
+        lax.max_ttl = CrdDuration::parse("48h").unwrap();
+        lax.default_ttl = CrdDuration::parse("30h").unwrap();
+        let ttl = clamp_ttl(Some(TimeDelta::hours(30)), &lax, &user(), Utc::now(), None)
+            .expect("ttl");
+        assert_eq!(ttl, TimeDelta::hours(24));
+        let ttl = clamp_ttl(None, &lax, &user(), Utc::now(), None).expect("ttl");
         assert_eq!(ttl, TimeDelta::hours(24));
     }
 

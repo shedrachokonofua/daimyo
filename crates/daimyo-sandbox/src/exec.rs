@@ -131,7 +131,7 @@ pub async fn write_file(
     );
     let site = target.site("write_file");
     let attached = target.attach(&site, ["sh", "-c", &script], true).await?;
-    pipe_stdin(attached, contents)
+    pipe_stdin(attached, contents, ExitFailure::Unavailable)
         .await
         .map_err(|err| site.fail(err))
 }
@@ -159,6 +159,10 @@ pub async fn get_archive(
 }
 
 /// Extracts a tar archive into `relative` (or the workspace root) (S4).
+///
+/// `tar` exiting non-zero means the caller's bytes did not extract (not a tar,
+/// truncated, or a target that is not a directory), so that is `invalid-input`
+/// rather than an unavailable sandbox.
 pub async fn put_archive(
     target: Target<'_>,
     relative: Option<&str>,
@@ -175,7 +179,7 @@ pub async fn put_archive(
     );
     let site = target.site("put_archive");
     let attached = target.attach(&site, ["sh", "-c", &script], true).await?;
-    pipe_stdin(attached, archive)
+    pipe_stdin(attached, archive, ExitFailure::InvalidInput)
         .await
         .map_err(|err| site.fail(err))
 }
@@ -409,11 +413,21 @@ fn collect_stdout(
     }
 }
 
+/// What a command exiting non-zero after [`pipe_stdin`] means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitFailure {
+    /// The sandbox could not do the work: `unavailable` (503).
+    Unavailable,
+    /// The caller's bytes were refused: `invalid-input` (422).
+    InvalidInput,
+}
+
 /// Writes `contents` to the command's stdin and reports a failed command with
-/// the head of its stderr.
+/// the head of its stderr, classified by `on_exit` when it exited non-zero.
 async fn pipe_stdin(
     mut attached: AttachedProcess,
     contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    on_exit: ExitFailure,
 ) -> Result<()> {
     let status = attached.take_status();
     let stderr = attached.stderr();
@@ -429,10 +443,26 @@ async fn pipe_stdin(
         Some(status) => status.await,
         None => None,
     };
-    if let Some(failure) = failure_of(status.as_ref(), &stderr) {
-        return Err(SandboxError::Exec(failure));
+    if let Some(error) = command_failure(status.as_ref(), &stderr, on_exit) {
+        return Err(error);
     }
     written
+}
+
+/// The error for a finished command, or `None` when it succeeded: a non-zero
+/// exit is classified by `on_exit`; a command that never ran is always
+/// `unavailable`.
+fn command_failure(
+    status: Option<&Status>,
+    stderr: &[u8],
+    on_exit: ExitFailure,
+) -> Option<SandboxError> {
+    let failure = failure_of(status, stderr)?;
+    let exited = exit_code_of(status).is_some();
+    Some(match on_exit {
+        ExitFailure::InvalidInput if exited => SandboxError::Invalid { detail: failure },
+        _ => SandboxError::Exec(failure),
+    })
 }
 
 /// Most stderr bytes a failure message quotes.
@@ -668,6 +698,39 @@ mod tests {
             failure_of(Some(&status), b""),
             Some("command did not run: container not running".to_owned())
         );
+    }
+
+    /// An archive `tar` cannot extract is the caller's input (422); a write
+    /// that fails, or a command that never ran, stays unavailable (503).
+    #[test]
+    fn an_unextractable_archive_is_invalid_input() {
+        let stderr = b"tar: This does not look like a tar archive\n";
+        let error = command_failure(Some(&exit_status("2")), stderr, ExitFailure::InvalidInput)
+            .expect("a failure");
+        let problem = error.problem();
+        assert_eq!(problem.status(), 422, "{problem:?}");
+        assert!(
+            problem
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("does not look like a tar archive")),
+            "{problem:?}"
+        );
+        assert!(!problem.extra.contains_key("retry_after"), "{problem:?}");
+
+        let write = command_failure(Some(&exit_status("1")), b"", ExitFailure::Unavailable)
+            .expect("a failure");
+        assert_eq!(write.problem().status(), 503);
+
+        let not_run = Status {
+            status: Some("Failure".to_owned()),
+            message: Some("container not running".to_owned()),
+            ..Status::default()
+        };
+        let error = command_failure(Some(&not_run), b"", ExitFailure::InvalidInput)
+            .expect("a failure");
+        assert_eq!(error.problem().status(), 503);
+        assert!(command_failure(None, b"", ExitFailure::InvalidInput).is_none());
     }
 
     /// The verbs the chart's tasks-namespace Role grants on `pods/exec`.

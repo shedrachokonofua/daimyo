@@ -36,6 +36,21 @@ spec:
   defaultTtl: 15m
   maxTtl: 1h
 ---
+# browser-probe's config: `sandboxClass` names the class it creates its
+# sandbox from (examples/browser-probe falls back to `browser`).
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: ConfigBundle
+metadata:
+  name: browser-probe
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  versions:
+    - version: 1
+      contents: {sandboxClass: browser}
+---
 # Loads a URL in a `browser` sandbox with Playwright and reports
 # `{findings: [{title, url, status}]}` (examples/browser-probe).
 apiVersion: daimyo.shdr.ch/v1alpha1
@@ -72,7 +87,7 @@ spec:
                 title: {type: string}
                 url: {type: string}
                 status: {type: integer}
-  config: {bundle: echo, version: 1}
+  config: {bundle: browser-probe, version: 1}
   sandboxes: [browser]
   endpoints:
     stable: {revision: latest}
