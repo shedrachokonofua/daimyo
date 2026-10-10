@@ -21,10 +21,11 @@ use std::time::{Duration, Instant};
 
 use daimyo_types::contract::env::{CONFORMANCE_API_TOKEN, CONFORMANCE_MODEL_TOKEN};
 use daimyo_types::contract::ports;
+use daimyo_types::crd::Resources;
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMap, Container, ContainerPort, EnvVar, ExecAction, HTTPGetAction,
-    LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements,
-    SeccompProfile, SecurityContext, Volume, VolumeMount,
+    Capabilities, ConfigMap, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, ExecAction,
+    HTTPGetAction, LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe,
+    ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -47,6 +48,10 @@ pub const SIDECAR_CONTAINER: &str = "fake-sidecar";
 pub const SIDECAR_BIN: &str = "/daimyo-sidecar";
 /// The daimyo-sidecar subcommand serving the kit's fakes behind the proxy.
 pub const SIDECAR_CONFORMANCE_MODE: &str = "conformance";
+/// The agent's scratch volume, named as in a task pod (§8.3).
+const WORKSPACE_VOLUME: &str = "workspace";
+/// Where the agent sees its scratch volume, as in a task pod.
+const WORKSPACE_MOUNT: &str = "/workspace";
 /// Set by kubelet in every pod; its presence means the kit runs in-cluster.
 pub const SERVICE_HOST_ENV: &str = "KUBERNETES_SERVICE_HOST";
 /// How long an in-cluster run waits for the pod to get an IP.
@@ -84,6 +89,11 @@ pub struct KubeConformanceConfig {
     pub fake_sidecar_image: String,
     /// Agent container port the kit connects to.
     pub agent_port: u16,
+    /// CPU, memory and `/workspace` size the agent container declares: the
+    /// Agent CR's `spec.resources` when `--agent` is a CR, else the task-pod
+    /// defaults. Every `<org>-tasks` namespace carries a ResourceQuota on
+    /// limits, so the pod cannot start without them.
+    pub resources: Resources,
     /// Service account name; empty (`""`) for none.
     pub service_account: String,
     /// How the kit reaches the agent's port.
@@ -118,9 +128,9 @@ impl Transport {
 }
 
 impl Default for KubeConformanceConfig {
-    /// `kata` runtime class, the §13.3 agent port, the daimyo-sidecar image
-    /// matching this build, and the [`Transport`] this process's
-    /// environment implies.
+    /// `kata` runtime class, the §13.3 agent port, the task-pod default
+    /// resources, the daimyo-sidecar image matching this build, and the
+    /// [`Transport`] this process's environment implies.
     fn default() -> Self {
         Self {
             namespace: "daimyo-conformance".to_owned(),
@@ -128,6 +138,7 @@ impl Default for KubeConformanceConfig {
             image_pull_secrets: Vec::new(),
             fake_sidecar_image: default_sidecar_image(),
             agent_port: ports::AGENT,
+            resources: Resources::default(),
             service_account: String::new(),
             transport: Transport::detect(),
         }
@@ -330,6 +341,13 @@ impl KubernetesRuntime {
 /// `daimyo-sidecar conformance` native sidecar. Pure, so the snapshot test
 /// pins it.
 ///
+/// The agent container declares `cfg.resources` cpu and memory as both
+/// requests and limits, exactly as a task pod does: every `<org>-tasks`
+/// namespace carries a ResourceQuota on limits. It also mounts the writable
+/// `/workspace` emptyDir a task pod gets, sized `cfg.resources.workspace`
+/// and group-owned through the pod's fsGroup, because its root filesystem
+/// is read-only.
+///
 /// The canary tokens land only in the sidecar container's environment; the
 /// agent container receives no secret, and no grants file is mounted.
 pub fn pod_manifest(
@@ -353,7 +371,7 @@ pub fn pod_manifest(
                 .collect(),
         )
     };
-    let volumes: Vec<Volume> = mounts
+    let mut volumes: Vec<Volume> = mounts
         .iter()
         .map(|mount| Volume {
             name: mount.volume.clone(),
@@ -369,7 +387,9 @@ pub fn pod_manifest(
             ..Default::default()
         })
         .collect();
-    let agent_mounts: Vec<VolumeMount> = mounts
+    // The agent's scratch space, sized as in a task pod (§8.3).
+    volumes.push(workspace_volume(&cfg.resources));
+    let mut agent_mounts: Vec<VolumeMount> = mounts
         .iter()
         .map(|mount| VolumeMount {
             name: mount.volume.clone(),
@@ -379,6 +399,13 @@ pub fn pod_manifest(
             ..Default::default()
         })
         .collect();
+    // Writable: the agent's root filesystem is read-only, so conformant
+    // agents that write their workspace can only write here, as in a task pod.
+    agent_mounts.push(VolumeMount {
+        name: WORKSPACE_VOLUME.to_owned(),
+        mount_path: WORKSPACE_MOUNT.to_owned(),
+        ..Default::default()
+    });
     let agent_env: Vec<EnvVar> = env
         .iter()
         .map(|(name, value)| EnvVar {
@@ -460,6 +487,7 @@ pub fn pod_manifest(
                     ..Default::default()
                 }]),
                 readiness_probe: Some(http_probe("/readyz", cfg.agent_port)),
+                resources: Some(agent_resources(&cfg.resources)),
                 security_context: Some(restricted()),
                 ..Default::default()
             }],
@@ -530,6 +558,34 @@ fn small_resources() -> ResourceRequirements {
     ResourceRequirements {
         requests: Some(quantities.clone()),
         limits: Some(quantities),
+        ..Default::default()
+    }
+}
+
+/// Requests and limits for the agent container: the resources' cpu and
+/// memory, declared as a task pod declares them (requests == limits).
+fn agent_resources(resources: &Resources) -> ResourceRequirements {
+    let quantities = BTreeMap::from([
+        ("cpu".to_owned(), Quantity(resources.cpu.clone())),
+        ("memory".to_owned(), Quantity(resources.memory.clone())),
+    ]);
+    ResourceRequirements {
+        requests: Some(quantities.clone()),
+        limits: Some(quantities),
+        ..Default::default()
+    }
+}
+
+/// The agent's writable `/workspace` emptyDir, sized from the resources'
+/// workspace as in a task pod. The pod's fsGroup makes it group-writable for
+/// the agent user.
+fn workspace_volume(resources: &Resources) -> Volume {
+    Volume {
+        name: WORKSPACE_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity(resources.workspace.clone())),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -959,7 +1015,11 @@ mod tests {
             "the sidecar needs no grants volume"
         );
         assert!(
-            spec.volumes.as_ref().unwrap().is_empty(),
+            spec.volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|volume| volume.secret.is_none() && volume.config_map.is_none()),
             "no grants Secret or file backs the conformance pod"
         );
     }
@@ -979,6 +1039,159 @@ mod tests {
             &[],
         );
         assert_eq!(pod.spec.unwrap().runtime_class_name, None);
+    }
+
+    #[test]
+    fn every_container_declares_limits_and_a_cr_resources_are_honored() {
+        let cfg = KubeConformanceConfig {
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "1Gi".to_owned(),
+                workspace: "4Gi".to_owned(),
+            },
+            ..test_config()
+        };
+        let pod = pod_manifest(
+            "registry.example/echo@sha256:0123",
+            &test_env(),
+            &cfg,
+            "daimyo-conformance-x",
+            &Canary::generate(),
+            &[],
+        );
+        let spec = pod.spec.as_ref().unwrap();
+        let sidecar = &spec.init_containers.as_ref().unwrap()[0];
+        for container in spec.containers.iter().chain([sidecar]) {
+            let resources = container
+                .resources
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} declares no resources", container.name));
+            for kind in ["cpu", "memory"] {
+                assert!(
+                    resources
+                        .limits
+                        .as_ref()
+                        .is_some_and(|limits| limits.contains_key(kind)),
+                    "{} must limit {kind}: every <org>-tasks ResourceQuota requires limits",
+                    container.name
+                );
+                assert!(
+                    resources
+                        .requests
+                        .as_ref()
+                        .is_some_and(|requests| requests.contains_key(kind)),
+                    "{} must request {kind}",
+                    container.name
+                );
+            }
+        }
+        // The agent's quantities are the CR's, requests == limits as in a task pod.
+        let agent = spec.containers[0].resources.as_ref().unwrap();
+        assert_eq!(
+            agent.limits.as_ref().unwrap()["cpu"],
+            Quantity("500m".to_owned())
+        );
+        assert_eq!(
+            agent.limits.as_ref().unwrap()["memory"],
+            Quantity("1Gi".to_owned())
+        );
+        assert_eq!(agent.requests, agent.limits);
+        // The sidecar's match the launcher's task-pod sidecar.
+        let sidecar = sidecar.resources.as_ref().unwrap();
+        assert_eq!(
+            sidecar.limits.as_ref().unwrap()["cpu"],
+            Quantity("50m".to_owned())
+        );
+        assert_eq!(
+            sidecar.limits.as_ref().unwrap()["memory"],
+            Quantity("64Mi".to_owned())
+        );
+    }
+
+    #[test]
+    fn without_cr_resources_the_agent_gets_the_task_pod_defaults() {
+        let pod = pod_manifest(
+            "registry.example/echo@sha256:0123",
+            &test_env(),
+            &test_config(),
+            "daimyo-conformance-x",
+            &Canary::generate(),
+            &[],
+        );
+        let spec = pod.spec.as_ref().unwrap();
+        let agent = spec.containers[0].resources.as_ref().unwrap();
+        assert_eq!(
+            agent.limits.as_ref().unwrap()["cpu"],
+            Quantity("1".to_owned())
+        );
+        assert_eq!(
+            agent.limits.as_ref().unwrap()["memory"],
+            Quantity("2Gi".to_owned())
+        );
+        let workspace = spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|volume| volume.name == WORKSPACE_VOLUME)
+            .expect("the workspace volume exists");
+        assert_eq!(
+            workspace.empty_dir.as_ref().unwrap().size_limit,
+            Some(Quantity("2Gi".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_agent_mounts_a_writable_workspace_sized_from_the_resources() {
+        let cfg = KubeConformanceConfig {
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "1Gi".to_owned(),
+                workspace: "4Gi".to_owned(),
+            },
+            ..test_config()
+        };
+        let pod = pod_manifest(
+            "registry.example/echo@sha256:0123",
+            &test_env(),
+            &cfg,
+            "daimyo-conformance-x",
+            &Canary::generate(),
+            &[],
+        );
+        let spec = pod.spec.as_ref().unwrap();
+        let volume = spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|volume| volume.name == WORKSPACE_VOLUME)
+            .expect("the workspace volume exists");
+        assert_eq!(
+            volume.empty_dir.as_ref().unwrap().size_limit,
+            Some(Quantity("4Gi".to_owned())),
+            "the emptyDir is sized from the resources' workspace, as in a task pod"
+        );
+        let agent = &spec.containers[0];
+        let mount = agent
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|mount| mount.mount_path == WORKSPACE_MOUNT)
+            .expect("the agent mounts /workspace");
+        assert_eq!(mount.name, WORKSPACE_VOLUME);
+        assert_ne!(
+            mount.read_only,
+            Some(true),
+            "the agent's root filesystem is read-only; its workspace must not be"
+        );
+        // Ownership as in a task pod: the fsGroup makes the emptyDir
+        // group-writable for the agent user.
+        assert_eq!(
+            spec.security_context.as_ref().unwrap().fs_group,
+            Some(65534)
+        );
     }
 
     #[test]

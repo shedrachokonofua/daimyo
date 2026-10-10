@@ -85,6 +85,10 @@ pub async fn conformance(
     org: Option<String>,
 ) -> Result<ExitCode> {
     let spec = load_spec(&source)?;
+    // The agent resources (the CR's, else the task-pod defaults) size the
+    // kubernetes pod: the agent container's requests/limits and its writable
+    // /workspace emptyDir.
+    let resources = spec.resources.clone();
     let conformance = Conformance::new(spec);
     let report = match runtime {
         ConformanceRuntime::Docker => {
@@ -92,7 +96,10 @@ pub async fn conformance(
             conformance.run(&runtime, image).await
         }
         ConformanceRuntime::Kubernetes => {
-            let cfg = kube.config()?;
+            let cfg = KubeConformanceConfig {
+                resources,
+                ..kube.config()?
+            };
             let kube = kube::Client::try_default()
                 .await
                 .context("no kubernetes cluster is reachable for the kubernetes runtime")?;

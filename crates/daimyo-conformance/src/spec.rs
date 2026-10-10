@@ -4,7 +4,7 @@
 //! operation per entry. [`spec_from_agent_yaml`] builds that skeleton from an
 //! Agent CR document instead; its schemas must be inline.
 
-use daimyo_types::crd::{Agent, SchemaRef};
+use daimyo_types::crd::{Agent, Resources, SchemaRef};
 use daimyo_types::ids::OperationName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +40,12 @@ pub struct ConformanceSpec {
     /// inputs, for operations whose schema has no long-running hint.
     #[serde(default = "empty_object")]
     pub config_bundle: Value,
+    /// Container resources for runtimes that place the agent: the
+    /// kubernetes pod's agent cpu/memory and `/workspace` emptyDir size. The
+    /// Agent CR's `spec.resources` when the spec came from a CR, else the
+    /// task-pod defaults (1 CPU, 2Gi memory, 2Gi workspace).
+    #[serde(default)]
+    pub resources: Resources,
 }
 
 /// An empty JSON object: the bundle default.
@@ -128,6 +134,7 @@ impl ConformanceSpec {
 ///     sampleInput: { prompt: hello }  # optional, `{}` when omitted
 ///     cancelInput: { prompt: wait }   # optional long-running input
 /// configBundle: {}                 # optional, mounted at /run/config/bundle.json
+/// resources: { cpu: "1", memory: 2Gi, workspace: 2Gi }  # optional; task-pod defaults
 /// ```
 pub fn spec_from_yaml(text: &str) -> Result<ConformanceSpec> {
     let document: serde_yaml::Value =
@@ -145,6 +152,9 @@ pub fn spec_from_yaml(text: &str) -> Result<ConformanceSpec> {
 /// Schemas must be inline: `configmap://` references cannot be resolved by an
 /// offline kit, so they are an error. A harness agent's operations carry the
 /// harness defaults (§6.3), so its CR checks the harness image directly.
+///
+/// The CR's `spec.resources` become the spec's resources (the task-pod
+/// defaults when it omits them), so a kubernetes run declares them.
 pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
     let agent: Agent = serde_yaml::from_str(yaml)
         .map_err(|error| Error::Spec(format!("not an Agent CR: {error}")))?;
@@ -170,6 +180,7 @@ pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
     Ok(ConformanceSpec {
         operations,
         config_bundle: empty_object(),
+        resources: agent.spec.resources,
     })
 }
 
@@ -255,6 +266,7 @@ configBundle:
             Some(serde_json::json!({"stallMs": 60000}))
         );
         assert_eq!(spec.cancel_input_for("missing"), None);
+        assert_eq!(spec.resources, Resources::default());
     }
 
     #[test]
@@ -294,6 +306,14 @@ spec:
             serde_json::json!({"type": "object"})
         );
         assert_eq!(spec.operations[0].sample_input, Value::Null);
+        assert_eq!(
+            spec.resources,
+            Resources {
+                cpu: "1".to_owned(),
+                memory: "2Gi".to_owned(),
+                workspace: "4Gi".to_owned(),
+            }
+        );
     }
 
     #[test]

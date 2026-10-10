@@ -31,6 +31,13 @@ spec:
           scheme: HTTP
         periodSeconds: 2
         timeoutSeconds: 1
+      resources:
+        limits:
+          cpu: "1"
+          memory: 2Gi
+        requests:
+          cpu: "1"
+          memory: 2Gi
       securityContext:
         allowPrivilegeEscalation: false
         capabilities:
@@ -48,6 +55,8 @@ spec:
           name: daimyo-conformance-01j9z8-m0
           readOnly: true
           subPath: bundle.json
+        - mountPath: /workspace
+          name: workspace
   imagePullSecrets:
     - name: gitlab-registry
   initContainers:
@@ -115,3 +124,6 @@ spec:
             path: bundle.json
         name: daimyo-conformance-01j9z8-m0
       name: daimyo-conformance-01j9z8-m0
+    - emptyDir:
+        sizeLimit: 2Gi
+      name: workspace
