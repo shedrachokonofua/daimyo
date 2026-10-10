@@ -867,7 +867,7 @@ Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated 
 
 ### 14.3 MCP
 
-Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits for the turn's result), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
+Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits up to 30 s for the turn's result; `timedOut: true` says the wait ran out with the turn still running), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve` (by `approvalId`), `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 
 The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so any `daimyo-server` replica answers any request) and accepts only `Host` values from the `publicBaseUrl` host, loopback, the `apiUpstream` Service DNS names and `mcpAllowedHosts`, refusing others with 403 as DNS-rebinding protection.
 

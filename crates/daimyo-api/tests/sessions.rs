@@ -952,6 +952,26 @@ async fn mcp_session_create_send_and_tail() {
     // The turn is queued and owned by the supervisor; the tool answers
     // without waiting for it.
     assert!(turn["task"]["id"].as_str().is_some(), "{turn}");
+    assert_eq!(turn["waited"], false, "{turn}");
+    assert_eq!(turn["timedOut"], false, "{turn}");
+
+    // With `wait`, the answer says whether the wait ran out with the turn
+    // still running (§14.3).
+    let waited = mcp_tool(
+        &client,
+        "session_send",
+        json!({
+            "sessionId": session, "input": { "text": "again" }, "wait": true,
+            "idempotencyKey": "mcp-turn-2",
+        }),
+    )
+    .await;
+    assert_eq!(waited["waited"], true, "{waited}");
+    let terminal = waited["task"]["state"]
+        .as_str()
+        .and_then(|state| state.parse::<daimyo_types::task::TaskState>().ok())
+        .is_some_and(|state| state.is_terminal());
+    assert_eq!(waited["timedOut"], !terminal, "{waited}");
 
     let tail = mcp_tool(
         &client,

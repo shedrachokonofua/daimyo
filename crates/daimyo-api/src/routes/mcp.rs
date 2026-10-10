@@ -601,7 +601,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "session_send" => (
-            "Sends a message to a session; with wait, blocks until the turn ends.",
+            "Sends a message to a session; with wait, blocks until the turn ends or 30s pass (then timedOut is true).",
             json!({
                 "type": "object",
                 "properties": {
@@ -633,7 +633,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "properties": {
                     "org": { "type": "string" },
                     "agent": { "type": "string" },
-                    "state": { "type": "string" },
+                    "state": { "type": "string", "enum": ["hot", "cold", "closed"] },
                     "limit": { "type": "number" },
                     "cursor": { "type": "string" },
                 },
@@ -681,15 +681,15 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "approval_resolve" => (
-            "Resolves an open approval with a decision and values.",
+            "Resolves an open approval (by approvalId from approvals_list) with a decision and values.",
             json!({
                 "type": "object",
                 "properties": {
-                    "taskId": { "type": "string" },
+                    "approvalId": { "type": "string" },
                     "decision": { "type": "string" },
                     "values": {},
                 },
-                "required": ["taskId", "decision"],
+                "required": ["approvalId", "decision"],
             }),
         ),
         "sandbox_create" => (
@@ -754,13 +754,16 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
     }
 }
 
+/// Arguments of `agents_list` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct AgentsListArgs {
+    org: OrgName,
+}
+
 /// `agents_list {org}`: every agent the caller may read, with revisions.
 async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        org: OrgName,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: AgentsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
     let authorizer = state
@@ -821,15 +824,18 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
     Ok(json!({"agents": items}))
 }
 
+/// Arguments of `agent_get` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct AgentGetArgs {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+}
+
 /// `agent_get {org, project, agent}`: one agent with revisions and endpoints.
 async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        org: OrgName,
-        project: ProjectName,
-        agent: AgentName,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: AgentGetArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
     let authorizer = state
@@ -895,20 +901,23 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
     }))
 }
 
+/// Arguments of `task_create` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct TaskCreateArgs {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    operation: daimyo_types::ids::OperationName,
+    input: Value,
+    endpoint: Option<String>,
+    idempotency_key: Option<String>,
+}
+
 /// `task_create {org, project, agent, operation, input, endpoint?}`.
 async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        org: OrgName,
-        project: ProjectName,
-        agent: AgentName,
-        operation: daimyo_types::ids::OperationName,
-        input: Value,
-        endpoint: Option<String>,
-        idempotency_key: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: TaskCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let request = daimyo_engine::CreateTask {
         org: args.org,
@@ -931,33 +940,49 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `task_get` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct TaskGetArgs {
+    task_id: TaskId,
+}
+
 /// `task_get {task_id}`.
 async fn task_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        task_id: TaskId,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: TaskGetArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let view = state.admission().get(principal, &args.task_id).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `task_cancel` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct TaskCancelArgs {
+    task_id: TaskId,
+}
+
 /// `task_cancel {task_id}`.
 async fn task_cancel(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        task_id: TaskId,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: TaskCancelArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let view = state
         .admission()
         .cancel(principal, &args.task_id, None)
         .await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+}
+
+/// Arguments of `task_events_tail` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct TaskEventsTailArgs {
+    task_id: TaskId,
+    after: Option<i64>,
+    wait_seconds: Option<u64>,
 }
 
 /// `task_events_tail {task_id, after?, wait_seconds≤30}`.
@@ -967,14 +992,7 @@ async fn task_cancel(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
 /// arrives or the wait expires. Authorization goes through the engine's read,
 /// so the tool sees exactly what `GET /v1/tasks/{id}/events` would show.
 async fn task_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        task_id: TaskId,
-        after: Option<i64>,
-        wait_seconds: Option<u64>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: TaskEventsTailArgs = parse_args(ctx)?;
     if args
         .wait_seconds
         .is_some_and(|wait| wait > MAX_WAIT_SECONDS)
@@ -1003,22 +1021,25 @@ async fn task_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     }
 }
 
+/// Arguments of `session_create` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionCreateArgs {
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    operation: daimyo_types::ids::OperationName,
+    endpoint: Option<String>,
+    idle_ttl: Option<String>,
+    max_lifetime: Option<String>,
+    message: Option<Value>,
+    idempotency_key: Option<String>,
+}
+
 /// `session_create {org, project, agent, operation, message?, …}`.
 async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        org: OrgName,
-        project: ProjectName,
-        agent: AgentName,
-        operation: daimyo_types::ids::OperationName,
-        endpoint: Option<String>,
-        idle_ttl: Option<String>,
-        max_lifetime: Option<String>,
-        message: Option<Value>,
-        idempotency_key: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SessionCreateArgs = parse_args(ctx)?;
     let idle_ttl = parse_tool_duration(args.idle_ttl.as_deref(), "idleTtl")?;
     let max_lifetime = parse_tool_duration(args.max_lifetime.as_deref(), "maxLifetime")?;
     let (state, principal) = ctx.service.parts();
@@ -1044,21 +1065,26 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `session_send` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionSendArgs {
+    session_id: daimyo_types::ids::SessionId,
+    input: Value,
+    interrupt: Option<bool>,
+    wait: Option<bool>,
+    idempotency_key: Option<String>,
+}
+
 /// `session_send {sessionId, input, interrupt?, wait?, idempotencyKey?}`.
 ///
-/// `wait` blocks until the turn's task reaches a terminal state and returns
-/// that task alongside the turn (§14.3).
+/// `wait` blocks until the turn's task reaches a terminal state, at most
+/// [`MAX_WAIT_SECONDS`], and returns that task alongside the turn (§14.3).
+/// `waited` echoes `wait`; `timedOut` is true when the wait ran out with the
+/// turn still running, so callers can tell a slow turn from a finished one.
 async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        session_id: daimyo_types::ids::SessionId,
-        input: Value,
-        interrupt: Option<bool>,
-        wait: Option<bool>,
-        idempotency_key: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SessionSendArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let mut turn = state
         .sessions()
@@ -1074,7 +1100,8 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
             },
         )
         .await?;
-    if args.wait.unwrap_or(false) {
+    let waited = args.wait.unwrap_or(false);
+    if waited {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_WAIT_SECONDS);
         loop {
             if turn.task.state.is_terminal() || tokio::time::Instant::now() >= deadline {
@@ -1084,7 +1111,24 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
             turn.task = state.admission().get(principal, &turn.task.id).await?;
         }
     }
-    Ok(json!({ "session": turn.session, "task": turn.task, "turn": turn.turn }))
+    let timed_out = waited && !turn.task.state.is_terminal();
+    Ok(json!({
+        "session": turn.session,
+        "task": turn.task,
+        "turn": turn.turn,
+        "waited": waited,
+        "timedOut": timed_out,
+    }))
+}
+
+/// Arguments of `session_events_tail` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionEventsTailArgs {
+    session_id: daimyo_types::ids::SessionId,
+    after: Option<i64>,
+    wait_seconds: Option<u64>,
 }
 
 /// `session_events_tail {sessionId, after?, waitSeconds≤30}`.
@@ -1092,14 +1136,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
 /// Returns the session's events after `after` (exclusive), oldest first, each
 /// carrying the session-wide sequence (§14.1).
 async fn session_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        session_id: daimyo_types::ids::SessionId,
-        after: Option<i64>,
-        wait_seconds: Option<u64>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SessionEventsTailArgs = parse_args(ctx)?;
     if args
         .wait_seconds
         .is_some_and(|wait| wait > MAX_WAIT_SECONDS)
@@ -1153,18 +1190,22 @@ async fn collect_session_events(
     Ok(())
 }
 
+/// Arguments of `sessions_list` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionsListArgs {
+    org: Option<OrgName>,
+    agent: Option<AgentName>,
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
+    state: Option<daimyo_types::session::SessionState>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
 /// `sessions_list {org?, agent?, state?, limit?, cursor?}`.
 async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        org: Option<OrgName>,
-        agent: Option<AgentName>,
-        state: Option<daimyo_types::session::SessionState>,
-        limit: Option<u32>,
-        cursor: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SessionsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let page = state
         .sessions()
@@ -1182,14 +1223,17 @@ async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
     Ok(serde_json::to_value(&page).unwrap_or(Value::Null))
 }
 
+/// Arguments of `session_close` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionCloseArgs {
+    session_id: daimyo_types::ids::SessionId,
+}
+
 /// `session_close {sessionId}`.
 async fn session_close(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        session_id: daimyo_types::ids::SessionId,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SessionCloseArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let view = state.sessions().close(principal, &args.session_id).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
@@ -1208,21 +1252,24 @@ fn parse_tool_duration(value: Option<&str>, field: &str) -> Result<Option<Durati
     }
 }
 
+/// Arguments of `workflow_start` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct WorkflowStartArgs {
+    org: OrgName,
+    project: ProjectName,
+    workflow: String,
+    input: Value,
+    idempotency_key: Option<String>,
+}
+
 /// `workflow_start {org, project, workflow, input, idempotency_key?}`.
 ///
 /// Calls through the workflow admission the REST layer uses when M4 wires it
 /// into [`ApiState`]; until then the tool answers `unavailable`.
 async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        org: OrgName,
-        project: ProjectName,
-        workflow: String,
-        input: Value,
-        idempotency_key: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: WorkflowStartArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     match state.workflow_admission() {
         Some(admission) => {
@@ -1251,16 +1298,19 @@ async fn workflow_start(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     }
 }
 
+/// Arguments of `workflow_run_get` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunGetArgs {
+    workflow_run_id: String,
+}
+
 /// `workflow_run_get {workflow_run_id}`.
 ///
 /// Reads through the workflow admission when present, else `unavailable`.
 async fn workflow_run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        workflow_run_id: String,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: WorkflowRunGetArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     match state.workflow_admission() {
         Some(admission) => {
@@ -1274,18 +1324,21 @@ async fn workflow_run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     }
 }
 
+/// Arguments of `approvals_list` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct ApprovalsListArgs {
+    assignee: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
 /// `approvals_list {assignee?, limit?, cursor?}`.
 ///
 /// Lists through the approval service when present, else `unavailable`.
 async fn approvals_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        assignee: Option<String>,
-        limit: Option<u32>,
-        cursor: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: ApprovalsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     match state.approvals() {
         Some(approvals) => {
@@ -1309,18 +1362,21 @@ async fn approvals_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     }
 }
 
-/// `approval_resolve {approval_id, decision, values?}`.
+/// Arguments of `approval_resolve` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct ApprovalResolveArgs {
+    approval_id: String,
+    decision: String,
+    values: Option<Value>,
+}
+
+/// `approval_resolve {approvalId, decision, values?}`.
 ///
 /// Resolves through the approval service when present, else `unavailable`.
 async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        approval_id: String,
-        decision: String,
-        values: Option<Value>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: ApprovalResolveArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     match state.approvals() {
         Some(approvals) => {
@@ -1330,7 +1386,8 @@ async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
                     &args.approval_id,
                     daimyo_workflow::Resolution {
                         decision: args.decision,
-                        values: args.values.unwrap_or(Value::Null),
+                        // Absent values are `{}`, like the REST body default.
+                        values: args.values.unwrap_or_else(|| json!({})),
                     },
                 )
                 .await?;
@@ -1343,18 +1400,21 @@ async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     }
 }
 
+/// Arguments of `sandbox_create` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SandboxCreateArgs {
+    org: OrgName,
+    class: String,
+    ttl: Option<String>,
+    labels: Option<Value>,
+    idempotency_key: Option<String>,
+}
+
 /// `sandbox_create {org, class, ttl?, labels?, idempotency_key?}`.
 async fn sandbox_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        org: OrgName,
-        class: String,
-        ttl: Option<String>,
-        labels: Option<Value>,
-        idempotency_key: Option<String>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SandboxCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     if principal.org() != &args.org {
         // The service creates in the caller's own org, so another org is
@@ -1406,20 +1466,23 @@ async fn sandbox_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     }))
 }
 
+/// Arguments of `sandbox_exec` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SandboxExecArgs {
+    sandbox_id: String,
+    command: Vec<String>,
+    cwd: Option<String>,
+    env: Option<BTreeMap<String, String>>,
+    timeout_seconds: Option<u64>,
+}
+
 /// `sandbox_exec {sandbox_id, command, cwd?, env?, timeout_seconds?}`.
 ///
 /// Collects the exec stream into `{stdout, stderr, exitCode, timedOut}`.
 async fn sandbox_exec(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        sandbox_id: String,
-        command: Vec<String>,
-        cwd: Option<String>,
-        env: Option<BTreeMap<String, String>>,
-        timeout_seconds: Option<u64>,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SandboxExecArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let stream = state
         .sandbox()
@@ -1463,15 +1526,18 @@ async fn sandbox_exec(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     }))
 }
 
+/// Arguments of `sandbox_read_file` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SandboxReadFileArgs {
+    sandbox_id: String,
+    path: String,
+}
+
 /// `sandbox_read_file {sandbox_id, path}`: the file bytes as text.
 async fn sandbox_read_file(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        sandbox_id: String,
-        path: String,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SandboxReadFileArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let stream = state
         .sandbox()
@@ -1490,16 +1556,19 @@ async fn sandbox_read_file(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<V
     Ok(json!({"path": args.path, "contents": contents}))
 }
 
+/// Arguments of `sandbox_write_file` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SandboxWriteFileArgs {
+    sandbox_id: String,
+    path: String,
+    contents: String,
+}
+
 /// `sandbox_write_file {sandbox_id, path, contents}`.
 async fn sandbox_write_file(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        sandbox_id: String,
-        path: String,
-        contents: String,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SandboxWriteFileArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let bytes: bytes::Bytes = args.contents.into_bytes().into();
     let stream: daimyo_sandbox::BoxStream<Result<bytes::Bytes, daimyo_sandbox::SandboxError>> =
@@ -1511,14 +1580,17 @@ async fn sandbox_write_file(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<
     Ok(json!({"path": args.path}))
 }
 
+/// Arguments of `sandbox_delete` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SandboxDeleteArgs {
+    sandbox_id: String,
+}
+
 /// `sandbox_delete {sandbox_id}`.
 async fn sandbox_delete(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Args {
-        sandbox_id: String,
-    }
-    let args: Args = parse_args(ctx)?;
+    let args: SandboxDeleteArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     state.sandbox().delete(principal, &args.sandbox_id).await?;
     Ok(json!({"deleted": args.sandbox_id}))
@@ -1554,4 +1626,169 @@ fn problem_result(problem: &Problem) -> CallToolResult {
     )]);
     result.structured_content = Some(problem.to_json());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Deserializes a value into one tool's arguments struct.
+    type Fit = fn(Value) -> Result<(), String>;
+
+    /// The generated JSON schema of `tool`'s arguments struct and a check
+    /// that deserializes a value into it. Every tool must be registered here,
+    /// so a new tool cannot skip the schema test below.
+    fn args_of(tool: &str) -> (Value, Fit) {
+        fn fit<T: serde::de::DeserializeOwned>(value: Value) -> Result<(), String> {
+            serde_json::from_value::<T>(value)
+                .map(drop)
+                .map_err(|err| err.to_string())
+        }
+        fn schema<T: schemars::JsonSchema>() -> Value {
+            serde_json::to_value(schemars::schema_for!(T)).expect("a schema serializes")
+        }
+        macro_rules! args {
+            ($($name:literal => $ty:ty),* $(,)?) => {
+                match tool {
+                    $($name => (schema::<$ty>(), fit::<$ty> as Fit),)*
+                    other => panic!("tool {other:?} has no arguments struct registered"),
+                }
+            };
+        }
+        args!(
+            "agents_list" => AgentsListArgs,
+            "agent_get" => AgentGetArgs,
+            "task_create" => TaskCreateArgs,
+            "task_get" => TaskGetArgs,
+            "task_cancel" => TaskCancelArgs,
+            "task_events_tail" => TaskEventsTailArgs,
+            "session_create" => SessionCreateArgs,
+            "session_send" => SessionSendArgs,
+            "session_events_tail" => SessionEventsTailArgs,
+            "sessions_list" => SessionsListArgs,
+            "session_close" => SessionCloseArgs,
+            "workflow_start" => WorkflowStartArgs,
+            "workflow_run_get" => WorkflowRunGetArgs,
+            "approvals_list" => ApprovalsListArgs,
+            "approval_resolve" => ApprovalResolveArgs,
+            "sandbox_create" => SandboxCreateArgs,
+            "sandbox_exec" => SandboxExecArgs,
+            "sandbox_read_file" => SandboxReadFileArgs,
+            "sandbox_write_file" => SandboxWriteFileArgs,
+            "sandbox_delete" => SandboxDeleteArgs,
+        )
+    }
+
+    /// Follows a local `#/$defs/…` reference.
+    fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+        match schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix("#/$defs/"))
+        {
+            Some(name) => &root["$defs"][name],
+            None => schema,
+        }
+    }
+
+    /// The string pattern a generated property schema demands, if any.
+    fn pattern(root: &Value, schema: &Value) -> Option<String> {
+        let schema = resolve(root, schema);
+        if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+            return Some(pattern.to_owned());
+        }
+        schema
+            .get("anyOf")
+            .or_else(|| schema.get("oneOf"))
+            .and_then(Value::as_array)?
+            .iter()
+            .find_map(|branch| pattern(root, branch))
+    }
+
+    /// A valid value for an advertised property schema.
+    fn sample(advertised: &Value, pattern: Option<&str>) -> Value {
+        if let Some(first) = advertised
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|values| values.first())
+        {
+            return first.clone();
+        }
+        match advertised.get("type").and_then(Value::as_str) {
+            Some("string") => match pattern {
+                // Task and session ids are ULIDs; names are slugs.
+                Some(pattern) if pattern.contains("0-9A-HJKMNP") => {
+                    json!(ulid::Ulid::nil().to_string())
+                }
+                Some(_) => json!("qa"),
+                None => json!("x"),
+            },
+            Some("number" | "integer") => json!(1),
+            Some("boolean") => json!(true),
+            Some("array") => json!([sample(&advertised["items"], None)]),
+            Some("object") => json!({}),
+            _ => json!({"any": "value"}),
+        }
+    }
+
+    /// The `required` names of a schema.
+    fn required(schema: &Value) -> BTreeSet<String> {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The property names of a schema.
+    fn properties(schema: &Value) -> BTreeSet<String> {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|properties| properties.keys().cloned())
+            .collect()
+    }
+
+    #[test]
+    fn advertised_schemas_match_the_handler_arguments() {
+        for tool in TOOL_NAMES {
+            let (_, advertised) = tool_shape(tool);
+            let (generated, fit) = args_of(tool);
+            assert_eq!(
+                properties(&advertised),
+                properties(&generated),
+                "{tool}: the advertised properties are the handler's fields"
+            );
+            assert_eq!(
+                required(&advertised),
+                required(&generated),
+                "{tool}: the advertised required list is the handler's"
+            );
+            let full: serde_json::Map<String, Value> = advertised["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, schema)| {
+                    let pattern = pattern(&generated, &generated["properties"][name]);
+                    (name.clone(), sample(schema, pattern.as_deref()))
+                })
+                .collect();
+            let required = required(&advertised);
+            let minimal: serde_json::Map<String, Value> = full
+                .iter()
+                .filter(|(name, _)| required.contains(*name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            fit(Value::Object(full))
+                .unwrap_or_else(|err| panic!("{tool}: every advertised argument fits: {err}"));
+            fit(Value::Object(minimal))
+                .unwrap_or_else(|err| panic!("{tool}: the required arguments suffice: {err}"));
+        }
+    }
 }

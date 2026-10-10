@@ -824,7 +824,7 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
         .unwrap()
         .to_owned();
 
-    // Resolve one `accept` and one `reject` through the API.
+    // Resolve one `accept` through REST and one `reject` through MCP.
     let resolve = |id: &str, decision: &str| {
         request(
             "POST",
@@ -838,10 +838,50 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
         accepted_approval.get("state").and_then(Value::as_str),
         Some("resolved")
     );
-    let rejected_approval = json_body(fixture.call(resolve(&second, "reject")).await).await;
+    let mcp_resolve = |arguments: Value| {
+        let mut call = request(
+            "POST",
+            "/mcp",
+            Some(&token),
+            Some(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "approval_resolve", "arguments": arguments},
+            })),
+        );
+        let headers = call.headers_mut();
+        headers.insert("host", "localhost".parse().unwrap());
+        headers.insert("x-daimyo-org", fixture.org.as_str().parse().unwrap());
+        headers.insert(
+            "accept",
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        call
+    };
+    // Omitted values are `{}` (like REST), so the form's own rule answers,
+    // not a type error on `null`.
+    let missing = json_body(
+        fixture
+            .call(mcp_resolve(json!({"approvalId": second, "decision": "reject"})))
+            .await,
+    )
+    .await;
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    let detail = missing["result"].to_string();
+    assert!(
+        detail.contains("notes") && !detail.contains("null is not of type"),
+        "the form, not a null, rejects the call: {missing}"
+    );
+    let rejected = json_body(
+        fixture
+            .call(mcp_resolve(json!({
+                "approvalId": second, "decision": "reject", "values": {"notes": "looked"},
+            })))
+            .await,
+    )
+    .await;
     assert_eq!(
-        rejected_approval.get("state").and_then(Value::as_str),
-        Some("resolved")
+        rejected["result"]["structuredContent"]["state"], "resolved",
+        "{rejected}"
     );
 
     // The workflow finishes `succeeded` with exactly one `file-issue` task.

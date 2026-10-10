@@ -68,3 +68,4 @@ base64.workspace = true
 reqwest.workspace = true
 insta.workspace = true
 tower-test.workspace = true
+schemars.workspace = true
