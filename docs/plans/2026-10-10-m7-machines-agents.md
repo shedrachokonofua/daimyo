@@ -28,6 +28,18 @@
 
 **Not built:** the per-org built-in `grader` harness agent of decision Y6. An omitted `grader` resolves to `grader/grader.grade` and is refused `invalid-input` until that agent exists and is Ready, so provisioning it is still open (it belongs with Task A's harness images).
 
+**Verified on aether** (disposable install `daimyo-e2e-outcomes`, org `e2eoutco`, server/sidecar/daimyoctl at `e7dc394c`, which carries these commits): a new `examples/rubric-grader` image grades deterministically — `"draft" not in result or "feedback" in result` — so the install's fake LiteLLM (an OpenAI-only text stub, no Anthropic endpoint) is not in the loop, and no model spend was needed. Driven through the public surface by `daimyoctl run <org>/marrow/echo.say -f in.json --rubric rubric.md --grader marrow/m7outcomes-grader.grade --max-iterations N --follow`:
+
+| Case | Task | End state | Grades on the caller |
+|---|---|---|---|
+| first grade passes | `01M4M31T45T37JK8C78BY3NW15` | `succeeded` | 1: passed |
+| fail, then pass | `01M4M32R3GHZ3RQ7XERJNAE4AT` | `succeeded` | 1: failed, 2: passed |
+| exhausted (`maxIterations: 1`) | `01M4M34DYC0989MK6R91DBT5SY` | `failed`, reason `outcome`, "the result failed its rubric after 1 attempts", rejected result kept | 1: failed |
+
+The middle case is the fold-back: the follow-up `01M4M33EKQKW2FCS8TZVNBVNQV` ran with `outcome.caller` naming the caller and its input carrying `feedback`, and **both** grades plus both `daimyo.task.graded.v1` events landed on the caller's task, which is the one the CLI returned. Every writer and grader task has its own ledger row. `daimyo_outcome_grades_total{org="e2eoutco"}` read `passed 3`, `failed 4` — the seven grades the run recorded. The install, its Org, cluster roles and the registry deploy token were torn down afterwards.
+
+The run also surfaced a deployment requirement, now in §6.4: the graded agent's revision must list the grader's call **and its own operation** in `calls`, because an image agent's follow-up re-invokes that operation as the caller's call. Without the self-entry the follow-up is refused and the caller ends `failed/outcome` naming the refusal (observed on `01M4M2XD5V18YVNJ00XX1FQ247` before the fix).
+
 **Tests:** engine `outcomes` — pass on the first grade; fail → feedback → pass through a follow-up, with both grades on the caller; exhausted iterations → `failed/outcome` keeping the rejected result; the grader's spend in the caller's ledger; the archive record's grades and summed cost. Engine `sessions` — a turn's outcome retries in the **same pod** (one launch, two messages, the second carrying feedback) and passes on the revision. API — the resolved outcome stored on the task; the built-in grader and the 3-iteration default; empty rubric, `maxIterations` 0/11 and an unready grader → `invalid-input`; a ConfigMap rubric without a cluster → `unavailable`. The MCP advertise/fit test covers the new argument on all three tools.
 
 ## Task D — Durable tasks (§8.7)
