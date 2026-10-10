@@ -896,6 +896,97 @@ mod tests {
     }
 
     #[test]
+    fn chart_migrate_hook_waits_for_the_db_then_migrates_with_no_role() {
+        // The hook runs the new image with the rendered config and DB
+        // secrets, waits for the DB to accept connections (fresh installs:
+        // the CNPG Service does not exist yet when the hook fires), then
+        // applies pending migrations and exits.
+        let docs = render_chart(&[]);
+        let job = find(&docs, "Job", "daimyo-migrate");
+        assert_eq!(
+            job["metadata"]["annotations"]["helm.sh/hook"], "pre-install,pre-upgrade",
+            "migrations run before the server pods roll"
+        );
+        assert_eq!(
+            job["metadata"]["annotations"]["helm.sh/hook-delete-policy"],
+            "before-hook-creation,hook-succeeded"
+        );
+        let spec = &job["spec"]["template"]["spec"];
+        assert_eq!(spec["restartPolicy"], "Never");
+        // No ServiceAccount token: `serve --roles none --migrate` exits after
+        // migrating without touching NATS, OpenBao or Kubernetes.
+        assert_eq!(spec["automountServiceAccountToken"], false);
+        assert!(spec["serviceAccountName"].is_null());
+
+        let init: Vec<&str> = spec["initContainers"]
+            .as_sequence()
+            .expect("init containers")
+            .iter()
+            .map(|c| c["name"].as_str().expect("init name"))
+            .collect();
+        assert_eq!(init, ["wait-for-db", "render-config"]);
+
+        // The wait probes the DB host:port of the owner URL and fails the
+        // hook (hence the upgrade) past its bounded budget.
+        let wait = &spec["initContainers"][0];
+        let script = wait["command"][2].as_str().expect("wait script");
+        assert!(
+            script.contains("daimyo-pg-rw:5432"),
+            "wait probes the owner URL host:port: {script}"
+        );
+        assert!(script.contains("nc -z"), "tcp probe: {script}");
+        assert!(script.contains("+ 300"), "bounded budget: {script}");
+
+        // The migrate container runs the new image with `--roles none
+        // --migrate`, and mounts no OpenBao token or SA token.
+        let migrate = &spec["containers"][0];
+        assert_eq!(migrate["name"], "migrate");
+        assert_eq!(
+            migrate["args"]
+                .as_sequence()
+                .expect("args")
+                .iter()
+                .map(|a| a.as_str().expect("arg"))
+                .collect::<Vec<_>>(),
+            [
+                "--config",
+                "/etc/daimyo/daimyo.toml",
+                "serve",
+                "--roles",
+                "none",
+                "--migrate"
+            ]
+        );
+        let mounts: Vec<&str> = migrate["volumeMounts"]
+            .as_sequence()
+            .expect("mounts")
+            .iter()
+            .map(|m| m["name"].as_str().expect("mount"))
+            .collect();
+        assert!(
+            !mounts.contains(&"openbao-token"),
+            "the hook mounts no OpenBao credential: {mounts:?}"
+        );
+        let volumes: Vec<&str> = spec["volumes"]
+            .as_sequence()
+            .expect("volumes")
+            .iter()
+            .map(|v| v["name"].as_str().expect("volume"))
+            .collect();
+        assert!(
+            !volumes.contains(&"openbao-token"),
+            "the hook mounts no OpenBao volume: {volumes:?}"
+        );
+
+        // Disabled means gone: aether sets this while the hook stays unsafe.
+        let off = render_chart(&["--set", "migrate.enabled=false"]);
+        assert!(
+            !off.iter()
+                .any(|doc| doc["kind"] == "Job" && doc["metadata"]["name"] == "daimyo-migrate")
+        );
+    }
+
+    #[test]
     fn chart_without_nats_accounts_shares_one_account() {
         let docs = render_chart(&[
             "--set",

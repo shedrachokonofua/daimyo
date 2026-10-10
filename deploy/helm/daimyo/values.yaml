@@ -41,7 +41,12 @@ roles:
 # -- Run `serve --migrate` in a pre-upgrade Job (spec §18.4: migrations run
 # before the new version serves; migrations are expand-then-contract).
 migrate:
-  # -- Enable the pre-install/pre-upgrade migrate Job.
+  # -- Enable the pre-install/pre-upgrade migrate Job. The Job runs the new
+  # image as `serve --roles none --migrate` after a bounded (5 min) wait for
+  # the DB to accept connections, so a fresh install whose CNPG Cluster is
+  # still coming up works; it mounts the DB passwords but no NATS, OpenBao
+  # or ServiceAccount credentials. A hook failure fails the upgrade before
+  # any server pod rolls (with `helm --atomic` the old pods stay untouched).
   enabled: true
 
 # -- Names of existing Secrets holding credentials. The chart never creates

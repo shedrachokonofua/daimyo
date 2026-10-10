@@ -1,7 +1,12 @@
 {{- /* Pre-install/pre-upgrade migrate Job (spec §18.4).
-       Same config rendering as the Deployment: the initContainer
-       substitutes the DB passwords, then the server applies pending
-       migrations and exits (all roles off). */ -}}
+       Same config rendering as the Deployment: the `render-config`
+       initContainer substitutes the DB passwords; `wait-for-db` waits (bounded,
+       5 min) for the DB Service to accept connections first, so a fresh
+       install whose CNPG Cluster is still coming up works. Then the server
+       applies pending migrations and exits (`serve --roles none --migrate`:
+       with every role off it never contacts NATS, OpenBao or Kubernetes, so
+       the Job mounts none of their credentials and no ServiceAccount token).
+       A hook failure fails the install/upgrade before any server pod rolls. */ -}}
 {{- if .Values.migrate.enabled }}
 apiVersion: batch/v1
 kind: Job
@@ -23,8 +28,10 @@ spec:
         app.kubernetes.io/component: migrate
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ include "daimyo.serviceAccountName" . }}
       automountServiceAccountToken: false
+      # No ServiceAccount: the hook only talks to the database, and a named
+      # account would mount a token. `serve --roles none --migrate` never
+      # touches Kubernetes.
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -36,6 +43,10 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        # Before render-config: the DB Service may not exist yet on a fresh
+        # install (the CNPG Cluster is still coming up). Bounded wait so the
+        # Job — and with it the install/upgrade — fails instead of hanging.
+        {{- include "daimyo.waitForDbInitContainer" . | nindent 8 }}
         {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
       containers:
         - name: migrate
@@ -85,5 +96,8 @@ spec:
               drop:
                 - ALL
       volumes:
+        # The migrate container touches only the database: no OpenBao token
+        # volume, no NATS credentials, no ServiceAccount token (the pod sets
+        # `automountServiceAccountToken: false` above).
         {{- include "daimyo.configVolumes" . | nindent 8 }}
 {{- end }}

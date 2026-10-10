@@ -131,3 +131,51 @@
       {{- end }}
 {{- end }}
 {{- end -}}
+
+{{- /* The DB host:port of the owner URL, e.g. `daimyo-pg-rw:5432` (the
+       `__DB_PASSWORD_*__` placeholders carry no `@` or `/`, so cutting
+       around them is safe). The migrate hook's `wait-for-db` initContainer
+       probes exactly this; parsing it here keeps the parse in one place. */ -}}
+{{- define "daimyo.dbHostPort" -}}
+{{- .Values.config.database.ownerUrl | splitList "@" | last | splitList "/" | first -}}
+{{- end -}}
+
+{{- /* Waits for the DB to accept TCP connections before migrations run. On a
+       fresh install the CNPG Cluster's `-rw` Service does not exist yet when
+       the pre-install hook fires, so the hook retries with a bounded budget
+       (5 min); past the budget it fails and the hook (hence the upgrade)
+       fails with it. `nc -z` is in the busybox `initContainer.image`. */ -}}
+{{- define "daimyo.waitForDbInitContainer" -}}
+- name: wait-for-db
+  image: {{ .Values.initContainer.image.repository }}:{{ .Values.initContainer.image.tag }}
+  imagePullPolicy: {{ .Values.initContainer.image.pullPolicy }}
+  command:
+    - /bin/sh
+    - -c
+    - |
+      set -eu
+      hostport={{ include "daimyo.dbHostPort" . | quote }}
+      host="${hostport%%:*}"
+      port="${hostport##*:}"
+      deadline=$(( $(date +%s) + 300 ))
+      until nc -z "$host" "$port" 2>/dev/null; do
+        [ "$(date +%s)" -ge "$deadline" ] && \
+          { echo "wait-for-db: $hostport not accepting connections after 300s" >&2; exit 1; }
+        sleep 2
+      done
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65532
+      capabilities:
+        drop:
+          - ALL
+  {{- end -}}

@@ -1,8 +1,11 @@
 {{- /* NATS NetworkPolicy (spec §7.5; values `networkPolicy.nats`): the
        subchart's pods accept client connections (4222) only from this
-       release's daimyo pods (server and migrate), and optionally from the
-       e2e harness; route traffic (6222) only from each other. Monitoring
-       (8222) is left to kubelet probes, which policies do not filter. */ -}}
+       release's daimyo pods — today just the server, whose egress the
+       engine/tasks policy covers; the migrate hook Job never connects to
+       NATS (`serve --roles none --migrate` exits after migrating), so the
+       policy deliberately does not admit it — and optionally from the e2e
+       harness; route traffic (6222) only from each other. Monitoring (8222)
+       is left to kubelet probes, which policies do not filter. */ -}}
 {{- if and .Values.nats.enabled .Values.networkPolicy.nats.create }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

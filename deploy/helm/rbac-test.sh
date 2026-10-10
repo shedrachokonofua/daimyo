@@ -1,7 +1,10 @@
 #!/bin/sh
 # Renders the chart's RBAC and asserts the per-org Roles of spec §18.2:
 # every org gets a Role + RoleBinding in its config namespace granting only
-# get/list/watch on configmaps (prompt and `configmap://` schema refs, D-11).
+# get/list/watch on configmaps (prompt and `configmap://` schema refs, D-11),
+# and a Role + RoleBinding in its tasks namespace (pods, exec, logs, grant
+# Secrets and config ConfigMaps) whose secrets/configmaps rules include
+# `list` for the orphan task-object reaper (30fa883).
 #
 #   sh deploy/helm/rbac-test.sh
 #
@@ -41,12 +44,33 @@ expect() {
 }
 
 config_rules='- apiGroups: [""] resources: ["configmaps"] verbs: ["get", "list", "watch"] '
+# The tasks Role's flat rules (comments share the `^ ` prefix, so they land
+# in the line too): pods, exec, log, then secrets and configmaps with `list`
+# for the orphan reaper.
+tasks_secrets='- apiGroups: [""] resources: ["secrets"] verbs: ["create", "get", "list", "delete"] '
+tasks_configmaps='- apiGroups: [""] resources: ["configmaps"] verbs: ["create", "get", "list", "delete"] '
 
-# The default orgs, each with an `org-<org>` config namespace.
+# The default orgs, each with an `org-<org>` config namespace and an
+# `<org>-tasks` tasks namespace.
 rendered="$(render)"
 for org in seven30 attaining personal; do
   expect "$rendered" "Role|org-$org|rel-daimyo-config|$config_rules"
   expect "$rendered" "RoleBinding|org-$org|rel-daimyo-config|"
+  tasks="$(printf '%s\n' "$rendered" | grep -F -- "Role|$org-tasks|rel-daimyo-tasks|" || true)"
+  if [ -z "$tasks" ]; then
+    printf 'missing tasks Role for %s\n' "$org" >&2
+    failures=$((failures + 1))
+  else
+    case "$tasks" in
+      *"$tasks_secrets"*) ;;
+      *) printf 'tasks Role for %s lacks secrets list: %s\n' "$org" "$tasks" >&2; failures=$((failures + 1)) ;;
+    esac
+    case "$tasks" in
+      *"$tasks_configmaps"*) ;;
+      *) printf 'tasks Role for %s lacks configmaps list: %s\n' "$org" "$tasks" >&2; failures=$((failures + 1)) ;;
+    esac
+  fi
+  expect "$rendered" "RoleBinding|$org-tasks|rel-daimyo-server|"
 done
 
 # `configNamespace` overrides the default; `tasksNamespace` is unaffected.
