@@ -257,6 +257,57 @@ fn problems_carry_the_status_and_extra_fields_of_the_spec() {
 }
 
 #[test]
+fn an_unavailable_problem_names_its_cause_but_not_the_store() {
+    let api = SandboxError::Kube(kube::Error::Api(
+        kube::core::Status::failure("container sandbox is not valid", "BadRequest")
+            .with_code(400)
+            .boxed(),
+    ));
+    let problem = api.problem();
+    assert_eq!(problem.status(), 503);
+    assert_eq!(
+        problem.detail.as_deref(),
+        Some("kubernetes api returned 400 BadRequest: container sandbox is not valid")
+    );
+    assert_eq!(problem.extra["retry_after"], 30);
+
+    let upgrade = SandboxError::Kube(kube::Error::UpgradeConnection(
+        kube::client::UpgradeConnectionError::ProtocolSwitch(http_status(403)),
+    ));
+    assert_eq!(
+        upgrade.problem().detail.as_deref(),
+        Some("exec upgrade failed: failed to switch protocol: 403 Forbidden")
+    );
+
+    let exec = SandboxError::Exec("command exited with status 1: tee: denied".to_owned());
+    assert_eq!(
+        exec.problem().detail.as_deref(),
+        Some("command exited with status 1: tee: denied")
+    );
+
+    let long = SandboxError::Exec("x".repeat(2_000));
+    let detail = long.problem().detail.unwrap_or_default();
+    assert_eq!(detail.chars().count(), 513);
+    assert!(detail.ends_with('…'));
+}
+
+#[test]
+fn the_logged_chain_keeps_every_layer_once() {
+    let err = SandboxError::Kube(kube::Error::UpgradeConnection(
+        kube::client::UpgradeConnectionError::ProtocolSwitch(http_status(500)),
+    ));
+    assert_eq!(
+        crate::error::chain(&err),
+        "kubernetes api: failed to upgrade to a WebSocket connection: \
+         failed to switch protocol: 500 Internal Server Error"
+    );
+}
+
+fn http_status(code: u16) -> http::StatusCode {
+    http::StatusCode::from_u16(code).expect("a valid status code")
+}
+
+#[test]
 fn the_ttl_is_clamped_to_the_class_bounds() {
     let class = class();
     let principal = daimyo_types::principal::Principal::User {

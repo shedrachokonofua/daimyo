@@ -76,12 +76,59 @@ impl SandboxError {
             SandboxError::Conflict { id, state } => {
                 Problem::new(ProblemKind::Conflict).with_detail(format!("sandbox {id} is {state}"))
             }
-            SandboxError::Store(_) | SandboxError::Kube(_) | SandboxError::Exec(_) => {
-                Problem::new(ProblemKind::Unavailable)
-                    .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER))
-            }
+            SandboxError::Store(_) => Problem::new(ProblemKind::Unavailable)
+                .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER)),
+            SandboxError::Kube(err) => Problem::new(ProblemKind::Unavailable)
+                .with_detail(kube_cause(err))
+                .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER)),
+            SandboxError::Exec(cause) => Problem::new(ProblemKind::Unavailable)
+                .with_detail(truncate(cause))
+                .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER)),
         }
     }
+}
+
+/// Longest cause a problem detail quotes.
+const DETAIL_MAX: usize = 512;
+
+/// The caller-safe cause of a Kubernetes failure: an API status by code,
+/// reason and message, an exec upgrade by what went wrong; never a URL or a
+/// transport internals dump.
+fn kube_cause(err: &kube::Error) -> String {
+    match err {
+        kube::Error::Api(status) => truncate(&format!(
+            "kubernetes api returned {} {}: {}",
+            status.code, status.reason, status.message
+        )),
+        kube::Error::UpgradeConnection(err) => truncate(&format!("exec upgrade failed: {err}")),
+        kube::Error::HyperError(_) | kube::Error::Service(_) => {
+            "kubernetes api connection failed".to_owned()
+        }
+        _ => "kubernetes api request failed".to_owned(),
+    }
+}
+
+fn truncate(text: &str) -> String {
+    match text.char_indices().nth(DETAIL_MAX) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// `err` and every source under it, joined with `: `, each layer only when
+/// its text is not already in the message above it.
+pub(crate) fn chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let layer = cause.to_string();
+        if !text.contains(&layer) {
+            text.push_str(": ");
+            text.push_str(&layer);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 /// The service's result alias: every error carries its problem document.

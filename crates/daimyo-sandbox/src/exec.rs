@@ -5,11 +5,13 @@ use std::pin::Pin;
 use bytes::Bytes;
 use futures::Stream;
 use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
 use kube::Api;
 use kube::api::{AttachParams, AttachedProcess};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{Result, SandboxError};
+use crate::manifest::CONTAINER;
 use crate::path::{self, WORKSPACE};
 use crate::service::{ExecEvent, ExecRequest};
 
@@ -19,14 +21,69 @@ pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 /// Bytes read from a guest stream per chunk.
 const READ_CHUNK: usize = 16 * 1024;
 
-/// Runs `req` in `pod` and returns the stream of its output events (S3).
+/// The sandbox pod an exec attaches to.
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    /// The pods of the org's tasks namespace.
+    pub pods: &'a Api<Pod>,
+    /// The sandbox id, named in failure logs.
+    pub sandbox: &'a str,
+    /// The sandbox's pod.
+    pub pod: &'a str,
+}
+
+impl Target<'_> {
+    /// Opens `command` in the sandbox container, logging a failed attach.
+    async fn attach<I, T>(&self, site: &Site, command: I, stdin: bool) -> Result<AttachedProcess>
+    where
+        I: IntoIterator<Item = T> + std::fmt::Debug,
+        T: Into<String>,
+    {
+        self.pods
+            .exec(self.pod, command, &attach_params(stdin))
+            .await
+            .map_err(|err| site.fail(err.into()))
+    }
+
+    /// The diagnostics of `op` on this sandbox, owned so a stream can keep them.
+    fn site(&self, op: &'static str) -> Site {
+        Site {
+            sandbox: self.sandbox.to_owned(),
+            pod: self.pod.to_owned(),
+            op,
+        }
+    }
+}
+
+/// Where an exec failure happened: sandbox, pod and operation.
+struct Site {
+    sandbox: String,
+    pod: String,
+    op: &'static str,
+}
+
+impl Site {
+    /// Logs `err` with its whole source chain and hands it back.
+    fn fail(&self, err: SandboxError) -> SandboxError {
+        tracing::warn!(
+            sandbox = %self.sandbox,
+            pod = %self.pod,
+            container = CONTAINER,
+            op = self.op,
+            error = %crate::error::chain(&err),
+            "sandbox exec failed"
+        );
+        err
+    }
+}
+
+/// Runs `req` in the sandbox and returns the stream of its output events (S3).
 ///
 /// `stdin` is forwarded only when the caller supplied one; the command is
 /// killed once `timeout` elapses, which the caller has already clamped to the
 /// sandbox's remaining TTL.
 pub async fn exec(
-    pods: &Api<Pod>,
-    pod: &str,
+    target: Target<'_>,
     req: &ExecRequest,
     stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
     timeout: std::time::Duration,
@@ -36,26 +93,23 @@ pub async fn exec(
             detail: "command is empty".to_owned(),
         });
     }
-    let attached = pods
-        .exec(pod, build_command(req), &attach_params(stdin.is_some()))
+    let site = target.site("exec");
+    let attached = target
+        .attach(&site, build_command(req), stdin.is_some())
         .await?;
-    Ok(Box::pin(drive(attached, stdin, timeout)))
+    Ok(Box::pin(drive(site, attached, stdin, timeout)))
 }
 
 /// Copies one file out of the sandbox (S4).
 pub async fn read_file(
-    pods: &Api<Pod>,
-    pod: &str,
+    target: Target<'_>,
     relative: &str,
 ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
-    let attached = pods
-        .exec(
-            pod,
-            ["cat", "--", &path::guest_path(relative)],
-            &attach_params(false),
-        )
+    let site = target.site("read_file");
+    let attached = target
+        .attach(&site, ["cat", "--", &path::guest_path(relative)], false)
         .await?;
-    Ok(Box::pin(collect_stdout(attached)))
+    Ok(Box::pin(collect_stdout(site, attached)))
 }
 
 /// Writes one file into the sandbox through `tee` (S4).
@@ -65,8 +119,7 @@ pub async fn read_file(
 /// the stream we hand it is stdin only, and a guest echoing the contents back
 /// would fill the pipe and deadlock.
 pub async fn write_file(
-    pods: &Api<Pod>,
-    pod: &str,
+    target: Target<'_>,
     relative: &str,
     contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
 ) -> Result<()> {
@@ -76,10 +129,11 @@ pub async fn write_file(
         shell_quote(&path::parent(&guest)),
         shell_quote(&guest)
     );
-    let attached = pods
-        .exec(pod, ["sh", "-c", &script], &attach_params(true))
-        .await?;
-    pipe_stdin(attached, contents).await
+    let site = target.site("write_file");
+    let attached = target.attach(&site, ["sh", "-c", &script], true).await?;
+    pipe_stdin(attached, contents)
+        .await
+        .map_err(|err| site.fail(err))
 }
 
 /// Streams a tar archive of `relative` (or the whole workspace) out (S4).
@@ -87,24 +141,23 @@ pub async fn write_file(
 /// Members are relative to that directory, so what `put_archive` wrote comes
 /// back in the same shape it went in.
 pub async fn get_archive(
-    pods: &Api<Pod>,
-    pod: &str,
+    target: Target<'_>,
     relative: Option<&str>,
 ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
     let dir = match relative {
         Some(relative) => path::guest_path(relative),
         None => WORKSPACE.to_owned(),
     };
-    let attached = pods
-        .exec(pod, ["tar", "-c", "-C", &dir, "."], &attach_params(false))
+    let site = target.site("get_archive");
+    let attached = target
+        .attach(&site, ["tar", "-c", "-C", &dir, "."], false)
         .await?;
-    Ok(Box::pin(collect_stdout(attached)))
+    Ok(Box::pin(collect_stdout(site, attached)))
 }
 
 /// Extracts a tar archive into `relative` (or the workspace root) (S4).
 pub async fn put_archive(
-    pods: &Api<Pod>,
-    pod: &str,
+    target: Target<'_>,
     relative: Option<&str>,
     archive: BoxStream<std::result::Result<Bytes, SandboxError>>,
 ) -> Result<()> {
@@ -112,22 +165,16 @@ pub async fn put_archive(
         Some(relative) => path::guest_path(relative),
         None => WORKSPACE.to_owned(),
     };
-    let attached = pods
-        .exec(
-            pod,
-            [
-                "sh",
-                "-c",
-                &format!(
-                    "mkdir -p -- {} && tar -x -C {}",
-                    shell_quote(&dir),
-                    shell_quote(&dir)
-                ),
-            ],
-            &attach_params(true),
-        )
-        .await?;
-    pipe_stdin(attached, archive).await
+    let script = format!(
+        "mkdir -p -- {} && tar -x -C {}",
+        shell_quote(&dir),
+        shell_quote(&dir)
+    );
+    let site = target.site("put_archive");
+    let attached = target.attach(&site, ["sh", "-c", &script], true).await?;
+    pipe_stdin(attached, archive)
+        .await
+        .map_err(|err| site.fail(err))
 }
 
 /// The command as the guest runs it: `cd` into the requested directory, export
@@ -175,6 +222,7 @@ fn attach_params(stdin: bool) -> AttachParams {
 /// Forwards `stdin`, drains both outputs into events and finishes with the exit
 /// event, killing the command when `timeout` elapses (S3).
 fn drive(
+    site: Site,
     mut attached: AttachedProcess,
     stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
     timeout: std::time::Duration,
@@ -216,7 +264,7 @@ fn drive(
                         Ok(0) => stdout_open = false,
                         Ok(n) => yield Ok(chunk_event(true, &stdout_buf[..n])),
                         Err(err) => {
-                            yield Err(SandboxError::Exec(err.to_string()));
+                            yield Err(site.fail(SandboxError::Exec(err.to_string())));
                             return;
                         }
                     }
@@ -226,7 +274,7 @@ fn drive(
                         Ok(0) => stderr_open = false,
                         Ok(n) => yield Ok(chunk_event(false, &stderr_buf[..n])),
                         Err(err) => {
-                            yield Err(SandboxError::Exec(err.to_string()));
+                            yield Err(site.fail(SandboxError::Exec(err.to_string())));
                             return;
                         }
                     }
@@ -242,7 +290,7 @@ fn drive(
             task.abort();
         }
         let exit_code = match status {
-            Some(status) if !timed_out => exit_code_of(status.await),
+            Some(status) if !timed_out => exit_code_of(status.await.as_ref()),
             _ => None,
         };
         yield Ok(ExecEvent::Exit { exit_code, timed_out });
@@ -252,6 +300,7 @@ fn drive(
 /// Reads stdout to completion and then fails when the command did not exit 0,
 /// which is how a missing file surfaces.
 fn collect_stdout(
+    site: Site,
     mut attached: AttachedProcess,
 ) -> impl Stream<Item = std::result::Result<Bytes, SandboxError>> {
     async_stream::stream! {
@@ -263,13 +312,13 @@ fn collect_stdout(
                 Ok(0) => break,
                 Ok(n) => yield Ok(Bytes::copy_from_slice(&buf[..n])),
                 Err(err) => {
-                    yield Err(SandboxError::Exec(err.to_string()));
+                    yield Err(site.fail(SandboxError::Exec(err.to_string())));
                     return;
                 }
             }
         }
         if let Some(status) = status {
-            let code = exit_code_of(status.await);
+            let code = exit_code_of(status.await.as_ref());
             if code != Some(0) {
                 yield Err(SandboxError::Exec(format!(
                     "command exited with status {}",
@@ -280,25 +329,83 @@ fn collect_stdout(
     }
 }
 
-/// Writes `contents` to the command's stdin and reports a non-zero exit.
+/// Writes `contents` to the command's stdin and reports a failed command with
+/// the head of its stderr.
 async fn pipe_stdin(
     mut attached: AttachedProcess,
     contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
 ) -> Result<()> {
     let status = attached.take_status();
-    if let Some(mut writer) = attached.stdin() {
-        write_all(&mut writer, contents).await?;
-    }
-    if let Some(status) = status {
-        let code = exit_code_of(status.await);
-        if code.is_some() && code != Some(0) {
-            return Err(SandboxError::Exec(format!(
-                "command exited with status {}",
-                code.unwrap_or(-1)
-            )));
+    let stderr = attached.stderr();
+    let writer = attached.stdin();
+    let write = async move {
+        match writer {
+            Some(mut writer) => write_all(&mut writer, contents).await,
+            None => Ok(()),
         }
+    };
+    let (written, stderr) = tokio::join!(write, drain_head(stderr));
+    let status = match status {
+        Some(status) => status.await,
+        None => None,
+    };
+    if let Some(failure) = failure_of(status.as_ref(), &stderr) {
+        return Err(SandboxError::Exec(failure));
     }
-    Ok(())
+    written
+}
+
+/// Most stderr bytes a failure message quotes.
+const STDERR_HEAD: usize = 1024;
+
+/// Reads `reader` to its end, keeping the first [`STDERR_HEAD`] bytes.
+///
+/// The rest is drained, not left unread, so a chatty command never blocks on
+/// a full pipe.
+async fn drain_head<R>(reader: Option<R>) -> Vec<u8>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut head = Vec::new();
+    let Some(mut reader) = reader else {
+        return head;
+    };
+    let mut buf = vec![0u8; READ_CHUNK];
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(STDERR_HEAD - head.len());
+        head.extend_from_slice(&buf[..keep]);
+    }
+    head
+}
+
+/// Why a finished command failed, or `None` when it succeeded.
+///
+/// A status without an exit code (the runtime could not start the command at
+/// all) is a failure too, reported with the status message.
+fn failure_of(status: Option<&Status>, stderr: &[u8]) -> Option<String> {
+    let status = status?;
+    let mut failure = match exit_code_of(Some(status)) {
+        Some(0) => return None,
+        Some(code) => format!("command exited with status {code}"),
+        None => format!(
+            "command did not run: {}",
+            status
+                .message
+                .as_deref()
+                .or(status.reason.as_deref())
+                .unwrap_or("no status message")
+        ),
+    };
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    if !stderr.is_empty() {
+        failure.push_str(": ");
+        failure.push_str(stderr);
+    }
+    Some(failure)
 }
 
 async fn write_all<W>(
@@ -351,9 +458,7 @@ fn chunk_event(stdout: bool, bytes: &[u8]) -> ExecEvent {
 ///
 /// The remotecommand status reports success with no causes, and a failure as a
 /// `StatusCause` whose reason is `ExitCode` and whose message is the code.
-fn exit_code_of(
-    status: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Status>,
-) -> Option<i32> {
+fn exit_code_of(status: Option<&Status>) -> Option<i32> {
     let status = status?;
     if status.status.as_deref() == Some("Success") {
         return Some(0);
@@ -435,6 +540,53 @@ mod tests {
                 data: "plain text".to_owned(),
                 encoding: None
             }
+        );
+    }
+
+    fn exit_status(code: &str) -> Status {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{StatusCause, StatusDetails};
+        Status {
+            status: Some("Failure".to_owned()),
+            reason: Some("NonZeroExitCode".to_owned()),
+            details: Some(StatusDetails {
+                causes: Some(vec![StatusCause {
+                    reason: Some("ExitCode".to_owned()),
+                    message: Some(code.to_owned()),
+                    ..StatusCause::default()
+                }]),
+                ..StatusDetails::default()
+            }),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_write_quotes_the_exit_code_and_stderr() {
+        assert_eq!(
+            failure_of(
+                Some(&exit_status("1")),
+                b"tee: /workspace/a: Permission denied\n"
+            ),
+            Some("command exited with status 1: tee: /workspace/a: Permission denied".to_owned())
+        );
+        let success = Status {
+            status: Some("Success".to_owned()),
+            ..Status::default()
+        };
+        assert_eq!(failure_of(Some(&success), b"noise"), None);
+        assert_eq!(failure_of(None, b""), None);
+    }
+
+    #[test]
+    fn a_status_without_an_exit_code_is_a_failure() {
+        let status = Status {
+            status: Some("Failure".to_owned()),
+            message: Some("container not running".to_owned()),
+            ..Status::default()
+        };
+        assert_eq!(
+            failure_of(Some(&status), b""),
+            Some("command did not run: container not running".to_owned())
         );
     }
 }

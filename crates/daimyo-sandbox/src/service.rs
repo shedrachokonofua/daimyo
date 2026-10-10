@@ -24,7 +24,7 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 
 use crate::error::{Result, SandboxError};
-use crate::exec::BoxStream;
+use crate::exec::{BoxStream, Target};
 use crate::manifest::{self, PodRequest};
 
 /// How long an exec runs unless the caller asks for less (S3).
@@ -513,14 +513,8 @@ impl SandboxService {
             state: "expired".to_owned(),
         })?;
         req.timeout_seconds = Some(timeout.as_secs());
-        crate::exec::exec(
-            &self.pods(principal.org()),
-            row.pod.as_deref().unwrap_or(""),
-            &req,
-            stdin,
-            timeout,
-        )
-        .await
+        let pods = self.pods(principal.org());
+        crate::exec::exec(target(&pods, &row), &req, stdin, timeout).await
     }
 
     /// The `read_file` body: authorize, then `cat` the path.
@@ -532,12 +526,8 @@ impl SandboxService {
     ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = crate::path::normalize(path)?;
-        crate::exec::read_file(
-            &self.pods(principal.org()),
-            row.pod.as_deref().unwrap_or(""),
-            &relative,
-        )
-        .await
+        let pods = self.pods(principal.org());
+        crate::exec::read_file(target(&pods, &row), &relative).await
     }
 
     /// The `write_file` body: authorize, then `tee` the path.
@@ -550,13 +540,8 @@ impl SandboxService {
     ) -> Result<()> {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = crate::path::normalize(path)?;
-        crate::exec::write_file(
-            &self.pods(principal.org()),
-            row.pod.as_deref().unwrap_or(""),
-            &relative,
-            contents,
-        )
-        .await
+        let pods = self.pods(principal.org());
+        crate::exec::write_file(target(&pods, &row), &relative, contents).await
     }
 
     /// The `get_archive` body: authorize, then `tar -c` the directory.
@@ -568,12 +553,8 @@ impl SandboxService {
     ) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = path.map(crate::path::normalize).transpose()?;
-        crate::exec::get_archive(
-            &self.pods(principal.org()),
-            row.pod.as_deref().unwrap_or(""),
-            relative.as_deref(),
-        )
-        .await
+        let pods = self.pods(principal.org());
+        crate::exec::get_archive(target(&pods, &row), relative.as_deref()).await
     }
 
     /// The `put_archive` body: authorize, then `tar -x` into the directory.
@@ -586,13 +567,8 @@ impl SandboxService {
     ) -> Result<()> {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = path.map(crate::path::normalize).transpose()?;
-        crate::exec::put_archive(
-            &self.pods(principal.org()),
-            row.pod.as_deref().unwrap_or(""),
-            relative.as_deref(),
-            archive,
-        )
-        .await
+        let pods = self.pods(principal.org());
+        crate::exec::put_archive(target(&pods, &row), relative.as_deref(), archive).await
     }
 
     /// Evaluates `action` through Cedar and refuses with the determining policies.
@@ -881,6 +857,15 @@ fn owner_of(principal: &Principal) -> (OwnerKind, String) {
     match principal {
         Principal::Task { task, .. } => (OwnerKind::Task, task.to_string()),
         other => (OwnerKind::Principal, other.sub()),
+    }
+}
+
+/// The pod a usable sandbox row execs into.
+fn target<'a>(pods: &'a Api<Pod>, row: &'a SandboxRow) -> Target<'a> {
+    Target {
+        pods,
+        sandbox: &row.id,
+        pod: row.pod.as_deref().unwrap_or(""),
     }
 }
 

@@ -1221,6 +1221,7 @@ dependencies = [
  "daimyo-types",
  "futures",
  "futures-util",
+ "http",
  "insta",
  "k8s-openapi",
  "kube",
