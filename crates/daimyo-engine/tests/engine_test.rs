@@ -3930,8 +3930,24 @@ async fn a_task_file_inputs_reach_the_launch_spec() {
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
     assert_eq!(row.state, TaskState::Succeeded);
+
+    // The archive names the task's inputs (§15.1). Polled before the shutdown:
+    // the archive is a settle step written after the terminal transition.
+    let prefix = format!(
+        "tasks/{PROJECT}/{AGENT}/{}/{}/{}",
+        row.created_at.format("%Y"),
+        row.created_at.format("%m"),
+        created.id
+    );
+    let archived = poll_object(&dev_store(), &format!("{prefix}/task.json")).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
+    let archived: Value = serde_json::from_slice(&archived).expect("task.json is JSON");
+    assert_eq!(
+        archived["files"],
+        json!([{ "key": key, "path": "notes/n.txt" }]),
+        "task.json names the inputs"
+    );
 
     // The launch spec carried one presigned GET landing at the asked path.
     let files = backend
