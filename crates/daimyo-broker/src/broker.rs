@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use daimyo_identity::{TaskClaims, TaskTokenIssuer};
+use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
@@ -104,22 +105,54 @@ impl Broker {
         Ok(self.cfg.git_upstream.clone())
     }
 
-    /// Mints one key per `model` grant, always adds the Daimyo API grant, and
-    /// records every credential in `grants_issued`.
+    /// Mints one credential per grant, always adds the Daimyo API grant, and
+    /// records each credential in `grants_issued` as soon as it exists (§9.1).
     ///
-    /// Git and http grants are not minted in M1. `act` is the delegation chain
-    /// carried into the task token (§7.3).
+    /// Every grant is checked before anything is minted: it sets exactly one
+    /// kind, and every secret it reads lies under the org's OpenBao path
+    /// (§7.5). Each row commits on its own engine connection, outside any
+    /// caller transaction, so no credential is live without a row that
+    /// revoke and the sweep can find; each mint records its rows under fresh
+    /// ids, so a second mint for the same task (a launch race, a session
+    /// renewal) never collapses onto the first one's rows. When a grant
+    /// fails, what this call minted is revoked before the error is returned;
+    /// a key the rollback cannot delete stays recorded for the sweep. `act`
+    /// is the delegation chain carried into the task token (§7.3).
     pub async fn mint(
+        &self,
+        store: &Store,
+        task: &TaskContext,
+        grants: &[GrantSpec],
+        operation: &OperationName,
+        act: Option<Actor>,
+    ) -> Result<GrantsFile> {
+        let mut conn = store.engine_conn().await?;
+        check_grants(&mut conn, &task.org, grants).await?;
+        let mut recorder = Recorder::new(task);
+        match self
+            .mint_recorded(&mut conn, task, grants, operation, act, &mut recorder)
+            .await
+        {
+            Ok(issued) => Ok(GrantsFile::new(task.id.clone(), issued)),
+            Err(err) => {
+                self.roll_back(&mut conn, &recorder.minted).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Mints every grant, recording each credential through `recorder` the
+    /// moment it exists.
+    async fn mint_recorded(
         &self,
         conn: &mut PgConnection,
         task: &TaskContext,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
-    ) -> Result<GrantsFile> {
-        let expires_at = task.deadline + GRACE;
+        recorder: &mut Recorder,
+    ) -> Result<Vec<IssuedGrant>> {
         let mut issued = Vec::with_capacity(grants.len() + 1);
-
         for spec in grants {
             match (&spec.model, &spec.git, &spec.http, &spec.mcp) {
                 (Some(model), None, None, None) => {
@@ -132,12 +165,9 @@ impl Broker {
                             task_metadata(task),
                         ))
                         .await?;
-                    grants::insert(
-                        conn,
-                        task.org.as_str(),
-                        &grant_row(&spec.name, KIND_MODEL, Some(key_id), task, expires_at),
-                    )
-                    .await?;
+                    recorder
+                        .record(conn, &spec.name, KIND_MODEL, Some(key_id))
+                        .await?;
                     issued.push(IssuedGrant::Model {
                         name: spec.name.clone(),
                         upstream: self.cfg.litellm_upstream.clone(),
@@ -149,12 +179,7 @@ impl Broker {
                         .secrets
                         .read(&gitlab_secret_path(&task.org), GITLAB_TOKEN_KEY)
                         .await?;
-                    grants::insert(
-                        conn,
-                        task.org.as_str(),
-                        &grant_row(&spec.name, KIND_GIT, None, task, expires_at),
-                    )
-                    .await?;
+                    recorder.record(conn, &spec.name, KIND_GIT, None).await?;
                     issued.push(IssuedGrant::Git {
                         name: spec.name.clone(),
                         upstream: self.git_upstream(conn, &task.org).await?,
@@ -168,12 +193,7 @@ impl Broker {
                         .secrets
                         .read(&http.secret.path, &http.secret.key)
                         .await?;
-                    grants::insert(
-                        conn,
-                        task.org.as_str(),
-                        &grant_row(&spec.name, KIND_HTTP, None, task, expires_at),
-                    )
-                    .await?;
+                    recorder.record(conn, &spec.name, KIND_HTTP, None).await?;
                     issued.push(IssuedGrant::Http {
                         name: spec.name.clone(),
                         upstream: http.base_url.clone(),
@@ -186,12 +206,7 @@ impl Broker {
                     let credential = self
                         .mcp_credential(task, mcp, operation, act.clone())
                         .await?;
-                    grants::insert(
-                        conn,
-                        task.org.as_str(),
-                        &grant_row(&spec.name, KIND_MCP, None, task, expires_at),
-                    )
-                    .await?;
+                    recorder.record(conn, &spec.name, KIND_MCP, None).await?;
                     issued.push(IssuedGrant::Mcp {
                         name: spec.name.clone(),
                         upstream: mcp.url.clone(),
@@ -218,23 +233,47 @@ impl Broker {
                 operation: operation.clone(),
                 trigger: task.trigger.clone(),
                 aud: DAIMYO_AUDIENCE.to_owned(),
-                exp: expires_at,
+                exp: recorder.expires_at,
                 act,
             })
             .await?;
-        grants::insert(
-            conn,
-            task.org.as_str(),
-            &grant_row(KIND_DAIMYO_API, KIND_DAIMYO_API, None, task, expires_at),
-        )
-        .await?;
+        recorder
+            .record(conn, KIND_DAIMYO_API, KIND_DAIMYO_API, None)
+            .await?;
         issued.push(IssuedGrant::DaimyoApi {
             name: KIND_DAIMYO_API.to_owned(),
             upstream: self.cfg.api_upstream.clone(),
             token: SecretString::new(token),
         });
+        Ok(issued)
+    }
 
-        Ok(GrantsFile::new(task.id.clone(), issued))
+    /// Revokes what a failed mint created: deletes its model keys and marks
+    /// its rows revoked. A key whose delete fails keeps its unrevoked row, so
+    /// the sweep deletes it once the task ends or the grant expires (§9.3).
+    async fn roll_back(&self, conn: &mut PgConnection, minted: &[GrantRow]) {
+        for row in minted {
+            if row.kind == KIND_MODEL
+                && let Some(key_id) = &row.external_ref
+                && let Err(err) = self.models.delete(key_id).await
+            {
+                tracing::warn!(
+                    task = %row.task_id,
+                    grant = %row.name,
+                    error = %err,
+                    "a failed mint could not delete its model key; the sweep revokes it"
+                );
+                continue;
+            }
+            if let Err(err) = grants::mark_revoked(conn, &row.id).await {
+                tracing::warn!(
+                    task = %row.task_id,
+                    grant = %row.name,
+                    error = %err,
+                    "a failed mint could not mark its grant revoked"
+                );
+            }
+        }
     }
 
     /// Deletes every external key of the task and marks its grants revoked.
@@ -351,21 +390,84 @@ fn gitlab_secret_path(org: &OrgName) -> String {
     format!("orgs/{org}/gitlab")
 }
 
-/// A `grants_issued` row for one minted credential.
-fn grant_row(
-    name: &str,
-    kind: &str,
-    external_ref: Option<String>,
-    task: &TaskContext,
+/// Checks every grant before anything is minted: each sets exactly one kind,
+/// and every secret it reads lies under the org's OpenBao path (§7.5, §9.1).
+///
+/// The config compile refuses the same paths (`SecretOutsideOrg`); this is
+/// the mint-time backstop, so a revision compiled before the check or under
+/// a since-changed org prefix can never read another org's secrets.
+async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpec]) -> Result<()> {
+    let prefix = daimyo_store::orgs::openbao_path(conn, org.as_str()).await?;
+    for spec in grants {
+        let kinds = [
+            spec.model.is_some(),
+            spec.git.is_some(),
+            spec.http.is_some(),
+            spec.mcp.is_some(),
+        ];
+        if kinds.iter().filter(|set| **set).count() != 1 {
+            return Err(BrokerError::AmbiguousGrant {
+                name: spec.name.clone(),
+            });
+        }
+        for secret in spec.secret_refs() {
+            secret
+                .check_in_org(&prefix)
+                .map_err(|reason| BrokerError::SecretOutsideOrg {
+                    name: spec.name.clone(),
+                    reason,
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Records one mint's credentials in `grants_issued`, each the moment it exists.
+struct Recorder {
+    /// Distinguishes this mint's rows from any other mint for the same task.
+    mint_id: String,
+    /// The task the grants belong to.
+    task_id: TaskId,
+    /// The task's org.
+    org: OrgName,
+    /// When every credential of this mint expires.
     expires_at: DateTime<Utc>,
-) -> GrantRow {
-    GrantRow {
-        id: format!("{task_id}:{name}", task_id = task.id),
-        task_id: task.id.to_string(),
-        name: name.to_owned(),
-        kind: kind.to_owned(),
-        external_ref,
-        expires_at,
-        revoked_at: None,
+    /// Every credential minted so far, recorded or not; a failed mint
+    /// rolls these back.
+    minted: Vec<GrantRow>,
+}
+
+impl Recorder {
+    fn new(task: &TaskContext) -> Self {
+        Self {
+            mint_id: ulid::Ulid::generate().to_string(),
+            task_id: task.id.clone(),
+            org: task.org.clone(),
+            expires_at: task.deadline + GRACE,
+            minted: Vec::new(),
+        }
+    }
+
+    /// Inserts the row of a credential that now exists. The row is pushed
+    /// onto `minted` first, so a failed insert still rolls the credential back.
+    async fn record(
+        &mut self,
+        conn: &mut PgConnection,
+        name: &str,
+        kind: &str,
+        external_ref: Option<String>,
+    ) -> Result<()> {
+        let row = GrantRow {
+            id: format!("{task}:{name}:{mint}", task = self.task_id, mint = self.mint_id),
+            task_id: self.task_id.to_string(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            external_ref,
+            expires_at: self.expires_at,
+            revoked_at: None,
+        };
+        self.minted.push(row.clone());
+        grants::insert(conn, self.org.as_str(), &row).await?;
+        Ok(())
     }
 }

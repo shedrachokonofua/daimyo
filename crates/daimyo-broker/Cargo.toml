@@ -23,8 +23,11 @@ sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 parking_lot.workspace = true
 wiremock.workspace = true
+daimyo-sandbox.workspace = true
+kube.workspace = true

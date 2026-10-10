@@ -514,6 +514,48 @@ pub struct SecretRef {
     pub key: String,
 }
 
+impl SecretRef {
+    /// Checks that the path names a secret under the org's OpenBao prefix,
+    /// `Org.spec.secrets.openbaoPath` (§7.5, §9.1).
+    ///
+    /// The path must be relative and normalized: no leading `/`, no empty,
+    /// `.` or `..` segment, and none of `%`, `\`, `?`, `#` or whitespace,
+    /// which a URL join could reinterpret. The error names the path and why
+    /// it is refused.
+    pub fn check_in_org(&self, org_prefix: &str) -> Result<(), String> {
+        let path = self.path.as_str();
+        if path.starts_with('/') {
+            return Err(format!("secret path {path:?} must not start with /"));
+        }
+        if path.chars().any(|c| {
+            matches!(c, '%' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control()
+        }) {
+            return Err(format!(
+                "secret path {path:?} contains a character that is not allowed"
+            ));
+        }
+        if path
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            return Err(format!(
+                "secret path {path:?} has an empty, . or .. segment"
+            ));
+        }
+        let prefix = org_prefix.trim_matches('/');
+        let inside = !prefix.is_empty()
+            && path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if !inside {
+            return Err(format!(
+                "secret path {path:?} is outside the org's OpenBao path {prefix}/"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The header an http grant injects (§9.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HeaderRef {
@@ -595,6 +637,20 @@ pub struct GrantSpec {
     /// An MCP server credential with an optional tool allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpGrant>,
+}
+
+impl GrantSpec {
+    /// The OpenBao secrets the grant reads when it is minted: an http
+    /// grant's secret and an mcp grant's `secret` auth (§9.1). A git grant's
+    /// org bot token is not declared here.
+    pub fn secret_refs(&self) -> impl Iterator<Item = &SecretRef> {
+        let http = self.http.as_ref().map(|http| &http.secret);
+        let mcp = self.mcp.as_ref().and_then(|mcp| match &mcp.auth {
+            Some(McpAuth::Secret { secret, .. }) => Some(secret),
+            _ => None,
+        });
+        http.into_iter().chain(mcp)
+    }
 }
 
 /// A trigger starting tasks from NATS events (§6.1).
@@ -1161,6 +1217,40 @@ mod tests {
         assert!(Duration::parse("45").is_err());
         assert!(Duration::parse("m").is_err());
         assert!(Duration::parse("45w").is_err());
+    }
+
+    #[test]
+    fn secret_paths_must_stay_under_the_org_prefix() {
+        let secret = |path: &str| SecretRef {
+            path: path.to_owned(),
+            key: "token".to_owned(),
+        };
+        for prefix in ["orgs/qa", "orgs/qa/", "/orgs/qa"] {
+            assert_eq!(secret("orgs/qa/gitlab").check_in_org(prefix), Ok(()));
+            assert_eq!(secret("orgs/qa/team/api").check_in_org(prefix), Ok(()));
+        }
+        for refused in [
+            "orgs/personal/gitlab",
+            "orgs/qa",
+            "orgs/qax/gitlab",
+            "/orgs/qa/gitlab",
+            "orgs/qa/../personal/gitlab",
+            "orgs/qa/./gitlab",
+            "orgs/qa//gitlab",
+            "orgs/qa/gitlab/",
+            "orgs/qa/%2e%2e/personal/gitlab",
+            "orgs/qa/a\\..\\b",
+            "orgs/qa/gitlab?x=1",
+            "orgs/qa/gitlab#x",
+            "",
+        ] {
+            assert!(
+                secret(refused).check_in_org("orgs/qa").is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+        assert!(secret("orgs/qa/gitlab").check_in_org("").is_err());
+        assert!(secret("orgs/qa/gitlab").check_in_org("/").is_err());
     }
 
     #[test]

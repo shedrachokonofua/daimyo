@@ -68,6 +68,22 @@ pub async fn get(conn: &mut PgConnection, org_id: &str) -> Result<Option<OrgRow>
     }))
 }
 
+/// The org's OpenBao KV prefix (§7.5, §9.1): `spec.secrets.openbaoPath` of
+/// the mirrored org row, else `orgs/<org>` when the row or field is missing.
+///
+/// Every grant secret the org's agents read must lie under it.
+pub async fn openbao_path(conn: &mut PgConnection, org_id: &str) -> Result<String> {
+    let declared = get(conn, org_id).await?.and_then(|row| {
+        row.spec
+            .get("secrets")?
+            .get("openbaoPath")?
+            .as_str()
+            .filter(|path| !path.trim_matches('/').is_empty())
+            .map(str::to_owned)
+    });
+    Ok(declared.unwrap_or_else(|| format!("orgs/{org_id}")))
+}
+
 /// Lists every org, ordered by name.
 ///
 /// Cross-org by nature, so callers pass an engine-pool connection.

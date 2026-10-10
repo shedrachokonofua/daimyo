@@ -468,3 +468,145 @@ async fn sweeper_holds_the_lock_and_stops_on_shutdown() {
         .unwrap();
     assert!(after.is_some(), "shutdown releases the lock");
 }
+
+/// Plants a terminal task whose model grant was never revoked: the state a
+/// replica leaves when it dies after the terminal commit and before revoking.
+async fn crashed_task(harness: &Harness, key_id: &str) -> TaskContext {
+    let task = context();
+    let mut tx = harness.store.engine_tx().await.unwrap();
+    insert_task(&mut tx, &task, TaskState::Failed, None).await;
+    tx.commit().await.unwrap();
+    mint_model(
+        harness,
+        &task,
+        key_id,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    task
+}
+
+/// How many grants of `task` are still unrevoked.
+async fn open_grants(store: &Store, task: &TaskContext) -> i64 {
+    let mut conn = store.engine_conn().await.unwrap();
+    sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL")
+        .bind(task.id.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+}
+
+/// Polls until `task` has no open grant, for at most `within`.
+async fn revoked_within(store: &Store, task: &TaskContext, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        if open_grants(store, task).await == 0 {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Spawns the sweeper on `broker` with `every` as its interval.
+fn spawn_sweeper(
+    broker: &Arc<Broker>,
+    store: &Store,
+    every: Duration,
+    shutdown: &CancellationToken,
+) -> tokio::task::JoinHandle<daimyo_broker::Result<()>> {
+    let running = broker.clone();
+    let store = store.share();
+    let stop = shutdown.clone();
+    let finish = finish_recording(Arc::new(Mutex::new(Vec::new())));
+    tokio::spawn(async move { running.task_sweeper(store, every, finish, stop).await })
+}
+
+/// The E2E C9 regression: after a crash, the replica that starts the sweeper
+/// revokes the grants of terminal tasks within one interval, not one
+/// interval after it first waits.
+#[tokio::test]
+async fn sweeper_revokes_a_crashed_tasks_grants_within_one_interval() {
+    let harness = harness().await;
+    let task = crashed_task(&harness, "key-crashed").await;
+    let shutdown = CancellationToken::new();
+    let broker = Arc::new(harness.broker);
+    let sweeper = spawn_sweeper(&broker, &harness.store, Duration::from_secs(10), &shutdown);
+
+    assert!(
+        revoked_within(&harness.store, &task, Duration::from_secs(5)).await,
+        "the first sweep runs as soon as the sweeper holds its lock"
+    );
+    assert_eq!(harness.models.deleted.lock().as_slice(), &["key-crashed".to_owned()]);
+
+    shutdown.cancel();
+    sweeper.await.unwrap().expect("sweeper exits cleanly");
+}
+
+/// A replica whose sweeper finds the lock held keeps retrying, and sweeps
+/// once the holder lets go.
+#[tokio::test]
+async fn sweeper_retries_the_lock_until_the_holder_lets_go() {
+    let harness = harness().await;
+    let task = crashed_task(&harness, "key-waiting").await;
+    let held = harness
+        .store
+        .try_advisory_lock(daimyo_store::LockKey::Sweeps)
+        .await
+        .unwrap()
+        .expect("the test holds the sweep lock first");
+    let shutdown = CancellationToken::new();
+    let broker = Arc::new(harness.broker);
+    let sweeper = spawn_sweeper(&broker, &harness.store, Duration::from_millis(100), &shutdown);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(open_grants(&harness.store, &task).await, 1, "the lock is held elsewhere");
+    assert!(!sweeper.is_finished(), "the sweeper keeps retrying the lock");
+
+    held.release().await.unwrap();
+    assert!(
+        revoked_within(&harness.store, &task, Duration::from_secs(5)).await,
+        "the sweeper takes the freed lock and sweeps"
+    );
+
+    shutdown.cancel();
+    sweeper.await.unwrap().expect("sweeper exits cleanly");
+}
+
+/// The E2E D8 regression: the sandbox reaper and the grant sweeper run side
+/// by side in one process, each under its own lock.
+#[tokio::test]
+async fn reaper_and_sweeper_both_run_in_one_process() {
+    let harness = harness().await;
+    let task = crashed_task(&harness, "key-side-by-side").await;
+    let shutdown = CancellationToken::new();
+
+    // The reaper starts first, as it does in the server's wiring.
+    let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+        .expect("kube client");
+    let reaper = Arc::new(daimyo_sandbox::SandboxService::new(
+        kube,
+        harness.store.share(),
+        daimyo_sandbox::SandboxConfig::default(),
+    ));
+    let reaper_stop = shutdown.clone();
+    let reaper = tokio::spawn(async move { reaper.task_reaper(reaper_stop).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let broker = Arc::new(harness.broker);
+    let sweeper = spawn_sweeper(&broker, &harness.store, Duration::from_secs(10), &shutdown);
+    assert!(
+        revoked_within(&harness.store, &task, Duration::from_secs(5)).await,
+        "the sweeper runs while the reaper holds its own lock"
+    );
+    for key in [daimyo_store::LockKey::Sweeps, daimyo_store::LockKey::SandboxReaper] {
+        let taken = harness.store.try_advisory_lock(key).await.unwrap();
+        assert!(taken.is_none(), "{key:?} is held by its loop");
+    }
+
+    shutdown.cancel();
+    sweeper.await.unwrap().expect("sweeper exits cleanly");
+    reaper.await.unwrap();
+}

@@ -1,5 +1,6 @@
 //! Service tests that need PostgreSQL but no cluster: idempotency, the quota,
-//! Cedar denial, task-owned deletion and the outbox events.
+//! Cedar denial, task-owned deletion, the outbox events and the orphan pod
+//! sweep (the last two against a mock Kubernetes API).
 //!
 //! These need the dev stack: `task dev:up`, then
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
@@ -169,11 +170,6 @@ async fn seed_task(store: &Store, task: &str) {
     tx.commit().await.expect("commit");
 }
 
-/// A service with no org policies: the Cedar baseline alone.
-fn service(store: Store) -> SandboxService {
-    SandboxService::new(fake_client(), store, SandboxConfig::default())
-}
-
 /// A service whose org permits every sandbox action.
 fn permitting_service(store: Store) -> SandboxService {
     SandboxService::with_policies(
@@ -188,6 +184,48 @@ fn permitting_service(store: Store) -> SandboxService {
 fn fake_client() -> kube::Client {
     kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
         .expect("a client that is never used")
+}
+
+/// The org's tasks namespace pod collection on the mock API server.
+const PODS: &str = "/api/v1/namespaces/seven30-tasks/pods";
+
+/// A mock Kubernetes API whose pod deletes answer 404, and a client on it.
+async fn mock_cluster() -> (wiremock::MockServer, kube::Client) {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "message": "pods not found",
+            "reason": "NotFound",
+            "code": 404
+        })))
+        .mount(&server)
+        .await;
+    let client = kube::Client::try_from(kube::Config::new(server.uri().parse().unwrap()))
+        .expect("a client on the mock API");
+    (server, client)
+}
+
+/// The pod names the mock API was asked to delete, sorted.
+async fn deleted_pods(server: &wiremock::MockServer) -> Vec<String> {
+    let mut deleted: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|request| request.method.as_str() == "DELETE")
+        .filter_map(|request| {
+            request
+                .url
+                .path()
+                .strip_prefix(&format!("{PODS}/"))
+                .map(str::to_owned)
+        })
+        .collect();
+    deleted.sort();
+    deleted
 }
 
 fn request(key: Option<&str>) -> CreateSandbox {
@@ -266,6 +304,7 @@ async fn the_quota_refuses_the_eleventh_sandbox() {
                 owner: "user:shdrch".to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
+                pod: daimyo_sandbox::pod_name(&format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}")),
             },
         )
         .await
@@ -301,6 +340,7 @@ async fn a_deleted_sandbox_stops_counting_against_the_quota() {
                 owner: "user:shdrch".to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
+                pod: daimyo_sandbox::pod_name(&format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}")),
             },
         )
         .await
@@ -347,6 +387,7 @@ async fn a_task_principal_may_not_use_another_tasks_sandbox() {
             owner: OTHER_TASK.to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({}),
+            pod: daimyo_sandbox::pod_name(TASK),
         },
     )
     .await
@@ -396,6 +437,7 @@ async fn a_task_principal_may_use_its_own_sandbox() {
             owner: TASK.to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({}),
+            pod: daimyo_sandbox::pod_name(OTHER_TASK),
         },
     )
     .await
@@ -529,6 +571,7 @@ async fn a_task_ending_deletes_its_sandboxes() {
                 owner: (*owner).to_owned(),
                 expires_at: Utc::now() + TimeDelta::hours(1),
                 labels: json!({}),
+                pod: daimyo_sandbox::pod_name(&format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{index}")),
             },
         )
         .await
@@ -546,10 +589,16 @@ async fn a_task_ending_deletes_its_sandboxes() {
     tx.commit().await.expect("commit");
 
     // The pod does not exist, so deleting it is a no-op the reaper tolerates.
-    service(store.share())
+    let (cluster, client) = mock_cluster().await;
+    SandboxService::new(client, store.share(), SandboxConfig::default())
         .delete_owned_by_task(&TaskId::new(TASK).unwrap())
         .await
         .expect("the task's sandboxes are gone");
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        vec![daimyo_sandbox::pod_name("01J9Z8GYB2M3N4P5Q6R7S8T9V0")],
+        "the recorded pod is deleted"
+    );
 
     let mut tx = store.engine_tx().await.expect("tx");
     let mine = sandboxes::list_owned_by_task(&mut tx, TASK)
@@ -561,6 +610,108 @@ async fn a_task_ending_deletes_its_sandboxes() {
     drop(tx);
     assert!(mine.is_empty(), "the task's own sandboxes are deleted");
     assert_eq!(theirs.len(), 1, "another task's sandbox is untouched");
+}
+
+/// The CampaignK regression, first half: the row names its pod before the pod
+/// is created, so a replica that dies mid-create leaves a row whose delete
+/// still reaches the pod.
+#[tokio::test]
+async fn creation_records_the_pod_name_before_the_pod_exists() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let _ = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("no cluster: the pod is never created");
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = sandboxes::list_expired(&mut tx, Utc::now() + TimeDelta::days(1))
+        .await
+        .expect("list");
+    drop(tx);
+    let row = rows.first().expect("the sandbox row");
+    assert_eq!(row.pod, Some(daimyo_sandbox::pod_name(&row.id)));
+}
+
+/// The CampaignK regression, second half: the reaper deletes sandbox pods
+/// whose row is gone or `deleted`, and leaves pods of live rows alone.
+#[tokio::test]
+async fn the_reaper_deletes_orphan_sandbox_pods_by_label() {
+    const LIVE: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9W0";
+    const GONE: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9W1";
+    const STRAY: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9W2";
+    let store = store().await;
+    seed(&store, true).await;
+    let mut tx = store.engine_tx().await.expect("tx");
+    for (id, state) in [(LIVE, SandboxState::Ready), (GONE, SandboxState::Deleted)] {
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: id.to_owned(),
+                org: OrgName::new(ORG).unwrap(),
+                class: CLASS.to_owned(),
+                owner_kind: sandboxes::OwnerKind::Task,
+                owner: TASK.to_owned(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+                labels: json!({}),
+                pod: daimyo_sandbox::pod_name(id),
+            },
+        )
+        .await
+        .expect("insert");
+        sandboxes::transition(&mut tx, id, SandboxState::Creating, state, None)
+            .await
+            .expect("transition");
+    }
+    tx.commit().await.expect("commit");
+
+    let (cluster, client) = mock_cluster().await;
+    let pod = |id: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": daimyo_sandbox::pod_name(id),
+                "namespace": "seven30-tasks",
+                "labels": {"daimyo.shdr.ch/sandbox": id}
+            }
+        })
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(PODS))
+        .and(wiremock::matchers::query_param(
+            "labelSelector",
+            "daimyo.shdr.ch/sandbox",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {"resourceVersion": "1"},
+            "items": [pod(LIVE), pod(GONE), pod(STRAY)]
+        })))
+        .mount(&cluster)
+        .await;
+    // Unlike the 404 default, these deletes find their pods.
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(pod(STRAY)))
+        .with_priority(1)
+        .mount(&cluster)
+        .await;
+
+    let reaped = SandboxService::new(client, store.share(), SandboxConfig::default())
+        .reap_orphans()
+        .await
+        .expect("orphan pass");
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        vec![
+            daimyo_sandbox::pod_name(GONE),
+            daimyo_sandbox::pod_name(STRAY)
+        ],
+        "only pods without a live row are deleted"
+    );
+    assert_eq!(reaped, 2);
 }
 
 #[tokio::test]

@@ -21,7 +21,8 @@ use daimyo_store::tasks::{self, TaskRow};
 use daimyo_store::{Store, task_events};
 use daimyo_types::contract::Blocked;
 use daimyo_types::crd::{
-    ConfigRef, GrantSpec, McpAuth, McpGrant, ModelGrant, OrgSpec, Quotas, Resources,
+    ConfigRef, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, ModelGrant, OrgSpec, Quotas,
+    Resources, SecretRef,
 };
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
@@ -44,6 +45,8 @@ const PROJECT: &str = "marrow";
 const AGENT: &str = "marrow";
 /// The agent whose output schema rejects the echo result.
 const STRICT_AGENT: &str = "marrow-strict";
+/// An agent whose second grant reads a secret that does not exist.
+const MINT_FAILS_AGENT: &str = "marrow-mint-fails";
 
 /// The lease TTL the timing-sensitive tests (adoption, deadline-expiry) task
 /// with. One named constant keeps the waits derived below honest: every wait
@@ -659,6 +662,20 @@ impl Harness {
     }
 }
 
+/// The model grant every seeded agent holds.
+fn model_grant() -> GrantSpec {
+    GrantSpec {
+        name: "models".to_owned(),
+        model: Some(ModelGrant {
+            models: vec!["marrow-author".to_owned()],
+            budget_usd: Some(5.0),
+        }),
+        git: None,
+        http: None,
+        mcp: None,
+    }
+}
+
 /// Seeds one agent, its revision and its `stable` endpoint.
 ///
 /// `calls` seeds the compiled revision's delegation allow-list (§7.4 rule 2).
@@ -669,6 +686,28 @@ async fn seed_agent(
     agent: &str,
     output_schema: Value,
     calls: Vec<String>,
+) {
+    seed_agent_with_grants(
+        conn,
+        org,
+        project,
+        agent,
+        output_schema,
+        calls,
+        vec![model_grant()],
+    )
+    .await;
+}
+
+/// [`seed_agent`] with the revision's grants given.
+async fn seed_agent_with_grants(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &str,
+    output_schema: Value,
+    calls: Vec<String>,
+    grants: Vec<GrantSpec>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
@@ -685,16 +724,7 @@ async fn seed_agent(
             memory: "2Gi".to_owned(),
             workspace: "4Gi".to_owned(),
         },
-        grants: vec![GrantSpec {
-            name: "models".to_owned(),
-            model: Some(ModelGrant {
-                models: vec!["marrow-author".to_owned()],
-                budget_usd: Some(5.0),
-            }),
-            git: None,
-            http: None,
-            mcp: None,
-        }],
+        grants,
         sandboxes: Vec::new(),
         calls,
         config: Some(ConfigRef {
@@ -2041,6 +2071,78 @@ async fn a_start_failure_ends_the_task_in_failed_start() {
         vec!["key-1".to_owned()],
         "minted grants are still revoked"
     );
+}
+
+/// The E2E D9 regression: a grant that fails after the model key was minted
+/// ends the task `failed/start` with that key deleted, instead of leaving
+/// the task `admitted` and leaking one key per supervision retry.
+#[tokio::test]
+async fn a_grant_mint_failure_ends_the_task_in_failed_start_without_an_orphan_key() {
+    let harness = Harness::new(None).await;
+    let missing_secret = GrantSpec {
+        name: "gl".to_owned(),
+        model: None,
+        git: None,
+        http: Some(HttpGrant {
+            base_url: Url::parse("https://gitlab.example/api/v4").expect("url"),
+            path_prefixes: vec!["/projects".to_owned()],
+            secret: SecretRef {
+                path: "orgs/seven30/gitlab".to_owned(),
+                key: "token".to_owned(),
+            },
+            header: HeaderRef {
+                name: "PRIVATE-TOKEN".to_owned(),
+            },
+        }),
+        mcp: None,
+    };
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent_with_grants(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        MINT_FAILS_AGENT,
+        json!({"type": "object"}),
+        Vec::new(),
+        vec![model_grant(), missing_secret],
+    )
+    .await;
+    tx.commit().await.expect("seed");
+
+    let deps = harness.deps(Duration::from_secs(30));
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(MINT_FAILS_AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    assert_eq!(
+        harness.keys.created(),
+        vec!["key-1".to_owned()],
+        "one mint, not one per retry"
+    );
+    assert_eq!(
+        harness.keys.deleted(),
+        vec!["key-1".to_owned()],
+        "the minted key is deleted"
+    );
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .expect("count");
+    assert_eq!(open, 0, "no grant of the failed mint stays open");
 }
 
 #[tokio::test]

@@ -5,6 +5,9 @@ use sqlx::postgres::PgConnection;
 use crate::error::Result;
 
 /// The singleton loops that may only run on one replica at a time (D17).
+///
+/// Every loop has its own key: a loop holds its lock for its whole life, so
+/// two loops sharing a key would leave one of them never running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LockKey {
     /// The outbox publisher.
@@ -15,8 +18,10 @@ pub enum LockKey {
     Timers,
     /// The adoption loop.
     Adoption,
-    /// The periodic sweeps (grants, budgets).
+    /// The broker's grant revocation sweep (§9.3).
     Sweeps,
+    /// The sandbox TTL reaper (§10).
+    SandboxReaper,
 }
 
 impl LockKey {
@@ -28,6 +33,7 @@ impl LockKey {
             LockKey::Timers => 3,
             LockKey::Adoption => 4,
             LockKey::Sweeps => 5,
+            LockKey::SandboxReaper => 6,
         }
     }
 }

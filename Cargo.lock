@@ -1031,8 +1031,10 @@ dependencies = [
  "async-trait",
  "chrono",
  "daimyo-identity",
+ "daimyo-sandbox",
  "daimyo-store",
  "daimyo-types",
+ "kube",
  "parking_lot",
  "reqwest",
  "secrecy",
@@ -1043,6 +1045,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "ulid 3.0.0",
  "url",
  "wiremock",
 ]
@@ -1266,6 +1269,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "ulid 3.0.0",
+ "wiremock",
 ]
 
 [[package]]

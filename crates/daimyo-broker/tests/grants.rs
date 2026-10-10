@@ -99,6 +99,12 @@ impl TestDb {
             .await
             .expect("connect test db")
     }
+
+    /// A store on the test database, for the broker's own connections.
+    async fn store(&self) -> Store {
+        let url = self.url();
+        Store::connect(&url, &url).await.expect("connect test store")
+    }
 }
 
 impl Drop for TestDb {
@@ -319,10 +325,11 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
     let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
+    let store = db.store().await;
 
     let file = broker
         .mint(
-            &mut conn,
+            &store,
             &task,
             &[git_grant(GitAccess::Write)],
             &parse("shape"),
@@ -371,9 +378,10 @@ async fn http_grant_reads_the_declared_secret_and_header() {
     let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
+    let store = db.store().await;
 
     let file = broker
-        .mint(&mut conn, &task, &[http_grant()], &parse("shape"), None)
+        .mint(&store, &task, &[http_grant()], &parse("shape"), None)
         .await
         .expect("mint");
 
@@ -412,11 +420,11 @@ async fn git_grant_without_any_secret_is_rejected() {
     let broker = broker_with(Arc::new(StaticSecrets::new()));
     let task = context();
     let db = TestDb::new().await;
-    let mut conn = db.connect().await;
+    let store = db.store().await;
 
     let err = broker
         .mint(
-            &mut conn,
+            &store,
             &task,
             &[git_grant(GitAccess::Read)],
             &parse("shape"),
@@ -433,11 +441,12 @@ async fn a_missing_secret_fails_the_mint() {
     let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
+    let store = db.store().await;
     let mut grant = http_grant();
     grant.http.as_mut().unwrap().secret.key = "absent".into();
 
     let err = broker
-        .mint(&mut conn, &task, &[grant], &parse("shape"), None)
+        .mint(&store, &task, &[grant], &parse("shape"), None)
         .await
         .expect_err("missing secret");
     assert!(err.to_string().contains("absent"), "{err}");
@@ -484,10 +493,11 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
+    let store = db.store().await;
 
     let file = broker
         .mint(
-            &mut conn,
+            &store,
             &task,
             &[mcp_secret_grant()],
             &parse("shape"),
@@ -538,11 +548,11 @@ async fn mcp_task_token_grant_mints_for_the_configured_audience() {
     let broker = broker();
     let task = context();
     let db = TestDb::new().await;
-    let mut conn = db.connect().await;
+    let store = db.store().await;
 
     let file = broker
         .mint(
-            &mut conn,
+            &store,
             &task,
             &[mcp_task_token_grant()],
             &parse("shape"),
@@ -582,9 +592,10 @@ async fn mcp_grant_without_auth_mints_no_credential() {
     let task = context();
     let db = TestDb::new().await;
     let mut conn = db.connect().await;
+    let store = db.store().await;
     let file = broker
         .mint(
-            &mut conn,
+            &store,
             &task,
             &[mcp_unauthenticated_grant()],
             &parse("ask"),
@@ -626,7 +637,7 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
     let broker = broker();
     let task = context();
     let db = TestDb::new().await;
-    let mut conn = db.connect().await;
+    let store = db.store().await;
     let mut grant = mcp_secret_grant();
     grant.git = Some(GitGrant {
         repo: "seven30/plan-artifacts".into(),
@@ -634,7 +645,7 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
     });
 
     let err = broker
-        .mint(&mut conn, &task, &[grant], &parse("shape"), None)
+        .mint(&store, &task, &[grant], &parse("shape"), None)
         .await
         .expect_err("ambiguous grant");
     assert!(err.to_string().contains("web"), "{err}");

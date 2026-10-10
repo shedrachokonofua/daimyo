@@ -6,7 +6,7 @@
 //! every other operation authorizes through Cedar (`daimyo-authz`), which is
 //! what keeps a task inside its own sandboxes (§7.4 rule 2). The task TTL is
 //! clamped to the owning task's deadline (S2) and the reaper deletes expired
-//! sandboxes under `LockKey::Sweeps`.
+//! sandboxes under `LockKey::SandboxReaper`.
 #![warn(missing_docs)]
 
 mod error;

@@ -10,7 +10,7 @@ use chrono::{Duration, TimeZone, Utc};
 use daimyo_identity::{IssueError, Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::contract::TaskContext;
-use daimyo_types::crd::{GitAccess, GitGrant, GrantSpec, ModelGrant};
+use daimyo_types::crd::{GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, ModelGrant, SecretRef};
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
@@ -27,7 +27,7 @@ use daimyo_broker::{Broker, BrokerConfig};
 struct RecordingSigner;
 
 /// Test double standing in for the shared `SecretStore` (P4, Q1): git grants
-/// read the org bot token from here.
+/// read the org bot token from here; any other secret is missing.
 #[derive(Clone, Default)]
 struct StaticSecrets;
 
@@ -38,8 +38,14 @@ impl daimyo_broker::SecretStore for StaticSecrets {
         path: &str,
         key: &str,
     ) -> daimyo_broker::Result<daimyo_broker::SecretString> {
-        assert_eq!((path, key), ("orgs/seven30/gitlab", "token"));
-        Ok(daimyo_broker::SecretString::new("glpat-test"))
+        if (path, key) == ("orgs/seven30/gitlab", "token") {
+            return Ok(daimyo_broker::SecretString::new("glpat-test"));
+        }
+        Err(daimyo_broker::BrokerError::Secret {
+            path: path.to_owned(),
+            key: key.to_owned(),
+            reason: "openbao returned 404 Not Found".to_owned(),
+        })
     }
 }
 
@@ -88,8 +94,9 @@ fn url_for(base: &str, role: &str, database: &str) -> String {
     format!("{scheme}://{role}:{password}@{hostport}/{database}")
 }
 
-/// Creates an empty migrated database and returns a connection as the owner.
-async fn fresh_connection() -> PgConnection {
+/// Creates an empty migrated database and returns a store and a connection
+/// on it, both as the owner.
+async fn fresh_db() -> (Store, PgConnection) {
     let base = base_url();
     let name = format!("daimyo_test_{}", TaskId::generate().as_str().to_lowercase());
     let mut conn = PgConnection::connect(&base).await.expect("connect");
@@ -100,9 +107,13 @@ async fn fresh_connection() -> PgConnection {
     conn.close().await.expect("close");
     let owner = url_for(&base, "daimyo", &name);
     Store::migrate(&owner).await.expect("migrate");
-    PgConnection::connect(&owner)
+    let store = Store::connect(&owner, &owner)
         .await
-        .expect("connect test db")
+        .expect("connect test store");
+    let conn = PgConnection::connect(&owner)
+        .await
+        .expect("connect test db");
+    (store, conn)
 }
 
 fn parse<T: std::str::FromStr>(value: &str) -> T
@@ -251,12 +262,12 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
     let expected_seconds = (task.deadline + Duration::minutes(5) - Utc::now())
         .num_seconds()
         .max(0);
-    let mut conn = fresh_connection().await;
+    let (store, mut conn) = fresh_db().await;
 
     let file = fix
         .broker
         .mint(
-            &mut conn,
+            &store,
             &task,
             &[model_grant(), git_grant()],
             &operation(),
@@ -370,9 +381,9 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
 async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     let fix = fixture().await;
     let task = context();
-    let mut conn = fresh_connection().await;
+    let (store, mut conn) = fresh_db().await;
     fix.broker
-        .mint(&mut conn, &task, &[model_grant()], &operation(), None)
+        .mint(&store, &task, &[model_grant()], &operation(), None)
         .await
         .expect("mint");
 
@@ -420,7 +431,7 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
 async fn mint_rejects_a_grant_that_sets_two_kinds() {
     let fix = fixture().await;
     let task = context();
-    let mut conn = fresh_connection().await;
+    let (store, _conn) = fresh_db().await;
     let mut grant = model_grant();
     grant.git = Some(GitGrant {
         repo: "seven30/plan-artifacts".into(),
@@ -429,10 +440,151 @@ async fn mint_rejects_a_grant_that_sets_two_kinds() {
 
     let err = fix
         .broker
-        .mint(&mut conn, &task, &[grant], &operation(), None)
+        .mint(&store, &task, &[grant], &operation(), None)
         .await
         .expect_err("ambiguous grant");
     assert!(err.to_string().contains("models"), "{err}");
+}
+
+/// An http grant reading `path`.
+fn http_grant(path: &str) -> GrantSpec {
+    GrantSpec {
+        name: "gl".into(),
+        model: None,
+        git: None,
+        http: Some(HttpGrant {
+            base_url: Url::parse("https://gitlab.example/api/v4").unwrap(),
+            path_prefixes: vec!["/projects".into()],
+            secret: SecretRef {
+                path: path.into(),
+                key: "token".into(),
+            },
+            header: HeaderRef {
+                name: "PRIVATE-TOKEN".into(),
+            },
+        }),
+        mcp: None,
+    }
+}
+
+/// How many requests LiteLLM received on `route`.
+async fn gateway_calls(fix: &Fixture, route: &str) -> usize {
+    fix.litellm
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|request| request.url.path() == route)
+        .count()
+}
+
+/// The E2E D9 regression: a grant that fails after a model key was minted
+/// deletes that key and leaves no open grant, instead of leaking one key per
+/// retry.
+#[tokio::test]
+async fn a_failed_mint_deletes_the_key_it_minted() {
+    let fix = fixture().await;
+    let task = context();
+    let (store, mut conn) = fresh_db().await;
+
+    let err = fix
+        .broker
+        .mint(
+            &store,
+            &task,
+            &[model_grant(), http_grant("orgs/seven30/missing")],
+            &operation(),
+            None,
+        )
+        .await
+        .expect_err("the http secret is missing");
+    assert!(err.to_string().contains("orgs/seven30/missing"), "{err}");
+
+    assert_eq!(gateway_calls(&fix, "/key/generate").await, 1);
+    assert_eq!(
+        gateway_calls(&fix, "/key/delete").await,
+        1,
+        "the minted key is deleted"
+    );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("count");
+    assert_eq!(open, 0, "nothing the failed mint created stays open");
+}
+
+/// The E2E D0 regression: a grant secret outside the org's OpenBao path is
+/// refused before anything is minted or read.
+#[tokio::test]
+async fn mint_refuses_a_secret_outside_the_org_path() {
+    let fix = fixture().await;
+    let (store, mut conn) = fresh_db().await;
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        "seven30",
+        &json!({"secrets": {"openbaoPath": "orgs/seven30"}}),
+        1,
+    )
+    .await
+    .expect("org row");
+
+    for path in [
+        "orgs/personal/gitlab",
+        "orgs/seven30/../personal/gitlab",
+        "/orgs/seven30/gitlab",
+    ] {
+        let task = context();
+        let err = fix
+            .broker
+            .mint(
+                &store,
+                &task,
+                &[model_grant(), http_grant(path)],
+                &operation(),
+                None,
+            )
+            .await
+            .expect_err("a secret outside the org is refused");
+        assert!(
+            matches!(err, daimyo_broker::BrokerError::SecretOutsideOrg { .. }),
+            "{path}: {err}"
+        );
+    }
+    assert_eq!(
+        gateway_calls(&fix, "/key/generate").await,
+        0,
+        "no key is minted for a refused grant set"
+    );
+}
+
+/// The E2E launch-race leak: a second mint for the same task records its
+/// own key instead of colliding with the first mint's row, so revoke
+/// deletes both.
+#[tokio::test]
+async fn a_second_mint_for_the_same_task_records_its_own_key() {
+    let fix = fixture().await;
+    let task = context();
+    let (store, mut conn) = fresh_db().await;
+    for _ in 0..2 {
+        fix.broker
+            .mint(&store, &task, &[model_grant()], &operation(), None)
+            .await
+            .expect("mint");
+    }
+    let models: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND kind = 'model' AND revoked_at IS NULL",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("count");
+    assert_eq!(models, 2, "each mint's key is recorded");
+
+    fix.broker.revoke(&mut conn, &task.id).await.expect("revoke");
+    assert_eq!(gateway_calls(&fix, "/key/delete").await, 2);
 }
 
 /// Keeps [`IssueError`] in the broker's error conversion so a signature change fails here.

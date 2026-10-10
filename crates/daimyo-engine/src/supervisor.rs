@@ -227,7 +227,15 @@ impl Supervisor {
         &mut self,
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
-        let grants = self.mint_grants().await?;
+        let grants = match self.mint_grants().await {
+            Ok(grants) => grants,
+            // The broker rolled back what it minted. Retrying would mint and
+            // fail again on every adoption, so the start fails here (§8.3).
+            Err(StepError::Failed(err)) => {
+                return self.fail_start(format!("minting grants failed: {err}")).await;
+            }
+            Err(err) => return Err(err),
+        };
         let spec = self.launch_spec(grants);
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
@@ -993,27 +1001,19 @@ impl Supervisor {
     /// Mints the task's grants (§9.1).
     ///
     /// The task token carries the delegation chain the row stores (§7.3): the
-    /// chain a `Task` principal extended when this task was created.
+    /// chain a `Task` principal extended when this task was created. The
+    /// broker records each credential as it mints it, outside any
+    /// transaction here, so a later failure cannot hide a live key.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
         let context = self.context.clone();
         let grants = self.compiled.grants.clone();
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
+        broker
+            .mint(&self.deps.store, &context, &grants, &operation, act)
             .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
-        let file = broker
-            .mint(&mut tx, &context, &grants, &operation, act)
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
-        Ok(file)
+            .map_err(|err| StepError::Failed(err.to_string()))
     }
 
     /// Persists the backend handle before the launch is acknowledged (§8.3).

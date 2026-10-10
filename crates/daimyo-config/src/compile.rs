@@ -47,6 +47,8 @@ pub mod reason {
     pub const SKILL_INVALID: &str = "SkillInvalid";
     /// An image agent's operation sets `promptTemplate`, which only harness agents use.
     pub const PROMPT_TEMPLATE_WITHOUT_HARNESS: &str = "PromptTemplateWithoutHarness";
+    /// A grant reads an OpenBao secret outside the org's `spec.secrets.openbaoPath` (§7.5).
+    pub const SECRET_OUTSIDE_ORG: &str = "SecretOutsideOrg";
     /// The object does not decode into the controller's types; the
     /// condition message is the decode error.
     pub const INVALID_SPEC: &str = "InvalidSpec";
@@ -85,6 +87,8 @@ pub enum ConditionReason {
     SkillInvalid,
     /// `promptTemplate` on an image agent.
     PromptTemplateWithoutHarness,
+    /// A grant secret path is not normalized or not under the org's OpenBao path.
+    SecretOutsideOrg,
 }
 
 impl ConditionReason {
@@ -105,6 +109,7 @@ impl ConditionReason {
             Self::PromptRefMissing => reason::PROMPT_REF_MISSING,
             Self::SkillInvalid => reason::SKILL_INVALID,
             Self::PromptTemplateWithoutHarness => reason::PROMPT_TEMPLATE_WITHOUT_HARNESS,
+            Self::SecretOutsideOrg => reason::SECRET_OUTSIDE_ORG,
         }
     }
 }
@@ -593,6 +598,26 @@ async fn resolve_schema(
 /// A `Ready=False` condition with `reason`.
 pub(crate) fn not_ready(reason: ConditionReason, message: String) -> Condition {
     Condition::new("Ready", "False", reason.as_str(), message)
+}
+
+/// One `SecretOutsideOrg` condition per grant secret that is not a
+/// normalized path under `org_prefix`, the org's `spec.secrets.openbaoPath`
+/// (§7.5, §9.1). The broker refuses the same paths at mint.
+pub fn validate_grant_secrets(agent: &AgentSpec, org_prefix: &str) -> Vec<Condition> {
+    agent
+        .grants
+        .iter()
+        .flat_map(|grant| {
+            grant.secret_refs().filter_map(move |secret| {
+                secret.check_in_org(org_prefix).err().map(|why| {
+                    not_ready(
+                        ConditionReason::SecretOutsideOrg,
+                        format!("grant {}: {why}", grant.name),
+                    )
+                })
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

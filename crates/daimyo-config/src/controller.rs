@@ -164,12 +164,16 @@ pub async fn reconcile_agent(
 
     let compiled =
         compile_revision(agent, contents.as_ref(), schemas, &config.harness_images).await;
-    let cel_failures = crate::cel::validate_agent_cel(agent);
+    let mut spec_failures = crate::cel::validate_agent_cel(agent);
+    // Grant secrets stay inside the org's OpenBao path (§7.5); the broker
+    // refuses the same paths again at mint.
+    let openbao_path = daimyo_store::orgs::openbao_path(&mut tx, org.as_str()).await?;
+    spec_failures.extend(compile::validate_grant_secrets(agent, &openbao_path));
     let compiled = match compiled {
-        Ok(revision) if cel_failures.is_empty() => Ok(revision),
-        Ok(_) => Err(cel_failures),
+        Ok(revision) if spec_failures.is_empty() => Ok(revision),
+        Ok(_) => Err(spec_failures),
         Err(mut failed) => {
-            failed.extend(cel_failures);
+            failed.extend(spec_failures);
             Err(failed)
         }
     };

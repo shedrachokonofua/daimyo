@@ -280,7 +280,19 @@ impl Guard {
                 Err(err) => return Err(err.to_string()),
             }
         }
-        let grants = self.mint_grants().await?;
+        let grants = match self.mint_grants().await {
+            Ok(grants) => grants,
+            // The broker rolled back what it minted; a mint failure is a
+            // start failure, retried like one and then failing the turns.
+            Err(err) if self.failed + 1 < START_ATTEMPTS => {
+                return Err(format!("minting the session's grants failed: {err}"));
+            }
+            Err(err) => {
+                self.fail_start(&format!("minting the session's grants failed: {err}"))
+                    .await?;
+                return Ok(None);
+            }
+        };
         let restore = self.restore_url().await?;
         let resumed = restore.is_some();
         let spec = self.launch_spec(grants, restore)?;
@@ -1029,14 +1041,22 @@ impl Guard {
         let context = self.grant_context(expires)?;
         let operation = self.operation()?;
         let broker: Arc<Broker> = self.deps.broker.clone();
+        // The broker records each credential on its own connection as it
+        // mints it, so nothing here can roll a live key's row back.
+        let file = broker
+            .mint(
+                &self.deps.store,
+                &context,
+                &self.compiled.grants,
+                &operation,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         let mut tx = self
             .deps
             .store
             .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let file = broker
-            .mint(&mut tx, &context, &self.compiled.grants, &operation, None)
             .await
             .map_err(|e| e.to_string())?;
         sessions::set_grants_expires_at(&mut tx, &self.session()?, Some(expires))

@@ -25,6 +25,15 @@ pub enum BrokerError {
         name: String,
     },
 
+    /// A grant reads a secret outside the org's OpenBao path (§7.5, §9.1).
+    #[error("grant {name}: {reason}")]
+    SecretOutsideOrg {
+        /// The grant's name.
+        name: String,
+        /// Why the path is refused; names the path, never a secret value.
+        reason: String,
+    },
+
     /// A secret the grant needs could not be read.
     #[error("reading secret {path} key {key}: {reason}")]
     Secret {

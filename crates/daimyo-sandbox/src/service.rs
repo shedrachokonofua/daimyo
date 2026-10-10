@@ -7,7 +7,7 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
-use kube::api::{DeleteParams, PostParams};
+use kube::api::{DeleteParams, ListParams, PostParams, ResourceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -346,7 +346,7 @@ impl SandboxService {
 
     /// Deletes every sandbox whose TTL has passed and returns how many.
     ///
-    /// [`SandboxService::task_reaper`] is this in a loop under the sweeps lock;
+    /// [`SandboxService::task_reaper`] is this in a loop under its own lock;
     /// it is public so a caller (or a test) can run one pass directly.
     pub async fn reap_expired(&self) -> Result<usize> {
         let mut tx = self.store.engine_tx().await?;
@@ -361,7 +361,34 @@ impl SandboxService {
         Ok(reaped)
     }
 
-    /// Deletes sandboxes whose TTL has passed, forever, under `LockKey::Sweeps`.
+    /// Deletes sandbox pods no live row accounts for and returns how many.
+    ///
+    /// A pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or
+    /// `deleted` is an orphan: its replica died mid-create, or a delete raced
+    /// the create. [`SandboxService::task_reaper`] runs this on every pass;
+    /// one org's failure does not stop the others.
+    pub async fn reap_orphans(&self) -> Result<usize> {
+        let orgs = {
+            let mut conn = self.store.engine_conn().await?;
+            daimyo_store::orgs::list(&mut conn).await?
+        };
+        let mut reaped = 0;
+        for row in orgs {
+            let Ok(org) = OrgName::new(&row.org_id) else {
+                continue;
+            };
+            match self.reap_org_orphans(&org).await {
+                Ok(count) => reaped += count,
+                Err(err) => {
+                    tracing::warn!(%org, error = %err, "reaping orphan sandbox pods failed");
+                }
+            }
+        }
+        Ok(reaped)
+    }
+
+    /// Deletes sandboxes whose TTL has passed and pods no live row accounts
+    /// for, forever, under `LockKey::SandboxReaper`.
     ///
     /// A replica that cannot take the lock waits and retries until `shutdown`
     /// (D17); expiry is re-checked on every pass, so a sandbox is reaped at most
@@ -371,9 +398,9 @@ impl SandboxService {
             if shutdown.is_cancelled() {
                 return;
             }
-            match self.store.try_advisory_lock(LockKey::Sweeps).await {
+            match self.store.try_advisory_lock(LockKey::SandboxReaper).await {
                 Ok(Some(_guard)) => {
-                    tracing::info!("sandbox reaper holds the sweeps lock");
+                    tracing::info!("sandbox reaper holds its lock");
                     self.reap_loop(&shutdown).await;
                     return;
                 }
@@ -432,6 +459,7 @@ impl SandboxService {
                 owner,
                 expires_at,
                 labels: req.labels.clone(),
+                pod: manifest::pod_name(&id),
             },
         )
         .await?;
@@ -803,7 +831,7 @@ impl SandboxService {
         Ok(())
     }
 
-    /// One pass of expiry deletion, repeating until `shutdown`.
+    /// One pass of expiry and orphan deletion, repeating until `shutdown`.
     async fn reap_loop(&self, shutdown: &CancellationToken) {
         loop {
             tokio::select! {
@@ -812,6 +840,9 @@ impl SandboxService {
             }
             if let Err(err) = self.reap_once().await {
                 tracing::warn!(error = %err, "sandbox reap pass failed");
+            }
+            if let Err(err) = self.reap_orphans().await {
+                tracing::warn!(error = %err, "orphan sandbox pod pass failed");
             }
         }
     }
@@ -827,6 +858,38 @@ impl SandboxService {
             }
         }
         Ok(())
+    }
+
+    /// Deletes one org's sandbox pods that no live row accounts for.
+    async fn reap_org_orphans(&self, org: &OrgName) -> Result<usize> {
+        let pods = self.pods(org);
+        let listed = pods
+            .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
+            .await?;
+        let mut reaped = 0;
+        for pod in listed.items {
+            let Some(id) = pod.labels().get(manifest::LABEL_SANDBOX) else {
+                continue;
+            };
+            let mut conn = self.store.engine_conn().await?;
+            let row = sandboxes::get(&mut conn, id).await?;
+            drop(conn);
+            if !row.is_none_or(|row| row.state == SandboxState::Deleted) {
+                continue;
+            }
+            let name = pod.name_any();
+            match pods.delete(&name, &DeleteParams::default()).await {
+                Ok(_) => {
+                    tracing::info!(%org, sandbox = %id, pod = %name, "deleted an orphan sandbox pod");
+                    reaped += 1;
+                }
+                Err(kube::Error::Api(status)) if status.code == 404 => {}
+                Err(err) => {
+                    tracing::warn!(%org, sandbox = %id, pod = %name, error = %err, "deleting an orphan sandbox pod failed");
+                }
+            }
+        }
+        Ok(reaped)
     }
 
     /// Appends a `daimyo.sandbox.v1` event to the outbox (§12.1).

@@ -3,7 +3,7 @@
 //! [`Broker::sweep`] revokes every unrevoked grant whose task is terminal or
 //! whose expiry has passed, and finishes the backend resources of terminal
 //! tasks whose finish did not complete. [`Broker::task_sweeper`] repeats that
-//! under [`LockKey::Sweeps`].
+//! under [`LockKey::Sweeps`], which no other loop shares.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -66,20 +66,22 @@ impl Broker {
         drop(conn);
 
         // One revoke per task reuses the idempotent path, including the LiteLLM
-        // delete for model grants.
+        // delete for model grants. A task whose revoke fails is retried by the
+        // next sweep and does not hold back the others.
         for task_id in task_ids {
-            let task = task_id.parse::<TaskId>().map_err(|source| {
-                crate::error::BrokerError::Store(daimyo_store::StoreError::invalid_id(
-                    "task",
-                    task_id.clone(),
-                    source,
-                ))
-            })?;
-            let mut tx = store.engine_tx().await?;
-            let before = grants::list_unrevoked_for_task(&mut tx, &task).await?.len();
-            self.revoke(&mut tx, &task).await?;
-            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-            report.revoked += before;
+            let task = match task_id.parse::<TaskId>() {
+                Ok(task) => task,
+                Err(error) => {
+                    tracing::error!(task = %task_id, error = %error, "grant names an invalid task id");
+                    continue;
+                }
+            };
+            match self.revoke_task(store, &task).await {
+                Ok(revoked) => report.revoked += revoked,
+                Err(error) => {
+                    tracing::warn!(%task, error = %error, "sweep could not revoke the task's grants");
+                }
+            }
         }
         let mut conn = store.engine_conn().await?;
 
@@ -94,10 +96,22 @@ impl Broker {
         Ok(report)
     }
 
+    /// Revokes one task's grants in its own transaction; returns how many.
+    async fn revoke_task(&self, store: &daimyo_store::Store, task: &TaskId) -> Result<usize> {
+        let mut tx = store.engine_tx().await?;
+        let before = grants::list_unrevoked_for_task(&mut tx, task).await?.len();
+        self.revoke(&mut tx, task).await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        Ok(before)
+    }
+
     /// Holds [`LockKey::Sweeps`] and sweeps every `every` until `shutdown`.
     ///
-    /// When another replica already holds the lock this returns immediately;
-    /// the holder keeps sweeping until shutdown, then releases the lock.
+    /// A replica that cannot take the lock retries every `every`, so the
+    /// sweep resumes on another replica when the holder dies. The holder
+    /// sweeps as soon as it takes the lock and then every `every`: grants a
+    /// crashed replica left behind are revoked within one interval of the
+    /// next replica starting. On shutdown the lock is released.
     pub async fn task_sweeper(
         self: Arc<Self>,
         store: daimyo_store::Store,
@@ -105,21 +119,36 @@ impl Broker {
         finish: FinishTasks,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let Some(guard) = store.try_advisory_lock(LockKey::Sweeps).await? else {
-            tracing::info!("sweep lock is held by another replica");
-            return Ok(());
-        };
-        tracing::info!(every_secs = every.as_secs(), "sweeper started");
         loop {
+            match store.try_advisory_lock(LockKey::Sweeps).await {
+                Ok(Some(guard)) => {
+                    tracing::info!(every_secs = every.as_secs(), "sweeper started");
+                    self.sweep_until(&store, every, &finish, &shutdown).await;
+                    guard.release().await?;
+                    tracing::info!("sweeper stopped");
+                    return Ok(());
+                }
+                Ok(None) => tracing::info!("sweep lock is held by another replica; retrying"),
+                Err(error) => tracing::warn!(error = %error, "sweeper could not take its lock"),
+            }
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break,
+                _ = shutdown.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(every) => {}
             }
-            if shutdown.is_cancelled() {
-                break;
-            }
-            match self.sweep(&store, &finish).await {
+        }
+    }
+
+    /// Sweeps now and then every `every` until `shutdown`; the caller holds the lock.
+    async fn sweep_until(
+        &self,
+        store: &daimyo_store::Store,
+        every: Duration,
+        finish: &FinishTasks,
+        shutdown: &CancellationToken,
+    ) {
+        loop {
+            match self.sweep(store, finish).await {
                 Ok(report) => tracing::info!(
                     revoked = report.revoked,
                     tasks = report.tasks,
@@ -128,9 +157,11 @@ impl Broker {
                 ),
                 Err(error) => tracing::error!(error = %error, "sweep failed"),
             }
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(every) => {}
+            }
         }
-        guard.release().await?;
-        tracing::info!("sweeper stopped");
-        Ok(())
     }
 }

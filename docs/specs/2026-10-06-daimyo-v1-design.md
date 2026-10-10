@@ -449,6 +449,10 @@ Example `http` grant (Siege filing issues):
     header: { name: PRIVATE-TOKEN }
 ```
 
+Every OpenBao secret a grant reads (`http.secret`, `mcp.auth.secret.secret`) must be a normalized path (relative, no empty, `.` or `..` segment, no `%`, `\`, `?`, `#` or whitespace) under the org's `Org.spec.secrets.openbaoPath` (`orgs/<org>` when unset). The config controller keeps a revision that breaks this out of `Ready` with reason `SecretOutsideOrg`, and the broker refuses to mint it, so one org's agents never read another org's secrets (§7.5).
+
+Minting checks every grant before it mints anything, then records each credential in `grants_issued` the moment it exists, outside any caller transaction, under ids unique to that mint. A mint that fails part-way deletes the keys it minted (whatever it cannot delete stays recorded for the sweep), and the task ends `failed` with reason `start` instead of being retried.
+
 ### 9.2 Sidecar
 
 `daimyo-sidecar` is a small Rust binary (hyper) that reads `/grants/grants.json` from its Secret mount, binds only to `127.0.0.1`, rejects requests outside each grant's allowed paths with `403`, never logs header values, and emits one OTel span per proxied request with status, bytes, and latency. It exits when the agent container exits.
@@ -457,7 +461,7 @@ The agent container never has the grants Secret mounted, never receives credenti
 
 ### 9.3 Revocation
 
-On every terminal state: delete the LiteLLM key, delete the grants Secret, delete the pod, and record `revoked_at` in `grants_issued`. A periodic sweep (every 5 minutes) revokes any grant whose task is terminal or whose expiry has passed.
+On every terminal state: delete the LiteLLM key, delete the grants Secret, delete the pod, and record `revoked_at` in `grants_issued`. A periodic sweep (every 5 minutes) revokes any grant whose task is terminal or whose expiry has passed. The sweep holds its own advisory lock (D17), shared with no other loop; a replica that finds it held retries every interval, and the holder sweeps as soon as it takes the lock, so grants a crashed replica left behind are revoked within one interval.
 
 ### 9.4 Tool permission policies (M7)
 
@@ -487,7 +491,7 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 | `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory |
 | `DELETE` | `/v1/sandboxes/{id}` | Delete |
 
-Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives).
+Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives). The pod name derives from the sandbox id and is recorded with the row before the pod is created. A reaper under its own advisory lock (D17) deletes expired sandboxes and every pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or `deleted`, so a replica dying mid-create leaks no pod.
 
 Quota refusals return `quota-exceeded` with `retry_after` so callers can wait (the pattern Colony's `SANDBOX_QUOTA_EXHAUSTED` marker uses today).
 

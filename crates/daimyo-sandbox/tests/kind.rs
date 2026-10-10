@@ -441,6 +441,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
             owner: "user:shdrch".to_owned(),
             expires_at: Utc::now() - TimeDelta::minutes(5),
             labels: json!({}),
+            pod: daimyo_sandbox::pod_name(SANDBOX),
         },
     )
     .await

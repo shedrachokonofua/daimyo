@@ -754,3 +754,99 @@ async fn harness_agent_is_ready_pinned_to_the_harness_digest() {
         }
     );
 }
+
+/// An http grant reading `secret.path` under org `seven30`.
+fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
+    daimyo_types::crd::GrantSpec {
+        name: "gl".to_owned(),
+        model: None,
+        git: None,
+        http: Some(daimyo_types::crd::HttpGrant {
+            base_url: "https://gitlab.example/api/v4".parse().unwrap(),
+            path_prefixes: vec!["/projects".to_owned()],
+            secret: daimyo_types::crd::SecretRef {
+                path: path.to_owned(),
+                key: "token".to_owned(),
+            },
+            header: daimyo_types::crd::HeaderRef {
+                name: "PRIVATE-TOKEN".to_owned(),
+            },
+        }),
+        mcp: None,
+    }
+}
+
+/// The E2E D0 regression: a grant secret path outside the org's
+/// `spec.secrets.openbaoPath`, or one that climbs out of it, leaves the
+/// revision not ready with `SecretOutsideOrg`; a path inside it is ready.
+#[tokio::test]
+async fn grant_secret_outside_the_org_path_is_not_ready() {
+    let store = fresh_store().await;
+    let mut conn = store.engine_conn().await.unwrap();
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        org().as_str(),
+        &json!({"secrets": {"openbaoPath": "orgs/seven30"}}),
+        1,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let pinned = bundle(&[(1, json!({"prompt": "hi"}))]);
+
+    let mut generation = 0;
+    for path in [
+        "orgs/personal/gitlab",
+        "orgs/seven30/../personal/gitlab",
+        "/orgs/seven30/gitlab",
+    ] {
+        generation += 1;
+        let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+        spec.grants = vec![http_secret_grant(path)];
+        let (outcome, conditions) = reconcile_agent(
+            &store,
+            &InMemorySchemas::new(),
+            &org(),
+            &agent_name(),
+            generation,
+            &spec,
+            Some(&pinned),
+            &open_config(),
+        )
+        .await
+        .expect("reconcile");
+        // A failed compile hashes the same for every refused path, so the
+        // later ones reuse the first not-ready revision.
+        assert!(
+            !matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+            "{path}: {outcome:?}"
+        );
+        assert!(
+            conditions.iter().any(|condition| {
+                condition.r#type == "Ready"
+                    && condition.status == "False"
+                    && condition.reason == reason::SECRET_OUTSIDE_ORG
+            }),
+            "{path}: {conditions:?}"
+        );
+    }
+
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.grants = vec![http_secret_grant("orgs/seven30/gitlab")];
+    let (outcome, _) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        generation + 1,
+        &spec,
+        Some(&pinned),
+        &open_config(),
+    )
+    .await
+    .expect("reconcile");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+        "{outcome:?}"
+    );
+}

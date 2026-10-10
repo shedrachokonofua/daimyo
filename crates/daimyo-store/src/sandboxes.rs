@@ -118,7 +118,8 @@ pub struct SandboxRow {
     pub owner: String,
     /// Current state.
     pub state: SandboxState,
-    /// The pod name, once one was created.
+    /// The pod name, recorded with the row before the pod is created; absent
+    /// only on rows written before the name was recorded up front.
     pub pod: Option<String>,
     /// When the sandbox must be reaped.
     pub expires_at: DateTime<Utc>,
@@ -167,14 +168,17 @@ pub struct NewSandbox {
     pub expires_at: DateTime<Utc>,
     /// Caller-supplied labels.
     pub labels: Value,
+    /// The pod name, recorded before the pod exists so a replica that dies
+    /// mid-create leaves a row that still names its pod.
+    pub pod: String,
 }
 
-/// Inserts a sandbox row in the `creating` state.
+/// Inserts a sandbox row in the `creating` state, naming its pod.
 pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, expires_at, labels)
-        VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7)
+        INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, expires_at, labels, pod)
+        VALUES ($1, $2, $3, $4, $5, 'creating', $6, $7, $8)
         "#,
         sandbox.id,
         sandbox.org.as_str(),
@@ -182,7 +186,8 @@ pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()>
         sandbox.owner_kind.as_str(),
         sandbox.owner,
         sandbox.expires_at,
-        sandbox.labels
+        sandbox.labels,
+        sandbox.pod
     )
     .execute(conn)
     .await?;
