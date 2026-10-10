@@ -75,11 +75,12 @@ class TaskContext:
     ``task_id`` is the A2A task id. ``session`` is the session scope when
     this invocation is a session turn, or ``None`` for one-shot tasks
     (spec §11a.4). ``emit`` publishes one vocabulary event
-    as an A2A status update. ``cancelled`` is set when ``tasks/cancel``
-    arrives; handlers should stop
-    and return (or raise :class:`asyncio.CancelledError`) so the SDK can emit
-    the terminal event within 60 seconds (spec §13.5). ``config`` is the
-    loaded bundle, and ``model_base_url`` is ``None`` in job mode.
+    as an A2A status update. On ``tasks/cancel`` ``cancelled`` becomes true
+    and the SDK cancels the handler's asyncio task, so the handler sees
+    :class:`asyncio.CancelledError` at its current await; it has a short
+    grace to clean up before the SDK sends the canceled terminal without it
+    (spec §13.5). ``config`` is the loaded bundle, and ``model_base_url`` is
+    ``None`` in job mode.
     """
 
     def __init__(

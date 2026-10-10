@@ -1,7 +1,8 @@
 """Echo agent: operation ``say`` emits one text event and returns the input.
 
 ``sleepMs`` in the input delays completion so cancellation and adoption tests
-can observe a task that is still going.
+can observe a task that is still going. ``tasks/cancel`` interrupts the sleep:
+the SDK cancels the handler, and the CancelledError ends the task canceled.
 """
 
 from __future__ import annotations
@@ -34,10 +35,7 @@ async def say(ctx, payload: dict) -> dict:
     await ctx.emit(Text(text=str(payload.get("text", ""))))
     delay = payload.get("sleepMs")
     if isinstance(delay, int | float) and delay > 0:
-        try:
-            await asyncio.sleep(delay / 1000)
-        except asyncio.CancelledError:
-            return {"echo": payload}
+        await asyncio.sleep(delay / 1000)
     return {"echo": payload}
 
 

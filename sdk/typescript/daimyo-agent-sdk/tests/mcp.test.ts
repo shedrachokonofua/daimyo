@@ -80,17 +80,14 @@ describe("mcpServers context", () => {
       deadline: "2026-10-06T21:15:00Z",
       trigger: { kind: "api", by: "user:shdrch" },
     });
-    const { promise, resolve } = Promise.withResolvers<void>();
     const ctx = new TaskContext({
       task,
       config: {},
       job: false,
       taskId: "t",
       emit: () => {},
-      isCancelled: () => false,
-      waitCancelled: promise,
+      signal: new AbortController().signal,
     });
-    resolve();
     expect(ctx.mcpServers).toEqual(SERVERS);
     delete process.env["DAIMYO_MCP_SERVERS"];
     expect(ctx.mcpServers).toBeUndefined();

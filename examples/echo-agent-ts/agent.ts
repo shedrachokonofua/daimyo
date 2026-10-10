@@ -1,5 +1,10 @@
-/** Echo agent: operation `say` emits one text event and returns the input. */
+/**
+ * Echo agent: operation `say` emits one text event and returns the input.
+ * `sleepMs` delays completion; the sleep takes `ctx.signal`, so
+ * `tasks/cancel` ends it at once and the task ends canceled.
+ */
 
+import { setTimeout as sleep } from "node:timers/promises";
 import { Agent, Text, loadConfig } from "daimyo-agent-sdk";
 
 export const agent = new Agent("echo", {
@@ -25,8 +30,7 @@ agent.operation(
   await ctx.emit(Text({ text: String(input["text"] ?? "") }));
   const delay = input["sleepMs"];
   if (typeof delay === "number" && delay > 0) {
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    if (ctx.cancelled) return { echo: payload };
+    await sleep(delay, undefined, { signal: ctx.signal });
   }
   return { echo: payload };
 });

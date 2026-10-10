@@ -24,7 +24,11 @@ agent.serve()  # 0.0.0.0:8080
 
 The handler receives `(ctx, input)`. `ctx.emit` publishes one vocabulary event
 (`text`, `reasoning`, `tool_call`, `tool_result`, `file_change`, `artifact`,
-`checkpoint`). `ctx.cancelled` reports `tasks/cancel`. `ctx.task` is the task
+`checkpoint`). On `tasks/cancel` the SDK cancels the handler's asyncio task:
+the handler sees `asyncio.CancelledError` at its current await, with
+`ctx.cancelled` true. One still running `cancel_grace` seconds (default 10)
+later is abandoned and the `canceled` terminal is sent without it (spec
+§13.5); a canceled task has no result artifact. `ctx.task` is the task
 context (`configVersion` on the wire). `ctx.config` is the loaded bundle.
 `ctx.model_base_url` is the sidecar model endpoint, or `None` in job mode
 (`Agent(..., job=True)`). The return value becomes the final status data part `{"result": ...}`;

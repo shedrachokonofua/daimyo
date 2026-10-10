@@ -34,7 +34,10 @@ from daimyo_agent_sdk.events import Blocked
 
 Handler = Callable[[TaskContext, Any], Awaitable[Any]]
 
-CANCEL_GRACE_SECONDS = 60.0
+#: Seconds a canceled handler has to unwind after its CancelledError before
+#: the SDK sends the canceled terminal without it: well inside the contract's
+#: 60 s (spec §13.5), so the terminal never races the caller's bound.
+CANCEL_GRACE_SECONDS = 10.0
 
 #: A resume hook: ``on_resume(checkpoint, history)`` runs before the handler
 #: when ``session.resumed`` is true (spec §11a.4).
@@ -382,23 +385,32 @@ class Agent:
                 if event is not None:
                     await self._emit_progress(task, event)
                 if task.cancel.is_set():
-                    # Handlers are expected to notice ctx.cancelled and return.
-                    # If one does not, force it after the 60 s grace (spec §13.5).
-                    try:
-                        await asyncio.wait_for(asyncio.shield(worker), self._cancel_grace)
-                    except TimeoutError:
-                        worker.cancel()
+                    await self._interrupt(worker)
                     break
-            if not worker.done():
-                # A cancel requested from inside the handler cannot be awaited
-                # here: the handler is blocked on this very request returning.
-                worker.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await worker
+            if worker.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+                final = outcome
+            else:
+                # An abandoned handler may still write `outcome`; it no longer counts.
+                final = {"canceled": True}
             await self._drain(task, events)
-            await self._close(task, outcome)
+            await self._close(task, final)
         finally:
             task.done.set()
+
+    async def _interrupt(self, worker: asyncio.Task[None]) -> None:
+        """Cancel the handler and give it the grace to unwind (spec §13.5).
+
+        The handler sees :class:`asyncio.CancelledError` at its current await,
+        with ``ctx.cancelled`` already true. One that swallows the error and
+        keeps going is cancelled again after the grace and abandoned: the
+        canceled terminal does not wait for it.
+        """
+        worker.cancel()
+        await asyncio.wait({worker}, timeout=self._cancel_grace)
+        if not worker.done():
+            worker.cancel()
 
     async def _next_event(
         self,
@@ -437,9 +449,12 @@ class Agent:
 
     async def _close(self, task: _Task, outcome: dict[str, Any]) -> None:
         if "canceled" in outcome or (task.cancel.is_set() and "result" not in outcome and "blocked" not in outcome):
-            state = a2a.STATE_CANCELED
-            data = None
-        elif "blocked" in outcome:
+            # A canceled task has no terminal payload: the final status alone
+            # ends it, with no message and no result artifact.
+            await self._set_status(task, a2a.STATE_CANCELED, None, final=True)
+            await self._finish(task)
+            return
+        if "blocked" in outcome:
             state = a2a.STATE_COMPLETED
             blocked: Blocked = outcome["blocked"]
             data = terminal_data(blocked=blocked)
@@ -456,7 +471,7 @@ class Agent:
         # as the terminal payload, and a non-final `done` is a contract error.
         done_message = a2a.message(
             role="agent",
-            parts=[a2a.data_part(data)] if data is not None else [],
+            parts=[a2a.data_part(data)],
             message_id=str(uuid.uuid4()),
             task_id=task.id,
             context_id=task.context_id,

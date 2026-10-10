@@ -132,10 +132,12 @@ export function parseSessionScope(data: unknown): SessionScope {
  * What one operation invocation can see and do.
  *
  * `emit` publishes one vocabulary event as an A2A status update.
- * `cancelled` is set when `tasks/cancel` arrives; handlers should stop
- * and return so the SDK can emit the terminal event within 60 seconds
- * (spec §13.5). `config` is the loaded bundle, and `modelBaseUrl` is
- * `undefined` in job mode.
+ * On `tasks/cancel` the SDK aborts `signal` (so `cancelled` is true and
+ * `waitCancelled()` resolves). Pass `signal` to every wait — timers,
+ * `fetch`, child processes — so the handler stops at once; one that has
+ * not returned within the short grace is abandoned and the SDK sends the
+ * canceled terminal without it (spec §13.5). `config` is the loaded
+ * bundle, and `modelBaseUrl` is `undefined` in job mode.
  */
 export class TaskContext {
   readonly task: TaskScope;
@@ -143,10 +145,10 @@ export class TaskContext {
   readonly session: SessionScope | undefined;
   readonly config: unknown;
   readonly taskId: string;
+  /** Aborted when `tasks/cancel` arrives for this task. */
+  readonly signal: AbortSignal;
   private readonly job: boolean;
   private readonly emitFn: (event: Record<string, unknown>) => void;
-  private readonly isCancelled: () => boolean;
-  private readonly cancelWaiter: Promise<void>;
 
   constructor(opts: {
     task: TaskScope;
@@ -154,8 +156,7 @@ export class TaskContext {
     job: boolean;
     taskId: string;
     emit: (event: Record<string, unknown>) => void;
-    isCancelled: () => boolean;
-    waitCancelled: Promise<void>;
+    signal: AbortSignal;
   }) {
     this.task = opts.task;
     this.session = opts.task.session;
@@ -163,13 +164,12 @@ export class TaskContext {
     this.job = opts.job;
     this.taskId = opts.taskId;
     this.emitFn = opts.emit;
-    this.isCancelled = opts.isCancelled;
-    this.cancelWaiter = opts.waitCancelled;
+    this.signal = opts.signal;
   }
 
   /** Whether `tasks/cancel` has been received for this task. */
   get cancelled(): boolean {
-    return this.isCancelled();
+    return this.signal.aborted;
   }
 
   /** The sidecar model endpoint, or `undefined` in job mode (spec §13.6). */
@@ -202,6 +202,9 @@ export class TaskContext {
 
   /** Block until this task is canceled. */
   async waitCancelled(): Promise<void> {
-    await this.cancelWaiter;
+    if (this.signal.aborted) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.signal.addEventListener("abort", () => resolve(), { once: true });
+    await promise;
   }
 }

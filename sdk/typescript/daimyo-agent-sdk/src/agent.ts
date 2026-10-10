@@ -56,8 +56,11 @@ export type AgentOptions = {
   onResume?: ResumeHook;
 };
 
-/** Seconds an agent has to stop after `tasks/cancel` (spec §13.5). */
-export const CANCEL_GRACE_SECONDS = 60;
+/** Seconds a canceled handler has to return after `ctx.signal` aborts
+ *  before the SDK sends the canceled terminal without it: well inside the
+ *  contract's 60 s (spec §13.5), so the terminal never races the caller's
+ *  bound. */
+export const CANCEL_GRACE_SECONDS = 10;
 /** Default interval between SSE keepalive comments. */
 export const KEEPALIVE_MS = 15_000;
 
@@ -80,8 +83,8 @@ type Task = {
   artifacts: Json[];
   frames: string[];
   subscribers: Set<FrameSink>;
-  cancelled: boolean;
-  cancelWaiters: Array<() => void>;
+  /** Aborted by `tasks/cancel`; the handler sees it as `ctx.signal`. */
+  cancel: AbortController;
   done: boolean;
   closed: boolean;
   events: Array<Record<string, unknown>>;
@@ -311,8 +314,7 @@ export class Agent {
       artifacts: [],
       frames: [],
       subscribers: new Set(),
-      cancelled: false,
-      cancelWaiters: [],
+      cancel: new AbortController(),
       done: false,
       closed: false,
       events: [],
@@ -488,9 +490,11 @@ export class Agent {
   }
 
   private async drive(task: Task, operation: Operation, scope: TaskScope, input: unknown): Promise<Outcome> {
-    const cancelSignal = Promise.withResolvers<void>();
-    if (task.cancelled) cancelSignal.resolve();
-    task.cancelWaiters.push(cancelSignal.resolve);
+    const signal = task.cancel.signal;
+    // Wakes the loop below the moment `tasks/cancel` arrives.
+    const aborted = Promise.withResolvers<void>();
+    if (signal.aborted) aborted.resolve();
+    else signal.addEventListener("abort", () => aborted.resolve(), { once: true });
     const ctx = new TaskContext({
       task: scope,
       config: this.config,
@@ -499,8 +503,7 @@ export class Agent {
       emit: (event) => {
         task.events.push(event);
       },
-      isCancelled: () => task.cancelled,
-      waitCancelled: cancelSignal.promise,
+      signal,
     });
 
     let settled = false;
@@ -511,13 +514,13 @@ export class Agent {
           await this.onResumeHook(scope.session.checkpoint, scope.session.history);
         }
         const result = await operation.handler(ctx, input);
-        if (task.cancelled) outcome = { kind: "canceled" };
+        if (signal.aborted) outcome = { kind: "canceled" };
         else if (!this.validSchema(operation.outputSchema, result)) {
           outcome = { kind: "failed", message: "result does not match the operation output schema" };
         } else outcome = { kind: "result", result };
       } catch (err) {
         if (err instanceof Blocked) outcome = { kind: "blocked", blocked: err };
-        else if (task.cancelled) outcome = { kind: "canceled" };
+        else if (signal.aborted) outcome = { kind: "canceled" };
         else outcome = { kind: "failed", message: err instanceof Error ? err.message || err.name : String(err) };
       } finally {
         settled = true;
@@ -534,9 +537,10 @@ export class Agent {
         eventIndex += 1;
       }
       if (settled) break;
-      if (task.cancelled) {
-        // Handlers are expected to notice ctx.cancelled and return.
-        // If one does not, force it after the 60 s grace (spec §13.5).
+      if (signal.aborted) {
+        // The handler saw `ctx.signal` abort; it has the grace to return.
+        // One that does not is abandoned and the terminal sent without it
+        // (spec §13.5).
         const grace = Promise.withResolvers<void>();
         const timer = setTimeout(grace.resolve, this.cancelGrace * 1000);
         await Promise.race([finished, grace.promise]);
@@ -546,7 +550,7 @@ export class Agent {
       }
       const tick = Promise.withResolvers<void>();
       const timer = setTimeout(tick.resolve, 50);
-      await Promise.race([finished, tick.promise]);
+      await Promise.race([finished, tick.promise, aborted.promise]);
       clearTimeout(timer);
     }
     for (;;) {
@@ -574,12 +578,16 @@ export class Agent {
 
   private async close(task: Task, outcome: Outcome): Promise<void> {
     task.closed = true;
-    let state: string;
-    let data: Record<string, unknown> | null;
     if (outcome.kind === "canceled") {
-      state = a2a.STATE_CANCELED;
-      data = null;
-    } else if (outcome.kind === "blocked") {
+      // A canceled task has no terminal payload: the final status alone
+      // ends it, with no message and no result artifact.
+      await this.setStatus(task, a2a.STATE_CANCELED, null, true);
+      this.finish(task);
+      return;
+    }
+    let state: string;
+    let data: Record<string, unknown>;
+    if (outcome.kind === "blocked") {
       state = a2a.STATE_COMPLETED;
       data = { blocked: outcome.blocked.payload() };
     } else if (outcome.kind === "failed") {
@@ -596,7 +604,7 @@ export class Agent {
     // as the terminal payload, and a non-final `done` is a contract error.
     const doneMessage = a2a.message({
       role: "agent",
-      parts: data !== null ? [a2a.dataPart(data)] : [],
+      parts: [a2a.dataPart(data)],
       messageId: crypto.randomUUID(),
       taskId: task.id,
       contextId: task.contextId,
@@ -623,8 +631,7 @@ export class Agent {
     if (task.state in a2a.TERMINAL_STATES) {
       return Response.json(a2a.failure(requestId, a2a.CODE_TASK_NOT_CANCELABLE, "Task cannot be canceled"));
     }
-    task.cancelled = true;
-    for (const wake of task.cancelWaiters.splice(0)) wake();
+    task.cancel.abort();
     return Response.json(a2a.success(requestId, this.snapshot(task)));
   }
 

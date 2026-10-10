@@ -23,9 +23,13 @@ await agent.serve("0.0.0.0", 8080);
 
 Handlers receive `(ctx, input)` and return the result, or raise `Blocked`
 (task state `needs_review`). `ctx.emit` publishes one §13.4 vocabulary
-event; `ctx.cancelled` / `ctx.waitCancelled()` observe `tasks/cancel`
-(terminal event within 60 s); `ctx.modelBaseUrl` is `undefined` in job
-mode. `loadConfig()` reads the `DAIMYO_CONFIG` bundle.
+event. On `tasks/cancel` the SDK aborts `ctx.signal` (`ctx.cancelled` /
+`ctx.waitCancelled()` observe it): pass `ctx.signal` to timers, `fetch`
+and child processes. A handler still running `cancelGrace` seconds
+(default 10) later is abandoned and the `canceled` terminal is sent
+without it (spec §13.5); a canceled task has no result artifact.
+`ctx.modelBaseUrl` is `undefined` in job mode. `loadConfig()` reads the
+`DAIMYO_CONFIG` bundle.
 
 `SandboxClient`, `ArtifactClient`, and `AgentClient` talk to the sidecar
 Daimyo API (`DAIMYO_API_URL`): sandboxes (spec §10.1), artifacts

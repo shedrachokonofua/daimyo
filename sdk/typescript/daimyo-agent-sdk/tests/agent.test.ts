@@ -211,7 +211,40 @@ describe("cancel", () => {
     expect(final.result["final"]).toBe(true);
     expect(statusOf(final)["state"]).toBe("canceled");
     expect(statusOf({ jsonrpc: "2.0", id: 3, result: successOf(fetched.json) })["state"]).toBe("canceled");
+    expect(frames.some((frame) => frame.result["kind"] === "artifact-update")).toBe(false);
   });
+
+  test("cancel aborts ctx.signal and ends canceled at once, with no result artifact", async () => {
+    const agent = new Agent("echo");
+    const started = Promise.withResolvers<string>();
+    let reason: unknown;
+    agent.operation("say")(async (ctx, payload) => {
+      started.resolve(ctx.taskId);
+      // Long work that ends only when the signal aborts.
+      const work = Promise.withResolvers<void>();
+      ctx.signal.addEventListener("abort", () => work.reject(ctx.signal.reason), { once: true });
+      try {
+        await work.promise;
+      } catch (err) {
+        reason = err;
+        expect(ctx.cancelled).toBe(true);
+        throw err;
+      }
+      return { echo: payload };
+    });
+    const framesPromise = stream(agent, streamRequest({ text: "slow" }));
+    const holder = await started.promise;
+    const begun = performance.now();
+    await post(agent, { jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: holder } });
+    const frames = await framesPromise;
+    expect(performance.now() - begun).toBeLessThan(2000);
+    expect((reason as Error).name).toBe("AbortError");
+    const final = last(frames);
+    expect(final.result["final"]).toBe(true);
+    expect(statusOf(final)["state"]).toBe("canceled");
+    expect(statusOf(final)["message"]).toBeUndefined();
+    expect(frames.some((frame) => frame.result["kind"] === "artifact-update")).toBe(false);
+  }, 5000);
 
   test("a handler that ignores cancel is forced after the grace period", async () => {
     // Integration: exercises the real 60 s contract clock with a short
@@ -219,19 +252,21 @@ describe("cancel", () => {
     // it from outside and the close path observes the flag after the
     // grace elapses.
     const agent = new Agent("echo", { cancelGrace: 0.2 });
-    let holder = "";
+    const started = Promise.withResolvers<string>();
     agent.operation("say")(async (ctx, payload) => {
-      holder = ctx.taskId;
-      await Bun.sleep(30000);
+      started.resolve(ctx.taskId);
+      // Never settles: the handler ignores ctx.signal.
+      await Promise.withResolvers<void>().promise;
       return { echo: payload };
     });
     const framesPromise = stream(agent, streamRequest({ text: "slow" }));
-    await (async (): Promise<void> => {
-      while (holder === "") await Bun.sleep(5);
-    })();
+    const holder = await started.promise;
+    const begun = performance.now();
     await post(agent, { jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: holder } });
     const frames = await framesPromise;
+    expect(performance.now() - begun).toBeLessThan(2000);
     expect(statusOf(last(frames))["state"]).toBe("canceled");
+    expect(frames.some((frame) => frame.result["kind"] === "artifact-update")).toBe(false);
   }, 15000);
 });
 

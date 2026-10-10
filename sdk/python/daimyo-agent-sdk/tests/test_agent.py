@@ -201,6 +201,77 @@ async def test_cancel_ends_with_canceled() -> None:
     assert final["final"] is True
     assert final["status"]["state"] == "canceled"
     assert fetched.json()["result"]["status"]["state"] == "canceled"
+    assert all(frame["result"]["kind"] != "artifact-update" for frame in frames)
+
+
+async def _cancel_long_task(agent: Agent, started: asyncio.Event, ids: list[str]) -> tuple[list[dict[str, Any]], float]:
+    """Start a long task, cancel it from outside, return its frames and the cancel-to-end seconds."""
+    app = agent.asgi()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+
+        async def run() -> list[dict[str, Any]]:
+            async with http.stream("POST", "/", json=stream_request({"sleepMs": 30000})) as response:
+                return await collect(response)
+
+        streaming = asyncio.create_task(run())
+        await asyncio.wait_for(started.wait(), 2)
+        loop = asyncio.get_running_loop()
+        begun = loop.time()
+        cancel = await http.post(
+            "/",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tasks/cancel", "params": {"id": ids[0]}},
+        )
+        assert "error" not in cancel.json()
+        frames = await asyncio.wait_for(streaming, 5)
+        return frames, loop.time() - begun
+
+
+async def test_cancel_interrupts_a_long_handler() -> None:
+    agent = Agent("echo")
+    started = asyncio.Event()
+    ids: list[str] = []
+    seen: dict[str, bool] = {}
+
+    @agent.operation("say")
+    async def say(ctx, payload):  # noqa: ANN001
+        ids.append(ctx.task_id)
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            seen["cancelled"] = ctx.cancelled
+            raise
+        return {"echo": payload}
+
+    frames, elapsed = await _cancel_long_task(agent, started, ids)
+    assert elapsed < 2
+    assert seen == {"cancelled": True}
+    final = frames[-1]["result"]
+    assert final["final"] is True
+    assert final["status"]["state"] == "canceled"
+    assert "message" not in final["status"]
+    assert all(frame["result"]["kind"] != "artifact-update" for frame in frames)
+
+
+async def test_a_handler_that_swallows_cancel_is_abandoned_after_the_grace() -> None:
+    agent = Agent("echo", cancel_grace=0.2)
+    started = asyncio.Event()
+    ids: list[str] = []
+
+    @agent.operation("say")
+    async def say(ctx, payload):  # noqa: ANN001
+        ids.append(ctx.task_id)
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(30)
+        return {"echo": payload}
+
+    frames, elapsed = await _cancel_long_task(agent, started, ids)
+    assert elapsed < 2
+    assert frames[-1]["result"]["status"]["state"] == "canceled"
+    assert all(frame["result"]["kind"] != "artifact-update" for frame in frames)
 
 
 async def test_blocked_maps_to_blocked_data_part(client: httpx.AsyncClient) -> None:
