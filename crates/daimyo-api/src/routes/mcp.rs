@@ -34,7 +34,8 @@ use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::{ToolCallContext, parse_json_object};
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Tool};
 use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager as McpSessions;
+use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager as McpSessions;
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
@@ -80,11 +81,10 @@ pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: S
         return unauthorized(&state);
     };
     let service = DaimyoMcp::with_principal(state.clone(), principal);
-    let session_manager = state.mcp_sessions().clone();
     let mut http_service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
         move || Ok(service.clone()),
-        session_manager,
-        Default::default(),
+        Arc::new(McpSessions::default()),
+        mcp_config(&state),
     );
     let request = match http_request(&headers, body) {
         Ok(request) => request,
@@ -94,6 +94,24 @@ pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: S
         Ok(response) => axum_response(response).await,
         Err(response) => response,
     }
+}
+
+/// The rmcp transport configuration of `/mcp` (§14.3).
+///
+/// Stateless: every tool is request-scoped (the principal comes from the
+/// bearer token of each POST, and tasks, sessions, approvals, sandboxes and
+/// agents are addressed by the ids in the arguments), so no `Mcp-Session-Id`
+/// is issued and any replica answers any request, including a `tools/call`
+/// that never saw the `initialize`. Simple tool answers are plain JSON.
+///
+/// `Host` validation stays on (DNS-rebinding protection) with the hosts the
+/// state allows: the public base URL host, loopback and the in-cluster
+/// Service names.
+fn mcp_config(state: &ApiState) -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_allowed_hosts(state.mcp_allowed_hosts().iter().cloned())
 }
 
 /// Calls the rmcp tower service (isolated for its error type).

@@ -129,7 +129,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         )
         .await
         .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?
-        .with_attestation_gating(config.require_attestations);
+        .with_attestation_gating(config.require_attestations)
+        .with_mcp_allowed_hosts(config.mcp_hosts());
         let router = daimyo_api::router_with_logging(api_state);
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await

@@ -38,6 +38,11 @@ pub struct Config {
     pub otel: OtelSection,
     /// The Daimyo API URL the sidecar's API grant points at (§9.1).
     pub api_upstream: Url,
+    /// Extra `Host` values `/mcp` accepts (§14.3), e.g. another ingress
+    /// name. The public base URL host, loopback and the `apiUpstream`
+    /// Service names are always accepted.
+    #[serde(default)]
+    pub mcp_allowed_hosts: Vec<String>,
     /// Where task pods come from.
     pub launcher: LauncherSection,
     /// How sandbox pods are placed; absent means the launcher defaults.
@@ -390,6 +395,29 @@ impl Config {
             outbox: self.roles.outbox,
         }
     }
+
+    /// The `Host` values `/mcp` accepts beyond the public base URL host and
+    /// loopback (§14.3): every DNS form of the in-cluster Service named by
+    /// `apiUpstream`, then `mcpAllowedHosts`.
+    pub fn mcp_hosts(&self) -> Vec<String> {
+        let mut hosts = Vec::new();
+        if let Some(host) = self.api_upstream.host_str() {
+            let labels: Vec<&str> = host.split('.').collect();
+            match labels.as_slice() {
+                [name, namespace, "svc"] | [name, namespace, "svc", "cluster", "local"] => {
+                    hosts.extend([
+                        (*name).to_owned(),
+                        format!("{name}.{namespace}"),
+                        format!("{name}.{namespace}.svc"),
+                        format!("{name}.{namespace}.svc.cluster.local"),
+                    ]);
+                }
+                _ => hosts.push(host.to_owned()),
+            }
+        }
+        hosts.extend(self.mcp_allowed_hosts.iter().cloned());
+        hosts
+    }
 }
 
 /// Why a config file could not be loaded.
@@ -486,5 +514,25 @@ mod tests {
             dev("[harness.images]\ncursor = \"x\"\n").is_err(),
             "unknown kinds are rejected"
         );
+    }
+
+    #[test]
+    fn mcp_hosts_cover_the_service_dns_names_and_extras() {
+        let mut config = dev("").unwrap();
+        assert!(config.mcp_allowed_hosts.is_empty(), "no extras by default");
+        config.mcp_allowed_hosts = vec!["daimyo.lan".to_owned()];
+        config.api_upstream = Url::parse("http://daimyo-api.daimyo-system.svc:8080").unwrap();
+        assert_eq!(
+            config.mcp_hosts(),
+            [
+                "daimyo-api",
+                "daimyo-api.daimyo-system",
+                "daimyo-api.daimyo-system.svc",
+                "daimyo-api.daimyo-system.svc.cluster.local",
+                "daimyo.lan",
+            ]
+        );
+        config.api_upstream = Url::parse("http://daimyo-api:8080").unwrap();
+        assert_eq!(config.mcp_hosts(), ["daimyo-api", "daimyo.lan"]);
     }
 }

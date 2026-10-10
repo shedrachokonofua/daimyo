@@ -13,6 +13,9 @@ data:
     publicBaseUrl = {{ .Values.config.publicBaseUrl | quote }}
     listen = {{ .Values.config.listen | quote }}
     apiUpstream = {{ .Values.config.apiUpstream | quote }}
+    {{- with .Values.config.mcpAllowedHosts }}
+    mcpAllowedHosts = {{ . | toJson }}
+    {{- end }}
     metricsListen = {{ .Values.config.metricsListen | quote }}
     {{- if hasKey .Values.config "requireAttestations" }}
     requireAttestations = {{ .Values.config.requireAttestations }}

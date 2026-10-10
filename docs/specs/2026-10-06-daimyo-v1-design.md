@@ -855,6 +855,8 @@ Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated 
 
 Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits for the turn's result), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve`, `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 
+The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so any `daimyo-server` replica answers any request) and accepts only `Host` values from the `publicBaseUrl` host, loopback, the `apiUpstream` Service DNS names and `mcpAllowedHosts`, refusing others with 403 as DNS-rebinding protection.
+
 ### 14.4 `daimyoctl`
 
 `daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.

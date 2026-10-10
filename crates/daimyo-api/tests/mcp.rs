@@ -2,7 +2,9 @@
 //!
 //! `tools/list` matches the §14.3 list exactly; `task_create` +
 //! `task_events_tail` drive a task to `succeeded` through an rmcp client; an
-//! unauthenticated MCP call answers 401 with the resource-metadata challenge.
+//! unauthenticated MCP call answers 401 with the resource-metadata challenge;
+//! the public `Host` is accepted and others refused; a `tools/call` works on
+//! a replica that never saw the `initialize` (stateless MCP).
 
 use std::sync::Arc;
 
@@ -214,6 +216,8 @@ impl daimyo_workflow::TaskLauncher for RefusingLauncher {
 struct Fixture {
     /// The server's base URL.
     base: Url,
+    /// The base URL of a second replica over the same database.
+    replica: Url,
     /// The test issuer the fixture's user tokens come from.
     issuer: TestIssuer,
 }
@@ -221,6 +225,12 @@ struct Fixture {
 impl Fixture {
     /// Builds a fixture over a fresh database, serving the API on loopback.
     async fn new() -> Self {
+        Self::serving(None).await
+    }
+
+    /// Builds a fixture whose API believes it serves `public_base_url`
+    /// (default: its loopback address), with a second replica beside it.
+    async fn serving(public_base_url: Option<&str>) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -293,32 +303,48 @@ impl Fixture {
             listener.local_addr().unwrap().port()
         ))
         .unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the second replica binds");
         let workflow_deps = Arc::new(daimyo_workflow::WorkflowDeps {
             store: store.share(),
             tasks: Arc::new(RefusingLauncher),
             replica_id: "test".to_owned(),
         });
-        let state = ApiState::new(
-            deps.clone(),
-            signer.clone(),
-            nats,
-            base.clone(),
-            sandbox,
-            WorkflowSetup {
-                deps: workflow_deps,
-                authz: Arc::new(BaselineAuthz),
-                secrets: Arc::new(StaticSecrets::new()),
-            },
-        )
-        .await
-        .expect("the api state builds");
-        let app = router(state);
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("the api serves");
-        });
+        let public_base_url = public_base_url
+            .map(|url| Url::parse(url).expect("a valid public base URL"))
+            .unwrap_or_else(|| base.clone());
+        // Two independent API states over the same database: the two
+        // `daimyo-server` replicas behind one Service.
+        let mut replicas = Vec::new();
+        for listener in [listener, second] {
+            let state = ApiState::new(
+                deps.clone(),
+                signer.clone(),
+                nats.clone(),
+                public_base_url.clone(),
+                sandbox.clone(),
+                WorkflowSetup {
+                    deps: workflow_deps.clone(),
+                    authz: Arc::new(BaselineAuthz),
+                    secrets: Arc::new(StaticSecrets::new()),
+                },
+            )
+            .await
+            .expect("the api state builds");
+            replicas.push(Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+            let app = router(state);
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("the api serves");
+            });
+        }
         let shutdown = CancellationToken::new();
         tokio::spawn(EngineLoop::new(deps).run(shutdown));
-        Self { base, issuer }
+        Self {
+            base,
+            replica: replicas.pop().expect("the second replica"),
+            issuer,
+        }
     }
 
     /// A user token for `user`.
@@ -607,6 +633,109 @@ async fn unauthenticated_mcp_gets_the_resource_metadata_challenge() {
             .and_then(Value::as_array)
             .is_some_and(|servers| !servers.is_empty()),
         "{metadata}"
+    );
+}
+
+/// The public host the production config names.
+const PUBLIC_BASE_URL: &str = "https://daimyo.home.shdr.ch";
+
+/// A raw MCP POST of `message` to `endpoint` with `host` as the `Host` header.
+async fn raw_mcp(
+    endpoint: &str,
+    host: Option<&str>,
+    token: &str,
+    message: &Value,
+) -> reqwest::Response {
+    let mut request = reqwest::Client::new()
+        .post(endpoint)
+        .bearer_auth(token)
+        .header("x-daimyo-org", ORG)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(message);
+    if let Some(host) = host {
+        request = request.header(reqwest::header::HOST, host);
+    }
+    request.send().await.expect("mcp answers")
+}
+
+/// An `initialize` request.
+fn initialize() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "phone", "version": "1"},
+        },
+    })
+}
+
+#[tokio::test]
+async fn mcp_accepts_the_public_host_and_refuses_others() {
+    let fixture = Fixture::serving(Some(PUBLIC_BASE_URL)).await;
+    let token = fixture.token("alice");
+    let public = raw_mcp(
+        &fixture.mcp(),
+        Some("daimyo.home.shdr.ch"),
+        &token,
+        &initialize(),
+    )
+    .await;
+    assert_eq!(public.status(), reqwest::StatusCode::OK);
+    assert!(
+        public.headers().get("mcp-session-id").is_none(),
+        "the endpoint is stateless"
+    );
+    let body: Value = public.json().await.expect("initialize answers JSON");
+    assert!(
+        body.pointer("/result/serverInfo").is_some(),
+        "initialize succeeds: {body}"
+    );
+
+    let evil = raw_mcp(&fixture.mcp(), Some("evil.example"), &token, &initialize()).await;
+    assert_eq!(evil.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Loopback (port-forwards, in-pod probes) stays accepted.
+    let loopback = raw_mcp(&fixture.mcp(), None, &token, &initialize()).await;
+    assert_eq!(loopback.status(), reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn tools_call_works_on_a_replica_that_never_saw_initialize() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let initialized = raw_mcp(&fixture.mcp(), None, &token, &initialize()).await;
+    assert_eq!(initialized.status(), reqwest::StatusCode::OK);
+    let session = initialized
+        .headers()
+        .get("mcp-session-id")
+        .map(|value| value.to_str().unwrap_or_default().to_owned());
+    assert_eq!(session, None, "no session state to pin to a replica");
+
+    // The follow-up lands on the other replica, which never saw `initialize`.
+    let other = format!("{}/mcp", fixture.replica.as_str().trim_end_matches('/'));
+    let call = raw_mcp(
+        &other,
+        None,
+        &token,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "agents_list", "arguments": {"org": ORG}},
+        }),
+    )
+    .await;
+    assert_eq!(call.status(), reqwest::StatusCode::OK);
+    let body: Value = call.json().await.expect("tools/call answers JSON");
+    assert_ne!(
+        body.pointer("/result/isError"),
+        Some(&Value::Bool(true)),
+        "{body}"
+    );
+    assert!(
+        body.pointer("/result/structuredContent")
+            .is_some_and(|content| content.to_string().contains(AGENT)),
+        "agents_list answers from the other replica: {body}"
     );
 }
 

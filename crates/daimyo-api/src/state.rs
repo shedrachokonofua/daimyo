@@ -63,11 +63,13 @@ pub struct ApiState {
     workflow: Option<Arc<daimyo_workflow::WorkflowAdmission>>,
     /// The approval service M4 wires in (§11.4).
     approval: Option<Arc<daimyo_workflow::Approvals>>,
-    /// The MCP session manager, shared across requests (§14.3).
+    /// `Host` values `/mcp` accepts (§14.3): rmcp refuses any other host as
+    /// DNS-rebinding protection. Starts as the host of the public base URL
+    /// plus loopback; the server adds the in-cluster Service names.
     ///
-    /// Streamable HTTP sessions span many POSTs (initialize, then one per
-    /// tool call), so the manager must outlive any single request.
-    mcp_sessions: Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>,
+    /// MCP itself is stateless (no `Mcp-Session-Id`), so the server keeps no
+    /// per-client MCP state and any replica answers any request.
+    mcp_allowed_hosts: Vec<String>,
     /// Creates, addresses and closes sessions (§11a, §14.1).
     sessions: daimyo_engine::session::Sessions,
 }
@@ -128,6 +130,12 @@ impl ApiState {
         // clones each).
         let workflows = WorkflowAdmission::new(workflow.deps.clone(), workflow.authz.clone());
         let approvals = Approvals::new(workflow.deps.clone(), workflow.authz.clone());
+        let mcp_allowed_hosts = public_base_url
+            .host_str()
+            .into_iter()
+            .chain(["localhost", "127.0.0.1", "::1"])
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
             admission,
             engine: engine.clone(),
@@ -146,10 +154,7 @@ impl ApiState {
                 workflow.authz.clone(),
             ))),
             approval: Some(Arc::new(Approvals::new(workflow.deps, workflow.authz))),
-            mcp_sessions: Arc::new(
-                rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(
-                ),
-            ),
+            mcp_allowed_hosts,
             require_attestations: true,
             sessions: daimyo_engine::session::Sessions::new(engine.clone()),
         })
@@ -200,11 +205,20 @@ impl ApiState {
         self
     }
 
-    /// The shared MCP session manager (§14.3).
-    pub fn mcp_sessions(
-        &self,
-    ) -> &Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager> {
-        &self.mcp_sessions
+    /// Adds `Host` values `/mcp` accepts beyond the public base URL host and
+    /// loopback: the in-cluster Service names and configured extras (§14.3).
+    pub fn with_mcp_allowed_hosts(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+        for host in hosts {
+            if !self.mcp_allowed_hosts.contains(&host) {
+                self.mcp_allowed_hosts.push(host);
+            }
+        }
+        self
+    }
+
+    /// The `Host` values `/mcp` accepts (§14.3).
+    pub fn mcp_allowed_hosts(&self) -> &[String] {
+        &self.mcp_allowed_hosts
     }
 
     /// The session service the session routes, the A2A facade and the MCP
