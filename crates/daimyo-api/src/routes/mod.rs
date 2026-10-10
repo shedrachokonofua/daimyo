@@ -144,7 +144,10 @@ fn authenticated_routes() -> Routes {
             post(files::create_upload).get(files::list_files),
         )
         .route(
-            "/v1/orgs/{org}/files/{key}",
+            // Object keys are paths (`users/<sub>/<ulid>`), so the key is a
+            // wildcard capture; `:complete` rides inside it and the handler
+            // strips it.
+            "/v1/orgs/{org}/files/{*key}",
             get(files::get_file)
                 .delete(files::delete_file)
                 .post(files::complete_file),
@@ -334,6 +337,23 @@ mod tests {
         assert!(
             unmounted.is_empty(),
             "documented paths the router does not serve: {unmounted:?}"
+        );
+    }
+
+    /// Object keys are multi-segment paths (`users/<sub>/<ulid>`), so the
+    /// single-object file routes must capture the rest of the path. With a
+    /// one-segment `{key}` every real key 404s: get, delete and `:complete`
+    /// are all unreachable, which only shows up against a running server.
+    #[test]
+    fn the_file_key_routes_capture_a_whole_object_key() {
+        let paths = mounted_paths();
+        assert!(
+            paths.contains(&"/v1/orgs/{org}/files/{*key}"),
+            "the file key route must be a wildcard: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"/v1/orgs/{org}/files/{key}"),
+            "a one-segment key route cannot match a real object key"
         );
     }
 

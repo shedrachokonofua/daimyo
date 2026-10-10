@@ -188,6 +188,15 @@ pub struct FilePath {
     pub key: String,
 }
 
+impl FilePath {
+    /// The object key the wildcard capture names.
+    ///
+    /// `{*key}` keeps a leading slash, which no object key has (§11c.2).
+    fn key(&self) -> &str {
+        self.key.strip_prefix("/").unwrap_or(&self.key)
+    }
+}
+
 /// `GET /v1/orgs/{org}/files/{key}` — a presigned download (§11c.2).
 #[utoipa::path(
     get,
@@ -205,11 +214,10 @@ pub async fn get_file(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<FilePath>,
 ) -> Response {
-    match daimyo_engine::files::presign_download(&state.engine, &principal, &path.org, &path.key)
-        .await
-    {
+    let key = path.key().to_owned();
+    match daimyo_engine::files::presign_download(&state.engine, &principal, &path.org, &key).await {
         Ok(url) => Json(PresignedDoc {
-            key: path.key,
+            key,
             url: url.to_string(),
             expires_at: Utc::now(),
         })
@@ -234,11 +242,19 @@ pub async fn complete_file(
     Path(path): Path<FilePath>,
     Json(body): Json<CompleteDoc>,
 ) -> Response {
+    // The wildcard swallows the `:complete` suffix the spec names, so it is
+    // required here and stripped: a POST without it names no completion.
+    let Some(key) = path.key().strip_suffix(":complete") else {
+        return crate::problem_response(
+            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::NotFound)
+                .with_detail("POST on a file takes the :complete suffix"),
+        );
+    };
     match daimyo_engine::files::complete_upload(
         &state.engine,
         &principal,
         &path.org,
-        &path.key,
+        key,
         body.size_bytes,
         None,
     )
@@ -263,7 +279,7 @@ pub async fn delete_file(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<FilePath>,
 ) -> Response {
-    match daimyo_engine::files::delete_file(&state.engine, &principal, &path.org, &path.key, None)
+    match daimyo_engine::files::delete_file(&state.engine, &principal, &path.org, path.key(), None)
         .await
     {
         Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
