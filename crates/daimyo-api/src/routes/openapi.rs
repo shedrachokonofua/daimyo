@@ -14,6 +14,7 @@ use crate::dto::{
     ListApprovalsQuery, ListTasksQuery, Page, ProblemDoc, ResolveApprovalRequest, RevisionView,
     StartWorkflowRunRequest, TaskView, WebhookAccepted, WorkflowRunDoc,
 };
+use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
 use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
@@ -33,6 +34,8 @@ use crate::state::ApiState;
         crate::routes::tasks::get_task,
         crate::routes::tasks::cancel_task,
         crate::routes::tasks::task_events,
+        crate::routes::artifacts::put_artifact,
+        crate::routes::artifacts::get_artifact,
         crate::routes::sessions::create_session,
         crate::routes::sessions::list_sessions,
         crate::routes::sessions::get_session,
@@ -50,6 +53,7 @@ use crate::state::ApiState;
         crate::routes::approvals::resolve_approval,
         crate::routes::webhooks::receive_webhook,
         crate::routes::agents::list_agents,
+        crate::routes::agents::get_agent,
         crate::routes::attestations::create_attestation,
         crate::routes::attestations::list_attestations,
         crate::routes::sandboxes::create_sandbox,
@@ -60,14 +64,21 @@ use crate::state::ApiState;
         crate::routes::sandboxes::get_archive,
         crate::routes::sandboxes::put_archive,
         crate::routes::sandboxes::delete_sandbox,
+        crate::routes::a2a_facade::agent_card,
+        crate::routes::a2a_facade::jsonrpc,
+        crate::routes::mcp::mcp,
+        crate::routes::mcp::protected_resource,
+        crate::routes::openapi::openapi,
         crate::routes::meta::openid_configuration,
         crate::routes::meta::jwks,
         crate::routes::meta::healthz,
         crate::routes::meta::readyz,
+        crate::routes::metrics::metrics,
     ),
     components(schemas(
         TaskView,
         Page<TaskView>,
+        ArtifactDoc,
         WorkflowRunDoc,
         Page<WorkflowRunDoc>,
         StartWorkflowRunRequest,
@@ -107,6 +118,8 @@ use crate::state::ApiState;
         (name = "attestations", description = "Post and list conformance attestations."),
         (name = "datasets", description = "Upload and read org datasets."),
         (name = "sandboxes", description = "Create sandboxes, execute in them and transfer files."),
+        (name = "a2a", description = "Agents as A2A 0.3.0 endpoints (§14.2)."),
+        (name = "mcp", description = "The MCP Streamable HTTP endpoint and its OAuth metadata (§14.3)."),
         (name = "meta", description = "Discovery, keys and probes."),
     )
 )]
@@ -132,11 +145,22 @@ impl Modify for BearerSecurity {
     }
 }
 
+/// The generated OpenAPI document.
+pub fn document() -> utoipa::openapi::OpenApi {
+    ApiDoc::openapi()
+}
+
 /// `GET /v1/openapi.json`.
+#[utoipa::path(
+    get,
+    path = "/v1/openapi.json",
+    tag = "meta",
+    responses((status = 200, description = "This OpenAPI 3.1 document.", body = crate::dto::JsonDoc)),
+)]
 pub async fn openapi(State(_state): State<Arc<ApiState>>) -> Response {
     (
         [(header::CONTENT_TYPE, "application/json")],
-        Json(ApiDoc::openapi()),
+        Json(document()),
     )
         .into_response()
 }

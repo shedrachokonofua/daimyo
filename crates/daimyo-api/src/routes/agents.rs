@@ -25,7 +25,7 @@ pub struct AgentPath {
     pub agent: Option<AgentName>,
 }
 
-/// `GET /v1/orgs/{org}/agents` and `GET /v1/orgs/{org}/agents/{agent}`.
+/// `GET /v1/orgs/{org}/agents`.
 ///
 /// Every agent in the answer is one the caller may read; a policy that forbids
 /// one removes it from the list rather than failing the request.
@@ -98,6 +98,33 @@ pub async fn list_agents(
         });
     }
     Json(Page::last(items)).into_response()
+}
+
+/// `GET /v1/orgs/{org}/agents/{agent}` — a one-item page holding the agent.
+///
+/// Answers like [`list_agents`] restricted to the named agent: 404 when the
+/// org has no such agent, an empty page when policy forbids reading it.
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/agents/{agent}",
+    tag = "agents",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("agent" = String, Path, description = "Agent name"),
+    ),
+    responses(
+        (status = 200, description = "A page holding the agent.", body = Page<AgentView>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such organization or agent.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_agent(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<Principal>,
+    path: Path<AgentPath>,
+) -> Response {
+    list_agents(state, principal, path).await
 }
 
 /// Reads the agent rows the route addresses, or the problem that stopped it.

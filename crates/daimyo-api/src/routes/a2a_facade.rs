@@ -80,6 +80,22 @@ pub struct A2aPath {
 /// The card is generated from the `stable` revision: one skill per operation
 /// with `capabilities.streaming = true`. The operation input/output schemas
 /// ride in the skill metadata, because A2A skills carry no schema fields.
+#[utoipa::path(
+    get,
+    path = "/a2a/{org}/{project}/{agent}/.well-known/agent-card.json",
+    tag = "a2a",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("project" = String, Path, description = "Project name"),
+        ("agent" = String, Path, description = "Agent name"),
+    ),
+    responses(
+        (status = 200, description = "The A2A agent card.", body = crate::dto::JsonDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such agent or no stable revision.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn agent_card(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -96,6 +112,22 @@ pub async fn agent_card(
 /// Dispatches on `method`. Unknown methods and unparsable envelopes are
 /// JSON-RPC errors, never problems: A2A clients speak JSON-RPC, so the
 /// transport error must be one too.
+#[utoipa::path(
+    post,
+    path = "/a2a/{org}/{project}/{agent}",
+    tag = "a2a",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("project" = String, Path, description = "Project name"),
+        ("agent" = String, Path, description = "Agent name"),
+    ),
+    request_body(content = crate::dto::JsonDoc, description = "A JSON-RPC 2.0 request: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel` or `tasks/resubscribe`."),
+    responses(
+        (status = 200, description = "A JSON-RPC 2.0 response, or server-sent events for `message/stream` and `tasks/resubscribe`.", body = crate::dto::JsonDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn jsonrpc(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,

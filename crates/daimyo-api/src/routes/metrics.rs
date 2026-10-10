@@ -12,6 +12,12 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
 /// `GET /metrics` — every §15.4 instrument in exposition format.
+#[utoipa::path(
+    get,
+    path = "/metrics",
+    tag = "meta",
+    responses((status = 200, description = "Prometheus metrics in the text exposition format.", body = String, content_type = "text/plain")),
+)]
 pub async fn metrics(State(state): State<Arc<crate::state::ApiState>>) -> Response {
     // Refresh the store-derived gauges from fresh counts before rendering, so
     // they reflect the store without a separate scan loop.

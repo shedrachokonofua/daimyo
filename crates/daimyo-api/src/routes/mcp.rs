@@ -76,6 +76,17 @@ const TAIL_LIMIT: i64 = 200;
 /// rmcp: missing or invalid tokens get 401 with `WWW-Authenticate: Bearer
 /// resource_metadata=…` pointing at the RFC 9728 document, so OAuth-capable
 /// clients (Open WebUI) discover the org issuers.
+#[utoipa::path(
+    post,
+    path = "/mcp",
+    tag = "mcp",
+    request_body(content = crate::dto::JsonDoc, description = "An MCP JSON-RPC 2.0 message (Streamable HTTP)."),
+    responses(
+        (status = 200, description = "The MCP JSON-RPC 2.0 response.", body = crate::dto::JsonDoc),
+        (status = 401, description = "No valid bearer token; `WWW-Authenticate` names the RFC 9728 metadata."),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn mcp(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Response {
     let Some(principal) = authenticate_header(&state, &headers).await else {
         return unauthorized(&state);
@@ -254,6 +265,12 @@ fn unauthorized(state: &ApiState) -> Response {
 ///
 /// `resource` is the API base; `authorization_servers` are the distinct org
 /// issuer URLs, so OAuth clients learn where to get a token.
+#[utoipa::path(
+    get,
+    path = "/.well-known/oauth-protected-resource",
+    tag = "mcp",
+    responses((status = 200, description = "The RFC 9728 protected resource metadata.", body = crate::dto::JsonDoc)),
+)]
 pub async fn protected_resource(State(state): State<Arc<ApiState>>) -> Response {
     let base = state
         .public_base_url

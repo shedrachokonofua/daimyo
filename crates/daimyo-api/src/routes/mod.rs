@@ -18,22 +18,37 @@ pub mod workflows;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{MethodRouter, get, post};
 
 use crate::auth::authenticate;
 use crate::state::ApiState;
 
-/// Builds the HTTP router over `state`.
-///
-/// The authentication middleware runs before every `/v1` route; the OIDC
-/// discovery, JWKS and probe endpoints stay unauthenticated because agents and
-/// orchestrators reach them before any token exists.
-pub fn router(state: ApiState) -> Router {
-    let shared = Arc::new(state);
+/// A route table that remembers every path it mounts, so the OpenAPI document
+/// can be checked against the router itself rather than a hand-kept list.
+struct Routes {
+    router: Router<Arc<ApiState>>,
+    paths: Vec<&'static str>,
+}
 
-    // The inner router carries the state first, so the authentication layer's
-    // `State<Arc<ApiState>>` extractor matches the router's state type.
-    let api = Router::new()
+impl Routes {
+    fn new() -> Self {
+        Self {
+            router: Router::new(),
+            paths: Vec::new(),
+        }
+    }
+
+    /// Mounts `method` at `path` and records the path.
+    fn route(mut self, path: &'static str, method: MethodRouter<Arc<ApiState>>) -> Self {
+        self.router = self.router.route(path, method);
+        self.paths.push(path);
+        self
+    }
+}
+
+/// The bearer-authenticated `/v1` and A2A routes.
+fn authenticated_routes() -> Routes {
+    Routes::new()
         .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
             post(tasks::create_task),
@@ -81,7 +96,7 @@ pub fn router(state: ApiState) -> Router {
             get(artifacts::get_artifact).put(artifacts::put_artifact),
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
-        .route("/v1/orgs/{org}/agents/{agent}", get(agents::list_agents))
+        .route("/v1/orgs/{org}/agents/{agent}", get(agents::get_agent))
         .route(
             "/v1/orgs/{org}/datasets/{name}",
             get(datasets::get_dataset).put(datasets::put_dataset),
@@ -91,8 +106,10 @@ pub fn router(state: ApiState) -> Router {
             post(attestations::create_attestation).get(attestations::list_attestations),
         )
         .route("/v1/orgs/{org}/sandboxes", post(sandboxes::create_sandbox))
-        .route("/v1/sandboxes/{id}", get(sandboxes::get_sandbox))
-        .route("/v1/sandboxes/{id}", delete(sandboxes::delete_sandbox))
+        .route(
+            "/v1/sandboxes/{id}",
+            get(sandboxes::get_sandbox).delete(sandboxes::delete_sandbox),
+        )
         .route("/v1/sandboxes/{id}/exec", post(sandboxes::exec_sandbox))
         .route(
             "/v1/sandboxes/{id}/files/{*path}",
@@ -109,18 +126,17 @@ pub fn router(state: ApiState) -> Router {
             get(a2a_facade::agent_card),
         )
         .route("/a2a/{org}/{project}/{agent}", post(a2a_facade::jsonrpc))
-        .route_layer(axum::middleware::from_fn_with_state(
-            shared.clone(),
-            authenticate,
-        ));
-    // MCP serves its own bearer check (no org in its path) so Open WebUI's
-    // OAuth modes work: unauthenticated calls get the RFC 9728 challenge.
-    let mcp = Router::new()
-        .route("/mcp", post(mcp::mcp))
-        .with_state(shared.clone());
-    Router::new()
-        .merge(api)
-        .merge(mcp)
+}
+
+/// MCP serves its own bearer check (no org in its path) so Open WebUI's
+/// OAuth modes work: unauthenticated calls get the RFC 9728 challenge.
+fn mcp_routes() -> Routes {
+    Routes::new().route("/mcp", post(mcp::mcp))
+}
+
+/// The routes outside the authentication layer.
+fn public_routes() -> Routes {
+    Routes::new()
         .route("/v1/openapi.json", get(openapi::openapi))
         // Webhooks authenticate by shared secret (W5), never by bearer token,
         // so this route stays outside the authentication layer.
@@ -140,5 +156,59 @@ pub fn router(state: ApiState) -> Router {
         .route("/healthz", get(meta::healthz))
         .route("/readyz", get(meta::readyz))
         .route("/metrics", get(metrics::metrics))
+}
+
+/// Every path the router mounts, in axum syntax (`{*rest}` for wildcards).
+pub fn mounted_paths() -> Vec<&'static str> {
+    [authenticated_routes(), mcp_routes(), public_routes()]
+        .into_iter()
+        .flat_map(|routes| routes.paths)
+        .collect()
+}
+
+/// Builds the HTTP router over `state`.
+///
+/// The authentication middleware runs before every `/v1` route; the OIDC
+/// discovery, JWKS and probe endpoints stay unauthenticated because agents and
+/// orchestrators reach them before any token exists.
+pub fn router(state: ApiState) -> Router {
+    let shared = Arc::new(state);
+    let api = authenticated_routes()
+        .router
+        .route_layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            authenticate,
+        ));
+    Router::new()
+        .merge(api)
+        .merge(mcp_routes().router)
+        .merge(public_routes().router)
         .with_state(shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mounted_paths;
+
+    /// Every mounted path appears in the OpenAPI document. A path whose
+    /// handler takes an action suffix in its last segment (`{id}:cancel`)
+    /// counts as documented by the suffixed form.
+    #[test]
+    fn the_openapi_document_covers_every_mounted_route() {
+        let document = super::openapi::document();
+        let documented: Vec<&str> = document.paths.paths.keys().map(String::as_str).collect();
+        let missing: Vec<String> = mounted_paths()
+            .into_iter()
+            .map(|path| path.replace("{*", "{"))
+            .filter(|path| {
+                !documented.iter().any(|doc| {
+                    *doc == path || doc.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with(':'))
+                })
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "routes missing from the OpenAPI document: {missing:?}"
+        );
+    }
 }
