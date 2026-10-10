@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO schedules (\n                org_id, kind, owner, project, name, cron, timezone, input,\n                operation, endpoint, overlap, jitter_secs, next_fire_at\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)\n            ON CONFLICT (org_id, kind, owner, name) DO UPDATE\n                SET project = EXCLUDED.project,\n                    cron = EXCLUDED.cron,\n                    timezone = EXCLUDED.timezone,\n                    input = EXCLUDED.input,\n                    operation = EXCLUDED.operation,\n                    endpoint = EXCLUDED.endpoint,\n                    overlap = EXCLUDED.overlap,\n                    jitter_secs = EXCLUDED.jitter_secs,\n                    next_fire_at = CASE\n                        WHEN schedules.cron = EXCLUDED.cron\n                         AND schedules.timezone = EXCLUDED.timezone\n                         AND schedules.jitter_secs = EXCLUDED.jitter_secs\n                        THEN schedules.next_fire_at\n                        ELSE EXCLUDED.next_fire_at\n                    END,\n                    updated_at = now()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6fd2b2740b57cc3b8b1e5060df8ff8124d52b622d7e385b2f5fdd7daffb6c60c"
+}

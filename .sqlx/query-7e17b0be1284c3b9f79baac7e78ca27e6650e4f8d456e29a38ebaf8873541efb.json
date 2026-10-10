@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE schedules\n        SET paused = $5, next_fire_at = $6, updated_at = now()\n        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7e17b0be1284c3b9f79baac7e78ca27e6650e4f8d456e29a38ebaf8873541efb"
+}

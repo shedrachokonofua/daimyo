@@ -689,6 +689,60 @@ impl GrantSpec {
     }
 }
 
+/// What a schedule does when its previous run is still going (section 12.6).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleOverlap {
+    /// Do not start a fire while the previous one is non-terminal.
+    #[default]
+    Skip,
+    /// Start a fire anyway.
+    Allow,
+}
+
+impl ScheduleOverlap {
+    /// Whether this is the default skip, so it can be omitted from JSON.
+    fn is_skip(overlap: &Self) -> bool {
+        *overlap == Self::Skip
+    }
+}
+
+/// One cron schedule on an agent or a workflow (section 12.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSpec {
+    /// Schedule name, unique within its owner.
+    pub name: String,
+    /// 5-field cron: minute hour day-of-month month day-of-week.
+    pub cron: String,
+    /// IANA timezone the cron is evaluated in; UTC when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// CEL over scheduledAt building the input; absent means an empty object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Operation to run; required on an agent schedule, absent on a workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationName>,
+    /// Endpoint to resolve the revision from; stable when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Behaviour while the previous fire is still running; skip when absent.
+    #[serde(default, skip_serializing_if = "ScheduleOverlap::is_skip")]
+    pub overlap: ScheduleOverlap,
+    /// Upper bound of the per-slot delay, from 0s to 1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<Duration>,
+}
+
+impl ScheduleSpec {
+    /// The timezone the cron is evaluated in, defaulting to UTC (section 12.6).
+    pub fn timezone(&self) -> &str {
+        self.timezone.as_deref().unwrap_or("UTC")
+    }
+}
 /// A trigger starting tasks from NATS events (§6.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TriggerSpec {
@@ -1081,6 +1135,9 @@ pub struct AgentSpec {
     /// Event triggers.
     #[serde(default)]
     pub triggers: Vec<TriggerSpec>,
+    /// Cron schedules (section 12.6).
+    #[serde(default)]
+    pub schedules: Vec<ScheduleSpec>,
     /// Named endpoints.
     #[serde(default)]
     pub endpoints: BTreeMap<String, EndpointSpec>,
@@ -1745,6 +1802,9 @@ pub struct WorkflowSpec {
     /// Event triggers that start a workflow run (§11.2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<WorkflowTrigger>,
+    /// Cron schedules (section 12.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<ScheduleSpec>,
     /// Deadline for the whole workflow run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,

@@ -23,6 +23,7 @@ pub mod policies;
 pub mod projects;
 pub mod revisions;
 pub mod sandboxes;
+pub mod schedules;
 pub mod sessions;
 pub mod task_events;
 pub mod tasks;

@@ -53,6 +53,8 @@ pub enum LockKey {
     Sweeps,
     /// The sandbox TTL reaper (§10).
     SandboxReaper,
+    /// The cron schedule loop (§12.6).
+    Schedules,
 }
 
 impl LockKey {
@@ -65,6 +67,7 @@ impl LockKey {
             LockKey::Adoption => 4,
             LockKey::Sweeps => 5,
             LockKey::SandboxReaper => 6,
+            LockKey::Schedules => 7,
         }
     }
 }

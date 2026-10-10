@@ -177,6 +177,8 @@ pub struct Scope {
     pub iteration: Option<Value>,
     /// The triggering event inside triggers and `waitEvent` filters (§11.1).
     pub event: Option<Value>,
+    /// Variables a caller adds beyond the workflow set (§12.6).
+    extra: Vec<(String, Value)>,
 }
 
 impl Scope {
@@ -221,6 +223,12 @@ impl Scope {
         self
     }
 
+    /// Adds one variable, for an expression that names something outside the
+    /// workflow set. A schedule input evaluates scheduledAt (section 12.6).
+    pub fn add(&mut self, name: impl Into<String>, value: Value) {
+        self.extra.push((name.into(), value));
+    }
+
     /// Builds the interpreter context, converting each present value to CEL.
     fn context(&self) -> Result<Context<'static, 'static>, ExprError> {
         let mut context = Context::default();
@@ -239,6 +247,13 @@ impl Scope {
                 })?;
                 context.add_variable_from_value(name, cel);
             }
+        }
+        for (name, value) in &self.extra {
+            let cel = json_to_cel(value).map_err(|message| ExprError::Scope {
+                name: name.clone(),
+                message,
+            })?;
+            context.add_variable_from_value(name, cel);
         }
         Ok(context)
     }

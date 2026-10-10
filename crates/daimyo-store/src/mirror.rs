@@ -60,6 +60,13 @@ pub async fn delete(
         }
         MirroredKind::Agent => {
             sqlx::query!(
+                "DELETE FROM schedules WHERE org_id = $1 AND kind = 'agent' AND owner = $2",
+                org_id,
+                name
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query!(
                 "DELETE FROM agent_endpoints WHERE org_id = $1 AND agent = $2",
                 org_id,
                 name
@@ -101,6 +108,13 @@ pub async fn delete(
             .await?;
         }
         MirroredKind::Workflow => {
+            sqlx::query!(
+                "DELETE FROM schedules WHERE org_id = $1 AND kind = 'workflow' AND owner = $2",
+                org_id,
+                name
+            )
+            .execute(&mut *conn)
+            .await?;
             sqlx::query!(
                 "DELETE FROM workflows WHERE org_id = $1 AND name = $2",
                 org_id,

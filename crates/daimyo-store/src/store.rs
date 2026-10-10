@@ -34,6 +34,7 @@ const AUDIT_LOCK_TIMEOUT: &str = "15s";
 /// Daimyo's database access: one RLS-enforced pool for request handlers, one
 /// `BYPASSRLS` pool for the cross-org loops (P6), and a small `BYPASSRLS` pool
 /// reserved for authorization audits.
+#[derive(Clone)]
 pub struct Store {
     api: PgPool,
     engine: PgPool,

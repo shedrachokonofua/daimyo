@@ -205,6 +205,8 @@ pub enum TriggerKind {
     Trigger,
     /// A workflow step.
     Workflow,
+    /// A cron schedule (section 12.6).
+    Schedule,
 }
 
 impl fmt::Display for TriggerKind {
@@ -215,6 +217,7 @@ impl fmt::Display for TriggerKind {
             TriggerKind::Mcp => "mcp",
             TriggerKind::Trigger => "trigger",
             TriggerKind::Workflow => "workflow",
+            TriggerKind::Schedule => "schedule",
         };
         f.write_str(text)
     }
