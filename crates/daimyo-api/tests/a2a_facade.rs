@@ -3,11 +3,13 @@
 //! The A2A tests drive the facade with `daimyo-a2a`'s [`A2aClient`] against a
 //! router whose engine backend is the [`FakeBackend`] echo agent: `card`
 //! comes from the stable revision, `message/stream` yields
-//! Started/Event/Terminal, and cancel/resubscribe map onto the task. The MCP
-//! tests assert `tools/list` matches the §14.3 list exactly, drive
-//! `task_create` + `task_events_tail` to `succeeded` through an rmcp client,
-//! and check unauthenticated MCP answers 401 with the resource-metadata
-//! challenge.
+//! Started/Event/Terminal, and cancel/resubscribe map onto the task. A
+//! second, session-enabled agent covers client-chosen (uuid4) context ids and
+//! streamed session turns; the JSON-RPC error tests cover the parse error,
+//! the echoed request id and the card's bearer scheme. The MCP tests assert
+//! `tools/list` matches the §14.3 list exactly, drive `task_create` +
+//! `task_events_tail` to `succeeded` through an rmcp client, and check
+//! unauthenticated MCP answers 401 with the resource-metadata challenge.
 
 use std::sync::Arc;
 
@@ -35,6 +37,8 @@ const ORG: &str = "seven30";
 const PROJECT: &str = "marrow";
 /// The agent the tasks execute.
 const AGENT: &str = "echo";
+/// A second agent with sessions enabled: a context id makes a session turn.
+const CHAT: &str = "chat";
 /// The operation the tasks invoke.
 const OPERATION: &str = "say";
 /// The public base URL the API believes it serves.
@@ -311,7 +315,9 @@ impl Fixture {
         });
         // The engine supervises tasks: without it the echo task never starts.
         let shutdown = CancellationToken::new();
-        tokio::spawn(EngineLoop::new(deps).run(shutdown));
+        tokio::spawn(EngineLoop::new(deps.clone()).run(shutdown.clone()));
+        // The session supervisor drives session turns (§11a.3).
+        tokio::spawn(daimyo_engine::session::run(deps, shutdown));
         Self { base, issuer }
     }
 
@@ -322,8 +328,13 @@ impl Fixture {
 
     /// The facade base of the fixture's agent.
     fn facade(&self) -> String {
+        self.facade_of(AGENT)
+    }
+
+    /// The facade base of `agent`.
+    fn facade_of(&self, agent: &str) -> String {
         format!(
-            "{}/a2a/{ORG}/{PROJECT}/{AGENT}",
+            "{}/a2a/{ORG}/{PROJECT}/{agent}",
             self.base.as_str().trim_end_matches('/')
         )
     }
@@ -365,15 +376,30 @@ async fn seed(store: &Store, issuer: &Url) {
     )
     .await
     .expect("the agent is written");
-    daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-1", "hash", &compiled_revision())
-        .await
-        .expect("the revision is written");
-    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-1", true, &json!([]))
-        .await
-        .expect("the revision is ready");
-    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
-        .await
-        .expect("the endpoint is written");
+    // The session-enabled agent serves the same image and operation.
+    let mut chat = agent_spec();
+    chat.sessions = Some(serde_json::from_value(json!({ "enabled": true })).unwrap());
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        CHAT,
+        &serde_json::to_value(chat).unwrap(),
+        1,
+    )
+    .await
+    .expect("the chat agent is written");
+    for agent in [AGENT, CHAT] {
+        daimyo_store::revisions::insert(&mut tx, ORG, agent, "r-1", "hash", &compiled_revision())
+            .await
+            .expect("the revision is written");
+        daimyo_store::revisions::set_ready(&mut tx, ORG, agent, "r-1", true, &json!([]))
+            .await
+            .expect("the revision is ready");
+        daimyo_store::endpoints::upsert(&mut tx, ORG, agent, "stable", "r-1", None, None)
+            .await
+            .expect("the endpoint is written");
+    }
     tx.commit().await.expect("the agent transaction commits");
 }
 
@@ -781,4 +807,267 @@ async fn a_message_without_operation_is_invalid_params() {
         Some(-32602),
         "{response}"
     );
+}
+
+/// A random RFC 4122 version-4 UUID, the `contextId` a2a-sdk clients mint.
+fn uuid4() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// A `message/send` / `message/stream` params object on `context_id`.
+fn context_message(message_id: &str, context_id: &str, text: &str) -> Value {
+    json!({"message": {
+        "kind": "message", "role": "user", "messageId": message_id,
+        "contextId": context_id,
+        "parts": [{"kind": "data", "data": {"operation": OPERATION, "input": {"text": text}}}],
+    }})
+}
+
+/// The org's sessions, through the REST list.
+async fn sessions(fixture: &Fixture, http: &reqwest::Client, token: &str) -> Vec<Value> {
+    let page: Value = http
+        .get(format!(
+            "{}/v1/sessions?org={ORG}",
+            fixture.base.as_str().trim_end_matches('/')
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("sessions list")
+        .json()
+        .await
+        .expect("sessions JSON");
+    page["items"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_uuid_context_id_creates_a_session_and_the_next_message_reuses_it() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let http = reqwest::Client::new();
+    let context = uuid4();
+    let chat = fixture.facade_of(CHAT);
+
+    let first = rpc(
+        &http,
+        &chat,
+        &token,
+        "message/send",
+        context_message("uuid-1", &context, "one"),
+        "1",
+    )
+    .await;
+    assert!(first.get("error").is_none(), "{first}");
+    assert_eq!(first["result"]["contextId"], context.as_str(), "{first}");
+    let created = sessions(&fixture, &http, &token).await;
+    assert_eq!(created.len(), 1, "the first message creates a session");
+
+    let second = rpc(
+        &http,
+        &chat,
+        &token,
+        "message/send",
+        context_message("uuid-2", &context, "two"),
+        "2",
+    )
+    .await;
+    assert!(second.get("error").is_none(), "{second}");
+    assert_eq!(second["result"]["contextId"], context.as_str(), "{second}");
+    assert_ne!(
+        first["result"]["id"], second["result"]["id"],
+        "each message is its own turn"
+    );
+    let reused = sessions(&fixture, &http, &token).await;
+    assert_eq!(reused.len(), 1, "the second message reuses the session");
+    assert_eq!(reused[0]["id"], created[0]["id"]);
+    assert_eq!(reused[0]["nextTurn"], 3, "two turns were queued");
+
+    // tasks/get on a turn echoes the client's context id, not the session id.
+    let got = rpc(
+        &http,
+        &chat,
+        &token,
+        "tasks/get",
+        json!({"id": first["result"]["id"]}),
+        "3",
+    )
+    .await;
+    assert_eq!(got["result"]["contextId"], context.as_str(), "{got}");
+
+    // The same context id from another principal is another conversation.
+    let bob = fixture.token("bob");
+    let other = rpc(
+        &http,
+        &chat,
+        &bob,
+        "message/send",
+        context_message("uuid-bob-1", &context, "three"),
+        "4",
+    )
+    .await;
+    assert!(other.get("error").is_none(), "{other}");
+    assert_eq!(other["result"]["contextId"], context.as_str(), "{other}");
+    let theirs = sessions(&fixture, &http, &bob).await;
+    assert!(
+        theirs
+            .iter()
+            .any(|session| session["id"] != created[0]["id"]),
+        "bob's message opened his own session, not alice's: {theirs:?}"
+    );
+}
+
+#[tokio::test]
+async fn message_stream_on_a_session_streams_the_turn_to_its_terminal_event() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let http = reqwest::Client::new();
+    let context = uuid4();
+    let response = http
+        .post(fixture.facade_of(CHAT))
+        .bearer_auth(&token)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": "s-1", "method": "message/stream",
+            "params": context_message("stream-1", &context, "streamed"),
+        }))
+        .send()
+        .await
+        .expect("the facade answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .starts_with("text/event-stream"),
+        "a session turn streams SSE: {:?}",
+        response.headers()
+    );
+    // The stream closes after the turn's terminal event.
+    let body = tokio::time::timeout(std::time::Duration::from_secs(120), response.bytes())
+        .await
+        .expect("the stream closes at the terminal event")
+        .expect("the stream reads");
+    let text = String::from_utf8_lossy(&body);
+    let frames: Vec<Value> = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data.trim()).expect("a JSON-RPC frame"))
+        .collect();
+    assert!(frames.len() >= 2, "the task plus its updates: {text}");
+    assert_eq!(frames[0]["result"]["kind"], "task", "{text}");
+    for frame in &frames {
+        assert_eq!(frame["id"], "s-1", "{frame}");
+        assert_eq!(frame["result"]["contextId"], context.as_str(), "{frame}");
+    }
+    let last = frames.last().unwrap();
+    assert_eq!(last["result"]["kind"], "status-update", "{text}");
+    assert_eq!(last["result"]["final"], true, "{text}");
+    assert_eq!(last["result"]["status"]["state"], "completed", "{text}");
+    assert_eq!(
+        sessions(&fixture, &http, &token).await.len(),
+        1,
+        "the streamed message opened a session"
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_json_is_a_parse_error() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let response: Value = reqwest::Client::new()
+        .post(fixture.facade())
+        .bearer_auth(&token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .expect("the facade answers")
+        .json()
+        .await
+        .expect("a JSON-RPC envelope");
+    assert_eq!(response["error"]["code"], -32700, "{response}");
+    assert_eq!(response["id"], Value::Null, "{response}");
+}
+
+#[tokio::test]
+async fn errors_echo_the_request_id() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let http = reqwest::Client::new();
+    // JSON that is not a request object: invalid request, id echoed.
+    let invalid: Value = http
+        .post(fixture.facade())
+        .bearer_auth(&token)
+        .json(&json!({"jsonrpc": "2.0", "id": "req-7", "params": {}}))
+        .send()
+        .await
+        .expect("the facade answers")
+        .json()
+        .await
+        .expect("a JSON-RPC envelope");
+    assert_eq!(invalid["error"]["code"], -32600, "{invalid}");
+    assert_eq!(invalid["id"], "req-7", "{invalid}");
+
+    // A task read through another agent's facade: task-not-found, id echoed.
+    let sent = rpc(
+        &http,
+        &fixture.facade(),
+        &token,
+        "message/send",
+        json!({"message": {
+            "kind": "message", "role": "user",
+            "parts": [{"kind": "data", "data": {"operation": OPERATION, "input": {"text": "mine"}}}],
+            "messageId": "msg-echo-id-1",
+        }}),
+        "1",
+    )
+    .await;
+    let task_id = sent["result"]["id"].as_str().expect("a task").to_owned();
+    let wrong = rpc(
+        &http,
+        &fixture.facade_of(CHAT),
+        &token,
+        "tasks/get",
+        json!({"id": task_id}),
+        "req-8",
+    )
+    .await;
+    assert_eq!(wrong["error"]["code"], -32001, "{wrong}");
+    assert_eq!(wrong["id"], "req-8", "{wrong}");
+}
+
+#[tokio::test]
+async fn the_card_declares_the_bearer_scheme() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let card: Value = reqwest::Client::new()
+        .get(format!("{}/.well-known/agent-card.json", fixture.facade()))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("the card answers")
+        .json()
+        .await
+        .expect("the card is JSON");
+    let schemes = card["securitySchemes"]
+        .as_object()
+        .unwrap_or_else(|| panic!("the card declares security schemes: {card}"));
+    let (name, scheme) = schemes.iter().next().expect("one scheme");
+    assert_eq!(scheme["type"], "http", "{card}");
+    assert_eq!(scheme["scheme"], "bearer", "{card}");
+    let security = card["security"].as_array().expect("security requirements");
+    assert_eq!(security.len(), 1, "{card}");
+    assert_eq!(security[0][name.as_str()], json!([]), "{card}");
 }

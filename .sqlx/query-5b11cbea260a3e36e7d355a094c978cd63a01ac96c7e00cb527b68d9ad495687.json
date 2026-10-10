@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO a2a_contexts (org_id, agent, principal, context_id, session_id)\n        VALUES ($1, $2, $3, $4, $5)\n        ON CONFLICT (org_id, agent, principal, context_id) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5b11cbea260a3e36e7d355a094c978cd63a01ac96c7e00cb527b68d9ad495687"
+}

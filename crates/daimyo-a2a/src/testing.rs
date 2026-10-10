@@ -142,6 +142,8 @@ async fn card(State(app): State<Arc<App>>) -> Json<AgentCard> {
             output_modes: None,
         }],
         supports_authenticated_extended_card: None,
+        security_schemes: None,
+        security: None,
     })
 }
 

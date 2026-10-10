@@ -27,7 +27,9 @@ pub const METHOD_TASKS_CANCEL: &str = "tasks/cancel";
 /// JSON-RPC method that resumes a task's event stream.
 pub const METHOD_TASKS_RESUBSCRIBE: &str = "tasks/resubscribe";
 
-/// JSON-RPC code for a request the server could not parse as JSON-RPC.
+/// JSON-RPC code for a body that is not valid JSON.
+pub const CODE_PARSE_ERROR: i64 = -32700;
+/// JSON-RPC code for valid JSON that is not a JSON-RPC request object.
 pub const CODE_INVALID_REQUEST: i64 = -32600;
 /// JSON-RPC code for a method the server does not implement.
 pub const CODE_METHOD_NOT_FOUND: i64 = -32601;
@@ -555,6 +557,14 @@ pub struct AgentCard {
     /// Whether an authenticated extended card exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_authenticated_extended_card: Option<bool>,
+    /// The authentication schemes the endpoint accepts, by name: OpenAPI
+    /// security scheme objects (`{"type": "http", "scheme": "bearer"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_schemes: Option<BTreeMap<String, Value>>,
+    /// The security requirements: each entry names schemes from
+    /// `security_schemes` with their scopes; any one entry suffices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Vec<BTreeMap<String, Vec<String>>>>,
 }
 
 #[cfg(test)]

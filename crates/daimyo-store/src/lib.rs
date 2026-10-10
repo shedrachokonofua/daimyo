@@ -4,6 +4,7 @@
 //! committed `.sqlx/` cache lets CI build with `SQLX_OFFLINE=true`.
 #![warn(missing_docs)]
 
+pub mod a2a_contexts;
 pub mod agents;
 pub mod approvals;
 pub mod attestations;
