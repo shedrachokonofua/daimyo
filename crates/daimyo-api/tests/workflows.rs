@@ -559,14 +559,16 @@ fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -
         .expect("a request builds")
 }
 
-/// HMAC-SHA256 of `body` under `key`, hex-encoded.
-fn signature(key: &[u8], body: &[u8]) -> String {
+/// HMAC-SHA256 of `<timestamp>.<body>` under `key`, hex-encoded (§12.4).
+fn signature(key: &[u8], timestamp: i64, body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
 
     let mut block = [0u8; 64];
     block[..key.len()].copy_from_slice(key);
     let mut inner = Sha256::new();
     inner.update(block.map(|byte| byte ^ 0x36));
+    inner.update(timestamp.to_string());
+    inner.update(b".");
     inner.update(body);
     let inner = inner.finalize();
     let mut outer = Sha256::new();
@@ -575,14 +577,27 @@ fn signature(key: &[u8], body: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
-/// Builds a raw webhook request with the given signature header value.
-fn webhook_request(org: &OrgName, body: &[u8], signature: Option<&str>) -> Request<Body> {
+/// The current Unix time in seconds.
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Builds a raw webhook request with the given signature and timestamp header values.
+fn webhook_request(
+    org: &OrgName,
+    body: &[u8],
+    signature: Option<&str>,
+    timestamp: Option<i64>,
+) -> Request<Body> {
     let mut builder = Request::builder()
         .method("POST")
         .uri(format!("/v1/orgs/{org}/webhooks/{WEBHOOK}"))
         .header("content-type", "application/json");
     if let Some(signature) = signature {
         builder = builder.header("x-daimyo-signature", signature);
+    }
+    if let Some(timestamp) = timestamp {
+        builder = builder.header("x-daimyo-timestamp", timestamp.to_string());
     }
     builder
         .body(Body::from(body.to_vec()))
@@ -600,18 +615,30 @@ async fn workflow_runs(
         .expect("list")
 }
 
+/// How many messages the org's `TRIGGERS` stream has ever stored.
+async fn published_triggers(fixture: &Fixture) -> u64 {
+    let js = fixture.nats.for_org(&fixture.org);
+    ensure_streams(js, &fixture.org).await.expect("streams");
+    let mut stream = js
+        .get_stream(format!("TRIGGERS-{}", fixture.org))
+        .await
+        .expect("the TRIGGERS stream");
+    stream.info().await.expect("stream info").state.last_sequence
+}
+
 #[tokio::test]
 async fn webhook_with_a_bad_signature_is_rejected() {
     let fixture = Fixture::new().await;
     let body =
         br#"{"status":"smoke_passed","product":"marrow","url":"https://staging","sha":"abc"}"#;
-    let bad = format!("sha256={}", signature(b"another-key", body));
+    let at = now();
+    let bad = format!("sha256={}", signature(b"another-key", at, body));
     let response = fixture
-        .call(webhook_request(&fixture.org, body, Some(&bad)))
+        .call(webhook_request(&fixture.org, body, Some(&bad), Some(at)))
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let missing = fixture
-        .call(webhook_request(&fixture.org, body, None))
+        .call(webhook_request(&fixture.org, body, None, Some(at)))
         .await;
     assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
     assert!(
@@ -621,14 +648,101 @@ async fn webhook_with_a_bad_signature_is_rejected() {
 }
 
 #[tokio::test]
+async fn replayed_webhook_starts_no_second_workflow_run() {
+    let fixture = Fixture::new().await;
+    let body =
+        br#"{"status":"smoke_passed","product":"marrow","url":"https://staging","sha":"abc"}"#;
+    let at = now();
+    let good = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), at, body));
+    let first = fixture
+        .call(webhook_request(&fixture.org, body, Some(&good), Some(at)))
+        .await;
+    assert_eq!(first.status(), StatusCode::OK, "the first delivery is accepted");
+    // The identical request again, and again with the digest in upper case.
+    let replay = fixture
+        .call(webhook_request(&fixture.org, body, Some(&good), Some(at)))
+        .await;
+    assert_eq!(replay.status(), StatusCode::CONFLICT, "the replay is refused");
+    let upper = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), at, body).to_uppercase());
+    let replay = fixture
+        .call(webhook_request(&fixture.org, body, Some(&upper), Some(at)))
+        .await;
+    assert_eq!(
+        replay.status(),
+        StatusCode::CONFLICT,
+        "a re-encoded signature is the same delivery"
+    );
+
+    assert_eq!(
+        published_triggers(&fixture).await,
+        1,
+        "the replays published nothing"
+    );
+    let consumer = fixture.consumer();
+    fixture.drain_triggers(&consumer, 1).await;
+    assert_eq!(
+        workflow_runs(&fixture.store, &fixture.org).await.len(),
+        1,
+        "the replays start no second workflow run"
+    );
+}
+
+#[tokio::test]
+async fn webhook_with_a_stale_timestamp_is_refused() {
+    let fixture = Fixture::new().await;
+    let body =
+        br#"{"status":"smoke_passed","product":"marrow","url":"https://staging","sha":"abc"}"#;
+    for at in [now() - 6 * 60, now() + 6 * 60] {
+        let signed = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), at, body));
+        let response = fixture
+            .call(webhook_request(&fixture.org, body, Some(&signed), Some(at)))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "a timestamp {at} more than 5 minutes off is refused"
+        );
+    }
+    let response = fixture
+        .call(webhook_request(
+            &fixture.org,
+            body,
+            Some(&format!(
+                "sha256={}",
+                signature(WEBHOOK_SECRET.as_bytes(), now(), body)
+            )),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "a request without a timestamp is refused"
+    );
+    // The same body signed now is accepted: only the stale timestamp was wrong.
+    let at = now();
+    let fresh = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), at, body));
+    let response = fixture
+        .call(webhook_request(&fixture.org, body, Some(&fresh), Some(at)))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "a fresh timestamp verifies");
+    assert_eq!(
+        published_triggers(&fixture).await,
+        1,
+        "refused webhooks publish nothing"
+    );
+}
+
+#[tokio::test]
 async fn ci_webhook_runs_the_staging_attack_workflow() {
     let fixture = Fixture::new().await;
     let body =
         br#"{"status":"smoke_passed","product":"marrow","url":"https://staging","sha":"abc"}"#;
-    let good = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), body));
+    let at = now();
+    let good = format!("sha256={}", signature(WEBHOOK_SECRET.as_bytes(), at, body));
     let accepted = json_body(
         fixture
-            .call(webhook_request(&fixture.org, body, Some(&good)))
+            .call(webhook_request(&fixture.org, body, Some(&good), Some(at)))
             .await,
     )
     .await;
@@ -852,23 +966,25 @@ async fn gitlab_token_webhooks_verify_by_header() {
     tx.commit().await.expect("commit");
 
     let body = br#"{"object_kind":"push"}"#;
-    let good = Request::builder()
-        .method("POST")
-        .uri(format!("/v1/orgs/{}/webhooks/{WEBHOOK}", fixture.org))
-        .header("content-type", "application/json")
-        .header("x-gitlab-token", WEBHOOK_SECRET)
-        .body(Body::from(body.to_vec()))
-        .expect("a request builds");
-    let status = fixture.call(good).await.status();
+    let delivery = |token: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/v1/orgs/{}/webhooks/{WEBHOOK}", fixture.org))
+            .header("content-type", "application/json")
+            .header("x-gitlab-token", token)
+            .header("x-gitlab-event-uuid", "8b4e9c2e-1f0a-4c55-9d0e-6a2f3b7c1d90")
+            .body(Body::from(body.to_vec()))
+            .expect("a request builds")
+    };
+    let status = fixture.call(delivery(WEBHOOK_SECRET)).await.status();
     assert_eq!(status, StatusCode::OK, "a good token verifies");
+    assert_eq!(
+        fixture.call(delivery(WEBHOOK_SECRET)).await.status(),
+        StatusCode::CONFLICT,
+        "the same GitLab delivery is accepted once"
+    );
 
-    let bad = Request::builder()
-        .method("POST")
-        .uri(format!("/v1/orgs/{}/webhooks/{WEBHOOK}", fixture.org))
-        .header("content-type", "application/json")
-        .header("x-gitlab-token", "wrong")
-        .body(Body::from(body.to_vec()))
-        .expect("a request builds");
+    let bad = delivery("wrong");
     assert_eq!(
         fixture.call(bad).await.status(),
         StatusCode::UNAUTHORIZED,

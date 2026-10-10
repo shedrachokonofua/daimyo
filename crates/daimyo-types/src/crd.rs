@@ -288,7 +288,7 @@ pub enum WebhookVerify {
         /// OpenBao path of the secret.
         secret: String,
     },
-    /// HMAC-SHA256 over the raw body.
+    /// HMAC-SHA256 over the signed timestamp and the raw body (§12.4).
     HmacSha256 {
         /// OpenBao path of the secret.
         secret: String,

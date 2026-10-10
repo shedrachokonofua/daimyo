@@ -719,13 +719,13 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.<org>.sandboxes.<sandbox>` | `TASKS` | 30 days |
 | `daimyo.<org>.audit` | `AUDIT` | 30 days (the PostgreSQL hash chain, §15.2, stays the source of truth) |
 
-Every subject Daimyo publishes lands in one of these streams. Streams are named `<STREAM>-<org>` and deduplicate message IDs for at least two minutes. The engine creates missing streams and reconciles existing ones: when a stream's subjects, retention, max age or duplicate window differ from this table it is updated in place (other settings are kept), so new subjects reach running deployments without manual NATS changes.
+Every subject Daimyo publishes lands in one of these streams. Streams are named `<STREAM>-<org>` and deduplicate message IDs for at least two minutes; `TRIGGERS` deduplicates for 15 minutes, longer than the webhook timestamp window spans (§12.4). The engine creates missing streams and reconciles existing ones: when a stream's subjects, retention, max age or duplicate window differ from this table it is updated in place (other settings are kept), so new subjects reach running deployments without manual NATS changes.
 
 The outbox publisher sets `Nats-Msg-Id` to the event ID so JetStream deduplicates republishes after a crash. It publishes due rows in id order and ensures each org's streams once per batch. A row that fails to publish (no stream for its subject, a NATS error, an invalid event) never holds up the others: the publisher records the attempt and error on the row (`attempts`, `last_error`), logs it with the subject, and retries it after an exponential backoff (1 s doubling, capped at 5 minutes). Rows are never dropped; `outbox_failing_rows{org}` (§15.4) counts unpublished rows whose last attempt failed. A row whose subject can never route is retired by an operator setting `published_at`.
 
 ### 12.3 Trigger consumer
 
-One durable pull consumer per org on `TRIGGERS` and on task and workflow state subjects. For each message the consumer evaluates every `Agent` and `Workflow` trigger and every open `event_waits` row whose subject matches, using their CEL filters; it starts tasks and workflow runs with the message ID as idempotency key, completes matching event waits, commits, and only then acknowledges the message.
+One durable pull consumer per org on `TRIGGERS` and on task and workflow state subjects. For each message the consumer evaluates every `Agent` and `Workflow` trigger and every open `event_waits` row whose subject matches, using their CEL filters; it starts tasks and workflow runs with the message ID as idempotency key, completes matching event waits, commits, and only then acknowledges the message. Trigger and wait subjects (with NATS `*`/`>` wildcards for triggers, exact for waits) match the NATS subject the message arrived on, never the CloudEvent `subject` attribute: the attribute is a resource path (`agents/<agent>/tasks/<id>`) the publisher chooses. A trigger on `daimyo.<org>.tasks.<project>.<agent>.>` with filter `event.data.state == "succeeded"` fires when a task of that agent succeeds.
 
 ### 12.6 Schedules
 
@@ -733,7 +733,12 @@ One durable pull consumer per org on `TRIGGERS` and on task and workflow state s
 
 ### 12.4 Webhooks
 
-`POST /v1/orgs/{org}/webhooks/{name}` accepts external events. Each webhook is declared in the `Org` spec with a verification method (`gitlabToken` header or HMAC-SHA256 signature over the body with a secret in OpenBao). A verified body is published as a CloudEvent to `daimyo.<org>.ext.<name>`. Product CI and GitLab use this in v1.
+`POST /v1/orgs/{org}/webhooks/{name}` accepts external events. Each webhook is declared in the `Org` spec with a verification method and a secret in OpenBao (read at key `token`). A verified body is published as a CloudEvent to `daimyo.<org>.ext.<name>`. Product CI and GitLab use this in v1.
+
+- `hmacSha256`: the request carries `X-Daimyo-Timestamp: <Unix seconds>` and `X-Daimyo-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<body>` (the timestamp header value exactly as sent, a `.`, then the raw body bytes). A missing or wrong signature, or a timestamp more than 5 minutes before or after the server clock, is `401 unauthenticated`.
+- `gitlabToken`: `X-Gitlab-Token` must equal the secret (constant-time comparison). GitLab signs nothing, so there is no timestamp check; the token holder is trusted.
+
+Replays start nothing. Each verified request is published with `Nats-Msg-Id` `webhook/<name>/<delivery>`, where the delivery is the hex signature (`hmacSha256`) or the SHA-256 of GitLab's `Idempotency-Key`, else `X-Gitlab-Event-UUID` (`gitlabToken`; a request with neither is not deduplicated). `TRIGGERS` deduplicates message IDs for 15 minutes, longer than the 10 minutes a signed timestamp stays acceptable, so a repeated delivery is `409 conflict` and nothing is published.
 
 ### 12.5 SSE
 

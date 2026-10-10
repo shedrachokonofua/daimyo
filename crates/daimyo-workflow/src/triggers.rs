@@ -3,7 +3,11 @@
 //! One durable pull consumer per org on `TRIGGERS-<org>` (the `daimyo.<org>.ext.>`
 //! work queue) plus one on each of `TASKS-<org>` and `WORKFLOWS-<org>` evaluates
 //! every `Agent` and `Workflow` trigger and every open `event_waits` row against
-//! each message. A matching trigger starts a task or a workflow run with an
+//! each message. Trigger and wait subjects match the NATS subject the message
+//! arrived on, never the CloudEvent `subject` attribute: the attribute is a
+//! resource path (`agents/<agent>/tasks/<id>`) the publisher chooses, so
+//! matching it would let any publisher on the org's account fire any trigger.
+//! A matching trigger starts a task or a workflow run with an
 //! idempotency key derived from the CloudEvent id (the JetStream `Nats-Msg-Id`
 //! publishers set, §12.2: `<event-id>/<agent>/<operation>` for tasks and
 //! `<event-id>/<workflow>` for workflow runs), so a redelivered message starts
@@ -202,7 +206,11 @@ impl TriggerConsumer {
             let Ok(message) = message else {
                 continue;
             };
-            if self.handle(org, &message.payload, &triggers).await && message.ack().await.is_err() {
+            if self
+                .handle(org, message.subject.as_str(), &message.payload, &triggers)
+                .await
+                && message.ack().await.is_err()
+            {
                 warn!(org = %org, "trigger ack failed; the message redelivers");
             }
             handled += 1;
@@ -249,15 +257,22 @@ impl TriggerConsumer {
         loaded
     }
 
-    /// Handles one message: triggers, then event waits. Returns whether to ack.
-    async fn handle(&self, org: &OrgName, payload: &[u8], triggers: &LoadedTriggers) -> bool {
+    /// Handles one message that arrived on the NATS `subject`: triggers, then
+    /// event waits. Returns whether to ack.
+    async fn handle(
+        &self,
+        org: &OrgName,
+        subject: &str,
+        payload: &[u8],
+        triggers: &LoadedTriggers,
+    ) -> bool {
         let Ok(event) = serde_json::from_slice::<CloudEvent>(payload) else {
             warn!(org = %org, "trigger message is not a CloudEvent; acknowledged");
             return true;
         };
         let principal = Principal::Service {
             org: org.clone(),
-            id: format!("trigger:{}", event.subject),
+            id: format!("trigger:{subject}"),
         };
         let poison = |err: &str| {
             warn!(org = %org, event = %event.id, error = %err, "trigger failed; acknowledged");
@@ -266,6 +281,9 @@ impl TriggerConsumer {
         // crash redelivers onto the same idempotency key (§20).
         for (agent, project, specs) in &triggers.agents {
             for trigger in specs {
+                if !subject_matches(&trigger.subject, subject) {
+                    continue;
+                }
                 match self
                     .agent_trigger(org, &principal, &event, agent, project, trigger)
                     .await
@@ -280,7 +298,7 @@ impl TriggerConsumer {
         let admission = WorkflowAdmission::new(self.deps.clone(), self.authz.clone());
         for (name, project, specs) in &triggers.workflows {
             for trigger in specs {
-                if !subject_matches(&trigger.subject, &event.subject) {
+                if !subject_matches(&trigger.subject, subject) {
                     continue;
                 }
                 let input = match trigger_input(trigger, &event) {
@@ -318,7 +336,7 @@ impl TriggerConsumer {
         // Event waits last: a matched wait flags its workflow run, and the
         // match is idempotent, so redelivery is safe.
         let engine = WorkflowEngine::new(self.deps.clone());
-        match engine.on_event(org, &event.subject, &event).await {
+        match engine.on_event(org, subject, &event).await {
             Ok(matched) => {
                 if matched > 0 {
                     info!(org = %org, event = %event.id, matched, "event waits completed");
@@ -332,7 +350,8 @@ impl TriggerConsumer {
         true
     }
 
-    /// Evaluates one agent trigger against `event`, starting a task on a match.
+    /// Evaluates one agent trigger whose subject matched against `event`,
+    /// starting a task on a match.
     async fn agent_trigger(
         &self,
         org: &OrgName,
@@ -342,9 +361,6 @@ impl TriggerConsumer {
         project: &ProjectName,
         trigger: &daimyo_types::crd::TriggerSpec,
     ) -> Result<(), TriggerFailure> {
-        if !subject_matches(&trigger.subject, &event.subject) {
-            return Ok(());
-        }
         if !trigger_filter(&trigger.filter, event) {
             return Ok(());
         }

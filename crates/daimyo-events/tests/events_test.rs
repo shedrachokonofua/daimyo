@@ -16,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use daimyo_events::{
     DUPLICATE_WINDOW, LIMITS_MAX_AGE, NatsConfig, NatsConn, NatsRouter, OutboxPublisher,
-    TRIGGERS_MAX_AGE, ensure_streams, publish_batch, task_event_stream, workflow_event_stream,
+    TRIGGERS_DUPLICATE_WINDOW, TRIGGERS_MAX_AGE, ensure_streams, publish_batch,
+    task_event_stream, workflow_event_stream,
 };
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::task_events;
@@ -219,7 +220,7 @@ async fn ensure_streams_creates_the_spec_retention() {
         async_nats::jetstream::stream::RetentionPolicy::WorkQueue
     );
     assert_eq!(triggers.config.max_age, TRIGGERS_MAX_AGE);
-    assert!(triggers.config.duplicate_window >= DUPLICATE_WINDOW);
+    assert_eq!(triggers.config.duplicate_window, TRIGGERS_DUPLICATE_WINDOW);
 
     let audit = js.get_stream(format!("AUDIT-{org}")).await.expect("audit");
     let audit = audit.cached_info();

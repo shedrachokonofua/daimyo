@@ -17,6 +17,10 @@ pub const TRIGGERS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// JetStream deduplicates republishes of the same `Nats-Msg-Id` for at least
 /// this long, covering a crash between publish and `mark_published` (§12.2).
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(2 * 60);
+/// `TRIGGERS` deduplicates message ids this long: longer than the 10 minutes
+/// a signed webhook timestamp stays acceptable, so a replayed webhook delivery
+/// (published under its signature or delivery id) is dropped (§12.4).
+pub const TRIGGERS_DUPLICATE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// How a connection authenticates to its NATS account (§7.5, P7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -126,7 +130,7 @@ async fn connect_context(conn: &NatsConn) -> Result<Context> {
 /// days. `TRIGGERS` is a work queue over `daimyo.<org>.ext.>` with a 7 day max
 /// age. `AUDIT` retains `daimyo.<org>.audit` for 30 days; the PostgreSQL hash
 /// chain stays the audit source of truth (§15.2). Every stream deduplicates
-/// message ids for at least two minutes.
+/// message ids for at least two minutes, `TRIGGERS` for 15 minutes.
 ///
 /// A missing stream is created. An existing stream whose subjects, retention,
 /// max age or duplicate window differ from the above is updated in place, so
@@ -168,7 +172,7 @@ fn stream_configs(org: &OrgName) -> [Config; 4] {
             subjects: vec![format!("daimyo.{org}.ext.>")],
             retention: RetentionPolicy::WorkQueue,
             max_age: TRIGGERS_MAX_AGE,
-            duplicate_window: DUPLICATE_WINDOW,
+            duplicate_window: TRIGGERS_DUPLICATE_WINDOW,
             ..Default::default()
         },
         Config {

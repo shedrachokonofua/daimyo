@@ -6,8 +6,17 @@
 //! stream, where the trigger consumer picks it up (§12.3). Verification
 //! failures are `401 unauthenticated`; bodies and header values are never
 //! logged.
+//!
+//! Replays start nothing. An `hmacSha256` request signs its
+//! `X-Daimyo-Timestamp` together with the body and is refused outside
+//! [`TIMESTAMP_TOLERANCE`] of the server clock. Every verified request is
+//! published with a delivery id as its `Nats-Msg-Id` (the signature for
+//! `hmacSha256`, the GitLab delivery id for `gitlabToken`), and the `TRIGGERS`
+//! stream deduplicates those ids for longer than the tolerance window spans,
+//! so a repeated delivery is `409 conflict`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -22,6 +31,16 @@ use sha2::{Digest, Sha256};
 use crate::extract::{Path, Bytes};
 use crate::dto::WebhookAccepted;
 use crate::state::{ApiState, not_found};
+
+/// How far an `hmacSha256` request's signed timestamp may stray from the
+/// server clock, either way (§12.4).
+pub const TIMESTAMP_TOLERANCE: Duration = Duration::from_secs(5 * 60);
+
+// A replay can arrive as late as the whole tolerance window after the first
+// delivery; the stream must still remember the first one's id by then.
+const _: () = assert!(
+    2 * TIMESTAMP_TOLERANCE.as_secs() < daimyo_events::TRIGGERS_DUPLICATE_WINDOW.as_secs()
+);
 
 /// Path parameters of the webhook route.
 #[derive(serde::Deserialize, utoipa::IntoParams)]
@@ -44,8 +63,9 @@ pub struct WebhookPath {
     params(WebhookPath),
     responses(
         (status = 200, description = "The body verified and was published.", body = WebhookAccepted),
-        (status = 401, description = "Verification failed.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "Verification failed, or the signed timestamp is outside the tolerance.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such webhook.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "This delivery was already accepted; nothing was published.", body = crate::dto::ProblemDoc),
     ),
 )]
 pub async fn receive_webhook(
@@ -61,9 +81,11 @@ pub async fn receive_webhook(
     let Some(declared) = spec.webhooks.iter().find(|hook| hook.name == path.name) else {
         return crate::problem_response(not_found("webhook", &path.name));
     };
-    if let Err(problem) = verify(&declared.verify, &*state.secrets, &headers, &body).await {
-        return crate::problem_response(problem);
-    }
+    let now = chrono::Utc::now().timestamp();
+    let delivery = match verify(&declared.verify, &*state.secrets, &headers, &body, now).await {
+        Ok(delivery) => delivery,
+        Err(problem) => return crate::problem_response(problem),
+    };
     let data = serde_json::from_slice(&body)
         .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&body).into_owned()));
     let subject = format!("daimyo.{}.ext.{}", path.org, path.name);
@@ -88,12 +110,16 @@ pub async fn receive_webhook(
             )));
         }
     };
+    let message_id = match &delivery {
+        Some(delivery) => format!("webhook/{}/{delivery}", path.name),
+        None => event.id.clone(),
+    };
     let ack = js
         .send_publish(
             subject,
             async_nats::jetstream::message::PublishMessage::build()
                 .payload(payload.into())
-                .message_id(&event.id),
+                .message_id(&message_id),
         )
         .await;
     let ack = match ack {
@@ -104,8 +130,14 @@ pub async fn receive_webhook(
             )));
         }
     };
-    if ack.await.is_err() {
+    let Ok(ack) = ack.await else {
         return crate::problem_response(unavailable("the trigger stream did not acknowledge"));
+    };
+    if ack.duplicate {
+        return crate::problem_response(
+            Problem::new(ProblemKind::Conflict)
+                .with_detail("this webhook delivery was already accepted"),
+        );
     }
     (
         axum::http::StatusCode::OK,
@@ -118,17 +150,23 @@ pub async fn receive_webhook(
 }
 
 /// Verifies `body` per the webhook's declaration, reading the shared secret
-/// from the broker's secret store.
+/// from the broker's secret store, and returns the delivery id the route
+/// deduplicates on.
 ///
-/// `gitlabToken` compares the `X-Gitlab-Token` header in constant time.
-/// `hmacSha256` verifies `X-Daimyo-Signature: sha256=<hex>` over the raw body.
-/// The secret at either declaration's path is read at key `token`.
+/// `gitlabToken` compares the `X-Gitlab-Token` header in constant time; its
+/// delivery id is GitLab's `Idempotency-Key` (else `X-Gitlab-Event-UUID`),
+/// and a request carrying neither is not deduplicated. `hmacSha256` verifies
+/// `X-Daimyo-Signature: sha256=<hex>` over `<X-Daimyo-Timestamp>.<body>`,
+/// refuses a timestamp (Unix seconds) more than [`TIMESTAMP_TOLERANCE`] away
+/// from `now`, and uses the signature as the delivery id. The secret at either
+/// declaration's path is read at key `token`.
 pub async fn verify(
     declared: &WebhookVerify,
     secrets: &dyn daimyo_broker::SecretStore,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<(), Problem> {
+    now: i64,
+) -> Result<Option<String>, Problem> {
     match declared {
         WebhookVerify::GitlabToken { secret } => {
             let expected = secrets.read(secret, "token").await.map_err(|_| denied())?;
@@ -139,21 +177,37 @@ pub async fn verify(
             if !constant_time_eq(presented.as_bytes(), expected.expose().as_bytes()) {
                 return Err(denied());
             }
-            Ok(())
+            Ok(headers
+                .get("idempotency-key")
+                .or_else(|| headers.get("x-gitlab-event-uuid"))
+                .map(|delivery| hex::encode(Sha256::digest(delivery.as_bytes()))))
         }
         WebhookVerify::HmacSha256 { secret } => {
             let expected = secrets.read(secret, "token").await.map_err(|_| denied())?;
+            let timestamp = headers
+                .get("x-daimyo-timestamp")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(denied)?;
             let presented = headers
                 .get("x-daimyo-signature")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("sha256="))
                 .and_then(|value| hex::decode(value).ok())
                 .ok_or_else(denied)?;
-            let computed = hmac_sha256(expected.expose().as_bytes(), body);
+            let computed = hmac_sha256(
+                expected.expose().as_bytes(),
+                &[timestamp.as_bytes(), b".", body],
+            );
             if !constant_time_eq(&presented, &computed) {
                 return Err(denied());
             }
-            Ok(())
+            let signed_at: i64 = timestamp.parse().map_err(|_| denied())?;
+            if signed_at.abs_diff(now) > TIMESTAMP_TOLERANCE.as_secs() {
+                return Err(Problem::new(ProblemKind::Unauthenticated).with_detail(
+                    "the webhook timestamp is more than 5 minutes from the server clock",
+                ));
+            }
+            Ok(Some(hex::encode(computed)))
         }
     }
 }
@@ -182,8 +236,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-/// HMAC-SHA256 of `message` under `key` (RFC 2104, block size 64).
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+/// HMAC-SHA256 under `key` of the concatenation of `message` (RFC 2104, block
+/// size 64).
+fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     let mut block = [0u8; 64];
     if key.len() > block.len() {
         block[..32].copy_from_slice(&Sha256::digest(key));
@@ -192,7 +247,9 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(block.map(|byte| byte ^ 0x36));
-    inner.update(message);
+    for part in message {
+        inner.update(part);
+    }
     let inner = inner.finalize();
     let mut outer = Sha256::new();
     outer.update(block.map(|byte| byte ^ 0x5c));
@@ -209,102 +266,154 @@ mod tests {
 
     use daimyo_broker::StaticSecrets;
 
+    /// When the signed test requests were made.
+    const NOW: i64 = 1_791_590_400;
+
     /// The RFC 4231 test vector (key `0x0b * 20`, data `Hi There`).
     #[test]
     fn hmac_matches_the_rfc_vector() {
-        let mac = hmac_sha256(&[0x0b; 20], b"Hi There");
+        let mac = hmac_sha256(&[0x0b; 20], &[b"Hi There"]);
         assert_eq!(
             hex::encode(mac),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+        assert_eq!(
+            hmac_sha256(&[0x0b; 20], &[b"Hi", b" There"]),
+            mac,
+            "the message parts are concatenated"
+        );
+    }
+
+    /// Headers signing `body` at `timestamp` under `key`.
+    fn signed(key: &[u8], timestamp: i64, body: &[u8]) -> HeaderMap {
+        let timestamp = timestamp.to_string();
+        let mac = hex::encode(hmac_sha256(key, &[timestamp.as_bytes(), b".", body]));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-daimyo-timestamp", timestamp.parse().unwrap());
+        headers.insert(
+            "x-daimyo-signature",
+            format!("sha256={mac}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn hmac_hook() -> WebhookVerify {
+        WebhookVerify::HmacSha256 {
+            secret: "orgs/seven30/webhooks/ci".to_owned(),
+        }
+    }
+
+    fn secrets() -> StaticSecrets {
+        StaticSecrets::new()
+            .insert("orgs/seven30/webhooks/gitlab", "token", "s3cret")
+            .insert("orgs/seven30/webhooks/ci", "token", "hmac-key")
     }
 
     #[tokio::test]
     async fn good_tokens_verify_and_bad_ones_do_not() {
-        let secrets = StaticSecrets::new()
-            .insert("orgs/seven30/webhooks/gitlab", "token", "s3cret")
-            .insert("orgs/seven30/webhooks/ci", "token", "hmac-key");
+        let secrets = secrets();
         let body = br#"{"status":"smoke_passed"}"#;
+        let gitlab = WebhookVerify::GitlabToken {
+            secret: "orgs/seven30/webhooks/gitlab".to_owned(),
+        };
 
         let mut headers = HeaderMap::new();
         headers.insert("x-gitlab-token", "s3cret".parse().unwrap());
-        verify(
-            &WebhookVerify::GitlabToken {
-                secret: "orgs/seven30/webhooks/gitlab".to_owned(),
-            },
-            &secrets,
-            &headers,
-            body,
-        )
-        .await
-        .expect("good token verifies");
+        assert_eq!(
+            verify(&gitlab, &secrets, &headers, body, NOW)
+                .await
+                .expect("good token verifies"),
+            None,
+            "a request without a delivery id is not deduplicated"
+        );
+        headers.insert("x-gitlab-event-uuid", "event-1".parse().unwrap());
+        let by_event = verify(&gitlab, &secrets, &headers, body, NOW)
+            .await
+            .expect("good token verifies");
+        assert!(by_event.is_some(), "the event uuid is the delivery id");
+        headers.insert("idempotency-key", "retry-1".parse().unwrap());
+        let by_key = verify(&gitlab, &secrets, &headers, body, NOW)
+            .await
+            .expect("good token verifies");
+        assert!(
+            by_key.is_some() && by_key != by_event,
+            "the idempotency key wins over the event uuid"
+        );
 
         let mut bad = HeaderMap::new();
         bad.insert("x-gitlab-token", "wrong".parse().unwrap());
         assert!(
-            verify(
-                &WebhookVerify::GitlabToken {
-                    secret: "orgs/seven30/webhooks/gitlab".to_owned(),
-                },
-                &secrets,
-                &bad,
-                body,
-            )
-            .await
-            .is_err(),
+            verify(&gitlab, &secrets, &bad, body, NOW).await.is_err(),
             "a bad token is rejected"
         );
 
-        let mac = hex::encode(hmac_sha256(b"hmac-key", body));
-        let mut signed = HeaderMap::new();
-        signed.insert(
-            "x-daimyo-signature",
-            format!("sha256={mac}").parse().unwrap(),
+        let good = signed(b"hmac-key", NOW, body);
+        let delivery = verify(&hmac_hook(), &secrets, &good, body, NOW)
+            .await
+            .expect("a good signature verifies");
+        assert_eq!(
+            delivery,
+            Some(hex::encode(hmac_sha256(
+                b"hmac-key",
+                &[NOW.to_string().as_bytes(), b".", body]
+            ))),
+            "the signature is the delivery id"
         );
-        verify(
-            &WebhookVerify::HmacSha256 {
-                secret: "orgs/seven30/webhooks/ci".to_owned(),
-            },
-            &secrets,
-            &signed,
-            body,
-        )
-        .await
-        .expect("a good signature verifies");
 
-        let mut tampered = HeaderMap::new();
-        tampered.insert(
+        let tampered = signed(b"hmac-key", NOW, b"{}");
+        assert!(
+            verify(&hmac_hook(), &secrets, &tampered, body, NOW)
+                .await
+                .is_err(),
+            "a signature over another body is rejected"
+        );
+
+        let mut moved = signed(b"hmac-key", NOW, body);
+        moved.insert("x-daimyo-timestamp", (NOW + 1).to_string().parse().unwrap());
+        assert!(
+            verify(&hmac_hook(), &secrets, &moved, body, NOW + 1)
+                .await
+                .is_err(),
+            "the timestamp is signed"
+        );
+
+        assert!(
+            verify(&hmac_hook(), &secrets, &HeaderMap::new(), body, NOW)
+                .await
+                .is_err(),
+            "a missing signature is rejected"
+        );
+
+        let mut untimed = HeaderMap::new();
+        untimed.insert(
             "x-daimyo-signature",
-            format!("sha256={}", hex::encode(hmac_sha256(b"hmac-key", b"{}")))
+            format!("sha256={}", hex::encode(hmac_sha256(b"hmac-key", &[body])))
                 .parse()
                 .unwrap(),
         );
         assert!(
-            verify(
-                &WebhookVerify::HmacSha256 {
-                    secret: "orgs/seven30/webhooks/ci".to_owned(),
-                },
-                &secrets,
-                &tampered,
-                body,
-            )
-            .await
-            .is_err(),
-            "a signature over another body is rejected"
+            verify(&hmac_hook(), &secrets, &untimed, body, NOW)
+                .await
+                .is_err(),
+            "a signature without a timestamp is rejected"
         );
+    }
 
-        assert!(
-            verify(
-                &WebhookVerify::HmacSha256 {
-                    secret: "orgs/seven30/webhooks/ci".to_owned(),
-                },
-                &secrets,
-                &HeaderMap::new(),
-                body,
-            )
-            .await
-            .is_err(),
-            "a missing signature is rejected"
-        );
+    #[tokio::test]
+    async fn timestamps_outside_the_tolerance_are_refused() {
+        let secrets = secrets();
+        let body = br#"{"status":"smoke_passed"}"#;
+        let tolerance = TIMESTAMP_TOLERANCE.as_secs() as i64;
+        for at in [NOW - tolerance, NOW + tolerance] {
+            verify(&hmac_hook(), &secrets, &signed(b"hmac-key", at, body), body, NOW)
+                .await
+                .expect("a timestamp at the edge of the tolerance verifies");
+        }
+        for at in [NOW - tolerance - 1, NOW + tolerance + 1] {
+            let refused = verify(&hmac_hook(), &secrets, &signed(b"hmac-key", at, body), body, NOW)
+                .await
+                .expect_err("a timestamp outside the tolerance is refused");
+            assert!(matches!(refused.kind, ProblemKind::Unauthenticated));
+        }
     }
 }

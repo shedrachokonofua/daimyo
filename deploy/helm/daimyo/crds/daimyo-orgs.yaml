@@ -184,7 +184,7 @@ spec:
                           - secret
                           type: object
                         hmacSha256:
-                          description: HMAC-SHA256 over the raw body.
+                          description: HMAC-SHA256 over the signed timestamp and the raw body (§12.4).
                           properties:
                             secret:
                               description: OpenBao path of the secret.

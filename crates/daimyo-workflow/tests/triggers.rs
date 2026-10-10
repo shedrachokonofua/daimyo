@@ -12,8 +12,10 @@ use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, ensure_streams};
 use daimyo_store::{Store, agents, workflow_runs, workflows};
-use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{OrgName, TaskId};
+use daimyo_types::events::{
+    CloudEvent, TASK_STATE_V1, TaskSubjectKind, source, task_subject,
+};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
@@ -442,6 +444,104 @@ async fn duplicate_trigger_delivery_creates_one_task() {
 }
 
 #[tokio::test]
+async fn triggers_match_the_nats_subject_not_the_cloudevent_subject() {
+    let world = World::new(&[("siege/revise", json!({"ok": true}))]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    world
+        .mirror_agent(
+            "siege",
+            "siege",
+            json!([{
+                "subject": subject.clone(),
+                "operation": "revise",
+            }]),
+        )
+        .await;
+    let consumer = world.consumer();
+    // A publisher on another ext subject names the trigger's subject in the
+    // CloudEvent attribute: it must not fire the trigger.
+    let spoofed = CloudEvent::new(
+        format!("/orgs/{}/webhooks/other", world.org),
+        subject.clone(),
+        "daimyo.ext.v1",
+        1,
+        json!({}),
+    );
+    world
+        .publish(&spoofed, &format!("daimyo.{}.ext.other", world.org))
+        .await;
+    world.drain(&consumer, 1).await;
+    assert_eq!(
+        world.launcher.starts(),
+        0,
+        "the CloudEvent subject attribute does not fire a trigger"
+    );
+
+    // An event on the trigger's NATS subject fires it whatever its attribute says.
+    let event = CloudEvent::new(
+        format!("/orgs/{}/webhooks/ci", world.org),
+        "agents/whatever",
+        "daimyo.ext.v1",
+        1,
+        json!({}),
+    );
+    world.publish(&event, &subject).await;
+    world.drain(&consumer, 2).await;
+    assert_eq!(
+        world.launcher.starts(),
+        1,
+        "the NATS subject fires the trigger"
+    );
+}
+
+#[tokio::test]
+async fn task_state_trigger_fires_for_a_finished_task() {
+    let world = World::new(&[("notifier/notify", json!({"ok": true}))]).await;
+    world
+        .mirror_agent(
+            "notifier",
+            "siege",
+            json!([{
+                "subject": format!("daimyo.{}.tasks.siege.echo.>", world.org),
+                "filter": "event.data.state == \"succeeded\"",
+                "operation": "notify",
+            }]),
+        )
+        .await;
+    let consumer = world.consumer();
+    // The state consumers deliver only new messages: create them first.
+    consumer.poll_org(&world.org).await.expect("poll");
+    let org = world.org.clone();
+    let project: ProjectName = "siege".parse().unwrap();
+    let agent: AgentName = "echo".parse().unwrap();
+    let task = TaskId::generate();
+    // The task engine's state events (§12.1, §12.2): the CloudEvent subject is
+    // the resource path, the NATS subject the task's state subject.
+    let state_event = |state: &str| {
+        CloudEvent::new(
+            source(&org, &project),
+            format!("agents/{agent}/tasks/{task}"),
+            TASK_STATE_V1,
+            0,
+            json!({"state": state, "reason": null}),
+        )
+    };
+    let state_subject = task_subject(&org, &project, &agent, &task, TaskSubjectKind::State);
+    world
+        .publish(&state_event("running"), &state_subject)
+        .await;
+    world
+        .publish(&state_event("succeeded"), &state_subject)
+        .await;
+    world.drain(&consumer, 2).await;
+    assert_eq!(
+        world.launcher.starts(),
+        1,
+        "the finished task's state event fires the trigger once"
+    );
+}
+
+#[tokio::test]
 async fn workflow_trigger_starts_a_workflow_run() {
     let world = World::new(&[]).await;
     let subject = format!("daimyo.{}.ext.ci", world.org);
@@ -532,15 +632,42 @@ async fn event_wait_completes_on_a_matching_event() {
         .await
         .expect("waiting");
     let consumer = world.consumer();
-    let event = CloudEvent::new(
-        format!("/orgs/{}/webhooks/ci", world.org),
+    // An event on another subject naming the wait's subject in its CloudEvent
+    // attribute does not complete the wait.
+    let spoofed = CloudEvent::new(
+        format!("/orgs/{}/webhooks/other", world.org),
         subject.clone(),
         "daimyo.ext.v1",
         1,
         json!({"status": "ok"}),
     );
-    world.publish(&event, &subject).await;
+    world
+        .publish(&spoofed, &format!("daimyo.{}.ext.other", world.org))
+        .await;
     world.drain(&consumer, 1).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &view.id)
+        .await
+        .expect("still waiting");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let row = workflow_runs::get(&mut tx, &view.id)
+        .await
+        .expect("get")
+        .expect("row");
+    drop(tx);
+    assert!(
+        !row.state.is_terminal(),
+        "the CloudEvent subject attribute does not complete a wait"
+    );
+    // The wait matches the NATS subject whatever the attribute says.
+    let event = CloudEvent::new(
+        format!("/orgs/{}/webhooks/ci", world.org),
+        "agents/ci",
+        "daimyo.ext.v1",
+        1,
+        json!({"status": "ok"}),
+    );
+    world.publish(&event, &subject).await;
+    world.drain(&consumer, 2).await;
     world.settle(&view.id).await;
     let mut tx = world.store.engine_tx().await.expect("tx");
     let row = workflow_runs::get(&mut tx, &view.id)
