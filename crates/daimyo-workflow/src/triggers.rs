@@ -1,4 +1,4 @@
-//! The trigger consumer: events in, tasks and matches out (§12.3, W6).
+//! The trigger consumer: events in, tasks, workflow runs and matches out (§12.3, W6).
 //!
 //! One durable pull consumer per org on `TRIGGERS-<org>` (the `daimyo.<org>.ext.>`
 //! work queue) plus one on each of `TASKS-<org>` and `WORKFLOWS-<org>` evaluates
@@ -46,7 +46,7 @@ const MAX_DELIVER: i64 = 10;
 /// How long an unacknowledged message waits before redelivery.
 const ACK_WAIT: Duration = Duration::from_secs(30);
 
-/// Consumes trigger and state events and starts tasks for them (§12.3, W6).
+/// Consumes trigger and state events and starts tasks and workflow runs for them (§12.3, W6).
 pub struct TriggerConsumer {
     deps: Arc<WorkflowDeps>,
     authz: Arc<dyn AuthzSource>,

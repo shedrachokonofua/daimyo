@@ -61,7 +61,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
         .route("/v1/sessions/{id}/events", get(sessions::session_events))
         .route(
-            "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/tasks",
+            "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
             post(workflows::start_workflow_run),
         )
         // The `:cancel` and `:resolve` suffixes arrive inside the `{id}`

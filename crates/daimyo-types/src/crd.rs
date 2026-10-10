@@ -1659,7 +1659,7 @@ impl WorkflowSpec {
 /// The workflow's input declaration (§11.2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkflowInput {
-    /// JSON Schema the task input is validated against.
+    /// JSON Schema the workflow run input is validated against.
     pub schema: FreeformJson,
 }
 
@@ -1668,7 +1668,7 @@ pub struct WorkflowInput {
 pub struct WorkflowTrigger {
     /// NATS subject to listen on.
     pub subject: String,
-    /// CEL filter deciding whether to start a task.
+    /// CEL filter deciding whether to start a workflow run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// CEL expression building the workflow input.

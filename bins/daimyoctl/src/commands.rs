@@ -672,18 +672,18 @@ pub async fn workflows(
                 })?)
                 .context("the input file is not valid JSON")?;
             let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
-            let task: WorkflowRunDoc = client
+            let run: WorkflowRunDoc = client
                 .post_with_key(
-                    &format!("/v1/orgs/{org}/projects/{project}/workflows/{workflow}/tasks"),
+                    &format!("/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs"),
                     Some(&json!({ "input": input })),
                     &key,
                 )
                 .await?;
             if format == Format::Json {
-                print_json(&task, format);
+                print_json(&run, format);
             } else {
                 print(
-                    &Page::from_items(vec![task]),
+                    &Page::from_items(vec![run]),
                     &[
                         ("ID", |r: &WorkflowRunDoc| r.id.clone()),
                         ("WORKFLOW", |r: &WorkflowRunDoc| r.workflow.clone()),
@@ -694,8 +694,8 @@ pub async fn workflows(
             }
         }
         WorkflowsAction::Get { id } => {
-            let task: WorkflowRunDoc = client.get(&format!("/v1/workflow-runs/{id}")).await?;
-            print_json(&task, format);
+            let run: WorkflowRunDoc = client.get(&format!("/v1/workflow-runs/{id}")).await?;
+            print_json(&run, format);
         }
         WorkflowsAction::Events { id, after } => {
             // JetStream sequences fit i64 for any realistic stream.
@@ -712,13 +712,13 @@ pub async fn workflows(
                 .await?;
         }
         WorkflowsAction::Cancel { id } => {
-            let task: WorkflowRunDoc = client
+            let run: WorkflowRunDoc = client
                 .post(&format!("/v1/workflow-runs/{id}:cancel"), None)
                 .await?;
             if format == Format::Json {
-                print_json(&task, format);
+                print_json(&run, format);
             } else {
-                println!("workflow run {} is {}", task.id, task.state);
+                println!("workflow run {} is {}", run.id, run.state);
             }
         }
     }

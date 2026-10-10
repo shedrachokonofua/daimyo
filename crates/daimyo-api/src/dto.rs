@@ -246,7 +246,7 @@ pub struct WorkflowRunDoc {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
-/// The body of `POST …/workflows/{workflow}/tasks`.
+/// The body of `POST …/workflows/{workflow}/runs`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StartWorkflowRunRequest {

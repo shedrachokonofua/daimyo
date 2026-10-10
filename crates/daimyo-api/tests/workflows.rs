@@ -765,6 +765,63 @@ async fn the_openapi_document_lists_the_workflow_paths() {
     }
 }
 
+/// `POST …/workflows/{workflow}/runs` starts a workflow run (§14.1); a
+/// repeated `Idempotency-Key` returns the same run, and the run reads back
+/// from `/v1/workflow-runs/{id}`. Workflow executions stay "runs": no
+/// `…/workflows/{workflow}/tasks` route exists.
+#[tokio::test]
+async fn the_start_route_serves_workflow_runs() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("shdrch", &["group:seven30-developer"]);
+    let input = json!({"product": "marrow", "stagingUrl": "https://staging", "sha": "abc"});
+    let start = |suffix: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/v1/orgs/{}/projects/{PROJECT}/workflows/{WORKFLOW}/{suffix}",
+                fixture.org
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "start-route-1")
+            .body(Body::from(
+                serde_json::to_vec(&json!({"input": input})).unwrap(),
+            ))
+            .expect("a request builds")
+    };
+    let started = json_body(fixture.call(start("runs")).await).await;
+    let id = started
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("the run has an id")
+        .to_owned();
+    assert_eq!(
+        started.get("workflow").and_then(Value::as_str),
+        Some(WORKFLOW)
+    );
+    assert_eq!(started.get("input"), Some(&input));
+    let again = json_body(fixture.call(start("runs")).await).await;
+    assert_eq!(
+        again.get("id").and_then(Value::as_str),
+        Some(id.as_str()),
+        "a repeated Idempotency-Key returns the first workflow run"
+    );
+    let read = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/workflow-runs/{id}"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(read.get("id").and_then(Value::as_str), Some(id.as_str()));
+    let tasks = fixture.call(start("tasks")).await;
+    assert_eq!(tasks.status(), StatusCode::NOT_FOUND, "no `/tasks` start route");
+}
+
 /// A good token verifies but a bad one does not, for `gitlabToken` webhooks.
 #[tokio::test]
 async fn gitlab_token_webhooks_verify_by_header() {

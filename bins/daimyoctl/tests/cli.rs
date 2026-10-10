@@ -1,6 +1,7 @@
 //! CLI command tests (M5 Task D): argument parsing for every §14.4
 //! subcommand, `eval compare` fixtures, and an end-to-end `eval compare`
-//! against a mock API server.
+//! against a mock API server, plus `workflows start` against the §14.1
+//! start-a-workflow-run route.
 //!
 //! The mock serves the two `GET` routes `compare` issues
 //! (`/v1/workflow-runs/{id}`, `/v1/orgs/{org}/agents/{agent}`) with the
@@ -8,6 +9,7 @@
 //! API returns.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::routing::get;
 use axum::{Json, Router};
@@ -16,7 +18,9 @@ use serde_json::{Value, json};
 
 use daimyoctl::client::{Client, ClientConfig};
 use daimyoctl::output::Format;
-use daimyoctl::{ApprovalsAction, Cli, Command, SandboxAction, TasksAction};
+use daimyoctl::{
+    ApprovalsAction, Cli, Command, SandboxAction, TasksAction, WorkflowsAction,
+};
 
 /// Parses `args` as a `daimyoctl` invocation.
 fn parse(args: &[&str]) -> Cli {
@@ -507,4 +511,63 @@ async fn compare_end_to_end_prints_two_fingerprints_with_mean_scores() {
         .await
         .expect("compare succeeds");
     assert_eq!(code, std::process::ExitCode::SUCCESS);
+}
+
+/// `workflows start` posts to `…/workflows/{workflow}/runs` (§14.1): the mock
+/// serves only that route, so any other path is a 404 and the command fails.
+#[tokio::test]
+async fn workflows_start_posts_to_the_workflow_runs_route() {
+    let seen: Arc<parking_lot::Mutex<Option<(String, Value)>>> = Arc::default();
+    let app = Router::new().route(
+        "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
+        axum::routing::post({
+            let seen = seen.clone();
+            move |axum::extract::Path((org, project, workflow)): axum::extract::Path<(
+                String,
+                String,
+                String,
+            )>,
+                  Json(body): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock() = Some((format!("{org}/{project}/{workflow}"), body));
+                    Json(workflow_run_doc())
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the mock binds");
+    let address: SocketAddr = listener.local_addr().expect("local address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let client = Client::new(ClientConfig {
+        server: format!("http://{address}"),
+        token: Some("token".to_owned()),
+    })
+    .expect("client builds");
+    let file = std::env::temp_dir().join(format!("daimyoctl-wf-input-{}.json", ulid::Ulid::generate()));
+    std::fs::write(&file, r#"{"dataset": "two.jsonl"}"#).expect("the input file is written");
+    let result = daimyoctl::commands::workflows(
+        &client,
+        WorkflowsAction::Start {
+            target: "seven30/marrow/evaluate".to_owned(),
+            file: file.clone(),
+            idempotency_key: Some("key-1".to_owned()),
+        },
+        Format::Json,
+    )
+    .await;
+    std::fs::remove_file(&file).ok();
+    let code = result.expect("workflows start succeeds against `/runs`");
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(
+        seen.lock().clone(),
+        Some((
+            "seven30/marrow/evaluate".to_owned(),
+            json!({"input": {"dataset": "two.jsonl"}})
+        )),
+    );
 }

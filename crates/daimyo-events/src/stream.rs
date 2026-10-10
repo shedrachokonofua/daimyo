@@ -207,24 +207,23 @@ const WORKFLOW_TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_
 /// Tails a workflow run's events from JetStream (§12.5, M4 Task C).
 ///
 /// Workflow events live only on the `WORKFLOWS-<org>` stream (30 days), not
-/// in a per-task table, so this replays the subject range
-/// `daimyo.<org>.workflows.<project>.<workflow>.<task>.>` from `after` (the
+/// in a per-run table, so this replays the subject range
+/// `daimyo.<org>.workflows.<project>.<workflow>.<run>.>` from `after` (the
 /// JetStream stream sequence, i.e. the previous SSE id) and then tails live
 /// events. Items carry the stream sequence first, because workflow
-/// CloudEvents carry no per-task sequence. The stream ends after yielding the
+/// CloudEvents carry no per-run sequence. The stream ends after yielding the
 /// terminal `daimyo.workflow.run.v1` state event.
 pub fn workflow_event_stream(
     nats: NatsRouter,
     org: OrgName,
     project: ProjectName,
     workflow: String,
-    task: String,
+    run: String,
     after: Option<u64>,
 ) -> impl futures::Stream<Item = Result<(u64, CloudEvent)>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        if let Err(err) =
-            drive_workflow(nats, org, project, workflow, task, after, tx.clone()).await
+        if let Err(err) = drive_workflow(nats, org, project, workflow, run, after, tx.clone()).await
         {
             let _ = tx.send(Err(err)).await;
         }
@@ -237,7 +236,7 @@ async fn drive_workflow(
     org: OrgName,
     project: ProjectName,
     workflow: String,
-    task: String,
+    run: String,
     after: Option<u64>,
     tx: tokio::sync::mpsc::Sender<Result<(u64, CloudEvent)>>,
 ) -> Result<()> {
@@ -255,9 +254,9 @@ async fn drive_workflow(
     };
     let consumer = stream
         .create_consumer(PullConfig {
-            name: Some(format!("sse-wf-{task}")),
+            name: Some(format!("sse-wf-{run}")),
             durable_name: None,
-            filter_subject: format!("daimyo.{org}.workflows.{project}.{workflow}.{task}.>"),
+            filter_subject: format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.>"),
             deliver_policy: deliver,
             ack_policy: AckPolicy::None,
             inactive_threshold: Duration::from_secs(60),
@@ -282,7 +281,7 @@ async fn drive_workflow(
             Ok(Some(Err(err))) => return Err(Error::Nats(Box::new(err))),
             Ok(None) => return Ok(()),
             Err(_) => {
-                // No live event yet; the task may still be advancing.
+                // No live event yet; the run may still be advancing.
             }
         }
     }
