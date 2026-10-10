@@ -355,6 +355,23 @@ impl World {
 
     /// Polls until the latest attempt at `path` has a task, or panics.
     async fn task_of(&self, id: &str, path: &str, within: Duration) -> String {
+        self.running_step(id, path, within, |row| row.task_id.clone())
+            .await
+    }
+
+    /// Polls until the latest attempt at `path` has an approval, or panics.
+    async fn approval_of(&self, id: &str, path: &str, within: Duration) -> String {
+        self.running_step(id, path, within, |row| row.approval_id.clone())
+            .await
+    }
+
+    async fn running_step(
+        &self,
+        id: &str,
+        path: &str,
+        within: Duration,
+        link: fn(&workflow_steps::WorkflowStepRow) -> Option<String>,
+    ) -> String {
         let deadline = Instant::now() + within;
         loop {
             let mut tx = self.store.engine_tx().await.expect("tx");
@@ -362,15 +379,15 @@ impl World {
                 .await
                 .expect("steps");
             drop(tx);
-            if let Some(task) = rows
+            if let Some(linked) = rows
                 .into_iter()
                 .filter(|row| row.step_path == path && row.state == WorkflowStepState::Running)
                 .max_by_key(|row| row.attempt)
-                .and_then(|row| row.task_id)
+                .and_then(|row| link(&row))
             {
-                return task;
+                return linked;
             }
-            assert!(Instant::now() < deadline, "{path} never started a task");
+            assert!(Instant::now() < deadline, "{path} never started");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -717,6 +734,12 @@ async fn consecutive_steps_advance_without_waiting_out_the_lease() {
             "prompt",
             spec(json!([
                 {"id": "pause", "timer": {"duration": "1s"}},
+                {"id": "review", "approval": {
+                    "title": "\"go?\"",
+                    "assignees": ["user:shdrch"],
+                    "form": {"type": "object"},
+                    "decisions": ["accept"]
+                }},
                 agent("first", "slow", "{}"),
                 agent("second", "attack", "{}"),
                 agent("third", "attack", "{}")
@@ -726,14 +749,35 @@ async fn consecutive_steps_advance_without_waiting_out_the_lease() {
     let id = world.start("prompt", json!({})).await;
     let _engine = world.spawn_engine();
     let started = Instant::now();
-    // The 1 s timer fires and the next step starts well inside one 30 s lease.
-    let task = world
-        .task_of(&id, "steps.first", Duration::from_secs(5))
+    // The 1 s timer fires and the approval opens well inside one 30 s lease.
+    let approval = world
+        .approval_of(&id, "steps.review", Duration::from_secs(5))
         .await;
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the timer step took {:?}",
         started.elapsed()
+    );
+    world
+        .approvals()
+        .resolve(
+            &user(),
+            &approval,
+            Resolution {
+                decision: "accept".to_owned(),
+                values: json!({}),
+            },
+        )
+        .await
+        .expect("resolve");
+    let resolved = Instant::now();
+    let task = world
+        .task_of(&id, "steps.first", Duration::from_secs(3))
+        .await;
+    assert!(
+        resolved.elapsed() < Duration::from_secs(3),
+        "the resolved approval took {:?} to start the next step",
+        resolved.elapsed()
     );
     world.launcher.complete(&task, json!({"done": true}));
     world.engine().on_task_terminal(&task).await.expect("flag");
