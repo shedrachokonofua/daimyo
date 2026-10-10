@@ -725,7 +725,7 @@ async fn a_forbid_on_session_use_refuses_a_create_with_a_message() {
     let problem = json_body(response).await;
     assert_eq!(
         problem["policies"],
-        json!(["forbid-session-use"]),
+        json!(["forbid-session-use#0"]),
         "{problem}"
     );
 

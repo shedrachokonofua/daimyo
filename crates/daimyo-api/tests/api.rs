@@ -1774,17 +1774,13 @@ async fn sandbox_get_and_delete_round_trip() {
             None,
         ))
         .await;
-    assert_eq!(get.status(), StatusCode::CONFLICT);
+    // A read answers in every state (§10.1). The sandbox never became ready
+    // (no cluster): the launch failed and the row is `failed`, which reads
+    // back as such but is not usable, so the delete reports the conflict.
+    assert_eq!(get.status(), StatusCode::OK);
     let body = json_body(get).await;
-    assert_eq!(
-        body.get("type").and_then(Value::as_str),
-        Some("https://daimyo.home.shdr.ch/errors/conflict")
-    );
+    assert_eq!(body.get("state").and_then(Value::as_str), Some("failed"), "{body}");
 
-    // The sandbox never became ready (no cluster): the launch failed and the
-    // row is `failed`, which is not usable, so both reads report the
-    // conflict rather than the row; the routing and shapes are what this
-    // layer owns.
     let delete = fixture
         .call(request(
             "DELETE",
