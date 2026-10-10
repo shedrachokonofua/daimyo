@@ -592,3 +592,23 @@ Disposable, `01M4KDHEHKPT7GK3CWWN5M4PF4` (rustfs layout): `sessions/marrow/echo/
 - Prod `org-qa`: Agents `se-echo` and `se-chat` deleted (mirrored rows gone: `select count(*) from agents where org_id='qa' and name like 'se-%'` = 0); Policy `se-forbid-session-use` deleted (mirrored row gone, enforcement stopped). All 11 of my `se-%` sessions are `closed` and no `se-` pod remains in `qa-tasks`. S3 archives left in place (no delete path exercised).
 - One session on `se-echo`, `01M4KD792CG46PFCVHWYM48NES`, was created at 17:19:26Z by someone else under the shared smoke identity (it had a turn before I looked). Main asked its owner to close it; it was already `closed` with `snapshot_seq 1` when I checked, so I left it.
 - Disposable `daimyo-e2e-stab280e`: namespaces `daimyo-e2e-stab280e`, `org-e2estab2`, `e2estab2-tasks` deleted and verified gone, Org `e2estab2` deleted, ClusterRole and ClusterRoleBinding `daimyo-e2e-stab280e-server` deleted, GitLab deploy token 81 revoked (GET now 404). The `se-hang-s3` NetworkPolicy was removed before the namespace delete. Shared CRDs untouched.
+
+### E5-a re-run on a5381cb — PASS
+
+Prod moved to `a5381cb` (`daimyo-server@sha256:600e6e5607e1455e0bf37562e21fce97b7cee57189cf14e04f2fb584590b9ef3`, replicas `daimyo-server-6b58ccf469-j2m5l` / `-kk7j4`, up 18:12Z) with the sweeper fix (`177d0ba`): session grants are no longer revoked while the session is live. The earlier BLOCKED verdict was re-run.
+
+`se-chat` recreated as before (claude-code, `moira/flash`, bash+files, maxTurns 6, budget 0.25, 500m/1Gi/1Gi). Session `01M4KGJNJW7D7KVW4BQ0RYZXTA` (`idleTtl 30m`):
+
+- turn 1 `01M4KGJP12E5MHVQCHP074G48K` ("The codeword for this session is QUINCE-7 … run `sleep 240`") reached `running` in 10 s. The sidecar proxied `POST /v1/messages` **200** (15.5 s, 2367 B) — the grant stayed valid this time, no 401.
+- the steer `{"input":{"prompt":"Stop that sleep at once. What is the session codeword? Answer as codeword=<value>."},"interrupt":true}` was sent ~30 s later → turn 2 `01M4KGKT2B9NVY28NRM8H38P98`. Turn 1 ended `canceled`/`canceled` within 10 s and the pod stayed `2/2 Running`.
+- turn 2 **succeeded** with `{"text":"codeword=QUINCE-7\n\nThe sleep 240 had already finished before your message, so there was no running process to stop."}`
+
+The steer turn knew the codeword from the turn it interrupted, so the interrupted turn's context is kept (E5-a fixed, `280b110`). No 429; the session was the only model session.
+
+`:close` answered 200 in 0.18 s (`endedAt 2026-10-10T18:23:01Z`); the row recorded `sessions/qa/se-chat/01M4KGJNJW7D7KVW4BQ0RYZXTA/workspace-1.tar.zst`, `snapshot_seq 1`, and the pod was gone within 20 s.
+
+**Snapshot counter.** `daimyo_session_snapshots_total` was scraped from both replicas on `:9090` (pod IPs `10.244.8.200` and `10.244.8.191`) before and after. Both replicas were at zero before this run (the counters reset with the 18:12Z rollout, and this was the only close since). Afterwards exactly one replica carried `daimyo_session_snapshots_total{org="qa",outcome="saved"} 1` and the other stayed at zero, so the sum across both replicas is **1**, equal to the number of closes. One replica does the save (`a5381cb`).
+
+### Cleanup (a5381cb re-run)
+
+- Prod `org-qa`: Agent `se-chat` deleted again (mirrored rows still 0 for `se-%`). Session `01M4KGJNJW7D7KVW4BQ0RYZXTA` is `closed`; no `se-` pod remains in `qa-tasks`. The metrics scrape pod `se-metrics` was deleted.
