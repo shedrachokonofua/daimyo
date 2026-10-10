@@ -755,6 +755,7 @@ async fn seed_agent_with_grants(
         grants,
         sandboxes: Vec::new(),
         calls,
+        durability: None,
         config: Some(ConfigRef {
             bundle: "marrow".to_owned(),
             version: 7,
@@ -2721,6 +2722,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
         ],
         sandboxes: Vec::new(),
         calls: Vec::new(),
+        durability: None,
         config: Some(ConfigRef {
             bundle: "marrow".to_owned(),
             version: 7,

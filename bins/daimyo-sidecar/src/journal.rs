@@ -1,0 +1,1048 @@
+//! The sidecar journal: progress streamed to the org bucket as it happens (§8.7).
+//!
+//! A durable task's and a session's pod carry a journal sink in their grants
+//! file (§9.1). The sidecar serves it on the readiness port:
+//!
+//! - `POST /journal/events` appends agent events; the body is a JSON array of
+//!   `{"turn"?, "event"}` objects and the answer is `{"lastSequence"}`.
+//! - `POST /journal/sync` archives the workspace's changes into the journal;
+//!   the answer is `{"synced": true}`.
+//! - `GET /journal/manifest` returns the manifest the pod holds.
+//!
+//! Events are buffered and flushed at most every `intervalSecs` and at every
+//! tool result, so the journal is never more than one interval behind the
+//! agent. The manifest is rewritten after the objects it names are stored, so
+//! a crash between a data PUT and the manifest loses only the uncommitted
+//! flush: the recovery point is always a consistent prefix.
+//!
+//! On a resumed pod the replay guard answers the interrupted tool call
+//! itself. The agent retries the call exactly as before; the sidecar
+//! forwards it only when it is known to be safe — an MCP tool whose
+//! `tools/list` annotations say `readOnlyHint` or `idempotentHint` — and
+//! otherwise answers `tool_interrupted` with the call and any output already
+//! journaled, so the agent decides (§8.7).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use daimyo_archive::journal::{
+    CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, MANIFEST_KEY, MANIFEST_VERSION, Manifest,
+    SEGMENTS_KEPT, Segment, StateObject, now_rfc3339,
+};
+use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
+use daimyo_types::grants::JournalSink;
+use hmac::Mac;
+use http::header::HeaderValue;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, StatusCode, header};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::archive;
+use crate::error::Error;
+use crate::s3::{canonical_query, now_amz, signing_key};
+use crate::snapshot::{spool_dir, workspace_dir};
+
+/// One journal, shared by the readiness service, the MCP proxy and the sync loop.
+pub type JournalHandle = Arc<Mutex<Journal>>;
+
+/// The journal of one pod (§8.7).
+pub struct Journal {
+    sink: JournalSink,
+    client: reqwest::Client,
+    manifest: Manifest,
+    /// Events accepted since the last flush, in order.
+    pending: Vec<JournalLine>,
+    /// The sequence the next accepted event gets.
+    next_sequence: u64,
+    guard: Guard,
+    /// MCP tool annotations learned from `tools/list`, keyed `server/tool`.
+    annotations: HashMap<String, ToolAnnotations>,
+    /// The workspace as the last sync archived it, keyed by relative path.
+    snapshot: HashMap<String, FileState>,
+    workspace: PathBuf,
+    staging: PathBuf,
+    /// The session turn the pod is serving, when it serves turns.
+    turn: Option<u32>,
+    /// Whether the first archive of this pod was written.
+    based: bool,
+}
+
+/// What the replay guard does with a retried tool call (§8.7).
+#[derive(Clone, Debug, PartialEq)]
+enum Guard {
+    /// No interrupted call is armed.
+    Idle,
+    /// The next matching call is forwarded: it is known to be safe.
+    Forward(InterruptedToolCall),
+    /// The next matching call is answered with `tool_interrupted`.
+    Interrupt(InterruptedToolCall),
+}
+
+/// The annotations of one MCP tool, as its server advertised them (§8.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ToolAnnotations {
+    read_only: bool,
+    idempotent: bool,
+}
+
+impl ToolAnnotations {
+    /// Whether re-running the tool is known to be safe (§8.7).
+    fn replay_safe(self) -> bool {
+        self.read_only || self.idempotent
+    }
+}
+
+/// One workspace file as the last sync saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileState {
+    len: u64,
+    modified: SystemTime,
+}
+
+/// One event of a `POST /journal/events` body.
+#[derive(Deserialize)]
+pub struct IncomingEvent {
+    /// The session turn the event belongs to, when the pod serves turns.
+    #[serde(default)]
+    pub turn: Option<u32>,
+    /// The event itself (§13.4 vocabulary).
+    pub event: AgentEvent,
+}
+
+/// One tool of a `tools/list` answer, with the annotations the guard reads.
+#[derive(Deserialize)]
+pub(crate) struct ListedTool {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) annotations: ListedAnnotations,
+}
+
+/// The MCP tool annotations the replay guard reads (§8.7).
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListedAnnotations {
+    #[serde(default)]
+    pub(crate) read_only_hint: Option<bool>,
+    #[serde(default)]
+    pub(crate) idempotent_hint: Option<bool>,
+}
+
+impl Journal {
+    /// Opens the journal: adopts the manifest the sink's prefix holds, or
+    /// starts an empty one.
+    ///
+    /// A pod that could not read its manifest (a transient S3 failure) starts
+    /// empty but keeps the engine's `start_sequence`, so event numbering
+    /// stays continuous; the chain it orphaned is left to retention.
+    pub async fn open(
+        sink: JournalSink,
+        workspace: PathBuf,
+        staging: PathBuf,
+    ) -> Result<Self, Error> {
+        let client = reqwest::Client::new();
+        let manifest_key = format!("{}{MANIFEST_KEY}", sink.prefix);
+        let manifest = match get_object(&client, &sink, &manifest_key).await {
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(%error, "the journal manifest did not parse; starting empty");
+                Manifest::default()
+            }),
+            Ok(None) => Manifest::default(),
+            Err(error) => {
+                tracing::warn!(%error, "reading the journal manifest failed; starting empty");
+                Manifest::default()
+            }
+        };
+        let guard = match sink.resume_guard.clone() {
+            Some(call) => Guard::Interrupt(call),
+            None => Guard::Idle,
+        };
+        Ok(Self {
+            next_sequence: sink.start_sequence.max(manifest.last_sequence + 1),
+            sink,
+            client,
+            manifest,
+            pending: Vec::new(),
+            guard,
+            annotations: HashMap::new(),
+            snapshot: HashMap::new(),
+            workspace,
+            staging,
+            turn: None,
+            based: false,
+        })
+    }
+
+    /// The manifest the journal holds.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Appends events; a tool result flushes and syncs at once (§8.7).
+    pub async fn append(&mut self, events: Vec<IncomingEvent>) -> Result<u64, Error> {
+        let has_tool_result = events
+            .iter()
+            .any(|event| matches!(event.event, AgentEvent::ToolResult { .. }));
+        for event in events {
+            if event.turn.is_some() {
+                self.turn = event.turn;
+            }
+            self.pending.push(JournalLine {
+                sequence: self.next_sequence,
+                turn: event.turn.or(self.turn),
+                event: serde_json::to_value(&event.event).expect("an event is JSON"),
+            });
+            self.next_sequence += 1;
+        }
+        if has_tool_result {
+            self.sync().await?;
+        }
+        Ok(self.manifest.last_sequence)
+    }
+
+    /// Flushes the buffered events and archives the workspace's changes.
+    pub async fn sync(&mut self) -> Result<(), Error> {
+        self.flush().await?;
+        self.archive_state().await
+    }
+
+    /// Writes the buffered events as one segment and commits the manifest.
+    async fn flush(&mut self) -> Result<(), Error> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let first = self.pending[0].sequence;
+        let last = self.pending.last().expect("non-empty").sequence;
+        let key = format!("{}events-{first:012}.jsonl", self.sink.prefix);
+        let mut body = Vec::new();
+        for line in &self.pending {
+            serde_json::to_writer(&mut body, line).expect("a line is JSON");
+            body.push(b'\n');
+        }
+        put_object(
+            &self.client,
+            &self.sink,
+            &key,
+            Bytes::from(body),
+            "application/x-ndjson",
+        )
+        .await?;
+        self.manifest.segments.push(Segment {
+            key,
+            first_sequence: first,
+            last_sequence: last,
+            turn: self.turn,
+        });
+        if self.manifest.segments.len() > SEGMENTS_KEPT {
+            let drop = self.manifest.segments.len() - SEGMENTS_KEPT;
+            self.manifest.segments.drain(..drop);
+        }
+        self.manifest.last_sequence = last;
+        let flushed = std::mem::take(&mut self.pending);
+        match self.commit().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // The segment is stored but not listed: re-buffer so the next
+                // flush retries it under the same key (an idempotent overwrite).
+                let mut pending = flushed;
+                pending.append(&mut self.pending);
+                self.pending = pending;
+                Err(error)
+            }
+        }
+    }
+
+    /// Archives the files that changed since the last sync.
+    ///
+    /// The first archive of a pod is a full base; later ones are increments
+    /// until the chain reaches [`COMPACT_AFTER`], then a fresh base starts a
+    /// new generation. Deletions ride on the manifest entry, not the archive.
+    async fn archive_state(&mut self) -> Result<(), Error> {
+        let current = scan(&self.workspace).map_err(|detail| Error::Io {
+            context: "scanning the workspace for the journal".to_owned(),
+            source: std::io::Error::other(detail),
+        })?;
+        let changed: Vec<String> = current
+            .iter()
+            .filter(|(path, state)| self.snapshot.get(*path) != Some(*state))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let deleted: Vec<String> = self
+            .snapshot
+            .keys()
+            .filter(|path| !current.contains_key(*path))
+            .cloned()
+            .collect();
+        let fresh = !self.based
+            || self
+                .manifest
+                .chains
+                .last()
+                .is_some_and(|chain| chain.increments.len() >= COMPACT_AFTER);
+        if !fresh && changed.is_empty() && deleted.is_empty() {
+            return Ok(());
+        }
+        let generation = self
+            .manifest
+            .chains
+            .last()
+            .map_or(1, |chain| chain.generation + 1);
+        let index = if fresh {
+            0
+        } else {
+            self.manifest
+                .chains
+                .last()
+                .map_or(0, |chain| chain.increments.len())
+                + 1
+        };
+        let name = if fresh {
+            format!("base-{generation}.tar.zst")
+        } else {
+            format!("inc-{generation}-{index}.tar.zst")
+        };
+        let key = format!("{}state/{name}", self.sink.prefix);
+        let packed = if fresh {
+            archive::pack(&self.workspace, &self.staging)?
+        } else {
+            pack_changed(&self.workspace, &self.staging, &changed)?
+        };
+        let stored = StateObject {
+            key: key.clone(),
+            bytes: packed.bytes,
+            sha256: packed.sha256.clone(),
+            turn: self.turn,
+            deleted: deleted.clone(),
+        };
+        let uploaded = put_file(&self.client, &self.sink, &key, &packed).await;
+        packed.remove();
+        uploaded?;
+        if fresh {
+            self.manifest.chains.push(Chain {
+                generation,
+                base: stored,
+                increments: Vec::new(),
+            });
+            if self.manifest.chains.len() > CHAINS_KEPT {
+                let drop = self.manifest.chains.len() - CHAINS_KEPT;
+                self.manifest.chains.drain(..drop);
+            }
+            self.based = true;
+        } else if let Some(chain) = self.manifest.chains.last_mut() {
+            chain.increments.push(stored);
+        }
+        self.snapshot = current;
+        self.commit().await
+    }
+
+    /// Rewrites the manifest after the objects it names are stored.
+    async fn commit(&mut self) -> Result<(), Error> {
+        self.manifest.version = MANIFEST_VERSION;
+        self.manifest.updated = now_rfc3339();
+        let body = serde_json::to_vec(&self.manifest).expect("a manifest is JSON");
+        put_object(
+            &self.client,
+            &self.sink,
+            &format!("{}{MANIFEST_KEY}", self.sink.prefix),
+            Bytes::from(body),
+            "application/json",
+        )
+        .await
+    }
+
+    /// Records the annotations a `tools/list` answer advertised (§8.7).
+    pub(crate) fn learn(&mut self, server: &str, tools: &[ListedTool]) {
+        for tool in tools {
+            self.annotations.insert(
+                format!("{server}/{}", tool.name),
+                ToolAnnotations {
+                    read_only: tool.annotations.read_only_hint.unwrap_or(false),
+                    idempotent: tool.annotations.idempotent_hint.unwrap_or(false),
+                },
+            );
+        }
+        // The interrupted call's verdict can only be given once its server's
+        // tools are known; until then it stays an interruption.
+        if let Guard::Interrupt(call) = &self.guard
+            && call.server.as_deref() == Some(server)
+        {
+            let safe = self
+                .annotations
+                .get(&format!("{server}/{}", call.name))
+                .is_some_and(|annotations| annotations.replay_safe());
+            if safe {
+                self.guard = Guard::Forward(call.clone());
+            }
+        }
+    }
+
+    /// The replay guard's answer to one `tools/call`, when it claims it (§8.7).
+    ///
+    /// `None` forwards the call. A claimed call is answered once: the guard
+    /// then stands down, so the agent's own later calls pass through.
+    pub fn claim(&mut self, server: &str, name: &str, args: &Value) -> Option<GuardAnswer> {
+        let call = match &self.guard {
+            Guard::Idle => return None,
+            Guard::Forward(call) | Guard::Interrupt(call) => call.clone(),
+        };
+        if call.server.as_deref() != Some(server) || call.name != name || call.args != *args {
+            return None;
+        }
+        let answer = match &self.guard {
+            Guard::Forward(_) => GuardAnswer::Forward,
+            Guard::Interrupt(call) => GuardAnswer::Interrupted(interrupted_result(call)),
+            Guard::Idle => return None,
+        };
+        self.guard = Guard::Idle;
+        Some(answer)
+    }
+}
+
+/// What the replay guard answers a claimed `tools/call` with.
+pub enum GuardAnswer {
+    /// The call is safe: forward it unchanged.
+    Forward,
+    /// The call is not known to be safe: answer this JSON-RPC result.
+    Interrupted(Value),
+}
+
+/// The `tool_interrupted` result the agent receives for an unsafe retry (§8.7).
+fn interrupted_result(call: &InterruptedToolCall) -> Value {
+    json!({
+        "interrupted": true,
+        "id": call.id,
+        "name": call.name,
+        "args": call.args,
+        "output": call.output,
+    })
+}
+
+/// Opens the pod's journal when the grants file carries a sink (§8.7).
+pub async fn open(sink: Option<JournalSink>) -> Result<Option<JournalHandle>, Error> {
+    let Some(sink) = sink else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(Mutex::new(
+        Journal::open(sink, workspace_dir(), spool_dir().join("journal")).await?,
+    ))))
+}
+
+/// Serves one `/journal/…` request on the readiness port (§8.7).
+///
+/// The caller routes only `/journal/` paths here.
+pub async fn serve(
+    journal: &Option<JournalHandle>,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let Some(journal) = journal else {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "no journal"}));
+    };
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let body = match request.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return json_response(StatusCode::BAD_REQUEST, json!({"error": "unreadable body"}));
+        }
+    };
+    let mut journal = journal.lock().await;
+    let result = match (method, path.as_str()) {
+        (Method::POST, "/journal/events") => append(&mut journal, &body).await,
+        (Method::POST, "/journal/sync") => journal.sync().await.map(|()| json!({"synced": true})),
+        (Method::GET, "/journal/manifest") => {
+            Ok(serde_json::to_value(journal.manifest()).expect("JSON"))
+        }
+        _ => {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({"error": "unknown journal route"}),
+            );
+        }
+    };
+    match result {
+        Ok(value) => json_response(StatusCode::OK, value),
+        Err(error) => {
+            tracing::warn!(%error, route = %path, "a journal request failed");
+            json_response(StatusCode::BAD_GATEWAY, json!({"error": error.to_string()}))
+        }
+    }
+}
+
+/// Appends the posted events.
+async fn append(journal: &mut Journal, body: &Bytes) -> Result<Value, Error> {
+    let events: Vec<IncomingEvent> =
+        serde_json::from_slice(body).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
+    let last = journal.append(events).await?;
+    Ok(json!({"lastSequence": last}))
+}
+
+/// Syncs the journal every `intervalSecs` and once more on shutdown (§8.7).
+pub async fn run(journal: JournalHandle, shutdown: CancellationToken) {
+    let interval = {
+        let seconds = journal.lock().await.sink.interval_secs.max(1);
+        Duration::from_secs(seconds)
+    };
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires at once: a pod that dies before the agent posts
+    // anything still leaves its starting state behind.
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tick.tick() => {
+                if let Err(error) = journal.lock().await.sync().await {
+                    tracing::warn!(%error, "a journal sync failed; the next one retries");
+                }
+            }
+        }
+    }
+    if let Err(error) = journal.lock().await.sync().await {
+        tracing::warn!(%error, "the final journal sync failed");
+    }
+}
+
+/// Records the annotations of one `tools/list` answer (§8.7).
+///
+/// Called by the MCP proxy for every `tools/list` it forwards; a body that is
+/// not a tools list is ignored.
+pub async fn learn_tools(journal: &JournalHandle, server: &str, body: &Bytes) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    let Some(tools) = value.pointer("/result/tools") else {
+        return;
+    };
+    let Ok(tools) = serde_json::from_value::<Vec<ListedTool>>(tools.clone()) else {
+        return;
+    };
+    journal.lock().await.learn(server, &tools);
+}
+
+/// The replay guard's verdict on one `tools/call` (§8.7).
+pub enum ReplayVerdict {
+    /// No interrupted call matches: forward it.
+    Pass,
+    /// The call is known to be safe: forward it, and the guard stands down.
+    Forward,
+    /// The call is not known to be safe: answer this JSON-RPC result instead.
+    Interrupt(Value),
+}
+
+/// Decides what happens to one `tools/call` the agent retries (§8.7).
+pub async fn replay(
+    journal: &JournalHandle,
+    server: &str,
+    name: &str,
+    args: &Value,
+) -> ReplayVerdict {
+    match journal.lock().await.claim(server, name, args) {
+        None => ReplayVerdict::Pass,
+        Some(GuardAnswer::Forward) => ReplayVerdict::Forward,
+        Some(GuardAnswer::Interrupted(result)) => ReplayVerdict::Interrupt(result),
+    }
+}
+
+/// A JSON response.
+fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("static response is valid")
+}
+
+/// GETs one object; `None` when the bucket says it does not exist.
+async fn get_object(
+    client: &reqwest::Client,
+    sink: &JournalSink,
+    key: &str,
+) -> Result<Option<Bytes>, Error> {
+    let response = client
+        .execute(signed(sink, Method::GET, key, None, "")?)
+        .await
+        .map_err(|error| Error::Upload(format!("journal GET {key}: {error}")))?;
+    match response.status().as_u16() {
+        200 => Ok(Some(response.bytes().await.map_err(|error| {
+            Error::Upload(format!("journal GET {key}: {error}"))
+        })?)),
+        404 => Ok(None),
+        status => Err(Error::Upload(format!(
+            "journal GET {key} returned {status}"
+        ))),
+    }
+}
+
+/// PUTs one object from memory.
+async fn put_object(
+    client: &reqwest::Client,
+    sink: &JournalSink,
+    key: &str,
+    bytes: Bytes,
+    content_type: &str,
+) -> Result<(), Error> {
+    let response = client
+        .execute(signed(sink, Method::PUT, key, Some(bytes), content_type)?)
+        .await
+        .map_err(|error| Error::Upload(format!("journal PUT {key}: {error}")))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(Error::Upload(format!(
+            "journal PUT {key} returned {}",
+            response.status()
+        )))
+    }
+}
+
+/// PUTs one packed archive, streaming it with the hash packing computed.
+async fn put_file(
+    client: &reqwest::Client,
+    sink: &JournalSink,
+    key: &str,
+    packed: &archive::Packed,
+) -> Result<(), Error> {
+    let file = tokio::fs::File::open(&packed.path)
+        .await
+        .map_err(|source| Error::Io {
+            context: format!("reading {}", packed.path.display()),
+            source,
+        })?;
+    // The signature names the archive's hash, so the body streams: the
+    // sidecar never holds a multi-gigabyte archive in memory.
+    let mut request = bare_request(sink, Method::PUT, key, "application/zstd")?;
+    re_sign_payload(&mut request, sink, key, &packed.sha256)?;
+    *request.body_mut() = Some(reqwest::Body::wrap_stream(
+        tokio_util::io::ReaderStream::new(file),
+    ));
+    let response = client
+        .execute(request)
+        .await
+        .map_err(|error| Error::Upload(format!("journal PUT {key}: {error}")))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(Error::Upload(format!(
+            "journal PUT {key} returned {}",
+            response.status()
+        )))
+    }
+}
+
+/// One SigV4-signed request against the sink's bucket (§9.1).
+///
+/// `body` is the in-memory payload; `None` signs an empty one (a GET, or a
+/// PUT whose body is set afterwards).
+fn signed(
+    sink: &JournalSink,
+    method: Method,
+    key: &str,
+    body: Option<Bytes>,
+    content_type: &str,
+) -> Result<reqwest::Request, Error> {
+    let bytes = body.unwrap_or_default();
+    let payload = hex::encode(Sha256::digest(&bytes));
+    let mut request = bare_request(sink, method, key, content_type)?;
+    re_sign_payload(&mut request, sink, key, &payload)?;
+    *request.body_mut() = Some(bytes.into());
+    Ok(request)
+}
+
+/// A request to the sink's bucket without its authorization header.
+fn bare_request(
+    sink: &JournalSink,
+    method: Method,
+    key: &str,
+    content_type: &str,
+) -> Result<reqwest::Request, Error> {
+    let host = sink
+        .endpoint
+        .host_str()
+        .map(|host| match sink.endpoint.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
+        .ok_or_else(|| Error::Upstream {
+            name: "journal".to_owned(),
+            upstream: sink.endpoint.to_string(),
+        })?;
+    let url = format!("{}://{host}/{}/{key}", sink.endpoint.scheme(), sink.bucket)
+        .parse()
+        .map_err(|error: url::ParseError| Error::Upstream {
+            name: "journal".to_owned(),
+            upstream: error.to_string(),
+        })?;
+    let mut request = reqwest::Request::new(method, url);
+    if !content_type.is_empty() {
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(content_type).expect("a content type is a header value"),
+        );
+    }
+    Ok(request)
+}
+
+/// Signs `request` for the payload hash `payload` (§9.1's SigV4).
+fn re_sign_payload(
+    request: &mut reqwest::Request,
+    sink: &JournalSink,
+    key: &str,
+    payload: &str,
+) -> Result<(), Error> {
+    let amz_date = now_amz();
+    let date = &amz_date[..8];
+    let host = request
+        .url()
+        .host_str()
+        .map(|host| match request.url().port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
+        .ok_or_else(|| Error::Upstream {
+            name: "journal".to_owned(),
+            upstream: request.url().to_string(),
+        })?;
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let mut signed_headers = vec![
+        ("host".to_owned(), host.clone()),
+        ("x-amz-content-sha256".to_owned(), payload.to_owned()),
+        ("x-amz-date".to_owned(), amz_date.clone()),
+    ];
+    if !content_type.is_empty() {
+        signed_headers.push(("content-type".to_owned(), content_type));
+    }
+    signed_headers.sort();
+    let names = signed_headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers = signed_headers
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect::<String>();
+    let canonical_uri = format!("/{}/{key}", sink.bucket);
+    let query = request.url().query().unwrap_or("");
+    let canonical = format!(
+        "{}\n{canonical_uri}\n{}\n{canonical_headers}\n{names}\n{payload}",
+        request.method(),
+        canonical_query(query)
+    );
+    let scope = format!("{date}/{}/s3/aws4_request", sink.region);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical.as_bytes()))
+    );
+    let mut mac = signing_key(sink.secret_access_key.expose(), date, &sink.region);
+    mac.update(to_sign.as_bytes());
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={}",
+        sink.access_key_id,
+        hex::encode(mac.finalize().into_bytes())
+    );
+    let headers = request.headers_mut();
+    headers.insert(
+        header::HOST,
+        HeaderValue::from_str(&host).expect("a host is a header value"),
+    );
+    headers.insert(
+        "x-amz-date",
+        HeaderValue::from_str(&amz_date).expect("a date is a header value"),
+    );
+    headers.insert(
+        "x-amz-content-sha256",
+        HeaderValue::from_str(payload).expect("a hash is a header value"),
+    );
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&authorization).expect("a signature is a header value"),
+    );
+    Ok(())
+}
+
+/// The files under `workspace`, keyed by their relative path.
+fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
+    let mut found = HashMap::new();
+    if !workspace.exists() {
+        return Ok(found);
+    }
+    let mut pending = vec![workspace.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            // DirEntry metadata does not follow symlinks, so a link to a
+            // directory is journaled as the link it is.
+            let meta = entry.metadata().map_err(|error| error.to_string())?;
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() && !meta.is_symlink() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(workspace)
+                .map_err(|error| error.to_string())?
+                .to_string_lossy()
+                .to_string();
+            found.insert(
+                relative,
+                FileState {
+                    len: meta.len(),
+                    modified: meta.modified().unwrap_or(UNIX_EPOCH),
+                },
+            );
+        }
+    }
+    Ok(found)
+}
+
+/// Packs `paths` of `workspace` into one tar.zst under `staging`.
+fn pack_changed(
+    workspace: &Path,
+    staging: &Path,
+    paths: &[String],
+) -> Result<archive::Packed, Error> {
+    std::fs::create_dir_all(staging).map_err(|source| Error::Io {
+        context: "creating the journal staging directory".to_owned(),
+        source,
+    })?;
+    let spool = staging.join(format!("inc-{}.tar.zst", std::process::id()));
+    let file = std::fs::File::create(&spool).map_err(|source| Error::Io {
+        context: format!("creating {}", spool.display()),
+        source,
+    })?;
+    let hashing = archive::HashingWriter::new(file);
+    let mut encoder =
+        zstd::stream::write::Encoder::new(hashing, 3).map_err(|source| Error::Io {
+            context: "starting zstd".to_owned(),
+            source,
+        })?;
+    let result = (|| {
+        let mut builder = tar::Builder::new(&mut encoder);
+        builder.follow_symlinks(false);
+        for relative in paths {
+            let path = workspace.join(relative);
+            if path.symlink_metadata().is_ok() {
+                builder
+                    .append_path_with_name(&path, relative)
+                    .map_err(|source| Error::Io {
+                        context: format!("archiving {relative}"),
+                        source,
+                    })?;
+            }
+        }
+        builder.finish().map_err(|source| Error::Io {
+            context: "finishing the journal archive".to_owned(),
+            source,
+        })
+    })();
+    let hashing = encoder.finish().map_err(|source| Error::Io {
+        context: "finishing zstd".to_owned(),
+        source,
+    })?;
+    let (bytes, sha256) = hashing.finish()?;
+    result?;
+    Ok(archive::Packed {
+        path: spool,
+        bytes,
+        sha256,
+    })
+}
+
+/// Runs `restore-journal --manifest <presigned GET> [--object <presigned GET>]… [--dir <path>]`.
+///
+/// Downloads the manifest, then replays the chain it names — base first, then
+/// each increment in order — extracting every archive into `--dir` (default
+/// `/workspace`) and removing the paths each increment records as deleted
+/// (§8.7). Each `--object` URL is matched to its manifest entry by the key
+/// its path ends with, so the engine may hand the URLs over in any order.
+pub async fn restore_journal_command(args: &[String]) -> Result<(), Error> {
+    let (manifest_url, objects, dir) = parse_restore_args(args)?;
+    let summary = restore_journal(&manifest_url, &objects, &dir, &spool_dir()).await?;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({"objects": summary.objects, "bytes": summary.bytes}))
+            .expect("the result is JSON")
+    );
+    Ok(())
+}
+
+/// What one journal restore replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreSummary {
+    /// Archives extracted.
+    pub objects: u64,
+    /// Archive bytes downloaded.
+    pub bytes: u64,
+}
+
+/// Replays the chain the manifest names into `dir` (§8.7).
+///
+/// The base is extracted first, then each increment in manifest order; the
+/// paths an increment records as deleted are removed after it. Every archive
+/// is checked against the manifest's SHA-256 before the next one is applied.
+pub async fn restore_journal(
+    manifest_url: &Url,
+    objects: &[Url],
+    dir: &Path,
+    spool: &Path,
+) -> Result<RestoreSummary, Error> {
+    std::fs::create_dir_all(dir).map_err(|source| Error::Io {
+        context: format!("creating {}", dir.display()),
+        source,
+    })?;
+    let dir = dir.canonicalize().map_err(|source| Error::Io {
+        context: format!("resolving {}", dir.display()),
+        source,
+    })?;
+    let client = reqwest::Client::new();
+    let body = download(&client, manifest_url).await?;
+    let manifest: Manifest = serde_json::from_slice(&body)
+        .map_err(|error| Error::SnapshotRequest(format!("the journal manifest: {error}")))?;
+    let Some(chain) = manifest.restore_chain() else {
+        return Ok(RestoreSummary {
+            objects: 0,
+            bytes: 0,
+        });
+    };
+    let mut bytes = 0_u64;
+    let mut restored_objects = 0_u64;
+    for object in std::iter::once(&chain.base).chain(chain.increments.iter()) {
+        let url = object_url(objects, &object.key)?;
+        let restored = crate::snapshot::restore(&url, &dir, spool).await?;
+        if restored.sha256 != object.sha256 {
+            return Err(Error::Upload(format!(
+                "journal object {} restored as {}, the manifest says {}",
+                object.key, restored.sha256, object.sha256
+            )));
+        }
+        bytes += restored.bytes;
+        restored_objects += 1;
+        for path in &object.deleted {
+            remove_restored(&dir, path)?;
+        }
+    }
+    tracing::info!(
+        objects = restored_objects,
+        bytes,
+        dir = %dir.display(),
+        "restored the journal chain"
+    );
+    Ok(RestoreSummary {
+        objects: restored_objects,
+        bytes,
+    })
+}
+
+/// `--manifest` is required; `--object` repeats; `--dir` defaults to `/workspace`.
+fn parse_restore_args(args: &[String]) -> Result<(Url, Vec<Url>, PathBuf), Error> {
+    let mut manifest = None;
+    let mut objects = Vec::new();
+    let mut dir = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--manifest" => manifest = rest.next().cloned(),
+            "--object" => objects.push(
+                rest.next()
+                    .cloned()
+                    .ok_or_else(|| Error::SnapshotRequest("--object needs a URL".to_owned()))?,
+            ),
+            "--dir" => dir = rest.next().cloned(),
+            other => {
+                return Err(Error::SnapshotRequest(format!(
+                    "unknown restore-journal argument {other}"
+                )));
+            }
+        }
+    }
+    let manifest = parse_url(
+        manifest.ok_or_else(|| {
+            Error::SnapshotRequest("restore-journal requires --manifest <presigned URL>".to_owned())
+        })?,
+        "manifest",
+    )?;
+    let objects = objects
+        .into_iter()
+        .map(|url| parse_url(url, "object"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let dir = dir.map(PathBuf::from).unwrap_or_else(workspace_dir);
+    Ok((manifest, objects, dir))
+}
+
+/// One http(s) URL argument.
+fn parse_url(raw: String, what: &str) -> Result<Url, Error> {
+    let url: Url = raw.parse().map_err(|error: url::ParseError| {
+        Error::SnapshotRequest(format!("the {what} URL: {error}"))
+    })?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(Error::SnapshotRequest(format!(
+            "the {what} URL must be http(s)"
+        )));
+    }
+    Ok(url)
+}
+
+/// The presigned URL whose path ends with `key`.
+fn object_url(objects: &[Url], key: &str) -> Result<Url, Error> {
+    objects
+        .iter()
+        .find(|url| url.path().ends_with(&format!("/{key}")))
+        .cloned()
+        .ok_or_else(|| Error::SnapshotRequest(format!("no --object URL names {key}")))
+}
+
+/// GETs a presigned URL's body.
+async fn download(client: &reqwest::Client, url: &Url) -> Result<Bytes, Error> {
+    let response = client
+        .get(url.as_str())
+        .send()
+        .await
+        .map_err(|error| Error::Upload(format!("the journal manifest download: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::Upload(format!(
+            "the journal manifest download returned {}",
+            response.status()
+        )));
+    }
+    response
+        .bytes()
+        .await
+        .map_err(|error| Error::Upload(format!("the journal manifest download: {error}")))
+}
+
+/// Removes one path an increment recorded as deleted, refusing to leave `dir`.
+fn remove_restored(dir: &Path, relative: &str) -> Result<(), Error> {
+    let path = dir.join(relative);
+    if !path.starts_with(dir) || relative.split('/').any(|segment| segment == "..") {
+        return Err(Error::PathEscape {
+            entry: relative.to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a journaled deletion escapes the workspace",
+            ),
+        });
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io {
+            context: format!("removing {relative}"),
+            source,
+        }),
+    }
+}

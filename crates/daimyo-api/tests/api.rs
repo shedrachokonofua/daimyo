@@ -574,6 +574,7 @@ fn agent_spec() -> AgentSpec {
         schedules: Vec::new(),
         endpoints: BTreeMap::new(),
         sessions: None,
+        durability: None,
     }
 }
 
@@ -1978,6 +1979,7 @@ fn task_context() -> TaskContext {
         deadline: chrono::Utc::now(),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
         session: None,
+        resume: None,
     }
 }
 

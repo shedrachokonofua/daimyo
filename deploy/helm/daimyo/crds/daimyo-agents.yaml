@@ -51,6 +51,27 @@ spec:
                 description: What the agent does.
                 nullable: true
                 type: string
+              durability:
+                description: 'Durability of the agent''s tasks (§8.7); absent means `onLost: fail`.'
+                nullable: true
+                properties:
+                  maxResumes:
+                    description: Resumes a lost task gets before it ends `lost`; 1–10, default 3.
+                    format: uint8
+                    maximum: 255.0
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  onLost:
+                    default: fail
+                    description: |-
+                      What a lost instance does: `fail` (the default) ends the task `lost`;
+                      `resume` relaunches it from its journal.
+                    enum:
+                    - fail
+                    - resume
+                    type: string
+                type: object
               endpoints:
                 additionalProperties:
                   description: One named endpoint (§6.1, §15.3).

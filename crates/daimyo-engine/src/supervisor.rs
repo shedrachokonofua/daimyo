@@ -1277,6 +1277,7 @@ fn task_context(row: &tasks::TaskRow, config_version: u32) -> Result<TaskContext
         deadline: row.deadline,
         trigger: serde_json::from_value(row.trigger.clone()).map_err(|err| err.to_string())?,
         session: None,
+        resume: None,
     })
 }
 /// The delegation chain minted into the task token (§7.3).
@@ -1425,6 +1426,7 @@ mod tests {
                 by: "user:test".to_owned(),
             },
             session: None,
+            resume: None,
         };
         let grants = GrantsFile::new(
             task,

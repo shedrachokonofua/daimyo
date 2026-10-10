@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at FROM sessions WHERE id = $1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR agent = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR id < $4) ORDER BY id DESC LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -255,11 +255,37 @@
             "name": "ended_at"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "forked_from",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_from"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "forked_at_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_at_turn"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -285,8 +311,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "7adcfaaaa0fb94f3b6f8b60e3f513f62f7596607f00bd79733ee97984288091e"
+  "hash": "8314f08d21b23d7691c2cd884d3cb576fe2a7a0fa4b57b4d389e863ee11ca203"
 }

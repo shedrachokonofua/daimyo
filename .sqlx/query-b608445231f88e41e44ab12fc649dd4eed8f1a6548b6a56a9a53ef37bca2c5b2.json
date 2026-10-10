@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE tasks\n        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()\n        WHERE id IN (\n            SELECT id\n            FROM tasks\n            WHERE state = $3 AND deadline > now()\n              AND (lease_expires_at IS NULL OR lease_expires_at < now())\n            ORDER BY id\n            FOR UPDATE SKIP LOCKED\n            LIMIT $4\n        )\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files\n        ",
+  "query": "\n        UPDATE tasks\n        SET state = $2::text,\n            failure_reason = COALESCE($3::text, failure_reason),\n            result = COALESCE($4::jsonb, result),\n            blocked = COALESCE($5::jsonb, blocked),\n            backend_handle = COALESCE($6::jsonb, backend_handle),\n            lease_owner = COALESCE($7::text, lease_owner),\n            session_id = COALESCE($8::text, session_id),\n            failure_message = COALESCE($12::text, failure_message),\n            lease_expires_at = CASE\n                WHEN $9::timestamptz IS NULL THEN lease_expires_at ELSE $9::timestamptz\n            END,\n            updated_at = now(),\n            ended_at = CASE WHEN $10::boolean THEN now() ELSE ended_at END,\n            next_sequence = next_sequence + 1\n        WHERE id = $1 AND state = $11::text\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used,\n                  next_sequence - 1 AS \"sequence!\"\n        ",
   "describe": {
     "columns": [
       {
@@ -288,14 +288,39 @@
             "name": "files"
           }
         }
+      },
+      {
+        "ordinal": 26,
+        "name": "resumes_used",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "resumes_used"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "sequence!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "Timestamptz",
         "Text",
-        "Int8"
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Bool",
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -324,8 +349,10 @@
       false,
       true,
       true,
-      false
+      false,
+      false,
+      null
     ]
   },
-  "hash": "5ebc7e3516238e95e25d1fce78464a8ee5dc3f85e0c6919a45b56d8b4eddad8b"
+  "hash": "b608445231f88e41e44ab12fc649dd4eed8f1a6548b6a56a9a53ef37bca2c5b2"
 }

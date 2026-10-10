@@ -807,6 +807,7 @@ impl Guard {
                     None
                 },
             }),
+            resume: None,
         };
         Ok(TaskMessage {
             operation: turn
@@ -1295,6 +1296,7 @@ impl Guard {
                 self.row.owner.clone(),
             ),
             session: None,
+            resume: None,
         })
     }
 

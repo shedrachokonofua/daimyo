@@ -10,8 +10,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use daimyo_types::crd::{
-    AgentSpec, Condition, ConfigRef, Duration, GrantSpec, HarnessKind, OperationSpec, Resources,
-    SANDBOX_TTL_MAX_SECS, SandboxClassSpec, SchemaRef, WORKSPACE_MAX_BYTES,
+    AgentSpec, Condition, ConfigRef, DurabilitySpec, Duration, GrantSpec, HarnessKind,
+    OperationSpec, Resources, SANDBOX_TTL_MAX_SECS, SandboxClassSpec, SchemaRef,
+    WORKSPACE_MAX_BYTES,
 };
 use daimyo_types::ids::OperationName;
 
@@ -49,6 +50,8 @@ pub mod reason {
     pub const PROMPT_TEMPLATE_WITHOUT_HARNESS: &str = "PromptTemplateWithoutHarness";
     /// A grant reads an OpenBao secret outside the org's `spec.secrets.openbaoPath` (§7.5).
     pub const SECRET_OUTSIDE_ORG: &str = "SecretOutsideOrg";
+    /// `Agent.spec.durability.maxResumes` is outside 1–10 (§8.7).
+    pub const DURABILITY_INVALID: &str = "DurabilityInvalid";
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
     /// its `defaultTtl` exceeds its `maxTtl`.
     pub const LIMIT_EXCEEDED: &str = "LimitExceeded";
@@ -92,6 +95,8 @@ pub enum ConditionReason {
     PromptTemplateWithoutHarness,
     /// A grant secret path is not normalized or not under the org's OpenBao path.
     SecretOutsideOrg,
+    /// `Agent.spec.durability.maxResumes` is outside 1–10 (§8.7).
+    DurabilityInvalid,
 }
 
 impl ConditionReason {
@@ -113,6 +118,7 @@ impl ConditionReason {
             Self::SkillInvalid => reason::SKILL_INVALID,
             Self::PromptTemplateWithoutHarness => reason::PROMPT_TEMPLATE_WITHOUT_HARNESS,
             Self::SecretOutsideOrg => reason::SECRET_OUTSIDE_ORG,
+            Self::DurabilityInvalid => reason::DURABILITY_INVALID,
         }
     }
 }
@@ -311,6 +317,9 @@ pub struct CompiledRevision {
     pub sandboxes: Vec<String>,
     /// Operations of other agents this agent may call.
     pub calls: Vec<String>,
+    /// Durability of the agent's tasks (§8.7); `None` means `onLost: fail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<DurabilitySpec>,
     /// The bundle version this revision was compiled from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ConfigRef>,
@@ -419,6 +428,16 @@ pub async fn compile_revision(
         }
     }
 
+    if let Some(durability) = agent.durability
+        && let Some(max) = durability.max_resumes
+        && !(1..=10).contains(&max)
+    {
+        conditions.push(not_ready(
+            ConditionReason::DurabilityInvalid,
+            format!("durability.maxResumes {max} is outside 1–10 (§8.7)"),
+        ));
+    }
+
     let mut operations = Vec::with_capacity(served.len());
     for operation in &served {
         match compile_operation(operation, schemas).await {
@@ -456,6 +475,7 @@ pub async fn compile_revision(
         grants: agent.grants.clone(),
         sandboxes: agent.sandboxes.clone(),
         calls: agent.calls.clone(),
+        durability: agent.durability,
         config: agent.config.clone(),
         config_contents,
         content_hash: String::new(),
@@ -777,6 +797,7 @@ mod tests {
             schedules: Vec::new(),
             endpoints: BTreeMap::new(),
             sessions: None,
+            durability: None,
         }
     }
 

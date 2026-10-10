@@ -21,6 +21,12 @@
 **Owns:** `daimyo-engine` (`outcome` on CreateTask/SendMessage; grader loop: grader task with fresh context, feedback as next turn or re-task with `input.feedback`, `maxIterations`, verdict → `succeeded` or `failed/outcome`, grades in the task view), `daimyo-api`/MCP/CLI surfaces (`--rubric file.md`), built-in grader agent provisioning.
 **Tests:** pass on first grade; fail→feedback→pass; exhaust iterations → failed/outcome; grader spend counted in the budget; session turn with outcome uses the same pod.
 
+## Task D — Durable tasks (§8.7)
+
+**Owns:** `daimyo-types` (`AgentSpec.durability {onLost, maxResumes}`, `TaskContext.resume` + `InterruptedToolCall`, `tool_call.server`, `daimyo.task.resumed.v1`, the `GrantsFile.journal` sink), migration 0025 (`tasks.resumes_used`, `sessions.forked_from`/`forked_at_turn`), `daimyo-archive::journal` (the manifest/chain/segment layout, prefixes, fork filtering), the sidecar journal (`journal.rs`: `POST /journal/events|sync` + `GET /journal/manifest` on 15000, the interval sync, incremental workspace archives with compaction and deletions, SigV4 to the org bucket, the `restore-journal` init-container command, the MCP replay guard), `daimyo-engine` resume (the supervisor's `lost_or_resume`: budget, `daimyo.task.resumed.v1`, grants reuse through `Backend::read_grants`, journal restore and the `task.resume` message) and session fork (`POST /v1/sessions/{id}:fork {atTurn?}`), the launcher (`journal_restore` on `LaunchSpec`, the `restore-journal` init container, `read_grants`), the broker's `journal_sink`, both SDKs (journal posting, `ctx.resumed`, harness one-shot session persistence + native resume + the interrupted-call notice), and `daimyoctl sessions fork`.
+**Tests:** the sidecar journal round-trips against dev S3 (events flush on a tool result, the incremental chain carries changes and deletions, a restore replays base + increments, a resumed journal continues the sequence); the replay guard (an unsafe retry is answered `tool_interrupted` once, a read-only retry is forwarded, a different call passes); engine `tests/durable.rs` (a pod deleted mid-task is resumed within `maxResumes` and completes, `onLost: fail` keeps `lost`, an exhausted budget ends `lost`, the resume message carries the interrupted call); session fork (an independent session with the parent's context up to `atTurn`).
+**Spec:** the §8.7 decisions block (journal layout, the sink in the grants file, `restore-journal`, the replay guard), `DAIMYO_JOURNAL` in §13.3, `tool_call.server` in §13.4.
+
 ## Task E — Tool permission policies and approvals (§9.4)
 
 **Owns:** `daimyo-types` (policy types on `mcp` grants and `harness.tools`), sidecar policy engine (CEL `when` via a small embedded evaluator or a decision call to the API) + MCP `tools/call` hold, sidecar decision endpoint for harness permission hooks, harness runner wiring (Claude Code `--permission-prompt-tool` as a local MCP tool served by the sidecar, Codex approval policy, omp permissions), approvals generalization (workflow approvals and tool approvals share the `approvals` table, routes, MCP tools, CLI), `daimyo.approval.v1` events, audit.
@@ -30,34 +36,6 @@
 
 **Owns:** `IssuedGrant::S3` + broker mint, sidecar S3 endpoint (15007; SigV4 verify-free proxy that parses bucket/key from path-style and virtual-host requests, enforces prefixes with `self`/`owner` placeholders, re-signs with `aws-sigv4`, streams; handles ListObjectsV2 prefix checks, multipart upload, presign-free), launcher env (`AWS_ENDPOINT_URL`, dummy keys), files API + `files` table + lifecycle sweeper, mounts (`files: [{key|prefix, path}]` through the restore init container), MCP `files_*`, `session_send`/`task_create` `files`, Cedar `file::*`, `daimyoctl files`.
 **Tests:** `aws s3 cp`/`ls`/multipart through the sidecar inside a test container (or the Rust `aws-sdk-s3` client in-process) against dev S3; prefix escape → AccessDenied; placeholder resolution; mount copies files before the agent starts; presigned upload/download round trip.
-
-### Built
-
-| Piece | Where | Sha |
-|---|---|---|
-| `IssuedGrant::S3`, broker mint resolving `<self>`/`<owner>` to concrete prefixes, launcher `AWS_ENDPOINT_URL`/`AWS_REGION`/dummy keys | `daimyo-types` grants+crd, `daimyo-broker`, supervisor + session env | `119e81f` |
-| Sidecar S3 endpoint on `127.0.0.1:15007`: path-style and virtual-hosted parsing, bucket + prefix + access check, `ListObjectsV2` prefix check, SigV4 re-sign, 403 `AccessDenied` otherwise | `bins/daimyo-sidecar/src/s3.rs` | `119e81f` |
-| Bodies stream in **both** directions: the signature carries `UNSIGNED-PAYLOAD` instead of a digest, and a request whose `Content-Length` passes the §17 cap is refused before its body is read | `s3.rs::forward` | `ae29c52` |
-| Files API: presigned upload / list / download / `:complete` / delete, `files` table (0022), quotas (1 GiB object, 100 GiB + 100 000 per org), 30-day `expiresAt` cap, audit row per mutation | `daimyo-api/src/routes/files.rs`, `daimyo-engine/src/files.rs`, `daimyo-store/src/files.rs` | `9f48e43` |
-| Expiry sweeper: runs on the broker sweep tick **under `LockKey::Sweeps`** (new `SweepTick` hook on `task_sweeper`), deletes the object and the row, audits each delete as `daimyo:sweeper` | `daimyo-broker/src/sweep.rs`, `wiring.rs`, `files.rs::sweep_expired` | `ae29c52` |
-| Cedar `file::read/write/delete` on a `File` resource; **stricter task rule**: a task reads what its caller could read and writes only `agents/<agent>/home/` + `tasks/<id>/` | `daimyo-authz` baseline+schema+entities | `1b31acb` |
-| Task file inputs end to end: `files: [{key\|prefix, path}]` on `task_create`, admission checks shape + read authz + existence + the 1 GiB total, `tasks.files` (0027), presigned at **launch** so a queued or adopted task gets fresh URLs, `fetch-inputs` init container after `restore-workspace`, sidecar `inputs` command writes `/workspace/inputs`, `task.json` names them | `daimyo-types/src/files.rs`, `admission.rs`, `supervisor.rs`, `daimyo-launcher`, `bins/daimyo-sidecar/src/inputs.rs`, `daimyo-archive` | `2472482`, `3f79eb2` |
-
-**Decisions worth keeping:**
-
-- Cedar 4.13 has no string-prefix match (`startsWith` is not an extension function), so a `File` entity carries `prefixes` — every directory prefix of its key — and the task rules test `resource.prefixes.contains(principal.agent_home)`.
-- A task's caller is the **outermost link of its token's act chain**. `row_act` names the creator only when the stored chain does not already head with them: a task creator's chain already does (`act_chain` names the actor first), a user or service creator stores none. The Task entity exposes it as `caller`.
-- The files API authorizes against the **row's** owner, not the requester's `sub`; using the requester made the owner rule trivially true for every object.
-- Existence and size come from a 1-byte ranged GET, not a prefix LIST: it needs only object-level access, which is all a scoped credential may have.
-- Inputs are presigned at launch, never at admission — a presigned URL lives 10 minutes and a task may queue longer.
-
-### Open
-
-- **Session inputs**: `SendMessage.files`, and the hot-pod case — a turn carrying inputs the running pod never fetched must restart the pod (snapshot, relaunch with restore + `fetch-inputs`) rather than drop them silently.
-- **MCP** `files_upload` (inline body to 10 MiB, else the presigned URL), `files_list`, `files_get`, and the `files` param on `task_create`/`session_send`.
-- **`daimyoctl files ls|put|get|rm`.**
-- A live `aws s3 cp`/multipart round trip through the sidecar against dev S3. The sidecar's bucket, prefix, `..`, encoded-slash and read-only rules are unit-tested; the re-signed streaming path is exercised only by the presigned-URL tests so far.
-- Disposable-install verification with the in-install e2e S3.
 
 ## Task G — Memory stores (§11c.3)
 

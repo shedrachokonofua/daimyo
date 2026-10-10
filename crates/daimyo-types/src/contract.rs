@@ -44,6 +44,11 @@ pub struct TaskContext {
     /// rather than null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionContext>,
+    /// Resume information for a durable task or session turn whose instance
+    /// was lost and relaunched (§8.7). Absent on a first launch: the key is
+    /// absent rather than null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<TaskResume>,
 }
 
 /// The `session` object of a session turn's `TaskContext` (§11a.4).
@@ -102,6 +107,47 @@ pub struct SessionHistoryEntry {
     pub result: Option<Value>,
 }
 
+/// The `resume` object of a relaunched durable task's `TaskContext` (§8.7).
+///
+/// It names the journal the pod restores from, the last committed event
+/// sequence, and the tool call the crash interrupted, when one was in
+/// flight. Event sequence numbers continue without gaps or repeats: the
+/// resumed agent's first event is `last_event + 1`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskResume {
+    /// The sequence of the last event the journal committed.
+    pub last_event: u64,
+    /// The tool call the crash interrupted, when one was in flight (§8.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<InterruptedToolCall>,
+    /// The journal's location in the org bucket, e.g.
+    /// `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/journal/`.
+    pub journal: String,
+}
+
+/// A tool call the crash interrupted, as the resumed agent receives it (§8.7).
+///
+/// The call is re-run only when it is known to be safe; otherwise the agent
+/// receives a `tool_interrupted` result naming the call and any output
+/// already journaled, and decides itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptedToolCall {
+    /// The call's id, as its `tool_call` event carried it.
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// Tool arguments.
+    pub args: Value,
+    /// The MCP grant the call targeted, when it was an MCP tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Any output already journaled for the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+}
+
 /// What kind of change a `file_change` event describes (§13.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +182,10 @@ pub enum AgentEvent {
         name: String,
         /// Tool arguments.
         args: Value,
+        /// The MCP grant the call targets, when it is an MCP tool; the
+        /// replay guard of a resumed pod matches on it (§8.7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
     },
     /// A tool call finished.
     ToolResult {
@@ -313,6 +363,7 @@ mod tests {
             deadline: "2026-10-06T21:15:00Z".parse().unwrap(),
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             session: None,
+            resume: None,
         }
     }
 
@@ -352,6 +403,7 @@ mod tests {
                     id: "t1".into(),
                     name: "read".into(),
                     args: json!({"path": "a"}),
+                    server: None,
                 },
                 "tool_call",
             ),

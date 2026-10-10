@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files\n        FROM tasks\n        WHERE ($1::text IS NULL OR org_id = $1)\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR agent = $3)\n          AND ($4::text IS NULL OR state = $4)\n          AND ($5::text IS NULL OR id < $5)\n        ORDER BY id DESC\n        LIMIT $6\n        ",
+  "query": "\n        UPDATE tasks\n        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()\n        WHERE id IN (\n            SELECT id\n            FROM tasks\n            WHERE state = $3 AND deadline > now()\n              AND (lease_expires_at IS NULL OR lease_expires_at < now())\n            ORDER BY id\n            FOR UPDATE SKIP LOCKED\n            LIMIT $4\n        )\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used\n        ",
   "describe": {
     "columns": [
       {
@@ -288,14 +288,23 @@
             "name": "files"
           }
         }
+      },
+      {
+        "ordinal": 26,
+        "name": "resumes_used",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "resumes_used"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Text",
-        "Text",
+        "Timestamptz",
         "Text",
         "Int8"
       ]
@@ -326,8 +335,9 @@
       false,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "b7a9e71ecd2d3e37f7b30eedc63bc06d7d1a29bf74e4a1174ad2ba30ec086414"
+  "hash": "1791c5621e6df3f8bbc1d95bc4276a5bb40adb33aaa3408c4233ba891f05aa2d"
 }

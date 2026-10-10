@@ -482,6 +482,7 @@ fn agent_spec() -> AgentSpec {
         schedules: Vec::new(),
         endpoints: Default::default(),
         sessions: None,
+        durability: None,
     }
 }
 

@@ -58,6 +58,8 @@ macro_rules! session_row {
             created_at: row.created_at,
             updated_at: row.updated_at,
             ended_at: row.ended_at,
+            forked_from: row.forked_from,
+            forked_at_turn: row.forked_at_turn,
         })
     }};
 }
@@ -111,6 +113,10 @@ pub struct SessionRow {
     pub updated_at: DateTime<Utc>,
     /// When the session reached `closed`.
     pub ended_at: Option<DateTime<Utc>>,
+    /// The session this one was forked from (§8.7); `None` for an original.
+    pub forked_from: Option<String>,
+    /// The parent turn the fork's copied context ends at (§8.7).
+    pub forked_at_turn: Option<i32>,
 }
 
 impl SessionRow {
@@ -196,7 +202,8 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
-                lease_owner, lease_expires_at, created_at, updated_at, ended_at \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn \
          FROM sessions WHERE id = $1",
         id.as_str()
     )
@@ -211,7 +218,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
-                lease_owner, lease_expires_at, created_at, updated_at, ended_at \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn \
          FROM sessions \
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR agent = $2) \
@@ -455,7 +463,8 @@ pub async fn claim_hot(
          RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
                    idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
                    snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
-                   lease_owner, lease_expires_at, created_at, updated_at, ended_at",
+                   lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                   forked_from, forked_at_turn",
         owner,
         expires_at,
         limit
@@ -474,7 +483,8 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
                 idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
                 snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
-                lease_owner, lease_expires_at, created_at, updated_at, ended_at \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn \
          FROM sessions \
          WHERE state = 'hot' AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
@@ -509,7 +519,7 @@ pub async fn next_pending_turn(
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used \
          FROM tasks \
          WHERE session_id = $1 AND state = 'pending' \
          ORDER BY created_at, id LIMIT 1",
@@ -529,7 +539,7 @@ pub async fn turns(conn: &mut PgConnection, session: &SessionId) -> Result<Vec<T
         "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, \
                 input, result, blocked, trigger, principal, act, deadline, lease_owner, \
                 lease_expires_at, backend_handle, session_id, created_at, updated_at, \
-                ended_at, next_sequence, a2a_task_id, failure_message, files \
+                ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used \
          FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
         session.as_str()
     )
@@ -650,6 +660,28 @@ async fn lock_log(conn: &mut PgConnection, session: &SessionId) -> Result<(Strin
         id: session.to_string(),
     })?;
     Ok((row.org_id, row.next_sequence))
+}
+
+/// Records the fork lineage of a session created by `:fork` (§8.7).
+///
+/// Called in the fork's creation transaction, after [`insert`]; the columns
+/// stay NULL for an original session.
+pub async fn set_fork(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    from: &SessionId,
+    at_turn: i32,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET forked_from = $2, forked_at_turn = $3, updated_at = now() \
+         WHERE id = $1",
+        id.as_str(),
+        from.as_str(),
+        at_turn
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Copies the missing turn events from `next` on, turns in queue order and

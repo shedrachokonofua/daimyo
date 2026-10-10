@@ -14,6 +14,8 @@ pub const TASK_STATE_V1: &str = "daimyo.task.state.v1";
 pub const TASK_EVENT_V1: &str = "daimyo.task.event.v1";
 /// CloudEvent type: an artifact was stored (§12.1).
 pub const TASK_ARTIFACT_V1: &str = "daimyo.task.artifact.v1";
+/// CloudEvent type: a durable task was relaunched from its journal (§8.7).
+pub const TASK_RESUMED_V1: &str = "daimyo.task.resumed.v1";
 /// CloudEvent type: a workflow run changed state (§12.1).
 pub const WORKFLOW_RUN_V1: &str = "daimyo.workflow.run.v1";
 /// CloudEvent type: a workflow step changed state (§12.1).

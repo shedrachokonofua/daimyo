@@ -26,6 +26,7 @@ use tracing::Instrument;
 use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
 use crate::error::Error;
 use crate::grants::GrantsWatch;
+use crate::journal::{self, JournalHandle};
 use crate::proxy::{self, Clients, ProxyBody};
 
 /// How long a draining connection may outlive SIGTERM before the process exits.
@@ -42,6 +43,8 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         config.grants_path.clone(),
         config.grants.clone(),
     ));
+    // The journal of a durable task or a session (section 8.7); absent otherwise.
+    let journal = journal::open(config.grants.journal.clone()).await?;
 
     // Readiness binds and starts serving before any proxy port, so a probe
     // during startup sees 503 rather than a refused connection, and a later
@@ -49,6 +52,12 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     let readiness = bind(readiness_addr()).await?;
     let ready = Arc::new(AtomicBool::new(false));
     let local = LocalSet::new();
+    // The journal's own sync loop (section 8.7): it archives the workspace on
+    // its interval even while the agent posts no events.
+    if let Some(handle) = journal.clone() {
+        let journal_shutdown = shutdown.clone();
+        local.spawn_local(journal::run(handle, journal_shutdown));
+    }
     let readiness_flag = Arc::clone(&ready);
     let drain = drain_rx.clone();
 
@@ -63,10 +72,13 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             Some(serving_tx),
             move |stream| {
                 let ready = Arc::clone(&readiness_flag);
+                let journal = journal.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
-                        service_fn(move |request| readiness_response(Arc::clone(&ready), request)),
+                        service_fn(move |request| {
+                            readiness_response(Arc::clone(&ready), journal.clone(), request)
+                        }),
                     )
                     .into_owned()
             },
@@ -297,8 +309,14 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch) -> Listener {
 /// Answers one readiness probe: 200 on `/readyz` once bound, 503 before, 404 otherwise.
 async fn readiness_response(
     ready: Arc<AtomicBool>,
+    journal: Option<JournalHandle>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    // The journal shares the readiness port (section 8.7): the agent reaches it
+    // at 127.0.0.1:15000 and nothing else binds there.
+    if request.uri().path().starts_with("/journal/") {
+        return Ok(journal::serve(&journal, request).await);
+    }
     let response = if request.uri().path() == "/readyz" {
         if ready.load(Ordering::Acquire) {
             Response::new(Full::new(Bytes::from_static(b"ok")))

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND (lease_expires_at IS NULL OR lease_expires_at < now()) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE state = 'hot' AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 ORDER BY last_activity_at",
   "describe": {
     "columns": [
       {
@@ -255,13 +255,33 @@
             "name": "ended_at"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "forked_from",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_from"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "forked_at_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_at_turn"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Timestamptz",
-        "Int8"
+        "Timestamptz"
       ]
     },
     "nullable": [
@@ -287,8 +307,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "62625a29f786d85e1627d35494c56b1f063363e6d0c0213ab7c7fd352ae60e4d"
+  "hash": "5a57664a7f1ea3a74a3e550e10370beaff2cb7cafc7249fdf928c4c48e52e8d1"
 }

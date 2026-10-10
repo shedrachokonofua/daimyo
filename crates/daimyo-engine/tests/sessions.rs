@@ -310,6 +310,7 @@ async fn seed(
         }],
         sandboxes: Vec::new(),
         calls: Vec::new(),
+        durability: None,
         config: Some(ConfigRef {
             bundle: "marrow".into(),
             version: 7,
@@ -334,6 +335,7 @@ async fn seed(
             grants: Vec::new(),
             sandboxes: Vec::new(),
             calls: Vec::new(),
+            durability: None,
             triggers: Vec::new(),
             schedules: Vec::new(),
             endpoints: Default::default(),

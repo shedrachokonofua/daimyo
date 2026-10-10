@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at FROM sessions WHERE state = 'hot' AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 ORDER BY last_activity_at",
+  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND (lease_expires_at IS NULL OR lease_expires_at < now()) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn",
   "describe": {
     "columns": [
       {
@@ -255,11 +255,35 @@
             "name": "ended_at"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "forked_from",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_from"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "forked_at_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_at_turn"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Timestamptz"
+        "Text",
+        "Timestamptz",
+        "Int8"
       ]
     },
     "nullable": [
@@ -285,8 +309,10 @@
       true,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "3ba105bbfc968f20036aa051a071122f6ef453645050764d9097e29704296eb5"
+  "hash": "a4f174d4bd2b3578ca13915dbc137af0eb5d9f212915271bc3657f0d52f08be7"
 }

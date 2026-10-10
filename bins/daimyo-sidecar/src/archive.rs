@@ -338,14 +338,14 @@ fn symlink(target: &Path, link: &Path) -> io::Result<()> {
 }
 
 /// Counts and hashes every byte written, and stops at [`MAX_ARCHIVE_BYTES`].
-struct HashingWriter<W> {
+pub(crate) struct HashingWriter<W> {
     inner: W,
     hash: Sha256,
     bytes: u64,
 }
 
 impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             hash: Sha256::new(),
@@ -353,7 +353,7 @@ impl<W: Write> HashingWriter<W> {
         }
     }
 
-    fn finish(self) -> Result<(u64, String), Error> {
+    pub(crate) fn finish(self) -> Result<(u64, String), Error> {
         Ok((self.bytes, hex::encode(self.hash.finalize())))
     }
 }

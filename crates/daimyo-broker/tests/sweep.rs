@@ -190,6 +190,7 @@ fn context() -> TaskContext {
         deadline: Utc::now() + chrono::Duration::minutes(30),
         trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
         session: None,
+        resume: None,
     }
 }
 

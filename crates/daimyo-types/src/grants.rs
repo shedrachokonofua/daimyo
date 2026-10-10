@@ -20,14 +20,63 @@ pub struct GrantsFile {
     pub task: TaskId,
     /// The issued grants.
     pub grants: Vec<IssuedGrant>,
+    /// The journal sink the sidecar streams progress to (§8.7); absent for
+    /// tasks and sessions that do not journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<JournalSink>,
 }
 
 impl GrantsFile {
     /// Builds a grants file for `task`.
     pub fn new(task: TaskId, grants: Vec<IssuedGrant>) -> Self {
-        Self { task, grants }
+        Self {
+            task,
+            grants,
+            journal: None,
+        }
+    }
+
+    /// Sets the journal sink (§8.7).
+    pub fn with_journal(mut self, journal: JournalSink) -> Self {
+        self.journal = Some(journal);
+        self
     }
 }
+
+/// Where and how the sidecar journals a running task's or session's progress
+/// (§8.7).
+///
+/// The engine writes this into the grants Secret. The sidecar streams the
+/// agent's events and the workspace's changed files to the org bucket under
+/// `prefix` as they happen; on a resumed pod the replay guard refuses a
+/// re-run of the interrupted tool call unless it is known to be safe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalSink {
+    /// Upstream S3 endpoint, path-style.
+    pub endpoint: url::Url,
+    /// Signing region.
+    pub region: String,
+    /// The org bucket.
+    pub bucket: String,
+    /// Journal prefix, ending in `/`, e.g.
+    /// `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/journal/`.
+    pub prefix: String,
+    /// Access key id of the server-held credential.
+    pub access_key_id: String,
+    /// Secret access key of the server-held credential.
+    pub secret_access_key: SecretString,
+    /// Longest time between incremental syncs, in seconds (default 5, §8.7).
+    pub interval_secs: u64,
+    /// The sequence number the next journaled event gets: 1 on a first
+    /// launch, the journal's committed sequence + 1 on a resume (§8.7).
+    pub start_sequence: u64,
+    /// The tool call a crash interrupted, which the replay guard enforces
+    /// on this pod (§8.7); absent on a first launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_guard: Option<crate::contract::InterruptedToolCall>,
+}
+
 /// A credential the sidecar proxies on behalf of the agent (§9.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

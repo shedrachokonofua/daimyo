@@ -82,6 +82,7 @@ fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
             },
         )]),
         sessions: None,
+        durability: None,
     }
 }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used\n        FROM tasks\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -288,6 +288,17 @@
             "name": "files"
           }
         }
+      },
+      {
+        "ordinal": 26,
+        "name": "resumes_used",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "resumes_used"
+          }
+        }
       }
     ],
     "parameters": {
@@ -321,8 +332,9 @@
       false,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "64158d57d387323768ba684961f442be831464ec5c64235ec45d5c9759d089c3"
+  "hash": "8f0f47e11936ad9907e85364be8cdef22a08393993ea3655abd1603719de8b50"
 }

@@ -883,6 +883,45 @@ impl SessionsSpec {
     }
 }
 
+/// What the loss of a task's own instance does to the task (§8.7).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OnLost {
+    /// The task ends `lost`, as before durability (§8.5).
+    #[default]
+    Fail,
+    /// The engine relaunches the task on a new pod with its journal (§8.7).
+    Resume,
+}
+
+/// `Agent.spec.durability`: how the agent's tasks survive the loss of their
+/// own VM (§8.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DurabilitySpec {
+    /// What a lost instance does: `fail` (the default) ends the task `lost`;
+    /// `resume` relaunches it from its journal.
+    #[serde(default)]
+    pub on_lost: OnLost,
+    /// Resumes a lost task gets before it ends `lost`; 1–10, default 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_resumes: Option<u8>,
+}
+
+impl DurabilitySpec {
+    /// The resume budget, defaulting to 3 (§8.7).
+    pub fn max_resumes_or_default(self) -> u8 {
+        self.max_resumes.unwrap_or(3)
+    }
+
+    /// Whether a lost instance resumes the task instead of ending it `lost`.
+    pub fn resumes(self) -> bool {
+        self.on_lost == OnLost::Resume
+    }
+}
+
 /// The coding-agent CLI a declarative agent runs on (§6.3).
 #[derive(
     Clone,
@@ -1144,6 +1183,9 @@ pub struct AgentSpec {
     /// Session support (§11a.1); absent means one-shot tasks only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<SessionsSpec>,
+    /// Durability of the agent's tasks (§8.7); absent means `onLost: fail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<DurabilitySpec>,
 }
 
 /// The contract version an `Agent` without `contract` runs (§13).

@@ -280,6 +280,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
             }],
             sandboxes: Vec::new(),
             calls: Vec::new(),
+            durability: None,
             config: Some(ConfigRef {
                 bundle: "marrow".to_owned(),
                 version: 7,

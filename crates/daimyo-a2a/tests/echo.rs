@@ -27,6 +27,7 @@ fn message(input: Value) -> TaskMessage {
                 by: "user:test".to_owned(),
             },
             session: None,
+            resume: None,
         },
     }
 }

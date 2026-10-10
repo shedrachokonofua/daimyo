@@ -10,6 +10,7 @@
 mod archive;
 mod audit;
 mod error;
+pub mod journal;
 mod jsonl;
 mod record;
 mod session;

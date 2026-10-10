@@ -1,0 +1,371 @@
+//! Journal tests against the dev S3, plus the replay guard's verdicts (§8.7).
+//!
+//! `DAIMYO_TEST_S3_URL` (default `http://127.0.0.1:9000`) and the dev bucket
+//! `daimyo-dev` must be reachable, as for `snapshot_tests`. Each test journals
+//! under its own prefix, so they run in parallel.
+
+use std::path::Path;
+
+use daimyo_archive::journal::{MANIFEST_KEY, Manifest};
+use daimyo_archive::{DEFAULT_PRESIGN_TTL, ObjectStores, SessionWorkspace, StorageConfig};
+use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
+use daimyo_types::grants::{JournalSink, SecretString};
+use serde_json::json;
+
+use crate::journal::{self, GuardAnswer, IncomingEvent, Journal};
+
+/// The dev bucket the snapshot tests use.
+const BUCKET: &str = "daimyo-dev";
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "daimyo-journal-{}-{}-{}",
+            label,
+            std::process::id(),
+            ulid::Ulid::generate()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A sink against the dev S3 with a unique prefix.
+fn sink(prefix: &str, start_sequence: u64, guard: Option<InterruptedToolCall>) -> JournalSink {
+    let storage = StorageConfig::from_env();
+    JournalSink {
+        endpoint: storage.endpoint.parse().expect("the endpoint is a URL"),
+        region: storage.region,
+        bucket: BUCKET.to_owned(),
+        prefix: prefix.to_owned(),
+        access_key_id: storage.access_key_id,
+        secret_access_key: SecretString::new(storage.secret_access_key),
+        interval_secs: 5,
+        start_sequence,
+        resume_guard: guard,
+    }
+}
+
+/// A fresh journal prefix.
+fn prefix() -> String {
+    format!("tasks/test/journal/{}/journal/", ulid::Ulid::generate())
+}
+
+/// Opens a journal over `workspace` with its own staging dir.
+async fn open(prefix: &str, start_sequence: u64, workspace: &Path) -> (Journal, TempDir) {
+    let staging = TempDir::new("staging");
+    let journal = Journal::open(
+        sink(prefix, start_sequence, None),
+        workspace.to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .expect("the journal opens");
+    (journal, staging)
+}
+
+/// One posted event.
+fn posted(event: AgentEvent) -> IncomingEvent {
+    IncomingEvent { turn: None, event }
+}
+
+fn text(body: &str) -> AgentEvent {
+    AgentEvent::Text {
+        text: body.to_owned(),
+    }
+}
+
+fn tool_call(id: &str) -> AgentEvent {
+    AgentEvent::ToolCall {
+        id: id.to_owned(),
+        name: "shell".to_owned(),
+        args: json!({"command": "echo hi"}),
+        server: None,
+    }
+}
+
+fn tool_result(id: &str) -> AgentEvent {
+    AgentEvent::ToolResult {
+        id: id.to_owned(),
+        ok: true,
+        summary: "hi".to_owned(),
+    }
+}
+
+/// The manifest a fresh journal adopts from `prefix`.
+async fn adopted(prefix: &str, workspace: &Path) -> Manifest {
+    let (journal, _staging) = open(prefix, 1, workspace).await;
+    journal.manifest().clone()
+}
+
+/// A presigned GET of one journal object.
+async fn presign(key: &str) -> url::Url {
+    SessionWorkspace::new(ObjectStores::new(&StorageConfig::from_env()))
+        .presign_key(BUCKET, key, DEFAULT_PRESIGN_TTL, http::Method::GET)
+        .await
+        .expect("the object presigns")
+}
+
+#[tokio::test]
+async fn a_tool_result_commits_the_events_and_the_workspace() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("notes.txt"), b"alpha").unwrap();
+    std::fs::create_dir_all(workspace.path().join(".daimyo/harness")).unwrap();
+    std::fs::write(
+        workspace.path().join(".daimyo/harness/sessions.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+    // A lone text event waits for the interval: nothing is committed yet.
+    let last = journal
+        .append(vec![posted(text("thinking"))])
+        .await
+        .unwrap();
+    assert_eq!(last, 0);
+    // The tool result flushes the events and archives the workspace.
+    let last = journal
+        .append(vec![posted(tool_call("t1")), posted(tool_result("t1"))])
+        .await
+        .unwrap();
+    assert_eq!(last, 3);
+
+    let manifest = adopted(&prefix, workspace.path()).await;
+    assert_eq!(manifest.last_sequence, 3);
+    assert_eq!(manifest.segments.len(), 1);
+    assert_eq!(manifest.segments[0].first_sequence, 1);
+    assert_eq!(manifest.segments[0].last_sequence, 3);
+    let chain = manifest.restore_chain().expect("a chain");
+    assert!(chain.increments.is_empty(), "the first archive is a base");
+
+    // The segment holds the three events with their sequences.
+    let segment = presign(&manifest.segments[0].key).await;
+    let body = reqwest::get(segment).await.unwrap().bytes().await.unwrap();
+    let lines: Vec<daimyo_archive::journal::JournalLine> = String::from_utf8(body.to_vec())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].sequence, 1);
+    assert_eq!(lines[2].sequence, 3);
+    assert_eq!(lines[2].event["type"], "tool_result");
+}
+
+#[tokio::test]
+async fn a_restore_replays_the_chain_with_changes_and_deletions() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("keep.txt"), b"v1").unwrap();
+    std::fs::write(workspace.path().join("gone.txt"), b"bye").unwrap();
+
+    let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+    journal
+        .append(vec![posted(tool_result("t1"))])
+        .await
+        .unwrap();
+    // A later turn: one file changes, one is deleted.
+    std::fs::write(workspace.path().join("keep.txt"), b"v2-longer").unwrap();
+    std::fs::remove_file(workspace.path().join("gone.txt")).unwrap();
+    journal
+        .append(vec![posted(tool_result("t2"))])
+        .await
+        .unwrap();
+
+    let manifest = adopted(&prefix, workspace.path()).await;
+    let chain = manifest.restore_chain().expect("a chain");
+    assert_eq!(chain.increments.len(), 1, "the second sync is an increment");
+    assert_eq!(chain.increments[0].deleted, vec!["gone.txt".to_owned()]);
+
+    let restored = TempDir::new("restored");
+    let mut objects = vec![presign(&chain.base.key).await];
+    for increment in &chain.increments {
+        objects.push(presign(&increment.key).await);
+    }
+    let summary = journal::restore_journal(
+        &presign(&format!("{prefix}{MANIFEST_KEY}")).await,
+        &objects,
+        restored.path(),
+        TempDir::new("spool").path(),
+    )
+    .await
+    .expect("the chain restores");
+    assert_eq!(summary.objects, 2);
+    assert_eq!(
+        std::fs::read(restored.path().join("keep.txt")).unwrap(),
+        b"v2-longer",
+        "the increment's content wins"
+    );
+    assert!(
+        !restored.path().join("gone.txt").exists(),
+        "the recorded deletion is applied"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_journal_continues_the_sequence_and_the_chain() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("a.txt"), b"one").unwrap();
+
+    let (mut first, _staging) = open(&prefix, 1, workspace.path()).await;
+    first
+        .append(vec![
+            posted(text("before the crash")),
+            posted(tool_result("t1")),
+        ])
+        .await
+        .unwrap();
+    let committed = first.manifest().last_sequence;
+    assert_eq!(committed, 2);
+
+    // The engine relaunches the pod: a new journal adopts the manifest and
+    // continues the numbering where the crash left off.
+    let (mut second, _staging) = open(&prefix, committed + 1, workspace.path()).await;
+    assert_eq!(
+        second.manifest().segments.len(),
+        1,
+        "the segment is adopted"
+    );
+    second
+        .append(vec![posted(tool_result("t2"))])
+        .await
+        .unwrap();
+
+    let manifest = adopted(&prefix, workspace.path()).await;
+    assert_eq!(manifest.last_sequence, 3);
+    assert_eq!(manifest.segments.len(), 2);
+    assert_eq!(manifest.segments[1].first_sequence, 3, "no gap, no repeat");
+    assert_eq!(
+        manifest.chains.len(),
+        2,
+        "the resumed pod starts a fresh base generation"
+    );
+}
+
+#[tokio::test]
+async fn the_guard_answers_an_unsafe_retry_as_interrupted_once() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    let staging = TempDir::new("staging");
+    let call = InterruptedToolCall {
+        id: "t1".to_owned(),
+        name: "shell".to_owned(),
+        args: json!({"command": "echo hi"}),
+        server: Some("tools".to_owned()),
+        output: Some(json!("partial")),
+    };
+    let mut journal = Journal::open(
+        sink(&prefix, 1, Some(call.clone())),
+        workspace.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .unwrap();
+
+    // Before the server's tools are known, the call is not known to be safe.
+    journal.learn(
+        "tools",
+        &[crate::journal::ListedTool {
+            name: "shell".to_owned(),
+            annotations: crate::journal::ListedAnnotations {
+                read_only_hint: Some(false),
+                idempotent_hint: None,
+            },
+        }],
+    );
+    match journal.claim("tools", "shell", &json!({"command": "echo hi"})) {
+        Some(GuardAnswer::Interrupted(result)) => {
+            assert_eq!(result["interrupted"], true);
+            assert_eq!(result["id"], "t1");
+            assert_eq!(result["output"], "partial");
+        }
+        _ => panic!("an unsafe retry is interrupted"),
+    }
+    // The guard stands down: the agent's own next call passes through.
+    assert!(
+        journal
+            .claim("tools", "shell", &json!({"command": "echo hi"}))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_guard_forwards_a_read_only_retry() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    let staging = TempDir::new("staging");
+    let call = InterruptedToolCall {
+        id: "t1".to_owned(),
+        name: "read".to_owned(),
+        args: json!({"path": "a"}),
+        server: Some("tools".to_owned()),
+        output: None,
+    };
+    let mut journal = Journal::open(
+        sink(&prefix, 1, Some(call)),
+        workspace.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .unwrap();
+    journal.learn(
+        "tools",
+        &[crate::journal::ListedTool {
+            name: "read".to_owned(),
+            annotations: crate::journal::ListedAnnotations {
+                read_only_hint: Some(true),
+                idempotent_hint: None,
+            },
+        }],
+    );
+    assert!(matches!(
+        journal.claim("tools", "read", &json!({"path": "a"})),
+        Some(GuardAnswer::Forward)
+    ));
+}
+
+#[tokio::test]
+async fn a_different_call_is_the_agents_own() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    let staging = TempDir::new("staging");
+    let call = InterruptedToolCall {
+        id: "t1".to_owned(),
+        name: "shell".to_owned(),
+        args: json!({"command": "echo hi"}),
+        server: Some("tools".to_owned()),
+        output: None,
+    };
+    let mut journal = Journal::open(
+        sink(&prefix, 1, Some(call)),
+        workspace.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        journal
+            .claim("tools", "shell", &json!({"command": "echo there"}))
+            .is_none()
+    );
+    assert!(
+        journal
+            .claim("other", "shell", &json!({"command": "echo hi"}))
+            .is_none()
+    );
+}

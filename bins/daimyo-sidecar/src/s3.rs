@@ -336,7 +336,7 @@ fn upstream_uri(upstream: &http::Uri, path: &str, query: &str) -> Result<http::U
 }
 
 /// Sorts and encodes the query the way SigV4 requires.
-fn canonical_query(query: &str) -> String {
+pub(crate) fn canonical_query(query: &str) -> String {
     if query.is_empty() {
         return String::new();
     }
@@ -369,7 +369,7 @@ fn uri_encode(value: &str) -> String {
 }
 
 /// The SigV4 signing key for `date` and `region`.
-fn signing_key(secret: &str, date: &str, region: &str) -> Hmac<Sha256> {
+pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> Hmac<Sha256> {
     let prefixed = format!("AWS4{secret}");
     let mut mac = hmac_key(prefixed.as_bytes());
     mac = hmac_key(&mac.chain_update(date.as_bytes()).finalize().into_bytes());
@@ -384,7 +384,7 @@ fn hmac_key(key: &[u8]) -> Hmac<Sha256> {
 }
 
 /// The current time as `YYYYMMDDThhmmssZ`.
-fn now_amz() -> String {
+pub(crate) fn now_amz() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

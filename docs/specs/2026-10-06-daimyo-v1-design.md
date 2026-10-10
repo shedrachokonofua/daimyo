@@ -429,6 +429,13 @@ Adoption (§8.5) makes a task survive the loss of a server replica. Durability m
 - **Sessions.** Session-enabled agents journal continuously too, so a crash mid-turn loses nothing since the previous event (§11a's idle snapshot remains the cold-storage path). `POST /v1/sessions/{id}:fork {atTurn?}` copies the session's workspace and journal up to a turn into a new session that continues independently.
 - **Workflows** are already durable at the orchestration level (§11.3, §11.5); a durable agent step is additionally durable inside the step.
 
+Decisions recorded while building M7, where §8.7 left the mechanism open:
+
+- **Journal layout.** A journal lives under its resource's prefix — a task: `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/journal/`, a session: `sessions/<project>/<agent>/<session_id>/journal/` — and holds `manifest.json`, event segments `events-<firstSequence>.jsonl` (one per flush; each line `{sequence, turn?, event}`), and state chains `state/base-<g>.tar.zst` plus `state/inc-<g>-<k>.tar.zst` (workspace-relative tars; the paths deleted since the previous archive ride on the manifest entry, not in the tar). The manifest — the recovery point — names the segments, the chains and the last committed sequence, and is rewritten after the objects it names are stored, so a crash between a data PUT and the manifest loses only the uncommitted flush. A fresh base starts a new generation after 32 increments; the manifest keeps the last 8 chains and 64 segments, and older objects are left to the prefix's retention. Object keys are absolute and never reused, so a fork's manifest names the parent's immutable objects without copying them.
+- **The sink rides the grants file.** The engine writes a `journal` section into the per-task grants Secret (`{endpoint, region, bucket, prefix, accessKeyId, secretAccessKey, intervalSecs, startSequence, resumeGuard?}`) for every session pod and every pod of a durable task; the sidecar signs its own SigV4 requests with the server-held org credential — the same boundary as the `s3` grant (§9.1): the credential stays in the sidecar container and never reaches the agent. The agent posts each event it emits to `127.0.0.1:15000/journal/events` (`POST /journal/sync` asks for an immediate archive; `GET /journal/manifest` reports the recovery point), and `DAIMYO_JOURNAL=1` in its environment says the sink exists. The sidecar also archives on its own interval, so a quiet agent's file changes are still captured; the whole `/workspace` is walked incrementally (mtime and size), which covers the harness's own session files because its state dir lives under the workspace (§6.3).
+- **Restore.** A resumed or forked pod gets a `restore-journal` init container — `daimyo-sidecar restore-journal --manifest <presigned GET> --object <presigned GET>…` — that replays the chain the manifest names (base first, then each increment in order, removing the paths each records as deleted, every archive checked against its SHA-256) into `/workspace` before the agent starts: the same presigned-restore path as sessions (§11a.2), with the engine minting one GET per object from the manifest it read.
+- **Replay guard.** The engine derives the interrupted call from the journal's last segment (its last `tool_call` with no matching `tool_result`) and hands it to the relaunched pod's sidecar as the sink's `resumeGuard`. The sidecar records each MCP server's tool annotations from the `tools/list` answers it forwards; a retried `tools/call` that matches the guard (same server, name and arguments) is forwarded only when the annotations say `readOnlyHint` or `idempotentHint`, and is otherwise answered with a JSON-RPC `tool_interrupted` result naming the call and any output already journaled — once, after which the guard stands down and the agent's own calls pass. `tool_call` events carry an optional `server` (the MCP grant) so the guard matches exactly; Daimyo API reads are safe by nature, and SDK-registered tools opt in with `replaySafe`.
+
 ## 9. Broker and sidecar
 
 ### 9.1 Grant types
@@ -674,7 +681,7 @@ Each org bucket (`daimyo-<org>`) has fixed prefixes; Daimyo never proxies file b
 
 **Expiry.** `expiresAt` is at most 30 days out. A sweeper under `LockKey::Sweeps` deletes expired rows and their objects every 5 minutes; the org bucket also carries an S3 lifecycle rule per prefix.
 
-**Inputs.** Tasks and sessions accept `files: [{key | prefix, path}]` (at most 32 entries, 1 GiB total). Each `path` is relative, rejects `..`, and lands at `/workspace/inputs/<path>`; a `prefix` copies every object under it, preserving the remainder of the key. The copies happen before the agent starts, through presigned GETs fetched by a `fetch-inputs` init container that runs after `restore-workspace` — the same mechanism as session restore (§11a). A key the caller may not read, or that does not exist, fails admission with `policy-denied` or `not-found` and starts no pod; existence and size come from a one-byte ranged GET, which needs only object-level access. The list is kept on the task row but presigned at **launch**, not at admission: a presigned URL lives ten minutes and a task may queue longer, so a queued, restarted or adopted replica signs fresh URLs for the same objects.
+**Inputs.** Tasks and sessions accept `files: [{key | prefix, path}]` (at most 32 entries, 1 GiB total). Each `path` is relative, rejects `..`, and lands at `/workspace/inputs/<path>`; a `prefix` copies every object under it, preserving the remainder of the key. The copies happen before the agent starts, through presigned GETs fetched by the restore init container — the same mechanism as session restore (§11a). A key the caller may not read, or that does not exist, fails admission with `policy-denied` or `not-found` and starts no pod.
 
 **Quotas (§17).** One object is at most 1 GiB; an org holds at most 100 GiB and 100,000 files. A presigned upload that would exceed either is `quota-exceeded` (429).
 
@@ -805,6 +812,7 @@ No variable contains a secret.
 | `DAIMYO_MCP_SERVERS` | JSON `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]` for `mcp` grants (absent when none) |
 | `DAIMYO_WORKSPACE` | `/workspace` |
 | `DAIMYO_CONFIG` | `/run/config/bundle.json` |
+| `DAIMYO_JOURNAL` | `1` when the pod journals its progress (§8.7); absent otherwise |
 | `TRACEPARENT` | W3C trace context of the task's root span |
 
 ### 13.4 Output
@@ -815,7 +823,7 @@ Progress is sent as A2A `status-update` events whose data part is one event of t
 |---|---|
 | `text` | `text` |
 | `reasoning` | `text` |
-| `tool_call` | `id`, `name`, `args` |
+| `tool_call` | `id`, `name`, `args`, `server?` (the MCP grant the call targets, §8.7) |
 | `tool_result` | `id`, `ok`, `summary` |
 | `file_change` | `path`, `kind` (`create`, `modify`, `delete`) |
 | `artifact` | `name`, `uri` (after upload) |
