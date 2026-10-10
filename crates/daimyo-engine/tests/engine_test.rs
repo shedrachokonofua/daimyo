@@ -222,6 +222,7 @@ struct GrantsCaptor {
     inner: daimyo_launcher::FakeBackend,
     grants: Mutex<Vec<IssuedGrant>>,
     env: Mutex<std::collections::BTreeMap<String, String>>,
+    files: Mutex<Option<String>>,
 }
 
 impl GrantsCaptor {
@@ -230,7 +231,13 @@ impl GrantsCaptor {
             inner: daimyo_launcher::FakeBackend::new(),
             grants: Mutex::new(Vec::new()),
             env: Mutex::new(std::collections::BTreeMap::new()),
+            files: Mutex::new(None),
         })
+    }
+
+    /// The presigned file inputs from the captured launch spec (§11c.2).
+    fn files(&self) -> Option<String> {
+        self.files.lock().expect("lock").clone()
     }
 
     /// The Daimyo API grant's task token from the captured launch spec.
@@ -251,6 +258,7 @@ impl Backend for GrantsCaptor {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         *self.grants.lock().expect("lock") = spec.grants.grants.clone();
         *self.env.lock().expect("lock") = spec.env.clone();
+        *self.files.lock().expect("lock") = spec.files.clone();
         self.inner.start(spec).await
     }
 
@@ -558,6 +566,7 @@ impl Harness {
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             deadline: None,
             request_id: None,
+            files: Vec::new(),
         }
     }
 
@@ -3830,4 +3839,245 @@ async fn cancelling_a_task_leaves_tasks_its_events_triggered_alone() {
     assert_eq!(harness.row(&triggered.id).await.state, TaskState::Running);
     shutdown.cancel();
     engine.await.expect("engine stops");
+}
+
+/// Points the harness org's bucket at the `daimyo-dev` bucket the dev stack
+/// creates, so a test can put and presign real objects (§11c.2).
+async fn point_org_at_dev_bucket(harness: &Harness) {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let row = daimyo_store::orgs::get(&mut tx, ORG)
+        .await
+        .expect("org row")
+        .expect("org seeded");
+    let mut spec = row.spec.clone();
+    spec["storage"] = json!({"bucket": "daimyo-dev"});
+    daimyo_store::orgs::upsert(&mut tx, ORG, &spec, 2)
+        .await
+        .expect("bucket set");
+    tx.commit().await.expect("bucket set");
+}
+
+/// The dev S3 client for the `daimyo-dev` bucket.
+fn dev_store() -> Arc<dyn object_store::ObjectStore> {
+    daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env())
+        .for_bucket("daimyo-dev")
+        .expect("bucket")
+}
+
+fn dev_archive() -> Arc<daimyo_archive::TaskArchive> {
+    Arc::new(daimyo_archive::TaskArchive::new(
+        daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+    ))
+}
+
+/// Uploads `bytes` to `key` and registers the row the caller owns, so the
+/// Cedar owner rule lets them read it (§11c.2).
+async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
+    dev_store()
+        .put(
+            &object_store::path::Path::from(key),
+            bytes::Bytes::from_static(bytes).into(),
+        )
+        .await
+        .expect("object written");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let inserted = daimyo_store::files::insert(
+        &mut tx,
+        ORG,
+        &daimyo_store::files::NewFile {
+            key: key.to_owned(),
+            owner: "user:shdrch".to_owned(),
+            project: None,
+            content_type: Some("text/plain".to_owned()),
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("row inserted");
+    assert!(inserted, "the key is new");
+    tx.commit().await.expect("committed");
+}
+
+/// A task started with file inputs carries them, presigned, into its launch
+/// spec, so the pod's `fetch-inputs` init container copies them into
+/// `/workspace/inputs` before the agent starts (§11c.2).
+#[tokio::test]
+async fn a_task_file_inputs_reach_the_launch_spec() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"hello inputs").await;
+
+    let backend = GrantsCaptor::new();
+    let deps = harness.deps_with_options(
+        Duration::from_secs(30),
+        backend.clone(),
+        Some(dev_archive()),
+    );
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.files = vec![daimyo_types::files::FileInput {
+        key: Some(key.clone()),
+        prefix: None,
+        path: "notes/n.txt".to_owned(),
+    }];
+    let created = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    assert_eq!(row.state, TaskState::Succeeded);
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    // The launch spec carried one presigned GET landing at the asked path.
+    let files = backend
+        .files()
+        .expect("the launch spec carried the file inputs");
+    let parsed: Value = serde_json::from_str(&files).expect("a JSON list");
+    let entry = &parsed[0];
+    assert_eq!(entry["path"], json!("notes/n.txt"));
+    let url = entry["url"].as_str().expect("a presigned url");
+    assert!(url.contains(&key), "the url names the object: {url}");
+    assert!(
+        url.contains("X-Amz-Signature") || url.contains("Signature"),
+        "the url is presigned: {url}"
+    );
+
+    // The row names the inputs, so an adopting replica presigns the same
+    // objects and task.json can name them (§15.1).
+    assert_eq!(
+        row.files,
+        json!([{ "key": key, "path": "notes/n.txt" }]),
+        "the task row records its inputs"
+    );
+}
+
+/// A file input the caller may not read, or that does not exist, fails
+/// admission and starts no pod (§11c.2).
+#[tokio::test]
+async fn unreadable_and_missing_file_inputs_fail_admission() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
+    let principal = harness.principal();
+    let input = || daimyo_types::files::FileInput {
+        key: Some("users/shdrch/n.txt".to_owned()),
+        prefix: None,
+        path: "n.txt".to_owned(),
+    };
+
+    // Past the §17 entry cap.
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.files = vec![input(); daimyo_types::files::MAX_FILE_INPUTS + 1];
+    let problem = admission
+        .create_task(&principal, &request)
+        .await
+        .expect_err("refused");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+
+    // A path that escapes /workspace/inputs.
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.files = vec![daimyo_types::files::FileInput {
+        path: "../escape.txt".to_owned(),
+        ..input()
+    }];
+    let problem = admission
+        .create_task(&principal, &request)
+        .await
+        .expect_err("refused");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+
+    // Somebody else's key: no row the caller owns, so Cedar denies the read.
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.files = vec![daimyo_types::files::FileInput {
+        key: Some(format!("users/someone-else/{}", ulid::Ulid::generate())),
+        ..input()
+    }];
+    let problem = admission
+        .create_task(&principal, &request)
+        .await
+        .expect_err("refused");
+    assert_eq!(problem.kind, ProblemKind::PolicyDenied);
+
+    // A registered row whose object was never uploaded: not-found.
+    let missing = format!("users/shdrch/{}", ulid::Ulid::generate());
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::files::insert(
+        &mut tx,
+        ORG,
+        &daimyo_store::files::NewFile {
+            key: missing.clone(),
+            owner: "user:shdrch".to_owned(),
+            project: None,
+            content_type: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("row inserted");
+    tx.commit().await.expect("committed");
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.files = vec![daimyo_types::files::FileInput {
+        key: Some(missing),
+        ..input()
+    }];
+    let problem = admission
+        .create_task(&principal, &request)
+        .await
+        .expect_err("refused");
+    assert_eq!(problem.kind, ProblemKind::NotFound);
+
+    // None of them created a task or started a pod.
+    assert_eq!(count_tasks(&harness, None).await, 0);
+    assert_eq!(harness.backend.count("start"), 0);
+}
+
+/// A readable object the caller owns is admitted, and an empty input list
+/// presigns nothing (§11c.2).
+#[tokio::test]
+async fn presign_inputs_signs_owned_keys_and_skips_an_empty_list() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"presign me").await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+
+    let none = daimyo_engine::files::presign_inputs(&deps, &harness.org, &json!([]))
+        .await
+        .expect("an empty list presigns nothing");
+    assert_eq!(none, None);
+
+    let some = daimyo_engine::files::presign_inputs(
+        &deps,
+        &harness.org,
+        &json!([{ "key": key, "path": "n.txt" }]),
+    )
+    .await
+    .expect("presigned")
+    .expect("one entry");
+    let parsed: Value = serde_json::from_str(&some).expect("a JSON list");
+    assert_eq!(parsed[0]["path"], json!("n.txt"));
+    assert!(
+        parsed[0]["url"].as_str().expect("a url").contains(&key),
+        "{parsed}"
+    );
+
+    // Admission accepts it too, and records it on the row.
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    request.files = vec![daimyo_types::files::FileInput {
+        key: Some(key.clone()),
+        prefix: None,
+        path: "n.txt".to_owned(),
+    }];
+    let created = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.files, json!([{ "key": key, "path": "n.txt" }]));
 }

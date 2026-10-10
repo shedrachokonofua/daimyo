@@ -692,6 +692,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     trigger: req.trigger,
                     deadline: None,
                     request_id: None,
+                    files: Vec::new(),
                 },
             )
             .await?;

@@ -1130,6 +1130,7 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         ),
         deadline: None,
         request_id: None,
+        files: Vec::new(),
     };
     let view = state.admission().create_task(principal, &request).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))

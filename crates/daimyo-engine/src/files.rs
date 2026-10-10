@@ -11,8 +11,11 @@ use daimyo_types::files::{self, ObjectKey};
 use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
+use futures::StreamExt;
 use serde_json::json;
 use url::Url;
+
+use object_store::ObjectStore;
 
 use crate::deps::EngineDeps;
 
@@ -569,4 +572,181 @@ fn unavailable(err: impl std::fmt::Display) -> Box<Problem> {
     Box::new(
         Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed"),
     )
+}
+
+/// Checks a task's or turn's file inputs before admission (§11c.2).
+///
+/// Shape first: at most [`files::MAX_FILE_INPUTS`] entries, each naming one
+/// key or prefix and a path that cannot escape `/workspace/inputs`. Then
+/// authorization and existence: a key the caller may not read is
+/// `policy-denied` and one that is not in the bucket is `not-found`, so
+/// neither starts a pod. The 1 GiB total is the sum of the objects the
+/// entries name; a prefix that lists nothing counts zero.
+pub async fn check_inputs(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    inputs: &[files::FileInput],
+) -> Result<(), Problem> {
+    files::validate_inputs(inputs).map_err(|err| invalid(err.to_string()))?;
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    let store = archive
+        .stores()
+        .for_bucket(&bucket)
+        .map_err(|err| *unavailable(err))?;
+    let mut total: i64 = 0;
+    for input in inputs {
+        match (&input.key, &input.prefix) {
+            (Some(key), None) => {
+                let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
+                let mut tx = deps
+                    .store
+                    .engine_tx()
+                    .await
+                    .map_err(|err| *unavailable(err))?;
+                let row = daimyo_store::files::get(&mut tx, org.as_str(), key.as_str())
+                    .await
+                    .map_err(|err| *unavailable(err))?;
+                drop(tx);
+                let (owner, project) = match &row {
+                    Some(row) => (row.owner.as_str(), row.project.as_deref()),
+                    // An engine-written object (a task artifact, a dataset) has
+                    // no row: its owner is whoever asks, so only the prefix and
+                    // project rules can allow it.
+                    None => ("", None),
+                };
+                authorize(
+                    deps,
+                    principal,
+                    org,
+                    &key,
+                    FileAttrs { owner, project },
+                    Action::FileRead,
+                    None,
+                )
+                .await?;
+                // One byte is enough to prove the object exists and to read
+                // its size: a ranged GET needs only object-level access.
+                let head = store
+                    .get_opts(
+                        &object_store::path::Path::from(key.as_str()),
+                        object_store::GetOptions {
+                            range: Some(object_store::GetRange::Bounded(0..1)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|_| {
+                        Problem::new(ProblemKind::NotFound)
+                            .with_detail(format!("file {key} does not exist"))
+                    })?;
+                total = total.saturating_add(head.meta.size as i64);
+            }
+            (None, Some(prefix)) => {
+                let prefix = files::normalize(prefix).map_err(|err| invalid(err.to_string()))?;
+                let key = files::validate_key(prefix.trim_end_matches('/'))
+                    .map_err(|err| invalid(err.to_string()))?;
+                authorize(
+                    deps,
+                    principal,
+                    org,
+                    &key,
+                    FileAttrs {
+                        owner: "",
+                        project: None,
+                    },
+                    Action::FileRead,
+                    None,
+                )
+                .await?;
+                let mut listed = store.list(Some(&object_store::path::Path::from(prefix.as_str())));
+                while let Some(item) = listed.next().await {
+                    let meta = item.map_err(|err| *unavailable(err))?;
+                    total = total.saturating_add(meta.size as i64);
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "a file input names either a key or a prefix".to_owned(),
+                ));
+            }
+        }
+        if total > files::MAX_INPUT_BYTES {
+            return Err(Problem::new(ProblemKind::QuotaExceeded)
+                .with_detail("the task's file inputs exceed 1 GiB")
+                .with_extra("limit", json!({"bytes": files::MAX_INPUT_BYTES})));
+        }
+    }
+    Ok(())
+}
+
+/// The presigned GETs one task's file inputs are fetched with (§11c.2).
+///
+/// The supervisor calls this at launch, so the URLs are fresh even for a task
+/// that queued a while, and a restarted or adopted replica presigns the same
+/// objects again. A `prefix` entry expands to every object under it, each
+/// landing at `<path>/<remainder>`; a `key` entry lands at `path`.
+pub async fn presign_inputs(
+    deps: &EngineDeps,
+    org: &OrgName,
+    task_files: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    let inputs: Vec<files::FileInput> = match serde_json::from_value(task_files.clone()) {
+        Ok(inputs) => inputs,
+        Err(err) => return Err(format!("unreadable file inputs: {err}")),
+    };
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    let bucket = org_bucket(deps, org)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    let archive = deps
+        .archive
+        .as_ref()
+        .ok_or_else(|| "no object storage".to_owned())?;
+    let store = archive
+        .stores()
+        .for_bucket(&bucket)
+        .map_err(|err| err.to_string())?;
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for input in &inputs {
+        match (&input.key, &input.prefix) {
+            (Some(key), None) => {
+                let url = sign(deps, org, key, "GET")
+                    .await
+                    .map_err(|err| format!("{err:?}"))?;
+                out.push(json!({"url": url.as_str(), "path": input.path}));
+            }
+            (None, Some(prefix)) => {
+                let mut listed = store.list(Some(&object_store::path::Path::from(prefix.as_str())));
+                while let Some(item) = listed.next().await {
+                    let meta = item.map_err(|err| err.to_string())?;
+                    let key = meta.location.as_ref();
+                    let remainder = key.strip_prefix(prefix.as_str()).unwrap_or(key);
+                    if remainder.is_empty() {
+                        continue;
+                    }
+                    let url = sign(deps, org, key, "GET")
+                        .await
+                        .map_err(|err| format!("{err:?}"))?;
+                    out.push(json!({
+                        "url": url.as_str(),
+                        "path": format!("{}/{}", input.path, remainder),
+                    }));
+                }
+            }
+            _ => return Err("a file input names either a key or a prefix".to_owned()),
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::to_string(&out).map_err(|err| err.to_string())?,
+    ))
 }

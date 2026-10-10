@@ -36,6 +36,10 @@ pub struct CreateTask {
     pub deadline: Option<Duration>,
     /// Request id for audit correlation, when the task came from a request.
     pub request_id: Option<String>,
+    /// Objects copied into `/workspace/inputs` before the agent starts
+    /// (§11c.2). Validated at admission; the supervisor presigns them at
+    /// launch, so a restart copies the same objects.
+    pub files: Vec<daimyo_types::files::FileInput>,
 }
 
 /// One task as the API returns it (§14.1).

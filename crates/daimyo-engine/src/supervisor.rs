@@ -238,7 +238,24 @@ impl Supervisor {
             }
             Err(err) => return Err(err),
         };
-        let spec = self.launch_spec(grants);
+        // The file inputs are presigned here rather than at admission: a task
+        // that queued a while, or one an adopting replica relaunches, gets
+        // fresh URLs for the same objects (§11c.2).
+        let files = match crate::files::presign_inputs(
+            &self.deps,
+            &self.context.org,
+            &self.row.files,
+        )
+        .await
+        {
+            Ok(files) => files,
+            Err(err) => {
+                return self
+                    .fail_start(format!("presigning the file inputs failed: {err}"))
+                    .await;
+            }
+        };
+        let spec = self.launch_spec(grants, files);
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
@@ -1218,7 +1235,7 @@ impl Supervisor {
     }
 
     /// The launch spec for this task.
-    fn launch_spec(&self, grants: GrantsFile) -> LaunchSpec {
+    fn launch_spec(&self, grants: GrantsFile, files: Option<String>) -> LaunchSpec {
         LaunchSpec {
             task: self.context.clone(),
             image: self.compiled.image.clone(),
@@ -1230,7 +1247,7 @@ impl Supervisor {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.context.org),
             restore: None,
-            files: None,
+            files,
             workspace_readonly_in_sidecar: false,
         }
     }
@@ -1269,15 +1286,20 @@ fn task_context(row: &tasks::TaskRow, config_version: u32) -> Result<TaskContext
 /// A malformed stored chain fails supervision like any other unreadable row
 /// invariant.
 fn row_act(row: &tasks::TaskRow) -> Result<Option<daimyo_types::principal::Actor>, StepError> {
-    let stored = row
+    let stored: Option<daimyo_types::principal::Actor> = row
         .act
         .clone()
         .map(|act| serde_json::from_value(act).map_err(|err| StepError::Failed(err.to_string())))
         .transpose()?;
-    Ok(Some(daimyo_types::principal::Actor::new(
-        row.principal.clone(),
-        stored,
-    )))
+    // A task creator's stored chain already heads with that creator's `sub`
+    // (`act_chain` names the acting principal first), so it is kept as it is;
+    // a user or service creator stores no chain, and is named here so the
+    // token always carries the caller the file rules walk to (§11c.2).
+    Ok(Some(match stored {
+        Some(actor) if actor.sub == row.principal => actor,
+        Some(actor) => daimyo_types::principal::Actor::new(row.principal.clone(), Some(actor)),
+        None => daimyo_types::principal::Actor::new(row.principal.clone(), None),
+    }))
 }
 
 /// Parses one identifier stored on the task row.

@@ -165,6 +165,12 @@ impl Admission {
                 .with_extra("errors", Value::Array(errors)));
         }
 
+        // 3b. File inputs (§11c.2): at most 32 entries, each naming one
+        // readable object or prefix and a path that cannot escape
+        // /workspace/inputs. A key the caller may not read, or that does not
+        // exist, fails admission here and starts no pod.
+        crate::files::check_inputs(self.deps.as_ref(), principal, &req.org, &req.files).await?;
+
         // The requested deadline is input too: positive and at most the §17
         // maximum. The operation's deadline may still shorten it.
         let operation_deadline = operation.deadline.map(|d| Duration::from_secs(d.as_secs()));
@@ -822,7 +828,7 @@ async fn insert_task(
             act: daimyo_authz::act_chain(principal),
             deadline,
             session_id: None,
-            files: serde_json::json!([]),
+            files: serde_json::to_value(&req.files).expect("file inputs serialize"),
         },
     )
     .await

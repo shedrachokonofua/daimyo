@@ -217,6 +217,11 @@ pub struct CreateTaskRequest {
     /// Requested deadline as a Kubernetes-style duration, e.g. `45m`.
     #[serde(default)]
     pub deadline: Option<String>,
+    /// Objects copied into `/workspace/inputs` before the agent starts
+    /// (§11c.2): at most 32 entries, 1 GiB total.
+    #[serde(default)]
+    #[schema(value_type = Array<Object>)]
+    pub files: Vec<daimyo_types::files::FileInput>,
 }
 
 /// Query parameters of `GET /v1/tasks`.

@@ -66,6 +66,8 @@ pub(crate) const CONFIG_KEY: &str = "bundle.json";
 const WORKSPACE_VOLUME: &str = "workspace";
 /// Where the agent sees its scratch volume.
 const WORKSPACE_MOUNT: &str = "/workspace";
+/// Where a task's file inputs land (§11c.2).
+const INPUTS_MOUNT: &str = "/workspace/inputs";
 /// The sidecar's spool emptyDir: snapshot archives land here, never on the
 /// read-only workspace mount.
 const SPOOL_VOLUME: &str = "sidecar-spool";
@@ -73,6 +75,8 @@ const SPOOL_VOLUME: &str = "sidecar-spool";
 const SPOOL_MOUNT: &str = "/sidecar-spool";
 /// Name of the restore init container, ahead of the native sidecar.
 const RESTORE_CONTAINER: &str = "restore-workspace";
+/// Name of the init container that fetches a task's file inputs (§11c.2).
+pub const INPUTS_CONTAINER: &str = "fetch-inputs";
 
 /// Grace added to the task deadline for `activeDeadlineSeconds` (§8.3).
 const DEADLINE_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(300);
@@ -168,6 +172,9 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     let mut init = Vec::new();
     if spec.restore.is_some() {
         init.push(restore(cfg, &sidecar_image, spec));
+    }
+    if spec.files.is_some() {
+        init.push(fetch_inputs(cfg, &sidecar_image, spec));
     }
     init.push(sidecar(cfg, &sidecar_image, spec));
     let mut volumes = vec![
@@ -313,6 +320,38 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
                 ..VolumeMount::default()
             },
         ]),
+        resources: Some(small_resources()),
+        ..Container::default()
+    }
+}
+
+/// Init container that fetches a task's file inputs before the agent starts
+/// (§11c.2).
+///
+/// It shares the sidecar image and writes into the workspace emptyDir under
+/// `inputs/`. The list is the JSON the engine presigned at launch: one
+/// `{"url", "path"}` per object, so the container needs no credential of its
+/// own and cannot reach outside the URLs it was handed.
+fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
+    let list = spec.files.clone().unwrap_or_default();
+    Container {
+        name: INPUTS_CONTAINER.to_owned(),
+        image: Some(image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(sidecar_argv(&[
+            "inputs",
+            "--list",
+            list.as_str(),
+            "--dir",
+            INPUTS_MOUNT,
+        ])),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(vec![VolumeMount {
+            name: WORKSPACE_VOLUME.to_owned(),
+            mount_path: WORKSPACE_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        }]),
         resources: Some(small_resources()),
         ..Container::default()
     }

@@ -201,6 +201,7 @@ impl Harness {
             trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
             deadline: None,
             request_id: None,
+            files: Vec::new(),
         }
     }
 

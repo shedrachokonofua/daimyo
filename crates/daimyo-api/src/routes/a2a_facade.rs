@@ -492,6 +492,7 @@ async fn send_message(
         trigger: TriggerInfo::new(TriggerKind::A2a, principal.sub()),
         deadline: None,
         request_id: None,
+        files: Vec::new(),
     };
     let task = match state.admission().create_task(principal, &request).await {
         Ok(view) => view,

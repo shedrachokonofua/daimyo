@@ -94,6 +94,7 @@ pub async fn create_task(
         trigger: daimyo_types::task::TriggerInfo::new(TriggerKind::Api, principal.sub()),
         deadline,
         request_id: Some(crate::request_id(&headers)),
+        files: body.files,
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),

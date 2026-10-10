@@ -402,3 +402,77 @@ fn exec_status_frames_carry_the_exit_code() {
 
 #[cfg(test)]
 mod kube;
+
+#[test]
+fn a_pod_with_file_inputs_fetches_them_before_the_agent_starts() {
+    let mut spec = spec();
+    spec.files = Some(
+        json!([{
+            "url": "https://s3.example/users/ada/n.txt?X-Amz-Signature=abc",
+            "path": "n.txt",
+        }])
+        .to_string(),
+    );
+    let pod = manifest::task_objects(&spec, &config()).pod;
+    let init = pod.spec.unwrap().init_containers.unwrap();
+    let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec![manifest::INPUTS_CONTAINER, SIDECAR_CONTAINER]);
+
+    let fetch = init
+        .iter()
+        .find(|c| c.name == manifest::INPUTS_CONTAINER)
+        .expect("the inputs container");
+    let command = fetch.command.as_ref().expect("it runs the sidecar");
+    assert!(
+        command.iter().any(|arg| arg == "inputs"),
+        "it runs the sidecar inputs command: {command:?}"
+    );
+    assert!(
+        command.iter().any(|arg| arg == "/workspace/inputs"),
+        "{command:?}"
+    );
+    // The presigned list rides in the argv, so this container holds no
+    // credential of its own and cannot reach outside the URLs it was handed.
+    assert!(
+        command
+            .iter()
+            .any(|arg| arg.contains("X-Amz-Signature=abc")),
+        "{command:?}"
+    );
+    let mounts = fetch
+        .volume_mounts
+        .as_ref()
+        .expect("it mounts the workspace");
+    assert!(
+        mounts
+            .iter()
+            .any(|m| m.mount_path == "/workspace" && m.read_only == Some(false)),
+        "the inputs container writes the workspace"
+    );
+}
+
+#[test]
+fn the_workspace_restore_runs_before_the_file_inputs_are_fetched() {
+    let mut spec = spec();
+    spec.restore = Some(Url::parse("https://s3.example/sessions/w-3.tar.zst").unwrap());
+    spec.files = Some(json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}]).to_string());
+    let pod = manifest::task_objects(&spec, &config()).pod;
+    let init = pod.spec.unwrap().init_containers.unwrap();
+    let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "restore-workspace",
+            manifest::INPUTS_CONTAINER,
+            SIDECAR_CONTAINER
+        ]
+    );
+}
+
+#[test]
+fn a_pod_without_file_inputs_has_no_fetch_container() {
+    let pod = manifest::task_objects(&spec(), &config()).pod;
+    let init = pod.spec.unwrap().init_containers.unwrap();
+    let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec![SIDECAR_CONTAINER]);
+}
