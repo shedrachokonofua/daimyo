@@ -101,6 +101,10 @@ pub struct SendMessage {
     pub idempotency_key: String,
     /// How the message arrived (REST, A2A, MCP); the turn's `trigger.kind`.
     pub trigger: TriggerKind,
+    /// Objects copied into `/workspace/inputs` before the turn's agent runs
+    /// (§11c.2). A turn that carries inputs the session's live pod never
+    /// fetched restarts that pod, so an input is never silently dropped.
+    pub files: Vec<daimyo_types::files::FileInput>,
 }
 
 /// One session as the API returns it (§14.1).
@@ -429,9 +433,21 @@ impl Sessions {
             return Ok(None);
         };
         authorize_session(&self.deps, principal, Action::SessionUse, row, caller).await?;
-        queue_turn(&self.deps, conn, principal, row, input, false, key, trigger)
-            .await
-            .map(Some)
+        // A session's first turn carries no file inputs: they arrive with
+        // the messages sent to the session (§11c.2).
+        queue_turn(
+            &self.deps,
+            conn,
+            principal,
+            row,
+            input,
+            false,
+            key,
+            trigger,
+            &[],
+        )
+        .await
+        .map(Some)
     }
 
     /// Queues a turn, interrupting the running one when asked (§11a.3).
@@ -466,6 +482,7 @@ impl Sessions {
             msg.interrupt,
             &msg.idempotency_key,
             msg.trigger,
+            &msg.files,
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -733,6 +750,7 @@ async fn queue_turn(
     interrupt: bool,
     key: &str,
     trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -782,6 +800,10 @@ async fn queue_turn(
             .with_extra("errors", Value::Array(errors)));
     }
 
+    // The turn's inputs are checked here, exactly as a task's are at
+    // admission: an unreadable or missing object queues no turn (§11c.2).
+    crate::files::check_inputs(deps, principal, &org, files).await?;
+
     let deadline = row.expires_at;
     let task = TaskId::generate();
     tasks::insert(
@@ -801,7 +823,7 @@ async fn queue_turn(
             act: daimyo_authz::act_chain(principal),
             deadline,
             session_id: Some(session.to_string()),
-            files: serde_json::json!([]),
+            files: serde_json::to_value(files).expect("file inputs serialize"),
         },
     )
     .await

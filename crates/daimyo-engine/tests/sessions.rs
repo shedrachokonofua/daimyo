@@ -403,6 +403,7 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
                     interrupt: false,
                     idempotency_key: n.to_string(),
                     trigger: daimyo_types::task::TriggerKind::Api,
+                    files: Vec::new(),
                 },
             )
             .await
@@ -467,6 +468,7 @@ async fn session_turns_record_the_trigger_kind_of_their_message() {
                 interrupt: false,
                 idempotency_key: "a2a".into(),
                 trigger: daimyo_types::task::TriggerKind::A2a,
+                files: Vec::new(),
             },
         )
         .await
@@ -505,6 +507,7 @@ async fn closing_a_session_ends_it() {
                 interrupt: false,
                 idempotency_key: "x".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
             },
         )
         .await
@@ -679,6 +682,7 @@ async fn an_interrupt_cancels_the_running_turn() {
                 interrupt: true,
                 idempotency_key: "next".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
             },
         )
         .await
@@ -970,6 +974,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
                 interrupt: false,
                 idempotency_key: "second".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
             },
         )
         .await
@@ -1036,6 +1041,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
                 interrupt: false,
                 idempotency_key: "reply".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
             },
         )
         .await
@@ -1128,6 +1134,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
                 interrupt: false,
                 idempotency_key: "resume".into(),
                 trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
             },
         )
         .await
@@ -1565,6 +1572,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
                 interrupt: false,
                 idempotency_key: format!("turn-{n}"),
                 trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
             },
         )
         .await

@@ -243,6 +243,9 @@ struct Guard {
     revoke_superseded_at: Option<Instant>,
     /// No renewal is tried before this, after one failed.
     renew_after: Option<Instant>,
+    /// The `files` of the turn whose inputs the live pod fetched, so a later
+    /// turn carrying different inputs restarts it instead of losing them.
+    inputs_loaded: Option<Value>,
 }
 
 impl Guard {
@@ -272,6 +275,7 @@ impl Guard {
             grants_set: None,
             revoke_superseded_at: None,
             renew_after: None,
+            inputs_loaded: None,
         })
     }
 
@@ -280,7 +284,7 @@ impl Guard {
         if self.row.expires_at <= Utc::now() {
             return self.close_expired().await;
         }
-        let Some(url) = self.ensure_pod().await? else {
+        let Some(mut url) = self.ensure_pod().await? else {
             return Ok(());
         };
         loop {
@@ -316,7 +320,22 @@ impl Guard {
                 turn
             };
             match turn {
-                Some(turn) => self.drive_turn(&url, turn, shutdown).await?,
+                Some(turn) => {
+                    // A turn carrying inputs the live pod never fetched
+                    // restarts it: the copies happen before the agent starts,
+                    // so an input is never silently dropped (§11c.2).
+                    if self.inputs_stale(&turn) {
+                        self.snapshot().await?;
+                        self.tear_down().await;
+                        self.row.pod_handle = None;
+                        self.inputs_loaded = None;
+                        let Some(relaunched) = self.ensure_pod().await? else {
+                            return Ok(());
+                        };
+                        url = relaunched;
+                    }
+                    self.drive_turn(&url, turn, shutdown).await?
+                }
                 None if self.idle() => {
                     self.go_cold().await?;
                     return Ok(());
@@ -366,7 +385,8 @@ impl Guard {
         };
         let restore = self.restore_url().await?;
         let resumed = restore.is_some();
-        let spec = self.launch_spec(set.file, restore)?;
+        let (inputs, presigned) = self.next_turn_inputs().await?;
+        let spec = self.launch_spec(set.file, restore, presigned)?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
@@ -397,6 +417,7 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = Some(handle.0);
         self.row.grants_expires_at = Some(grants_expire);
+        self.inputs_loaded = inputs;
         self.resumed = resumed;
         // The pod read its grants at start: whatever an earlier pod of this
         // session held is superseded now.
@@ -1257,11 +1278,46 @@ impl Guard {
         TaskId::new(self.session()?.to_string()).map_err(|e| e.to_string())
     }
 
+    /// Whether `turn` carries file inputs the live pod did not fetch.
+    fn inputs_stale(&self, turn: &tasks::TaskRow) -> bool {
+        let empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
+        !empty && self.inputs_loaded.as_ref() != Some(&turn.files)
+    }
+
+    /// The next pending turn's file inputs, raw and presigned (§11c.2).
+    ///
+    /// A pod launch copies the inputs of the turn it is about to serve, so the
+    /// agent sees them before it starts; the URLs are signed here rather than
+    /// at admission because a presigned GET outlives neither a queued turn nor
+    /// a relaunch.
+    async fn next_turn_inputs(&self) -> Result<(Option<Value>, Option<String>), String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let turn = sessions::next_pending_turn(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        let Some(turn) = turn else {
+            return Ok((None, None));
+        };
+        if turn.files.as_array().map(Vec::is_empty).unwrap_or(true) {
+            return Ok((None, None));
+        }
+        let presigned = crate::files::presign_inputs(&self.deps, &self.org()?, &turn.files).await?;
+        Ok((Some(turn.files.clone()), presigned))
+    }
+
     /// The launch spec: the session id is the pod's task id (X2).
     fn launch_spec(
         &self,
         grants: GrantsFile,
         restore: Option<url::Url>,
+        files: Option<String>,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
         let context = self.grant_context(self.row.expires_at)?;
         Ok(daimyo_launcher::LaunchSpec {
@@ -1275,7 +1331,7 @@ impl Guard {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.org()?),
             restore,
-            files: None,
+            files,
             workspace_readonly_in_sidecar: true,
         })
     }

@@ -890,6 +890,7 @@ async fn send_turn(
                 interrupt: false,
                 idempotency_key: key.to_owned(),
                 trigger: TriggerKind::A2a,
+                files: Vec::new(),
             },
         )
         .await

@@ -305,6 +305,7 @@ pub async fn send_message(
         interrupt: body.interrupt,
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
+        files: Vec::new(),
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),

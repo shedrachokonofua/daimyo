@@ -1295,6 +1295,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
                 trigger: daimyo_types::task::TriggerKind::Mcp,
+                files: Vec::new(),
             },
         )
         .await?;
