@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, ApprovalsAction, AuditAction, SandboxAction, SchedulesAction, SessionsAction,
-    TasksAction, WorkflowsAction,
+    AgentsAction, ApprovalsAction, AuditAction, FilesAction, SandboxAction, SchedulesAction,
+    SessionsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1525,6 +1525,166 @@ pub async fn schedules(
                 )
                 .await?;
             print_json(&answer, format);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One org file as the API lists it (§11c.2).
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDoc {
+    /// The object key.
+    pub key: String,
+    /// The owning principal.
+    pub owner: String,
+    /// The size, once the upload completed.
+    #[serde(default)]
+    pub size_bytes: Option<i64>,
+    /// When the file expires.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// A presigned URL the files API returns.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresignedFile {
+    key: String,
+    url: String,
+}
+
+/// `daimyoctl files` — list, upload, download and delete org files (§11c.2).
+///
+/// Uploads and downloads go straight to the bucket through the presigned URL
+/// the API returns; the API never proxies file bytes.
+pub async fn files(
+    client: &Client,
+    action: FilesAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    // The presigned URLs are absolute and carry their own credential, so the
+    // transfer uses a plain client: no bearer token, no API base URL.
+    let bucket_http = reqwest::Client::new();
+    match action {
+        FilesAction::Ls {
+            org: action_org,
+            prefix,
+            limit,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let page: Page<FileDoc> = client
+                .get(&format!(
+                    "/v1/orgs/{org}/files?prefix={}&limit={limit}",
+                    url_encode(&prefix)
+                ))
+                .await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("KEY", |row: &FileDoc| row.key.clone()),
+                    ("OWNER", |row: &FileDoc| row.owner.clone()),
+                    ("SIZE", |row: &FileDoc| {
+                        row.size_bytes
+                            .map(|size| size.to_string())
+                            .unwrap_or_else(|| "-".to_owned())
+                    }),
+                    ("EXPIRES", |row: &FileDoc| {
+                        row.expires_at.clone().unwrap_or_else(|| "-".to_owned())
+                    }),
+                ],
+                format,
+            );
+        }
+        FilesAction::Put {
+            org: action_org,
+            key,
+            project,
+            content_type,
+            path,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let bytes = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
+            let mut body = json!({});
+            if let Some(key) = &key {
+                body["key"] = json!(key);
+            }
+            if let Some(project) = &project {
+                body["project"] = json!(project);
+            }
+            if let Some(content_type) = &content_type {
+                body["contentType"] = json!(content_type);
+            }
+            let presigned: PresignedFile = client
+                .post(&format!("/v1/orgs/{org}/files"), Some(&body))
+                .await?;
+            bucket_http
+                .put(&presigned.url)
+                .body(bytes.clone())
+                .send()
+                .await
+                .and_then(|response| response.error_for_status())
+                .with_context(|| format!("uploading {}", presigned.key))?;
+            // The size is recorded only once the bytes are in the bucket, so a
+            // row never claims an object that is not there.
+            client
+                .post_empty(
+                    &format!(
+                        "/v1/orgs/{org}/files/{}/:complete",
+                        url_encode(&presigned.key)
+                    ),
+                    Some(&json!({ "sizeBytes": bytes.len() })),
+                )
+                .await?;
+            print_json(
+                &json!({ "key": presigned.key, "sizeBytes": bytes.len() }),
+                format,
+            );
+        }
+        FilesAction::Get {
+            org: action_org,
+            out,
+            key,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let presigned: PresignedFile = client
+                .get(&format!("/v1/orgs/{org}/files/{}", url_encode(&key)))
+                .await?;
+            let bytes = bucket_http
+                .get(&presigned.url)
+                .send()
+                .await
+                .and_then(|response| response.error_for_status())
+                .with_context(|| format!("downloading {key}"))?
+                .bytes()
+                .await
+                .with_context(|| format!("reading {key}"))?;
+            match out {
+                Some(out) => {
+                    std::fs::write(&out, &bytes).with_context(|| format!("writing {out}"))?;
+                    print_json(
+                        &json!({ "key": key, "out": out, "sizeBytes": bytes.len() }),
+                        format,
+                    );
+                }
+                None => {
+                    use std::io::Write;
+                    std::io::stdout()
+                        .write_all(&bytes)
+                        .context("writing stdout")?;
+                }
+            }
+        }
+        FilesAction::Rm {
+            org: action_org,
+            key,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            client
+                .delete(&format!("/v1/orgs/{org}/files/{}", url_encode(&key)))
+                .await?;
+            print_json(&json!({ "deleted": key }), format);
         }
     }
     Ok(ExitCode::SUCCESS)

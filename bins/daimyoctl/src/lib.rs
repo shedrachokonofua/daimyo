@@ -151,6 +151,12 @@ pub enum Command {
         #[command(subcommand)]
         action: SchedulesAction,
     },
+    /// List, upload, download or delete org files (section 11c.2).
+    Files {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: FilesAction,
+    },
     /// Verify the org audit hash chain (section 15.2).
     Audit {
         /// The subcommand.
@@ -552,5 +558,61 @@ pub enum ApprovalsAction {
         /// The values: `@path.json` or inline JSON.
         #[arg(long)]
         values: String,
+    },
+}
+
+/// What `daimyoctl files` does (section 11c.2).
+///
+/// Uploads and downloads go straight to the bucket through the presigned URL
+/// the API returns; the API itself never proxies file bytes.
+#[derive(Debug, Subcommand)]
+pub enum FilesAction {
+    /// List the files under a prefix the caller may read.
+    Ls {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// Only keys starting with this prefix.
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// How many rows to return.
+        #[arg(long, default_value = "100")]
+        limit: i64,
+    },
+    /// Upload a local file.
+    Put {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The object key; defaults to `users/<caller>/<ulid>`.
+        #[arg(long)]
+        key: Option<String>,
+        /// The project the file belongs to.
+        #[arg(long)]
+        project: Option<String>,
+        /// The content type recorded with the file.
+        #[arg(long)]
+        content_type: Option<String>,
+        /// The local file to upload.
+        path: String,
+    },
+    /// Download a file the caller may read.
+    Get {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// Where to write it; stdout when omitted.
+        #[arg(long)]
+        out: Option<String>,
+        /// The object key.
+        key: String,
+    },
+    /// Delete a file the caller may delete.
+    Rm {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The object key.
+        key: String,
     },
 }

@@ -82,6 +82,19 @@ impl Client {
         decode(response).await
     }
 
+    /// `POST {path}` with an optional JSON body, ignoring the response body.
+    ///
+    /// For routes that answer `204`, where there is no JSON to decode.
+    pub async fn post_empty(&self, path: &str, body: Option<&Value>) -> Result<()> {
+        let mut request = self.http.post(self.url(path));
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = self.request(request).await?;
+        let _ = response.bytes().await;
+        Ok(())
+    }
+
     /// `PUT {path}` with raw bytes (files, archives).
     pub async fn put_bytes(&self, path: &str, body: Vec<u8>) -> Result<()> {
         let request = self.http.put(self.url(path)).body(body);
