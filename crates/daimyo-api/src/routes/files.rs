@@ -1,0 +1,285 @@
+//! Org file routes: presigned upload, list, download, completion, deletion (§11c.2).
+//!
+//! The API never proxies file bytes. `POST /v1/orgs/{org}/files` returns a
+//! presigned PUT; `GET …/files/{key}` returns a presigned GET; completion
+//! records the size and deletion removes the object.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use daimyo_engine::files::{FileEntry, UploadRequest};
+use daimyo_types::ids::OrgName;
+use serde::{Deserialize, Serialize};
+
+use crate::dto::Page;
+use crate::extract::{Path, Query};
+
+/// Path parameters of the file list route.
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct FilesPath {
+    /// The organization.
+    #[param(value_type = String)]
+    pub org: OrgName,
+}
+
+/// Query parameters of the file list.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct FileListQuery {
+    /// List only keys under this prefix.
+    #[serde(default)]
+    pub prefix: String,
+    /// Page size.
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    /// Opaque cursor from the previous page.
+    pub cursor: Option<String>,
+}
+
+/// The default page size.
+fn default_limit() -> i64 {
+    100
+}
+
+/// A request to register an upload.
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadDoc {
+    /// The object key. Absent means `users/<caller>/<ulid>`.
+    pub key: Option<String>,
+    /// The project the file belongs to.
+    pub project: Option<String>,
+    /// The declared content type.
+    pub content_type: Option<String>,
+    /// When the file expires, at most 30 days out.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The presigned upload the API returns.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PresignedDoc {
+    /// The object key.
+    pub key: String,
+    /// The presigned URL.
+    pub url: String,
+    /// When the URL stops working.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// One file in a listing.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDoc {
+    /// The object key.
+    pub key: String,
+    /// The owning principal.
+    pub owner: String,
+    /// The project, when the file has one.
+    pub project: Option<String>,
+    /// The declared content type.
+    pub content_type: Option<String>,
+    /// The size, once the upload completed.
+    pub size_bytes: Option<i64>,
+    /// When the file expires.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// When the row was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A completed upload's size.
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteDoc {
+    /// The uploaded size in bytes.
+    pub size_bytes: i64,
+}
+
+/// `POST /v1/orgs/{org}/files` — a presigned upload (§11c.2).
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/files",
+    tag = "files",
+    params(("org" = String, Path, description = "Organization")),
+    request_body = UploadDoc,
+    responses(
+        (status = 200, description = "A presigned PUT.", body = PresignedDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The key or expiry is invalid.", body = crate::dto::ProblemDoc),
+        (status = 429, description = "The org file quota is exhausted.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn create_upload(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<FilesPath>,
+    Json(body): Json<UploadDoc>,
+) -> Response {
+    let request = UploadRequest {
+        key: body.key,
+        project: body.project,
+        content_type: body.content_type,
+        expires_at: body.expires_at,
+    };
+    match daimyo_engine::files::presign_upload(&state.engine, &principal, &path.org, request, None)
+        .await
+    {
+        Ok(upload) => Json(PresignedDoc {
+            key: upload.key,
+            url: upload.url.to_string(),
+            expires_at: upload.expires_at,
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/orgs/{org}/files` — the files the caller may read (§11c.2).
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/files",
+    tag = "files",
+    params(("org" = String, Path, description = "Organization"), FileListQuery),
+    responses(
+        (status = 200, description = "One page of files.", body = Page<FileDoc>),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_files(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<FilesPath>,
+    Query(query): Query<FileListQuery>,
+) -> Response {
+    let cursor = match crate::dto::decode_cursor(query.cursor) {
+        Ok(cursor) => cursor,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    match daimyo_engine::files::list_files(
+        &state.engine,
+        &principal,
+        &path.org,
+        &query.prefix,
+        cursor.as_deref(),
+        query.limit,
+    )
+    .await
+    {
+        Ok((entries, next)) => Json(Page {
+            items: entries.into_iter().map(file_doc).collect(),
+            next_cursor: crate::dto::encode_cursor(next),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Path parameters of one file.
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct FilePath {
+    /// The organization.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// The object key.
+    pub key: String,
+}
+
+/// `GET /v1/orgs/{org}/files/{key}` — a presigned download (§11c.2).
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/files/{key}",
+    tag = "files",
+    params(FilePath),
+    responses(
+        (status = 200, description = "A presigned GET.", body = PresignedDoc),
+        (status = 404, description = "No such file.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_file(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<FilePath>,
+) -> Response {
+    match daimyo_engine::files::presign_download(&state.engine, &principal, &path.org, &path.key)
+        .await
+    {
+        Ok(url) => Json(PresignedDoc {
+            key: path.key,
+            url: url.to_string(),
+            expires_at: Utc::now(),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/orgs/{org}/files/{key}:complete` — record the uploaded size (§11c.2).
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/files/{key}:complete",
+    tag = "files",
+    params(FilePath),
+    request_body = CompleteDoc,
+    responses((status = 204, description = "The size is recorded.")),
+    security(("bearer" = [])),
+)]
+pub async fn complete_file(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<FilePath>,
+    Json(body): Json<CompleteDoc>,
+) -> Response {
+    match daimyo_engine::files::complete_upload(
+        &state.engine,
+        &principal,
+        &path.org,
+        &path.key,
+        body.size_bytes,
+        None,
+    )
+    .await
+    {
+        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/orgs/{org}/files/{key}` — remove the file (§11c.2).
+#[utoipa::path(
+    delete,
+    path = "/v1/orgs/{org}/files/{key}",
+    tag = "files",
+    params(FilePath),
+    responses((status = 204, description = "The file is gone.")),
+    security(("bearer" = [])),
+)]
+pub async fn delete_file(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<FilePath>,
+) -> Response {
+    match daimyo_engine::files::delete_file(&state.engine, &principal, &path.org, &path.key, None)
+        .await
+    {
+        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Maps an engine entry to the API document.
+fn file_doc(entry: FileEntry) -> FileDoc {
+    FileDoc {
+        key: entry.key,
+        owner: entry.owner,
+        project: entry.project,
+        content_type: entry.content_type,
+        size_bytes: entry.size_bytes,
+        expires_at: entry.expires_at,
+        created_at: entry.created_at,
+    }
+}

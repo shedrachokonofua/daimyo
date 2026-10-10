@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod attestations;
 pub mod audit;
 pub mod datasets;
+pub mod files;
 pub mod mcp;
 pub mod meta;
 pub mod metrics;
@@ -121,6 +122,16 @@ fn authenticated_routes() -> Routes {
         .route(
             "/v1/orgs/{org}/datasets/{name}",
             get(datasets::get_dataset).put(datasets::put_dataset),
+        )
+        .route(
+            "/v1/orgs/{org}/files",
+            post(files::create_upload).get(files::list_files),
+        )
+        .route(
+            "/v1/orgs/{org}/files/{key}",
+            get(files::get_file)
+                .delete(files::delete_file)
+                .post(files::complete_file),
         )
         .route(
             "/v1/orgs/{org}/attestations",

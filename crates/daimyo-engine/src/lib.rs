@@ -15,6 +15,7 @@ mod datasets;
 mod deps;
 mod engine;
 mod events;
+pub mod files;
 mod machine;
 mod metrics;
 pub mod session;

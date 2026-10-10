@@ -1,0 +1,536 @@
+//! Org files: presigned uploads and downloads, listing, deletion (§11c.2).
+//!
+//! The API never proxies file bytes. A caller asks for a presigned URL, the
+//! engine checks the key and the caller's Cedar grant, records the row, and
+//! returns the URL. Completion records the size; deletion removes the object
+//! and the row. Every mutation appends an audit row.
+
+use chrono::{DateTime, Duration, Utc};
+use daimyo_authz::{Action, AuthzRequest, Resource};
+use daimyo_types::files::{self, ObjectKey};
+use daimyo_types::ids::OrgName;
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use serde_json::json;
+use url::Url;
+
+use crate::deps::EngineDeps;
+
+/// One object is at most 1 GiB (§17).
+pub const MAX_OBJECT_BYTES: i64 = 1024 * 1024 * 1024;
+
+/// An org holds at most 100 GiB of files (§17).
+pub const MAX_ORG_BYTES: i64 = 100 * MAX_OBJECT_BYTES;
+
+/// An org holds at most 100,000 files (§17).
+pub const MAX_ORG_FILES: i64 = 100_000;
+
+/// `expiresAt` is at most 30 days out (§17).
+const MAX_EXPIRY: Duration = Duration::days(30);
+
+/// How long a presigned URL stays valid.
+const PRESIGN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A request to register an upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadRequest {
+    /// The object key. Absent means `users/<caller sub>/<ulid>`.
+    pub key: Option<String>,
+    /// The project the file belongs to.
+    pub project: Option<String>,
+    /// The declared content type.
+    pub content_type: Option<String>,
+    /// When the file expires.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The presigned URL and the key it writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresignedUpload {
+    /// The object key.
+    pub key: String,
+    /// A presigned PUT.
+    pub url: Url,
+    /// When the URL stops working.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// One file as the API lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    /// The object key.
+    pub key: String,
+    /// The owning principal.
+    pub owner: String,
+    /// The project, when the file has one.
+    pub project: Option<String>,
+    /// The declared content type.
+    pub content_type: Option<String>,
+    /// The size, once the upload completed.
+    pub size_bytes: Option<i64>,
+    /// When the file expires.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// When the row was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Registers an upload and returns a presigned PUT (§11c.2).
+pub async fn presign_upload(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    request: UploadRequest,
+    request_id: Option<&str>,
+) -> Result<PresignedUpload, Problem> {
+    let key = match &request.key {
+        Some(key) => files::validate_key(key).map_err(|err| invalid(err.to_string()))?,
+        None => files::validate_key(&format!("users/{}/{}", principal.sub(), ulid())).unwrap(),
+    };
+    if !files::api_writable(&key) {
+        return Err(invalid(format!(
+            "key {key} is written by the engine, not the files API"
+        )));
+    }
+    let expires = check_expiry(request.expires_at).map_err(|err| *err)?;
+    authorize(
+        deps,
+        principal,
+        org,
+        &key,
+        request.project.as_deref(),
+        Action::FileWrite,
+        request_id,
+    )
+    .await?;
+    enforce_quota(deps, org).await?;
+
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let inserted = daimyo_store::files::insert(
+        &mut tx,
+        org.as_str(),
+        &daimyo_store::files::NewFile {
+            key: key.as_str().to_owned(),
+            owner: principal.sub(),
+            project: request.project.clone(),
+            content_type: request.content_type.clone(),
+            expires_at: expires,
+        },
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
+    if !inserted {
+        return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+            "file {key} already exists and is owned by someone else"
+        )));
+    }
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "file::write",
+        key.as_str(),
+        request_id,
+        json!({"op": "upload"}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+
+    let url = sign(deps, org, key.as_str(), "PUT").await?;
+    Ok(PresignedUpload {
+        key: key.as_str().to_owned(),
+        url,
+        expires_at: Utc::now() + Duration::seconds(PRESIGN_TTL.as_secs() as i64),
+    })
+}
+
+/// Records the size of a completed upload (§11c.2).
+pub async fn complete_upload(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    key: &str,
+    size_bytes: i64,
+    request_id: Option<&str>,
+) -> Result<(), Problem> {
+    if !(0..=MAX_OBJECT_BYTES).contains(&size_bytes) {
+        return Err(invalid(format!(
+            "size {size_bytes} is outside 0..={MAX_OBJECT_BYTES}"
+        )));
+    }
+    let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
+    let row = load(deps, org, key.as_str()).await?;
+    if row.owner != principal.sub() {
+        return Err(denied("only the file's owner completes its upload"));
+    }
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), size_bytes)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "file::write",
+        key.as_str(),
+        request_id,
+        json!({"op": "complete", "size": size_bytes}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    Ok(())
+}
+
+/// A presigned GET for one file (§11c.2).
+pub async fn presign_download(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    key: &str,
+) -> Result<Url, Problem> {
+    let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
+    let row = load(deps, org, key.as_str()).await?;
+    authorize(
+        deps,
+        principal,
+        org,
+        &key,
+        row.project.as_deref(),
+        Action::FileRead,
+        None,
+    )
+    .await?;
+    sign(deps, org, key.as_str(), "GET").await
+}
+
+/// Lists the files under `prefix` the caller may read (§11c.2).
+pub async fn list_files(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    prefix: &str,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<FileEntry>, Option<String>), Problem> {
+    let prefix = files::normalize(prefix).map_err(|err| invalid(err.to_string()))?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let rows = daimyo_store::files::list_prefix(&mut tx, org.as_str(), &prefix, cursor, limit + 1)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    let mut page = Vec::new();
+    for row in rows {
+        let key = files::validate_key(&row.key).map_err(|err| invalid(err.to_string()))?;
+        if authorize(
+            deps,
+            principal,
+            org,
+            &key,
+            row.project.as_deref(),
+            Action::FileRead,
+            None,
+        )
+        .await
+        .is_err()
+        {
+            continue;
+        }
+        page.push(FileEntry {
+            key: row.key,
+            owner: row.owner,
+            project: row.project,
+            content_type: row.content_type,
+            size_bytes: row.size_bytes,
+            expires_at: row.expires_at,
+            created_at: row.created_at,
+        });
+    }
+    let next = if page.len() as i64 > limit {
+        page.truncate(limit as usize);
+        page.last().map(|entry| entry.key.clone())
+    } else {
+        None
+    };
+    Ok((page, next))
+}
+
+/// Deletes a file the caller may delete (§11c.2).
+pub async fn delete_file(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    key: &str,
+    request_id: Option<&str>,
+) -> Result<(), Problem> {
+    let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
+    let row = load(deps, org, key.as_str()).await?;
+    authorize(
+        deps,
+        principal,
+        org,
+        &key,
+        row.project.as_deref(),
+        Action::FileDelete,
+        request_id,
+    )
+    .await?;
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    archive
+        .delete_key(&bucket, key.as_str())
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    daimyo_store::files::delete(&mut tx, org.as_str(), key.as_str())
+        .await
+        .map_err(|err| *unavailable(err))?;
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "file::delete",
+        key.as_str(),
+        request_id,
+        json!({}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    Ok(())
+}
+
+/// Deletes expired files and their objects (§11c.2). Returns how many.
+pub async fn sweep_expired(deps: &EngineDeps, limit: i64) -> Result<u64, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let expired = daimyo_store::files::list_expired(&mut tx, limit)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    let mut removed = 0;
+    for (org_id, key) in expired {
+        let Ok(org) = OrgName::new(org_id.clone()) else {
+            continue;
+        };
+        let bucket = org_bucket(deps, &org).await?;
+        if let Some(archive) = &deps.archive {
+            archive.delete_key(&bucket, &key).await.ok();
+        }
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        if daimyo_store::files::delete(&mut tx, &org_id, &key)
+            .await
+            .map_err(|err| *unavailable(err))?
+        {
+            removed += 1;
+        }
+        tx.commit().await.map_err(|err| *unavailable(err))?;
+    }
+    Ok(removed)
+}
+
+/// Refuses an upload that would exceed the org's file quota (§17).
+async fn enforce_quota(deps: &EngineDeps, org: &OrgName) -> Result<(), Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let (bytes, count) = daimyo_store::files::usage(&mut tx, org.as_str())
+        .await
+        .map_err(|err| *unavailable(err))?;
+    if count >= MAX_ORG_FILES || bytes >= MAX_ORG_BYTES {
+        return Err(Problem::new(ProblemKind::QuotaExceeded)
+            .with_detail("the org's file quota is exhausted")
+            .with_extra(
+                "limit",
+                json!({"bytes": MAX_ORG_BYTES, "files": MAX_ORG_FILES}),
+            ));
+    }
+    Ok(())
+}
+
+/// Checks `expiresAt` is in the future and within 30 days.
+fn check_expiry(expires: Option<DateTime<Utc>>) -> Result<Option<DateTime<Utc>>, Box<Problem>> {
+    let Some(expires) = expires else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    if expires <= now || expires > now + MAX_EXPIRY {
+        return Err(Box::new(invalid(
+            "expiresAt must be within the next 30 days".to_owned(),
+        )));
+    }
+    Ok(Some(expires))
+}
+
+/// Authorizes one file action through Cedar.
+async fn authorize(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    key: &ObjectKey,
+    project: Option<&str>,
+    action: Action,
+    request_id: Option<&str>,
+) -> Result<(), Problem> {
+    let authorizer = deps.authz.authorizer(principal.org()).await?;
+    let decision = authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource: Resource::File {
+                    org: org.clone(),
+                    key: key.as_str().to_owned(),
+                    owner: principal.sub(),
+                    project: project.unwrap_or("").to_owned(),
+                    prefix: files::PREFIXES
+                        .iter()
+                        .find(|prefix| key.as_str().starts_with(*prefix))
+                        .unwrap_or(&"")
+                        .to_string(),
+                },
+                context: daimyo_authz::AuthzContext::default(),
+            },
+            request_id,
+        )
+        .await
+        .map_err(|err| *unavailable(err))?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(denied("the request is not permitted"))
+    }
+}
+
+/// Reads one file row or answers `not-found`.
+async fn load(
+    deps: &EngineDeps,
+    org: &OrgName,
+    key: &str,
+) -> Result<daimyo_store::files::FileRow, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    daimyo_store::files::get(&mut tx, org.as_str(), key)
+        .await
+        .map_err(|err| *unavailable(err))?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("file {key:?} does not exist"))
+        })
+}
+
+/// Signs a URL for `key` in the org bucket.
+async fn sign(deps: &EngineDeps, org: &OrgName, key: &str, method: &str) -> Result<Url, Problem> {
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    daimyo_archive::SessionWorkspace::new(archive.stores().clone())
+        .presign_key(&bucket, key, PRESIGN_TTL, method.parse().expect("method"))
+        .await
+        .map_err(|err| *unavailable(err))
+}
+
+/// The org's bucket from its mirrored spec.
+async fn org_bucket(deps: &EngineDeps, org: &OrgName) -> Result<String, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let row = daimyo_store::orgs::get(&mut tx, org.as_str())
+        .await
+        .map_err(|err| *unavailable(err))?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("organization {org} not found"))
+        })?;
+    row.spec
+        .get("storage")
+        .and_then(|storage| storage.get("bucket"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::Unavailable)
+                .with_detail(format!("organization {org} has no storage bucket"))
+        })
+}
+
+/// Appends one file audit row.
+async fn audit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &Principal,
+    org: &OrgName,
+    action: &str,
+    key: &str,
+    request_id: Option<&str>,
+    detail: serde_json::Value,
+) -> Result<(), Problem> {
+    crate::audit::append_in(
+        tx.as_mut(),
+        &crate::audit::AuditRecord {
+            org: org.clone(),
+            principal: principal.sub(),
+            act: daimyo_authz::act_chain(principal),
+            action: action.to_owned(),
+            resource: format!("files/{key}"),
+            decision: crate::audit::Decision::Allow,
+            policy_ids: Vec::new(),
+            request_id: request_id.map(str::to_owned),
+            detail,
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| *unavailable(err))
+}
+
+/// A fresh ULID for a default key.
+fn ulid() -> String {
+    ulid::Ulid::generate().to_string()
+}
+
+/// Storage is not configured.
+fn no_storage() -> Problem {
+    Problem::new(ProblemKind::Unavailable).with_detail("file storage is not configured")
+}
+
+/// An invalid key or expiry.
+fn invalid(detail: String) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+}
+
+/// A refused action.
+fn denied(detail: &str) -> Problem {
+    Problem::new(ProblemKind::PolicyDenied).with_detail(detail)
+}
+
+/// A store or storage failure, logged and answered as unavailable.
+fn unavailable(err: impl std::fmt::Display) -> Box<Problem> {
+    tracing::warn!(error = %err, "file request failed");
+    Box::new(
+        Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed"),
+    )
+}

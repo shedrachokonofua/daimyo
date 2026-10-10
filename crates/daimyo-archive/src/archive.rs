@@ -163,6 +163,18 @@ impl TaskArchive {
         }
     }
 
+    /// Deletes the object at `key`; one that is already gone is not an error.
+    ///
+    /// The files API and its expiry sweeper remove org objects by their key
+    /// (§11c.2). The caller has already validated the key.
+    pub async fn delete_key(&self, bucket: &str, key: &str) -> Result<()> {
+        let store = self.stores.for_bucket(bucket)?;
+        match store.delete(&Path::from(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Stores a dataset under the org bucket's `datasets/` prefix.
     ///
     /// `name` must match `^[A-Za-z0-9._-]{1,128}$` and the body must stay

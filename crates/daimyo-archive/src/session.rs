@@ -50,6 +50,30 @@ impl SessionWorkspace {
         self.presign(bucket, key, ttl, http::Method::GET).await
     }
 
+    /// A presigned URL for a key the caller has already validated (§11c.2).
+    ///
+    /// Unlike [`presign_put`](Self::presign_put), this does not restrict the
+    /// key to a session workspace: the files API signs arbitrary org-bucket
+    /// keys after its own prefix checks.
+    pub async fn presign_key(
+        &self,
+        bucket: &str,
+        key: &str,
+        ttl: Duration,
+        method: http::Method,
+    ) -> Result<Url> {
+        let store = self.stores.for_bucket(bucket)?;
+        let ttl = if ttl.is_zero() {
+            DEFAULT_PRESIGN_TTL
+        } else {
+            ttl
+        };
+        store
+            .signed_url(method, &Path::from(key), ttl)
+            .await
+            .map_err(ArchiveError::Store)
+    }
+
     async fn presign(
         &self,
         bucket: &str,
