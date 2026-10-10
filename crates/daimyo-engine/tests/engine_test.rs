@@ -1474,6 +1474,26 @@ async fn an_unready_revision_is_a_revision_not_ready_problem() {
 }
 
 #[tokio::test]
+async fn a_deleted_agent_refuses_new_tasks_as_not_found() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::mirror::delete(&mut tx, daimyo_store::mirror::MirroredKind::Agent, ORG, AGENT)
+        .await
+        .expect("agent rows removed");
+    tx.commit().await.expect("agent rows removed");
+    let problem = harness
+        .admission(Duration::from_secs(30))
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect_err("deleted agent");
+    assert_eq!(problem.kind, ProblemKind::NotFound);
+    assert_eq!(problem.status(), 404);
+}
+
+#[tokio::test]
 async fn killing_the_engine_mid_task_lets_another_replica_finish_it() {
     let harness = Harness::new(None).await;
     let deps = harness.deps(LEASE_TTL);

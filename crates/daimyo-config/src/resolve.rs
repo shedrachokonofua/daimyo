@@ -3,6 +3,7 @@
 use rand::{Rng, RngExt};
 use sqlx::PgConnection;
 
+use daimyo_store::agents;
 use daimyo_store::endpoints;
 use daimyo_store::revisions;
 use daimyo_types::ids::RevisionId;
@@ -13,7 +14,13 @@ pub enum ResolveError {
     /// The store rejected the query.
     #[error(transparent)]
     Store(#[from] daimyo_store::StoreError),
-    /// No endpoint of that name is mirrored.
+    /// No agent of that name is mirrored (never applied, or deleted).
+    #[error("agent {agent} not found")]
+    AgentNotFound {
+        /// Agent name.
+        agent: String,
+    },
+    /// The agent is mirrored but has no endpoint of that name.
     #[error("endpoint {endpoint} of {agent} not found")]
     NotFound {
         /// Agent name.
@@ -37,7 +44,8 @@ pub enum ResolveError {
 /// was upserted, so this reads that row. When the row carries a canary,
 /// `rng` draws `0..100` and the canary wins when the draw is strictly below
 /// `canary_weight`: weight 0 never selects it, weight 100 always does. A
-/// canary that is not ready falls back to the stable revision.
+/// canary that is not ready falls back to the stable revision. An agent
+/// with no mirrored row is [`ResolveError::AgentNotFound`].
 pub async fn resolve_endpoint(
     conn: &mut PgConnection,
     org: &str,
@@ -45,12 +53,17 @@ pub async fn resolve_endpoint(
     endpoint: &str,
     rng: &mut impl Rng,
 ) -> Result<RevisionId, ResolveError> {
-    let row = endpoints::get(conn, org, agent, endpoint)
-        .await?
-        .ok_or_else(|| ResolveError::NotFound {
+    let Some(row) = endpoints::get(conn, org, agent, endpoint).await? else {
+        if agents::get(conn, org, agent).await?.is_none() {
+            return Err(ResolveError::AgentNotFound {
+                agent: agent.to_owned(),
+            });
+        }
+        return Err(ResolveError::NotFound {
             agent: agent.to_owned(),
             endpoint: endpoint.to_owned(),
-        })?;
+        });
+    };
 
     let use_canary = match (row.canary_revision.as_deref(), row.canary_weight) {
         (Some(canary), Some(weight)) if weight > 0 => {

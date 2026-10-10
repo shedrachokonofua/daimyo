@@ -106,15 +106,3 @@ pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<Po
         })
         .collect())
 }
-
-/// Deletes a mirrored policy row, e.g. when its CR is deleted.
-pub async fn delete(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<()> {
-    sqlx::query!(
-        "DELETE FROM policies WHERE org_id = $1 AND name = $2",
-        org_id,
-        name
-    )
-    .execute(conn)
-    .await?;
-    Ok(())
-}

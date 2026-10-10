@@ -993,6 +993,9 @@ async fn resolve(
 
 fn resolve_problem(err: ResolveError, agent: &str, endpoint: &str) -> Problem {
     match err {
+        ResolveError::AgentNotFound { .. } => Problem::new(ProblemKind::NotFound)
+            .with_detail(format!("agent {agent} not found"))
+            .with_extra("agent", json!(agent)),
         ResolveError::NotFound { .. } | ResolveError::NotReady { .. } => {
             Problem::new(ProblemKind::RevisionNotReady)
                 .with_detail(format!(

@@ -274,6 +274,8 @@ All tables carry `org_id`; row-level security restricts every query to the org o
 | `audit` | Append-only, hash-chained audit records (§15.2) |
 | `sessions` | Session rows (§11a); each turn is a `tasks` row with `session_id` set |
 
+Mirrored rows (orgs, projects, agents and their endpoints, config bundles, sandbox classes, workflows, policies) follow their CRs: deleting a CR removes its rows, so authorization, routing and triggers stop using it. An agent's revisions stay for history, and a recreated agent numbers its revisions after them. After every full list of a kind (at startup and on each relist) the controller also removes the rows of CRs that are gone, covering deletes made while no controller watched. New tasks for a deleted agent are refused `404`; runs of a deleted workflow fail with `workflow ... is gone`.
+
 Migrations are forward-only (`sqlx migrate`). API request handlers run queries under a database role subject to RLS, with `app.org_id` set per transaction from the authenticated principal; engine loops that span orgs (timers, outbox, adoption, sweeps) use a separate role and always filter by `org_id` explicitly.
 
 ## 7. Identity and authorization

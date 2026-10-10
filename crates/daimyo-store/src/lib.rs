@@ -14,6 +14,7 @@ pub mod event_waits;
 pub mod grants;
 pub mod idempotency;
 pub mod ledger;
+pub mod mirror;
 pub mod orgs;
 pub mod outbox;
 pub mod policies;

@@ -1,0 +1,212 @@
+//! Deleted CRs leave the store (§6.1): their rows go when the delete is
+//! watched, and on resync when it was missed.
+//!
+//! These need the dev stack:
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-config`.
+use std::collections::HashSet;
+
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use serde_json::json;
+
+use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
+use daimyo_config::{ObjectKey, ResolveError, remove_deleted, resolve_endpoint, resync_deleted};
+use daimyo_store::Store;
+use daimyo_types::crd::{Agent, Org, Policy};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::principal::Principal;
+
+const ORG: &str = "seven30";
+const NAMESPACE: &str = "org-seven30";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+async fn fresh_store() -> Store {
+    let owner = daimyo_store::create_test_database(&base_url())
+        .await
+        .expect("create test database");
+    Store::migrate(&owner).await.expect("migrate");
+    Store::connect(&owner, &owner).await.expect("connect")
+}
+
+fn key(namespace: Option<&str>, name: &str) -> ObjectKey {
+    (namespace.map(str::to_owned), name.to_owned())
+}
+
+async fn put_policy(store: &Store, name: &str, text: &str) {
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn policy_names(store: &Store) -> Vec<String> {
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::policies::list_by_org(&mut tx, ORG)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect()
+}
+
+/// Mirrors agent `name` with ready revision `r-<revision>` behind `stable`.
+async fn put_agent(store: &Store, name: &str, revision: u32) {
+    let mut tx = store.engine_tx().await.unwrap();
+    daimyo_store::agents::upsert(&mut tx, ORG, "marrow", name, &json!({"project": "marrow"}), 1)
+        .await
+        .unwrap();
+    let id = format!("r-{revision}");
+    daimyo_store::revisions::insert(&mut tx, ORG, name, &id, &format!("hash-{revision}"), &json!({}))
+        .await
+        .unwrap();
+    daimyo_store::revisions::set_ready(&mut tx, ORG, name, &id, true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut tx, ORG, name, "stable", &id, None, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn resolve(store: &Store, agent: &str) -> Result<RevisionId, ResolveError> {
+    let mut tx = store.engine_tx().await.unwrap();
+    resolve_endpoint(&mut tx, ORG, agent, "stable", &mut StdRng::seed_from_u64(7)).await
+}
+
+/// Whether the org's mirrored policies let a task invoke `marrow.say`.
+async fn task_may_invoke(store: &Store) -> bool {
+    let mut tx = store.engine_tx().await.unwrap();
+    let policies: Vec<(String, String)> = daimyo_store::policies::list_by_org(&mut tx, ORG)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.name, row.text))
+        .collect();
+    let authorizer = Authorizer::new(&policies).expect("policies validate");
+    let org = OrgName::new(ORG).unwrap();
+    let mut request = AuthzRequest {
+        principal: Principal::Task {
+            org: org.clone(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            task: TaskId::new("01J00000000000000000000000").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            act: None,
+        },
+        action: Action::AgentInvoke,
+        resource: Resource::Operation {
+            org,
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            operation: OperationName::new("say").unwrap(),
+        },
+        context: AuthzContext::default(),
+    };
+    request.context.calls = vec!["marrow.say".to_owned()];
+    authorizer.authorize(&request).allowed
+}
+
+#[tokio::test]
+async fn a_deleted_policy_no_longer_permits() {
+    let store = fresh_store().await;
+    put_policy(
+        &store,
+        "task-invoke",
+        r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
+    )
+    .await;
+    assert!(task_may_invoke(&store).await, "the permit applies while the Policy exists");
+
+    remove_deleted::<Policy>(&store, &key(Some(NAMESPACE), "task-invoke"))
+        .await
+        .expect("rows removed");
+    assert!(policy_names(&store).await.is_empty());
+    assert!(!task_may_invoke(&store).await, "the deleted permit no longer applies");
+}
+
+#[tokio::test]
+async fn a_deleted_agent_is_not_found_and_a_recreated_one_numbers_on() {
+    let store = fresh_store().await;
+    put_agent(&store, "echo", 1).await;
+    assert_eq!(resolve(&store, "echo").await.unwrap().as_str(), "r-1");
+
+    remove_deleted::<Agent>(&store, &key(Some(NAMESPACE), "echo"))
+        .await
+        .expect("rows removed");
+    assert!(
+        matches!(resolve(&store, "echo").await, Err(ResolveError::AgentNotFound { agent }) if agent == "echo"),
+        "new tasks for a deleted agent are refused as not found"
+    );
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(daimyo_store::agents::get(&mut tx, ORG, "echo").await.unwrap().is_none());
+    assert!(daimyo_store::endpoints::list(&mut tx, ORG, "echo").await.unwrap().is_empty());
+    assert_eq!(
+        daimyo_store::revisions::list(&mut tx, ORG, "echo").await.unwrap().len(),
+        1,
+        "revisions stay for history"
+    );
+
+    // Created again, the agent's next revision is not a reused id.
+    daimyo_store::agents::upsert(&mut tx, ORG, "marrow", "echo", &json!({"project": "marrow"}), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        daimyo_store::agents::alloc_revision_number(&mut tx, ORG, "echo")
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn resync_removes_objects_deleted_while_unwatched() {
+    let store = fresh_store().await;
+    put_policy(&store, "kept", "permit(principal, action, resource);").await;
+    put_policy(&store, "missed", "permit(principal, action, resource);").await;
+    put_agent(&store, "kept", 1).await;
+    put_agent(&store, "missed", 1).await;
+    let mut tx = store.engine_tx().await.unwrap();
+    for org in [ORG, "gone"] {
+        daimyo_store::orgs::upsert(&mut tx, org, &json!({}), 1).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // The relist holds `kept` (and an object outside org namespaces, which
+    // the store never mirrors).
+    let live: HashSet<ObjectKey> = [key(Some(NAMESPACE), "kept"), key(Some("default"), "x")].into();
+    let removed = resync_deleted::<Policy>(&store, &live).await.unwrap();
+    assert_eq!(removed, [(ORG.to_owned(), "missed".to_owned())]);
+    assert_eq!(policy_names(&store).await, ["kept"]);
+
+    let removed = resync_deleted::<Agent>(&store, &live).await.unwrap();
+    assert_eq!(removed, [(ORG.to_owned(), "missed".to_owned())]);
+    assert!(resolve(&store, "kept").await.is_ok());
+    assert!(matches!(
+        resolve(&store, "missed").await,
+        Err(ResolveError::AgentNotFound { .. })
+    ));
+
+    let orgs: HashSet<ObjectKey> = [key(None, ORG)].into();
+    let removed = resync_deleted::<Org>(&store, &orgs).await.unwrap();
+    assert_eq!(removed, [("gone".to_owned(), "gone".to_owned())]);
+    let mut tx = store.engine_tx().await.unwrap();
+    let left: Vec<String> = daimyo_store::orgs::list(&mut tx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.org_id)
+        .collect();
+    assert_eq!(left, [ORG]);
+
+    // A second resync over the same list removes nothing.
+    assert!(resync_deleted::<Policy>(&store, &live).await.unwrap().is_empty());
+}

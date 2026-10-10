@@ -1,6 +1,6 @@
 //! The config controller: mirror CRDs, compile revisions, publish status (§6.1–6.2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration as StdDuration;
 
@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use sqlx::PgConnection;
 
+use daimyo_store::mirror::MirroredKind;
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{
     Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Policy,
@@ -925,8 +926,8 @@ fn in_org_namespace<K: Resource>(object: &K) -> bool {
         .is_none_or(|namespace| namespace.starts_with("org-"))
 }
 
-/// Identifies one watched object across events.
-type ObjectKey = (Option<String>, String);
+/// Identifies one watched object across events: `(namespace, name)`.
+pub type ObjectKey = (Option<String>, String);
 
 fn object_key<K: Resource>(object: &K) -> ObjectKey {
     let meta = object.meta();
@@ -934,6 +935,81 @@ fn object_key<K: Resource>(object: &K) -> ObjectKey {
         meta.namespace.clone(),
         meta.name.clone().unwrap_or_default(),
     )
+}
+
+/// A watched kind the controller mirrors into the store (§6.1).
+pub trait Mirrored: Resource<DynamicType = ()> {
+    /// The store's name for this kind's rows.
+    const KIND: MirroredKind;
+}
+
+impl Mirrored for Org {
+    const KIND: MirroredKind = MirroredKind::Org;
+}
+impl Mirrored for Project {
+    const KIND: MirroredKind = MirroredKind::Project;
+}
+impl Mirrored for Agent {
+    const KIND: MirroredKind = MirroredKind::Agent;
+}
+impl Mirrored for ConfigBundle {
+    const KIND: MirroredKind = MirroredKind::ConfigBundle;
+}
+impl Mirrored for SandboxClass {
+    const KIND: MirroredKind = MirroredKind::SandboxClass;
+}
+impl Mirrored for Workflow {
+    const KIND: MirroredKind = MirroredKind::Workflow;
+}
+impl Mirrored for Policy {
+    const KIND: MirroredKind = MirroredKind::Policy;
+}
+
+/// The `(org, name)` the store mirrors the object `key` under: a
+/// cluster-scoped object is the org itself, a namespaced one lives in
+/// `org-<org>`. `None` for objects the controller never mirrors.
+fn store_key((namespace, name): &ObjectKey) -> Option<(String, String)> {
+    let org = match namespace {
+        None => OrgName::new(name).ok()?,
+        Some(namespace) => org_from_namespace(namespace).ok()?,
+    };
+    Some((org.as_str().to_owned(), name.clone()))
+}
+
+/// Removes the store rows mirrored from the deleted `K` object `key`, so
+/// authorization, routing and triggers stop using it.
+pub async fn remove_deleted<K: Mirrored>(
+    store: &Store,
+    key: &ObjectKey,
+) -> Result<(), ControllerError> {
+    let Some((org, name)) = store_key(key) else {
+        return Ok(());
+    };
+    let mut tx = store.engine_tx().await?;
+    daimyo_store::mirror::delete(&mut tx, K::KIND, &org, &name).await?;
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(())
+}
+
+/// Removes the store rows of every `K` object absent from `live`, the keys
+/// of a complete list of this install's `K` objects: deletes missed while no
+/// controller watched. Returns the `(org, name)` of each removed object.
+pub async fn resync_deleted<K: Mirrored>(
+    store: &Store,
+    live: &HashSet<ObjectKey>,
+) -> Result<Vec<(String, String)>, ControllerError> {
+    let live: HashSet<(String, String)> = live.iter().filter_map(store_key).collect();
+    let mut tx = store.engine_tx().await?;
+    let stale: Vec<(String, String)> = daimyo_store::mirror::list_keys(&mut tx, K::KIND)
+        .await?
+        .into_iter()
+        .filter(|key| !live.contains(key))
+        .collect();
+    for (org, name) in &stale {
+        daimyo_store::mirror::delete(&mut tx, K::KIND, org, name).await?;
+    }
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(stale)
 }
 
 /// What one successful reconcile left behind.
@@ -1051,6 +1127,13 @@ impl<K: Resource + Clone> WatchQueue<K> {
         self.retries.remove(&key);
     }
 
+    /// Drops the state of every object absent from `live`, the keys of a
+    /// complete relist: objects deleted while the watch was down.
+    fn retain_listed(&mut self, live: &HashSet<ObjectKey>) {
+        self.reconciled.retain(|key, _| live.contains(key));
+        self.retries.retain(|key, _| live.contains(key));
+    }
+
     /// Records the result of reconciling `object`; `None` means it failed.
     fn settle(&mut self, object: K, settled: Option<Settled>, now: Instant) {
         let key = object_key(&object);
@@ -1136,6 +1219,12 @@ where
 /// them unreconciled until the next spec change. An object that does not
 /// decode as `K` is logged and reported (see [`report_invalid`]) once per
 /// generation, and the others keep reconciling.
+///
+/// A deleted object's store rows are removed at once ([`remove_deleted`]).
+/// After every complete list (the first one and each relist), rows of
+/// objects absent from it are removed too ([`resync_deleted`]): deletes
+/// missed while no controller watched. A failed removal schedules that
+/// resync with backoff.
 async fn watch_kind<K>(
     client: kube::Client,
     store: Store,
@@ -1144,7 +1233,7 @@ async fn watch_kind<K>(
     on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
 ) -> Result<(), ControllerError>
 where
-    K: kube::Resource<DynamicType = ()>
+    K: Mirrored
         + Clone
         + DeserializeOwned
         + std::fmt::Debug
@@ -1153,8 +1242,16 @@ where
 {
     let mut stream = Box::pin(watch_events::<K>(client.clone(), &config.instance)?);
     let mut queue = WatchQueue::new(&config.instance);
+    // Every listed or applied object; complete once the list is done.
+    let mut live: HashSet<ObjectKey> = HashSet::new();
+    let mut listing = false;
+    // `(attempt, due)` of the pending resync, if any.
+    let mut resync: Option<(u32, Instant)> = None;
     loop {
-        let next = queue.next_due();
+        let next = match (queue.next_due(), resync) {
+            (Some(due), Some((_, resync_due))) => Some(due.min(resync_due)),
+            (due, resync) => due.or(resync.map(|(_, due)| due)),
+        };
         let batch = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             () = sleep_until(next) => queue.take_due(Instant::now()),
@@ -1162,13 +1259,37 @@ where
                 let Some(event) = event else { return Ok(()) };
                 match event {
                     Ok(Event::Apply(object) | Event::InitApply(object)) => {
+                        live.insert(object_key(&object));
                         queue.observe(object).into_iter().collect()
                     }
                     Ok(Event::Delete(object)) => {
+                        let key = object_key(&object);
+                        live.remove(&key);
                         queue.delete(&object);
+                        if let Err(err) = remove_deleted::<K>(&store, &key).await {
+                            tracing::warn!(
+                                kind = %K::kind(&()),
+                                namespace = key.0.as_deref().unwrap_or_default(),
+                                name = %key.1,
+                                error = %err,
+                                "removing a deleted object's rows failed; resyncing"
+                            );
+                            resync.get_or_insert((1, Instant::now() + retry_delay(1)));
+                        }
                         Vec::new()
                     }
-                    Ok(Event::Init | Event::InitDone) => Vec::new(),
+                    Ok(Event::Init) => {
+                        live.clear();
+                        listing = true;
+                        resync = None;
+                        Vec::new()
+                    }
+                    Ok(Event::InitDone) => {
+                        listing = false;
+                        queue.retain_listed(&live);
+                        resync = Some((0, Instant::now()));
+                        Vec::new()
+                    }
                     Err(err) => {
                         tracing::warn!(kind = %K::kind(&()), error = %err, "watch error");
                         tokio::time::sleep(StdDuration::from_secs(2)).await;
@@ -1177,6 +1298,29 @@ where
                 }
             }
         };
+        if let Some((attempt, due)) = resync
+            && !listing
+            && due <= Instant::now()
+        {
+            resync = match resync_deleted::<K>(&store, &live).await {
+                Ok(removed) => {
+                    for (org, name) in removed {
+                        tracing::info!(
+                            kind = %K::kind(&()),
+                            %org,
+                            %name,
+                            "removed the rows of an object deleted while unwatched"
+                        );
+                    }
+                    None
+                }
+                Err(err) => {
+                    let attempt = attempt.saturating_add(1);
+                    tracing::warn!(kind = %K::kind(&()), error = %err, "resync failed; retrying");
+                    Some((attempt, Instant::now() + retry_delay(attempt)))
+                }
+            };
+        }
         for object in batch {
             let result = match &object {
                 Watched::Valid(valid) => {

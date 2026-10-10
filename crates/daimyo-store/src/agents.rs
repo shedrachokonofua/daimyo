@@ -25,6 +25,9 @@ pub struct AgentRow {
 /// A stored row with a newer generation is left alone, so a stale writer (a
 /// reconcile that read the spec before a newer one landed) cannot revert it.
 /// Returns whether the row was written; `false` means the stored row is newer.
+///
+/// A new row numbers its revisions after the newest stored one, so an agent
+/// deleted and created again (its revisions are kept) never reuses an id.
 pub async fn upsert(
     conn: &mut PgConnection,
     org_id: &str,
@@ -36,7 +39,14 @@ pub async fn upsert(
     let done = sqlx::query!(
         r#"
         INSERT INTO agents (org_id, project, name, spec, generation, next_revision)
-        VALUES ($1, $2, $3, $4, $5, 1)
+        VALUES (
+            $1, $2, $3, $4, $5,
+            COALESCE(
+                (SELECT max(substring(id FROM 3)::int) FROM revisions
+                 WHERE org_id = $1 AND agent = $3),
+                0
+            ) + 1
+        )
         ON CONFLICT (org_id, name) DO UPDATE
             SET project = EXCLUDED.project,
                 spec = EXCLUDED.spec,

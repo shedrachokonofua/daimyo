@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT org_id AS \"org_id!\", name AS \"name!\" FROM agents\n            UNION\n            SELECT org_id, agent FROM agent_endpoints\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "607d7e55458ffd5cd94ff1c528ed4b7a21f07d3a2c749a094b7353cd25bc01c7"
+}

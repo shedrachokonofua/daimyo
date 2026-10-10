@@ -74,6 +74,11 @@ impl Admission {
         .await
         {
             Ok(revision) => revision,
+            Err(ResolveError::AgentNotFound { agent }) => {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("agent {agent} not found"))
+                    .with_extra("agent", json!(agent)));
+            }
             Err(ResolveError::NotFound { agent, endpoint })
             | Err(ResolveError::NotReady { agent, endpoint }) => {
                 return Err(Problem::new(ProblemKind::RevisionNotReady)
