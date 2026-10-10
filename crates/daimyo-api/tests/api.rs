@@ -504,6 +504,7 @@ async fn seed(store: &Store, issuer: &Url) {
             act: None,
             deadline: chrono::Utc::now() + chrono::Duration::hours(1),
             session_id: None,
+            files: serde_json::json!([]),
         },
     )
     .await

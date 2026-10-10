@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message\n        FROM tasks\n        WHERE id = $1\n        FOR UPDATE\n        ",
+  "query": "\n        UPDATE tasks\n        SET state = $2::text,\n            failure_reason = COALESCE($3::text, failure_reason),\n            result = COALESCE($4::jsonb, result),\n            blocked = COALESCE($5::jsonb, blocked),\n            backend_handle = COALESCE($6::jsonb, backend_handle),\n            lease_owner = COALESCE($7::text, lease_owner),\n            session_id = COALESCE($8::text, session_id),\n            failure_message = COALESCE($12::text, failure_message),\n            lease_expires_at = CASE\n                WHEN $9::timestamptz IS NULL THEN lease_expires_at ELSE $9::timestamptz\n            END,\n            updated_at = now(),\n            ended_at = CASE WHEN $10::boolean THEN now() ELSE ended_at END,\n            next_sequence = next_sequence + 1\n        WHERE id = $1 AND state = $11::text\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files,\n                  next_sequence - 1 AS \"sequence!\"\n        ",
   "describe": {
     "columns": [
       {
@@ -277,10 +277,38 @@
             "name": "failure_message"
           }
         }
+      },
+      {
+        "ordinal": 25,
+        "name": "files",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "files"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "sequence!",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Bool",
+        "Text",
         "Text"
       ]
     },
@@ -309,8 +337,10 @@
       true,
       false,
       true,
-      true
+      true,
+      false,
+      null
     ]
   },
-  "hash": "380df2d8e81bf036a48c6576491509d31e357c0d37508f7c295a528951528d10"
+  "hash": "d88fb294e0fac4562ffe0fcca764438d75e0e0e4a096b9bece2b9bdc2593572e"
 }

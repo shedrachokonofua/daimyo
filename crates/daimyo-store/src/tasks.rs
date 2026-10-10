@@ -61,6 +61,7 @@ macro_rules! task_row {
             next_sequence: row.next_sequence,
             a2a_task_id: row.a2a_task_id,
             failure_message: row.failure_message,
+            files: row.files,
         })
     }};
 }
@@ -118,6 +119,9 @@ pub struct TaskRow {
     pub a2a_task_id: Option<String>,
     /// Why the task failed, in the words of the agent or the launcher (§8.6).
     pub failure_message: Option<String>,
+    /// File inputs copied into `/workspace/inputs` before the agent starts
+    /// (§11c.2). Empty when the task has none.
+    pub files: Value,
 }
 
 impl TaskRow {
@@ -161,6 +165,8 @@ pub struct NewTask {
     pub deadline: DateTime<Utc>,
     /// Session the task belongs to (v2, D18).
     pub session_id: Option<String>,
+    /// File inputs for `/workspace/inputs` (§11c.2); empty when none.
+    pub files: Value,
 }
 
 /// The optional columns a transition may set.
@@ -218,9 +224,9 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         r#"
         INSERT INTO tasks (
             id, org_id, project, agent, operation, revision, state,
-            input, trigger, principal, act, deadline, session_id
+            input, trigger, principal, act, deadline, session_id, files
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         "#,
         task.id.as_str(),
         task.org.as_str(),
@@ -234,7 +240,8 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         task.principal,
         task.act,
         task.deadline,
-        task.session_id
+        task.session_id,
+        task.files
     )
     .execute(conn)
     .await?;
@@ -248,7 +255,7 @@ pub async fn get(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRo
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message
+               ended_at, next_sequence, a2a_task_id, failure_message, files
         FROM tasks
         WHERE id = $1
         "#,
@@ -269,7 +276,7 @@ pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Op
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message
+               ended_at, next_sequence, a2a_task_id, failure_message, files
         FROM tasks
         WHERE id = $1
         FOR UPDATE
@@ -288,7 +295,7 @@ pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Ve
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message
+               ended_at, next_sequence, a2a_task_id, failure_message, files
         FROM tasks
         WHERE ($1::text IS NULL OR org_id = $1)
           AND ($2::text IS NULL OR project = $2)
@@ -353,7 +360,7 @@ pub async fn transition(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message,
+                  ended_at, next_sequence, a2a_task_id, failure_message, files,
                   next_sequence - 1 AS "sequence!"
         "#,
         task.as_str(),
@@ -526,7 +533,7 @@ pub async fn expired_leases(conn: &mut PgConnection, now: DateTime<Utc>) -> Resu
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message
+               ended_at, next_sequence, a2a_task_id, failure_message, files
         FROM tasks
         WHERE lease_expires_at IS NOT NULL
           AND lease_expires_at < $1
@@ -690,7 +697,7 @@ pub async fn claim_admitted(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message
+                  ended_at, next_sequence, a2a_task_id, failure_message, files
         "#,
         owner,
         expires_at,
@@ -744,7 +751,7 @@ pub async fn expired_unleased(conn: &mut PgConnection, owner: &str) -> Result<Ve
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id, failure_message
+               ended_at, next_sequence, a2a_task_id, failure_message, files
         FROM tasks
         WHERE state = ANY($1::text[])
           AND (

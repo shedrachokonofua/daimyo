@@ -822,6 +822,7 @@ async fn insert_task(
             act: daimyo_authz::act_chain(principal),
             deadline,
             session_id: None,
+            files: serde_json::json!([]),
         },
     )
     .await

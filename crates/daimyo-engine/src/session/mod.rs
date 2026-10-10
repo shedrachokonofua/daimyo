@@ -801,6 +801,7 @@ async fn queue_turn(
             act: daimyo_authz::act_chain(principal),
             deadline,
             session_id: Some(session.to_string()),
+            files: serde_json::json!([]),
         },
     )
     .await

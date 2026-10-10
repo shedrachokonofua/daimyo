@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message\n        FROM tasks\n        WHERE ($1::text IS NULL OR org_id = $1)\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR agent = $3)\n          AND ($4::text IS NULL OR state = $4)\n          AND ($5::text IS NULL OR id < $5)\n        ORDER BY id DESC\n        LIMIT $6\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -277,16 +277,22 @@
             "name": "failure_message"
           }
         }
+      },
+      {
+        "ordinal": 25,
+        "name": "files",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "files"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -314,8 +320,9 @@
       true,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "6ea8478205ac3c5b402a6a91caf44d86d644355b1df40a07dc1338abed47fa08"
+  "hash": "64158d57d387323768ba684961f442be831464ec5c64235ec45d5c9759d089c3"
 }

@@ -150,6 +150,10 @@ pub struct TaskRecord {
     pub config: Value,
     /// The validated input the task was started with.
     pub input: Value,
+    /// File inputs copied into `/workspace/inputs` before the agent started
+    /// (§11c.2). Absent on archives written before file inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<daimyo_types::files::FileInput>,
     /// The agent's result, once succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,

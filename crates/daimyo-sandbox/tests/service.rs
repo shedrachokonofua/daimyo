@@ -163,6 +163,7 @@ async fn seed_task(store: &Store, task: &str) {
             act: None,
             deadline: Utc::now() + TimeDelta::hours(1),
             session_id: None,
+            files: serde_json::json!([]),
         },
     )
     .await

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message\n        FROM tasks\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files\n        FROM tasks\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
   "describe": {
     "columns": [
       {
@@ -277,6 +277,17 @@
             "name": "failure_message"
           }
         }
+      },
+      {
+        "ordinal": 25,
+        "name": "files",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "files"
+          }
+        }
       }
     ],
     "parameters": {
@@ -310,8 +321,9 @@
       true,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "979df50fed885248c146b84e4e8832aa75f793e3a548bd4605a81cd8a9c6362b"
+  "hash": "2ddd8eb928406973a3cdfd0078c555e215f8d9f763684c8e9137b2612a57b4f8"
 }

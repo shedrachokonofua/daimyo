@@ -67,6 +67,7 @@ fn record(task: TaskId, grants: Vec<ArchivedGrant>) -> TaskRecord {
         },
         config: json!({"prompt": "shape the opportunity"}),
         input: json!({"opportunity": "0550"}),
+        files: Vec::new(),
         result: Some(json!({"verdict": "go"})),
         blocked: None,
         grants,

@@ -191,6 +191,113 @@ fn check_segments(value: &str, allow_trailing_slash: bool) -> Result<(), KeyErro
     Ok(())
 }
 
+/// Most file inputs one task or session turn accepts (§17).
+pub const MAX_FILE_INPUTS: usize = 32;
+
+/// Total bytes one task's file inputs may carry (§17).
+pub const MAX_INPUT_BYTES: i64 = 1024 * 1024 * 1024;
+
+/// One file input to a task or session turn (§11c.2).
+///
+/// Exactly one of `key` (a single object) or `prefix` (every object under
+/// it, the remainder of each key preserved) is set. `path` is where the
+/// copy lands under `/workspace/inputs`: relative, no `..`, and for a
+/// `prefix` the directory the remaining key is appended to.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileInput {
+    /// A single object key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Every object under this prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Where the copy lands, relative to the inputs directory.
+    pub path: String,
+}
+
+/// Why a file input was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputError(String);
+
+impl InputError {
+    /// An error with `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InputError {}
+
+impl FileInput {
+    /// Checks one entry: exactly one of `key`/`prefix`, normalized, and a
+    /// `path` that cannot escape the inputs directory (§11c.2).
+    pub fn validate(&self) -> Result<(), InputError> {
+        match (&self.key, &self.prefix) {
+            (Some(_), Some(_)) => {
+                return Err(InputError::new(
+                    "a file input names either a key or a prefix, not both",
+                ));
+            }
+            (None, None) => return Err(InputError::new("a file input needs a key or a prefix")),
+            (Some(key), None) => {
+                validate_key(key).map_err(|err| InputError::new(err.to_string()))?;
+            }
+            (None, Some(prefix)) => {
+                normalize(prefix).map_err(|err| InputError::new(err.to_string()))?;
+            }
+        }
+        validate_input_path(&self.path)
+    }
+}
+
+/// Checks a whole input list: at most [`MAX_FILE_INPUTS`] entries and every
+/// entry valid (§11c.2). The 1 GiB total is checked against object sizes at
+/// admission, not here.
+pub fn validate_inputs(inputs: &[FileInput]) -> Result<(), InputError> {
+    if inputs.len() > MAX_FILE_INPUTS {
+        return Err(InputError::new(format!(
+            "at most {MAX_FILE_INPUTS} file inputs, got {}",
+            inputs.len()
+        )));
+    }
+    for input in inputs {
+        input.validate()?;
+    }
+    Ok(())
+}
+
+/// Checks `path` is relative and stays inside the inputs directory: no
+/// leading or trailing `/`, no empty, `.` or `..` segment (§11c.2). The
+/// sidecar's `inputs` command enforces the same rule when it writes.
+pub fn validate_input_path(path: &str) -> Result<(), InputError> {
+    if path.is_empty() || path.starts_with('/') {
+        return Err(InputError::new(format!(
+            "input path {path:?} must be relative"
+        )));
+    }
+    if path.ends_with('/') {
+        return Err(InputError::new(format!(
+            "input path {path:?} must not end in a slash"
+        )));
+    }
+    if path
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(InputError::new(format!(
+            "input path {path:?} escapes the inputs directory"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +354,58 @@ mod tests {
         assert!(!key_within("users/ada2/notes.txt", "users/ada"));
         assert!(!key_within("users/ada/../../x", "users/ada"));
         assert!(!key_within("users/ada/%2e%2e/x", "users"));
+    }
+
+    #[test]
+    fn a_file_input_needs_exactly_one_source_and_a_safe_path() {
+        let key = |path: &str| FileInput {
+            key: Some("users/ada/n.txt".to_owned()),
+            prefix: None,
+            path: path.to_owned(),
+        };
+        assert!(key("notes/n.txt").validate().is_ok());
+        assert!(key("n.txt").validate().is_ok());
+        for path in ["../escape", "/abs", "a//b", "a/.", "docs/", ""] {
+            assert!(key(path).validate().is_err(), "{path:?}");
+        }
+        assert!(
+            FileInput {
+                key: Some("users/ada/n.txt".to_owned()),
+                prefix: Some("users/ada/".to_owned()),
+                path: "n.txt".to_owned(),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            FileInput {
+                key: None,
+                prefix: None,
+                path: "n.txt".to_owned(),
+            }
+            .validate()
+            .is_err()
+        );
+        // A prefix entry normalizes too.
+        assert!(
+            FileInput {
+                key: None,
+                prefix: Some("datasets/../x/".to_owned()),
+                path: "docs".to_owned(),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn at_most_32_file_inputs_are_accepted() {
+        let one = FileInput {
+            key: Some("users/ada/n.txt".to_owned()),
+            prefix: None,
+            path: "n.txt".to_owned(),
+        };
+        assert!(validate_inputs(&vec![one.clone(); MAX_FILE_INPUTS]).is_ok());
+        assert!(validate_inputs(&vec![one; MAX_FILE_INPUTS + 1]).is_err());
     }
 }

@@ -517,6 +517,7 @@ async fn task_record(
         },
         config: compiled.config_contents,
         input: row.input.clone(),
+        files: serde_json::from_value(row.files.clone()).unwrap_or_default(),
         result: row.result.clone(),
         blocked: row.blocked.clone(),
         grants,

@@ -85,6 +85,7 @@ fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
         act: None,
         deadline: Utc::now() + ChronoDuration::hours(1),
         session_id: Some(session.to_owned()),
+        files: serde_json::json!([]),
     }
 }
 

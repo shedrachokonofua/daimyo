@@ -69,6 +69,7 @@ fn new_task(state: TaskState) -> NewTask {
         act: None,
         deadline: Utc::now() + ChronoDuration::hours(1),
         session_id: None,
+        files: serde_json::json!([]),
     }
 }
 

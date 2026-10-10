@@ -231,6 +231,7 @@ async fn insert_task(
             act: None,
             deadline: task.deadline,
             session_id: None,
+            files: serde_json::json!([]),
         },
     )
     .await
