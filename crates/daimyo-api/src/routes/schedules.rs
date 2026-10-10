@@ -232,7 +232,7 @@ pub async fn schedule_action(
     }
     if action == "run-now" {
         drop(tx);
-        return run_now(&state, &principal, &row).await;
+        return run_now(&state, &row).await;
     }
     let paused = action == "pause";
     let next = if paused {
@@ -272,11 +272,6 @@ pub async fn schedule_action(
     (StatusCode::OK, Json(ScheduleDoc::from(updated))).into_response()
 }
 
-/// Starts one run of `row` immediately, outside the slot sequence (§12.6).
-/// Starts one run of `row` immediately, outside the slot sequence (§12.6).
-///
-/// The key is `schedule/<kind>/<owner>/<name>/manual/<ulid>`, so a run-now
-/// never collides with a slot and never moves `next_fire_at`.
 /// `POST /v1/orgs/{org}/schedules/{name}:resume`.
 #[utoipa::path(
     post,
@@ -328,11 +323,13 @@ fn with_action(mut path: SchedulePath, action: &str) -> SchedulePath {
     path
 }
 
-/// Starts one run of a schedule immediately, outside the slot sequence (section 12.6).
+/// Starts one run of a schedule immediately, outside the slot sequence (§12.6).
 ///
-/// The key is schedule/KIND/owner/name/manual/ULID, so a run-now never collides
-/// with a slot and never moves next_fire_at.
-async fn run_now(state: &ApiState, principal: &Principal, row: &ScheduleRow) -> Response {
+/// The key is `schedule/<kind>/<owner>/<name>/manual/<ulid>`, so a run-now
+/// never collides with a slot and never moves `next_fire_at`. The run
+/// belongs to the schedule's service principal, the way a slot fire does;
+/// the caller is recorded by the Cedar check that admits this route.
+async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
     let org = match OrgName::new(row.org_id.clone()) {
         Ok(org) => org,
         Err(err) => return crate::problem_response(bad(err.to_string())),
@@ -341,6 +338,11 @@ async fn run_now(state: &ApiState, principal: &Principal, row: &ScheduleRow) -> 
         Ok(project) => project,
         Err(err) => return crate::problem_response(bad(err.to_string())),
     };
+    let principal =
+        match daimyo_workflow::schedule_principal(&org, &row.kind, &row.owner, &row.name) {
+            Ok(principal) => principal,
+            Err(err) => return crate::problem_response(bad(err)),
+        };
     let input = match evaluate(&row.input, Utc::now()) {
         Ok(input) => input,
         Err(err) => return crate::problem_response(bad(err)),
@@ -360,7 +362,7 @@ async fn run_now(state: &ApiState, principal: &Principal, row: &ScheduleRow) -> 
         match state
             .workflows
             .start(
-                principal,
+                &principal,
                 daimyo_workflow::StartWorkflow {
                     org,
                     project,
@@ -393,7 +395,7 @@ async fn run_now(state: &ApiState, principal: &Principal, row: &ScheduleRow) -> 
         match state
             .admission()
             .create_task(
-                principal,
+                &principal,
                 &daimyo_engine::CreateTask {
                     org,
                     project,

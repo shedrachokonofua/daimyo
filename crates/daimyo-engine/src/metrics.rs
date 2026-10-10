@@ -361,6 +361,13 @@ impl Metrics {
             .inc();
     }
 
+    /// Records `count` schedule fires by their result (section 12.6).
+    pub fn observe_schedule_fires(&self, org: &str, kind: &str, result: &str, count: u64) {
+        self.schedule_fires_total
+            .with_label_values(&[org, kind, result])
+            .inc_by(count);
+    }
+
     /// Records slots an outage skipped, keeping only the newest.
     pub fn observe_schedule_slots_skipped(&self, org: &str, skipped: u64) {
         self.schedule_slots_skipped_total

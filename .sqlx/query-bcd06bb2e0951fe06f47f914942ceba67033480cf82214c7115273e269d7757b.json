@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS (\n                SELECT 1 FROM workflow_runs\n                WHERE org_id = $1 AND id = $2 AND state IN ('pending', 'running')\n            ) AS \"active!\"",
+  "query": "SELECT EXISTS (\n                SELECT 1 FROM workflow_runs\n                WHERE org_id = $1 AND trigger ->> 'by' = $2\n                  AND state IN ('pending', 'running')\n            ) AS \"active!\"",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "a7f0e7dee0e5764594dd810946c7a593086958634c275f7cd6f616fda7aa8204"
+  "hash": "bcd06bb2e0951fe06f47f914942ceba67033480cf82214c7115273e269d7757b"
 }

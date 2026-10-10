@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                SELECT 1 FROM tasks\n                WHERE org_id = $1 AND trigger ->> 'by' = $2\n                  AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')\n            ) AS \"active!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "active!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a40d8df2c1e289a5aa0175c2b8542760dcf111b92ba6a385650f16d55a276aa2"
+}

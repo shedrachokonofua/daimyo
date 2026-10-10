@@ -991,10 +991,13 @@ fn api_upstream(config: &Config) -> &Url {
 struct ScheduleMetrics(daimyo_engine::Metrics);
 
 impl daimyo_workflow::ScheduleMetrics for ScheduleMetrics {
-    fn observe(&self, org: &str, kind: &str, result: &str, skipped: u64) {
+    fn observe(&self, org: &str, kind: &str, result: &str) {
         self.0.observe_schedule_fire(org, kind, result);
-        if skipped > 0 {
-            self.0.observe_schedule_slots_skipped(org, skipped);
-        }
+    }
+
+    fn observe_missed(&self, org: &str, kind: &str, count: u64) {
+        self.0
+            .observe_schedule_fires(org, kind, "skipped_missed", count);
+        self.0.observe_schedule_slots_skipped(org, count);
     }
 }

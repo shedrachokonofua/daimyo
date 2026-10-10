@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE schedules\n        SET last_run_id = $6, updated_at = now()\n        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4\n          AND last_slot = $5 AND (last_run_id IS NULL OR last_run_id <> $6)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ae5161a98604d6fa9b5ba5156fa2b4cece3da5de0db0b40ea175dea135481fe0"
+}

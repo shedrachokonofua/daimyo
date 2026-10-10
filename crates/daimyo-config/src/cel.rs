@@ -11,8 +11,8 @@ use daimyo_types::crd::{AgentSpec, Condition, PolicySpec, WorkflowSpec};
 pub use daimyo_expr::CEL_INVALID_REASON as CEL_INVALID;
 
 /// Compiles every CEL expression in an `Agent` spec: each trigger's `filter`
-/// and `input` (§6.1), and each harness operation's `promptTemplate`
-/// (§6.3).
+/// and `input` (§6.1), each schedule's `input` (§12.6), and each harness
+/// operation's `promptTemplate` (§6.3).
 ///
 /// Returns the `Ready=False` conditions, one per expression that does not
 /// compile; an empty vector means every expression compiled.
@@ -31,6 +31,15 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
         {
             conditions.push(cel_invalid(format!(
                 "triggers[{index}].input expression is invalid: {err}"
+            )));
+        }
+    }
+    for (index, schedule) in agent.schedules.iter().enumerate() {
+        if let Some(input) = &schedule.input
+            && let Err(err) = Expr::compile(input)
+        {
+            conditions.push(cel_invalid(format!(
+                "schedules[{index}].input expression is invalid: {err}"
             )));
         }
     }
@@ -162,6 +171,33 @@ mod tests {
     }
 
     #[test]
+    fn invalid_agent_schedule_input_is_cel_invalid() {
+        let agent: AgentSpec = serde_json::from_value(json!({
+            "project": "marrow",
+            "contract": "v1",
+            "image": "registry.example/marrow@sha256:abcd",
+            "resources": {"cpu": "1", "memory": "2Gi", "workspace": "4Gi"},
+            "operations": [],
+            "config": {"bundle": "marrow", "version": 1},
+            "schedules": [{
+                "name": "hourly",
+                "cron": "0 * * * *",
+                "operation": "say",
+                "input": "{\"at\": scheduledAt"
+            }]
+        }))
+        .unwrap();
+        let conditions = validate_agent_cel(&agent);
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(conditions[0].reason, CEL_INVALID_REASON);
+        assert!(
+            conditions[0].message.contains("schedules[0].input"),
+            "{}",
+            conditions[0].message
+        );
+    }
+
+    #[test]
     fn invalid_prompt_template_is_cel_invalid() {
         let agent: AgentSpec = serde_json::from_value(json!({
             "project": "personal",
@@ -284,6 +320,27 @@ spec:
             "{}",
             invalid.message
         );
+    }
+
+    #[test]
+    fn invalid_workflow_schedule_input_is_cel_invalid() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {"type": "object"}},
+            "steps": [{"id": "wait", "waitEvent": {"subject": "s", "filter": "event.data.after"}}],
+            "schedules": [{
+                "name": "hourly",
+                "cron": "0 * * * *",
+                "input": "{\"at\": scheduledAt"
+            }]
+        }))
+        .unwrap();
+        let conditions = validate_workflow(&spec);
+        let invalid = conditions
+            .iter()
+            .find(|c| c.reason == CEL_INVALID_REASON && c.message.contains("schedules[0].input"))
+            .expect("a CelInvalid condition for the schedule input");
+        assert_eq!(invalid.status, "False");
     }
 
     #[test]

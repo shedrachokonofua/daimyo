@@ -113,6 +113,32 @@ impl daimyo_workflow::AuthzSource for DenyAuthz {
     }
 }
 
+/// Counts the fires the loop reports, so the metric labels are testable.
+#[derive(Default)]
+struct CountingMetrics {
+    results: std::sync::Mutex<Vec<String>>,
+    missed: std::sync::Mutex<Vec<u64>>,
+}
+
+impl CountingMetrics {
+    fn results(&self) -> Vec<String> {
+        self.results.lock().expect("lock").clone()
+    }
+
+    fn missed(&self) -> u64 {
+        self.missed.lock().expect("lock").iter().sum()
+    }
+}
+
+impl daimyo_workflow::ScheduleMetrics for CountingMetrics {
+    fn observe(&self, _org: &str, _kind: &str, result: &str) {
+        self.results.lock().expect("lock").push(result.to_owned());
+    }
+
+    fn observe_missed(&self, _org: &str, _kind: &str, count: u64) {
+        self.missed.lock().expect("lock").push(count);
+    }
+}
 fn at(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)
         .unwrap()
@@ -150,10 +176,18 @@ async fn seed(store: &Store, name: &str, cron: &str, paused: bool, next: DateTim
 }
 
 fn deps(store: &Store, launcher: Arc<RecordingLauncher>) -> ScheduleDeps {
+    deps_measured(store, launcher, None)
+}
+
+fn deps_measured(
+    store: &Store,
+    launcher: Arc<RecordingLauncher>,
+    metrics: Option<Arc<CountingMetrics>>,
+) -> ScheduleDeps {
     ScheduleDeps {
         store: store.share(),
         tasks: launcher,
-        metrics: None,
+        metrics: metrics.map(|metrics| metrics as Arc<dyn daimyo_workflow::ScheduleMetrics>),
         workflows: WorkflowAdmission::new(
             Arc::new(daimyo_workflow::WorkflowDeps {
                 store: store.share(),
@@ -234,8 +268,9 @@ async fn an_outage_fires_only_the_newest_missed_slot() {
     )
     .await;
     let launcher = RecordingLauncher::new();
+    let metrics = Arc::new(CountingMetrics::default());
     let fired = daimyo_workflow::fire_due(
-        &deps(&fresh.store, launcher.clone()),
+        &deps_measured(&fresh.store, launcher.clone(), Some(metrics.clone())),
         at("2026-01-01T05:10:00Z"),
     )
     .await
@@ -243,6 +278,12 @@ async fn an_outage_fires_only_the_newest_missed_slot() {
     assert_eq!(fired, 1, "01:00 through 05:00 passed; only 05:00 fires");
     assert_eq!(launcher.starts().len(), 1);
     assert!(launcher.starts()[0].ends_with("20260101T050000Z"));
+    assert_eq!(metrics.results(), vec!["fired"]);
+    assert_eq!(
+        metrics.missed(),
+        4,
+        "01:00 through 04:00 are dropped; the schedule never fired before"
+    );
     let mut tx = fresh.store.engine_tx().await.expect("tx");
     let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "hourly")
         .await
@@ -313,14 +354,16 @@ async fn overlap_skip_holds_the_slot_without_a_second_run() {
     .await
     .expect("advance");
     tx.commit().await.expect("commit");
+    let metrics = Arc::new(CountingMetrics::default());
     let fired = daimyo_workflow::fire_due(
-        &deps(&fresh.store, launcher.clone()),
+        &deps_measured(&fresh.store, launcher.clone(), Some(metrics.clone())),
         at("2026-01-01T02:00:30Z"),
     )
     .await
     .expect("second");
     assert_eq!(fired, 0, "overlap skip starts no second run");
     assert_eq!(launcher.starts().len(), 1);
+    assert_eq!(metrics.results(), vec!["skipped_overlap"]);
 }
 
 #[tokio::test]
@@ -358,4 +401,127 @@ async fn a_zurich_schedule_fires_at_local_time() {
     .expect("fire");
     assert_eq!(fired, 1);
     assert!(launcher.starts()[0].ends_with("20260115T083000Z"));
+}
+
+#[tokio::test]
+async fn a_fall_back_slot_fires_once_at_the_earlier_offset() {
+    // Europe/Zurich repeats 02:00-03:00 on 2026-10-25, so the civil minute
+    // 02:30 exists twice: at 00:30 UTC (CEST) and at 01:30 UTC (CET).
+    let fresh = fresh_store().await;
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    schedules::replace_owner(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "marrow",
+        &[NewSchedule {
+            name: "nightly".to_owned(),
+            cron: "30 2 * * *".to_owned(),
+            timezone: "Europe/Zurich".to_owned(),
+            input: None,
+            operation: Some("say".to_owned()),
+            endpoint: None,
+            overlap: "allow".to_owned(),
+            jitter_secs: 0,
+            next_fire_at: at("2026-10-25T00:30:00Z"),
+        }],
+    )
+    .await
+    .expect("seed");
+    tx.commit().await.expect("commit");
+    let launcher = RecordingLauncher::new();
+    let fired = daimyo_workflow::fire_due(
+        &deps(&fresh.store, launcher.clone()),
+        at("2026-10-25T00:30:30Z"),
+    )
+    .await
+    .expect("first fire");
+    assert_eq!(fired, 1);
+    assert!(launcher.starts()[0].ends_with("20261025T003000Z"));
+    // The same civil minute arrives again an hour later (02:30 CET); it is
+    // not a second slot, and the next fire is the next day's 02:30 CET.
+    let again = daimyo_workflow::fire_due(
+        &deps(&fresh.store, launcher.clone()),
+        at("2026-10-25T01:30:30Z"),
+    )
+    .await
+    .expect("second round");
+    assert_eq!(
+        again, 0,
+        "the repeated hour fires once, at its earlier offset"
+    );
+    assert_eq!(launcher.starts().len(), 1);
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "nightly")
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        row.next_fire_at,
+        at("2026-10-26T01:30:00Z"),
+        "02:30 CET the next day"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_schedule_fires_the_next_future_slot_only() {
+    let fresh = fresh_store().await;
+    seed(
+        &fresh.store,
+        "hourly",
+        "0 * * * *",
+        false,
+        at("2026-01-01T01:00:00Z"),
+    )
+    .await;
+    // Pause at 01:00:30 the way the route does: next_fire_at stays behind.
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    schedules::set_paused(
+        &mut tx,
+        ORG,
+        KIND_AGENT,
+        "echo",
+        "hourly",
+        true,
+        at("2026-01-01T01:00:00Z"),
+    )
+    .await
+    .expect("pause");
+    tx.commit().await.expect("commit");
+    let launcher = RecordingLauncher::new();
+    let fired = daimyo_workflow::fire_due(
+        &deps(&fresh.store, launcher.clone()),
+        at("2026-01-01T05:10:00Z"),
+    )
+    .await
+    .expect("while paused");
+    assert_eq!(fired, 0);
+    assert!(launcher.starts().is_empty());
+    // Resume the way the route does: next_fire_at is the next future slot,
+    // so the slots that passed while paused never fire.
+    let cron = daimyo_cron::Schedule::parse("0 * * * *", "UTC").expect("cron");
+    let next = cron.next_after(at("2026-01-01T05:10:00Z"));
+    assert_eq!(next, at("2026-01-01T06:00:00Z"));
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    schedules::set_paused(&mut tx, ORG, KIND_AGENT, "echo", "hourly", false, next)
+        .await
+        .expect("resume");
+    tx.commit().await.expect("commit");
+    let fired = daimyo_workflow::fire_due(
+        &deps(&fresh.store, launcher.clone()),
+        at("2026-01-01T05:20:00Z"),
+    )
+    .await
+    .expect("before the next slot");
+    assert_eq!(fired, 0);
+    let fired = daimyo_workflow::fire_due(
+        &deps(&fresh.store, launcher.clone()),
+        at("2026-01-01T06:00:30Z"),
+    )
+    .await
+    .expect("at the next slot");
+    assert_eq!(fired, 1);
+    assert_eq!(launcher.starts().len(), 1);
+    assert!(launcher.starts()[0].ends_with("20260101T060000Z"));
 }

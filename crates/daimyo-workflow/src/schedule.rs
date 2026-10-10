@@ -2,15 +2,16 @@
 //!
 //! One loop per install holds [`LockKey::Schedules`] and races every round
 //! against [`AdvisoryLockGuard::lost`], so a dead session stops firing before
-//! another replica takes the lock. A slot's run is created with the
-//! idempotency key `schedule/<kind>/<owner>/<name>/<slot>` inside the same
-//! transaction that records the slot, so a crash or a second replica fires it
-//! once.
-use std::sync::Arc;
-use std::time::Duration;
-
+//! another replica takes the lock. A slot is recorded in its own committed
+//! transaction before its run starts, so a crash or a second replica never
+//! starts a second run for one slot; a crash after the record may drop the
+//! slot's run, and the missed-slot rule accepts that.
+use crate::admission::WorkflowAdmission;
+use crate::engine::WorkflowDeps;
+use crate::launcher::{CreateTaskRequest, TaskLauncher};
+use crate::view::StartWorkflow;
 use chrono::{DateTime, Utc};
-use daimyo_cron::{self, Schedule as Cron, jitter_delay, parse_slot_key, slot_key};
+use daimyo_cron::{Schedule as Cron, jitter_delay, parse_slot_key, slot_key};
 use daimyo_expr::{Expr, Scope};
 use daimyo_store::schedules::{self, KIND_WORKFLOW, ScheduleRow};
 use daimyo_store::{LockKey, Store};
@@ -18,32 +19,27 @@ use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-
-use crate::admission::WorkflowAdmission;
-use crate::engine::WorkflowDeps;
-use crate::launcher::{CreateTaskRequest, TaskLauncher};
-use crate::view::StartWorkflow;
-
 /// How many due schedules one round fires.
 const BATCH: i64 = 32;
 /// How often the loop looks for due schedules.
 const POLL: Duration = Duration::from_secs(1);
 /// How long the loop waits before competing for the lock again.
 const RETRY: Duration = Duration::from_secs(5);
-
 /// Why one schedule's fire produced no run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Skip {
     /// The previous fire is still running and overlap is `skip`.
     Overlap,
-    /// The slot was already taken.
-    Taken,
-    /// The declaration or its input could not be evaluated.
+    /// The schedule was paused after the claim, before the fire.
+    Paused,
+    /// The declaration or its input could not be evaluated, or the run was
+    /// refused.
     Error,
 }
-
 /// What one fire did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fire {
@@ -51,8 +47,19 @@ pub enum Fire {
     Fired,
     /// The slot was consumed without a run.
     Skipped(Skip),
+    /// No slot was consumed: the jitter has not elapsed, or the slot was
+    /// already taken. A later round decides it.
+    Pending,
 }
-
+/// One schedule's round: its newest slot's outcome, and how many older slots
+/// the missed-slot rule dropped alongside it (§12.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// What the newest due slot did.
+    pub fire: Fire,
+    /// Older slots between it and the last taken one, which never fire.
+    pub missed: u64,
+}
 /// Services the schedule loop fires through.
 pub struct ScheduleDeps {
     /// Engine pool: the loop spans orgs and filters org_id itself.
@@ -64,13 +71,15 @@ pub struct ScheduleDeps {
     /// Records schedule fires; absent in tests.
     pub metrics: Option<Arc<dyn ScheduleMetrics>>,
 }
-
 /// Counts schedule fires (section 12.6).
 pub trait ScheduleMetrics: Send + Sync {
-    /// Records one fire: fired, skipped_overlap, skipped_taken or skipped_error.
-    fn observe(&self, org: &str, kind: &str, result: &str, skipped: u64);
+    /// Records one slot outcome: `fired`, `skipped_overlap`,
+    /// `skipped_paused` or `skipped_error`.
+    fn observe(&self, org: &str, kind: &str, result: &str);
+    /// Records `count` slots the missed-slot rule dropped; each counts once
+    /// as a `skipped_missed` fire and once in the slots-skipped total.
+    fn observe_missed(&self, org: &str, kind: &str, count: u64);
 }
-
 /// Runs the schedule loop until `shutdown`.
 ///
 /// The lock is held only for one round, then released, so a replica that
@@ -113,7 +122,6 @@ pub async fn run(deps: Arc<ScheduleDeps>, shutdown: CancellationToken) {
         sleep_or_shutdown(&shutdown, POLL).await;
     }
 }
-
 /// Fires every schedule due at `now`.
 ///
 /// # Errors
@@ -133,50 +141,73 @@ pub async fn fire_due(deps: &ScheduleDeps, now: DateTime<Utc>) -> Result<usize, 
     tx.commit().await.map_err(|err| err.to_string())?;
     let mut fired = 0;
     for schedule in due {
-        match fire_one(deps, &schedule, now).await {
-            Ok(Fire::Fired) => {
+        let outcome = match fire_one(deps, &schedule, now).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                warn!(schedule = %schedule.name, error = %err, "schedule fire failed");
+                continue;
+            }
+        };
+        if outcome.missed > 0 {
+            observe_missed(deps, &schedule, outcome.missed);
+        }
+        match outcome.fire {
+            Fire::Fired => {
                 fired += 1;
-                observe(deps, &schedule, "fired", 0);
+                observe(deps, &schedule, "fired");
             }
-            Ok(Fire::Skipped(reason)) => {
-                info!(schedule = %schedule.name, owner = %schedule.owner, ?reason, "schedule slot skipped");
-                observe(deps, &schedule, skip_result(reason), 0);
+            Fire::Skipped(reason) => {
+                info!(
+                    schedule = %schedule.name, owner = %schedule.owner, ?reason,
+                    "schedule slot skipped"
+                );
+                observe(deps, &schedule, skip_result(reason));
             }
-            Err(err) => warn!(schedule = %schedule.name, error = %err, "schedule fire failed"),
+            Fire::Pending => {}
         }
     }
     Ok(fired)
 }
-
-/// Fires one due schedule: the newest slot it missed, once.
-///
-/// The slot is recorded before the run starts. The run carries the slot's
-/// idempotency key, so a crash after the record starts it exactly once and a
-/// second replica finds the slot already taken.
-fn observe(deps: &ScheduleDeps, schedule: &ScheduleRow, result: &str, skipped: u64) {
+/// Records one slot outcome.
+fn observe(deps: &ScheduleDeps, schedule: &ScheduleRow, result: &str) {
     if let Some(metrics) = &deps.metrics {
-        metrics.observe(&schedule.org_id, &schedule.kind, result, skipped);
+        metrics.observe(&schedule.org_id, &schedule.kind, result);
     }
 }
-
+/// Records the slots one fire dropped by the missed-slot rule.
+fn observe_missed(deps: &ScheduleDeps, schedule: &ScheduleRow, missed: u64) {
+    if let Some(metrics) = &deps.metrics {
+        metrics.observe_missed(&schedule.org_id, &schedule.kind, missed);
+    }
+}
 /// The metric result of a skipped fire.
 fn skip_result(skip: Skip) -> &'static str {
     match skip {
         Skip::Overlap => "skipped_overlap",
-        Skip::Taken => "skipped_taken",
+        Skip::Paused => "skipped_paused",
         Skip::Error => "skipped_error",
     }
 }
-
+/// Fires one due schedule: the newest slot it missed, once.
+///
+/// The slot is recorded in its own committed transaction before the run
+/// starts, so a second replica, a restart, or a crash between the record and
+/// the start never begins a second run for it. A crash after the record may
+/// drop the slot's run entirely; the missed-slot rule accepts that.
 async fn fire_one(
     deps: &ScheduleDeps,
     schedule: &ScheduleRow,
     now: DateTime<Utc>,
-) -> Result<Fire, String> {
+) -> Result<Outcome, String> {
     let cron = Cron::parse(&schedule.cron, &schedule.timezone).map_err(|err| err.to_string())?;
     let last = schedule.last_slot.as_deref().and_then(parse_slot_key);
     let Some(due) = cron.due_slot(now, last) else {
-        return Ok(Fire::Skipped(Skip::Taken));
+        // The newest slot was already taken by an earlier or concurrent
+        // round; that round owns the outcome.
+        return Ok(Outcome {
+            fire: Fire::Pending,
+            missed: 0,
+        });
     };
     let delay = jitter_delay(
         &identity(schedule),
@@ -186,23 +217,58 @@ async fn fire_one(
     if due.slot + delay > now {
         // The slot is due but its jitter has not elapsed; the next round
         // takes it.
-        return Ok(Fire::Skipped(Skip::Taken));
+        return Ok(Outcome {
+            fire: Fire::Pending,
+            missed: 0,
+        });
     }
+    let missed = match last {
+        Some(_) => due.skipped,
+        // Never fired: every slot from `next_fire_at` up to the one being
+        // fired was dropped by the missed-slot rule.
+        None => cron.slots_in(schedule.next_fire_at, due.slot),
+    };
     let slot = slot_key(due.slot);
     let mut tx = deps
         .store
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
+    let paused = schedules::paused(
+        &mut tx,
+        &schedule.org_id,
+        &schedule.kind,
+        &schedule.owner,
+        &schedule.name,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    match paused {
+        // Paused between the claim and the fire: consume nothing. The resume
+        // recomputes `next_fire_at`, so the slots that pass while paused
+        // never fire (§12.6).
+        Some(true) => {
+            return Ok(Outcome {
+                fire: Fire::Skipped(Skip::Paused),
+                missed: 0,
+            });
+        }
+        // The owner was re-applied without this schedule; there is nothing to
+        // fire.
+        None => {
+            return Ok(Outcome {
+                fire: Fire::Pending,
+                missed: 0,
+            });
+        }
+        Some(false) => {}
+    }
+    let org = OrgName::new(schedule.org_id.clone()).map_err(|err| err.to_string())?;
+    let principal = schedule_principal(&org, &schedule.kind, &schedule.owner, &schedule.name)?;
     let overlapping = schedule.overlap == "skip"
-        && schedules::previous_active(
-            &mut tx,
-            &schedule.org_id,
-            &schedule.kind,
-            schedule.last_run_id.as_deref(),
-        )
-        .await
-        .map_err(|err| err.to_string())?;
+        && schedules::previous_active(&mut tx, &schedule.org_id, &schedule.kind, &principal.sub())
+            .await
+            .map_err(|err| err.to_string())?;
     let recorded = schedules::record_fire(
         &mut tx,
         &schedule.org_id,
@@ -217,12 +283,29 @@ async fn fire_one(
     .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     if !recorded {
-        return Ok(Fire::Skipped(Skip::Taken));
+        return Ok(Outcome {
+            fire: Fire::Pending,
+            missed: 0,
+        });
     }
     if overlapping {
-        return Ok(Fire::Skipped(Skip::Overlap));
+        return Ok(Outcome {
+            fire: Fire::Skipped(Skip::Overlap),
+            missed,
+        });
     }
-    let run_id = start_run(deps, schedule, due.slot, &slot).await?;
+    let run_id = match start_run(deps, schedule, due.slot, &slot).await {
+        Ok(run_id) => run_id,
+        Err(err) => {
+            // The slot is recorded and advances, so one bad slot cannot
+            // stall the schedule (§12.6).
+            warn!(schedule = %schedule.name, error = %err, "schedule run failed to start");
+            return Ok(Outcome {
+                fire: Fire::Skipped(Skip::Error),
+                missed,
+            });
+        }
+    };
     let mut tx = deps
         .store
         .engine_tx()
@@ -240,9 +323,11 @@ async fn fire_one(
     .await
     .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
-    Ok(Fire::Fired)
+    Ok(Outcome {
+        fire: Fire::Fired,
+        missed,
+    })
 }
-
 async fn start_run(
     deps: &ScheduleDeps,
     schedule: &ScheduleRow,
@@ -300,7 +385,6 @@ async fn start_run(
         Ok(task.id.to_string())
     }
 }
-
 /// The service principal a schedule's runs belong to (§12.6).
 pub fn schedule_principal(
     org: &OrgName,
@@ -313,7 +397,6 @@ pub fn schedule_principal(
         id: format!("schedule:{org}/{kind}/{owner}/{name}"),
     })
 }
-
 /// Evaluates a schedule's CEL input over `{scheduledAt}`.
 fn evaluate_input(input: Option<&str>, slot: DateTime<Utc>) -> Result<Value, String> {
     let Some(input) = input else {
@@ -325,7 +408,6 @@ fn evaluate_input(input: Option<&str>, slot: DateTime<Utc>) -> Result<Value, Str
     expr.eval(&scope, "schedule input")
         .map_err(|err| err.to_string())
 }
-
 /// The identity jitter is derived from, stable across replicas.
 fn identity(schedule: &ScheduleRow) -> String {
     format!(
@@ -333,7 +415,6 @@ fn identity(schedule: &ScheduleRow) -> String {
         schedule.org_id, schedule.kind, schedule.owner, schedule.name
     )
 }
-
 /// Waits for `duration` or returns early when `shutdown` is cancelled.
 async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) {
     tokio::select! {
@@ -341,7 +422,6 @@ async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) {
         () = tokio::time::sleep(duration) => {}
     }
 }
-
 impl ScheduleDeps {
     /// A loop over the workflow engine's store and task launcher.
     pub fn from_workflow(deps: &WorkflowDeps, workflows: WorkflowAdmission) -> Self {

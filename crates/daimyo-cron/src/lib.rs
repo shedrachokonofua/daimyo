@@ -100,7 +100,9 @@ impl Schedule {
     ///
     /// `last_slot` is the slot most recently taken (`None` before the first
     /// fire). When several slots passed since then, only the newest is
-    /// returned and [`Due::skipped`] counts the rest (§12.6).
+    /// returned and [`Due::skipped`] counts the rest (§12.6). With `None`,
+    /// [`Due::skipped`] is 0: the caller counts from the schedule's
+    /// `next_fire_at` with [`Schedule::slots_in`].
     pub fn due_slot(&self, now: DateTime<Utc>, last_slot: Option<DateTime<Utc>>) -> Option<Due> {
         let slot = self.latest_at_or_before(now)?;
         if last_slot.is_some_and(|taken| slot <= taken) {
@@ -142,6 +144,19 @@ impl Schedule {
             count += 1;
             cursor = slot;
         }
+    }
+
+    /// How many slots lie in `[start, end)`: `start` itself counts when it is
+    /// a slot.
+    ///
+    /// The loop uses this for a schedule that has never fired, whose first
+    /// owed slot is its `next_fire_at` (§12.6).
+    pub fn slots_in(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> u64 {
+        let mut count = self.count_between(start, end);
+        if start < end && self.latest_at_or_before(start) == Some(start) {
+            count += 1;
+        }
+        count
     }
 }
 
@@ -270,6 +285,27 @@ mod tests {
             .unwrap();
         assert_eq!(due.slot, at("2026-01-01T05:00:00Z"));
         assert_eq!(due.skipped, 3, "02:00, 03:00 and 04:00 never fire");
+    }
+
+    #[test]
+    fn slots_in_counts_the_first_owed_slot() {
+        let schedule = Schedule::parse("0 * * * *", "UTC").unwrap();
+        // A schedule that never fired owes its slots from `next_fire_at`.
+        assert_eq!(
+            schedule.slots_in(at("2026-01-01T01:00:00Z"), at("2026-01-01T05:00:00Z")),
+            4,
+            "01:00 through 04:00 are dropped; 05:00 fires"
+        );
+        assert_eq!(
+            schedule.slots_in(at("2026-01-01T05:00:00Z"), at("2026-01-01T05:00:00Z")),
+            0,
+            "the slot being fired is not dropped"
+        );
+        assert_eq!(
+            schedule.slots_in(at("2026-01-01T01:00:30Z"), at("2026-01-01T05:00:00Z")),
+            3,
+            "a start that is not itself a slot does not count"
+        );
     }
 
     #[test]

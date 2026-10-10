@@ -1,8 +1,8 @@
 //! Queries over the `schedules` table: cron schedules mirrored from CRs (§12.6).
 //!
 //! The config controller replaces an owner's rows on every apply. The schedule
-//! loop claims due rows and records the slot it took in the same transaction
-//! as the run it started, so a slot fires once across replicas and restarts.
+//! loop claims due rows and records the slot it took before the run starts, so
+//! a slot fires at most once across replicas and restarts.
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgConnection;
 
@@ -336,7 +336,7 @@ pub async fn record_fire(
 
 /// Records the run a taken slot started.
 ///
-/// A slot whose run id is already recorded is left alone, so attaching is
+/// A slot that already carries this run id is left alone, so attaching is
 /// idempotent across a crash between the start and this write.
 pub async fn attach_run(
     conn: &mut PgConnection,
@@ -352,7 +352,7 @@ pub async fn attach_run(
         UPDATE schedules
         SET last_run_id = $6, updated_at = now()
         WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4
-          AND last_slot = $5 AND last_run_id IS NULL
+          AND last_slot = $5 AND (last_run_id IS NULL OR last_run_id <> $6)
         "#,
         org_id,
         kind,
@@ -369,8 +369,7 @@ pub async fn attach_run(
 /// Sets whether a schedule fires.
 ///
 /// Returns false when no such schedule exists. Resuming recomputes
-/// next_fire_at so slots missed while paused never fire.
-/// Sets whether a schedule fires. Returns false when no such schedule exists.
+/// `next_fire_at` so the slots that pass while paused never fire.
 pub async fn set_paused(
     conn: &mut PgConnection,
     org_id: &str,
@@ -398,27 +397,53 @@ pub async fn set_paused(
     Ok(result.rows_affected() == 1)
 }
 
-/// Whether the run a schedule last started is still non-terminal.
+/// Whether one schedule is paused right now; `None` when the row is gone.
 ///
-/// An agent schedule looks at `tasks`; a workflow schedule looks at
-/// `workflow_runs`. A schedule that never fired has nothing running.
+/// The loop re-reads this between the claim and the fire, so a pause that
+/// lands while a batch is in flight still stops that batch (§12.6).
+pub async fn paused(
+    conn: &mut PgConnection,
+    org_id: &str,
+    kind: &str,
+    owner: &str,
+    name: &str,
+) -> Result<Option<bool>> {
+    let paused = sqlx::query_scalar!(
+        r#"
+        SELECT paused FROM schedules
+        WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4
+        "#,
+        org_id,
+        kind,
+        owner,
+        name
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(paused)
+}
+
+/// Whether any run of one schedule is still non-terminal (§12.6 overlap).
+///
+/// Runs carry `trigger.by = schedule:<org>/<kind>/<owner>/<name>`, so the
+/// check matches every run the schedule started: a crash between the start
+/// and the record, or a manual `:run-now`, cannot hide an active run. An
+/// agent schedule looks at `tasks`; a workflow schedule at `workflow_runs`.
 pub async fn previous_active(
     conn: &mut PgConnection,
     org_id: &str,
     kind: &str,
-    last_run_id: Option<&str>,
+    schedule_principal: &str,
 ) -> Result<bool> {
-    let Some(run_id) = last_run_id else {
-        return Ok(false);
-    };
     let active = if kind == KIND_WORKFLOW {
         sqlx::query_scalar!(
             r#"SELECT EXISTS (
                 SELECT 1 FROM workflow_runs
-                WHERE org_id = $1 AND id = $2 AND state IN ('pending', 'running')
+                WHERE org_id = $1 AND trigger ->> 'by' = $2
+                  AND state IN ('pending', 'running')
             ) AS "active!""#,
             org_id,
-            run_id
+            schedule_principal
         )
         .fetch_one(&mut *conn)
         .await?
@@ -426,11 +451,11 @@ pub async fn previous_active(
         sqlx::query_scalar!(
             r#"SELECT EXISTS (
                 SELECT 1 FROM tasks
-                WHERE org_id = $1 AND id = $2
+                WHERE org_id = $1 AND trigger ->> 'by' = $2
                   AND state IN ('pending', 'admitted', 'starting', 'running', 'canceling')
             ) AS "active!""#,
             org_id,
-            run_id
+            schedule_principal
         )
         .fetch_one(&mut *conn)
         .await?

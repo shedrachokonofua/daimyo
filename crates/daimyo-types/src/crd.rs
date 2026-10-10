@@ -1835,6 +1835,11 @@ impl WorkflowSpec {
                 out.push((format!("triggers[{index}].input"), input.as_str()));
             }
         }
+        for (index, schedule) in self.schedules.iter().enumerate() {
+            if let Some(input) = &schedule.input {
+                out.push((format!("schedules[{index}].input"), input.as_str()));
+            }
+        }
         for step in &self.steps {
             step.collect_cel(&format!("steps.{}", step.id), &mut out);
         }
