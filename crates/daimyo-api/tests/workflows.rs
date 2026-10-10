@@ -861,7 +861,9 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
     // not a type error on `null`.
     let missing = json_body(
         fixture
-            .call(mcp_resolve(json!({"approvalId": second, "decision": "reject"})))
+            .call(mcp_resolve(
+                json!({"approvalId": second, "decision": "reject"}),
+            ))
             .await,
     )
     .await;

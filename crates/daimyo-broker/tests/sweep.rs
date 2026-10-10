@@ -489,11 +489,13 @@ async fn crashed_task(harness: &Harness, key_id: &str) -> TaskContext {
 /// How many grants of `task` are still unrevoked.
 async fn open_grants(store: &Store, task: &TaskContext) -> i64 {
     let mut conn = store.engine_conn().await.unwrap();
-    sqlx::query_scalar("SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL")
-        .bind(task.id.as_str())
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued WHERE task_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
 }
 
 /// Polls until `task` has no open grant, for at most `within`.
@@ -539,7 +541,10 @@ async fn sweeper_revokes_a_crashed_tasks_grants_within_one_interval() {
         revoked_within(&harness.store, &task, Duration::from_secs(5)).await,
         "the first sweep runs as soon as the sweeper holds its lock"
     );
-    assert_eq!(harness.models.deleted.lock().as_slice(), &["key-crashed".to_owned()]);
+    assert_eq!(
+        harness.models.deleted.lock().as_slice(),
+        &["key-crashed".to_owned()]
+    );
 
     shutdown.cancel();
     sweeper.await.unwrap().expect("sweeper exits cleanly");
@@ -559,11 +564,23 @@ async fn sweeper_retries_the_lock_until_the_holder_lets_go() {
         .expect("the test holds the sweep lock first");
     let shutdown = CancellationToken::new();
     let broker = Arc::new(harness.broker);
-    let sweeper = spawn_sweeper(&broker, &harness.store, Duration::from_millis(100), &shutdown);
+    let sweeper = spawn_sweeper(
+        &broker,
+        &harness.store,
+        Duration::from_millis(100),
+        &shutdown,
+    );
 
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(open_grants(&harness.store, &task).await, 1, "the lock is held elsewhere");
-    assert!(!sweeper.is_finished(), "the sweeper keeps retrying the lock");
+    assert_eq!(
+        open_grants(&harness.store, &task).await,
+        1,
+        "the lock is held elsewhere"
+    );
+    assert!(
+        !sweeper.is_finished(),
+        "the sweeper keeps retrying the lock"
+    );
 
     held.release().await.unwrap();
     assert!(
@@ -601,7 +618,10 @@ async fn reaper_and_sweeper_both_run_in_one_process() {
         revoked_within(&harness.store, &task, Duration::from_secs(5)).await,
         "the sweeper runs while the reaper holds its own lock"
     );
-    for key in [daimyo_store::LockKey::Sweeps, daimyo_store::LockKey::SandboxReaper] {
+    for key in [
+        daimyo_store::LockKey::Sweeps,
+        daimyo_store::LockKey::SandboxReaper,
+    ] {
         let taken = harness.store.try_advisory_lock(key).await.unwrap();
         assert!(taken.is_none(), "{key:?} is held by its loop");
     }

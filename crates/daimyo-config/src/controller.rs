@@ -460,12 +460,8 @@ pub async fn recheck_attestations(
         }
         // The controller may run on another replica: tell it the gate moved
         // so it refreshes the `Agent` status now (delivered on commit).
-        daimyo_store::attestations::notify_gate_changed(
-            &mut tx,
-            org.as_str(),
-            agent_name.as_str(),
-        )
-        .await?;
+        daimyo_store::attestations::notify_gate_changed(&mut tx, org.as_str(), agent_name.as_str())
+            .await?;
     }
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok(changed)

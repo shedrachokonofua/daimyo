@@ -527,9 +527,10 @@ impl SecretRef {
         if path.starts_with('/') {
             return Err(format!("secret path {path:?} must not start with /"));
         }
-        if path.chars().any(|c| {
-            matches!(c, '%' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control()
-        }) {
+        if path
+            .chars()
+            .any(|c| matches!(c, '%' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+        {
             return Err(format!(
                 "secret path {path:?} contains a character that is not allowed"
             ));

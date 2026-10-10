@@ -209,10 +209,12 @@ pub fn act_chain(principal: &Principal) -> Option<Value> {
 /// statement with slots is rejected rather than silently dropped. A bare
 /// `@id` carries no name, so the statement takes its `<name>#<n>` id.
 fn parse_org_policy(name: &str, text: &str) -> Result<Vec<Policy>, AuthzError> {
-    let set = text.parse::<PolicySet>().map_err(|source| AuthzError::Parse {
-        id: name.to_owned(),
-        source: Box::new(source),
-    })?;
+    let set = text
+        .parse::<PolicySet>()
+        .map_err(|source| AuthzError::Parse {
+            id: name.to_owned(),
+            source: Box::new(source),
+        })?;
     if let Some(template) = set.templates().next() {
         return Err(AuthzError::Template {
             id: name.to_owned(),

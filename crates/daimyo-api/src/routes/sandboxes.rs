@@ -834,7 +834,10 @@ mod tests {
         );
         let single = OctetExecQuery::parse(Some("command=cat")).expect("one argument parses");
         assert_eq!(single.command, vec!["cat".to_owned()]);
-        assert_eq!(OctetExecQuery::parse(None).expect("empty"), OctetExecQuery::default());
+        assert_eq!(
+            OctetExecQuery::parse(None).expect("empty"),
+            OctetExecQuery::default()
+        );
         let problem = OctetExecQuery::parse(Some("command=ls&timeoutSeconds=soon"))
             .expect_err("a bad timeout is refused");
         assert_eq!(problem.kind, ProblemKind::InvalidInput);

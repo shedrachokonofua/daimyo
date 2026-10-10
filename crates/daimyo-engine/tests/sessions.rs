@@ -18,8 +18,8 @@ use daimyo_store::Store;
 use daimyo_types::crd::{
     ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, SessionsSpec,
 };
-use daimyo_types::grants::SecretString;
 use daimyo_types::events::CloudEvent;
+use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
@@ -1179,8 +1179,7 @@ async fn replay(harness: &Harness, id: &SessionId, after: Option<i64>) -> Vec<Cl
         after,
     ));
     let mut events = Vec::new();
-    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await
-    {
+    while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
         events.push(item.expect("no stream error"));
     }
     events
@@ -1255,10 +1254,17 @@ async fn the_session_stream_replays_in_order_with_stable_ids() {
     for (index, turn, task) in [(1, 1, &first), (14, 2, &second)] {
         assert_eq!(events[index].data["state"], "pending");
         assert_eq!(events[index].data["turn"], turn);
-        assert_eq!(events[index].subject, format!("agents/{AGENT}/tasks/{task}"));
+        assert_eq!(
+            events[index].subject,
+            format!("agents/{AGENT}/tasks/{task}")
+        );
     }
     let order: Vec<i64> = events.iter().filter_map(progress_index).collect();
-    assert_eq!(order, (0..14).collect::<Vec<_>>(), "turn events keep their order");
+    assert_eq!(
+        order,
+        (0..14).collect::<Vec<_>>(),
+        "turn events keep their order"
+    );
     assert_eq!(progress_index(&events[13]), Some(11));
     assert_eq!(progress_index(&events[15]), Some(12));
 

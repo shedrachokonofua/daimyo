@@ -913,14 +913,11 @@ async fn context_session(
             "contextId must be 1 to {MAX_CONTEXT_ID_LEN} characters"
         )));
     }
-    let unavailable =
-        |err: daimyo_store::StoreError| Problem::new(ProblemKind::Unavailable).with_detail(err.to_string());
+    let unavailable = |err: daimyo_store::StoreError| {
+        Problem::new(ProblemKind::Unavailable).with_detail(err.to_string())
+    };
     let owner = principal.sub();
-    let mut tx = state
-        .store()
-        .org_tx(&path.org)
-        .await
-        .map_err(unavailable)?;
+    let mut tx = state.store().org_tx(&path.org).await.map_err(unavailable)?;
     let mapped = match a2a_contexts::get(
         &mut tx,
         path.org.as_str(),
@@ -950,8 +947,9 @@ async fn context_session(
         }
     };
     SessionId::new(mapped).map_err(|err| {
-        Problem::new(ProblemKind::Unavailable)
-            .with_detail(format!("the stored session of contextId {context_id:?} is invalid: {err}"))
+        Problem::new(ProblemKind::Unavailable).with_detail(format!(
+            "the stored session of contextId {context_id:?} is invalid: {err}"
+        ))
     })
 }
 
@@ -980,7 +978,10 @@ async fn agent_sessions_enabled(state: &ApiState, path: &A2aPath) -> Result<bool
 
 /// The task status for a task: live tasks are `working`, terminal tasks carry
 /// the final message with `{result}` / `{blocked}` / failure text.
-fn task_status(view: &daimyo_engine::TaskView, context_id: &str) -> (A2aTaskState, Option<Message>) {
+fn task_status(
+    view: &daimyo_engine::TaskView,
+    context_id: &str,
+) -> (A2aTaskState, Option<Message>) {
     let agent = |data: Map<String, Value>| Message {
         kind: KIND_MESSAGE.to_owned(),
         role: Role::Agent,

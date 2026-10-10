@@ -470,8 +470,7 @@ impl SandboxService {
             daimyo_store::idempotency::insert(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
                 .await?;
         }
-        self.emit(&mut tx, org, &id, SandboxState::Creating)
-            .await?;
+        self.emit(&mut tx, org, &id, SandboxState::Creating).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
         let pod = manifest::sandbox_pod(
@@ -784,11 +783,7 @@ impl SandboxService {
         )
         .await
         .unwrap_or(false);
-        if changed
-            && let Err(err) = self
-                .emit(&mut tx, org, id, SandboxState::Failed)
-                .await
-        {
+        if changed && let Err(err) = self.emit(&mut tx, org, id, SandboxState::Failed).await {
             tracing::warn!(sandbox = %id, error = %err, "could not record the failure event");
             return;
         }

@@ -347,91 +347,82 @@ impl SidecarConfig {
                     name,
                     upstream,
                     token,
-                } => {
-                    route(
-                        ports::MODEL,
-                        name,
-                        upstream,
-                        Credential::bearer(token.clone()),
-                        PathRule::Any,
-                        None,
-                    )?
-                }
+                } => route(
+                    ports::MODEL,
+                    name,
+                    upstream,
+                    Credential::bearer(token.clone()),
+                    PathRule::Any,
+                    None,
+                )?,
                 IssuedGrant::DaimyoApi {
                     name,
                     upstream,
                     token,
-                } => {
-                    route(
-                        ports::API,
-                        name,
-                        upstream,
-                        Credential::bearer(token.clone()),
-                        PathRule::Any,
-                        None,
-                    )?
-                }
+                } => route(
+                    ports::API,
+                    name,
+                    upstream,
+                    Credential::bearer(token.clone()),
+                    PathRule::Any,
+                    None,
+                )?,
                 IssuedGrant::Git {
                     name,
                     upstream,
                     repo,
                     access,
                     token,
-                } => {
-                    route(
-                        ports::GIT,
-                        name,
-                        upstream,
-                        Credential::basic("oauth2", token),
-                        PathRule::Git {
-                            repo: repo.clone(),
-                            access: *access,
-                        },
-                        None,
-                    )?
-                }
+                } => route(
+                    ports::GIT,
+                    name,
+                    upstream,
+                    Credential::basic("oauth2", token),
+                    PathRule::Git {
+                        repo: repo.clone(),
+                        access: *access,
+                    },
+                    None,
+                )?,
                 IssuedGrant::Http {
                     name,
                     upstream,
                     path_prefixes,
                     header,
                     token,
-                } => {
-                    route(
-                        ports::HTTP,
-                        name,
-                        upstream,
-                        Credential::header(header, token.clone())?,
-                        PathRule::Http {
-                            name: name.clone(),
-                            prefixes: path_prefixes.clone(),
-                        },
-                        None,
-                    )?
-                }
+                } => route(
+                    ports::HTTP,
+                    name,
+                    upstream,
+                    Credential::header(header, token.clone())?,
+                    PathRule::Http {
+                        name: name.clone(),
+                        prefixes: path_prefixes.clone(),
+                    },
+                    None,
+                )?,
                 IssuedGrant::Mcp {
                     name,
                     upstream,
                     credential,
                     tools,
-                } => {
-                    route(
-                        ports::MCP,
-                        name,
-                        upstream,
-                        match credential {
-                            Some(credential) => {
-                                Credential::header(&credential.header, credential.token.clone())?
-                            }
-                            None => Credential::none(),
-                        },
-                        PathRule::Mcp { name: name.clone() },
-                        tools.clone(),
-                    )?
-                }
+                } => route(
+                    ports::MCP,
+                    name,
+                    upstream,
+                    match credential {
+                        Some(credential) => {
+                            Credential::header(&credential.header, credential.token.clone())?
+                        }
+                        None => Credential::none(),
+                    },
+                    PathRule::Mcp { name: name.clone() },
+                    tools.clone(),
+                )?,
             };
             if route.rule == PathRule::Any {
-                routes.retain(|earlier| earlier.bind != route.bind || earlier.rule != PathRule::Any);
+                routes
+                    .retain(|earlier| earlier.bind != route.bind || earlier.rule != PathRule::Any);
             }
             routes.push(route);
         }
@@ -571,7 +562,11 @@ mod tests {
             SidecarConfig::from_grants(grant_file("daimyo_api", "http://daimyo.internal:8080"))
                 .unwrap();
         assert_eq!(route_on(&config, ports::API).bind.port(), ports::API);
-        assert!(config.routes().all(|route| route.bind.port() != ports::MODEL));
+        assert!(
+            config
+                .routes()
+                .all(|route| route.bind.port() != ports::MODEL)
+        );
     }
 
     #[test]
@@ -797,10 +792,19 @@ mod tests {
             pick(ports::HTTP, "/ga/projects/1"),
             Some("https://a.internal/api".into())
         );
-        assert_eq!(pick(ports::HTTP, "/gb/v1/tasks"), Some("https://b.internal/".into()));
+        assert_eq!(
+            pick(ports::HTTP, "/gb/v1/tasks"),
+            Some("https://b.internal/".into())
+        );
         assert_eq!(pick(ports::HTTP, "/gb/projects"), None);
-        assert_eq!(pick(ports::MCP, "/web/mcp"), Some("https://web.internal/mcp".into()));
-        assert_eq!(pick(ports::MCP, "/docs/mcp"), Some("https://docs.internal/mcp".into()));
+        assert_eq!(
+            pick(ports::MCP, "/web/mcp"),
+            Some("https://web.internal/mcp".into())
+        );
+        assert_eq!(
+            pick(ports::MCP, "/docs/mcp"),
+            Some("https://docs.internal/mcp".into())
+        );
         assert_eq!(
             pick(ports::GIT, "/so/one.git/info/refs?service=git-upload-pack"),
             Some("https://gitlab.internal/".into())

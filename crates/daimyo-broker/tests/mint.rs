@@ -10,7 +10,9 @@ use chrono::{Duration, TimeZone, Utc};
 use daimyo_identity::{IssueError, Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::contract::TaskContext;
-use daimyo_types::crd::{GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, ModelGrant, SecretRef};
+use daimyo_types::crd::{
+    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, ModelGrant, SecretRef,
+};
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
@@ -583,7 +585,10 @@ async fn a_second_mint_for_the_same_task_records_its_own_key() {
     .expect("count");
     assert_eq!(models, 2, "each mint's key is recorded");
 
-    fix.broker.revoke(&mut conn, &task.id).await.expect("revoke");
+    fix.broker
+        .revoke(&mut conn, &task.id)
+        .await
+        .expect("revoke");
     assert_eq!(gateway_calls(&fix, "/key/delete").await, 2);
 }
 

@@ -1321,7 +1321,12 @@ mod tests {
         spec.image = "registry.example/shell:latest".to_owned();
         let condition = sandbox_class_not_ready(&spec).expect("not ready");
         assert_eq!(condition.reason, reason::IMAGE_NOT_DIGEST);
-        for part in ["sha256", "maxTtl is 172800s", "defaultTtl (259200s)", "100Gi"] {
+        for part in [
+            "sha256",
+            "maxTtl is 172800s",
+            "defaultTtl (259200s)",
+            "100Gi",
+        ] {
             assert!(condition.message.contains(part), "{}", condition.message);
         }
     }

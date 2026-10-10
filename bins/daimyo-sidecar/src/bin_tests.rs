@@ -473,7 +473,9 @@ struct TestPki {
 }
 
 fn test_pki() -> TestPki {
-    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    };
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -570,7 +572,10 @@ async fn get_http_port(path: &str) -> (StatusCode, Bytes) {
         .unwrap();
     let response = client().request(request).await.unwrap();
     let status = response.status();
-    (status, response.into_body().collect().await.unwrap().to_bytes())
+    (
+        status,
+        response.into_body().collect().await.unwrap().to_bytes(),
+    )
 }
 
 /// D3: an https upstream is reached over TLS, its certificate checked
@@ -585,7 +590,13 @@ async fn https_upstream_is_proxied_over_verified_tls() {
         std::process::id()
     ));
     std::fs::write(&ca_path, &pki.ca_pem).unwrap();
-    let grants = || http_grants(&[("secure", &format!("https://127.0.0.1:{port}/api"), "/projects")]);
+    let grants = || {
+        http_grants(&[(
+            "secure",
+            &format!("https://127.0.0.1:{port}/api"),
+            "/projects",
+        )])
+    };
 
     let mut config = SidecarConfig::from_grants(grants()).unwrap();
     config.extra_ca = Some(ca_path.clone());
@@ -598,7 +609,10 @@ async fn https_upstream_is_proxied_over_verified_tls() {
     let heads = seen.lock().unwrap().clone();
     assert_eq!(heads.len(), 1, "{heads:?}");
     let head = heads[0].to_ascii_lowercase();
-    assert!(head.starts_with("get /api/projects/1?state=opened http/1.1\r\n"), "{head}");
+    assert!(
+        head.starts_with("get /api/projects/1?state=opened http/1.1\r\n"),
+        "{head}"
+    );
     assert!(
         head.contains(&format!("private-token: secure-{GRANT_TOKEN}\r\n")),
         "{head}"
@@ -611,7 +625,11 @@ async fn https_upstream_is_proxied_over_verified_tls() {
     handle.join().unwrap();
     std::fs::remove_file(&ca_path).unwrap();
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(seen.lock().unwrap().len(), 1, "an untrusted upstream got a request");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "an untrusted upstream got a request"
+    );
 }
 
 /// D5 and D11 on a live sidecar: two http grants are both served on the http
@@ -631,7 +649,10 @@ async fn every_http_grant_routes_under_its_own_name() {
 
     let (status, body) = get_http_port("/ga/allowed/x?q=1").await;
     assert_eq!((status, &body[..]), (StatusCode::OK, &b"first"[..]));
-    assert_eq!(first.path.lock().unwrap().as_deref(), Some("/base/allowed/x?q=1"));
+    assert_eq!(
+        first.path.lock().unwrap().as_deref(),
+        Some("/base/allowed/x?q=1")
+    );
     assert_eq!(
         first.headers.lock()["private-token"],
         format!("ga-{GRANT_TOKEN}")
@@ -656,7 +677,10 @@ async fn every_http_grant_routes_under_its_own_name() {
         let (status, _) = get_http_port(path).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
-    assert_eq!(first.path.lock().unwrap().as_deref(), Some("/base/allowed/x?q=1"));
+    assert_eq!(
+        first.path.lock().unwrap().as_deref(),
+        Some("/base/allowed/x?q=1")
+    );
     assert_eq!(second.path.lock().unwrap().as_deref(), Some("/v1/tasks"));
 
     shutdown.cancel();

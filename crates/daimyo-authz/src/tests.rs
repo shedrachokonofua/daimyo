@@ -198,7 +198,10 @@ fn annotated_statement_id_is_reported_in_policy_ids() {
         Action::TaskRead,
         task_resource("seven30", "user:shdrch"),
     ));
-    assert!(decision.allowed, "the org permit must allow, got {decision:?}");
+    assert!(
+        decision.allowed,
+        "the org permit must allow, got {decision:?}"
+    );
     assert!(
         decision.policy_ids.iter().any(|id| id == "org-wide-read"),
         "the @id must be determining, got {:?}",
@@ -229,7 +232,10 @@ permit(principal, action == Action::"agent::read", resource);"#,
         Action::AgentRead,
         agent_resource("seven30"),
     ));
-    assert!(agent.allowed, "the second statement must allow, got {agent:?}");
+    assert!(
+        agent.allowed,
+        "the second statement must allow, got {agent:?}"
+    );
     assert!(
         agent.policy_ids.iter().any(|id| id == "org-extra#1"),
         "the second statement id must be determining, got {:?}",

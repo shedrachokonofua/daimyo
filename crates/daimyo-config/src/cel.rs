@@ -341,10 +341,6 @@ permit(principal, action == Action::"agent::read", resource);
         assert_eq!(condition.r#type, "Ready");
         assert_eq!(condition.status, "False");
         assert_eq!(condition.reason, "PolicyInvalid");
-        assert!(
-            condition.message.contains("same"),
-            "{}",
-            condition.message
-        );
+        assert!(condition.message.contains("same"), "{}", condition.message);
     }
 }

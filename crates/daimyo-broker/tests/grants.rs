@@ -103,7 +103,9 @@ impl TestDb {
     /// A store on the test database, for the broker's own connections.
     async fn store(&self) -> Store {
         let url = self.url();
-        Store::connect(&url, &url).await.expect("connect test store")
+        Store::connect(&url, &url)
+            .await
+            .expect("connect test store")
     }
 }
 
@@ -496,13 +498,7 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     let store = db.store().await;
 
     let file = broker
-        .mint(
-            &store,
-            &task,
-            &[mcp_secret_grant()],
-            &parse("shape"),
-            None,
-        )
+        .mint(&store, &task, &[mcp_secret_grant()], &parse("shape"), None)
         .await
         .expect("mint");
 

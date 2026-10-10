@@ -242,10 +242,10 @@ async fn events(store: &Store, sandbox: &str) -> Vec<Value> {
     let mut tx = store.engine_tx().await.expect("tx");
     let rows: Vec<(Value,)> =
         sqlx::query_as("SELECT event FROM outbox WHERE org_id = $1 ORDER BY id")
-        .bind(ORG)
-        .fetch_all(&mut *tx)
-        .await
-        .expect("outbox");
+            .bind(ORG)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("outbox");
     drop(tx);
     rows.into_iter()
         .map(|(event,)| event)

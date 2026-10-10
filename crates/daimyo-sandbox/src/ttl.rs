@@ -117,8 +117,8 @@ mod tests {
         let mut lax = class();
         lax.max_ttl = CrdDuration::parse("48h").unwrap();
         lax.default_ttl = CrdDuration::parse("30h").unwrap();
-        let ttl = clamp_ttl(Some(TimeDelta::hours(30)), &lax, &user(), Utc::now(), None)
-            .expect("ttl");
+        let ttl =
+            clamp_ttl(Some(TimeDelta::hours(30)), &lax, &user(), Utc::now(), None).expect("ttl");
         assert_eq!(ttl, TimeDelta::hours(24));
         let ttl = clamp_ttl(None, &lax, &user(), Utc::now(), None).expect("ttl");
         assert_eq!(ttl, TimeDelta::hours(24));

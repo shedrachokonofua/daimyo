@@ -17,9 +17,8 @@ pub use client::{A2aClient, A2aStream, StreamItem, Terminal, UNARY_TIMEOUT, agen
 pub use error::A2aError;
 pub use protocol::{
     AgentCapabilities, AgentCard, AgentSkill, Artifact, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
-    CODE_PARSE_ERROR,
-    CODE_METHOD_NOT_FOUND, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, FileContent,
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, KIND_ARTIFACT_UPDATE, KIND_MESSAGE,
+    CODE_METHOD_NOT_FOUND, CODE_PARSE_ERROR, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND,
+    FileContent, JsonRpcError, JsonRpcRequest, JsonRpcResponse, KIND_ARTIFACT_UPDATE, KIND_MESSAGE,
     KIND_STATUS_UPDATE, KIND_TASK, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET,
     METHOD_TASKS_RESUBSCRIBE, Message, MessageSendConfiguration, MessageSendParams, Part, Role,
     StreamResult, Task, TaskArtifactUpdateEvent, TaskIdParams, TaskQueryParams, TaskState,

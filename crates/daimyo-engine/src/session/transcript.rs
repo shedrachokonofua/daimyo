@@ -69,7 +69,11 @@ async fn load(
         .await
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(Some((spec.storage.bucket, record(&row, &turns)?, transcript)))
+    Ok(Some((
+        spec.storage.bucket,
+        record(&row, &turns)?,
+        transcript,
+    )))
 }
 
 /// The archived record of a session row and its turns, oldest first.

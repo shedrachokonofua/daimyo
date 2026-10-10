@@ -727,8 +727,8 @@ mod tests {
             message: Some("container not running".to_owned()),
             ..Status::default()
         };
-        let error = command_failure(Some(&not_run), b"", ExitFailure::InvalidInput)
-            .expect("a failure");
+        let error =
+            command_failure(Some(&not_run), b"", ExitFailure::InvalidInput).expect("a failure");
         assert_eq!(error.problem().status(), 503);
         assert!(command_failure(None, b"", ExitFailure::InvalidInput).is_none());
     }

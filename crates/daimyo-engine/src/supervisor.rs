@@ -232,7 +232,9 @@ impl Supervisor {
             // The broker rolled back what it minted. Retrying would mint and
             // fail again on every adoption, so the start fails here (§8.3).
             Err(StepError::Failed(err)) => {
-                return self.fail_start(format!("minting grants failed: {err}")).await;
+                return self
+                    .fail_start(format!("minting grants failed: {err}"))
+                    .await;
             }
             Err(err) => return Err(err),
         };

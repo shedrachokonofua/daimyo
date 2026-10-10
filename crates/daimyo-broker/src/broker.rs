@@ -458,7 +458,11 @@ impl Recorder {
         external_ref: Option<String>,
     ) -> Result<()> {
         let row = GrantRow {
-            id: format!("{task}:{name}:{mint}", task = self.task_id, mint = self.mint_id),
+            id: format!(
+                "{task}:{name}:{mint}",
+                task = self.task_id,
+                mint = self.mint_id
+            ),
             task_id: self.task_id.to_string(),
             name: name.to_owned(),
             kind: kind.to_owned(),

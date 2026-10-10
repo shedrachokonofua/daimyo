@@ -27,7 +27,8 @@ permit(principal, action == Action::"agent::read", resource);
 /// meaningful.
 #[test]
 fn annotated_statement_keeps_its_id() {
-    let text = r#"@id("org-wide-read") permit(principal, action == Action::"task::read", resource);"#;
+    let text =
+        r#"@id("org-wide-read") permit(principal, action == Action::"task::read", resource);"#;
     let authorizer = Authorizer::new(&[("org-extra".to_owned(), text.to_owned())])
         .expect("annotated statement loads");
     let debug = format!("{authorizer:?}");
