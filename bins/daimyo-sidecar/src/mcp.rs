@@ -10,7 +10,8 @@
 //!   allowed tools, so the agent never learns the rest exist.
 //!
 //! Everything else passes through untouched. With no allowlist, SSE and JSON
-//! responses stream unbuffered.
+//! responses stream unbuffered. Every response keeps the upstream's
+//! end-to-end headers, `Mcp-Session-Id` included ([`relay_headers`]).
 //!
 //! Every MCP request body is read whole (bounded), and the sidecar never
 //! relays an upstream redirect: same-origin redirects are followed here, and
@@ -214,7 +215,8 @@ fn filter_tools_value(tools: &[String], entry: &Value) -> Option<Value> {
 /// locally and a 307/308 redirect can replay it. `tools`, when set, is the
 /// non-empty allowlist: JSON responses are then read whole to filter
 /// `tools/list`, and SSE responses stream through [`FilteredSseBody`], one
-/// frame at a time. Without it, responses stream unbuffered.
+/// frame at a time. Without it, responses stream unbuffered. Either way the
+/// client gets the upstream's headers, as [`relay_headers`] prepares them.
 pub async fn forward(
     route: &crate::config::ProxyRoute,
     target: &str,
@@ -256,48 +258,74 @@ pub async fn forward(
         }
     };
     let status = response.status();
+    let (mut parts, body) = response.into_parts();
     let Some(tools) = tools else {
-        let bytes = response.body().size_hint().lower();
+        relay_headers(&mut parts.headers, false);
+        let bytes = body.size_hint().lower();
         crate::proxy::record(&method, target, status, bytes, started);
-        return response.map(ProxyBody::upstream);
+        return Response::from_parts(parts, ProxyBody::upstream(body));
     };
-    let content_type = response
-        .headers()
+    relay_headers(&mut parts.headers, true);
+    let event_stream = parts
+        .headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    if content_type.starts_with("text/event-stream") {
-        let body = FilteredSseBody::new(response.into_body(), tools);
-        let mut filtered = Response::builder()
-            .status(status)
-            .body(ProxyBody::filtered(body))
-            .expect("static response is valid");
-        filtered
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, content_type.parse().unwrap());
-        return filtered;
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if event_stream {
+        let body = FilteredSseBody::new(body, tools);
+        return Response::from_parts(parts, ProxyBody::filtered(body));
     }
-    let (mut parts, body) = response.into_parts();
-    let bytes = read_json_body(body).await;
-    let filtered = bytes
-        .as_deref()
-        .and_then(|bytes| filter_json_response(&tools, bytes));
-    match filtered {
-        Some(filtered) => {
-            parts.headers.insert(
-                header::CONTENT_LENGTH,
-                filtered.len().to_string().parse().unwrap(),
-            );
-            Response::from_parts(parts, ProxyBody::once(filtered))
-        }
-        None => {
-            let body = match bytes {
-                Some(bytes) => ProxyBody::once(bytes),
-                None => ProxyBody::empty(),
-            };
-            Response::from_parts(parts, body)
-        }
+    // hyper sets `Content-Length` from the whole body sent.
+    let body = match read_json_body(body).await {
+        Some(bytes) => match filter_json_response(&tools, &bytes) {
+            Some(filtered) => {
+                // Re-serialized, so no upstream coding applies any more.
+                parts.headers.remove(header::CONTENT_ENCODING);
+                ProxyBody::once(filtered)
+            }
+            None => ProxyBody::once(bytes),
+        },
+        None => ProxyBody::empty(),
+    };
+    Response::from_parts(parts, body)
+}
+
+/// Hop-by-hop headers (RFC 9110 §7.6.1, RFC 2616 §13.5.1): they describe
+/// the upstream connection, not the message, so they are never relayed.
+const HOP_BY_HOP: [http::HeaderName; 9] = [
+    header::CONNECTION,
+    http::HeaderName::from_static("keep-alive"),
+    http::HeaderName::from_static("proxy-connection"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+/// Prepares the upstream response's headers for the client.
+///
+/// Every end-to-end header reaches the client — `Mcp-Session-Id` above all,
+/// without which a Streamable-HTTP client cannot send anything after
+/// `initialize`, and `Cache-Control` and `X-Accel-Buffering`, which keep an
+/// SSE stream unbuffered downstream. Removed are the hop-by-hop headers,
+/// including any the upstream's `Connection` names, and, when the sidecar
+/// rewrites the body (`rewritten`), its `Content-Length`. The body is never
+/// decoded, so `Content-Encoding` stays unless the caller re-serializes.
+fn relay_headers(headers: &mut http::HeaderMap, rewritten: bool) {
+    let nominated: Vec<http::HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| http::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in nominated.iter().chain(&HOP_BY_HOP) {
+        headers.remove(name);
+    }
+    if rewritten {
+        headers.remove(header::CONTENT_LENGTH);
     }
 }
 
@@ -524,8 +552,10 @@ impl Body for FilteredSseBody {
         }
     }
 
+    /// Unknown: filtering changes the length, so the upstream's no longer
+    /// holds and must not become the response's `Content-Length`.
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        SizeHint::default()
     }
 }
 
@@ -641,6 +671,63 @@ mod tests {
         assert_eq!(find_frame_end(b"data: 1\n\nnext"), Some(9));
         assert_eq!(find_frame_end(b"data: 1\r\n\r\nrest"), Some(11));
         assert_eq!(find_frame_end(b"data: 1\nx"), None);
+    }
+
+    fn upstream_headers() -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "text/event-stream"),
+            ("mcp-session-id", "abc"),
+            ("cache-control", "no-cache"),
+            ("x-accel-buffering", "no"),
+            ("content-length", "120"),
+            ("content-encoding", "gzip"),
+            ("transfer-encoding", "chunked"),
+            ("connection", "keep-alive, x-upstream-hop"),
+            ("keep-alive", "timeout=5"),
+            ("x-upstream-hop", "1"),
+            ("upgrade", "h2c"),
+        ] {
+            headers.insert(http::HeaderName::from_static(name), value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn relayed_headers_keep_end_to_end_and_drop_hop_by_hop() {
+        for rewritten in [false, true] {
+            let mut headers = upstream_headers();
+            relay_headers(&mut headers, rewritten);
+            for kept in [
+                "content-type",
+                "mcp-session-id",
+                "cache-control",
+                "x-accel-buffering",
+                "content-encoding",
+            ] {
+                assert!(
+                    headers.contains_key(kept),
+                    "{kept} (rewritten: {rewritten})"
+                );
+            }
+            for dropped in [
+                "transfer-encoding",
+                "connection",
+                "keep-alive",
+                "x-upstream-hop",
+                "upgrade",
+            ] {
+                assert!(
+                    !headers.contains_key(dropped),
+                    "{dropped} (rewritten: {rewritten})"
+                );
+            }
+            assert_eq!(
+                headers.contains_key(header::CONTENT_LENGTH),
+                !rewritten,
+                "Content-Length survives only an untouched body"
+            );
+        }
     }
 
     fn location(value: &str) -> http::HeaderMap {

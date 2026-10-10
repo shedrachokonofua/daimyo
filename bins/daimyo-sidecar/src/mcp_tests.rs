@@ -5,8 +5,10 @@
 //! the client's `Authorization` and `x-api-key` are stripped,
 //! `Mcp-Session-Id` passes through, SSE responses stream frame by frame, and
 //! a set tool allowlist filters `tools/list` and refuses denied `tools/call`
-//! without any upstream contact. The sidecar binds fixed ports, so every
-//! test here holds [`SERVER`].
+//! without any upstream contact. A fake Streamable-HTTP server runs whole
+//! sessions, so the upstream's `Mcp-Session-Id` must reach the client on
+//! every response path. The sidecar binds fixed ports, so every test here
+//! holds [`SERVER`].
 
 use axum::extract::State;
 use bytes::Bytes;
@@ -587,12 +589,25 @@ async fn no_secret_appears_in_the_logs() {
     handle.join().unwrap();
 }
 
-/// POSTs one JSON-RPC request through the sidecar; the status, headers and body.
-async fn post(body: &serde_json::Value) -> (StatusCode, http::HeaderMap, Bytes) {
-    let request = Request::builder()
+/// POSTs one JSON-RPC request through the sidecar as a Streamable-HTTP
+/// client does: `Accept` for both JSON and SSE, and, once `session` is
+/// known, `Mcp-Session-Id` and `Mcp-Protocol-Version`. The status, headers
+/// and body.
+async fn post(
+    body: &serde_json::Value,
+    session: Option<&str>,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let mut request = Request::builder()
         .method(hyper::http::Method::POST)
         .uri(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
         .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ACCEPT, "application/json, text/event-stream");
+    if let Some(session) = session {
+        request = request
+            .header("mcp-session-id", session)
+            .header("mcp-protocol-version", PROTOCOL_VERSION);
+    }
+    let request = request
         .body(Full::new(Bytes::from(serde_json::to_vec(body).unwrap())))
         .unwrap();
     let response = client().request(request).await.unwrap();
@@ -612,7 +627,7 @@ async fn assert_same_origin_redirect_is_followed(tools: Option<Vec<String>>) {
 
     let request =
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
-    let (status, headers, body) = post(&request).await;
+    let (status, headers, body) = post(&request, None).await;
     assert_eq!(status, StatusCode::OK, "the redirect was not followed");
     assert_eq!(
         headers.get(http::header::LOCATION),
@@ -664,9 +679,12 @@ async fn cross_origin_redirect_is_refused_with_502() {
     let redirector = spawn_redirector(format!("{other}/mcp")).await;
     let (shutdown, handle, _server) = start(mcp_grants(&format!("{redirector}/mcp"), None)).await;
 
-    let (status, headers, body) = post(&serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
-    }))
+    let (status, headers, body) = post(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        }),
+        None,
+    )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(headers.get(http::header::LOCATION), None);
@@ -688,9 +706,12 @@ async fn redirect_loop_is_bounded() {
     let (shutdown, handle, _server) =
         start(unauthenticated_mcp_grants(&format!("{base}/loop"), None)).await;
 
-    let (status, headers, body) = post(&serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
-    }))
+    let (status, headers, body) = post(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        }),
+        None,
+    )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(headers.get(http::header::LOCATION), None);
@@ -699,4 +720,356 @@ async fn redirect_loop_is_bounded() {
 
     shutdown.cancel();
     handle.join().unwrap();
+}
+
+/// The session id the Streamable-HTTP fake issues on `initialize`.
+const ISSUED_SESSION: &str = "abc";
+
+/// The MCP protocol version the client negotiates.
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// One request the Streamable-HTTP fake received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    method: String,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+}
+
+impl Seen {
+    /// A request the client sent after `initialize`, inside the session.
+    fn in_session(method: &str) -> Self {
+        Self {
+            method: method.to_owned(),
+            session_id: Some(ISSUED_SESSION.to_owned()),
+            protocol_version: Some(PROTOCOL_VERSION.to_owned()),
+        }
+    }
+}
+
+/// A fake Streamable-HTTP MCP server, as Deskplane serves the MCP transport:
+/// `initialize` issues `Mcp-Session-Id`, every later request must carry it
+/// or gets 400 "Missing session ID", notifications get 202, and requests are
+/// answered over SSE (or JSON, with `json`). Every answer carries the
+/// session id, `Cache-Control: no-cache` and `X-Accel-Buffering: no`, and
+/// SSE answers have a fixed `Content-Length` that filtering invalidates.
+#[derive(Default)]
+struct StreamableUpstream {
+    json: bool,
+    seen: tokio::sync::Mutex<Vec<Seen>>,
+}
+
+impl StreamableUpstream {
+    async fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().await.clone()
+    }
+}
+
+/// Serves `upstream` on an ephemeral port and returns its `/mcp` URL.
+async fn spawn_streamable(upstream: Arc<StreamableUpstream>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new()
+        .route("/mcp", axum::routing::post(streamable))
+        .with_state(upstream);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// One Streamable-HTTP request: record, check the session, answer.
+async fn streamable(
+    State(upstream): State<Arc<StreamableUpstream>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let message: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let method = message["method"].as_str().unwrap_or_default().to_owned();
+    let session_id = header("mcp-session-id");
+    upstream.seen.lock().await.push(Seen {
+        method: method.clone(),
+        session_id: session_id.clone(),
+        protocol_version: header("mcp-protocol-version"),
+    });
+    if method != "initialize" && session_id.as_deref() != Some(ISSUED_SESSION) {
+        return axum::response::Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Bad Request: Missing session ID"}}"#,
+            ))
+            .unwrap();
+    }
+    let session = axum::response::Response::builder()
+        .header("mcp-session-id", ISSUED_SESSION)
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no");
+    let result = match method.as_str() {
+        "initialize" => serde_json::json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "fake-deskplane", "version": "0.0.0"},
+        }),
+        "notifications/initialized" => {
+            return session
+                .status(StatusCode::ACCEPTED)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        "tools/list" => serde_json::json!({"tools": [
+            {"name": "browser_open", "inputSchema": {"type": "object"}},
+            {"name": "browser_scrape", "inputSchema": {"type": "object"}},
+            {"name": "desktop_delete", "inputSchema": {"type": "object"}},
+        ]}),
+        "tools/call" => serde_json::json!({"content": [{
+            "type": "text",
+            "text": format!("called {}", message["params"]["name"].as_str().unwrap_or_default()),
+        }]}),
+        other => panic!("the fake does not serve {other}"),
+    };
+    let reply = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+    let (content_type, body) = if upstream.json {
+        ("application/json", reply.to_string())
+    } else {
+        (
+            "text/event-stream",
+            format!("event: message\ndata: {reply}\n\n"),
+        )
+    };
+    session
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+/// The one JSON-RPC message in a JSON or single-event SSE response body.
+fn message_of(headers: &http::HeaderMap, body: &[u8]) -> serde_json::Value {
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !content_type.starts_with("text/event-stream") {
+        return serde_json::from_slice(body).unwrap();
+    }
+    let text = std::str::from_utf8(body).unwrap();
+    let data: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim_start)
+        .collect();
+    assert_eq!(data.len(), 1, "one SSE data line: {text}");
+    serde_json::from_str(data[0]).unwrap()
+}
+
+/// The tool names in a `tools/list` result.
+fn tool_names(message: &serde_json::Value) -> Vec<String> {
+    message["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Asserts the headers a Streamable-HTTP answer must carry to the client.
+fn assert_session_headers(headers: &http::HeaderMap, what: &str) {
+    for (name, value) in [
+        ("mcp-session-id", ISSUED_SESSION),
+        ("cache-control", "no-cache"),
+        ("x-accel-buffering", "no"),
+    ] {
+        assert_eq!(
+            headers.get(name).and_then(|value| value.to_str().ok()),
+            Some(value),
+            "{name} on {what}"
+        );
+    }
+}
+
+/// Regression: a Streamable-HTTP server answers `initialize` over SSE with
+/// `Mcp-Session-Id`. Through a grant with an allowlist the sidecar used to
+/// rebuild the response with only `Content-Type`, so the client never
+/// learned the session and its `tools/list` drew 400 "Missing session ID".
+#[tokio::test]
+async fn sse_initialize_session_id_reaches_the_client_through_an_allowlist() {
+    let upstream = Arc::new(StreamableUpstream::default());
+    let url = spawn_streamable(Arc::clone(&upstream)).await;
+    let tools = Some(vec!["browser_open".into()]);
+    let (shutdown, handle, _server) = start(mcp_grants(&url, tools)).await;
+
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "0"}}
+    });
+    let (status, headers, body) = post(&initialize, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers[http::header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert_session_headers(&headers, "initialize");
+    assert_eq!(
+        message_of(&headers, &body)["result"]["protocolVersion"],
+        PROTOCOL_VERSION
+    );
+    let session = headers["mcp-session-id"].to_str().unwrap().to_owned();
+
+    let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (status, headers, body) = post(&list, Some(&session)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        upstream.seen().await.last(),
+        Some(&Seen::in_session("tools/list")),
+        "tools/list reached the upstream inside the session"
+    );
+    assert_eq!(
+        tool_names(&message_of(&headers, &body)),
+        vec!["browser_open"]
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// A whole Streamable-HTTP session — initialize, initialized, tools/list,
+/// tools/call — through a grant with `tools` as its allowlist, against an
+/// upstream answering SSE or, with `json`, JSON.
+async fn assert_streamable_session(tools: Option<Vec<String>>, json: bool) {
+    let upstream = Arc::new(StreamableUpstream {
+        json,
+        ..StreamableUpstream::default()
+    });
+    let url = spawn_streamable(Arc::clone(&upstream)).await;
+    let filtered = tools.is_some();
+    let (shutdown, handle, _server) = start(mcp_grants(&url, tools)).await;
+
+    let (status, headers, body) = post(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "0"}}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_session_headers(&headers, "initialize");
+    assert_eq!(
+        message_of(&headers, &body)["result"]["serverInfo"]["name"],
+        "fake-deskplane"
+    );
+    let session = headers["mcp-session-id"].to_str().unwrap().to_owned();
+
+    let (status, headers, body) = post(
+        &serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_session_headers(&headers, "notifications/initialized");
+    assert!(body.is_empty());
+
+    let (status, headers, body) = post(
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_session_headers(&headers, "tools/list");
+    let expected = if filtered {
+        vec!["browser_open", "browser_scrape"]
+    } else {
+        vec!["browser_open", "browser_scrape", "desktop_delete"]
+    };
+    assert_eq!(tool_names(&message_of(&headers, &body)), expected);
+
+    let (status, headers, body) = post(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "browser_open", "arguments": {"url": "https://example.com"}}
+        }),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_session_headers(&headers, "tools/call");
+    let reply = message_of(&headers, &body);
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["content"][0]["text"], "called browser_open");
+
+    let mut expected = vec![
+        Seen {
+            method: "initialize".to_owned(),
+            session_id: None,
+            protocol_version: None,
+        },
+        Seen::in_session("notifications/initialized"),
+        Seen::in_session("tools/list"),
+        Seen::in_session("tools/call"),
+    ];
+    if filtered {
+        let (status, _headers, body) = post(
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "desktop_delete", "arguments": {}}
+            }),
+            Some(&session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let denied: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(denied["error"]["code"], serde_json::json!(-32001));
+    } else {
+        // Without an allowlist the same call reaches the upstream.
+        let (status, _headers, _body) = post(
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "desktop_delete", "arguments": {}}
+            }),
+            Some(&session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        expected.push(Seen::in_session("tools/call"));
+    }
+    assert_eq!(
+        upstream.seen().await,
+        expected,
+        "Mcp-Session-Id and Mcp-Protocol-Version reach the upstream on every request"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn streamable_http_session_over_sse_through_an_allowlist() {
+    assert_streamable_session(
+        Some(vec!["browser_open".into(), "browser_scrape".into()]),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn streamable_http_session_over_json_through_an_allowlist() {
+    assert_streamable_session(
+        Some(vec!["browser_open".into(), "browser_scrape".into()]),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn streamable_http_session_over_sse_without_an_allowlist() {
+    assert_streamable_session(None, false).await;
 }
