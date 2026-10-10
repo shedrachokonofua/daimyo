@@ -151,6 +151,43 @@ spec:
                 required:
                 - bucket
                 type: object
+              toolPolicies:
+                description: |-
+                  Org-wide tool permission policies (§9.4): entries over built-in
+                  group names (`bash`, `files`, `web`) and MCP tool names, combined
+                  with each agent's own entries on the more restrictive decision.
+                items:
+                  description: |-
+                    One policy entry: a tool name or glob, its policy, and for `auto` the CEL
+                    rule that decides each call (§9.4).
+
+                    On an `mcp` grant `name` globs the tool names of that grant's server; on
+                    `Org.spec.toolPolicies` it globs a built-in group name (`bash`, `files`,
+                    `web`) or an MCP tool name (`<tool>`, or `<grant>/<tool>` to name one
+                    server's tool).
+                  properties:
+                    name:
+                      description: The tool name or glob this entry matches.
+                      type: string
+                    policy:
+                      description: The decision this entry carries.
+                      enum:
+                      - allow
+                      - deny
+                      - ask
+                      - auto
+                      type: string
+                    when:
+                      description: |-
+                        CEL over `{tool, args, agent, task, session, principal}` producing
+                        `"allow"`, `"deny"` or `"ask"`; required for `auto`, ignored otherwise.
+                      nullable: true
+                      type: string
+                  required:
+                  - name
+                  - policy
+                  type: object
+                type: array
               webhooks:
                 default: []
                 description: Declared webhooks.

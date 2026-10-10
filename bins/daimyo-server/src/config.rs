@@ -64,6 +64,9 @@ pub struct Config {
     /// Built-in harness images declarative agents compile onto (§6.3).
     #[serde(default)]
     pub harness: HarnessSection,
+    /// Tool permission policies (§9.4).
+    #[serde(default)]
+    pub tool_policies: ToolPoliciesSection,
 }
 /// PostgreSQL connection URLs.
 #[derive(Clone, Debug, Deserialize)]
@@ -411,6 +414,31 @@ pub struct HarnessSection {
     /// Image per harness kind, `name@sha256:<hex>`.
     #[serde(default)]
     pub images: BTreeMap<HarnessKind, String>,
+}
+
+/// Tool permission policies (§9.4).
+///
+/// `[toolPolicies] approvalTimeoutSecs` is how long an `ask` approval stays
+/// open before it denies while the task keeps running.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ToolPoliciesSection {
+    /// Seconds an unresolved tool approval waits before denying (§9.4).
+    #[serde(default = "default_tool_approval_timeout_secs")]
+    pub approval_timeout_secs: u32,
+}
+
+impl Default for ToolPoliciesSection {
+    fn default() -> Self {
+        Self {
+            approval_timeout_secs: default_tool_approval_timeout_secs(),
+        }
+    }
+}
+
+/// The default tool-approval timeout (§9.4).
+fn default_tool_approval_timeout_secs() -> u32 {
+    daimyo_types::tool_policy::DEFAULT_APPROVAL_TIMEOUT_SECS
 }
 
 /// Which launcher the config selects.

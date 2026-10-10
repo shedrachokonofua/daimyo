@@ -4,7 +4,11 @@
 //! inject HTTP Basic `oauth2:<token>` and are restricted to one repository;
 //! `Http` grants inject the grant's own header and are restricted to its
 //! declared path prefixes; `Mcp` grants inject the server's credential and
-//! enforce the grant's tool allowlist (§9.1).
+//! enforce the grant's tool allowlist and per-tool policies (§9.1, §9.4).
+//!
+//! A file may also carry the task's [`ToolPolicies`]: the org-level entries
+//! and the harness built-in groups the sidecar's policy engine enforces,
+//! with the call context their CEL rules see (§9.4).
 
 use std::fmt;
 
@@ -12,9 +16,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crd::GitAccess;
 use crate::ids::TaskId;
+use crate::tool_policy::{McpTool, ToolPolicies};
 
 /// The contents of `/grants/grants.json` in the per-task Secret.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GrantsFile {
     /// The task these grants belong to.
     pub task: TaskId,
@@ -24,21 +29,32 @@ pub struct GrantsFile {
     /// tasks and sessions that do not journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<JournalSink>,
+    /// The tool permission policies the sidecar enforces (§9.4); absent
+    /// when neither the org nor the agent's harness sets any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policies: Option<ToolPolicies>,
 }
 
 impl GrantsFile {
-    /// Builds a grants file for `task`.
+    /// Builds a grants file for `task`, with no policy block.
     pub fn new(task: TaskId, grants: Vec<IssuedGrant>) -> Self {
         Self {
             task,
             grants,
             journal: None,
+            tool_policies: None,
         }
     }
 
     /// Sets the journal sink (§8.7).
     pub fn with_journal(mut self, journal: JournalSink) -> Self {
         self.journal = Some(journal);
+        self
+    }
+
+    /// Attaches the tool permission policies the sidecar enforces (§9.4).
+    pub fn with_tool_policies(mut self, policies: ToolPolicies) -> Self {
+        self.tool_policies = Some(policies);
         self
     }
 }
@@ -78,7 +94,7 @@ pub struct JournalSink {
 }
 
 /// A credential the sidecar proxies on behalf of the agent (§9.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssuedGrant {
     /// A LiteLLM virtual key, proxied on port 15001.
@@ -136,8 +152,10 @@ pub enum IssuedGrant {
         /// the grant level.
         #[serde(flatten)]
         credential: Option<McpCredential>,
-        /// The tool allowlist; `None` forwards every tool.
-        tools: Option<Vec<String>>,
+        /// The grant's tool entries (§9.1, §9.4): the allowlist and each
+        /// tool's policy. `None` forwards every tool, each under the
+        /// §9.4 default policy.
+        tools: Option<Vec<McpTool>>,
     },
     /// The org bucket, proxied on port 15007 (section 9.1).
     ///
@@ -344,7 +362,13 @@ mod tests {
                 );
                 assert_eq!(
                     tools.as_deref(),
-                    Some(["browser_open".to_owned(), "browser_scrape".to_owned()].as_slice())
+                    Some(
+                        [
+                            McpTool::Plain("browser_open".to_owned()),
+                            McpTool::Plain("browser_scrape".to_owned())
+                        ]
+                        .as_slice()
+                    )
                 );
             }
             other => panic!("expected an mcp grant, got {other:?}"),

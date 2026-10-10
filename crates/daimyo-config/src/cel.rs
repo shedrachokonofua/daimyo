@@ -11,8 +11,11 @@ use daimyo_types::crd::{AgentSpec, Condition, PolicySpec, WorkflowSpec};
 pub use daimyo_expr::CEL_INVALID_REASON as CEL_INVALID;
 
 /// Compiles every CEL expression in an `Agent` spec: each trigger's `filter`
-/// and `input` (§6.1), each schedule's `input` (§12.6), and each harness
-/// operation's `promptTemplate` (§6.3).
+/// and `input` (§6.1), each schedule's `input` (§12.6), each harness
+/// operation's `promptTemplate` (§6.3), and each tool permission policy's
+/// `when` rule (§9.4). A policy entry that is malformed — an `auto` policy
+/// with no `when`, or an empty tool name — is reported as `ToolPolicyInvalid`
+/// rather than `CelInvalid`.
 ///
 /// Returns the `Ready=False` conditions, one per expression that does not
 /// compile; an empty vector means every expression compiled.
@@ -53,7 +56,76 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
             )));
         }
     }
+    for (index, grant) in agent.grants.iter().enumerate() {
+        let Some(tools) = grant.mcp.as_ref().and_then(|mcp| mcp.tools.as_ref()) else {
+            continue;
+        };
+        for (tool_index, tool) in tools.iter().enumerate() {
+            let entry = tool.entry();
+            let path = format!("grants[{index}].mcp.tools[{tool_index}]");
+            conditions.extend(validate_tool_entry(
+                &path,
+                &entry.name,
+                entry.policy,
+                entry.when.as_deref(),
+            ));
+        }
+    }
+    if let Some(harness) = &agent.harness {
+        for group in daimyo_types::tool_policy::BUILTIN_GROUPS {
+            let Some(policy) = harness.tools.group(group).and_then(|tool| tool.policy()) else {
+                continue;
+            };
+            conditions.extend(validate_tool_entry(
+                &format!("harness.tools.{group}"),
+                group,
+                policy.policy,
+                policy.when.as_deref(),
+            ));
+        }
+    }
     conditions
+}
+
+/// Validates one tool policy entry (§9.4): its name is non-empty, an `auto`
+/// policy carries a `when` rule, and every `when` rule compiles.
+fn validate_tool_entry(
+    path: &str,
+    name: &str,
+    policy: daimyo_types::tool_policy::ToolPolicy,
+    when: Option<&str>,
+) -> Vec<Condition> {
+    use daimyo_types::tool_policy::ToolPolicy;
+    let mut conditions = Vec::new();
+    if name.is_empty() {
+        conditions.push(tool_policy_invalid(format!(
+            "{path}: the tool name is empty"
+        )));
+    }
+    match (policy, when) {
+        (ToolPolicy::Auto, None) => conditions.push(tool_policy_invalid(format!(
+            "{path}: an `auto` policy needs a `when` CEL rule"
+        ))),
+        (_, Some(when)) => {
+            if let Err(err) = Expr::compile(when) {
+                conditions.push(cel_invalid(format!(
+                    "{path}.when expression is invalid: {err}"
+                )));
+            }
+        }
+        _ => {}
+    }
+    conditions
+}
+
+/// A `Ready=False` condition with reason `ToolPolicyInvalid`.
+fn tool_policy_invalid(message: String) -> Condition {
+    Condition::new(
+        "Ready",
+        "False",
+        crate::compile::reason::TOOL_POLICY_INVALID,
+        message,
+    )
 }
 
 /// Compiles every CEL expression in a `Workflow` spec and validates its

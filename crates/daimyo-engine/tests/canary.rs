@@ -256,6 +256,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
         let compiled = daimyo_config::CompiledRevision {
             image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
             harness: None,
+            tool_policies: None,
             contract: "v1".to_owned(),
             operations: vec![CompiledOperation {
                 name: OperationName::new("say").unwrap(),

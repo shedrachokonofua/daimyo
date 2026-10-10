@@ -1,9 +1,15 @@
-//! Queries over the `approvals` table (§11.4, W2).
+//! Queries over the `approvals` table (§11.4, W2, §9.4).
 //!
 //! A `approval` step creates one open approval; resolving it completes the step.
 //! Resolution validates the form schema and the decision, and requires
 //! `approval::resolve` — that check lives in the workflow engine, which
 //! calls [`resolve`] once it passes.
+//!
+//! A tool permission policy's `ask` decision parks one tool call on the same
+//! table (§9.4): `kind = 'tool'` rows carry the parked call (task, session,
+//! mcp server, tool, redacted arguments) instead of a workflow run and step,
+//! and are created, polled, resolved and swept through the dedicated
+//! functions below. Both kinds share the listing and event paths.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -56,6 +62,43 @@ impl std::str::FromStr for ApprovalState {
     }
 }
 
+/// What an approval parks (§9.4, §11.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ApprovalKind {
+    /// A workflow `approval` step (§11.1).
+    Workflow,
+    /// A tool call parked by a tool permission policy (§9.4).
+    Tool,
+}
+
+impl ApprovalKind {
+    /// The text stored in the `kind` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl std::fmt::Display for ApprovalKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ApprovalKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "workflow" => Ok(Self::Workflow),
+            "tool" => Ok(Self::Tool),
+            other => Err(format!("unknown approval kind {other:?}")),
+        }
+    }
+}
+
 /// An approval row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovalRow {
@@ -65,9 +108,11 @@ pub struct ApprovalRow {
     pub org_id: String,
     /// Project the workflow belongs to.
     pub project: String,
-    /// The workflow run waiting on this approval.
+    /// What the approval parks (§9.4).
+    pub kind: ApprovalKind,
+    /// The workflow run waiting on this approval; empty for tool approvals.
     pub workflow_run_id: String,
-    /// Dotted path of the `approval` step (W2).
+    /// Dotted path of the `approval` step (W2); empty for tool approvals.
     pub step_path: String,
     /// The evaluated title.
     pub title: String,
@@ -87,6 +132,20 @@ pub struct ApprovalRow {
     pub values: Option<Value>,
     /// `sub` of the principal that resolved the approval.
     pub resolved_by: Option<String>,
+    /// The note a tool approval's `deny` carries, returned to the agent (§9.4).
+    pub note: Option<String>,
+    /// `session` when a tool approval was resolved `allow_session` (§9.4).
+    pub scope: Option<String>,
+    /// The task whose tool call is parked; tool approvals only.
+    pub task_id: Option<String>,
+    /// The session the parked call belongs to, for session turns.
+    pub session_id: Option<String>,
+    /// The mcp grant whose tool is parked; `None` for a harness built-in.
+    pub server: Option<String>,
+    /// The tool name the parked call names.
+    pub tool: Option<String>,
+    /// The parked call's arguments, secrets redacted (§9.4).
+    pub arguments: Option<Value>,
     /// When the approval expires, from the step timeout.
     pub expires_at: Option<DateTime<Utc>>,
     /// When the approval was created.
@@ -105,8 +164,9 @@ macro_rules! approval_row {
             id: row.id,
             org_id: row.org_id,
             project: row.project,
-            workflow_run_id: row.workflow_run_id,
-            step_path: row.step_path,
+            kind: crate::store::parse_enum("approval kind", &row.kind)?,
+            workflow_run_id: row.workflow_run_id.unwrap_or_default(),
+            step_path: row.step_path.unwrap_or_default(),
             title: row.title,
             description: row.description,
             assignees: row.assignees,
@@ -116,6 +176,13 @@ macro_rules! approval_row {
             decision: row.decision,
             values: row.values,
             resolved_by: row.resolved_by,
+            note: row.note,
+            scope: row.scope,
+            task_id: row.task_id,
+            session_id: row.session_id,
+            server: row.server,
+            tool: row.tool,
+            arguments: row.arguments,
             expires_at: row.expires_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -182,10 +249,10 @@ pub async fn insert(conn: &mut PgConnection, approval: &NewApproval) -> Result<(
 pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<ApprovalRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, org_id, project, workflow_run_id, step_path, title,
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
-               values, resolved_by, expires_at, created_at, updated_at,
-               resolved_at
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE id = $1
         "#,
@@ -219,10 +286,10 @@ pub async fn list_open_by_assignee(
 ) -> Result<Vec<ApprovalRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, project, workflow_run_id, step_path, title,
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
-               values, resolved_by, expires_at, created_at, updated_at,
-               resolved_at
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE state = 'open' AND $1::text = ANY(assignees)
         ORDER BY id DESC
@@ -285,10 +352,10 @@ pub async fn expire(conn: &mut PgConnection, id: &str) -> Result<bool> {
 pub async fn claim_open(conn: &mut PgConnection, id: &str) -> Result<Option<ApprovalRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, org_id, project, workflow_run_id, step_path, title,
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
-               values, resolved_by, expires_at, created_at, updated_at,
-               resolved_at
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE id = $1 AND state = 'open'
         FOR UPDATE SKIP LOCKED
@@ -311,10 +378,10 @@ pub async fn list_open(
 ) -> Result<Vec<ApprovalRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, project, workflow_run_id, step_path, title,
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
-               values, resolved_by, expires_at, created_at, updated_at,
-               resolved_at
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE org_id = $1 AND state = 'open'
           AND ($2::text IS NULL OR $2::text = ANY(assignees))
@@ -354,10 +421,10 @@ pub async fn list_open_by_run(
 ) -> Result<Vec<ApprovalRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, project, workflow_run_id, step_path, title,
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
                description, assignees, form, decisions, state, decision,
-               values, resolved_by, expires_at, created_at, updated_at,
-               resolved_at
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
         FROM approvals
         WHERE workflow_run_id = $1 AND state = 'open'
         ORDER BY id
@@ -385,4 +452,211 @@ pub async fn next_sequence(conn: &mut PgConnection, id: &str) -> Result<i64> {
         entity: "approval",
         id: id.to_owned(),
     })
+}
+
+/// The values of a tool approval that are written on insert (§9.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewToolApproval {
+    /// Approval id.
+    pub id: String,
+    /// Owning org.
+    pub org: String,
+    /// Project the agent belongs to.
+    pub project: String,
+    /// The task whose tool call is parked.
+    pub task_id: String,
+    /// The session the parked call belongs to, for session turns.
+    pub session_id: Option<String>,
+    /// The mcp grant whose tool is parked; `None` for a harness built-in.
+    pub server: Option<String>,
+    /// The tool name the parked call names.
+    pub tool: String,
+    /// The parked call's arguments, secrets redacted (§9.4).
+    pub arguments: Value,
+    /// The title the approval listings show.
+    pub title: String,
+    /// Users and groups that may resolve the approval.
+    pub assignees: Vec<String>,
+    /// The allowed decisions (`allow_once`, `allow_session`, `deny`).
+    pub decisions: Vec<String>,
+    /// When the approval denies itself: `now + approvalTimeout` (§9.4).
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Inserts a tool approval in the `open` state (§9.4).
+pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO approvals (
+            id, org_id, project, kind, task_id, session_id, server, tool,
+            arguments, title, assignees, decisions, state, expires_at
+        )
+        VALUES ($1, $2, $3, 'tool', $4, $5, $6, $7, $8, $9, $10, $11, 'open', $12)
+        "#,
+        approval.id,
+        approval.org,
+        approval.project,
+        approval.task_id,
+        approval.session_id,
+        approval.server,
+        approval.tool,
+        approval.arguments,
+        approval.title,
+        &approval.assignees,
+        &approval.decisions,
+        approval.expires_at
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one approval of `task`: the sidecar's poll of its own parked call
+/// (§9.4). An approval of another task reads back as missing.
+pub async fn get_for_task(
+    conn: &mut PgConnection,
+    id: &str,
+    task_id: &str,
+) -> Result<Option<ApprovalRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
+        FROM approvals
+        WHERE id = $1 AND task_id = $2
+        "#,
+        id,
+        task_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| approval_row!(row)).transpose()
+}
+
+/// The prior `allow_session` resolution that lets `tool` run without asking
+/// again (§9.4): one for the parked call's session, or for the task itself
+/// when the call is not a session turn.
+pub async fn find_session_allow(
+    conn: &mut PgConnection,
+    task_id: &str,
+    session_id: Option<&str>,
+    server: Option<&str>,
+    tool: &str,
+) -> Result<Option<ApprovalRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
+        FROM approvals
+        WHERE kind = 'tool' AND state = 'resolved' AND scope = 'session'
+          AND decision = 'allow_session'
+          AND tool = $1
+          AND server IS NOT DISTINCT FROM $2
+          AND (task_id = $3 OR (session_id IS NOT NULL AND session_id = $4))
+        ORDER BY resolved_at DESC
+        LIMIT 1
+        "#,
+        tool,
+        server,
+        task_id,
+        session_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| approval_row!(row)).transpose()
+}
+
+/// Resolves an open tool approval (§9.4): `allow_once`, `allow_session`
+/// (which also records the session scope later calls match) or `deny` with
+/// an optional note the agent sees.
+///
+/// Returns `false` when the approval is not an open tool approval, so a
+/// racing resolution cannot double-apply.
+pub async fn resolve_tool(
+    conn: &mut PgConnection,
+    id: &str,
+    decision: &str,
+    note: Option<&str>,
+    resolved_by: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE approvals
+        SET state = 'resolved', decision = $2::text, note = $3::text,
+            resolved_by = $4::text,
+            scope = CASE WHEN $2::text = 'allow_session' THEN 'session' ELSE NULL END,
+            resolved_at = now(), updated_at = now()
+        WHERE id = $1 AND state = 'open' AND kind = 'tool'
+        "#,
+        id,
+        decision,
+        note,
+        resolved_by
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Expires the open tool approvals past `expires_at` (§9.4), returning the
+/// rows the caller emits `daimyo.approval.v1` events for.
+pub async fn expire_open_tool(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query!(
+        r#"
+        WITH expired AS (
+            UPDATE approvals
+            SET state = 'expired', resolved_at = now(), updated_at = now()
+            WHERE kind = 'tool' AND state = 'open'
+              AND expires_at IS NOT NULL AND expires_at <= $1
+            RETURNING id
+        )
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
+        FROM approvals
+        WHERE id IN (SELECT id FROM expired)
+        "#,
+        now
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| approval_row!(row)).collect()
+}
+
+/// Cancels the open tool approvals of tasks that ended (§9.4): the parked
+/// call died with the pod, so nobody is waiting on them any more. Returns
+/// the rows the caller emits events for.
+pub async fn cancel_for_ended_tasks(conn: &mut PgConnection) -> Result<Vec<ApprovalRow>> {
+    let rows = sqlx::query!(
+        r#"
+        WITH canceled AS (
+            UPDATE approvals
+            SET state = 'canceled', resolved_at = now(), updated_at = now()
+            WHERE kind = 'tool' AND state = 'open'
+              AND task_id IN (
+                  SELECT id FROM tasks
+                  WHERE state IN ('succeeded', 'needs_review', 'failed',
+                                  'canceled', 'timed_out', 'lost', 'rejected')
+              )
+            RETURNING id
+        )
+        SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
+               description, assignees, form, decisions, state, decision,
+               values, resolved_by, note, scope, task_id, session_id, server,
+               tool, arguments, expires_at, created_at, updated_at, resolved_at
+        FROM approvals
+        WHERE id IN (SELECT id FROM canceled)
+        "#
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| approval_row!(row)).collect()
 }

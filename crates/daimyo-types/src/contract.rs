@@ -339,6 +339,9 @@ pub mod ports {
     pub const MCP: u16 = 15006;
     /// Sidecar s3 grant proxy port (section 9.1).
     pub const S3: u16 = 15007;
+    /// Sidecar tool-decision port (§9.4): the endpoint the harness runner's
+    /// permission hooks ask about built-in tool calls.
+    pub const DECISION: u16 = 15008;
     /// Sidecar readiness port.
     pub const READINESS: u16 = 15000;
     /// Agent A2A and readiness port.

@@ -26,6 +26,9 @@ struct Loaded {
     /// Bytes of the last good read, so a rewrite is detected even when the
     /// filesystem mtime does not move.
     bytes: Vec<u8>,
+    /// How many times the grants changed; the policy watch rebuilds its
+    /// compiled CEL rules when it moves (§9.4).
+    generation: u64,
 }
 
 impl GrantsWatch {
@@ -39,7 +42,11 @@ impl GrantsWatch {
         Self {
             path,
             task: grants.task.clone(),
-            state: Mutex::new(Loaded { grants, bytes }),
+            state: Mutex::new(Loaded {
+                grants,
+                bytes,
+                generation: 0,
+            }),
         }
     }
 
@@ -51,6 +58,15 @@ impl GrantsWatch {
     /// The file this watch re-reads; `None` for fixed grants.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// How many times the grants changed since the sidecar started: the
+    /// policy watch rebuilds when it moves (§9.4).
+    pub fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
     }
 
     /// The grants to enforce for this request.
@@ -82,6 +98,7 @@ impl GrantsWatch {
                 tracing::info!(path = %path.display(), "reloaded grants");
                 state.grants = grants;
                 state.bytes = bytes;
+                state.generation += 1;
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "keeping previous grants");

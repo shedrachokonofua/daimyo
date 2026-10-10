@@ -23,7 +23,7 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::config::{Listener, SidecarConfig, ensure_loopback, readiness_addr};
+use crate::config::{Listener, SidecarConfig, decision_addr, ensure_loopback, readiness_addr};
 use crate::error::Error;
 use crate::grants::GrantsWatch;
 use crate::journal::{self, JournalHandle};
@@ -45,6 +45,13 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     ));
     // The journal of a durable task or a session (section 8.7); absent otherwise.
     let journal = journal::open(config.grants.journal.clone()).await?;
+    // The policy engine of the grants on disk, rebuilt when they change
+    // (§9.4). `None` for a file with no policy block: the sidecar then
+    // enforces the per-grant allowlists only.
+    let policy = crate::policy::PolicyWatch::new(&config.grants);
+    // The decision port is bound only when there are policies to decide:
+    // an agent without a policy block has no hook to point at it.
+    let decision = config.grants.tool_policies.is_some();
 
     // Readiness binds and starts serving before any proxy port, so a probe
     // during startup sees 503 rather than a refused connection, and a later
@@ -110,7 +117,12 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         for listener in &planned {
             bound.push((listener.clone(), bind(listener.bind).await?));
         }
-        Ok::<_, Error>(bound)
+        let decision_socket = if decision {
+            Some(bind(decision_addr()).await?)
+        } else {
+            None
+        };
+        Ok::<_, Error>((bound, decision_socket))
     };
     let bound = tokio::select! {
         biased;
@@ -119,7 +131,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     };
     // A bind failure must not drop the readiness listener: it keeps answering
     // 503 until shutdown, which is the only signal that startup did not finish.
-    let bound = match bound {
+    let (bound, decision_socket) = match bound {
         Ok(bound) => bound,
         Err(error) => {
             tracing::error!(%error, "bind failed; readiness stays not-ready until shutdown");
@@ -135,6 +147,7 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     for (listener, socket) in bound {
         let client = client.clone();
         let grants = Arc::clone(&grants);
+        let policy = Arc::clone(&policy);
         let drain = drain_rx.clone();
         let shutdown = shutdown.clone();
         let listener = Arc::new(listener);
@@ -143,12 +156,44 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             accept(socket, drain, shutdown, None, move |stream| {
                 let listener = listener.clone();
                 let grants = Arc::clone(&grants);
+                let policy = Arc::clone(&policy);
                 let client = client.clone();
                 builder
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |request| {
-                            proxy_request(listener.clone(), grants.clone(), client.clone(), request)
+                            proxy_request(
+                                listener.clone(),
+                                grants.clone(),
+                                policy.clone(),
+                                client.clone(),
+                                request,
+                            )
+                        }),
+                    )
+                    .into_owned()
+            })
+            .await;
+        });
+    }
+
+    // The tool-decision endpoint the harness runner's permission hooks call
+    // (§9.4). It is not a proxy: it answers from the policy engine itself.
+    if let Some(socket) = decision_socket {
+        let grants = Arc::clone(&grants);
+        let policy = Arc::clone(&policy);
+        let drain = drain_rx.clone();
+        let shutdown = shutdown.clone();
+        local.spawn_local(async move {
+            let builder = Builder::new(TokioExecutor::new());
+            accept(socket, drain, shutdown, None, move |stream| {
+                let grants = Arc::clone(&grants);
+                let policy = Arc::clone(&policy);
+                builder
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |request| {
+                            crate::decision::handle(policy.clone(), grants.clone(), request)
                         }),
                     )
                     .into_owned()
@@ -273,12 +318,14 @@ async fn drive<Svc, B>(
 async fn proxy_request(
     listener: Arc<Listener>,
     grants: Arc<GrantsWatch>,
+    policy: Arc<crate::policy::PolicyWatch>,
     client: Clients,
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let span = proxy::trace(&mut request, grants.task().as_str(), proxy::task_root());
     let listener = refreshed(&listener, &grants);
-    Ok(proxy::dispatch(&listener, &client, request)
+    let state = policy.current(&grants);
+    Ok(proxy::dispatch(&listener, &client, state, request)
         .instrument(span)
         .await)
 }

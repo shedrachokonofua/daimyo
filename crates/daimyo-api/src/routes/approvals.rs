@@ -91,7 +91,11 @@ pub async fn resolve_approval(
         decision: body.decision,
         values: body.values,
     };
-    match state.approvals.resolve(&principal, &id, resolution).await {
+    match state
+        .approvals
+        .resolve_with_note(&principal, &id, resolution, body.note)
+        .await
+    {
         Ok(view) => Json(task_doc(&view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
@@ -112,8 +116,14 @@ fn task_doc(view: &daimyo_workflow::ApprovalView) -> ApprovalDoc {
         id: view.id.clone(),
         org: view.org.to_string(),
         project: view.project.to_string(),
+        kind: view.kind.clone(),
         workflow_run_id: view.workflow_run_id.clone(),
         step_path: view.step_path.clone(),
+        task: view.task.clone(),
+        session: view.session.clone(),
+        server: view.server.clone(),
+        tool: view.tool.clone(),
+        arguments: view.arguments.clone(),
         title: view.title.clone(),
         description: view.description.clone(),
         assignees: view.assignees.clone(),
@@ -122,6 +132,7 @@ fn task_doc(view: &daimyo_workflow::ApprovalView) -> ApprovalDoc {
         state: view.state.clone(),
         decision: view.decision.clone(),
         values: view.values.clone(),
+        note: view.note.clone(),
         resolved_by: view.resolved_by.clone(),
         expires_at: view.expires_at,
         created_at: view.created_at,

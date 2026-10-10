@@ -142,7 +142,7 @@ pub struct Resolution {
     pub values: Value,
 }
 
-/// One approval as the API returns it (§11.4).
+/// One approval as the API returns it (§11.4, §9.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalView {
@@ -152,10 +152,30 @@ pub struct ApprovalView {
     pub org: OrgName,
     /// Project the workflow belongs to.
     pub project: ProjectName,
-    /// The workflow run waiting on this approval.
-    pub workflow_run_id: String,
-    /// Dotted path of the `approval` step.
-    pub step_path: String,
+    /// What the approval parks: `workflow` (a step) or `tool` (a tool call
+    /// parked by a tool permission policy, §9.4).
+    pub kind: String,
+    /// The workflow run waiting on this approval; absent for tool approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    /// Dotted path of the `approval` step; absent for tool approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_path: Option<String>,
+    /// The task whose tool call is parked; tool approvals only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The session the parked call belongs to, for session turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The mcp grant whose tool is parked; absent for a harness built-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The tool name the parked call names; tool approvals only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The parked call's arguments, secrets redacted (§9.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
     /// The evaluated title.
     pub title: String,
     /// The evaluated description, if any.
@@ -172,6 +192,9 @@ pub struct ApprovalView {
     pub decision: Option<String>,
     /// The resolution values, once resolved.
     pub values: Option<Value>,
+    /// The note a tool approval's `deny` carried (§9.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// `sub` of the principal that resolved the approval.
     pub resolved_by: Option<String>,
     /// When the approval expires.
@@ -183,12 +206,19 @@ pub struct ApprovalView {
 impl ApprovalView {
     /// Builds the view of a stored approval row.
     pub fn from_row(row: &ApprovalRow) -> Result<Self, Problem> {
+        let optional = |value: &str| (!value.is_empty()).then(|| value.to_owned());
         Ok(Self {
             id: row.id.clone(),
             org: row.org_id.parse().map_err(into_problem)?,
             project: row.project.parse().map_err(into_problem)?,
-            workflow_run_id: row.workflow_run_id.clone(),
-            step_path: row.step_path.clone(),
+            kind: row.kind.as_str().to_owned(),
+            workflow_run_id: optional(&row.workflow_run_id),
+            step_path: optional(&row.step_path),
+            task: row.task_id.clone(),
+            session: row.session_id.clone(),
+            server: row.server.clone(),
+            tool: row.tool.clone(),
+            arguments: row.arguments.clone(),
             title: row.title.clone(),
             description: row.description.clone(),
             assignees: row.assignees.clone(),
@@ -197,10 +227,43 @@ impl ApprovalView {
             state: row.state.as_str().to_owned(),
             decision: row.decision.clone(),
             values: row.values.clone(),
+            note: row.note.clone(),
             resolved_by: row.resolved_by.clone(),
             expires_at: row.expires_at,
             created_at: row.created_at,
         })
+    }
+}
+
+/// One parked tool approval as the sidecar polls it (§9.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolApprovalView {
+    /// Approval id.
+    pub id: String,
+    /// Current state (`open`, `resolved`, `expired`, `canceled`).
+    pub state: String,
+    /// The decision, once resolved (`allow_once`, `allow_session`, `deny`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    /// The note a `deny` carries, returned to the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// When the approval denies itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl ToolApprovalView {
+    /// Builds the poll view of a stored approval row.
+    pub fn from_row(row: &ApprovalRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            state: row.state.as_str().to_owned(),
+            decision: row.decision.clone(),
+            note: row.note.clone(),
+            expires_at: row.expires_at,
+        }
     }
 }
 

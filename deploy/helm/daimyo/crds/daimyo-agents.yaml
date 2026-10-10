@@ -220,9 +220,14 @@ spec:
                               type: object
                           type: object
                         tools:
-                          description: Tool allowlist; `None` forwards every tool.
+                          description: |-
+                            The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
+                            tool name or glob with its policy (a plain name is `allow`). A tool
+                            no entry matches is denied and hidden. `None` forwards every tool,
+                            each under the §9.4 default policy.
                           items:
-                            type: string
+                            description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                            x-kubernetes-preserve-unknown-fields: true
                           nullable: true
                           type: array
                         url:
@@ -324,15 +329,15 @@ spec:
                       bash:
                         default: false
                         description: Shell commands.
-                        type: boolean
+                        x-kubernetes-preserve-unknown-fields: true
                       files:
                         default: false
                         description: Reading, searching and editing files.
-                        type: boolean
+                        x-kubernetes-preserve-unknown-fields: true
                       web:
                         default: false
                         description: Web fetch and web search.
-                        type: boolean
+                        x-kubernetes-preserve-unknown-fields: true
                     type: object
                 required:
                 - kind

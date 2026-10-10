@@ -15,6 +15,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
+use crate::tool_policy::{HarnessTool, McpTool, ToolPolicyEntry};
 
 /// The API group every Daimyo resource belongs to.
 pub const GROUP: &str = "daimyo.shdr.ch";
@@ -338,6 +339,11 @@ pub struct OrgSpec {
     /// Declared webhooks.
     #[serde(default)]
     pub webhooks: Vec<Webhook>,
+    /// Org-wide tool permission policies (§9.4): entries over built-in
+    /// group names (`bash`, `files`, `web`) and MCP tool names, combined
+    /// with each agent's own entries on the more restrictive decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_policies: Vec<ToolPolicyEntry>,
 }
 
 /// `Project` spec (§6.1).
@@ -616,9 +622,12 @@ pub struct McpGrant {
     /// the sidecar reaches with no credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<McpAuth>,
-    /// Tool allowlist; `None` forwards every tool.
+    /// The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
+    /// tool name or glob with its policy (a plain name is `allow`). A tool
+    /// no entry matches is denied and hidden. `None` forwards every tool,
+    /// each under the §9.4 default policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
+    pub tools: Option<Vec<McpTool>>,
 }
 
 /// The access an s3 prefix grants (section 9.1). write includes read.
@@ -1002,20 +1011,51 @@ impl schemars::JsonSchema for PromptSource {
     }
 }
 
-/// Harness built-in tool groups to enable (§6.3); every group is off unless set.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
+/// Harness built-in tool groups (§6.3, §9.4): off, on and allowed (`true`),
+/// or on with a policy (`{policy, when?}`). Every group is off unless set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HarnessTools {
     /// Shell commands.
     #[serde(default)]
-    pub bash: bool,
+    pub bash: HarnessTool,
     /// Reading, searching and editing files.
     #[serde(default)]
-    pub files: bool,
+    pub files: HarnessTool,
     /// Web fetch and web search.
     #[serde(default)]
-    pub web: bool,
+    pub web: HarnessTool,
+}
+
+impl HarnessTools {
+    /// The group's setting: `bash`, `files` or `web`.
+    pub fn group(&self, group: &str) -> Option<&HarnessTool> {
+        match group {
+            "bash" => Some(&self.bash),
+            "files" => Some(&self.files),
+            "web" => Some(&self.web),
+            _ => None,
+        }
+    }
+
+    /// One [`ToolPolicyEntry`] per enabled group (§9.4): the entries the
+    /// broker writes into the task's grants file and the harness runner
+    /// turns into CLI flags.
+    pub fn policy_entries(&self) -> Vec<ToolPolicyEntry> {
+        crate::tool_policy::BUILTIN_GROUPS
+            .iter()
+            .filter_map(|group| {
+                let tool = self.group(group)?;
+                tool.enabled().then(|| match tool.policy() {
+                    Some(policy) => policy.entry(group),
+                    None => ToolPolicyEntry {
+                        name: (*group).to_owned(),
+                        policy: crate::tool_policy::ToolPolicy::Allow,
+                        when: None,
+                    },
+                })
+            })
+            .collect()
+    }
 }
 
 /// A declarative agent: a built-in harness image running a coding-agent CLI (§6.3).
@@ -1717,10 +1757,31 @@ spec:
         assert_eq!(
             harness.tools,
             HarnessTools {
-                bash: true,
-                files: true,
-                web: true
+                bash: HarnessTool::Toggle(true),
+                files: HarnessTool::Toggle(true),
+                web: HarnessTool::Toggle(true),
             }
+        );
+        assert_eq!(
+            harness.tools.policy_entries(),
+            [
+                ToolPolicyEntry {
+                    name: "bash".into(),
+                    policy: crate::tool_policy::ToolPolicy::Allow,
+                    when: None
+                },
+                ToolPolicyEntry {
+                    name: "files".into(),
+                    policy: crate::tool_policy::ToolPolicy::Allow,
+                    when: None
+                },
+                ToolPolicyEntry {
+                    name: "web".into(),
+                    policy: crate::tool_policy::ToolPolicy::Allow,
+                    when: None
+                },
+            ],
+            "enabled `true` groups are allow entries"
         );
         assert_eq!(harness.max_turns, Some(200));
         assert_eq!(spec.image, None);
@@ -1730,7 +1791,13 @@ spec:
         assert_eq!(spec.operations[0].deadline.unwrap().as_secs(), 7200);
         assert_eq!(
             spec.grants[1].mcp.as_ref().unwrap().tools.as_deref(),
-            Some(&["search".to_owned(), "fetch".to_owned()][..])
+            Some(
+                &[
+                    McpTool::Plain("search".to_owned()),
+                    McpTool::Plain("fetch".to_owned())
+                ][..]
+            ),
+            "a plain tool name is the allowlist shorthand"
         );
         assert_eq!(
             spec.grants[1].mcp.as_ref().unwrap().auth,

@@ -1,35 +1,132 @@
-//! Listing and resolving approvals (§11.4).
+//! Listing and resolving approvals (§11.4), and the tool-call approvals a
+//! tool permission policy's `ask` decision parks (§9.4).
 //!
 //! Resolution requires `approval::resolve`, a decision from the approval's
 //! allowed list, and form `values` that validate against the approval's JSON
 //! Schema. An approval past `expires_at` becomes `expired` and its step fails
-//! unless the workflow handles the failure.
+//! unless the workflow handles it.
+//!
+//! A tool approval shares the table, the listing and the resolution path:
+//! the sidecar parks one `tools/call` (or harness built-in call) on it
+//! through [`Approvals::park_tool_call`], polls it through
+//! [`Approvals::tool_approval`], and a person resolves it `allow_once`,
+//! `allow_session` or `deny` (with a note the agent sees) through the same
+//! [`Approvals::resolve`] the phone's MCP `approval_resolve` calls. Every
+//! rule decision the sidecar makes is audited through
+//! [`Approvals::report_tool_call`], and [`Approvals::sweep_tool_approvals`]
+//! expires unresolved approvals and cancels the ones whose task ended.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, Resource};
-use daimyo_store::approvals::{self, ApprovalRow, ApprovalState};
-use daimyo_store::workflow_runs;
+use daimyo_store::approvals::{self, ApprovalKind, ApprovalRow, ApprovalState, NewToolApproval};
+use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
+use daimyo_store::{tasks, workflow_runs};
+use daimyo_types::ids::{ProjectName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use serde_json::Value;
+use daimyo_types::tool_policy::{
+    DEFAULT_APPROVAL_TIMEOUT_SECS, TOOL_APPROVAL_DECISIONS, ToolDecision, redact_arguments,
+};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
 
 use crate::admission::AuthzSource;
 use crate::engine::WorkflowDeps;
 use crate::error::{conflict, denied, into_problem, invalid_input, not_found};
-use crate::events::emit_approval;
-use crate::view::{ApprovalQuery, ApprovalView, Page, Resolution};
+use crate::events::{emit_approval, emit_tool_approval};
+use crate::view::{ApprovalQuery, ApprovalView, Page, Resolution, ToolApprovalView};
 
-/// Lists and resolves approvals.
+/// The audit action of one tool-call decision (§9.4, §15.2).
+const TOOL_CALL_ACTION: &str = "tool::call";
+
+/// Lists and resolves approvals, and parks tool calls on them (§9.4, §11.4).
 pub struct Approvals {
     deps: Arc<WorkflowDeps>,
     authz: Arc<dyn AuthzSource>,
+    /// How long a tool approval stays open before it denies itself (§9.4).
+    tool_timeout: Duration,
+}
+
+/// One tool call the sidecar asks the API about (§9.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    /// The mcp grant whose server serves the tool; `None` for a harness
+    /// built-in.
+    pub server: Option<String>,
+    /// The tool name.
+    pub tool: String,
+    /// The call's arguments, as the sidecar saw them.
+    pub args: Value,
+    /// The policy entry that decided this call, for the audit record: e.g.
+    /// `desktop_*=ask`, `org:*delete*=deny`, or `default` when no entry
+    /// matched.
+    pub policy: String,
+}
+
+impl ToolCall {
+    /// The tool's identity as audit records and titles name it:
+    /// `<server>/<tool>` for an MCP call, the group name for a built-in.
+    pub fn identity(&self) -> String {
+        match &self.server {
+            Some(server) => format!("{server}/{}", self.tool),
+            None => self.tool.clone(),
+        }
+    }
+}
+
+/// What parking a tool call produced (§9.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolCallOutcome {
+    /// The call may proceed: a prior `allow_session` resolution of the same
+    /// tool covers it. `approval` names that prior approval.
+    Allowed {
+        /// The prior approval that allows the call, when one did.
+        approval: Option<String>,
+    },
+    /// The call is parked on this approval until it resolves or expires.
+    Parked {
+        /// The approval the call waits on.
+        approval: String,
+        /// When the approval denies itself.
+        expires_at: DateTime<Utc>,
+    },
+}
+
+/// One round of the tool-approval sweep (§9.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolApprovalSweep {
+    /// Approvals that passed their timeout unresolved.
+    pub expired: usize,
+    /// Approvals whose task ended while they were open.
+    pub canceled: usize,
 }
 
 impl Approvals {
-    /// Approvals over `deps`, authorizing through `authz`.
+    /// Approvals over `deps`, authorizing through `authz`, with the default
+    /// tool-approval timeout (§9.4).
     pub fn new(deps: Arc<WorkflowDeps>, authz: Arc<dyn AuthzSource>) -> Self {
-        Self { deps, authz }
+        Self::with_tool_timeout(
+            deps,
+            authz,
+            Duration::from_secs(u64::from(DEFAULT_APPROVAL_TIMEOUT_SECS)),
+        )
+    }
+
+    /// [`Self::new`] with the server's configured tool-approval timeout:
+    /// `[toolPolicies] approvalTimeoutSecs` (§9.4).
+    pub fn with_tool_timeout(
+        deps: Arc<WorkflowDeps>,
+        authz: Arc<dyn AuthzSource>,
+        tool_timeout: Duration,
+    ) -> Self {
+        Self {
+            deps,
+            authz,
+            tool_timeout,
+        }
     }
 
     /// Lists open approvals visible to `principal`.
@@ -104,13 +201,29 @@ impl Approvals {
     ///
     /// The approval must still be open, the decision must be allowed, `values`
     /// must match the form schema, and Cedar must permit `approval::resolve`
-    /// for this principal against the approval's assignees. The workflow run is
-    /// flagged for advance in the same transaction.
+    /// for this principal against the approval's assignees. A workflow
+    /// approval flags its run for advance in the same transaction; a tool
+    /// approval records its decision (and, for `allow_session`, the scope
+    /// later calls of the same tool match) and the parked sidecar's next poll
+    /// sees it (§9.4).
     pub async fn resolve(
         &self,
         principal: &Principal,
         id: &str,
         resolution: Resolution,
+    ) -> Result<ApprovalView, Problem> {
+        self.resolve_with_note(principal, id, resolution, None)
+            .await
+    }
+
+    /// [`Self::resolve`] with the note a tool approval's `deny` returns to
+    /// the agent (§9.4). Workflow approvals ignore it.
+    pub async fn resolve_with_note(
+        &self,
+        principal: &Principal,
+        id: &str,
+        resolution: Resolution,
+        note: Option<String>,
     ) -> Result<ApprovalView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
         let Some(approval) = approvals::claim_open(&mut tx, id)
@@ -136,7 +249,10 @@ impl Approvals {
             Action::ApprovalResolve,
             Resource::Approval {
                 org,
-                workflow_run: Some(approval.workflow_run_id.clone()),
+                // A tool approval has no workflow run: its Cedar parent is
+                // the org alone.
+                workflow_run: (!approval.workflow_run_id.is_empty())
+                    .then(|| approval.workflow_run_id.clone()),
                 id: approval.id.clone(),
                 assignees: approval.assignees.clone(),
             },
@@ -152,31 +268,58 @@ impl Approvals {
                 vec![format!("allowed: {}", approval.decisions.join(", "))],
             ));
         }
+        let resolved = match approval.kind {
+            ApprovalKind::Tool => {
+                self.resolve_tool(&mut tx, &approval, principal, resolution, note.as_deref())
+                    .await
+            }
+            ApprovalKind::Workflow => {
+                self.resolve_workflow(&mut tx, &approval, &project, principal, resolution)
+                    .await
+            }
+        };
+        // The expiry path writes the row and then reports a conflict; both
+        // need the transaction committed, so this caller owns the commit.
+        tx.commit().await.map_err(into_problem)?;
+        resolved
+    }
+
+    /// Resolves a workflow approval: the expiry check, the form validation,
+    /// the resolution, its event and the run's advance flag (§11.4).
+    async fn resolve_workflow(
+        &self,
+        tx: &mut PgConnection,
+        approval: &ApprovalRow,
+        project: &ProjectName,
+        principal: &Principal,
+        resolution: Resolution,
+    ) -> Result<ApprovalView, Problem> {
+        let id = &approval.id;
         validate_values(&approval.form, &resolution.values)?;
+        let org = approval.org_id.parse().map_err(into_problem)?;
         if approval
             .expires_at
             .is_some_and(|at| chrono::Utc::now() >= at)
         {
-            approvals::expire(&mut tx, id).await.map_err(into_problem)?;
+            approvals::expire(tx, id).await.map_err(into_problem)?;
             emit_approval(
-                &mut tx,
-                &approval.org_id.parse().map_err(into_problem)?,
-                &project,
-                &approval.id,
+                tx,
+                &org,
+                project,
+                id,
                 &approval.workflow_run_id,
                 &approval.step_path,
                 "expired",
                 None,
             )
             .await?;
-            workflow_runs::flag_for_advance(&mut tx, &approval.workflow_run_id)
+            workflow_runs::flag_for_advance(tx, &approval.workflow_run_id)
                 .await
                 .map_err(into_problem)?;
-            tx.commit().await.map_err(into_problem)?;
             return Err(conflict(format!("approval {id} has expired")));
         }
         if !approvals::resolve(
-            &mut tx,
+            tx,
             id,
             &resolution.decision,
             &resolution.values,
@@ -188,26 +331,391 @@ impl Approvals {
             return Err(conflict(format!("approval {id} is no longer open")));
         }
         emit_approval(
-            &mut tx,
-            &approval.org_id.parse().map_err(into_problem)?,
-            &project,
-            &approval.id,
+            tx,
+            &org,
+            project,
+            id,
             &approval.workflow_run_id,
             &approval.step_path,
             "resolved",
             Some(&resolution.decision),
         )
         .await?;
-        workflow_runs::flag_for_advance(&mut tx, &approval.workflow_run_id)
+        workflow_runs::flag_for_advance(tx, &approval.workflow_run_id)
             .await
             .map_err(into_problem)?;
-        let updated = approvals::get(&mut tx, id)
+        let updated = approvals::get(tx, id)
             .await
             .map_err(into_problem)?
             .ok_or_else(|| not_found("approval", id))?;
         let view = ApprovalView::from_row(&updated)?;
-        tx.commit().await.map_err(into_problem)?;
         Ok(view)
+    }
+
+    /// Resolves a tool approval (§9.4): `allow_once`, `allow_session` (which
+    /// records the scope later calls of the same tool match) or `deny` with
+    /// an optional note the agent sees. The person's decision is the Cedar
+    /// `approval::resolve` audit record [`Self::resolve`] already wrote.
+    async fn resolve_tool(
+        &self,
+        tx: &mut PgConnection,
+        approval: &ApprovalRow,
+        principal: &Principal,
+        resolution: Resolution,
+        note: Option<&str>,
+    ) -> Result<ApprovalView, Problem> {
+        let id = &approval.id;
+        let org = approval.org_id.parse().map_err(into_problem)?;
+        let project = approval.project.parse().map_err(into_problem)?;
+        let task = approval.task_id.clone().unwrap_or_default();
+        let server = approval.server.clone();
+        let tool = approval.tool.clone().unwrap_or_default();
+        validate_values(&approval.form, &resolution.values)?;
+        if approval
+            .expires_at
+            .is_some_and(|at| chrono::Utc::now() >= at)
+        {
+            approvals::expire(tx, id).await.map_err(into_problem)?;
+            emit_tool_approval(
+                tx,
+                &org,
+                &project,
+                id,
+                &task,
+                server.as_deref(),
+                &tool,
+                "expired",
+                None,
+            )
+            .await?;
+            return Err(conflict(format!("approval {id} has expired")));
+        }
+        if !approvals::resolve_tool(tx, id, &resolution.decision, note, &principal.sub())
+            .await
+            .map_err(into_problem)?
+        {
+            return Err(conflict(format!("approval {id} is no longer open")));
+        }
+        emit_tool_approval(
+            tx,
+            &org,
+            &project,
+            id,
+            &task,
+            server.as_deref(),
+            &tool,
+            "resolved",
+            Some(&resolution.decision),
+        )
+        .await?;
+        let updated = approvals::get(tx, id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("approval", id))?;
+        let view = ApprovalView::from_row(&updated)?;
+        Ok(view)
+    }
+
+    /// Parks one tool call an `ask` decision stopped on an approval (§9.4).
+    ///
+    /// Only the task's own token may park its calls. A prior `allow_session`
+    /// resolution of the same tool (same session, or same task for a one-shot
+    /// task) allows the call without asking again; otherwise the approval is
+    /// created open, `daimyo.approval.v1` announces it, and the `ask`
+    /// decision is audited with the policy that made it.
+    ///
+    /// `timeout` is the seconds the caller waits — the server's
+    /// `[toolPolicies] approvalTimeoutSecs`, which the broker wrote into the
+    /// task's grants file and the sidecar echoes back. It is clamped to the
+    /// task's deadline: a parked call dies with its task anyway, so an
+    /// approval never outlives the call it holds.
+    pub async fn park_tool_call(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        call: ToolCall,
+        timeout: Option<Duration>,
+    ) -> Result<ToolCallOutcome, Problem> {
+        self.check_task_principal(principal, task)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let row = tasks::get(&mut tx, task)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("task", task))?;
+        if row.state.is_terminal() {
+            return Err(conflict(format!("task {task} has ended")));
+        }
+        if let Some(prior) = approvals::find_session_allow(
+            &mut tx,
+            task.as_str(),
+            row.session_id.as_deref(),
+            call.server.as_deref(),
+            &call.tool,
+        )
+        .await
+        .map_err(into_problem)?
+        {
+            self.audit_tool_call(
+                &mut tx,
+                principal,
+                task,
+                &call,
+                ToolDecision::Allow,
+                Some(&prior.id),
+                None,
+            )
+            .await?;
+            tx.commit().await.map_err(into_problem)?;
+            return Ok(ToolCallOutcome::Allowed {
+                approval: Some(prior.id),
+            });
+        }
+        let id = ulid::Ulid::generate().to_string();
+        let expires_at = std::cmp::min(
+            Utc::now()
+                + chrono::Duration::from_std(timeout.unwrap_or(self.tool_timeout))
+                    .unwrap_or_else(|_| chrono::Duration::minutes(10)),
+            row.deadline,
+        );
+        let arguments = redact_arguments(&call.args);
+        let org = row.org_id.parse().map_err(into_problem)?;
+        let project = row.project.parse().map_err(into_problem)?;
+        approvals::insert_tool(
+            &mut tx,
+            &NewToolApproval {
+                id: id.clone(),
+                org: row.org_id.clone(),
+                project: row.project.clone(),
+                task_id: task.to_string(),
+                session_id: row.session_id.clone(),
+                server: call.server.clone(),
+                tool: call.tool.clone(),
+                arguments: arguments.clone(),
+                title: format!("Tool approval: {}", call.identity()),
+                assignees: user_assignees(&row.principal),
+                decisions: TOOL_APPROVAL_DECISIONS
+                    .iter()
+                    .map(|decision| (*decision).to_owned())
+                    .collect(),
+                expires_at,
+            },
+        )
+        .await
+        .map_err(into_problem)?;
+        emit_tool_approval(
+            &mut tx,
+            &org,
+            &project,
+            &id,
+            task.as_str(),
+            call.server.as_deref(),
+            &call.tool,
+            "open",
+            None,
+        )
+        .await?;
+        self.audit_tool_call(
+            &mut tx,
+            principal,
+            task,
+            &call,
+            ToolDecision::Ask,
+            Some(&id),
+            Some(&arguments),
+        )
+        .await?;
+        tx.commit().await.map_err(into_problem)?;
+        Ok(ToolCallOutcome::Parked {
+            approval: id,
+            expires_at,
+        })
+    }
+
+    /// Reads one of the task's own parked approvals: the sidecar's poll
+    /// while a call waits (§9.4). A poll past the approval's timeout expires
+    /// it on the spot, so the sidecar never reads back an `open` approval
+    /// that already denied itself.
+    pub async fn tool_approval(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        id: &str,
+    ) -> Result<ToolApprovalView, Problem> {
+        self.check_task_principal(principal, task)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let row = approvals::get_for_task(&mut tx, id, task.as_str())
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("approval", id))?;
+        if row.state == ApprovalState::Open && row.expires_at.is_some_and(|at| Utc::now() >= at) {
+            let org = row.org_id.parse().map_err(into_problem)?;
+            let project = row.project.parse().map_err(into_problem)?;
+            approvals::expire(&mut tx, id).await.map_err(into_problem)?;
+            emit_tool_approval(
+                &mut tx,
+                &org,
+                &project,
+                id,
+                row.task_id.as_deref().unwrap_or_default(),
+                row.server.as_deref(),
+                row.tool.as_deref().unwrap_or_default(),
+                "expired",
+                None,
+            )
+            .await?;
+            tx.commit().await.map_err(into_problem)?;
+            return Ok(ToolApprovalView {
+                id: id.to_owned(),
+                state: "expired".to_owned(),
+                decision: None,
+                note: None,
+                expires_at: row.expires_at,
+            });
+        }
+        Ok(ToolApprovalView::from_row(&row))
+    }
+
+    /// Audits one rule decision the sidecar made (§9.4): every `allow` and
+    /// `deny` a policy produced is an audit record naming the policy.
+    pub async fn report_tool_call(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        call: ToolCall,
+        decision: ToolDecision,
+    ) -> Result<(), Problem> {
+        self.check_task_principal(principal, task)?;
+        let record = tool_audit_record(principal, task, &call, decision, None, None)?;
+        self.deps
+            .store
+            .append_audit(&record)
+            .await
+            .map_err(into_problem)?;
+        Ok(())
+    }
+
+    /// Expires the tool approvals past their timeout and cancels the ones
+    /// whose task ended (§9.4). One round of the sweep loop; idempotent.
+    pub async fn sweep_tool_approvals(&self) -> Result<ToolApprovalSweep, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let expired = approvals::expire_open_tool(&mut tx, Utc::now())
+            .await
+            .map_err(into_problem)?;
+        for row in &expired {
+            emit_tool_approval(
+                &mut tx,
+                &row.org_id.parse().map_err(into_problem)?,
+                &row.project.parse().map_err(into_problem)?,
+                &row.id,
+                row.task_id.as_deref().unwrap_or_default(),
+                row.server.as_deref(),
+                row.tool.as_deref().unwrap_or_default(),
+                "expired",
+                None,
+            )
+            .await?;
+        }
+        let canceled = approvals::cancel_for_ended_tasks(&mut tx)
+            .await
+            .map_err(into_problem)?;
+        for row in &canceled {
+            emit_tool_approval(
+                &mut tx,
+                &row.org_id.parse().map_err(into_problem)?,
+                &row.project.parse().map_err(into_problem)?,
+                &row.id,
+                row.task_id.as_deref().unwrap_or_default(),
+                row.server.as_deref(),
+                row.tool.as_deref().unwrap_or_default(),
+                "canceled",
+                None,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(into_problem)?;
+        Ok(ToolApprovalSweep {
+            expired: expired.len(),
+            canceled: canceled.len(),
+        })
+    }
+
+    /// Runs [`Self::sweep_tool_approvals`] forever under
+    /// `LockKey::ToolApprovals` (§9.4, D17).
+    ///
+    /// One replica holds the lock and sweeps every [`SWEEP_INTERVAL`]; a
+    /// replica that cannot take it waits and retries, and a holder whose
+    /// lock is lost stops and goes back to retrying. Expiry is re-checked on
+    /// every pass, so an approval denies itself at most one interval late —
+    /// the parked sidecar's own deadline is the tighter bound.
+    pub async fn run_tool_sweep(self: Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
+        loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            match self
+                .deps
+                .store
+                .try_advisory_lock(daimyo_store::LockKey::ToolApprovals)
+                .await
+            {
+                Ok(Some(guard)) => {
+                    tracing::info!("the tool approval sweep holds its lock");
+                    let lost = tokio::select! {
+                        () = guard.lost() => true,
+                        () = sweep_rounds(&self, &shutdown) => false,
+                    };
+                    if !lost {
+                        if let Err(err) = guard.release().await {
+                            tracing::warn!(error = %err, "releasing the tool approval sweep lock failed");
+                        }
+                        return;
+                    }
+                    tracing::warn!(
+                        "the tool approval sweep lost its lock; retrying until it takes it again"
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "the tool approval sweep could not take its lock");
+                }
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            }
+        }
+    }
+
+    /// Writes one tool-call audit record inside the caller's transaction.
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_tool_call(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        task: &TaskId,
+        call: &ToolCall,
+        decision: ToolDecision,
+        approval: Option<&str>,
+        arguments: Option<&Value>,
+    ) -> Result<(), Problem> {
+        let record = tool_audit_record(principal, task, call, decision, approval, arguments)?;
+        audit::append_in(tx, &record).await.map_err(into_problem)?;
+        Ok(())
+    }
+
+    /// Refuses a caller that is not the task's own token: only a task parks,
+    /// polls and reports its own tool calls (§9.4).
+    fn check_task_principal(&self, principal: &Principal, task: &TaskId) -> Result<(), Problem> {
+        match principal {
+            Principal::Task {
+                task: token_task, ..
+            } if token_task == task => Ok(()),
+            Principal::Task { .. } => Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("a task may only report its own tool calls")),
+            _ => Err(denied(&[
+                "only the task's own token reports tool calls".to_owned()
+            ])),
+        }
     }
 
     /// Evaluates and audits one Cedar request against the principal's org.
@@ -239,6 +747,80 @@ impl Approvals {
     }
 }
 
+/// The audit record of one tool-call decision (§9.4, §15.2): the policy that
+/// decided it, the call, and the approval an `ask` parked on.
+fn tool_audit_record(
+    principal: &Principal,
+    task: &TaskId,
+    call: &ToolCall,
+    decision: ToolDecision,
+    approval: Option<&str>,
+    arguments: Option<&Value>,
+) -> Result<AuditRecord, Problem> {
+    let Principal::Task {
+        org,
+        project,
+        agent,
+        ..
+    } = principal
+    else {
+        return Err(denied(&[
+            "only the task's own token reports tool calls".to_owned()
+        ]));
+    };
+    let resource = match &call.server {
+        Some(server) => format!(
+            "orgs/{org}/projects/{project}/agents/{agent}/tasks/{task}/tools/{server}/{}",
+            call.tool
+        ),
+        None => format!(
+            "orgs/{org}/projects/{project}/agents/{agent}/tasks/{task}/tools/{}",
+            call.tool
+        ),
+    };
+    let mut detail = json!({
+        "decision": decision.as_str(),
+        "policy": call.policy,
+        "server": call.server,
+        "tool": call.tool,
+    });
+    if let Some(approval) = approval {
+        detail["approvalId"] = json!(approval);
+    }
+    if let Some(arguments) = arguments {
+        detail["args"] = arguments.clone();
+    }
+    Ok(AuditRecord {
+        org: org.clone(),
+        principal: principal.sub(),
+        act: daimyo_authz::act_chain(principal),
+        action: TOOL_CALL_ACTION.to_owned(),
+        resource,
+        decision: match decision {
+            ToolDecision::Allow => AuditDecision::Allow,
+            ToolDecision::Deny => AuditDecision::Deny,
+            // An `ask` is not a final decision: the person's resolution is
+            // audited as the `approval::resolve` it goes through.
+            ToolDecision::Ask => AuditDecision::NotApplicable,
+        },
+        policy_ids: vec![call.policy.clone()],
+        request_id: None,
+        detail,
+    })
+}
+
+/// The assignees of a tool approval: the user that started the task, when a
+/// user did (§9.4). A task a service, trigger or another task started has no
+/// assignee; an org `Policy` permitting `approval::resolve` is how its tool
+/// approvals get resolved.
+fn user_assignees(principal_sub: &str) -> Vec<String> {
+    principal_sub
+        .starts_with("user:")
+        .then(|| principal_sub.to_owned())
+        .into_iter()
+        .collect()
+}
+
 fn validate_values(schema: &Value, values: &Value) -> Result<(), Problem> {
     let validator = jsonschema::validator_for(schema).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
@@ -255,5 +837,32 @@ fn validate_values(schema: &Value, values: &Value) -> Result<(), Problem> {
             "values do not match the approval form",
             errors,
         ))
+    }
+}
+
+/// How often the tool-approval sweep runs while its lock is held (§9.4).
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// One sweep round every [`SWEEP_INTERVAL`] until `shutdown`, returning only
+/// when the shutdown asks or the caller's select drops it.
+async fn sweep_rounds(approvals: &Approvals, shutdown: &tokio_util::sync::CancellationToken) {
+    loop {
+        match approvals.sweep_tool_approvals().await {
+            Ok(report) if report.expired + report.canceled > 0 => {
+                tracing::info!(
+                    expired = report.expired,
+                    canceled = report.canceled,
+                    "swept tool approvals"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = ?err, "the tool approval sweep failed");
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+        }
     }
 }

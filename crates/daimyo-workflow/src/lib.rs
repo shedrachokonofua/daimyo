@@ -20,7 +20,7 @@ mod triggers;
 mod view;
 
 pub use admission::{AuthzSource, RunScript, WorkflowAdmission};
-pub use approvals::Approvals;
+pub use approvals::{Approvals, ToolApprovalSweep, ToolCall, ToolCallOutcome};
 pub use engine::{
     WorkflowDeps, WorkflowEngine, advance_until_idle, fire_due_timers, reconcile_terminal_tasks,
 };
@@ -32,5 +32,6 @@ pub use schedule::{
 pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, report_call};
 pub use triggers::TriggerConsumer;
 pub use view::{
-    ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepTaskView, WorkflowRunView,
+    ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepTaskView, ToolApprovalView,
+    WorkflowRunView,
 };

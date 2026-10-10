@@ -125,7 +125,9 @@ pub(crate) async fn render(
     let mut document = json!({
         "kind": harness.kind,
         "model": harness.model,
-        "tools": harness.tools,
+        // `{"bash": true | {"policy": …, "when"?}, …}`: the runner turns each
+        // group into CLI flags and, for `ask`/`auto`, a permission hook (§9.4).
+        "tools": serde_json::to_value(&harness.tools).expect("harness tools serialize"),
         "operations": rendered_operations,
     });
     if let Some(prompt) = system_prompt {

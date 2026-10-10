@@ -360,10 +360,31 @@ pub struct ApprovalDoc {
     pub org: String,
     /// Project the workflow belongs to.
     pub project: String,
-    /// The workflow run waiting on this approval.
-    pub workflow_run_id: String,
-    /// Dotted path of the `approval` step.
-    pub step_path: String,
+    /// What the approval parks: `workflow` (a step) or `tool` (a tool call
+    /// parked by a tool permission policy, §9.4).
+    pub kind: String,
+    /// The workflow run waiting on this approval; absent for tool approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    /// Dotted path of the `approval` step; absent for tool approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_path: Option<String>,
+    /// The task whose tool call is parked; tool approvals only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The session the parked call belongs to, for session turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The mcp grant whose tool is parked; absent for a harness built-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The tool name the parked call names; tool approvals only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The parked call's arguments, secrets redacted (§9.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub arguments: Option<Value>,
     /// The evaluated title.
     pub title: String,
     /// The evaluated description, if any.
@@ -388,6 +409,9 @@ pub struct ApprovalDoc {
     /// `sub` of the principal that resolved the approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<String>,
+    /// The note a tool approval's `deny` carried, returned to the agent (§9.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// When the approval expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
@@ -431,6 +455,10 @@ pub struct ResolveApprovalRequest {
     #[serde(default = "empty_object")]
     #[schema(value_type = Object)]
     pub values: Value,
+    /// The note a tool approval's `deny` returns to the agent (§9.4);
+    /// ignored by workflow approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// The receipt of an accepted webhook (`POST …/webhooks/{name}`).

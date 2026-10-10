@@ -531,8 +531,8 @@ async fn mcp_secret_grant_reads_the_declared_secret_and_prefix() {
     assert_eq!(mcp.2.header, "Authorization");
     assert_eq!(mcp.2.token.expose(), format!("Bearer {MCP_SECRET}"));
     assert_eq!(
-        mcp.3.as_deref(),
-        Some(["browser_open".to_owned(), "browser_scrape".to_owned()].as_slice())
+        mcp.3.as_deref().map(tool_names),
+        Some(vec!["browser_open", "browser_scrape"])
     );
 
     let row: (String, Option<String>) = sqlx::query_as(
@@ -617,8 +617,8 @@ async fn mcp_grant_without_auth_mints_no_credential() {
         .expect("an mcp grant");
     assert!(credential.is_none(), "no auth means no credential");
     assert_eq!(
-        tools.as_deref(),
-        Some(["scrape".to_owned(), "search_web".to_owned()].as_slice())
+        tools.as_deref().map(tool_names),
+        Some(vec!["scrape", "search_web"])
     );
     let row: (String, Option<String>) = sqlx::query_as(
         "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'web'",
@@ -651,4 +651,12 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
         .await
         .expect_err("ambiguous grant");
     assert!(err.to_string().contains("web"), "{err}");
+}
+
+/// The names of an mcp grant's tool entries (§9.4).
+fn tool_names(tools: &[daimyo_types::tool_policy::McpTool]) -> Vec<&str> {
+    tools
+        .iter()
+        .map(daimyo_types::tool_policy::McpTool::name)
+        .collect()
 }

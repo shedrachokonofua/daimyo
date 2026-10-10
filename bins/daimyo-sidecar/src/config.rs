@@ -485,7 +485,11 @@ impl SidecarConfig {
                         None => Credential::none(),
                     },
                     PathRule::Mcp { name: name.clone() },
-                    tools.clone(),
+                    // The allowlist is the entry names; each entry's policy
+                    // is enforced by the policy engine, not here (§9.4).
+                    tools
+                        .as_ref()
+                        .map(|tools| tools.iter().map(|tool| tool.name().to_owned()).collect()),
                 )?,
             };
             if route.rule == PathRule::Any {
@@ -571,6 +575,12 @@ fn route(
 /// The readiness listener address, always loopback on [`ports::READINESS`].
 pub fn readiness_addr() -> SocketAddr {
     SocketAddr::new(LOOPBACK, ports::READINESS)
+}
+
+/// The tool-decision listener address, always loopback on
+/// [`ports::DECISION`](daimyo_types::contract::ports::DECISION) (§9.4).
+pub fn decision_addr() -> SocketAddr {
+    SocketAddr::new(LOOPBACK, ports::DECISION)
 }
 
 /// Rejects any non-loopback address before it can be bound.

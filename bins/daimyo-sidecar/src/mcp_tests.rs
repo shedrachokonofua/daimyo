@@ -239,6 +239,22 @@ fn client() -> Client<HttpConnector, Full<Bytes>> {
 
 /// One mcp grants file for `upstream`, with `tools` allowlist.
 fn mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> GrantsFile {
+    mcp_grants_with(upstream, tools.map(plain_tools))
+}
+
+/// The allowlist shorthand: every name is a plain `allow` entry (§9.4).
+fn plain_tools(tools: Vec<String>) -> Vec<daimyo_types::tool_policy::McpTool> {
+    tools
+        .into_iter()
+        .map(daimyo_types::tool_policy::McpTool::Plain)
+        .collect()
+}
+
+/// [`mcp_grants`] with the entries already shaped.
+fn mcp_grants_with(
+    upstream: &str,
+    tools: Option<Vec<daimyo_types::tool_policy::McpTool>>,
+) -> GrantsFile {
     GrantsFile::new(
         "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
         vec![IssuedGrant::Mcp {
@@ -262,7 +278,7 @@ fn unauthenticated_mcp_grants(upstream: &str, tools: Option<Vec<String>>) -> Gra
             name: "web".into(),
             upstream: upstream.parse().unwrap(),
             credential: None,
-            tools,
+            tools: tools.map(plain_tools),
         }],
     )
 }

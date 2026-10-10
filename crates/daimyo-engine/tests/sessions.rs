@@ -163,6 +163,7 @@ impl Harness {
             },
             webhooks: Vec::new(),
             git: None,
+            tool_policies: Vec::new(),
         })
         .unwrap();
         if let Some(object) = spec.as_object_mut() {
@@ -286,6 +287,7 @@ async fn seed(
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: None,
+        tool_policies: None,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new("say").unwrap(),

@@ -15,6 +15,7 @@ use daimyo_types::crd::{
     WORKSPACE_MAX_BYTES,
 };
 use daimyo_types::ids::OperationName;
+use daimyo_types::tool_policy::ToolPolicyEntry;
 
 use crate::harness::{self, HarnessImages};
 
@@ -52,6 +53,9 @@ pub mod reason {
     pub const SECRET_OUTSIDE_ORG: &str = "SecretOutsideOrg";
     /// `Agent.spec.durability.maxResumes` is outside 1–10 (§8.7).
     pub const DURABILITY_INVALID: &str = "DurabilityInvalid";
+    /// A tool permission policy entry is malformed: an `auto` policy with no
+    /// `when` rule, or an empty tool name (§9.4).
+    pub const TOOL_POLICY_INVALID: &str = "ToolPolicyInvalid";
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
     /// its `defaultTtl` exceeds its `maxTtl`.
     pub const LIMIT_EXCEEDED: &str = "LimitExceeded";
@@ -97,6 +101,8 @@ pub enum ConditionReason {
     SecretOutsideOrg,
     /// `Agent.spec.durability.maxResumes` is outside 1–10 (§8.7).
     DurabilityInvalid,
+    /// A tool policy entry is malformed (§9.4).
+    ToolPolicyInvalid,
 }
 
 impl ConditionReason {
@@ -119,6 +125,7 @@ impl ConditionReason {
             Self::PromptTemplateWithoutHarness => reason::PROMPT_TEMPLATE_WITHOUT_HARNESS,
             Self::SecretOutsideOrg => reason::SECRET_OUTSIDE_ORG,
             Self::DurabilityInvalid => reason::DURABILITY_INVALID,
+            Self::ToolPolicyInvalid => reason::TOOL_POLICY_INVALID,
         }
     }
 }
@@ -326,6 +333,11 @@ pub struct CompiledRevision {
     /// The resolved bundle contents; for a harness agent, the rendered
     /// harness config (`{"harness": {...}}`, §6.3).
     pub config_contents: Value,
+    /// The harness built-in groups' policies (§9.4): one entry per enabled
+    /// group, when the agent is a harness agent. `None` for image agents and
+    /// for a harness agent with every group off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policies: Option<Vec<ToolPolicyEntry>>,
     /// SHA-256 hex of the canonical JSON of the fields above.
     pub content_hash: String,
 }
@@ -478,6 +490,13 @@ pub async fn compile_revision(
         durability: agent.durability,
         config: agent.config.clone(),
         config_contents,
+        // One entry per enabled harness group (§9.4); image agents and a
+        // harness agent with every group off carry none.
+        tool_policies: agent
+            .harness
+            .as_ref()
+            .map(|harness| harness.tools.policy_entries())
+            .filter(|entries| !entries.is_empty()),
         content_hash: String::new(),
     }))
 }
@@ -815,9 +834,9 @@ mod tests {
             )),
             skills: Vec::new(),
             tools: HarnessTools {
-                bash: true,
-                files: true,
-                web: true,
+                bash: daimyo_types::tool_policy::HarnessTool::Toggle(true),
+                files: daimyo_types::tool_policy::HarnessTool::Toggle(true),
+                web: daimyo_types::tool_policy::HarnessTool::Toggle(true),
             },
             max_turns: Some(200),
         });
@@ -1287,7 +1306,12 @@ mod tests {
             .expect("the web mcp grant");
         assert_eq!(
             mcp.tools.as_deref(),
-            Some(&["search".to_owned(), "fetch".to_owned()][..])
+            Some(
+                &[
+                    daimyo_types::tool_policy::McpTool::Plain("search".to_owned()),
+                    daimyo_types::tool_policy::McpTool::Plain("fetch".to_owned())
+                ][..]
+            )
         );
         assert_eq!(
             mcp.auth, None,

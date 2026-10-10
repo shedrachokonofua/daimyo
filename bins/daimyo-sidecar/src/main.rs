@@ -9,14 +9,17 @@ use std::process::ExitCode;
 
 use tokio_util::sync::CancellationToken;
 
+pub mod approval;
 pub mod archive;
 pub mod config;
 pub mod conformance;
+pub mod decision;
 pub mod error;
 pub mod grants;
 pub mod inputs;
 pub mod journal;
 pub mod mcp;
+pub mod policy;
 pub mod proxy;
 pub mod s3;
 pub mod server;
@@ -36,6 +39,10 @@ mod git_tests;
 #[cfg(test)]
 #[path = "mcp_tests.rs"]
 mod mcp_tests;
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod policy_tests;
 
 #[cfg(test)]
 mod test_support;

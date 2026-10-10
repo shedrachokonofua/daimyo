@@ -55,7 +55,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             config.litellm.upstream.clone(),
             config.api_upstream.clone(),
             config.git.default_base_url.clone(),
-        ),
+        )
+        // Written into every grants file that carries a policy block, so the
+        // sidecar and the API agree on when an `ask` approval denies (§9.4).
+        .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs),
         secrets.clone(),
     ));
 
@@ -308,6 +311,27 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 shutdown,
             )
         });
+
+        // The tool-approval sweep (§9.4) under `LockKey::ToolApprovals`:
+        // expires approvals nobody resolved past their timeout and cancels
+        // the ones whose task ended, so a parked call's row never outlives
+        // the call.
+        let tool_approvals = Arc::new(daimyo_workflow::Approvals::new(
+            workflow_deps.clone(),
+            authz_source(store.share()),
+        ));
+        spawn_supervised(
+            &mut tasks,
+            "tool approval sweep",
+            &shutdown,
+            move |shutdown| {
+                let sweep = Arc::clone(&tool_approvals);
+                async move {
+                    sweep.run_tool_sweep(shutdown).await;
+                    Ok(())
+                }
+            },
+        );
 
         // Daily audit export at 00:15 UTC for the previous day (§15.2).
         let export_deps = deps.clone();

@@ -1,5 +1,5 @@
-//! The MCP grant's tool allowlist, enforced on `tools/list` and `tools/call`
-//! (§9.1), and the grant's forwarding.
+//! The MCP grant's tool allowlist and tool permission policies, enforced on
+//! `tools/list` and `tools/call` (§9.1, §9.4), and the grant's forwarding.
 //!
 //! A grant that sets `tools` only forwards JSON-RPC traffic the allowlist
 //! permits:
@@ -9,6 +9,11 @@
 //! - `tools/list` responses — JSON or SSE-framed — are filtered to the
 //!   allowed tools, so the agent never learns the rest exist.
 //!
+//! A tool the allowlist forwards still passes the task's policy engine
+//! (§9.4): `deny` hides the tool from `tools/list` and refuses its call,
+//! `ask` parks the call on an approval until a person resolves it, and
+//! every decision is audited. The allowlist stays the hard boundary: an
+//! unlisted tool never reaches a policy.
 //! Everything else passes through untouched. With no allowlist, SSE and JSON
 //! responses stream unbuffered. Every response keeps the upstream's
 //! end-to-end headers, `Mcp-Session-Id` included ([`relay_headers`]).
@@ -29,6 +34,14 @@ use crate::proxy::ProxyBody;
 /// JSON-RPC error code for a tool outside the grant's allowlist (§9.1).
 pub const TOOL_DENIED: i64 = -32001;
 
+/// JSON-RPC error code for a tool a policy refused or whose approval was
+/// denied (§9.4).
+pub const TOOL_POLICY_DENIED: i64 = -32002;
+
+/// JSON-RPC error code for an `ask` whose approval could not be reached
+/// (§9.4): the call fails closed rather than forwarding.
+pub const TOOL_POLICY_UNAVAILABLE: i64 = -32003;
+
 /// The JSON-RPC method whose responses carry the tool list.
 const METHOD_TOOLS_CALL: &str = "tools/call";
 
@@ -47,6 +60,18 @@ pub enum Verdict {
     /// The body names a forbidden tool; answer with these error responses,
     /// already serialized, without contacting upstream.
     Denied(Bytes),
+    /// Not JSON at all; the upstream answers protocol errors itself.
+    NotJson,
+}
+
+/// What the sidecar decided about one fully-read MCP request body (§9.1,
+/// §9.4): forward the original bytes, or answer locally with these errors.
+pub enum RequestDecision {
+    /// Forward the request upstream.
+    Forward,
+    /// Answer locally with these serialized JSON-RPC errors; the request
+    /// never reaches the upstream.
+    Refuse(Bytes),
     /// Not JSON at all; the upstream answers protocol errors itself.
     NotJson,
 }
@@ -106,6 +131,232 @@ pub fn check_request(tools: &[String], body: &[u8]) -> Verdict {
     ))
 }
 
+/// How long the sidecar keeps polling an approval past its own timeout
+/// before giving up: the server expires the approval at `expires_at`, so a
+/// poll after it reads back `expired` rather than a still-`open` row (§9.4).
+const PARK_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What parking one `ask` call produced (§9.4).
+pub(crate) enum Parked {
+    /// The call may proceed.
+    Allow,
+    /// A person (or the timeout) denied the call; the note goes to the agent.
+    Deny(String),
+    /// The approval could not be parked or polled: the call fails closed.
+    Unavailable(String),
+}
+
+/// Decides one fully-read MCP request body against the grant's allowlist and
+/// the task's policy engine (§9.1, §9.4).
+///
+/// Without a policy engine this is [`check_request`]: the allowlist alone.
+/// With one, every `tools/call` the allowlist forwards is decided: `allow`
+/// is audited and forwarded, `deny` is audited and refused locally, and
+/// `ask` is parked on an approval until a person resolves it — the call
+/// proceeds on an allow and is refused with the approver's note on a deny.
+/// An allow whose audit record could not be written is refused too: no
+/// decision escapes the audit (§9.4). A batch with one refused call is
+/// refused whole, so no allowed call is forwarded alongside a denied one.
+pub async fn decide_request(
+    tools: Option<&[String]>,
+    policy: Option<&std::sync::Arc<crate::policy::PolicyState>>,
+    server: &str,
+    body: &[u8],
+) -> RequestDecision {
+    use daimyo_types::tool_policy::ToolDecision;
+    let Some(policy) = policy else {
+        // No policy block: the allowlist is the only boundary (§9.1).
+        return match tools {
+            Some(tools) => match check_request(tools, body) {
+                Verdict::Denied(errors) => RequestDecision::Refuse(errors),
+                _ => RequestDecision::Forward,
+            },
+            None => RequestDecision::Forward,
+        };
+    };
+    let Ok(message) = serde_json::from_slice::<Value>(body) else {
+        return RequestDecision::Forward;
+    };
+    let batch = matches!(&message, Value::Array(_));
+    let entries: Vec<Value> = match &message {
+        Value::Array(batch) => batch.clone(),
+        object @ Value::Object(_) => vec![object.clone()],
+        _ => return RequestDecision::Forward,
+    };
+    let mut errors: Vec<Value> = Vec::new();
+    for entry in &entries {
+        if entry.get("method").and_then(Value::as_str) != Some(METHOD_TOOLS_CALL) {
+            continue;
+        }
+        let Some(name) = entry
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let id = entry.get("id").cloned().unwrap_or(Value::Null);
+        if let Some(tools) = tools
+            && !allowed(tools, name)
+        {
+            // The allowlist is the hard boundary: an unlisted tool never
+            // reaches a policy (§9.1).
+            audit(policy, Some(server), name, "allowlist", ToolDecision::Deny).await;
+            errors.push(error_object(id, name));
+            continue;
+        }
+        let args = entry
+            .get("params")
+            .and_then(|params| params.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let decision = policy.gate.decide_mcp(server, name, &args);
+        match decision.decision {
+            ToolDecision::Deny => {
+                audit(
+                    policy,
+                    Some(server),
+                    name,
+                    &decision.policy,
+                    ToolDecision::Deny,
+                )
+                .await;
+                errors.push(policy_error(id, name, &decision.policy, None));
+            }
+            ToolDecision::Allow => {
+                if !audit(
+                    policy,
+                    Some(server),
+                    name,
+                    &decision.policy,
+                    ToolDecision::Allow,
+                )
+                .await
+                {
+                    errors.push(policy_unavailable(
+                        id,
+                        name,
+                        "the decision could not be audited",
+                    ));
+                }
+            }
+            ToolDecision::Ask => match park(policy, Some(server), name, &args, &decision.policy)
+                .await
+            {
+                Parked::Allow => {}
+                Parked::Deny(note) => {
+                    errors.push(policy_error(id, name, &decision.policy, Some(&note)))
+                }
+                Parked::Unavailable(reason) => errors.push(policy_unavailable(id, name, &reason)),
+            },
+        }
+    }
+    if errors.is_empty() {
+        return RequestDecision::Forward;
+    }
+    // A batch answers with an array even for a single refusal, so clients
+    // can always correlate the response shape with the request shape.
+    let body = if batch {
+        Value::Array(errors)
+    } else {
+        errors.into_iter().next().expect("one error")
+    };
+    RequestDecision::Refuse(Bytes::from(
+        serde_json::to_vec(&body).expect("error responses serialize"),
+    ))
+}
+
+/// Parks one `ask` call on an approval and waits for its resolution (§9.4).
+pub(crate) async fn park(
+    policy: &std::sync::Arc<crate::policy::PolicyState>,
+    server: Option<&str>,
+    tool: &str,
+    args: &Value,
+    label: &str,
+) -> Parked {
+    let Some(api) = &policy.api else {
+        return Parked::Unavailable("the task has no Daimyo API grant".to_owned());
+    };
+    let timeout = policy.gate.approval_timeout();
+    let deadline = std::time::Instant::now() + timeout + PARK_GRACE;
+    let approval = match api
+        .park(server, tool, args, label, timeout.as_secs() as u32)
+        .await
+    {
+        // A prior `allow_session` resolution covers the call.
+        Ok(None) => return Parked::Allow,
+        Ok(Some(id)) => id,
+        Err(err) => return Parked::Unavailable(err.to_string()),
+    };
+    tracing::info!(server = server.unwrap_or("<builtin>"), tool, approval = %approval, "parked a tool call on an approval");
+    match api.poll(&approval, deadline).await {
+        Ok(poll) if poll.allows() => Parked::Allow,
+        Ok(poll) => Parked::Deny(poll.note.clone().unwrap_or_else(|| {
+            match poll.state.as_str() {
+                "canceled" => "the approval was canceled",
+                "resolved" => "a person denied the call",
+                // `expired`, or the local deadline passing on an open row.
+                _ => "the approval timed out before anyone resolved it",
+            }
+            .to_owned()
+        })),
+        Err(err) => Parked::Unavailable(err.to_string()),
+    }
+}
+
+/// Audits one rule decision (§9.4), returning whether the record landed: an
+/// `allow` whose audit failed is refused, so no decision escapes the audit.
+pub(crate) async fn audit(
+    policy: &std::sync::Arc<crate::policy::PolicyState>,
+    server: Option<&str>,
+    tool: &str,
+    label: &str,
+    decision: daimyo_types::tool_policy::ToolDecision,
+) -> bool {
+    let Some(api) = &policy.api else {
+        // No API grant (the conformance kit's in-memory grants): nothing to
+        // audit through, and no policy block either in practice.
+        tracing::warn!(tool, "no Daimyo API grant to audit a tool decision through");
+        return false;
+    };
+    if let Err(err) = api.audit(server, tool, label, decision).await {
+        tracing::warn!(tool, decision = %decision, error = %err, "a tool decision could not be audited");
+        return false;
+    }
+    true
+}
+
+/// One JSON-RPC error object for a `tools/call` a policy refused (§9.4). The
+/// message carries the approver's note when the call was parked and denied,
+/// so the agent sees why.
+pub fn policy_error(id: Value, tool: &str, policy: &str, note: Option<&str>) -> Value {
+    let message = match note {
+        Some(note) if !note.is_empty() => format!("tool '{tool}' was denied: {note}"),
+        _ => format!("tool '{tool}' is denied by policy ({policy})"),
+    };
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": TOOL_POLICY_DENIED,
+            "message": message,
+        }
+    })
+}
+
+/// One JSON-RPC error object for an `ask` the sidecar could not park, or an
+/// `allow` it could not audit (§9.4): the call fails closed.
+pub fn policy_unavailable(id: Value, tool: &str, reason: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": TOOL_POLICY_UNAVAILABLE,
+            "message": format!("tool '{tool}' was refused: {reason}"),
+        }
+    })
+}
+
 /// One JSON-RPC error object for a denied `tools/call`.
 fn error_object(id: Value, tool: &str) -> Value {
     serde_json::json!({
@@ -149,10 +400,69 @@ pub async fn read_json_body(body: Incoming) -> Option<Bytes> {
         .map(|collected| collected.to_bytes())
 }
 
-/// Filters `result.tools` arrays out of one JSON-RPC message (or batch).
+/// Which tools survive a `tools/list` filter (§9.1, §9.4): the grant's
+/// allowlist minus the tools a policy denies.
+#[derive(Clone)]
+pub struct ToolFilter {
+    /// The grant's allowlist; `None` forwards every tool.
+    tools: Option<Vec<String>>,
+    /// The task's policy state, when its grants file carries a policy block.
+    policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
+    /// The grant name the tools belong to.
+    server: String,
+}
+
+impl ToolFilter {
+    /// Builds the filter of one MCP grant's route.
+    pub fn new(
+        tools: Option<Vec<String>>,
+        policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
+        server: &str,
+    ) -> Self {
+        Self {
+            tools,
+            policy,
+            server: server.to_owned(),
+        }
+    }
+
+    /// Whether any filtering applies at all: without an allowlist and
+    /// without a policy engine, responses stream unbuffered.
+    pub fn filters(&self) -> bool {
+        self.tools.is_some() || self.policy.is_some()
+    }
+
+    /// Whether `name` survives the filter: the allowlist forwards it and no
+    /// policy denies it (§9.4: a denied tool is hidden from tool lists).
+    pub fn keeps(&self, name: &str) -> bool {
+        if let Some(tools) = &self.tools
+            && !allowed(tools, name)
+        {
+            return false;
+        }
+        !self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.gate.hides_mcp(&self.server, name))
+    }
+
+    /// The grant's allowlist; `None` forwards every tool.
+    pub fn tools(&self) -> Option<&[String]> {
+        self.tools.as_deref()
+    }
+}
+
+/// Filters `result.tools` arrays out of one JSON-RPC message (or batch) down
+/// to an allowlist (§9.1).
 ///
 /// `None` means nothing changed; the caller forwards the original bytes.
 pub fn filter_json_response(tools: &[String], body: &[u8]) -> Option<Bytes> {
+    filter_with(&ToolFilter::new(Some(tools.to_vec()), None, ""), body)
+}
+
+/// [`filter_json_response`] over a [`ToolFilter`]: the allowlist and the
+/// policy engine's denials (§9.1, §9.4).
+pub fn filter_with(filter: &ToolFilter, body: &[u8]) -> Option<Bytes> {
     let Ok(message) = serde_json::from_slice::<Value>(body) else {
         return None;
     };
@@ -164,7 +474,7 @@ pub fn filter_json_response(tools: &[String], body: &[u8]) -> Option<Bytes> {
     let mut changed = false;
     let rewritten: Vec<Value> = messages
         .into_iter()
-        .map(|entry| match filter_tools_value(tools, &entry) {
+        .map(|entry| match filter_tools_value(filter, &entry) {
             Some(filtered) => {
                 changed = true;
                 filtered
@@ -186,7 +496,7 @@ pub fn filter_json_response(tools: &[String], body: &[u8]) -> Option<Bytes> {
 }
 
 /// Filters the `result.tools` array of one response entry, or `None`.
-fn filter_tools_value(tools: &[String], entry: &Value) -> Option<Value> {
+fn filter_tools_value(filter: &ToolFilter, entry: &Value) -> Option<Value> {
     let list = entry
         .get("result")
         .and_then(|result| result.get("tools"))
@@ -196,7 +506,7 @@ fn filter_tools_value(tools: &[String], entry: &Value) -> Option<Value> {
         .filter(|tool| {
             tool.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| allowed(tools, name))
+                .is_some_and(|name| filter.keeps(name))
         })
         .cloned()
         .collect();
@@ -209,14 +519,18 @@ fn filter_tools_value(tools: &[String], entry: &Value) -> Option<Value> {
     Some(new_entry)
 }
 
-/// Forwards one MCP request to `upstream_uri` (§9.1).
+/// Forwards one MCP request to `upstream_uri` (§9.1, §9.4).
 ///
-/// The request body is read whole (bounded), so denied calls can be answered
+/// The request body is read whole (bounded), so refused calls can be answered
 /// locally and a 307/308 redirect can replay it. `tools`, when set, is the
-/// non-empty allowlist: JSON responses are then read whole to filter
-/// `tools/list`, and SSE responses stream through [`FilteredSseBody`], one
-/// frame at a time. Without it, responses stream unbuffered. Either way the
-/// client gets the upstream's headers, as [`relay_headers`] prepares them.
+/// grant's allowlist and `policy`, when set, is the task's policy engine:
+/// together they decide every `tools/call` ([`decide_request`]) and filter
+/// every `tools/list` response ([`ToolFilter`]) — JSON responses are then
+/// read whole, and SSE responses stream through [`FilteredSseBody`], one
+/// frame at a time. Without either, responses stream unbuffered. Either way
+/// the client gets the upstream's headers, as [`relay_headers`] prepares
+/// them.
+#[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &crate::config::ProxyRoute,
     target: &str,
@@ -224,18 +538,24 @@ pub async fn forward(
     upstream_uri: http::Uri,
     request: Request<Incoming>,
     tools: Option<Vec<String>>,
+    policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     started: std::time::Instant,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
+    let server = match &route.rule {
+        crate::config::PathRule::Mcp { name } => name.clone(),
+        _ => String::new(),
+    };
     let (mut parts, body) = request.into_parts();
     let Some(bytes) = read_bounded(body).await else {
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
         return too_large();
     };
-    if let Some(tools) = &tools
-        && let Verdict::Denied(errors) = check_request(tools, &bytes)
+    let filter = ToolFilter::new(tools, policy.clone(), &server);
+    if let RequestDecision::Refuse(errors) =
+        decide_request(filter.tools(), policy.as_ref(), &server, &bytes).await
     {
-        // A denied call never reaches the upstream.
+        // A refused call never reaches the upstream.
         crate::proxy::record(
             &method,
             target,
@@ -259,12 +579,12 @@ pub async fn forward(
     };
     let status = response.status();
     let (mut parts, body) = response.into_parts();
-    let Some(tools) = tools else {
+    if !filter.filters() {
         relay_headers(&mut parts.headers, false);
         let bytes = body.size_hint().lower();
         crate::proxy::record(&method, target, status, bytes, started);
         return Response::from_parts(parts, ProxyBody::upstream(body));
-    };
+    }
     relay_headers(&mut parts.headers, true);
     let event_stream = parts
         .headers
@@ -272,12 +592,12 @@ pub async fn forward(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if event_stream {
-        let body = FilteredSseBody::new(body, tools);
+        let body = FilteredSseBody::new(body, filter);
         return Response::from_parts(parts, ProxyBody::filtered(body));
     }
     // hyper sets `Content-Length` from the whole body sent.
     let body = match read_json_body(body).await {
-        Some(bytes) => match filter_json_response(&tools, &bytes) {
+        Some(bytes) => match filter_with(&filter, &bytes) {
             Some(filtered) => {
                 // Re-serialized, so no upstream coding applies any more.
                 parts.headers.remove(header::CONTENT_ENCODING);
@@ -436,7 +756,9 @@ fn redirect_target(current: &http::Uri, headers: &http::HeaderMap) -> Option<htt
 /// through verbatim, so keep-alives and notifications stream untouched.
 pub struct FilteredSseBody {
     inner: Incoming,
-    tools: Vec<String>,
+    /// The allowlist and policy denials each frame's tool list is filtered
+    /// through (§9.1, §9.4).
+    filter: ToolFilter,
     /// Bytes not yet forming a complete frame.
     partial: BytesMut,
     /// Filtered frames ready to emit.
@@ -446,11 +768,11 @@ pub struct FilteredSseBody {
 }
 
 impl FilteredSseBody {
-    /// Wraps `inner`; `tools` empty disables filtering.
-    pub fn new(inner: Incoming, tools: Vec<String>) -> Self {
+    /// Wraps `inner`, filtering each frame's tool list through `filter`.
+    pub fn new(inner: Incoming, filter: ToolFilter) -> Self {
         Self {
             inner,
-            tools,
+            filter,
             partial: BytesMut::new(),
             queue: std::collections::VecDeque::new(),
             done: false,
@@ -472,7 +794,7 @@ impl FilteredSseBody {
     /// Filters one complete SSE frame, or `None` to pass it through.
     fn filter_frame(&self, frame: &[u8]) -> Option<Bytes> {
         let data = sse_data(frame)?;
-        let filtered = filter_json_response(&self.tools, &data)?;
+        let filtered = filter_with(&self.filter, &data)?;
         Some(sse_frame(&filtered))
     }
 }

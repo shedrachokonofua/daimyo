@@ -112,7 +112,7 @@ pub fn step_data(
     })
 }
 
-/// Payload of a `daimyo.approval.v1` event.
+/// Payload of a `daimyo.approval.v1` event for a workflow approval.
 pub fn approval_data(
     id: &str,
     workflow_run_id: &str,
@@ -122,8 +122,30 @@ pub fn approval_data(
 ) -> Value {
     json!({
         "id": id,
+        "kind": "workflow",
         "workflowRunId": workflow_run_id,
         "stepPath": step_path,
+        "state": state,
+        "decision": decision,
+    })
+}
+
+/// Payload of a `daimyo.approval.v1` event for a tool approval (§9.4): the
+/// parked call it waits on, so a listener can tell it from a workflow step.
+pub fn tool_approval_data(
+    id: &str,
+    task: &str,
+    server: Option<&str>,
+    tool: &str,
+    state: &str,
+    decision: Option<&str>,
+) -> Value {
+    json!({
+        "id": id,
+        "kind": "tool",
+        "taskId": task,
+        "server": server,
+        "tool": tool,
         "state": state,
         "decision": decision,
     })
@@ -209,6 +231,35 @@ pub(crate) async fn emit_approval(
         APPROVAL_V1,
         sequence,
         approval_data(id, workflow_run_id, step_path, state, decision),
+    )
+    .await
+}
+
+/// Emits one tool approval's `daimyo.approval.v1` event (§9.4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_tool_approval(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    id: &str,
+    task: &str,
+    server: Option<&str>,
+    tool: &str,
+    state: &str,
+    decision: Option<&str>,
+) -> Result<(), Problem> {
+    let sequence = approvals::next_sequence(conn, id)
+        .await
+        .map_err(into_problem)?;
+    emit(
+        conn,
+        org,
+        project,
+        &approval_subject(org.as_str(), id),
+        &approval_resource(id),
+        APPROVAL_V1,
+        sequence,
+        tool_approval_data(id, task, server, tool, state, decision),
     )
     .await
 }

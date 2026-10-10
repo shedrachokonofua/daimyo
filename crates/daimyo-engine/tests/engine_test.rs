@@ -379,6 +379,7 @@ impl Harness {
             },
             webhooks: Vec::new(),
             git: None,
+            tool_policies: Vec::new(),
         })
         .unwrap();
         // The spec is stored as the CR's `spec` object, which is what the API reads.
@@ -808,6 +809,7 @@ async fn seed_operation(
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
+        tool_policies: None,
         contract: "v1".to_owned(),
         operations: vec![CompiledOperation {
             name: OperationName::new(operation).unwrap(),
@@ -2749,6 +2751,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
+        tool_policies: None,
         contract: "v1".to_owned(),
         operations: vec![daimyo_config::CompiledOperation {
             name: OperationName::new("say").unwrap(),
@@ -2783,7 +2786,9 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                     auth: Some(McpAuth::TaskToken {
                         audience: "web".to_owned(),
                     }),
-                    tools: Some(vec!["browser_open".to_owned()]),
+                    tools: Some(vec![daimyo_types::tool_policy::McpTool::Plain(
+                        "browser_open".to_owned(),
+                    )]),
                 }),
                 s3: None,
             },

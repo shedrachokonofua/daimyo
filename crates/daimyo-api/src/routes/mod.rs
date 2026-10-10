@@ -17,6 +17,7 @@ pub mod schedules;
 pub mod scripts;
 pub mod sessions;
 pub mod tasks;
+pub mod tool_calls;
 pub mod webhooks;
 pub mod workflows;
 use std::sync::Arc;
@@ -116,6 +117,20 @@ fn authenticated_routes() -> Routes {
         .route(
             "/v1/tasks/{id}/artifacts/{name}",
             get(artifacts::get_artifact).put(artifacts::put_artifact),
+        )
+        // The sidecar's tool-approval routes (§9.4): park an `ask` call,
+        // poll it while it waits, and audit every rule decision.
+        .route(
+            "/v1/tasks/{id}/tool-approvals",
+            post(tool_calls::park_tool_call),
+        )
+        .route(
+            "/v1/tasks/{id}/tool-approvals/{approval}",
+            get(tool_calls::poll_tool_approval),
+        )
+        .route(
+            "/v1/tasks/{id}/tool-calls",
+            post(tool_calls::audit_tool_call),
         )
         .route("/v1/orgs/{org}/agents", get(agents::list_agents))
         .route("/v1/orgs/{org}/agents/{agent}", get(agents::get_agent))

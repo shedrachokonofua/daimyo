@@ -55,6 +55,8 @@ pub enum LockKey {
     SandboxReaper,
     /// The cron schedule loop (§12.6).
     Schedules,
+    /// The tool-approval sweep (§9.4).
+    ToolApprovals,
 }
 
 impl LockKey {
@@ -68,6 +70,7 @@ impl LockKey {
             LockKey::Sweeps => 5,
             LockKey::SandboxReaper => 6,
             LockKey::Schedules => 7,
+            LockKey::ToolApprovals => 8,
         }
     }
 }

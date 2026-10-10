@@ -12,6 +12,9 @@ use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, McpCredential, SecretString};
 use daimyo_types::ids::{OperationName, OrgName, TaskId};
 use daimyo_types::principal::Actor;
+use daimyo_types::tool_policy::{
+    DEFAULT_APPROVAL_TIMEOUT_SECS, ToolPolicies, ToolPolicyContext, ToolPolicyEntry,
+};
 use sqlx::postgres::PgConnection;
 use url::Url;
 
@@ -74,6 +77,9 @@ pub struct BrokerConfig {
     /// The server-held S3 credential an `s3` grant is re-signed with (§9.1):
     /// endpoint, access key id, secret, region. `None` refuses to mint one.
     pub storage: Option<S3Upstream>,
+    /// Seconds an `ask` tool approval stays open before it denies (§9.4),
+    /// written into every grants file that carries a policy block.
+    pub tool_approval_timeout_secs: u32,
 }
 
 impl BrokerConfig {
@@ -85,7 +91,15 @@ impl BrokerConfig {
             api_upstream,
             git_upstream,
             storage: None,
+            tool_approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
         }
+    }
+
+    /// Sets the seconds an `ask` tool approval stays open before it denies
+    /// (§9.4), written into every grants file carrying a policy block.
+    pub fn with_tool_approval_timeout(mut self, secs: u32) -> Self {
+        self.tool_approval_timeout_secs = secs;
+        self
     }
 }
 
@@ -173,15 +187,55 @@ impl Broker {
             .mint_recorded(&mut conn, task, grants, operation, act, &mut recorder)
             .await
         {
-            Ok(issued) => Ok(MintedSet {
-                file: GrantsFile::new(task.id.clone(), issued),
-                id: recorder.mint_id,
-            }),
+            Ok(issued) => {
+                let file = GrantsFile::new(task.id.clone(), issued);
+                // The policy block is what makes the sidecar enforce tool
+                // permissions at all: without it, only the per-grant
+                // allowlists apply (§9.4).
+                let file = match self.tool_policies(&mut conn, task).await? {
+                    Some(policies) => file.with_tool_policies(policies),
+                    None => file,
+                };
+                Ok(MintedSet {
+                    file,
+                    id: recorder.mint_id,
+                })
+            }
             Err(err) => {
                 self.roll_back(&mut conn, &recorder.minted).await;
                 Err(err)
             }
         }
+    }
+
+    /// The tool permission policies of one task's grants file (§9.4): the
+    /// org's entries and the pinned revision's harness entries, with the
+    /// timeout an `ask` approval waits and the call context CEL rules see.
+    ///
+    /// `None` when neither level sets any, so an agent without policies
+    /// carries no block and its sidecar binds no decision port.
+    async fn tool_policies(
+        &self,
+        conn: &mut PgConnection,
+        task: &TaskContext,
+    ) -> Result<Option<ToolPolicies>> {
+        let org = org_tool_policies(conn, &task.org).await?;
+        let harness = revision_tool_policies(conn, task).await?;
+        if org.is_empty() && harness.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ToolPolicies {
+            org,
+            harness,
+            approval_timeout_secs: self.cfg.tool_approval_timeout_secs,
+            context: ToolPolicyContext {
+                org: task.org.to_string(),
+                project: task.project.to_string(),
+                agent: task.agent.to_string(),
+                task: task.id.to_string(),
+                session: task.session.as_ref().map(|session| session.id.to_string()),
+            },
+        }))
     }
 
     /// Mints every grant, recording each credential through `recorder` the
@@ -463,6 +517,49 @@ async fn org_git_base_url(conn: &mut PgConnection, org: &OrgName) -> Result<Opti
         .transpose()
         .map_err(|err| BrokerError::Model(format!("org git baseUrl does not parse: {err}")))?;
     Ok(base)
+}
+
+/// The org's `spec.toolPolicies` from the mirrored org row (§9.4).
+///
+/// An entry that does not parse fails the mint rather than being skipped:
+/// silently dropping an org policy would under-enforce it.
+async fn org_tool_policies(conn: &mut PgConnection, org: &OrgName) -> Result<Vec<ToolPolicyEntry>> {
+    let Some(row) = daimyo_store::orgs::get(conn, org.as_str()).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(value) = row.spec.get("toolPolicies") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        BrokerError::Model(format!("org {org} spec.toolPolicies does not parse: {err}"))
+    })
+}
+
+/// The pinned revision's harness built-in entries (§9.4): one per enabled
+/// group. An image agent, or a harness agent with every group off, has none.
+async fn revision_tool_policies(
+    conn: &mut PgConnection,
+    task: &TaskContext,
+) -> Result<Vec<ToolPolicyEntry>> {
+    let Some(row) = daimyo_store::revisions::get(
+        conn,
+        task.org.as_str(),
+        task.agent.as_str(),
+        task.revision.as_str(),
+    )
+    .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(value) = row.compiled.get("toolPolicies") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        BrokerError::Model(format!(
+            "revision {} toolPolicies does not parse: {err}",
+            task.revision
+        ))
+    })
 }
 
 /// OpenBao path of the org's GitLab bot token (Q1).

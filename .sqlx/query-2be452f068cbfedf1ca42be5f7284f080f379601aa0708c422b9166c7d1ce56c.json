@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE approvals\n        SET state = 'resolved', decision = $2::text, note = $3::text,\n            resolved_by = $4::text,\n            scope = CASE WHEN $2::text = 'allow_session' THEN 'session' ELSE NULL END,\n            resolved_at = now(), updated_at = now()\n        WHERE id = $1 AND state = 'open' AND kind = 'tool'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2be452f068cbfedf1ca42be5f7284f080f379601aa0708c422b9166c7d1ce56c"
+}
