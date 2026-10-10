@@ -1,0 +1,487 @@
+//! Every Daimyo resource in `deploy/examples` and `deploy/e2e` survives the
+//! apiserver's structural pruning intact.
+//!
+//! The apiserver prunes each custom resource against its CRD's
+//! `openAPIV3Schema` before storing it: a field not declared in `properties`
+//! (and not covered by `additionalProperties` or
+//! `x-kubernetes-preserve-unknown-fields`) is dropped, and with strict field
+//! validation (`kubectl`'s default) the request is rejected outright. A CRD
+//! whose schema leaves out a field the controller reads therefore makes the
+//! resource unusable, while every Rust-side test still passes.
+//!
+//! This test replays that pruning on each example against the chart's
+//! committed CRDs, asserts nothing was dropped, and asserts the pruned spec
+//! deserializes to the same value as the original. It also asserts the
+//! committed CRDs match what `daimyo-types` generates, so the chart cannot
+//! drift from the types.
+
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+
+use daimyo_types::crd::{
+    Agent, AgentSpec, AgentStep, ApprovalStep, ConfigBundle, ConfigBundleSpec, Duration,
+    FreeformJson, LoopStep, MapStep, Org, OrgSpec, ParallelStep, Policy, PolicySpec, Project,
+    ProjectSpec, RevisionRef, SandboxClass, SandboxClassSpec, StepBackoff, StepKind, StepRetry,
+    TimerStep, WaitEventStep, Workflow, WorkflowCallStep, WorkflowSpec, WorkflowStep,
+};
+use kube::CustomResourceExt;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+const GROUP: &str = "daimyo.shdr.ch";
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The placeholders `scripts/e2e-aether.sh` substitutes into `deploy/e2e`,
+/// with values of the shape it renders.
+const E2E_PLACEHOLDERS: [(&str, &str); 4] = [
+    ("E2E_ISSUER", "http://test-issuer.daimyo-e2e.svc:8080"),
+    ("E2E_ORG", "e2etest"),
+    ("E2E_INSTANCE", "daimyo-e2e"),
+    (
+        "E2E_AGENT_IMAGE",
+        "registry.example/echo-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    ),
+];
+
+/// Every YAML document in the `*.yaml` files directly under `dir`, rendered
+/// with [`E2E_PLACEHOLDERS`], with the file it came from.
+fn documents(dir: &Path) -> Vec<(String, Value)> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("reading {}: {err}", dir.display()))
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let mut text = std::fs::read_to_string(&file).expect("example readable");
+        for (placeholder, value) in E2E_PLACEHOLDERS {
+            text = text.replace(placeholder, value);
+        }
+        for document in serde_yaml::Deserializer::from_str(&text) {
+            let value = Value::deserialize(document)
+                .unwrap_or_else(|err| panic!("{}: invalid YAML: {err}", file.display()));
+            if !value.is_null() {
+                out.push((file.display().to_string(), value));
+            }
+        }
+    }
+    out
+}
+
+/// The chart's committed CRDs, keyed by kind.
+fn chart_crds() -> Vec<(String, Value)> {
+    documents(&repo_root().join("deploy/helm/daimyo/crds"))
+        .into_iter()
+        .map(|(_, crd)| {
+            let kind = crd["spec"]["names"]["kind"]
+                .as_str()
+                .expect("CRD names a kind")
+                .to_owned();
+            (kind, crd)
+        })
+        .collect()
+}
+
+/// Kubernetes structural pruning plus the type checks the apiserver applies.
+///
+/// Records every dropped field in `dropped` and every schema violation in
+/// `errors`, both as JSON paths.
+struct Pruner {
+    dropped: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Pruner {
+    fn prune(&mut self, value: &mut Value, schema: &Value, path: &str) {
+        self.check_type(value, schema, path);
+        if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+            && !allowed.contains(value)
+        {
+            self.errors
+                .push(format!("{path}: {value} is not one of {allowed:?}"));
+        }
+        let preserve = schema
+            .get("x-kubernetes-preserve-unknown-fields")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match value {
+            Value::Object(fields) => self.prune_object(fields, schema, preserve, path),
+            Value::Array(items) => {
+                if let Some(item_schema) = schema.get("items") {
+                    for (index, item) in items.iter_mut().enumerate() {
+                        self.prune(item, item_schema, &format!("{path}[{index}]"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn prune_object(
+        &mut self,
+        fields: &mut Map<String, Value>,
+        schema: &Value,
+        preserve: bool,
+        path: &str,
+    ) {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        let additional = schema
+            .get("additionalProperties")
+            .filter(|additional| additional.is_object());
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for name in required.iter().filter_map(Value::as_str) {
+                if !fields.contains_key(name) {
+                    self.errors
+                        .push(format!("{path}.{name}: required field is missing"));
+                }
+            }
+        }
+        let keys: Vec<String> = fields.keys().cloned().collect();
+        for key in keys {
+            let child_path = format!("{path}.{key}");
+            let child_schema = properties
+                .and_then(|properties| properties.get(&key))
+                .or(additional);
+            match child_schema {
+                Some(child_schema) => {
+                    let nullable = child_schema
+                        .get("nullable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if fields[&key].is_null() && !nullable {
+                        // The apiserver prunes nulls of non-nullable fields.
+                        fields.remove(&key);
+                        continue;
+                    }
+                    let child = fields.get_mut(&key).expect("key present");
+                    self.prune(child, child_schema, &child_path);
+                }
+                None if preserve => {}
+                None => {
+                    fields.remove(&key);
+                    self.dropped.push(child_path);
+                }
+            }
+        }
+    }
+
+    fn check_type(&mut self, value: &Value, schema: &Value, path: &str) {
+        if schema
+            .get("x-kubernetes-int-or-string")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if !(value.is_string() || value.is_i64() || value.is_u64()) {
+                self.errors
+                    .push(format!("{path}: {value} is neither integer nor string"));
+            }
+            return;
+        }
+        let Some(expected) = schema.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let matches = match expected {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            other => panic!("{path}: unknown schema type {other}"),
+        };
+        if !matches {
+            self.errors
+                .push(format!("{path}: {value} is not of type {expected}"));
+        }
+    }
+}
+
+/// Prunes `spec` against `spec_schema` and deserializes both copies as `S`.
+fn check_spec<S>(spec: &Value, spec_schema: &Value) -> Result<(), String>
+where
+    S: DeserializeOwned + PartialEq + Debug,
+{
+    let original: S = serde_json::from_value(spec.clone())
+        .map_err(|err| format!("spec does not parse: {err}"))?;
+    let mut pruned = spec.clone();
+    let mut pruner = Pruner {
+        dropped: Vec::new(),
+        errors: Vec::new(),
+    };
+    pruner.prune(&mut pruned, spec_schema, "spec");
+    let mut problems = Vec::new();
+    if !pruner.dropped.is_empty() {
+        problems.push(format!("pruning drops {:?}", pruner.dropped));
+    }
+    if !pruner.errors.is_empty() {
+        problems.push(format!("schema violations {:?}", pruner.errors));
+    }
+    match serde_json::from_value::<S>(pruned) {
+        Ok(after) if after == original => {}
+        Ok(after) => problems.push(format!(
+            "pruned spec differs:\n  before: {original:?}\n  after:  {after:?}"
+        )),
+        Err(err) => problems.push(format!("pruned spec does not parse: {err}")),
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// The served schema of `version` in `crd`.
+fn version_schema<'a>(crd: &'a Value, version: &str) -> Option<&'a Value> {
+    crd["spec"]["versions"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["name"] == version)
+        .map(|entry| &entry["schema"]["openAPIV3Schema"])
+}
+
+#[test]
+fn examples_survive_structural_pruning() {
+    let crds = chart_crds();
+    let root = repo_root();
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for dir in ["deploy/examples", "deploy/e2e"] {
+        for (file, document) in documents(&root.join(dir)) {
+            let api_version = document["apiVersion"].as_str().unwrap_or_default();
+            let Some(version) = api_version
+                .strip_prefix(GROUP)
+                .and_then(|rest| rest.strip_prefix('/'))
+            else {
+                continue;
+            };
+            let kind = document["kind"].as_str().expect("resource has a kind");
+            let name = document["metadata"]["name"].as_str().unwrap_or("?");
+            let label = format!("{file}: {kind}/{name}");
+            let Some(schema) = crds
+                .iter()
+                .find(|(crd_kind, _)| crd_kind == kind)
+                .and_then(|(_, crd)| version_schema(crd, version))
+            else {
+                failures.push(format!("{label}: no CRD serves {api_version} {kind}"));
+                continue;
+            };
+            let spec = &document["spec"];
+            let spec_schema = &schema["properties"]["spec"];
+            let result = match kind {
+                "Org" => check_spec::<OrgSpec>(spec, spec_schema),
+                "Project" => check_spec::<ProjectSpec>(spec, spec_schema),
+                "Agent" => check_spec::<AgentSpec>(spec, spec_schema),
+                "ConfigBundle" => check_spec::<ConfigBundleSpec>(spec, spec_schema),
+                "SandboxClass" => check_spec::<SandboxClassSpec>(spec, spec_schema),
+                "Workflow" => check_spec::<WorkflowSpec>(spec, spec_schema),
+                "Policy" => check_spec::<PolicySpec>(spec, spec_schema),
+                other => Err(format!("unknown Daimyo kind {other}")),
+            };
+            checked += 1;
+            if let Err(problem) = result {
+                failures.push(format!("{label}: {problem}"));
+            }
+        }
+    }
+    assert!(checked > 0, "no Daimyo resources found in the examples");
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} resources do not survive pruning:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn chart_crds_match_the_generated_crds() {
+    let committed = chart_crds();
+    let generated = [
+        Org::crd(),
+        Project::crd(),
+        Agent::crd(),
+        ConfigBundle::crd(),
+        SandboxClass::crd(),
+        Workflow::crd(),
+        Policy::crd(),
+    ];
+    assert_eq!(committed.len(), generated.len(), "one chart file per CRD");
+    for crd in generated {
+        let kind = crd.spec.names.kind.clone();
+        let generated = serde_json::to_value(&crd).expect("CRD serializes");
+        let (_, committed) = committed
+            .iter()
+            .find(|(committed_kind, _)| *committed_kind == kind)
+            .unwrap_or_else(|| panic!("the chart has no {kind} CRD"));
+        assert!(
+            *committed == generated,
+            "deploy/helm/daimyo/crds is stale for {kind}; regenerate it with \
+             `cargo run -q -p daimyo-types --example crds`"
+        );
+    }
+}
+
+fn duration(text: &str) -> Duration {
+    Duration::parse(text).expect("valid duration")
+}
+
+/// A step with every shared field set around `kind`.
+fn step(id: String, kind: StepKind, compensate: bool) -> WorkflowStep {
+    WorkflowStep {
+        timeout: Some(duration("5m")),
+        retry: Some(StepRetry {
+            max_attempts: 3,
+            backoff: StepBackoff {
+                initial: duration("10s"),
+                max: duration("1m"),
+            },
+        }),
+        on_failure: compensate.then(|| {
+            Box::new(step(
+                format!("{id}-undo"),
+                StepKind::Workflow(WorkflowCallStep {
+                    workflow: "undo".to_owned(),
+                    input: Some("input".to_owned()),
+                }),
+                false,
+            ))
+        }),
+        id,
+        kind,
+    }
+}
+
+/// The step kind's name, matched exhaustively so a new kind must be added to
+/// [`every_kind`].
+fn kind_name(kind: &StepKind) -> &'static str {
+    match kind {
+        StepKind::Agent(_) => "agent",
+        StepKind::Approval(_) => "approval",
+        StepKind::WaitEvent(_) => "waitEvent",
+        StepKind::Timer(_) => "timer",
+        StepKind::Parallel(_) => "parallel",
+        StepKind::Map(_) => "map",
+        StepKind::Loop(_) => "loop",
+        StepKind::Workflow(_) => "workflow",
+        StepKind::Condition { .. } => "condition",
+    }
+}
+
+/// One step of every kind with every field set; composite steps nest
+/// `every_kind` one level shallower (leaf kinds only at depth 0).
+fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
+    let mut kinds = vec![
+        StepKind::Agent(AgentStep {
+            agent: "siege".to_owned(),
+            operation: "attack".to_owned(),
+            input: "input".to_owned(),
+            endpoint: Some("\"canary\"".to_owned()),
+        }),
+        StepKind::Approval(ApprovalStep {
+            title: "\"title\"".to_owned(),
+            description: Some("\"description\"".to_owned()),
+            assignees: vec!["group:devs".to_owned()],
+            form: FreeformJson(serde_json::json!({
+                "type": "object",
+                "properties": {"notes": {"type": "string"}},
+            })),
+            decisions: vec!["accept".to_owned(), "reject".to_owned()],
+        }),
+        StepKind::WaitEvent(WaitEventStep {
+            subject: "daimyo.org.ext.ci".to_owned(),
+            filter: Some("true".to_owned()),
+        }),
+        StepKind::Timer(TimerStep {
+            duration: Some(duration("1h")),
+            until: Some("now".to_owned()),
+        }),
+        StepKind::Workflow(WorkflowCallStep {
+            workflow: "child".to_owned(),
+            input: Some("input".to_owned()),
+        }),
+    ];
+    if let Some(below) = depth.checked_sub(1) {
+        let nested = |name: &str| every_kind(&format!("{prefix}{name}-"), below);
+        kinds.extend([
+            StepKind::Parallel(ParallelStep {
+                branches: vec![nested("branch0"), nested("branch1")],
+            }),
+            StepKind::Map(MapStep {
+                items: "input.items".to_owned(),
+                max_concurrency: 4,
+                steps: nested("map"),
+            }),
+            StepKind::Loop(LoopStep {
+                r#while: "true".to_owned(),
+                max_iterations: 5,
+                steps: nested("loop"),
+            }),
+            StepKind::Condition {
+                condition: "true".to_owned(),
+                then: nested("then"),
+                r#else: nested("else"),
+            },
+        ]);
+    }
+    kinds
+        .into_iter()
+        .map(|kind| step(format!("{prefix}{}", kind_name(&kind)), kind, true))
+        .collect()
+}
+
+#[test]
+fn every_step_kind_survives_structural_pruning_at_every_depth() {
+    let mut spec: WorkflowSpec = serde_json::from_value(serde_json::json!({
+        "project": "siege",
+        "input": {"schema": {"type": "object"}},
+        "triggers": [{"subject": "daimyo.org.ext.ci", "filter": "true", "input": "event.data"}],
+        "timeout": "6h",
+        "steps": [],
+    }))
+    .expect("workflow skeleton parses");
+    // Three levels of composites: deeper than the CRD declares in full.
+    spec.steps = every_kind("", 3);
+    let kinds: std::collections::BTreeSet<&str> = spec
+        .steps
+        .iter()
+        .map(|step| kind_name(&step.kind))
+        .collect();
+    assert_eq!(kinds.len(), 9, "every step kind is covered: {kinds:?}");
+    spec.validate().expect("the covering workflow is valid");
+
+    let crd = serde_json::to_value(Workflow::crd()).expect("CRD serializes");
+    let schema = version_schema(&crd, "v1alpha1").expect("v1alpha1 is served");
+    let value = serde_json::to_value(&spec).expect("spec serializes");
+    check_spec::<WorkflowSpec>(&value, &schema["properties"]["spec"])
+        .unwrap_or_else(|problem| panic!("{problem}"));
+}
+
+#[test]
+fn pinned_endpoints_survive_structural_pruning() {
+    let crds = chart_crds();
+    let (_, crd) = crds
+        .iter()
+        .find(|(kind, _)| kind == "Agent")
+        .expect("the chart has the Agent CRD");
+    let schema = version_schema(crd, "v1alpha1").expect("v1alpha1 is served");
+    let (_, mut agent) = documents(&repo_root().join("deploy/examples"))
+        .into_iter()
+        .find(|(_, document)| document["kind"] == "Agent")
+        .expect("an example Agent");
+    agent["spec"]["endpoints"] = serde_json::json!({
+        "stable": {"revision": {"pinned": "r-1"}},
+        "canary": {"revision": "latest", "weight": 10},
+    });
+    let spec: AgentSpec =
+        serde_json::from_value(agent["spec"].clone()).expect("the pinned agent parses");
+    assert!(matches!(
+        spec.endpoints["stable"].revision,
+        RevisionRef::Pinned(_)
+    ));
+    check_spec::<AgentSpec>(&agent["spec"], &schema["properties"]["spec"])
+        .unwrap_or_else(|problem| panic!("{problem}"));
+}

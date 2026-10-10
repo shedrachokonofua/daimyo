@@ -613,14 +613,31 @@ pub struct TriggerSpec {
 }
 
 /// Which revision an endpoint routes to (§6.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[schemars(with = "String")]
 pub enum RevisionRef {
     /// The newest ready revision.
     Latest,
     /// A pinned revision.
     Pinned(RevisionId),
+}
+
+impl schemars::JsonSchema for RevisionRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("RevisionRef")
+    }
+
+    /// `latest` (a string) or `{pinned: <revision>}` (an object): structural
+    /// only through `x-kubernetes-preserve-unknown-fields` without a `type`,
+    /// like [`PromptSource`]. A `type: string` schema made the apiserver
+    /// reject every pinned endpoint; the controller validates the shape when
+    /// it parses the agent.
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Revision to route to: `latest`, or `{pinned: <revision id>}`.",
+            "x-kubernetes-preserve-unknown-fields": true,
+        })
+    }
 }
 
 /// One named endpoint (§6.1, §15.3).
@@ -1611,34 +1628,115 @@ impl schemars::JsonSchema for WorkflowStep {
         std::borrow::Cow::Borrowed("WorkflowStep")
     }
 
-    /// Structural-schema-safe shape: scalar step fields plus `type: object`
-    /// placeholders for every nested step list. The apiserver forbids
-    /// recursive `$ref`; the controller owns deep validation.
+    /// The step graph unrolled [`DECLARED_STEP_DEPTH`] levels deep: the
+    /// apiserver forbids `$ref`, so the recursion cannot be expressed.
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let _ = generator;
-        schemars::json_schema!({
-            "type": "object",
-            "description": "One step of a workflow graph (§11.1).",
-            "properties": {
-                "id": {"type": "string"},
-                "timeout": {"type": "string"},
-                "retry": {"type": "object"},
-                "onFailure": {"type": "object"},
-                "agent": {"type": "object"},
-                "approval": {"type": "object"},
-                "waitEvent": {"type": "object"},
-                "timer": {"type": "object"},
-                "parallel": {"type": "object"},
-                "map": {"type": "object"},
-                "loop": {"type": "object"},
-                "workflow": {"type": "object"},
-                "condition": {"type": "string"},
-                "then": {"type": "array", "items": {"type": "object"}},
-                "else": {"type": "array", "items": {"type": "object"}},
-            },
-        })
+        step_schema(generator, DECLARED_STEP_DEPTH)
     }
 }
+
+/// How many levels of nested step lists the Workflow CRD declares in full.
+///
+/// A structural schema must declare every field it keeps, but cannot use
+/// `$ref`, so the recursive step graph is unrolled: the top-level `steps`
+/// and the step lists nested up to this many levels below them (`map.steps`,
+/// `then`, `onFailure`, ...) declare every field of every step kind. Steps
+/// nested deeper are kept verbatim (`x-kubernetes-preserve-unknown-fields`)
+/// and validated by the controller when it parses the spec. Each level
+/// multiplies the schema by the six nested-step fields: one level makes the
+/// Workflow CRD about 80 KB, two make it about 570 KB, past the 256 KiB
+/// `last-applied-configuration` annotation `kubectl apply` writes.
+const DECLARED_STEP_DEPTH: usize = 1;
+
+/// The schema of one step whose nested steps are declared `depth` more
+/// levels deep.
+fn step_schema(generator: &mut schemars::SchemaGenerator, depth: usize) -> schemars::Schema {
+    let step = match depth.checked_sub(1) {
+        Some(below) => step_schema(generator, below),
+        None => schemars::json_schema!({
+            "type": "object",
+            "description": "A step nested beyond the declared depth, kept verbatim and validated by the controller.",
+            "x-kubernetes-preserve-unknown-fields": true,
+        }),
+    };
+    let steps = schemars::json_schema!({"type": "array", "items": step});
+    let described = |mut schema: schemars::Schema, description: &str| {
+        schema.insert("description".to_owned(), description.into());
+        schema
+    };
+    let timeout = described(
+        generator.subschema_for::<Duration>(),
+        "Deadline for this step.",
+    );
+    let retry = described(
+        generator.subschema_for::<StepRetry>(),
+        "Retry policy; absent means no retry (§11.1, D14).",
+    );
+    let on_failure = described(
+        step,
+        "Compensation step run when this step fails after retries.",
+    );
+    let max_concurrency = described(
+        generator.subschema_for::<u32>(),
+        "How many elements may run at once.",
+    );
+    let max_iterations = described(
+        generator.subschema_for::<u32>(),
+        "The most iterations the loop may run.",
+    );
+    schemars::json_schema!({
+        "type": "object",
+        "description": "One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.",
+        "required": ["id"],
+        "properties": {
+            "id": {"type": "string", "description": "Step id, unique among its siblings."},
+            "timeout": timeout,
+            "retry": retry,
+            "onFailure": on_failure,
+            "agent": generator.subschema_for::<AgentStep>(),
+            "approval": generator.subschema_for::<ApprovalStep>(),
+            "waitEvent": generator.subschema_for::<WaitEventStep>(),
+            "timer": generator.subschema_for::<TimerStep>(),
+            "workflow": generator.subschema_for::<WorkflowCallStep>(),
+            "parallel": {
+                "type": "object",
+                "description": "A `parallel` step (§11.1).",
+                "required": ["branches"],
+                "properties": {
+                    "branches": {
+                        "type": "array",
+                        "description": "Branches run concurrently; each branch is an ordered step list.",
+                        "items": steps,
+                    },
+                },
+            },
+            "map": {
+                "type": "object",
+                "description": "A `map` step (§11.1).",
+                "required": ["items", "maxConcurrency", "steps"],
+                "properties": {
+                    "items": {"type": "string", "description": "CEL expression producing the list to iterate."},
+                    "maxConcurrency": max_concurrency,
+                    "steps": described(steps.clone(), "The sub-graph run for each element."),
+                },
+            },
+            "loop": {
+                "type": "object",
+                "description": "A `loop` step (§11.1).",
+                "required": ["while", "maxIterations", "steps"],
+                "properties": {
+                    "while": {"type": "string", "description": "CEL condition; the sub-graph repeats while it is true."},
+                    "maxIterations": max_iterations,
+                    "steps": described(steps.clone(), "The sub-graph repeated each iteration."),
+                },
+            },
+            "condition": {"type": "string", "description": "CEL expression selecting the `then` or `else` branch."},
+            "then": described(steps.clone(), "Steps run when `condition` is true."),
+            "else": described(steps.clone(), "Steps run when `condition` is false."),
+        },
+    })
+}
+
 impl WorkflowStep {
     fn collect_cel<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a str)>) {
         if let StepKind::Approval(approval) = &self.kind {
@@ -1677,8 +1775,8 @@ pub struct StepBackoff {
 ///
 /// `condition` is a CEL string sitting next to `then` and `else`, matching the
 /// §11.2 document rather than nesting those branches under the condition.
-/// Schema: see [`WorkflowStep`]'s structural placeholder (recursive `$ref`
-/// is forbidden by the apiserver).
+/// Schema: see `step_schema` (the apiserver forbids recursive `$ref`, so
+/// the variants are spelled out there).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StepKind {
@@ -1926,54 +2024,6 @@ pub struct LoopStep {
     pub max_iterations: u32,
     /// The sub-graph repeated each iteration.
     pub steps: Vec<WorkflowStep>,
-}
-
-/// The per-variant schema fragments the composite step types share.
-macro_rules! composite_step_schema {
-    ($description:literal, $($prop:literal : $schema:tt),*) => {
-        schemars::json_schema!({
-            "type": "object",
-            "description": $description,
-            "properties": { $($prop : $schema),* },
-        })
-    };
-}
-
-impl schemars::JsonSchema for ParallelStep {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("ParallelStep")
-    }
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let _ = generator;
-        composite_step_schema!("A `parallel` step (§11.1).",
-            "branches": {"type": "array", "items": {"type": "array", "items": {"type": "object"}}})
-    }
-}
-
-impl schemars::JsonSchema for MapStep {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("MapStep")
-    }
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let _ = generator;
-        composite_step_schema!("A `map` step (§11.1).",
-            "items": {"type": "string"},
-            "maxConcurrency": {"type": "integer"},
-            "steps": {"type": "array", "items": {"type": "object"}})
-    }
-}
-
-impl schemars::JsonSchema for LoopStep {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("LoopStep")
-    }
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let _ = generator;
-        composite_step_schema!("A `loop` step (§11.1).",
-            "while": {"type": "string"},
-            "maxIterations": {"type": "integer"},
-            "steps": {"type": "array", "items": {"type": "object"}})
-    }
 }
 
 /// A `workflow` step: start another workflow and wait (§11.1).

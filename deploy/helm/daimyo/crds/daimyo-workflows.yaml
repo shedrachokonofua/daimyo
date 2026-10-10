@@ -44,42 +44,1513 @@ spec:
               steps:
                 description: The step graph, executed in order.
                 items:
-                  description: One step of a workflow graph (§11.1).
+                  description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                   properties:
                     agent:
+                      description: 'An `agent` step: one task of an operation (§11.1).'
+                      properties:
+                        agent:
+                          description: Agent to run.
+                          type: string
+                        endpoint:
+                          description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                          nullable: true
+                          type: string
+                        input:
+                          description: CEL expression building the task input.
+                          type: string
+                        operation:
+                          description: Operation of that agent.
+                          type: string
+                      required:
+                      - agent
+                      - input
+                      - operation
                       type: object
                     approval:
+                      description: |-
+                        A `approval` step (§11.1, §11.4).
+
+                        `title` and `description` are CEL expressions evaluated when the approval is
+                        created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                      properties:
+                        assignees:
+                          description: Users or groups allowed to resolve the approval.
+                          items:
+                            type: string
+                          type: array
+                        decisions:
+                          description: Decisions the resolver may choose.
+                          items:
+                            type: string
+                          type: array
+                        description:
+                          description: CEL expression producing the approval description.
+                          nullable: true
+                          type: string
+                        form:
+                          description: JSON Schema form the resolution values validate against.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        title:
+                          description: CEL expression producing the approval title.
+                          type: string
+                      required:
+                      - assignees
+                      - decisions
+                      - form
+                      - title
                       type: object
                     condition:
+                      description: CEL expression selecting the `then` or `else` branch.
                       type: string
                     else:
+                      description: Steps run when `condition` is false.
                       items:
+                        description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
+                        properties:
+                          agent:
+                            description: 'An `agent` step: one task of an operation (§11.1).'
+                            properties:
+                              agent:
+                                description: Agent to run.
+                                type: string
+                              endpoint:
+                                description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                                nullable: true
+                                type: string
+                              input:
+                                description: CEL expression building the task input.
+                                type: string
+                              operation:
+                                description: Operation of that agent.
+                                type: string
+                            required:
+                            - agent
+                            - input
+                            - operation
+                            type: object
+                          approval:
+                            description: |-
+                              A `approval` step (§11.1, §11.4).
+
+                              `title` and `description` are CEL expressions evaluated when the approval is
+                              created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                            properties:
+                              assignees:
+                                description: Users or groups allowed to resolve the approval.
+                                items:
+                                  type: string
+                                type: array
+                              decisions:
+                                description: Decisions the resolver may choose.
+                                items:
+                                  type: string
+                                type: array
+                              description:
+                                description: CEL expression producing the approval description.
+                                nullable: true
+                                type: string
+                              form:
+                                description: JSON Schema form the resolution values validate against.
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              title:
+                                description: CEL expression producing the approval title.
+                                type: string
+                            required:
+                            - assignees
+                            - decisions
+                            - form
+                            - title
+                            type: object
+                          condition:
+                            description: CEL expression selecting the `then` or `else` branch.
+                            type: string
+                          else:
+                            description: Steps run when `condition` is false.
+                            items:
+                              description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            type: array
+                          id:
+                            description: Step id, unique among its siblings.
+                            type: string
+                          loop:
+                            description: A `loop` step (§11.1).
+                            properties:
+                              maxIterations:
+                                description: The most iterations the loop may run.
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                              steps:
+                                description: The sub-graph repeated each iteration.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              while:
+                                description: CEL condition; the sub-graph repeats while it is true.
+                                type: string
+                            required:
+                            - maxIterations
+                            - steps
+                            - while
+                            type: object
+                          map:
+                            description: A `map` step (§11.1).
+                            properties:
+                              items:
+                                description: CEL expression producing the list to iterate.
+                                type: string
+                              maxConcurrency:
+                                description: How many elements may run at once.
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                              steps:
+                                description: The sub-graph run for each element.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                            required:
+                            - items
+                            - maxConcurrency
+                            - steps
+                            type: object
+                          onFailure:
+                            description: Compensation step run when this step fails after retries.
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          parallel:
+                            description: A `parallel` step (§11.1).
+                            properties:
+                              branches:
+                                description: Branches run concurrently; each branch is an ordered step list.
+                                items:
+                                  items:
+                                    description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  type: array
+                                type: array
+                            required:
+                            - branches
+                            type: object
+                          retry:
+                            description: Retry policy; absent means no retry (§11.1, D14).
+                            properties:
+                              backoff:
+                                description: Backoff between attempts.
+                                properties:
+                                  initial:
+                                    description: Delay before the first retry.
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  max:
+                                    description: The longest delay between attempts.
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                required:
+                                - initial
+                                - max
+                                type: object
+                              maxAttempts:
+                                description: How many times the step may be attempted, including the first.
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                            required:
+                            - backoff
+                            - maxAttempts
+                            type: object
+                          then:
+                            description: Steps run when `condition` is true.
+                            items:
+                              description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            type: array
+                          timeout:
+                            description: Deadline for this step.
+                            pattern: ^[0-9]+(s|m|h|d)$
+                            type: string
+                          timer:
+                            description: |-
+                              A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                              Exactly one of `duration` and `until` is set.
+                            properties:
+                              duration:
+                                description: How long to wait.
+                                nullable: true
+                                pattern: ^[0-9]+(s|m|h|d)$
+                                type: string
+                              until:
+                                description: CEL expression producing the timestamp to wait until.
+                                nullable: true
+                                type: string
+                            type: object
+                          waitEvent:
+                            description: A `waitEvent` step (§11.1).
+                            properties:
+                              filter:
+                                description: CEL filter the event must match.
+                                nullable: true
+                                type: string
+                              subject:
+                                description: NATS subject to wait on.
+                                type: string
+                            required:
+                            - subject
+                            type: object
+                          workflow:
+                            description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                            properties:
+                              input:
+                                description: CEL expression building that workflow's input.
+                                nullable: true
+                                type: string
+                              workflow:
+                                description: Name of the workflow to start.
+                                type: string
+                            required:
+                            - workflow
+                            type: object
+                        required:
+                        - id
                         type: object
                       type: array
                     id:
+                      description: Step id, unique among its siblings.
                       type: string
                     loop:
+                      description: A `loop` step (§11.1).
+                      properties:
+                        maxIterations:
+                          description: The most iterations the loop may run.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        steps:
+                          description: The sub-graph repeated each iteration.
+                          items:
+                            description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
+                            properties:
+                              agent:
+                                description: 'An `agent` step: one task of an operation (§11.1).'
+                                properties:
+                                  agent:
+                                    description: Agent to run.
+                                    type: string
+                                  endpoint:
+                                    description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                                    nullable: true
+                                    type: string
+                                  input:
+                                    description: CEL expression building the task input.
+                                    type: string
+                                  operation:
+                                    description: Operation of that agent.
+                                    type: string
+                                required:
+                                - agent
+                                - input
+                                - operation
+                                type: object
+                              approval:
+                                description: |-
+                                  A `approval` step (§11.1, §11.4).
+
+                                  `title` and `description` are CEL expressions evaluated when the approval is
+                                  created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                                properties:
+                                  assignees:
+                                    description: Users or groups allowed to resolve the approval.
+                                    items:
+                                      type: string
+                                    type: array
+                                  decisions:
+                                    description: Decisions the resolver may choose.
+                                    items:
+                                      type: string
+                                    type: array
+                                  description:
+                                    description: CEL expression producing the approval description.
+                                    nullable: true
+                                    type: string
+                                  form:
+                                    description: JSON Schema form the resolution values validate against.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  title:
+                                    description: CEL expression producing the approval title.
+                                    type: string
+                                required:
+                                - assignees
+                                - decisions
+                                - form
+                                - title
+                                type: object
+                              condition:
+                                description: CEL expression selecting the `then` or `else` branch.
+                                type: string
+                              else:
+                                description: Steps run when `condition` is false.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              id:
+                                description: Step id, unique among its siblings.
+                                type: string
+                              loop:
+                                description: A `loop` step (§11.1).
+                                properties:
+                                  maxIterations:
+                                    description: The most iterations the loop may run.
+                                    format: uint32
+                                    minimum: 0.0
+                                    type: integer
+                                  steps:
+                                    description: The sub-graph repeated each iteration.
+                                    items:
+                                      description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                      type: object
+                                      x-kubernetes-preserve-unknown-fields: true
+                                    type: array
+                                  while:
+                                    description: CEL condition; the sub-graph repeats while it is true.
+                                    type: string
+                                required:
+                                - maxIterations
+                                - steps
+                                - while
+                                type: object
+                              map:
+                                description: A `map` step (§11.1).
+                                properties:
+                                  items:
+                                    description: CEL expression producing the list to iterate.
+                                    type: string
+                                  maxConcurrency:
+                                    description: How many elements may run at once.
+                                    format: uint32
+                                    minimum: 0.0
+                                    type: integer
+                                  steps:
+                                    description: The sub-graph run for each element.
+                                    items:
+                                      description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                      type: object
+                                      x-kubernetes-preserve-unknown-fields: true
+                                    type: array
+                                required:
+                                - items
+                                - maxConcurrency
+                                - steps
+                                type: object
+                              onFailure:
+                                description: Compensation step run when this step fails after retries.
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              parallel:
+                                description: A `parallel` step (§11.1).
+                                properties:
+                                  branches:
+                                    description: Branches run concurrently; each branch is an ordered step list.
+                                    items:
+                                      items:
+                                        description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      type: array
+                                    type: array
+                                required:
+                                - branches
+                                type: object
+                              retry:
+                                description: Retry policy; absent means no retry (§11.1, D14).
+                                properties:
+                                  backoff:
+                                    description: Backoff between attempts.
+                                    properties:
+                                      initial:
+                                        description: Delay before the first retry.
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      max:
+                                        description: The longest delay between attempts.
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                    required:
+                                    - initial
+                                    - max
+                                    type: object
+                                  maxAttempts:
+                                    description: How many times the step may be attempted, including the first.
+                                    format: uint32
+                                    minimum: 0.0
+                                    type: integer
+                                required:
+                                - backoff
+                                - maxAttempts
+                                type: object
+                              then:
+                                description: Steps run when `condition` is true.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              timeout:
+                                description: Deadline for this step.
+                                pattern: ^[0-9]+(s|m|h|d)$
+                                type: string
+                              timer:
+                                description: |-
+                                  A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                                  Exactly one of `duration` and `until` is set.
+                                properties:
+                                  duration:
+                                    description: How long to wait.
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  until:
+                                    description: CEL expression producing the timestamp to wait until.
+                                    nullable: true
+                                    type: string
+                                type: object
+                              waitEvent:
+                                description: A `waitEvent` step (§11.1).
+                                properties:
+                                  filter:
+                                    description: CEL filter the event must match.
+                                    nullable: true
+                                    type: string
+                                  subject:
+                                    description: NATS subject to wait on.
+                                    type: string
+                                required:
+                                - subject
+                                type: object
+                              workflow:
+                                description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                                properties:
+                                  input:
+                                    description: CEL expression building that workflow's input.
+                                    nullable: true
+                                    type: string
+                                  workflow:
+                                    description: Name of the workflow to start.
+                                    type: string
+                                required:
+                                - workflow
+                                type: object
+                            required:
+                            - id
+                            type: object
+                          type: array
+                        while:
+                          description: CEL condition; the sub-graph repeats while it is true.
+                          type: string
+                      required:
+                      - maxIterations
+                      - steps
+                      - while
                       type: object
                     map:
+                      description: A `map` step (§11.1).
+                      properties:
+                        items:
+                          description: CEL expression producing the list to iterate.
+                          type: string
+                        maxConcurrency:
+                          description: How many elements may run at once.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        steps:
+                          description: The sub-graph run for each element.
+                          items:
+                            description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
+                            properties:
+                              agent:
+                                description: 'An `agent` step: one task of an operation (§11.1).'
+                                properties:
+                                  agent:
+                                    description: Agent to run.
+                                    type: string
+                                  endpoint:
+                                    description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                                    nullable: true
+                                    type: string
+                                  input:
+                                    description: CEL expression building the task input.
+                                    type: string
+                                  operation:
+                                    description: Operation of that agent.
+                                    type: string
+                                required:
+                                - agent
+                                - input
+                                - operation
+                                type: object
+                              approval:
+                                description: |-
+                                  A `approval` step (§11.1, §11.4).
+
+                                  `title` and `description` are CEL expressions evaluated when the approval is
+                                  created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                                properties:
+                                  assignees:
+                                    description: Users or groups allowed to resolve the approval.
+                                    items:
+                                      type: string
+                                    type: array
+                                  decisions:
+                                    description: Decisions the resolver may choose.
+                                    items:
+                                      type: string
+                                    type: array
+                                  description:
+                                    description: CEL expression producing the approval description.
+                                    nullable: true
+                                    type: string
+                                  form:
+                                    description: JSON Schema form the resolution values validate against.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  title:
+                                    description: CEL expression producing the approval title.
+                                    type: string
+                                required:
+                                - assignees
+                                - decisions
+                                - form
+                                - title
+                                type: object
+                              condition:
+                                description: CEL expression selecting the `then` or `else` branch.
+                                type: string
+                              else:
+                                description: Steps run when `condition` is false.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              id:
+                                description: Step id, unique among its siblings.
+                                type: string
+                              loop:
+                                description: A `loop` step (§11.1).
+                                properties:
+                                  maxIterations:
+                                    description: The most iterations the loop may run.
+                                    format: uint32
+                                    minimum: 0.0
+                                    type: integer
+                                  steps:
+                                    description: The sub-graph repeated each iteration.
+                                    items:
+                                      description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                      type: object
+                                      x-kubernetes-preserve-unknown-fields: true
+                                    type: array
+                                  while:
+                                    description: CEL condition; the sub-graph repeats while it is true.
+                                    type: string
+                                required:
+                                - maxIterations
+                                - steps
+                                - while
+                                type: object
+                              map:
+                                description: A `map` step (§11.1).
+                                properties:
+                                  items:
+                                    description: CEL expression producing the list to iterate.
+                                    type: string
+                                  maxConcurrency:
+                                    description: How many elements may run at once.
+                                    format: uint32
+                                    minimum: 0.0
+                                    type: integer
+                                  steps:
+                                    description: The sub-graph run for each element.
+                                    items:
+                                      description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                      type: object
+                                      x-kubernetes-preserve-unknown-fields: true
+                                    type: array
+                                required:
+                                - items
+                                - maxConcurrency
+                                - steps
+                                type: object
+                              onFailure:
+                                description: Compensation step run when this step fails after retries.
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              parallel:
+                                description: A `parallel` step (§11.1).
+                                properties:
+                                  branches:
+                                    description: Branches run concurrently; each branch is an ordered step list.
+                                    items:
+                                      items:
+                                        description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      type: array
+                                    type: array
+                                required:
+                                - branches
+                                type: object
+                              retry:
+                                description: Retry policy; absent means no retry (§11.1, D14).
+                                properties:
+                                  backoff:
+                                    description: Backoff between attempts.
+                                    properties:
+                                      initial:
+                                        description: Delay before the first retry.
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      max:
+                                        description: The longest delay between attempts.
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                    required:
+                                    - initial
+                                    - max
+                                    type: object
+                                  maxAttempts:
+                                    description: How many times the step may be attempted, including the first.
+                                    format: uint32
+                                    minimum: 0.0
+                                    type: integer
+                                required:
+                                - backoff
+                                - maxAttempts
+                                type: object
+                              then:
+                                description: Steps run when `condition` is true.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              timeout:
+                                description: Deadline for this step.
+                                pattern: ^[0-9]+(s|m|h|d)$
+                                type: string
+                              timer:
+                                description: |-
+                                  A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                                  Exactly one of `duration` and `until` is set.
+                                properties:
+                                  duration:
+                                    description: How long to wait.
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  until:
+                                    description: CEL expression producing the timestamp to wait until.
+                                    nullable: true
+                                    type: string
+                                type: object
+                              waitEvent:
+                                description: A `waitEvent` step (§11.1).
+                                properties:
+                                  filter:
+                                    description: CEL filter the event must match.
+                                    nullable: true
+                                    type: string
+                                  subject:
+                                    description: NATS subject to wait on.
+                                    type: string
+                                required:
+                                - subject
+                                type: object
+                              workflow:
+                                description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                                properties:
+                                  input:
+                                    description: CEL expression building that workflow's input.
+                                    nullable: true
+                                    type: string
+                                  workflow:
+                                    description: Name of the workflow to start.
+                                    type: string
+                                required:
+                                - workflow
+                                type: object
+                            required:
+                            - id
+                            type: object
+                          type: array
+                      required:
+                      - items
+                      - maxConcurrency
+                      - steps
                       type: object
                     onFailure:
+                      description: Compensation step run when this step fails after retries.
+                      properties:
+                        agent:
+                          description: 'An `agent` step: one task of an operation (§11.1).'
+                          properties:
+                            agent:
+                              description: Agent to run.
+                              type: string
+                            endpoint:
+                              description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                              nullable: true
+                              type: string
+                            input:
+                              description: CEL expression building the task input.
+                              type: string
+                            operation:
+                              description: Operation of that agent.
+                              type: string
+                          required:
+                          - agent
+                          - input
+                          - operation
+                          type: object
+                        approval:
+                          description: |-
+                            A `approval` step (§11.1, §11.4).
+
+                            `title` and `description` are CEL expressions evaluated when the approval is
+                            created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                          properties:
+                            assignees:
+                              description: Users or groups allowed to resolve the approval.
+                              items:
+                                type: string
+                              type: array
+                            decisions:
+                              description: Decisions the resolver may choose.
+                              items:
+                                type: string
+                              type: array
+                            description:
+                              description: CEL expression producing the approval description.
+                              nullable: true
+                              type: string
+                            form:
+                              description: JSON Schema form the resolution values validate against.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            title:
+                              description: CEL expression producing the approval title.
+                              type: string
+                          required:
+                          - assignees
+                          - decisions
+                          - form
+                          - title
+                          type: object
+                        condition:
+                          description: CEL expression selecting the `then` or `else` branch.
+                          type: string
+                        else:
+                          description: Steps run when `condition` is false.
+                          items:
+                            description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                        id:
+                          description: Step id, unique among its siblings.
+                          type: string
+                        loop:
+                          description: A `loop` step (§11.1).
+                          properties:
+                            maxIterations:
+                              description: The most iterations the loop may run.
+                              format: uint32
+                              minimum: 0.0
+                              type: integer
+                            steps:
+                              description: The sub-graph repeated each iteration.
+                              items:
+                                description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              type: array
+                            while:
+                              description: CEL condition; the sub-graph repeats while it is true.
+                              type: string
+                          required:
+                          - maxIterations
+                          - steps
+                          - while
+                          type: object
+                        map:
+                          description: A `map` step (§11.1).
+                          properties:
+                            items:
+                              description: CEL expression producing the list to iterate.
+                              type: string
+                            maxConcurrency:
+                              description: How many elements may run at once.
+                              format: uint32
+                              minimum: 0.0
+                              type: integer
+                            steps:
+                              description: The sub-graph run for each element.
+                              items:
+                                description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              type: array
+                          required:
+                          - items
+                          - maxConcurrency
+                          - steps
+                          type: object
+                        onFailure:
+                          description: Compensation step run when this step fails after retries.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        parallel:
+                          description: A `parallel` step (§11.1).
+                          properties:
+                            branches:
+                              description: Branches run concurrently; each branch is an ordered step list.
+                              items:
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              type: array
+                          required:
+                          - branches
+                          type: object
+                        retry:
+                          description: Retry policy; absent means no retry (§11.1, D14).
+                          properties:
+                            backoff:
+                              description: Backoff between attempts.
+                              properties:
+                                initial:
+                                  description: Delay before the first retry.
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                max:
+                                  description: The longest delay between attempts.
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                              required:
+                              - initial
+                              - max
+                              type: object
+                            maxAttempts:
+                              description: How many times the step may be attempted, including the first.
+                              format: uint32
+                              minimum: 0.0
+                              type: integer
+                          required:
+                          - backoff
+                          - maxAttempts
+                          type: object
+                        then:
+                          description: Steps run when `condition` is true.
+                          items:
+                            description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: array
+                        timeout:
+                          description: Deadline for this step.
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        timer:
+                          description: |-
+                            A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                            Exactly one of `duration` and `until` is set.
+                          properties:
+                            duration:
+                              description: How long to wait.
+                              nullable: true
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                            until:
+                              description: CEL expression producing the timestamp to wait until.
+                              nullable: true
+                              type: string
+                          type: object
+                        waitEvent:
+                          description: A `waitEvent` step (§11.1).
+                          properties:
+                            filter:
+                              description: CEL filter the event must match.
+                              nullable: true
+                              type: string
+                            subject:
+                              description: NATS subject to wait on.
+                              type: string
+                          required:
+                          - subject
+                          type: object
+                        workflow:
+                          description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                          properties:
+                            input:
+                              description: CEL expression building that workflow's input.
+                              nullable: true
+                              type: string
+                            workflow:
+                              description: Name of the workflow to start.
+                              type: string
+                          required:
+                          - workflow
+                          type: object
+                      required:
+                      - id
                       type: object
                     parallel:
+                      description: A `parallel` step (§11.1).
+                      properties:
+                        branches:
+                          description: Branches run concurrently; each branch is an ordered step list.
+                          items:
+                            items:
+                              description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
+                              properties:
+                                agent:
+                                  description: 'An `agent` step: one task of an operation (§11.1).'
+                                  properties:
+                                    agent:
+                                      description: Agent to run.
+                                      type: string
+                                    endpoint:
+                                      description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                                      nullable: true
+                                      type: string
+                                    input:
+                                      description: CEL expression building the task input.
+                                      type: string
+                                    operation:
+                                      description: Operation of that agent.
+                                      type: string
+                                  required:
+                                  - agent
+                                  - input
+                                  - operation
+                                  type: object
+                                approval:
+                                  description: |-
+                                    A `approval` step (§11.1, §11.4).
+
+                                    `title` and `description` are CEL expressions evaluated when the approval is
+                                    created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                                  properties:
+                                    assignees:
+                                      description: Users or groups allowed to resolve the approval.
+                                      items:
+                                        type: string
+                                      type: array
+                                    decisions:
+                                      description: Decisions the resolver may choose.
+                                      items:
+                                        type: string
+                                      type: array
+                                    description:
+                                      description: CEL expression producing the approval description.
+                                      nullable: true
+                                      type: string
+                                    form:
+                                      description: JSON Schema form the resolution values validate against.
+                                      type: object
+                                      x-kubernetes-preserve-unknown-fields: true
+                                    title:
+                                      description: CEL expression producing the approval title.
+                                      type: string
+                                  required:
+                                  - assignees
+                                  - decisions
+                                  - form
+                                  - title
+                                  type: object
+                                condition:
+                                  description: CEL expression selecting the `then` or `else` branch.
+                                  type: string
+                                else:
+                                  description: Steps run when `condition` is false.
+                                  items:
+                                    description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  type: array
+                                id:
+                                  description: Step id, unique among its siblings.
+                                  type: string
+                                loop:
+                                  description: A `loop` step (§11.1).
+                                  properties:
+                                    maxIterations:
+                                      description: The most iterations the loop may run.
+                                      format: uint32
+                                      minimum: 0.0
+                                      type: integer
+                                    steps:
+                                      description: The sub-graph repeated each iteration.
+                                      items:
+                                        description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      type: array
+                                    while:
+                                      description: CEL condition; the sub-graph repeats while it is true.
+                                      type: string
+                                  required:
+                                  - maxIterations
+                                  - steps
+                                  - while
+                                  type: object
+                                map:
+                                  description: A `map` step (§11.1).
+                                  properties:
+                                    items:
+                                      description: CEL expression producing the list to iterate.
+                                      type: string
+                                    maxConcurrency:
+                                      description: How many elements may run at once.
+                                      format: uint32
+                                      minimum: 0.0
+                                      type: integer
+                                    steps:
+                                      description: The sub-graph run for each element.
+                                      items:
+                                        description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      type: array
+                                  required:
+                                  - items
+                                  - maxConcurrency
+                                  - steps
+                                  type: object
+                                onFailure:
+                                  description: Compensation step run when this step fails after retries.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                parallel:
+                                  description: A `parallel` step (§11.1).
+                                  properties:
+                                    branches:
+                                      description: Branches run concurrently; each branch is an ordered step list.
+                                      items:
+                                        items:
+                                          description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                          type: object
+                                          x-kubernetes-preserve-unknown-fields: true
+                                        type: array
+                                      type: array
+                                  required:
+                                  - branches
+                                  type: object
+                                retry:
+                                  description: Retry policy; absent means no retry (§11.1, D14).
+                                  properties:
+                                    backoff:
+                                      description: Backoff between attempts.
+                                      properties:
+                                        initial:
+                                          description: Delay before the first retry.
+                                          pattern: ^[0-9]+(s|m|h|d)$
+                                          type: string
+                                        max:
+                                          description: The longest delay between attempts.
+                                          pattern: ^[0-9]+(s|m|h|d)$
+                                          type: string
+                                      required:
+                                      - initial
+                                      - max
+                                      type: object
+                                    maxAttempts:
+                                      description: How many times the step may be attempted, including the first.
+                                      format: uint32
+                                      minimum: 0.0
+                                      type: integer
+                                  required:
+                                  - backoff
+                                  - maxAttempts
+                                  type: object
+                                then:
+                                  description: Steps run when `condition` is true.
+                                  items:
+                                    description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  type: array
+                                timeout:
+                                  description: Deadline for this step.
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                timer:
+                                  description: |-
+                                    A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                                    Exactly one of `duration` and `until` is set.
+                                  properties:
+                                    duration:
+                                      description: How long to wait.
+                                      nullable: true
+                                      pattern: ^[0-9]+(s|m|h|d)$
+                                      type: string
+                                    until:
+                                      description: CEL expression producing the timestamp to wait until.
+                                      nullable: true
+                                      type: string
+                                  type: object
+                                waitEvent:
+                                  description: A `waitEvent` step (§11.1).
+                                  properties:
+                                    filter:
+                                      description: CEL filter the event must match.
+                                      nullable: true
+                                      type: string
+                                    subject:
+                                      description: NATS subject to wait on.
+                                      type: string
+                                  required:
+                                  - subject
+                                  type: object
+                                workflow:
+                                  description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                                  properties:
+                                    input:
+                                      description: CEL expression building that workflow's input.
+                                      nullable: true
+                                      type: string
+                                    workflow:
+                                      description: Name of the workflow to start.
+                                      type: string
+                                  required:
+                                  - workflow
+                                  type: object
+                              required:
+                              - id
+                              type: object
+                            type: array
+                          type: array
+                      required:
+                      - branches
                       type: object
                     retry:
+                      description: Retry policy; absent means no retry (§11.1, D14).
+                      properties:
+                        backoff:
+                          description: Backoff between attempts.
+                          properties:
+                            initial:
+                              description: Delay before the first retry.
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                            max:
+                              description: The longest delay between attempts.
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                          required:
+                          - initial
+                          - max
+                          type: object
+                        maxAttempts:
+                          description: How many times the step may be attempted, including the first.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                      required:
+                      - backoff
+                      - maxAttempts
                       type: object
                     then:
+                      description: Steps run when `condition` is true.
                       items:
+                        description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
+                        properties:
+                          agent:
+                            description: 'An `agent` step: one task of an operation (§11.1).'
+                            properties:
+                              agent:
+                                description: Agent to run.
+                                type: string
+                              endpoint:
+                                description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
+                                nullable: true
+                                type: string
+                              input:
+                                description: CEL expression building the task input.
+                                type: string
+                              operation:
+                                description: Operation of that agent.
+                                type: string
+                            required:
+                            - agent
+                            - input
+                            - operation
+                            type: object
+                          approval:
+                            description: |-
+                              A `approval` step (§11.1, §11.4).
+
+                              `title` and `description` are CEL expressions evaluated when the approval is
+                              created; `form` is a JSON Schema (inline or a `configmap://` reference).
+                            properties:
+                              assignees:
+                                description: Users or groups allowed to resolve the approval.
+                                items:
+                                  type: string
+                                type: array
+                              decisions:
+                                description: Decisions the resolver may choose.
+                                items:
+                                  type: string
+                                type: array
+                              description:
+                                description: CEL expression producing the approval description.
+                                nullable: true
+                                type: string
+                              form:
+                                description: JSON Schema form the resolution values validate against.
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              title:
+                                description: CEL expression producing the approval title.
+                                type: string
+                            required:
+                            - assignees
+                            - decisions
+                            - form
+                            - title
+                            type: object
+                          condition:
+                            description: CEL expression selecting the `then` or `else` branch.
+                            type: string
+                          else:
+                            description: Steps run when `condition` is false.
+                            items:
+                              description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            type: array
+                          id:
+                            description: Step id, unique among its siblings.
+                            type: string
+                          loop:
+                            description: A `loop` step (§11.1).
+                            properties:
+                              maxIterations:
+                                description: The most iterations the loop may run.
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                              steps:
+                                description: The sub-graph repeated each iteration.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                              while:
+                                description: CEL condition; the sub-graph repeats while it is true.
+                                type: string
+                            required:
+                            - maxIterations
+                            - steps
+                            - while
+                            type: object
+                          map:
+                            description: A `map` step (§11.1).
+                            properties:
+                              items:
+                                description: CEL expression producing the list to iterate.
+                                type: string
+                              maxConcurrency:
+                                description: How many elements may run at once.
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                              steps:
+                                description: The sub-graph run for each element.
+                                items:
+                                  description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                type: array
+                            required:
+                            - items
+                            - maxConcurrency
+                            - steps
+                            type: object
+                          onFailure:
+                            description: Compensation step run when this step fails after retries.
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          parallel:
+                            description: A `parallel` step (§11.1).
+                            properties:
+                              branches:
+                                description: Branches run concurrently; each branch is an ordered step list.
+                                items:
+                                  items:
+                                    description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  type: array
+                                type: array
+                            required:
+                            - branches
+                            type: object
+                          retry:
+                            description: Retry policy; absent means no retry (§11.1, D14).
+                            properties:
+                              backoff:
+                                description: Backoff between attempts.
+                                properties:
+                                  initial:
+                                    description: Delay before the first retry.
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  max:
+                                    description: The longest delay between attempts.
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                required:
+                                - initial
+                                - max
+                                type: object
+                              maxAttempts:
+                                description: How many times the step may be attempted, including the first.
+                                format: uint32
+                                minimum: 0.0
+                                type: integer
+                            required:
+                            - backoff
+                            - maxAttempts
+                            type: object
+                          then:
+                            description: Steps run when `condition` is true.
+                            items:
+                              description: A step nested beyond the declared depth, kept verbatim and validated by the controller.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            type: array
+                          timeout:
+                            description: Deadline for this step.
+                            pattern: ^[0-9]+(s|m|h|d)$
+                            type: string
+                          timer:
+                            description: |-
+                              A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                              Exactly one of `duration` and `until` is set.
+                            properties:
+                              duration:
+                                description: How long to wait.
+                                nullable: true
+                                pattern: ^[0-9]+(s|m|h|d)$
+                                type: string
+                              until:
+                                description: CEL expression producing the timestamp to wait until.
+                                nullable: true
+                                type: string
+                            type: object
+                          waitEvent:
+                            description: A `waitEvent` step (§11.1).
+                            properties:
+                              filter:
+                                description: CEL filter the event must match.
+                                nullable: true
+                                type: string
+                              subject:
+                                description: NATS subject to wait on.
+                                type: string
+                            required:
+                            - subject
+                            type: object
+                          workflow:
+                            description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                            properties:
+                              input:
+                                description: CEL expression building that workflow's input.
+                                nullable: true
+                                type: string
+                              workflow:
+                                description: Name of the workflow to start.
+                                type: string
+                            required:
+                            - workflow
+                            type: object
+                        required:
+                        - id
                         type: object
                       type: array
                     timeout:
+                      description: Deadline for this step.
+                      pattern: ^[0-9]+(s|m|h|d)$
                       type: string
                     timer:
+                      description: |-
+                        A `timer` step: wait for a duration or until a CEL timestamp (§11.1).
+
+                        Exactly one of `duration` and `until` is set.
+                      properties:
+                        duration:
+                          description: How long to wait.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        until:
+                          description: CEL expression producing the timestamp to wait until.
+                          nullable: true
+                          type: string
                       type: object
                     waitEvent:
+                      description: A `waitEvent` step (§11.1).
+                      properties:
+                        filter:
+                          description: CEL filter the event must match.
+                          nullable: true
+                          type: string
+                        subject:
+                          description: NATS subject to wait on.
+                          type: string
+                      required:
+                      - subject
                       type: object
                     workflow:
+                      description: 'A `workflow` step: start another workflow and wait (§11.1).'
+                      properties:
+                        input:
+                          description: CEL expression building that workflow's input.
+                          nullable: true
+                          type: string
+                        workflow:
+                          description: Name of the workflow to start.
+                          type: string
+                      required:
+                      - workflow
                       type: object
+                  required:
+                  - id
                   type: object
                 type: array
               timeout:

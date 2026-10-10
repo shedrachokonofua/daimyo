@@ -63,7 +63,7 @@ spec:
                   properties:
                     revision:
                       description: Revision to route to.
-                      type: string
+                      x-kubernetes-preserve-unknown-fields: true
                     weight:
                       description: Share of new tasks routed here (0–100), for canaries (§15.3).
                       format: uint8
