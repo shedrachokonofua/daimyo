@@ -1,5 +1,11 @@
 # Build from the repository root:
 #   docker build -f examples/echo-agent-ts/Dockerfile .
+#
+# The runtime files are root-owned and world-readable: Daimyo runs agent
+# containers as uid 65534 with a read-only root filesystem, so nothing may
+# depend on a home directory or a writable image path (the Bun transpiler
+# cache is off). The `verify` stage imports the agent module as uid 65534, so
+# a module the runtime user cannot read fails the build instead of the task.
 FROM docker.io/oven/bun:1.3.14-slim AS build
 
 WORKDIR /repo
@@ -13,19 +19,22 @@ WORKDIR /repo/examples/echo-agent-ts
 COPY examples/echo-agent-ts/package.json examples/echo-agent-ts/tsconfig.json examples/echo-agent-ts/agent.ts ./
 RUN bun install && bunx tsc --noEmit
 
-FROM docker.io/oven/bun:1.3.14-slim
-
-RUN useradd --create-home --uid 10001 daimyo \
-    && mkdir -p /repo/sdk/typescript /repo/examples/echo-agent-ts \
-    && chown -R daimyo:daimyo /repo
-
-USER daimyo
+FROM docker.io/oven/bun:1.3.14-slim AS runtime
 WORKDIR /repo/examples/echo-agent-ts
-
-COPY --from=build --chown=daimyo:daimyo /repo/sdk/typescript/daimyo-agent-sdk /repo/sdk/typescript/daimyo-agent-sdk
-COPY --from=build --chown=daimyo:daimyo /repo/examples/echo-agent-ts/node_modules ./node_modules
-COPY --chown=daimyo:daimyo examples/echo-agent-ts/agent.ts examples/echo-agent-ts/package.json ./
-
-ENV BUN_RUNTIME_TRANSPILER_CACHE_PATH="/home/daimyo/.cache/bun"
+COPY --from=build /repo/sdk/typescript/daimyo-agent-sdk /repo/sdk/typescript/daimyo-agent-sdk
+COPY --from=build /repo/examples/echo-agent-ts/node_modules ./node_modules
+COPY examples/echo-agent-ts/agent.ts examples/echo-agent-ts/package.json ./
+RUN chmod -R a+rX /repo
+ENV BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+USER 65534:65534
 EXPOSE 8080
 CMD ["bun", "agent.ts"]
+
+# argv[1] is overwritten so agent.ts does not take the serve branch.
+FROM runtime AS verify
+RUN test "$(id -u)" = 65534 \
+    && bun -e 'process.argv[1] = "verify"; const { agent } = await import("/repo/examples/echo-agent-ts/agent.ts"); if (!agent) process.exit(1);' \
+    && touch /tmp/verified
+
+FROM runtime
+COPY --from=verify /tmp/verified /repo/examples/echo-agent-ts/.verified
