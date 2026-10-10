@@ -38,6 +38,7 @@ use crate::error::into_problem;
 use crate::events::{emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
 use crate::launcher::{self, CreateTaskRequest, TaskLauncher};
+use crate::script;
 
 /// How many workflow runs one advance round claims.
 const ADVANCE_BATCH: i64 = 8;
@@ -425,6 +426,26 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         return Ok(());
     }
     let spec = load_spec(&mut tx, &run).await?;
+    if spec.is_script() {
+        // A script run's graph is the runner job (§11.5). Its calls arrive
+        // through `script::report_call`; here the engine only starts the
+        // runner and finishes the run when the runner task ends.
+        let rows = workflow_steps::list_by_run(&mut tx, &run.id)
+            .await
+            .map_err(into_problem)?;
+        if drive_script(&mut tx, deps, &run, &spec, &rows, &mut orphans).await? {
+            workflow_runs::release_lease(&mut tx, &run.id, true)
+                .await
+                .map_err(into_problem)?;
+        } else {
+            workflow_runs::release_lease(&mut tx, &run.id, false)
+                .await
+                .map_err(into_problem)?;
+        }
+        tx.commit().await.map_err(into_problem)?;
+        cancel_orphans(deps, orphans).await;
+        return Ok(());
+    }
     let rows = workflow_steps::list_by_run(&mut tx, &run.id)
         .await
         .map_err(into_problem)?;
@@ -518,6 +539,41 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
 /// Records a step that could not start as a failed attempt carrying `error`,
 /// so the graph applies retry, `onFailure` or the run's failure (§11.1)
 /// instead of the run waiting forever.
+/// Advances a script run one step (§11.5): starts the runner, or finishes the
+/// run once the runner task is terminal.
+///
+/// Returns whether the run still has work, so the caller re-flags it.
+async fn drive_script(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    rows: &[WorkflowStepRow],
+    orphans: &mut Vec<Orphan>,
+) -> Result<bool, Problem> {
+    let runner = rows.iter().find(|row| row.step_path == script::RUNNER_STEP);
+    let Some(runner) = runner else {
+        script::start_runner(conn, deps, run, spec).await?;
+        return Ok(true);
+    };
+    if runner.state.is_terminal() {
+        return Ok(false);
+    }
+    let Some(task_id) = &runner.task_id else {
+        return Ok(true);
+    };
+    let id = task_id.parse().map_err(into_problem)?;
+    let (state, value) = deps.tasks.task_state(&id).await?;
+    if !state.is_terminal() {
+        return Ok(false);
+    }
+    script::finish_from_runner(conn, run, state, value.as_ref()).await?;
+    // The run ending cancels nothing of its own: child tasks belong to the
+    // script's call steps, which finish_run stops.
+    let _ = orphans;
+    Ok(false)
+}
+
 async fn fail_start(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
@@ -575,7 +631,10 @@ async fn arm_retry_timer(
     .map_err(into_problem)
 }
 
-async fn load_spec(conn: &mut PgConnection, run: &WorkflowRunRow) -> Result<WorkflowSpec, Problem> {
+pub(crate) async fn load_spec(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+) -> Result<WorkflowSpec, Problem> {
     let row = workflows::get(conn, &run.org_id, &run.workflow)
         .await
         .map_err(into_problem)?
@@ -1234,7 +1293,7 @@ async fn start_child(
     Ok(id)
 }
 
-fn workflow_principal(run: &WorkflowRunRow) -> Result<Principal, Problem> {
+pub(crate) fn workflow_principal(run: &WorkflowRunRow) -> Result<Principal, Problem> {
     // Agent steps run as the principal that started the workflow, so Cedar
     // sees that principal rather than a synthetic one.
     Ok(Principal::Service {
@@ -1244,13 +1303,13 @@ fn workflow_principal(run: &WorkflowRunRow) -> Result<Principal, Problem> {
 }
 
 /// The task an `agent` step started and the endpoint it was admitted on.
-struct StepTask {
-    id: String,
-    endpoint: String,
+pub(crate) struct StepTask {
+    pub(crate) id: String,
+    pub(crate) endpoint: String,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn insert_step(
+pub(crate) async fn insert_step(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     path: &str,
@@ -1302,7 +1361,7 @@ async fn insert_step(
     .await
 }
 
-async fn complete_step(
+pub(crate) async fn complete_step(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     row: &WorkflowStepRow,
@@ -1318,7 +1377,7 @@ async fn complete_step(
 }
 
 /// Fails a running step attempt; `false` when it was no longer running.
-async fn fail_step(
+pub(crate) async fn fail_step(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     row: &WorkflowStepRow,
@@ -1360,7 +1419,7 @@ async fn emit_step_state(
     .await
 }
 
-async fn emit_approval_state(
+pub(crate) async fn emit_approval_state(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     id: &str,
@@ -1380,7 +1439,7 @@ async fn emit_approval_state(
 /// stops in the same transaction, including child workflow runs; agent tasks
 /// to cancel are pushed onto `orphans` for [`cancel_orphans`] once the
 /// transaction commits.
-async fn finish_run(
+pub(crate) async fn finish_run(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     to: WorkflowRunState,
@@ -1491,7 +1550,7 @@ async fn cancel_children(
 /// An agent task whose step ended without it. The task engine's cancel runs
 /// in its own transaction and wakes this workflow through the terminal hook,
 /// so it is called only after the transaction that ended the step commits.
-struct Orphan {
+pub(crate) struct Orphan {
     principal: Principal,
     task: TaskId,
 }

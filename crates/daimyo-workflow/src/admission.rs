@@ -42,8 +42,44 @@ pub struct WorkflowAdmission {
     authz: Arc<dyn AuthzSource>,
 }
 
+
+/// A request to run an ad-hoc script (§11.5).
+pub struct RunScript {
+    /// Organization the script belongs to.
+    pub org: daimyo_types::ids::OrgName,
+    /// Project the script belongs to.
+    pub project: daimyo_types::ids::ProjectName,
+    /// Workflow name; generated when absent.
+    pub name: Option<String>,
+    /// The script source.
+    pub source: String,
+    /// The language; absent means TypeScript.
+    pub language: Option<daimyo_types::crd::ScriptLanguage>,
+    /// The workflow input.
+    pub input: serde_json::Value,
+    /// Caller-supplied key making the start at-most-once.
+    pub idempotency_key: Option<String>,
+    /// How the run was started.
+    pub trigger: daimyo_types::task::TriggerInfo,
+}
+
+/// A script stored as a workflow, before it is started.
+struct NewScript {
+    org: daimyo_types::ids::OrgName,
+    project: daimyo_types::ids::ProjectName,
+    name: String,
+    source: String,
+    language: Option<daimyo_types::crd::ScriptLanguage>,
+}
+
 impl WorkflowAdmission {
     /// Admission over `deps`, authorizing through `authz`.
+    /// The engine dependencies, shared with the script runtime (§11.5).
+    pub fn deps(&self) -> &Arc<WorkflowDeps> {
+        &self.deps
+    }
+
+    /// An admission service over `deps` authorizing through `authz`.
     pub fn new(deps: Arc<WorkflowDeps>, authz: Arc<dyn AuthzSource>) -> Self {
         Self { deps, authz }
     }
@@ -123,6 +159,172 @@ impl WorkflowAdmission {
         let view = load_view(&mut tx, &id).await?;
         tx.commit().await.map_err(into_problem)?;
         Ok(view)
+    }
+
+    /// Runs an ad-hoc script (§11.5).
+    ///
+    /// Stores the script as a `Workflow` named `name` (a generated
+    /// `script-<ulid>` when absent) and starts it. `name` must not already
+    /// exist: saving over a workflow is [`Self::save_script`]'s job, which
+    /// names the run it copies from. Both authorize `workflow::start`.
+    pub async fn run_script(
+        &self,
+        principal: &Principal,
+        req: RunScript,
+    ) -> Result<WorkflowRunView, Problem> {
+        let name = match req.name {
+            Some(name) => name,
+            None => format!("script-{}", ulid::Ulid::generate()),
+        };
+        self.store_script(
+            principal,
+            &NewScript {
+                org: req.org.clone(),
+                project: req.project.clone(),
+                name: name.clone(),
+                source: req.source.clone(),
+                language: req.language,
+            },
+            false,
+        )
+            .await?;
+        self.start(
+            principal,
+            StartWorkflow {
+                org: req.org,
+                project: req.project,
+                workflow: name,
+                input: req.input,
+                idempotency_key: req.idempotency_key,
+                trigger: req.trigger,
+            },
+        )
+        .await
+    }
+
+    /// Stores the script of workflow run `run_id` as the named workflow (§11.5).
+    ///
+    /// The name may already exist: `:save` is how a run becomes a rerunnable
+    /// workflow. Authorizes `workflow::start` on the target.
+    pub async fn save_script(
+        &self,
+        principal: &Principal,
+        run_id: &str,
+        name: &str,
+    ) -> Result<WorkflowRunView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let view = load_view(&mut tx, run_id).await?;
+        drop(tx);
+        self.authorize(
+            principal,
+            Action::WorkflowStart,
+            Resource::Workflow {
+                org: view.org.clone(),
+                project: view.project.clone(),
+                workflow: name.to_owned(),
+            },
+        )
+        .await?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let run = workflow_runs::get(&mut tx, run_id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow run", run_id))?;
+        let source = workflows::get(&mut tx, run.org_id.as_str(), &run.workflow)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow", &run.workflow))?;
+        let spec: daimyo_types::crd::WorkflowSpec =
+            serde_json::from_value(source.spec).map_err(into_problem)?;
+        if spec.script.is_none() {
+            return Err(invalid_input(
+                "the workflow run is not a script",
+                vec![run.workflow.clone()],
+            ));
+        }
+        let saved = spec;
+        workflows::upsert(
+            &mut tx,
+            run.org_id.as_str(),
+            run.project.as_str(),
+            name,
+            &serde_json::to_value(&saved).map_err(into_problem)?,
+            source.generation.saturating_add(1),
+        )
+        .await
+        .map_err(into_problem)?;
+        tx.commit().await.map_err(into_problem)?;
+        let _ = saved;
+        load_saved(&view, name)
+    }
+
+    /// Mirrors `source` as a script workflow named `name` (§11.5).
+    ///
+    /// `overwrite` is false for `:run`, which refuses a name already in
+    /// use, and the caller starts the run afterwards.
+    async fn store_script(
+        &self,
+        principal: &Principal,
+        script: &NewScript,
+        overwrite: bool,
+    ) -> Result<(), Problem> {
+        let org = &script.org;
+        let project = &script.project;
+        let name = &script.name;
+        let source = &script.source;
+        let language = script.language;
+        self.authorize(
+            principal,
+            Action::WorkflowStart,
+            Resource::Workflow {
+                org: org.clone(),
+                project: project.clone(),
+                workflow: name.to_owned(),
+            },
+        )
+        .await?;
+        let spec = daimyo_types::crd::WorkflowSpec {
+            project: project.clone(),
+            input: daimyo_types::crd::WorkflowInput {
+                schema: serde_json::json!({"type": "object"}).into(),
+            },
+            triggers: Vec::new(),
+            timeout: None,
+            steps: Vec::new(),
+            script: Some(daimyo_types::crd::ScriptWorkflow {
+                source: daimyo_types::crd::ScriptSource::Code {
+                    code: source.to_owned(),
+                },
+                language,
+                phases: None,
+                concurrency: None,
+            }),
+        };
+        spec.validate()
+            .map_err(|err| invalid_input("the script is not valid", vec![err]))?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        if !overwrite
+            && workflows::get(&mut tx, org.as_str(), name)
+                .await
+                .map_err(into_problem)?
+                .is_some()
+        {
+            return Err(crate::error::conflict(format!(
+                "workflow {name} already exists"
+            )));
+        }
+        workflows::upsert(
+            &mut tx,
+            org.as_str(),
+            project.as_str(),
+            name,
+            &serde_json::to_value(&spec).map_err(into_problem)?,
+            1,
+        )
+        .await
+        .map_err(into_problem)?;
+        tx.commit().await.map_err(into_problem)?;
+        Ok(())
     }
 
     /// Reads one workflow run, authorizing `workflow::read` on its org.
@@ -244,4 +446,11 @@ async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView,
 #[allow(dead_code)]
 fn _trigger_shape() -> serde_json::Value {
     json!({})
+}
+
+/// The view `:save` returns: the source run, renamed to the saved workflow.
+fn load_saved(view: &WorkflowRunView, name: &str) -> Result<WorkflowRunView, Problem> {
+    let mut saved = view.clone();
+    saved.workflow = name.to_owned();
+    Ok(saved)
 }

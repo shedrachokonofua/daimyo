@@ -584,6 +584,13 @@ A **script workflow** is orchestration written as code instead of a graph: a Typ
 - **Limits.** Max concurrent child tasks per script (`concurrency`, default 16; capped by org quotas), max calls per run 10,000, script source ≤ 256 KiB, run timeout per §17.
 - **Authorization.** `workflow::start` to run or save; each child call is an `agent::invoke` by the workflow run's principal with `act` = the script run (§7.3), so Cedar and budgets apply per child.
 
+Decisions recorded while building M8, where §11.5 left the mechanism open:
+
+- **One body.** A workflow has exactly one of `steps` and `script`; neither and both are `WorkflowInvalid`. `script.source` is inline TypeScript or Python (`{code}`) or a ConfigMap key (`{configMap, key}`), resolved into the mirrored spec the way approval forms are, so the engine never reads Kubernetes. `script.language` is `typescript` (default) or `python`; both runtimes ship in the `workflow-runner` image. `script.phases` names the phases the script may enter; a `phase()` outside that list fails the run. `script.concurrency` defaults to 16.
+- **The runner is one step.** A script run is an ordinary workflow run whose only graph step is the built-in `workflow-runner` `job`. The runner drives the script and reports each `agent`, `approval`, and `sleep` call to the engine, which records it as a workflow-step row through the same insert, complete, approval, and timer paths the graph engine uses (§11.3) — the script runtime does not have its own step store. `step_path` is `<phase path>/<call index>` (the phase path is `.` outside any phase) and `attempt` is 1; a caller's `key` replaces the call index. A second call that resolves to a key already used by a different call is `invalid-input` (`script-key-reused`), so a non-deterministic script cannot silently alias two calls.
+- **Replay.** The runner re-executes the script from the top after a crash. A call whose step already succeeded returns its stored output without creating anything; a call still running re-attaches to its task, approval, or timer. `Date.now()` and `Math.random()` are seeded from the workflow run id and the run's start time, so the replay takes the same branches and reaches the same keys.
+- **Ad hoc.** `POST /v1/orgs/{org}/projects/{project}/workflow-scripts:run` stores the script as a `Workflow` named `script-<ulid>` (or the body's `name`, which must not already exist) and starts it, returning the workflow run. `:save` copies a run's script onto a caller-chosen workflow name, which then starts with `workflows start`. Both require `workflow::start`. MCP `workflow_run_script` and `workflow_save` call the same admission. `daimyoctl workflows watch <id>` follows the run's SSE until it ends.
+
 ## 11a. Sessions
 
 ### 11a.1 Model

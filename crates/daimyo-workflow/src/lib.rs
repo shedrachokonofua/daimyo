@@ -14,16 +14,18 @@ mod error;
 mod events;
 mod graph;
 mod launcher;
+mod script;
 mod triggers;
 mod view;
 
-pub use admission::{AuthzSource, WorkflowAdmission};
+pub use admission::{AuthzSource, RunScript, WorkflowAdmission};
 pub use approvals::Approvals;
 pub use engine::{
     WorkflowDeps, WorkflowEngine, advance_until_idle, fire_due_timers, reconcile_terminal_tasks,
 };
 pub use error::TriggerError;
 pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef};
+pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, report_call};
 pub use triggers::TriggerConsumer;
 pub use view::{
     ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepTaskView, WorkflowRunView,

@@ -1748,8 +1748,15 @@ pub struct WorkflowSpec {
     /// Deadline for the whole workflow run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
-    /// The step graph, executed in order.
+    /// The step graph, executed in order (§11.1).
+    ///
+    /// Absent on a script workflow, which carries [`Self::script`] instead
+    /// (§11.5). Exactly one of the two is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<WorkflowStep>,
+    /// The script body of a script workflow (§11.5), instead of `steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptWorkflow>,
 }
 
 impl WorkflowSpec {
@@ -1781,10 +1788,163 @@ impl WorkflowSpec {
     ///
     /// Returns the first shape error, naming the step path it was found at.
     pub fn validate(&self) -> Result<(), String> {
-        if self.steps.is_empty() {
-            return Err("workflow has no steps".to_owned());
+        match (self.steps.is_empty(), self.script.as_ref()) {
+            (true, None) => return Err("workflow has neither steps nor a script".to_owned()),
+            (false, Some(_)) => return Err("workflow has both steps and a script".to_owned()),
+            (false, None) => validate_siblings("steps", &self.steps)?,
+            (true, Some(script)) => script.validate()?,
         }
-        validate_siblings("steps", &self.steps)
+        Ok(())
+    }
+
+    /// Whether this workflow runs as a script instead of a graph (§11.5).
+    pub fn is_script(&self) -> bool {
+        self.script.is_some()
+    }
+}
+
+/// A script workflow body (§11.5): orchestration written as code.
+///
+/// `source` is inline code or a ConfigMap key the controller resolves into
+/// the mirrored spec, the way approval forms are. The engine runs it as the
+/// `job` of the built-in `workflow-runner` agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptWorkflow {
+    /// The script source.
+    pub source: ScriptSource,
+    /// The language the source is written in. Absent means TypeScript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<ScriptLanguage>,
+    /// Phases the script may enter with `phase(name, fn)` (§11.5).
+    ///
+    /// Absent means the script may enter any phase. An empty list forbids
+    /// every `phase()` call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phases: Option<Vec<String>>,
+    /// Max concurrent child tasks (§11.5). Absent means 16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+}
+
+impl ScriptWorkflow {
+    /// The language the runner executes, defaulting to TypeScript.
+    pub fn language(&self) -> ScriptLanguage {
+        self.language.unwrap_or_default()
+    }
+
+    /// The concurrency cap, defaulting to 16 (§11.5).
+    pub fn concurrency(&self) -> u32 {
+        self.concurrency.unwrap_or(DEFAULT_SCRIPT_CONCURRENCY)
+    }
+
+    /// Checks the script body: source size, phase names, concurrency (§11.5).
+    fn validate(&self) -> Result<(), String> {
+        let code = self.source.code();
+        if code.len() > SCRIPT_SOURCE_MAX_BYTES {
+            return Err(format!(
+                "script source is {} bytes, the limit is {SCRIPT_SOURCE_MAX_BYTES}",
+                code.len()
+            ));
+        }
+        if code.trim().is_empty() {
+            return Err("script source is empty".to_owned());
+        }
+        if let Some(phases) = &self.phases {
+            let mut seen = std::collections::BTreeSet::new();
+            for phase in phases {
+                if phase.is_empty() || phase.contains('/') || phase.contains('.') {
+                    return Err(format!(
+                        "script phase name {phase:?} is not a single path segment"
+                    ));
+                }
+                if !seen.insert(phase) {
+                    return Err(format!("script phase {phase:?} is declared twice"));
+                }
+            }
+        }
+        if self.concurrency() == 0 {
+            return Err("script concurrency must be at least 1".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// The largest script source a workflow may carry (§11.5: 256 KiB).
+pub const SCRIPT_SOURCE_MAX_BYTES: usize = 256 * 1024;
+
+/// The default cap on concurrent child tasks of one script (§11.5).
+pub const DEFAULT_SCRIPT_CONCURRENCY: u32 = 16;
+
+/// The most calls one script run may make (§11.5).
+pub const SCRIPT_CALLS_MAX: u32 = 10_000;
+
+/// The language a script workflow is written in (§11.5).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptLanguage {
+    /// TypeScript, run by Bun.
+    #[default]
+    Typescript,
+    /// Python, run by the image's interpreter.
+    Python,
+}
+
+/// Where a script's source comes from (§11.5).
+///
+/// A ConfigMap reference is resolved into inline code by the controller
+/// before the spec is mirrored, so the engine only ever sees [`Self::Code`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScriptSource {
+    /// Inline source.
+    Code {
+        /// The source text.
+        code: String,
+    },
+    /// A key of a ConfigMap in the workflow's `org-<org>` namespace.
+    ConfigMap(ConfigMapKey),
+}
+
+impl ScriptSource {
+    /// The inline source, or an empty string for an unresolved ConfigMap ref.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Code { code } => code,
+            Self::ConfigMap(_) => "",
+        }
+    }
+}
+
+impl schemars::JsonSchema for ScriptSource {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ScriptSource".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"code": {"type": "string", "description": "Inline script source."}},
+                    "required": ["code"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "configMap": {"type": "string"},
+                        "key": {"type": "string"}
+                    },
+                    "required": ["configMap", "key"],
+                    "additionalProperties": false,
+                    "description": "A key of a ConfigMap in the workflow's namespace."
+                }
+            ]
+        }))
+        .expect("schema")
     }
 }
 

@@ -1,27 +1,20 @@
-# M8 — Script Workflows and Schedules Implementation Plan
+# M8 — Script Workflows
 
-> Post-rename vocabulary (task, approval). Same working rules as M7.
+Built on `m8-script-workflows` against spec §11.5. Schedules are a separate slice.
 
-**Spec:** §11.5 (script workflows), §12.6 (schedules), §21 M8 row.
+## What shipped
 
-## Decisions
+- `Workflow.spec.script` (`crates/daimyo-types/src/crd.rs`): exactly one of `steps` and `script`. `script.source` is inline code or a ConfigMap key, `language` is `typescript` (default) or `python`, with `phases` and `concurrency` (default 16). The Workflow CRD was regenerated.
+- A script run is an ordinary workflow run whose one graph step is the built-in `workflow-runner` job. `crates/daimyo-workflow/src/script.rs` records every `agent`, `approval` and `sleep` call as a workflow-step row through the graph engine's own insert, completion, approval and timer paths. The step path is `<phase>/<index>` (the phase is `.` at the top) or `<phase>/<caller key>`.
+- Replay: a repeated report of the same call returns the stored result and starts nothing. A different call that resolves to a key already used is `invalid-input` (`script-key-reused`).
+- Admission: `run_script` stores an ad-hoc script as a workflow and starts it; `save_script` copies a run's script onto a named workflow.
+- REST: `POST /v1/orgs/{org}/projects/{project}/workflow-scripts:run` and `:save`, plus the runner's `script-calls` report and poll routes. MCP: `workflow_run_script`, `workflow_save`. CLI: `daimyoctl workflows watch`, `run`, `save`.
+- `harness/workflow-runner`: the Bun image (Python interpreter included) running `sdk/typescript/daimyo-agent-sdk/src/workflow-runner.ts`, which installs the SDK globals (`agent`, `parallel`, `approval`, `sleep`, `phase`, `log`, `fail`) and seeds `Date.now` and `Math.random`. Built by `build:workflow-runner`, added to `tag-unchanged`.
 
-| # | Decision |
-|---|---|
-| Z1 | Schedules are stored per Agent/Workflow schedule entry in a `schedules` table (org, owner kind/name, schedule name, cron, tz, next_fire_at, paused, last_fire_at, last_task_id). The controller mirrors CR schedules into it; the timers loop claims due rows with `FOR UPDATE SKIP LOCKED`, creates the task/workflow run with key `schedule/<kind>/<name>/<scheduledAt>`, and advances `next_fire_at` in the same transaction. Cron parsing via the `croner` crate (5-field, DST-aware with `chrono-tz`). |
-| Z2 | The `workflow-runner` is a built-in Bun image (`harness/workflow-runner`) running the script with an SDK that talks only to the Daimyo API through the sidecar. Each SDK call maps to: `agent` → create task with idempotency key = call key, then follow its SSE; `approval` → create approval with the key; `sleep` → durable timer with the key; `phase` → step rows. The engine treats the runner as a normal task of the workflow run; if it ends `lost`/`crash`, the workflow engine restarts it (bounded retries) and replays. |
-| Z3 | Determinism: the runner seeds `Math.random` and freezes `Date.now` to the workflow run's start plus elapsed durable sleeps; scripts that call other nondeterministic APIs are rejected by a lint pass at submit (no `fetch`, no `setTimeout` beyond the SDK, no dynamic import). |
+## Tests
 
-## Task A — Schedules
+`crates/daimyo-workflow/tests/script.rs`: replay after a crash starts no second task; an approval inside a script resolves to its decision; a timer waits until it is due; a reused key is an error.
 
-**Owns:** types (`schedules` on Agent and Workflow specs), migration + store, config mirroring, schedule loop in the engine, API (`GET /v1/orgs/{org}/schedules`, `:pause`, `:resume`, `:run-now`), `daimyoctl schedules`, MCP `schedules_list`.
-**Tests:** next-fire computation incl. DST transitions; two engines never double-fire (concurrent claim test); restart during a due window fires once; `overlap: skip`; missed-fire policy (only the most recent); run-now.
+## Not done here
 
-## Task B — Script workflows
-
-**Owns:** `Workflow.spec.script`, `workflow-scripts:run`/`:save` routes, MCP `workflow_run_script`/`workflow_save`, `harness/workflow-runner/**`, TS SDK `workflow` module, workflow engine integration (runner task supervision and replay), `daimyoctl workflows run-script|save|watch` (TUI: phases → calls → task events; stop/restart a call).
-**Tests:** a 20-call two-phase script completes; killing the runner mid-run replays without duplicate tasks (assert task count by idempotency key); approval inside a script; sleep across a server restart; lint rejects nondeterminism; saved script reruns with new input.
-
-## Gate (aether)
-
-§21 M8 acceptance via `scripts/e2e-aether.sh --m8`.
+Schedules (§12.6) belong to the schedules slice. The aether verification (echo twice with an approval between, killed mid-run, resumed without duplicate calls) follows the push.

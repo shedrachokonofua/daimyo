@@ -1,0 +1,728 @@
+//! Script workflow tests (§11.5).
+#![allow(dead_code)]
+//! Integration tests for the workflow engine (§11).
+//!
+//! These need the dev stack:
+//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo
+//! cargo test -p daimyo-workflow`. Each test migrates its own database.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use daimyo_authz::Authorizer;
+use daimyo_store::workflow_runs::WorkflowRunState;
+use daimyo_store::workflow_steps::WorkflowStepState;
+use daimyo_store::{Store, workflow_runs, workflow_steps, workflows};
+use daimyo_types::ids::{AgentName, OrgName, RevisionId, TaskId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_workflow::{
+    Approvals, CreateTaskRequest, StartWorkflow, TaskLauncher, TaskRef,
+    WorkflowAdmission, WorkflowDeps, WorkflowEngine,
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+const ORG: &str = "seven30";
+const PROJECT: &str = "siege";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!(
+            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack and export \
+             DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+        )
+    })
+}
+
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("url with scheme");
+    let (creds, tail) = rest.split_once('@').expect("url with credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+/// One test's store: the guard drops the database when the test ends, so
+/// acceptance loops never leak hundreds of databases.
+struct TestStore {
+    _db: daimyo_store::TestDatabase,
+    store: Store,
+}
+
+async fn fresh_store() -> TestStore {
+    // Copied from the migrated template (`TestDatabase::create`), not
+    // created+migrated from scratch: full migration costs 2+ s under load and
+    // storms the server when every test sets up at once.
+    let db = daimyo_store::TestDatabase::create(&base_url())
+        .await
+        .expect("create test database");
+    let name = db.url.rsplit('/').next().unwrap_or("daimyo").to_owned();
+    let store = Store::connect(&url_for(&base_url(), "daimyo_api", &name), &db.url)
+        .await
+        .expect("connect pools");
+    let db = db.with_pools(&store);
+    TestStore { _db: db, store }
+}
+
+/// An in-memory launcher. `start_task` is idempotent on the key and, unless
+/// `hold` is set, completes the task with the scripted output immediately.
+struct FakeLauncher {
+    inner: Mutex<FakeInner>,
+}
+
+struct FakeInner {
+    /// Outputs keyed by `agent/operation`.
+    scripts: HashMap<String, Value>,
+    /// Tasks that stay non-terminal until [`FakeLauncher::complete`].
+    held: HashMap<String, bool>,
+    tasks: HashMap<String, FakeTask>,
+    by_key: HashMap<String, String>,
+    starts: Vec<String>,
+    /// Operations task admission refuses with `invalid-input`.
+    refused: Vec<String>,
+    /// Tasks canceled through [`TaskLauncher::cancel_task`].
+    canceled: Vec<String>,
+}
+
+struct FakeTask {
+    state: TaskState,
+    output: Value,
+}
+
+impl FakeLauncher {
+    fn new(scripts: &[(&str, Value)]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(FakeInner {
+                scripts: scripts
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                    .collect(),
+                held: HashMap::new(),
+                tasks: HashMap::new(),
+                by_key: HashMap::new(),
+                starts: Vec::new(),
+                refused: Vec::new(),
+                canceled: Vec::new(),
+            }),
+        })
+    }
+
+    fn hold(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .held
+            .insert(key.to_owned(), true);
+    }
+
+    fn complete(&self, task: &str, output: Value) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Succeeded;
+            existing.output = output;
+        }
+    }
+
+    fn fail(&self, task: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Failed;
+        }
+    }
+
+    /// Stops holding an operation, so later starts of it complete immediately.
+    fn release(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .held
+            .insert(key.to_owned(), false);
+    }
+
+    fn starts(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").starts.clone()
+    }
+
+    /// Makes task admission refuse every start of an operation, as a 422.
+    fn refuse(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .refused
+            .push(key.to_owned());
+    }
+
+    fn state(&self, task: &str) -> TaskState {
+        self.inner.lock().expect("lock").tasks[task].state
+    }
+
+    fn canceled(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").canceled.clone()
+    }
+}
+
+#[async_trait]
+impl TaskLauncher for FakeLauncher {
+    async fn start_task(
+        &self,
+        _principal: &Principal,
+        req: CreateTaskRequest,
+    ) -> Result<TaskRef, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
+            return Ok(TaskRef {
+                id: existing.parse().expect("task id"),
+            });
+        }
+        let id = TaskId::generate();
+        let key = format!("{}/{}", req.agent, req.operation);
+        if inner.refused.contains(&key) {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "input does not match the schema of {}",
+                req.operation
+            )));
+        }
+        let output = inner.scripts.get(&key).cloned().unwrap_or(Value::Null);
+        let held = inner.held.get(&key).copied().unwrap_or(false);
+        inner.tasks.insert(
+            id.to_string(),
+            FakeTask {
+                state: if held {
+                    TaskState::Running
+                } else {
+                    TaskState::Succeeded
+                },
+                output,
+            },
+        );
+        inner
+            .by_key
+            .insert(req.idempotency_key.clone(), id.to_string());
+        inner
+            .starts
+            .push(format!("{} {}", req.operation, req.idempotency_key));
+        Ok(TaskRef { id })
+    }
+
+    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
+        let inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .tasks
+            .get(task.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        let value = existing
+            .state
+            .is_terminal()
+            .then(|| existing.output.clone());
+        Ok((existing.state, value))
+    }
+
+    async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .tasks
+            .get_mut(task.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        if !existing.state.is_terminal() {
+            existing.state = TaskState::Canceled;
+            inner.canceled.push(task.to_string());
+        }
+        Ok(())
+    }
+}
+
+struct BaselineAuthz;
+
+#[async_trait]
+impl daimyo_workflow::AuthzSource for BaselineAuthz {
+    async fn authorizer(&self, _org: &OrgName) -> Result<Arc<Authorizer>, Problem> {
+        Ok(Arc::new(permit_workflows()))
+    }
+}
+fn permit_workflows() -> Authorizer {
+    let permits = [
+        (
+            "org-workflow-start",
+            r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+        ),
+        (
+            "org-workflow-read",
+            r#"permit(principal, action == Action::"workflow::read", resource is WorkflowRun);"#,
+        ),
+        (
+            "org-workflow-cancel",
+            r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
+        ),
+        (
+            "org-approval-read",
+            r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
+        ),
+        (
+            "org-approval-resolve",
+            r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
+        ),
+    ];
+    let owned: Vec<(String, String)> = permits
+        .into_iter()
+        .map(|(id, text)| (id.to_owned(), text.to_owned()))
+        .collect();
+    Authorizer::new(&owned).expect("policies validate")
+}
+
+fn user() -> Principal {
+    Principal::User {
+        org: ORG.parse().unwrap(),
+        id: "shdrch".to_owned(),
+        groups: vec!["group:seven30-developer".to_owned()],
+    }
+}
+
+struct World {
+    _db: daimyo_store::TestDatabase,
+    store: Store,
+    launcher: Arc<FakeLauncher>,
+    deps: Arc<WorkflowDeps>,
+}
+
+impl World {
+    async fn new(scripts: &[(&str, Value)]) -> Self {
+        let fresh = fresh_store().await;
+        let store = fresh.store;
+        let launcher = FakeLauncher::new(scripts);
+        let deps = Arc::new(WorkflowDeps {
+            store: store.share(),
+            tasks: launcher.clone(),
+            replica_id: "test".to_owned(),
+        });
+        Self {
+            _db: fresh._db,
+            store,
+            launcher,
+            deps,
+        }
+    }
+
+    async fn mirror(&self, name: &str, spec: Value) {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflows::upsert(&mut tx, ORG, PROJECT, name, &spec, 1)
+            .await
+            .expect("upsert");
+        tx.commit().await.expect("commit");
+    }
+
+    fn admission(&self) -> WorkflowAdmission {
+        WorkflowAdmission::new(self.deps.clone(), Arc::new(BaselineAuthz))
+    }
+
+    fn approvals(&self) -> Approvals {
+        Approvals::new(self.deps.clone(), Arc::new(BaselineAuthz))
+    }
+
+    fn engine(&self) -> WorkflowEngine {
+        WorkflowEngine::new(self.deps.clone())
+    }
+
+    async fn start(&self, name: &str, input: Value) -> String {
+        let view = self
+            .admission()
+            .start(
+                &user(),
+                StartWorkflow {
+                    org: ORG.parse().unwrap(),
+                    project: PROJECT.parse().unwrap(),
+                    workflow: name.to_owned(),
+                    input,
+                    idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                    trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+                },
+            )
+            .await
+            .expect("start");
+        view.id
+    }
+
+    /// Advances until the workflow run is terminal or `limit` rounds pass.
+    async fn drain(&self, id: &str, limit: usize) -> WorkflowRunState {
+        for _ in 0..limit {
+            daimyo_workflow::advance_until_idle(&self.deps, id)
+                .await
+                .expect("advance");
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let row = workflow_runs::get(&mut tx, id)
+                .await
+                .expect("get")
+                .expect("row");
+            if row.state.is_terminal() {
+                return row.state;
+            }
+        }
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflow_runs::get(&mut tx, id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state
+    }
+
+    async fn run_row(&self, id: &str) -> workflow_runs::WorkflowRunRow {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        workflow_runs::get(&mut tx, id)
+            .await
+            .expect("get")
+            .expect("row")
+    }
+
+    /// Runs the real engine loops (claim, timers, reconcile) until dropped.
+    fn spawn_engine(&self) -> EngineGuard {
+        let shutdown = CancellationToken::new();
+        tokio::spawn(self.engine().run(shutdown.clone()));
+        EngineGuard(shutdown)
+    }
+
+    /// Polls until the run is terminal or `within` passes.
+    async fn settle(&self, id: &str, within: Duration) -> WorkflowRunState {
+        let deadline = Instant::now() + within;
+        loop {
+            let state = self.run_row(id).await.state;
+            if state.is_terminal() || Instant::now() >= deadline {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Polls until the latest attempt at `path` has a task, or panics.
+    async fn task_of(&self, id: &str, path: &str, within: Duration) -> String {
+        self.running_step(id, path, within, |row| row.task_id.clone())
+            .await
+    }
+
+    /// Polls until the latest attempt at `path` has an approval, or panics.
+    async fn approval_of(&self, id: &str, path: &str, within: Duration) -> String {
+        self.running_step(id, path, within, |row| row.approval_id.clone())
+            .await
+    }
+
+    async fn running_step(
+        &self,
+        id: &str,
+        path: &str,
+        within: Duration,
+        link: fn(&workflow_steps::WorkflowStepRow) -> Option<String>,
+    ) -> String {
+        let deadline = Instant::now() + within;
+        loop {
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let rows = workflow_steps::list_by_run(&mut tx, id)
+                .await
+                .expect("steps");
+            drop(tx);
+            if let Some(linked) = rows
+                .into_iter()
+                .filter(|row| row.step_path == path && row.state == WorkflowStepState::Running)
+                .max_by_key(|row| row.attempt)
+                .and_then(|row| link(&row))
+            {
+                return linked;
+            }
+            assert!(Instant::now() < deadline, "{path} never started");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Stops the spawned engine loops when the test ends.
+struct EngineGuard(CancellationToken);
+
+impl Drop for EngineGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn elapse(store: &Store, wfrun: &str) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    for statement in [
+        "UPDATE workflow_steps SET started_at = now() - interval '1 hour' \
+         WHERE workflow_run_id = $1 AND state = 'running'",
+        "UPDATE timers SET due_at = now() - interval '1 second' \
+         WHERE target_id LIKE $1 || '/%' AND fired_at IS NULL",
+        "UPDATE workflow_runs SET needs_advance = false WHERE id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(wfrun)
+            .execute(&mut *tx)
+            .await
+            .expect("elapse");
+    }
+    tx.commit().await.expect("commit");
+}
+
+use daimyo_workflow::{ScriptCall, ScriptCallSite, poll_call, report_call};
+
+async fn step_state(store: &Store, wfrun: &str, path: &str) -> Option<WorkflowStepState> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, wfrun)
+        .await
+        .expect("steps");
+    rows.into_iter()
+        .filter(|row| row.step_path == path)
+        .max_by_key(|row| row.attempt)
+        .map(|row| row.state)
+}
+
+/// The runner task's principal: the only caller allowed to report calls.
+fn runner(task: &str) -> Principal {
+    Principal::Task {
+        org: ORG.parse().unwrap(),
+        project: PROJECT.parse().unwrap(),
+        agent: AgentName::new("workflow-runner").unwrap(),
+        task: task.parse().unwrap(),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: None,
+    }
+}
+
+/// A script workflow spec whose body is `source`.
+fn script_spec(source: &str) -> serde_json::Value {
+    json!({
+        "project": PROJECT,
+        "input": {"schema": {"type": "object"}},
+        "script": {"source": {"code": source}}
+    })
+}
+
+/// Reports `call` at `phase`/`index` as the runner of `run`.
+async fn report(
+    world: &World,
+    run: &str,
+    phase: &str,
+    index: u32,
+    key: Option<&str>,
+    call: ScriptCall,
+) -> daimyo_workflow::ScriptCallOutcome {
+    let task = world.task_of(run, "script", Duration::from_secs(5)).await;
+    report_call(
+        &world.deps,
+        &runner(&task),
+        run,
+        &ScriptCallSite {
+            phase: phase.to_owned(),
+            index,
+            key: key.map(str::to_owned),
+        },
+        &call,
+    )
+    .await
+    .expect("report")
+}
+
+#[tokio::test]
+async fn replay_after_a_crash_does_not_repeat_a_completed_step() {
+    let world = World::new(&[("siege/echo", json!({"echoed": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
+    world
+        .mirror("audit", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+
+    let first = report(
+        &world,
+        &run,
+        ".",
+        0,
+        None,
+        ScriptCall::Agent {
+            agent: "siege".to_owned(),
+            operation: "echo".to_owned(),
+            input: json!({"n": 1}),
+            endpoint: None,
+            timeout: None,
+        },
+    )
+    .await;
+    assert!(first.done, "a finished call returns its output");
+    assert_eq!(first.output, Some(json!({"echoed": true})));
+    assert_eq!(world.launcher.starts().len(), 2, "runner plus one call");
+
+    // The runner died and the engine restarted it. Re-reporting the same
+    // call replays the stored output and starts nothing.
+    let again = report(
+        &world,
+        &run,
+        ".",
+        0,
+        None,
+        ScriptCall::Agent {
+            agent: "siege".to_owned(),
+            operation: "echo".to_owned(),
+            input: json!({"n": 1}),
+            endpoint: None,
+            timeout: None,
+        },
+    )
+    .await;
+    assert_eq!(again, first);
+    assert_eq!(world.launcher.starts().len(), 2, "replay started no task");
+    assert_eq!(
+        step_state(&world.store, &run, "./0").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn an_approval_inside_a_script_resolves_to_its_decision() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("workflow-runner/job");
+    world.mirror("gate", script_spec("await approval()")).await;
+    let run = world.start("gate", json!({})).await;
+    world.drain(&run, 4).await;
+
+    let pending = report(
+        &world,
+        &run,
+        "review",
+        0,
+        None,
+        ScriptCall::Approval {
+            title: "Ship it?".to_owned(),
+            description: None,
+            assignees: vec!["user:shdrch".to_owned()],
+            form: json!({}),
+            decisions: vec!["approve".to_owned(), "reject".to_owned()],
+        },
+    )
+    .await;
+    assert!(!pending.done);
+    let approval = pending.approval_id.expect("the call created an approval");
+
+    world
+        .approvals()
+        .resolve(
+            &user(),
+            &approval,
+            daimyo_workflow::Resolution {
+                decision: "approve".to_owned(),
+                values: json!({}),
+            },
+        )
+        .await
+        .expect("resolve");
+
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let done = poll_call(&world.deps, &runner(&task), &run, "review/0")
+        .await
+        .expect("poll");
+    assert!(done.done);
+    assert_eq!(done.output.unwrap()["decision"], json!("approve"));
+}
+
+#[tokio::test]
+async fn a_timer_inside_a_script_waits_until_it_is_due() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("workflow-runner/job");
+    world
+        .mirror("pause", script_spec("await sleep('1s')"))
+        .await;
+    let run = world.start("pause", json!({})).await;
+    world.drain(&run, 4).await;
+
+    let pending = report(
+        &world,
+        &run,
+        ".",
+        0,
+        None,
+        ScriptCall::Sleep {
+            duration: "1s".to_owned(),
+        },
+    )
+    .await;
+    assert!(!pending.done, "a future timer is not done");
+    assert!(pending.due_at.is_some());
+
+    elapse(&world.store, &run).await;
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let done = poll_call(&world.deps, &runner(&task), &run, "./0")
+        .await
+        .expect("poll");
+    assert!(done.done, "a due timer completes the call");
+    assert!(done.output.unwrap().get("firedAt").is_some());
+}
+
+#[tokio::test]
+async fn a_deterministic_key_collision_is_an_error() {
+    let world = World::new(&[("siege/echo", json!({"echoed": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
+    world.mirror("clash", script_spec("...")).await;
+    let run = world.start("clash", json!({})).await;
+    world.drain(&run, 4).await;
+
+    report(
+        &world,
+        &run,
+        ".",
+        0,
+        Some("same"),
+        ScriptCall::Agent {
+            agent: "siege".to_owned(),
+            operation: "echo".to_owned(),
+            input: json!({"n": 1}),
+            endpoint: None,
+            timeout: None,
+        },
+    )
+    .await;
+
+    // A different call (the next index) reusing the key aliases two calls
+    // onto one step, which a deterministic script must not do.
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let err = report_call(
+        &world.deps,
+        &runner(&task),
+        &run,
+        &ScriptCallSite {
+            phase: ".".to_owned(),
+            index: 1,
+            key: Some("same".to_owned()),
+        },
+        &ScriptCall::Agent {
+            agent: "siege".to_owned(),
+            operation: "echo".to_owned(),
+            input: json!({"n": 2}),
+            endpoint: None,
+            timeout: None,
+        },
+    )
+    .await
+    .expect_err("the reused key is an error");
+    assert_eq!(err.kind, ProblemKind::InvalidInput);
+
+    // The same call reporting again is a replay, not a collision.
+    let replay = report(
+        &world,
+        &run,
+        ".",
+        0,
+        Some("same"),
+        ScriptCall::Agent {
+            agent: "siege".to_owned(),
+            operation: "echo".to_owned(),
+            input: json!({"n": 1}),
+            endpoint: None,
+            timeout: None,
+        },
+    )
+    .await;
+    assert!(replay.done);
+    assert_eq!(
+        world.launcher.starts().len(),
+        2,
+        "no task for the collision"
+    );
+}
