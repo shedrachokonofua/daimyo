@@ -1,0 +1,18 @@
+[package]
+name = "daimyo-cron"
+description = "5-field cron scheduling with IANA timezones and DST-correct slots (§12.6)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+cron.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true

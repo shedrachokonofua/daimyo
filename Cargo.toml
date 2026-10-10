@@ -29,6 +29,7 @@ daimyo-supervise = { path = "crates/daimyo-supervise", version = "0.1.0" }
 daimyo-identity = { path = "crates/daimyo-identity", version = "0.1.0" }
 daimyo-authz = { path = "crates/daimyo-authz", version = "0.1.0" }
 daimyo-expr = { path = "crates/daimyo-expr", version = "0.1.0" }
+daimyo-cron = { path = "crates/daimyo-cron", version = "0.1.0" }
 daimyo-config = { path = "crates/daimyo-config", version = "0.1.0" }
 daimyo-engine = { path = "crates/daimyo-engine", version = "0.1.0" }
 daimyo-workflow = { path = "crates/daimyo-workflow", version = "0.1.0" }
@@ -83,6 +84,8 @@ serde_json = "1.0.151"
 serde_yaml = "0.9.34"
 ulid = "3.0.0"
 chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.17"
 url = { version = "2.5.8", features = ["serde"] }
 schemars = "1.2.2"
 
