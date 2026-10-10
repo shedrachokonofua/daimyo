@@ -112,7 +112,11 @@ async fn task_may_invoke(store: &Store) -> bool {
         context: AuthzContext::default(),
     };
     request.context.calls = vec!["marrow.say".to_owned()];
-    authorizer.authorize(&request).allowed
+    authorizer
+        .authorize(store, &request, None)
+        .await
+        .expect("the decision is audited")
+        .allowed
 }
 
 #[tokio::test]

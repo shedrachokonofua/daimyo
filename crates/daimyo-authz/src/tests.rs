@@ -262,21 +262,21 @@ fn a_task_reading_itself_is_decided_without_panicking() {
             task_resource("seven30", "user:shdrch"),
         )
     };
-    let denied = authorizer(&[]).authorize(&own_record());
+    let denied = authorizer(&[]).evaluate(&own_record());
     assert!(!denied.allowed, "no baseline permit applies, got {denied:?}");
 
     let permitting = authorizer(&[(
         "org-task-self-read",
         r#"permit(principal is Task, action == Action::"task::read", resource is Task) when { resource == principal };"#,
     )]);
-    let allowed = permitting.authorize(&own_record());
+    let allowed = permitting.evaluate(&own_record());
     assert!(allowed.allowed, "an org permit applies, got {allowed:?}");
 }
 
 #[test]
 fn ids_with_cedar_metacharacters_are_plain_ids() {
     let authz = authorizer(&[]);
-    let decision = authz.authorize(&request(
+    let decision = authz.evaluate(&request(
         user("seven30", r#"sh"d\rch"#, &[r#"re"viewers"#]),
         Action::TaskRead,
         task_resource("seven30", "user:shdrch"),

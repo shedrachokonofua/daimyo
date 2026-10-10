@@ -703,7 +703,7 @@ impl Controller {
         shutdown: &CancellationToken,
         on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
     ) where
-        K: kube::Resource<DynamicType = ()>
+        K: Mirrored
             + Clone
             + DeserializeOwned
             + std::fmt::Debug
