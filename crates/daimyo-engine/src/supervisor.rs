@@ -12,10 +12,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, A2aError, A2aStream, StreamItem, Terminal};
 use daimyo_config::CompiledRevision;
-use daimyo_launcher::{Handle, LaunchSpec};
+use daimyo_launcher::{Handle, JournalRestore, LaunchSpec};
 use daimyo_store::tasks::{self, TaskPatch};
 use daimyo_store::{StoreError, revisions, task_events};
-use daimyo_types::contract::{TaskContext, TaskMessage, env, ports};
+use daimyo_types::contract::{TaskContext, TaskMessage, TaskResume, env, ports};
 use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::TaskId;
@@ -38,6 +38,8 @@ const LAUNCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 
 /// The longest wait between two launch attempts the cluster had no capacity for.
 const LAUNCH_RETRY_MAX: Duration = Duration::from_secs(15);
+/// How often a durable task's sidecar archives its journal (§8.7).
+const JOURNAL_INTERVAL_SECS: u64 = 5;
 
 /// Outcome of supervising one task.
 #[derive(Debug)]
@@ -138,6 +140,9 @@ struct Supervisor {
     /// backend still reports the instance alive; steady-state consumption
     /// never retries and treats a break as the instance being gone.
     reattached: u8,
+    /// The resume context the relaunched agent receives (§8.7); `None` on a
+    /// first launch.
+    resume: Option<TaskResume>,
 }
 
 impl Supervisor {
@@ -172,6 +177,7 @@ impl Supervisor {
             relayed: 0,
             skip_replayed: 0,
             reattached: 0,
+            resume: None,
         })
     }
 
@@ -275,7 +281,10 @@ impl Supervisor {
                     .await;
             }
         };
-        let spec = self.launch_spec(grants, files);
+        // A durable task journals from its first launch: the journal is the
+        // recovery point a later resume restores (§8.7).
+        let grants = self.with_journal_sink(grants, 1, None).await;
+        let spec = self.launch_spec(grants, files, None);
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
@@ -452,11 +461,11 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
-            return self.lost().await;
+            return self.lost_or_resume(shutdown).await;
         };
         let url = match self.deps.backend.locate(&handle).await {
             Ok(Some(url)) => url,
-            Ok(None) => return self.lost().await,
+            Ok(None) => return self.lost_or_resume(shutdown).await,
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
@@ -476,7 +485,7 @@ impl Supervisor {
             Ok(stream) => stream,
             Err(err) => {
                 warn!(error = %err, "reattach failed; the instance is treated as gone");
-                return self.lost().await;
+                return self.lost_or_resume(shutdown).await;
             }
         };
         // The resubscribe's opening item is the replayed A2A task, already
@@ -572,9 +581,9 @@ impl Supervisor {
                             }
                         }
                         Some(Err(err)) => {
-                            return self.stream_severed(err).await;
+                            return self.stream_severed(err, shutdown).await;
                         }
-                        None => return self.lost().await,
+                        None => return self.lost_or_resume(shutdown).await,
                     }
                 }
             }
@@ -595,19 +604,20 @@ impl Supervisor {
     async fn stream_severed(
         &mut self,
         err: daimyo_a2a::A2aError,
+        shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let relayed = self.relayed;
         if self.reattached > 0 {
             warn!(error = %err, relayed, "stream failed; the instance is treated as gone");
-            return self.lost().await;
+            return self.lost_or_resume(shutdown).await;
         }
         if self.row.a2a_task_id.is_none() {
             warn!(error = %err, relayed, "stream failed before the A2A task id was recorded; the instance is treated as gone");
-            return self.lost().await;
+            return self.lost_or_resume(shutdown).await;
         }
         let alive = match self.row.backend_handle.clone().map(Handle) {
             Some(handle) => self.deps.backend.locate(&handle).await,
-            None => return self.lost().await,
+            None => return self.lost_or_resume(shutdown).await,
         };
         match alive {
             Ok(Some(_)) => {
@@ -617,7 +627,7 @@ impl Supervisor {
             }
             Ok(None) => {
                 warn!(error = %err, relayed, "stream failed and the instance is gone");
-                self.lost().await
+                self.lost_or_resume(shutdown).await
             }
             Err(locate_err) => Err(StepError::Failed(locate_err.to_string())),
         }
@@ -1066,6 +1076,235 @@ impl Supervisor {
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
 
+    /// The instance is gone: resume a durable task with budget left, else end
+    /// it `lost` (§8.5, §8.7).
+    ///
+    /// Only a confirmed-gone instance resumes — a live one whose stream broke
+    /// reattaches or ends `lost` exactly as before, so an agent is never
+    /// executed twice.
+    async fn lost_or_resume(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        if self.row.state == TaskState::Running
+            && self
+                .compiled
+                .durability
+                .is_some_and(|durability| durability.resumes())
+            && !self.past_deadline()
+            && self.row.resumes_used < self.resume_budget()
+        {
+            let gone = match self.row.backend_handle.clone().map(Handle) {
+                Some(handle) => matches!(self.deps.backend.locate(&handle).await, Ok(None)),
+                None => true,
+            };
+            if gone {
+                // Boxed: resume() ends in consume_stream(), which is where a
+                // severed stream starts this path — an async cycle.
+                return Box::pin(self.resume(shutdown)).await;
+            }
+        }
+        self.lost().await
+    }
+
+    /// The resumes the task's revision allows (§8.7).
+    fn resume_budget(&self) -> i32 {
+        self.compiled
+            .durability
+            .map(|durability| i32::from(durability.max_resumes_or_default()))
+            .unwrap_or(0)
+    }
+
+    /// Relaunches a durable task on a new pod from its journal (§8.7).
+    ///
+    /// The task stays `running`: a resume is invisible to the §8.1 diagram,
+    /// and the agent continues the conversation its journal recorded. The
+    /// budget is spent in the transaction that records the resume event, so
+    /// the count survives replica changes; the grants are the ones the lost
+    /// pod held — same task id, token lineage and model budget — with the
+    /// journal sink of the new pod on top.
+    async fn resume(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let task = self.task_id()?;
+        let used = {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+            let used = tasks::bump_resumes(&mut tx, &task)
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+            let cloud = self.events.resumed(used);
+            let subject = self.events.event_subject();
+            task_events::append_progress(&mut tx, &task, cloud, &subject)
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+            used
+        };
+        self.row.resumes_used = used;
+        warn!(
+            task_id = %task,
+            resume = used,
+            "the instance is gone; resuming the durable task from its journal"
+        );
+        // The journal: the recovery point, the call the crash interrupted,
+        // and the presigned restore of the chain. A journal that cannot be
+        // read relaunches the task without a restore: the agent starts over
+        // from its input, which is what a non-durable task would have lost.
+        let prefix = daimyo_archive::journal::task_prefix(
+            &self.row.project,
+            &self.row.agent,
+            &self.row.id,
+            self.row.created_at,
+        );
+        let bucket = crate::journal::org_bucket(&self.deps, &self.row.org_id)
+            .await
+            .map_err(StepError::Failed)?;
+        let mut resume_ctx = None;
+        let mut restore = None;
+        let mut start_sequence = 1_u64;
+        if let Some(bucket) = bucket.as_deref() {
+            if let Some(manifest) = crate::journal::read_manifest(&self.deps, bucket, &prefix).await
+            {
+                let interrupted =
+                    crate::journal::interrupted_call(&self.deps, bucket, &manifest, None).await;
+                restore = crate::journal::restore(&self.deps, bucket, &prefix, &manifest).await;
+                start_sequence = manifest.last_sequence + 1;
+                resume_ctx = Some(TaskResume {
+                    last_event: manifest.last_sequence,
+                    interrupted,
+                    journal: prefix.clone(),
+                });
+            } else {
+                resume_ctx = Some(TaskResume {
+                    last_event: 0,
+                    interrupted: None,
+                    journal: prefix.clone(),
+                });
+            }
+        }
+        // The grants: the set the lost pod held, read back from its Secret.
+        // A Secret that is gone (reaped, or a backend that cannot read it)
+        // falls back to a fresh mint — a new model key with the same budget.
+        let old_handle = self.row.backend_handle.clone().map(Handle);
+        let mut grants = match &old_handle {
+            Some(handle) => match self.deps.backend.read_grants(handle).await {
+                Ok(grants) => Some(grants),
+                Err(err) => {
+                    warn!(error = %err, "the minted grants were unreadable; minting a fresh set");
+                    None
+                }
+            },
+            None => None,
+        };
+        if grants.is_none() {
+            grants = Some(self.mint_grants().await?);
+        }
+        let grants = self
+            .with_journal_sink(
+                grants.expect("set above"),
+                start_sequence,
+                resume_ctx.as_ref(),
+            )
+            .await;
+        // The leftovers of the lost pod go before the relaunch reuses its
+        // names; the grants were just read back, so nothing is lost with them.
+        if let Some(handle) = old_handle
+            && let Err(err) = self.deps.backend.finish(&handle).await
+        {
+            warn!(error = %err, "cleaning up the lost pod failed");
+        }
+        // The journal restore carries the workspace the inputs landed in; a
+        // relaunch without one re-fetches them (§11c.2).
+        let files = if restore.is_some() {
+            None
+        } else {
+            match crate::files::presign_inputs(&self.deps, &self.context.org, &self.row.files).await
+            {
+                Ok(files) => files,
+                Err(err) => {
+                    warn!(error = %err, "presigning the file inputs for the resume failed");
+                    None
+                }
+            }
+        };
+        let spec = self.launch_spec(grants, files, restore);
+        let (handle, url) = match self.start_instance(&spec, shutdown).await? {
+            Launch::Started(started) => started,
+            Launch::Ended(outcome) => return Ok(outcome),
+        };
+        self.persist_handle(&handle).await?;
+        self.resume = resume_ctx;
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url)
+            .with_traceparent(self.trace.traceparent());
+        match client.message_stream(&self.message()).await {
+            Ok(stream) => self.consume_stream(client, stream, shutdown).await,
+            Err(A2aError::Rpc { code, message }) => {
+                warn!(code, %message, "the agent refused the resumed task stream");
+                self.transition_noted(TaskInput::AgentFailed, TaskPatch::default(), Some(message))
+                    .await?;
+                Ok(SuperviseOutcome::Terminal(self.row.state))
+            }
+            Err(err) => self.fail_start(&err).await,
+        }
+    }
+
+    /// Attaches the journal sink to `grants` when the task's revision resumes
+    /// on loss (§8.7).
+    ///
+    /// A sink that cannot be built — no bucket, no server storage credential —
+    /// leaves the task running without a journal; a later loss then ends it
+    /// `lost` with nothing to restore, which the warning names.
+    async fn with_journal_sink(
+        &self,
+        grants: GrantsFile,
+        start_sequence: u64,
+        resume: Option<&TaskResume>,
+    ) -> GrantsFile {
+        let Some(durability) = self.compiled.durability else {
+            return grants;
+        };
+        if !durability.resumes() {
+            return grants;
+        }
+        let prefix = daimyo_archive::journal::task_prefix(
+            &self.row.project,
+            &self.row.agent,
+            &self.row.id,
+            self.row.created_at,
+        );
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            warn!("no journal sink: the store is unreachable");
+            return grants;
+        };
+        match self
+            .deps
+            .broker
+            .journal_sink(
+                &mut tx,
+                &self.context,
+                prefix,
+                JOURNAL_INTERVAL_SECS,
+                start_sequence,
+                resume.and_then(|resume| resume.interrupted.clone()),
+            )
+            .await
+        {
+            Ok(sink) => grants.with_journal(sink),
+            Err(err) => {
+                warn!(error = %err, "no journal sink for the durable task");
+                grants
+            }
+        }
+    }
+
     /// The backend instance is gone and no terminal event arrived (§8.5).
     ///
     /// From `admitted` the only conforming route is through `starting`, so the
@@ -1380,10 +1619,12 @@ impl Supervisor {
 
     /// The message the agent receives (§13.2).
     fn message(&self) -> TaskMessage {
+        let mut task = self.context.clone();
+        task.resume = self.resume.clone();
         TaskMessage {
             operation: self.context_operation(),
             input: self.row.input.clone(),
-            task: self.context.clone(),
+            task,
         }
     }
 
@@ -1410,7 +1651,15 @@ impl Supervisor {
     }
 
     /// The launch spec for this task.
-    fn launch_spec(&self, grants: GrantsFile, files: Option<String>) -> LaunchSpec {
+    fn launch_spec(
+        &self,
+        grants: GrantsFile,
+        files: Option<String>,
+        journal_restore: Option<JournalRestore>,
+    ) -> LaunchSpec {
+        // The sidecar journals through a read-only workspace mount; a pod
+        // with a journal sink always gets it (§8.7).
+        let journalled = grants.journal.is_some();
         LaunchSpec {
             task: self.context.clone(),
             image: self.compiled.image.clone(),
@@ -1422,8 +1671,9 @@ impl Supervisor {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.context.org),
             restore: None,
+            journal_restore,
             files,
-            workspace_readonly_in_sidecar: false,
+            workspace_readonly_in_sidecar: journalled,
         }
     }
 }
@@ -1552,6 +1802,9 @@ fn agent_env(
         if let Some(region) = region {
             vars.insert(env::AWS_REGION.to_owned(), region);
         }
+    }
+    if grants.journal.is_some() {
+        vars.insert(env::JOURNAL.to_owned(), "1".to_owned());
     }
     vars
 }

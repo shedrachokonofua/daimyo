@@ -398,6 +398,7 @@ async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectNa
         grants: Vec::new(),
         sandboxes: Vec::new(),
         calls: Vec::new(),
+        tool_policies: None,
         durability: None,
         config: Some(ConfigRef {
             bundle: "marrow".into(),

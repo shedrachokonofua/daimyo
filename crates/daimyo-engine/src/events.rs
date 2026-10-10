@@ -1,8 +1,8 @@
 //! The CloudEvents a task emits (§12.1).
 
 use daimyo_types::events::{
-    CloudEvent, TASK_ARTIFACT_V1, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind, source,
-    task_subject,
+    CloudEvent, TASK_ARTIFACT_V1, TASK_EVENT_V1, TASK_RESUMED_V1, TASK_STATE_V1, TaskSubjectKind,
+    source, task_subject,
 };
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
 use daimyo_types::task::{FailureReason, TaskState};
@@ -50,6 +50,18 @@ impl TaskEvents {
             TASK_EVENT_V1,
             0,
             data.clone(),
+        )
+    }
+
+    /// A `daimyo.task.resumed.v1` event: a durable task was relaunched from
+    /// its journal (§8.7). `attempt` is the resume's number, from 1.
+    pub fn resumed(&self, attempt: i32) -> CloudEvent {
+        CloudEvent::new(
+            source(&self.org, &self.project),
+            self.subject(),
+            TASK_RESUMED_V1,
+            0,
+            json!({ "attempt": attempt }),
         )
     }
 

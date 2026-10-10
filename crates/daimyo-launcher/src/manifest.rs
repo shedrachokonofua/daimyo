@@ -16,7 +16,7 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use daimyo_types::contract::env;
 use daimyo_types::grants::GrantsFile;
 
-use crate::spec::{KataConfig, LaunchSpec};
+use crate::spec::{JournalRestore, KataConfig, LaunchSpec};
 
 /// Label carrying the org name.
 pub const LABEL_ORG: &str = "daimyo.shdr.ch/org";
@@ -75,6 +75,8 @@ const SPOOL_VOLUME: &str = "sidecar-spool";
 const SPOOL_MOUNT: &str = "/sidecar-spool";
 /// Name of the restore init container, ahead of the native sidecar.
 const RESTORE_CONTAINER: &str = "restore-workspace";
+/// Name of the journal-restore init container, after the workspace restore (§8.7).
+const RESTORE_JOURNAL_CONTAINER: &str = "restore-journal";
 /// Name of the init container that fetches a task's file inputs (§11c.2).
 pub const INPUTS_CONTAINER: &str = "fetch-inputs";
 
@@ -173,6 +175,9 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     if spec.restore.is_some() {
         init.push(restore(cfg, &sidecar_image, spec));
     }
+    if let Some(journal) = &spec.journal_restore {
+        init.push(restore_journal(cfg, &sidecar_image, journal));
+    }
     if spec.files.is_some() {
         init.push(fetch_inputs(cfg, &sidecar_image, spec));
     }
@@ -182,7 +187,10 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
         config_volume(spec),
         workspace_volume(spec),
     ];
-    if spec.workspace_readonly_in_sidecar || spec.restore.is_some() {
+    if spec.workspace_readonly_in_sidecar
+        || spec.restore.is_some()
+        || spec.journal_restore.is_some()
+    {
         volumes.push(spool_volume());
     }
     Pod {
@@ -300,6 +308,54 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
             "--dir",
             WORKSPACE_MOUNT,
         ])),
+        env: Some(vec![EnvVar {
+            name: "DAIMYO_SIDECAR_SPOOL".to_owned(),
+            value: Some(SPOOL_MOUNT.to_owned()),
+            value_from: None,
+        }]),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: WORKSPACE_VOLUME.to_owned(),
+                mount_path: WORKSPACE_MOUNT.to_owned(),
+                read_only: Some(false),
+                ..VolumeMount::default()
+            },
+            VolumeMount {
+                name: SPOOL_VOLUME.to_owned(),
+                mount_path: SPOOL_MOUNT.to_owned(),
+                read_only: Some(false),
+                ..VolumeMount::default()
+            },
+        ]),
+        resources: Some(small_resources()),
+        ..Container::default()
+    }
+}
+
+/// Init container that replays a journal chain before the agent starts (§8.7).
+///
+/// It shares the sidecar image and writes into the workspace emptyDir; the
+/// spool holds each download. The engine presigned one GET for the manifest
+/// and one per archive of the chain it names, so the container needs no
+/// credential of its own and cannot reach outside the URLs it was handed.
+fn restore_journal(cfg: &KataConfig, image: &str, journal: &JournalRestore) -> Container {
+    let mut args = vec![
+        "restore-journal".to_owned(),
+        "--manifest".to_owned(),
+        journal.manifest.as_str().to_owned(),
+    ];
+    for url in &journal.objects {
+        args.push("--object".to_owned());
+        args.push(url.as_str().to_owned());
+    }
+    args.push("--dir".to_owned());
+    args.push(WORKSPACE_MOUNT.to_owned());
+    Container {
+        name: RESTORE_JOURNAL_CONTAINER.to_owned(),
+        image: Some(image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(sidecar_argv(&args)),
         env: Some(vec![EnvVar {
             name: "DAIMYO_SIDECAR_SPOOL".to_owned(),
             value: Some(SPOOL_MOUNT.to_owned()),

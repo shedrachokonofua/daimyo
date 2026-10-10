@@ -87,6 +87,16 @@ impl Backend for FakeBackend {
         Ok((Handle(serde_json::json!({ "task": task, "url": url })), url))
     }
 
+    async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
+        let task = task_of(handle)?;
+        self.grants
+            .lock()
+            .expect("fake backend lock")
+            .get(&task)
+            .cloned()
+            .ok_or_else(|| LaunchError::Handle(format!("task {task} has no grants")))
+    }
+
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let task = task_of(handle)?;
         Ok(self

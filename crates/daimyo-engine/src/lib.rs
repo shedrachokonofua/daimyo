@@ -16,6 +16,7 @@ mod deps;
 mod engine;
 mod events;
 pub mod files;
+pub(crate) mod journal;
 mod machine;
 mod metrics;
 mod outcome;

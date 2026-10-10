@@ -7,9 +7,9 @@ use chrono::{DateTime, Duration, Utc};
 use daimyo_identity::{TaskClaims, TaskTokenIssuer};
 use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
-use daimyo_types::contract::TaskContext;
+use daimyo_types::contract::{InterruptedToolCall, TaskContext};
 use daimyo_types::crd::{GrantSpec, McpAuth, McpGrant};
-use daimyo_types::grants::{GrantsFile, IssuedGrant, McpCredential, SecretString};
+use daimyo_types::grants::{GrantsFile, IssuedGrant, JournalSink, McpCredential, SecretString};
 use daimyo_types::ids::{OperationName, OrgName, TaskId};
 use daimyo_types::principal::Actor;
 use daimyo_types::tool_policy::{
@@ -603,6 +603,38 @@ impl Broker {
             prefixes,
             access_key_id: storage.access_key_id.clone(),
             secret_access_key: SecretString::new(storage.secret_access_key.clone()),
+        })
+    }
+    /// The journal sink of a durable task's or a session's pod (§8.7).
+    ///
+    /// Not a grant: nothing is minted or recorded, and the sidecar may write
+    /// only under `prefix` — but it signs with the same server-held org
+    /// credential an `s3` grant re-signs with, from the same source.
+    pub async fn journal_sink(
+        &self,
+        conn: &mut PgConnection,
+        context: &TaskContext,
+        prefix: String,
+        interval_secs: u64,
+        start_sequence: u64,
+        guard: Option<InterruptedToolCall>,
+    ) -> Result<JournalSink> {
+        let storage = self.cfg.storage.as_ref().ok_or_else(|| {
+            BrokerError::Model("the server has no S3 credential to journal with".to_owned())
+        })?;
+        let bucket = org_bucket(conn, &context.org).await?.ok_or_else(|| {
+            BrokerError::Model(format!("org {} has no storage bucket", context.org))
+        })?;
+        Ok(JournalSink {
+            endpoint: storage.endpoint.clone(),
+            region: storage.region.clone(),
+            bucket,
+            prefix,
+            access_key_id: storage.access_key_id.clone(),
+            secret_access_key: SecretString::new(storage.secret_access_key.clone()),
+            interval_secs,
+            start_sequence,
+            resume_guard: guard,
         })
     }
 }

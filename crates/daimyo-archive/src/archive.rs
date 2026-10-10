@@ -346,3 +346,45 @@ pub fn validate_name(name: &str) -> Result<()> {
         })
     }
 }
+
+/// Reads one journal object of the org bucket; `None` when it does not exist.
+///
+/// The engine reads a journal's manifest and its last event segment with
+/// this; presigned URLs are not needed server-side (§8.7).
+pub async fn read_object(stores: &ObjectStores, bucket: &str, key: &str) -> Result<Option<Bytes>> {
+    let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
+    match store.get(&Path::from(key)).await {
+        Ok(data) => Ok(Some(data.bytes().await?)),
+        Err(error) if matches!(&error, object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Presigns a GET of one object, for a journal restore init container (§8.7).
+pub async fn presign_get_object(
+    stores: &ObjectStores,
+    bucket: &str,
+    key: &str,
+    ttl: std::time::Duration,
+) -> Result<url::Url> {
+    use object_store::signer::Signer;
+    let store = stores.for_bucket(bucket)?;
+    let url = store
+        .signed_url(http::Method::GET, &Path::from(key), ttl)
+        .await?;
+    Ok(url)
+}
+
+/// Writes one object of the org bucket (§8.7).
+///
+/// The engine plants journal objects with this in tests, and a fork writes
+/// its own manifest with it.
+pub async fn write_object(
+    stores: &ObjectStores,
+    bucket: &str,
+    key: &str,
+    bytes: Bytes,
+) -> Result<()> {
+    let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
+    put_bytes(&store, key, bytes).await
+}

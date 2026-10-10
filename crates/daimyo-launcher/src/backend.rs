@@ -29,6 +29,18 @@ pub trait Backend: Send + Sync {
     /// Returns the handle to persist and the base URL the engine opens the A2A
     /// stream against.
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError>;
+    /// The grants file the task's sidecar holds, read back from the cluster.
+    ///
+    /// A durable task's resume relaunches with the same task id, token
+    /// lineage and grants (§8.7): the engine reads the minted file back
+    /// instead of minting a second set, so the model key's budget and the
+    /// task token's identity span every attempt. Backends that cannot read
+    /// it back answer an error, and the caller falls back to a fresh mint.
+    async fn read_grants(&self, _handle: &Handle) -> Result<GrantsFile, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend cannot read the grants back".to_owned(),
+        ))
+    }
 
     /// The agent's base URL, or `None` when the task is gone (adoption → `lost`).
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError>;

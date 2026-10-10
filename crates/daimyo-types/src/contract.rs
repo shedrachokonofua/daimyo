@@ -251,6 +251,8 @@ pub mod env {
     pub const WORKSPACE: &str = "DAIMYO_WORKSPACE";
     /// Path of the resolved config bundle, `/run/config/bundle.json`.
     pub const CONFIG: &str = "DAIMYO_CONFIG";
+    /// `1` when the pod journals its progress (§8.7); absent otherwise.
+    pub const JOURNAL: &str = "DAIMYO_JOURNAL";
     /// W3C trace context of the task's root span, on the agent and the sidecar.
     pub const TRACEPARENT: &str = "TRACEPARENT";
     /// OTLP/HTTP traces endpoint the sidecar exports its proxy spans to,

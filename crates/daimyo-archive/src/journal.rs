@@ -33,6 +33,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use crate::archive::{presign_get_object as presign_get, read_object, write_object};
+
 /// The manifest object's key inside a journal prefix.
 pub const MANIFEST_KEY: &str = "manifest.json";
 

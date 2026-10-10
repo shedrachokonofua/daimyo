@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::Resources;
 use daimyo_types::grants::GrantsFile;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
@@ -37,6 +37,10 @@ pub struct LaunchSpec {
     /// `daimyo-sidecar restore` into `/workspace` before the agent starts (§11a.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore: Option<Url>,
+    /// The journal chain a relaunched pod restores before the agent starts
+    /// (§8.7); `None` on a first launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_restore: Option<JournalRestore>,
     /// File inputs fetched into `/workspace/inputs` before the agent starts
     /// (§11c.2): each entry is a presigned GET and the relative path it
     /// lands at, as JSON `[{"url", "path"}]`.
@@ -47,6 +51,21 @@ pub struct LaunchSpec {
     /// Session pods set this; one-shot tasks leave the sidecar off the workspace.
     #[serde(default)]
     pub workspace_readonly_in_sidecar: bool,
+}
+
+/// The presigned journal objects a relaunched pod restores (§8.7).
+///
+/// The engine reads the journal's manifest, presigns a GET for the manifest
+/// and for every archive of the chain it names, and hands the URLs to the
+/// `restore-journal` init container: the same presigned-restore path as
+/// sessions (§11a.2), so the VM never holds an S3 credential for the restore.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct JournalRestore {
+    /// Presigned GET of the journal's `manifest.json`.
+    pub manifest: Url,
+    /// Presigned GETs of the chain's archives; the container matches each to
+    /// its manifest entry by the key its path ends with.
+    pub objects: Vec<Url>,
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -62,6 +81,10 @@ impl std::fmt::Debug for LaunchSpec {
             .field("sidecar_image", &self.sidecar_image)
             .field("namespace", &self.namespace)
             .field("restore", &self.restore.as_ref().map(|_| "<url>"))
+            .field(
+                "journal_restore",
+                &self.journal_restore.as_ref().map(|_| "<urls>"),
+            )
             .field("files", &self.files.as_ref().map(|_| "<files>"))
             .field(
                 "workspace_readonly_in_sidecar",

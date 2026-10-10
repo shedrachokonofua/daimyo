@@ -111,6 +111,29 @@ impl Backend for KataPodBackend {
         }
     }
 
+    async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
+        let handle = PodHandle::from_handle(handle)?;
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &handle.namespace);
+        let secret = secrets
+            .get(&handle.secret)
+            .await
+            .map_err(LaunchError::Kubernetes)?;
+        let bytes = secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(manifest::GRANTS_KEY))
+            .map(|encoded| encoded.0.clone())
+            .ok_or_else(|| {
+                LaunchError::Handle(format!(
+                    "secret {} carries no {}",
+                    handle.secret,
+                    manifest::GRANTS_KEY
+                ))
+            })?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            LaunchError::Handle(format!("the stored grants file does not parse: {error}"))
+        })
+    }
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let handle = PodHandle::from_handle(handle)?;
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
