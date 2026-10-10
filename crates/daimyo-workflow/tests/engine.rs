@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_store::workflow_runs::WorkflowRunState;
-use daimyo_store::workflow_steps::WorkflowStepState;
+use daimyo_store::workflow_steps::{WorkflowStepRow, WorkflowStepState};
 use daimyo_store::{Store, outbox, workflow_runs, workflow_steps, workflows};
 use daimyo_types::crd::WorkflowSpec;
 use daimyo_types::events::CloudEvent;
@@ -82,6 +82,10 @@ struct FakeInner {
     tasks: HashMap<String, FakeTask>,
     by_key: HashMap<String, String>,
     starts: Vec<String>,
+    /// Operations task admission refuses with `invalid-input`.
+    refused: Vec<String>,
+    /// Tasks canceled through [`TaskLauncher::cancel_task`].
+    canceled: Vec<String>,
 }
 
 struct FakeTask {
@@ -101,6 +105,8 @@ impl FakeLauncher {
                 tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 starts: Vec::new(),
+                refused: Vec::new(),
+                canceled: Vec::new(),
             }),
         })
     }
@@ -140,6 +146,23 @@ impl FakeLauncher {
     fn starts(&self) -> Vec<String> {
         self.inner.lock().expect("lock").starts.clone()
     }
+
+    /// Makes task admission refuse every start of an operation, as a 422.
+    fn refuse(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .refused
+            .push(key.to_owned());
+    }
+
+    fn state(&self, task: &str) -> TaskState {
+        self.inner.lock().expect("lock").tasks[task].state
+    }
+
+    fn canceled(&self) -> Vec<String> {
+        self.inner.lock().expect("lock").canceled.clone()
+    }
 }
 
 #[async_trait]
@@ -157,6 +180,12 @@ impl TaskLauncher for FakeLauncher {
         }
         let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
+        if inner.refused.contains(&key) {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "input does not match the schema of {}",
+                req.operation
+            )));
+        }
         let output = inner.scripts.get(&key).cloned().unwrap_or(Value::Null);
         let held = inner.held.get(&key).copied().unwrap_or(false);
         inner.tasks.insert(
@@ -190,6 +219,19 @@ impl TaskLauncher for FakeLauncher {
             .is_terminal()
             .then(|| existing.output.clone());
         Ok((existing.state, value))
+    }
+
+    async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        let existing = inner
+            .tasks
+            .get_mut(task.as_str())
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        if !existing.state.is_terminal() {
+            existing.state = TaskState::Canceled;
+            inner.canceled.push(task.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -437,6 +479,76 @@ async fn step_output(store: &Store, wfrun: &str, path: &str) -> Option<Value> {
         .filter(|row| row.step_path == path)
         .max_by_key(|row| row.attempt)
         .and_then(|row| row.output)
+}
+
+/// The latest attempt of the step at `path`.
+async fn step_row(store: &Store, wfrun: &str, path: &str) -> WorkflowStepRow {
+    let mut tx = store.engine_tx().await.expect("tx");
+    workflow_steps::list_by_run(&mut tx, wfrun)
+        .await
+        .expect("steps")
+        .into_iter()
+        .filter(|row| row.step_path == path)
+        .max_by_key(|row| row.attempt)
+        .unwrap_or_else(|| panic!("no step {path}"))
+}
+
+async fn run_row(store: &Store, id: &str) -> workflow_runs::WorkflowRunRow {
+    let mut tx = store.engine_tx().await.expect("tx");
+    workflow_runs::get(&mut tx, id)
+        .await
+        .expect("get")
+        .expect("row")
+}
+
+/// Step paths of `wfrun` that have a timer due exactly `seconds` after the
+/// step started: the durable form of a step `timeout`.
+async fn timeout_timers(store: &Store, wfrun: &str, seconds: f64) -> Vec<String> {
+    let mut tx = store.engine_tx().await.expect("tx");
+    sqlx::query_scalar(
+        "SELECT s.step_path FROM timers t JOIN workflow_steps s \
+           ON t.target_id = s.workflow_run_id || '/' || s.step_path \
+         WHERE s.workflow_run_id = $1 AND t.fired_at IS NULL \
+           AND t.due_at = s.started_at + make_interval(secs => $2) \
+         ORDER BY s.step_path",
+    )
+    .bind(wfrun)
+    .bind(seconds)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("timers")
+}
+
+/// Lets a run's step timeouts pass: running steps started an hour ago and
+/// its timers are due. The advance flag is cleared, so only a fired timer
+/// can wake the run again.
+async fn elapse(store: &Store, wfrun: &str) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    for statement in [
+        "UPDATE workflow_steps SET started_at = now() - interval '1 hour' \
+         WHERE workflow_run_id = $1 AND state = 'running'",
+        "UPDATE timers SET due_at = now() - interval '1 second' \
+         WHERE target_id LIKE $1 || '/%' AND fired_at IS NULL",
+        "UPDATE workflow_runs SET needs_advance = false WHERE id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(wfrun)
+            .execute(&mut *tx)
+            .await
+            .expect("elapse");
+    }
+    tx.commit().await.expect("commit");
+}
+
+async fn open_waits(store: &Store, wfrun: &str) -> i64 {
+    let mut tx = store.engine_tx().await.expect("tx");
+    sqlx::query_scalar(
+        "SELECT count(*) FROM event_waits WHERE workflow_run_id = $1 AND matched_at IS NULL",
+    )
+    .bind(wfrun)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("waits")
 }
 
 #[tokio::test]
@@ -1337,8 +1449,427 @@ async fn wait_event_completes_on_a_matching_event() {
         .await
         .expect("match");
     assert_eq!(matched, 1);
+    // The step's output is the event itself (§11.1).
+    let output = step_output(&world.store, &id, "steps.deployed")
+        .await
+        .expect("output");
+    assert_eq!(output["id"], json!(event.id));
+    assert_eq!(output["subject"], json!("daimyo.seven30.ext.ci"));
+    assert_eq!(output["data"], json!({"status": "ok"}));
+    assert_eq!(output["time"], serde_json::to_value(event.time).unwrap());
     let state = world.drain(&id, 4).await;
     assert_eq!(state, WorkflowRunState::Succeeded);
+}
+
+#[tokio::test]
+async fn a_failing_wait_filter_does_not_block_other_waits() {
+    let world = World::new(&[]).await;
+    let waiting = |filter: &str| {
+        spec(json!([{
+            "id": "deployed",
+            "waitEvent": {"subject": "daimyo.seven30.ext.ci", "filter": filter}
+        }]))
+    };
+    world
+        .mirror("strict", waiting("event.data.other == 1"))
+        .await;
+    world
+        .mirror("loose", waiting("event.data.status == \"ok\""))
+        .await;
+    // `strict` waits first, so its filter is evaluated first.
+    let strict = world.start("strict", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &strict)
+        .await
+        .expect("strict waiting");
+    let loose = world.start("loose", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &loose)
+        .await
+        .expect("loose waiting");
+    let event = |data: Value| {
+        CloudEvent::new(
+            "/orgs/seven30/projects/siege",
+            "daimyo.seven30.ext.ci",
+            "daimyo.ext.v1",
+            1,
+            data,
+        )
+    };
+    // `event.data.other` is missing: the strict filter errors, which is no
+    // match for it and no obstacle for the loose wait.
+    let matched = world
+        .engine()
+        .on_event(
+            &ORG.parse().unwrap(),
+            "daimyo.seven30.ext.ci",
+            &event(json!({"status": "ok"})),
+        )
+        .await
+        .expect("a filter error is not an on_event error");
+    assert_eq!(matched, 1);
+    assert_eq!(world.drain(&loose, 4).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_state(&world.store, &strict, "steps.deployed").await,
+        Some(WorkflowStepState::Running)
+    );
+    assert_eq!(open_waits(&world.store, &strict).await, 1);
+    let matched = world
+        .engine()
+        .on_event(
+            &ORG.parse().unwrap(),
+            "daimyo.seven30.ext.ci",
+            &event(json!({"status": "ok", "other": 1})),
+        )
+        .await
+        .expect("match");
+    assert_eq!(matched, 1);
+    assert_eq!(world.drain(&strict, 4).await, WorkflowRunState::Succeeded);
+}
+
+#[tokio::test]
+async fn canceling_a_run_cancels_its_step_tasks_and_child_runs() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("siege/slow");
+    world
+        .mirror("child", spec(json!([agent("deep", "slow", "{}")])))
+        .await;
+    world
+        .mirror(
+            "parent",
+            spec(json!([{
+                "id": "both",
+                "parallel": {"branches": [
+                    [agent("work", "slow", "{}")],
+                    [{"id": "sub", "workflow": {"workflow": "child"}}]
+                ]}
+            }])),
+        )
+        .await;
+    let id = world.start("parent", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("parent started");
+    let sub = step_row(&world.store, &id, "steps.both.parallel.branches[1].sub").await;
+    let child = sub.input.expect("input")["child"]
+        .as_str()
+        .expect("child id")
+        .to_owned();
+    daimyo_workflow::advance_until_idle(&world.deps, &child)
+        .await
+        .expect("child started");
+    let work = step_row(&world.store, &id, "steps.both.parallel.branches[0].work")
+        .await
+        .task_id
+        .expect("work task");
+    let deep = step_row(&world.store, &child, "steps.deep")
+        .await
+        .task_id
+        .expect("deep task");
+    assert_eq!(world.launcher.state(&work), TaskState::Running);
+    assert_eq!(world.launcher.state(&deep), TaskState::Running);
+
+    let view = world.admission().cancel(&user(), &id).await.expect("cancel");
+    assert_eq!(view.state, "canceled");
+    assert_eq!(world.launcher.state(&work), TaskState::Canceled);
+    assert_eq!(world.launcher.state(&deep), TaskState::Canceled);
+    let mut canceled = world.launcher.canceled();
+    canceled.sort();
+    let mut expected = vec![work, deep];
+    expected.sort();
+    assert_eq!(canceled, expected, "each task is canceled once");
+    for (run, path) in [
+        (&id, "steps.both.parallel.branches[0].work"),
+        (&id, "steps.both.parallel.branches[1].sub"),
+        (&child, "steps.deep"),
+    ] {
+        let row = step_row(&world.store, run, path).await;
+        assert_eq!(row.state, WorkflowStepState::Canceled, "{path}");
+        assert_eq!(row.error.as_deref(), Some("canceled"), "{path}");
+    }
+    assert_eq!(
+        run_row(&world.store, &child).await.state,
+        WorkflowRunState::Canceled
+    );
+}
+
+#[tokio::test]
+async fn an_approval_timeout_is_a_timer_that_expires_it_and_runs_on_failure() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "expiring",
+            spec(json!([
+                {
+                    "id": "review",
+                    "timeout": "30s",
+                    "approval": {
+                        "title": "\"review\"",
+                        "assignees": ["user:nobody"],
+                        "form": {"type": "object"},
+                        "decisions": ["accept"]
+                    },
+                    "onFailure": {"id": "fallback", "timer": {"until": "\"2000-01-01T00:00:00Z\""}}
+                },
+                {
+                    "id": "after",
+                    "condition": "steps.review.state == \"failed\"",
+                    "then": [{"id": "noted", "timer": {"until": "\"2000-01-01T00:00:00Z\""}}]
+                }
+            ])),
+        )
+        .await;
+    let id = world.start("expiring", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("approval open");
+    assert_eq!(
+        timeout_timers(&world.store, &id, 30.0).await,
+        vec!["steps.review".to_owned()]
+    );
+    let approval = step_row(&world.store, &id, "steps.review")
+        .await
+        .approval_id
+        .expect("approval");
+
+    elapse(&world.store, &id).await;
+    let fired = daimyo_workflow::fire_due_timers(&world.deps)
+        .await
+        .expect("fire");
+    assert_eq!(fired, 1);
+    assert!(
+        run_row(&world.store, &id).await.needs_advance,
+        "the fired timer wakes the run"
+    );
+    assert_eq!(world.drain(&id, 6).await, WorkflowRunState::Succeeded);
+    let review = step_row(&world.store, &id, "steps.review").await;
+    assert_eq!(review.state, WorkflowStepState::Failed);
+    assert_eq!(review.error.as_deref(), Some("expired"));
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let approval = daimyo_store::approvals::get(&mut tx, &approval)
+        .await
+        .expect("get")
+        .expect("approval");
+    drop(tx);
+    assert_eq!(
+        approval.state,
+        daimyo_store::approvals::ApprovalState::Expired
+    );
+    assert_eq!(
+        step_state(&world.store, &id, "steps.review.onFailure.fallback").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+    assert_eq!(
+        step_state(&world.store, &id, "steps.after.then.noted").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn agent_and_wait_timeouts_are_timers_that_stop_the_step() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("siege/slow");
+    world
+        .mirror(
+            "stalled",
+            spec(json!([{
+                "id": "both",
+                "parallel": {"branches": [
+                    [{
+                        "id": "work",
+                        "timeout": "30s",
+                        "agent": {"agent": "siege", "operation": "slow", "input": "{}"}
+                    }],
+                    [{
+                        "id": "deployed",
+                        "timeout": "30s",
+                        "waitEvent": {"subject": "daimyo.seven30.ext.ci"}
+                    }]
+                ]}
+            }])),
+        )
+        .await;
+    let id = world.start("stalled", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("started");
+    assert_eq!(
+        timeout_timers(&world.store, &id, 30.0).await,
+        vec![
+            "steps.both.parallel.branches[0].work".to_owned(),
+            "steps.both.parallel.branches[1].deployed".to_owned(),
+        ]
+    );
+    let task = step_row(&world.store, &id, "steps.both.parallel.branches[0].work")
+        .await
+        .task_id
+        .expect("task");
+
+    elapse(&world.store, &id).await;
+    let fired = daimyo_workflow::fire_due_timers(&world.deps)
+        .await
+        .expect("fire");
+    assert_eq!(fired, 2);
+    assert!(run_row(&world.store, &id).await.needs_advance);
+    assert_eq!(world.drain(&id, 6).await, WorkflowRunState::Failed);
+    for path in [
+        "steps.both.parallel.branches[0].work",
+        "steps.both.parallel.branches[1].deployed",
+    ] {
+        let row = step_row(&world.store, &id, path).await;
+        assert_eq!(row.state, WorkflowStepState::Failed, "{path}");
+        assert_eq!(row.error.as_deref(), Some("timeout"), "{path}");
+    }
+    assert_eq!(world.launcher.state(&task), TaskState::Canceled);
+    assert_eq!(open_waits(&world.store, &id).await, 0);
+}
+
+#[tokio::test]
+async fn a_cel_error_in_a_step_input_fails_the_step_and_runs_on_failure() {
+    let world = World::new(&[
+        ("siege/cleanup", json!({"cleaned": true})),
+        ("siege/after", json!({"ok": true})),
+    ])
+    .await;
+    world
+        .mirror(
+            "broken-input",
+            spec(json!([
+                {
+                    "id": "work",
+                    "agent": {"agent": "siege", "operation": "boom", "input": "{\"text\": input.missing.field}"},
+                    "onFailure": {"id": "undo", "agent": {"agent": "siege", "operation": "cleanup", "input": "{}"}}
+                },
+                agent("after", "after", "{\"state\": steps.work.state}")
+            ])),
+        )
+        .await;
+    let id = world.start("broken-input", json!({})).await;
+    assert_eq!(world.drain(&id, 6).await, WorkflowRunState::Succeeded);
+    let work = step_row(&world.store, &id, "steps.work").await;
+    assert_eq!(work.state, WorkflowStepState::Failed);
+    let error = work.error.expect("error");
+    assert!(error.contains("missing"), "error names the CEL failure: {error}");
+    assert!(
+        !world
+            .launcher
+            .starts()
+            .iter()
+            .any(|start| start.starts_with("boom ")),
+        "no task starts for a step whose input did not evaluate"
+    );
+    assert_eq!(
+        step_state(&world.store, &id, "steps.work.onFailure.undo").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+    assert_eq!(
+        step_row(&world.store, &id, "steps.after").await.input,
+        Some(json!({"state": "failed"}))
+    );
+}
+
+#[tokio::test]
+async fn an_admission_refusal_fails_the_step_after_its_retries() {
+    let world = World::new(&[]).await;
+    world.launcher.refuse("siege/strict");
+    world
+        .mirror(
+            "refused",
+            spec(json!([{
+                "id": "work",
+                "agent": {"agent": "siege", "operation": "strict", "input": "{\"text\": 5}"},
+                "retry": {"maxAttempts": 2, "backoff": {"initial": "1h", "max": "1h"}}
+            }])),
+        )
+        .await;
+    let id = world.start("refused", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("first attempt");
+    let first = step_row(&world.store, &id, "steps.work").await;
+    assert_eq!(first.attempt, 1);
+    assert_eq!(first.state, WorkflowStepState::Failed);
+    assert_eq!(
+        first.error.as_deref(),
+        Some("input does not match the schema of strict")
+    );
+    // Let the backoff pass; the retry is refused the same way.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE workflow_steps SET ended_at = now() - interval '2 hours' WHERE workflow_run_id = $1",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .expect("rewind");
+    tx.commit().await.expect("commit");
+    assert_eq!(world.drain(&id, 6).await, WorkflowRunState::Failed);
+    let second = step_row(&world.store, &id, "steps.work").await;
+    assert_eq!(second.attempt, 2);
+    assert_eq!(second.state, WorkflowStepState::Failed);
+    assert_eq!(
+        run_row(&world.store, &id).await.failure.as_deref(),
+        Some("steps.work: input does not match the schema of strict")
+    );
+}
+
+#[tokio::test]
+async fn a_cel_error_in_a_condition_fails_the_run() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "broken-condition",
+            spec(json!([{
+                "id": "gate",
+                "condition": "input.missing.field == 1",
+                "then": [{"id": "never", "timer": {"until": "\"2000-01-01T00:00:00Z\""}}]
+            }])),
+        )
+        .await;
+    let id = world.start("broken-condition", json!({})).await;
+    assert_eq!(world.drain(&id, 4).await, WorkflowRunState::Failed);
+    let failure = run_row(&world.store, &id).await.failure.expect("failure");
+    assert!(failure.starts_with("steps.gate: "), "{failure}");
+    assert!(failure.contains("missing"), "{failure}");
+}
+
+#[tokio::test]
+async fn later_steps_see_steps_after_a_compensated_failure() {
+    let world = World::new(&[
+        ("siege/cleanup", json!({"cleaned": true})),
+        ("siege/note", json!({"noted": true})),
+    ])
+    .await;
+    world.launcher.hold("siege/boom");
+    world
+        .mirror(
+            "compensated-then-branch",
+            spec(json!([
+                {
+                    "id": "work",
+                    "agent": {"agent": "siege", "operation": "boom", "input": "{}"},
+                    "onFailure": {"id": "undo", "agent": {"agent": "siege", "operation": "cleanup", "input": "{}"}}
+                },
+                {
+                    "id": "after",
+                    "condition": "steps.work.state == \"failed\"",
+                    "then": [agent("note", "note", "{}")]
+                }
+            ])),
+        )
+        .await;
+    let id = world.start("compensated-then-branch", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("start");
+    let task = step_row(&world.store, &id, "steps.work")
+        .await
+        .task_id
+        .expect("task");
+    world.launcher.fail(&task);
+    assert_eq!(world.drain(&id, 8).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_state(&world.store, &id, "steps.after.then.note").await,
+        Some(WorkflowStepState::Succeeded)
+    );
 }
 
 #[tokio::test]

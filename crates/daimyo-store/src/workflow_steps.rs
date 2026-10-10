@@ -21,8 +21,11 @@ pub enum WorkflowStepState {
     Succeeded,
     /// Failed; `error` says why.
     Failed,
-    /// Skipped by a `condition` branch or a cancelled run.
+    /// Skipped by a `condition` branch.
     Skipped,
+    /// Stopped because its workflow run ended first (canceled, failed or
+    /// timed out); an agent step's task is canceled with it.
+    Canceled,
 }
 
 impl WorkflowStepState {
@@ -34,12 +37,16 @@ impl WorkflowStepState {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::Canceled => "canceled",
         }
     }
 
     /// Whether the attempt will never change state again.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Skipped)
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Skipped | Self::Canceled
+        )
     }
 }
 
@@ -59,6 +66,7 @@ impl std::str::FromStr for WorkflowStepState {
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
             "skipped" => Ok(Self::Skipped),
+            "canceled" => Ok(Self::Canceled),
             other => Err(format!("unknown workflow step state {other:?}")),
         }
     }
@@ -280,6 +288,33 @@ pub async fn fail(
     .execute(conn)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Cancels every running attempt of a workflow run, returning the rows it
+/// canceled so the caller can emit their events and cancel their tasks.
+pub async fn cancel_running(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    error: &str,
+) -> Result<Vec<WorkflowStepRow>> {
+    let rows = sqlx::query!(
+        r#"
+        UPDATE workflow_steps
+        SET state = 'canceled', error = $2::text, ended_at = now(),
+            updated_at = now()
+        WHERE workflow_run_id = $1 AND state = 'running'
+        RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state,
+                  attempt, input, output, error, task_id, approval_id, timer_id,
+                  started_at, ended_at, updated_at
+        "#,
+        workflow_run_id,
+        error
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| workflow_step_row!(row))
+        .collect()
 }
 
 /// Records the agent task an `agent` step attempt created, for crash resume

@@ -19,7 +19,9 @@ mod view;
 
 pub use admission::{AuthzSource, WorkflowAdmission};
 pub use approvals::Approvals;
-pub use engine::{WorkflowDeps, WorkflowEngine, advance_until_idle, reconcile_terminal_tasks};
+pub use engine::{
+    WorkflowDeps, WorkflowEngine, advance_until_idle, fire_due_timers, reconcile_terminal_tasks,
+};
 pub use error::TriggerError;
 pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef};
 pub use triggers::TriggerConsumer;

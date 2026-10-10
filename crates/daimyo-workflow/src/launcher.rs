@@ -59,6 +59,11 @@ pub trait TaskLauncher: Send + Sync {
     /// `Succeeded` carries the result. `NeedsReview` carries the blocked
     /// payload. Failure states carry no value; the workflow step fails.
     async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem>;
+
+    /// Cancels a task through the task engine's cancel (§8.5), as
+    /// `principal`. A task that is already terminal is not an error: the
+    /// workflow only needs it stopped.
+    async fn cancel_task(&self, principal: &Principal, task: &TaskId) -> Result<(), Problem>;
 }
 
 /// The idempotency key of one agent-step attempt (W4).

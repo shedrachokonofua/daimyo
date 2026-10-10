@@ -171,7 +171,7 @@ impl WorkflowAdmission {
                 view.state
             )));
         }
-        let row = engine::cancel_run(&self.deps.store, id).await?;
+        let row = engine::cancel_run(&self.deps, id).await?;
         WorkflowRunView::from_row(&row)
     }
 

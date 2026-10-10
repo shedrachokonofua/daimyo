@@ -372,6 +372,8 @@ fn walk(
                                     step.id.clone(),
                                     json!({"output": Value::Null, "state": "failed"}),
                                 );
+                                // Later steps still see every earlier output.
+                                scope = scope.with_steps(Value::Object(outputs.clone()));
                                 continue;
                             }
                             StepStatus::Failed { error } => Walk::Failed {
@@ -562,10 +564,17 @@ fn condition_status(
             .and_then(Value::as_bool)
             .ok_or_else(|| format!("condition {path} has no recorded branch"))?,
         None => {
-            let flag = Expr::compile(condition)
-                .map_err(|err| err.to_string())?
-                .eval_bool(scope, format!("{path}.condition"))
-                .map_err(|err| err.to_string())?;
+            // A condition that cannot be evaluated fails the step, so
+            // `onFailure` or the run's failure apply instead of a stuck run.
+            let flag = match Expr::compile(condition)
+                .map_err(|err| err.to_string())
+                .and_then(|expr| {
+                    expr.eval_bool(scope, format!("{path}.condition"))
+                        .map_err(|err| err.to_string())
+                }) {
+                Ok(flag) => flag,
+                Err(error) => return Ok(StepStatus::Failed { error }),
+            };
             return Ok(StepStatus::Pending {
                 attempt: if flag { 1 } else { -1 },
             });
@@ -710,10 +719,17 @@ fn loop_status(
         apply_frame_value(&mut child, &frame);
         // A loop condition sees the previous iteration's outputs as `steps`.
         child = child.with_steps(Value::Object(serde_json::Map::new()));
-        let holds = Expr::compile(&loop_step.r#while)
-            .map_err(|err| err.to_string())?
-            .eval_bool(&child, format!("{path}.loop.while"))
-            .map_err(|err| err.to_string())?;
+        // A `while` that cannot be evaluated fails the loop step, so retry,
+        // `onFailure` or the run's failure apply instead of a stuck run.
+        let holds = match Expr::compile(&loop_step.r#while)
+            .map_err(|err| err.to_string())
+            .and_then(|expr| {
+                expr.eval_bool(&child, format!("{path}.loop.while"))
+                    .map_err(|err| err.to_string())
+            }) {
+            Ok(holds) => holds,
+            Err(error) => return Ok(StepStatus::Failed { error }),
+        };
         if !holds {
             return Ok(StepStatus::Succeeded {
                 output: json!({"output": {"iterations": iteration}, "state": "succeeded"}),

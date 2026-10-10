@@ -172,6 +172,16 @@ impl TaskLauncher for FakeLauncher {
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
         Ok((existing.0, Some(existing.1.clone())))
     }
+
+    async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task.as_str())
+            && !existing.0.is_terminal()
+        {
+            existing.0 = TaskState::Canceled;
+        }
+        Ok(())
+    }
 }
 
 /// Permits every workflow and approval action for the fixture org.

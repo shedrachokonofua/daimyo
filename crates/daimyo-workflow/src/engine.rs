@@ -24,9 +24,9 @@ use daimyo_store::workflows;
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{StepKind, WorkflowSpec, WorkflowStep};
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{OrgName, ProjectName};
+use daimyo_types::ids::{OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
-use daimyo_types::problem::Problem;
+use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -129,6 +129,11 @@ impl WorkflowEngine {
 
     /// Completes `waitEvent` steps whose subject and CEL filter match `event`.
     ///
+    /// The matched step's output is the event (§11.1). Each wait's filter is
+    /// evaluated on its own: a filter that fails to compile or evaluate (for
+    /// example a missing key) is logged and counts as no match, so it never
+    /// keeps the other waits on the subject from matching.
+    ///
     /// Returns how many waits matched. A redelivered event matches nothing the
     /// second time, because [`event_waits::mark_matched`] only updates an open
     /// row.
@@ -138,6 +143,7 @@ impl WorkflowEngine {
         subject: &str,
         event: &CloudEvent,
     ) -> Result<usize, Problem> {
+        let value = serde_json::to_value(event).map_err(into_problem)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
         let waits = event_waits::list_open_by_subject(&mut tx, subject)
             .await
@@ -147,8 +153,20 @@ impl WorkflowEngine {
             if wait.org_id != org.as_str() {
                 continue;
             }
-            if !filter_matches(&wait, event)? {
-                continue;
+            match filter_matches(&wait, &value) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    warn!(
+                        wait = %wait.id,
+                        run = %wait.workflow_run_id,
+                        step = %wait.step_path,
+                        event = %event.id,
+                        %error,
+                        "event wait filter failed; treated as no match"
+                    );
+                    continue;
+                }
             }
             if !event_waits::mark_matched(&mut tx, &wait.id)
                 .await
@@ -156,30 +174,59 @@ impl WorkflowEngine {
             {
                 continue;
             }
-            workflow_runs::flag_for_advance(&mut tx, &wait.workflow_run_id)
-                .await
-                .map_err(into_problem)?;
-            matched += 1;
+            if complete_wait(&mut tx, &wait, &value).await? {
+                workflow_runs::flag_for_advance(&mut tx, &wait.workflow_run_id)
+                    .await
+                    .map_err(into_problem)?;
+                matched += 1;
+            }
         }
         tx.commit().await.map_err(into_problem)?;
         Ok(matched)
     }
 }
 
-fn filter_matches(wait: &EventWaitRow, event: &CloudEvent) -> Result<bool, Problem> {
+/// Whether `event` passes the wait's CEL filter; `Err` says why the filter
+/// could not be evaluated.
+fn filter_matches(wait: &EventWaitRow, event: &Value) -> Result<bool, String> {
     let Some(source) = &wait.filter else {
         return Ok(true);
     };
-    let expr = daimyo_expr::Expr::compile(source).map_err(|err| {
-        into_problem(format!(
-            "event wait {} filter did not compile: {err}",
-            wait.id
-        ))
-    })?;
-    let scope =
-        daimyo_expr::Scope::new().with_event(serde_json::to_value(event).map_err(into_problem)?);
+    let expr = daimyo_expr::Expr::compile(source)
+        .map_err(|err| format!("filter did not compile: {err}"))?;
+    let scope = daimyo_expr::Scope::new().with_event(event.clone());
     expr.eval_bool(&scope, "waitEvent.filter")
-        .map_err(into_problem)
+        .map_err(|err| err.to_string())
+}
+
+/// Completes the running `waitEvent` step a matched wait belongs to, with the
+/// event as its output. Returns `false` when that step is no longer running
+/// (a stale wait of an attempt that already ended).
+async fn complete_wait(
+    conn: &mut PgConnection,
+    wait: &EventWaitRow,
+    event: &Value,
+) -> Result<bool, Problem> {
+    let Some(run) = workflow_runs::get(conn, &wait.workflow_run_id)
+        .await
+        .map_err(into_problem)?
+    else {
+        return Ok(false);
+    };
+    if run.state.is_terminal() {
+        return Ok(false);
+    }
+    let rows = workflow_steps::list_by_run(conn, &run.id)
+        .await
+        .map_err(into_problem)?;
+    let Some(row) = graph::index_steps(&rows).remove(&wait.step_path) else {
+        return Ok(false);
+    };
+    if row.state != WorkflowStepState::Running || row.step_type != "waitEvent" {
+        return Ok(false);
+    }
+    complete_step(conn, &run, &row, event).await?;
+    Ok(true)
 }
 
 async fn advance_round(deps: &WorkflowDeps) {
@@ -224,21 +271,39 @@ async fn timer_round(deps: &WorkflowDeps) {
     let Some(_guard) = guard else {
         return;
     };
-    let Ok(mut tx) = deps.store.engine_tx().await else {
-        return;
-    };
-    let Ok(due) = timers::claim_due(&mut tx, Utc::now(), TIMER_BATCH).await else {
-        return;
-    };
+    if let Err(err) = fire_due_timers(deps).await {
+        warn!(error = %err.detail.unwrap_or(err.title), "workflow timers failed to fire");
+    }
+}
+
+/// Fires every due timer and flags the workflow run each one wakes: a
+/// `timer` step completes, and a step whose `timeout` passed fails (§11.1).
+/// Returns how many timers fired.
+///
+/// The timer loop calls this under [`LockKey::Timers`]; claims skip locked
+/// rows, so two callers never fire one timer twice.
+pub async fn fire_due_timers(deps: &WorkflowDeps) -> Result<usize, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
+    let due = timers::claim_due(&mut tx, Utc::now(), TIMER_BATCH)
+        .await
+        .map_err(into_problem)?;
+    let mut fired = 0;
     for timer in due {
-        if timers::fire(&mut tx, &timer.id).await.ok() != Some(true) {
+        if !timers::fire(&mut tx, &timer.id)
+            .await
+            .map_err(into_problem)?
+        {
             continue;
         }
         if let Some((run, _path)) = timer.target_id.split_once('/') {
-            let _ = workflow_runs::flag_for_advance(&mut tx, run).await;
+            workflow_runs::flag_for_advance(&mut tx, run)
+                .await
+                .map_err(into_problem)?;
         }
+        fired += 1;
     }
-    let _ = tx.commit().await;
+    tx.commit().await.map_err(into_problem)?;
+    Ok(fired)
 }
 
 /// How often the reconciliation loop scans for steps the hook missed.
@@ -334,6 +399,8 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         )
         .await?;
     }
+    // Agent tasks of steps this advance ends, canceled once it commits.
+    let mut orphans = Vec::new();
     if let Some(deadline) = run.deadline
         && Utc::now() >= deadline
     {
@@ -343,9 +410,11 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
             WorkflowRunState::TimedOut,
             Some("timeout"),
             None,
+            &mut orphans,
         )
         .await?;
         tx.commit().await.map_err(into_problem)?;
+        cancel_orphans(deps, orphans).await;
         return Ok(());
     }
     let spec = load_spec(&mut tx, &run).await?;
@@ -353,11 +422,12 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         .await
         .map_err(into_problem)?;
     // Reconcile anything already started before asking the graph for new work.
-    if reconcile(&mut tx, deps, &run, &spec, &rows).await? {
+    if reconcile(&mut tx, deps, &run, &spec, &rows, &mut orphans).await? {
         workflow_runs::release_lease(&mut tx, &run.id, true)
             .await
             .map_err(into_problem)?;
         tx.commit().await.map_err(into_problem)?;
+        cancel_orphans(deps, orphans).await;
         return Ok(());
     }
     let indexed = graph::index_steps(&rows);
@@ -371,7 +441,9 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         };
         match &container.outcome {
             Ok(output) => complete_step(&mut tx, &run, row, output).await?,
-            Err(error) => fail_step(&mut tx, &run, row, error).await?,
+            Err(error) => {
+                fail_step(&mut tx, &run, row, error).await?;
+            }
         }
     }
     match directive {
@@ -391,6 +463,7 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                 WorkflowRunState::Succeeded,
                 None,
                 Some(&output),
+                &mut orphans,
             )
             .await?;
         }
@@ -401,12 +474,13 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                 WorkflowRunState::Failed,
                 Some(&format!("{path}: {error}")),
                 None,
+                &mut orphans,
             )
             .await?;
         }
         Directive::Start { steps } => {
             for ready in steps {
-                start_step(
+                match start_step(
                     &mut tx,
                     deps,
                     &run,
@@ -415,7 +489,12 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                     &ready.step,
                     ready.attempt,
                 )
-                .await?;
+                .await
+                {
+                    Ok(()) => {}
+                    Err(StartError::Unavailable(problem)) => return Err(problem),
+                    Err(StartError::Step(error)) => fail_start(&mut tx, &run, &ready, &error).await?,
+                }
             }
             workflow_runs::release_lease(&mut tx, &run.id, true)
                 .await
@@ -423,6 +502,39 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         }
     }
     tx.commit().await.map_err(into_problem)?;
+    cancel_orphans(deps, orphans).await;
+    Ok(())
+}
+
+/// Records a step that could not start as a failed attempt carrying `error`,
+/// so the graph applies retry, `onFailure` or the run's failure (§11.1)
+/// instead of the run waiting forever.
+async fn fail_start(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    ready: &graph::ReadyStep,
+    error: &str,
+) -> Result<(), Problem> {
+    warn!(run = %run.id, step = %ready.path, %error, "workflow step could not start");
+    let attempt = ready.attempt.max(1);
+    insert_step(
+        conn,
+        run,
+        &ready.path,
+        &ready.step.id,
+        graph::step_type_name(&ready.step.kind),
+        attempt,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let row = workflow_steps::get(conn, &run.id, &ready.path, attempt)
+        .await
+        .map_err(into_problem)?
+        .ok_or_else(|| into_problem("the step that could not start vanished"))?;
+    fail_step(conn, run, &row, error).await?;
     Ok(())
 }
 
@@ -473,20 +585,23 @@ async fn load_spec(conn: &mut PgConnection, run: &WorkflowRunRow) -> Result<Work
     serde_json::from_value(row.spec).map_err(into_problem)
 }
 
-/// Completes running steps whose task, approval, timer or event wait already finished.
+/// Completes running steps whose task, approval, timer or child workflow
+/// already finished, and fails steps whose `timeout` passed. A matched
+/// `waitEvent` step is completed by [`WorkflowEngine::on_event`] itself.
 async fn reconcile(
     conn: &mut PgConnection,
     deps: &WorkflowDeps,
     run: &WorkflowRunRow,
     spec: &WorkflowSpec,
     rows: &[WorkflowStepRow],
+    orphans: &mut Vec<Orphan>,
 ) -> Result<bool, Problem> {
     let mut changed = false;
     for row in rows {
         if row.state != WorkflowStepState::Running {
             continue;
         }
-        if step_timed_out(conn, run, spec, row).await? {
+        if step_timed_out(conn, run, spec, row, orphans).await? {
             changed = true;
             continue;
         }
@@ -574,30 +689,6 @@ async fn reconcile(
                     }
                 }
             }
-            StepKind::WaitEvent(_) => {
-                if let Some(wait) = event_waits::get_open_for_step(conn, &run.id, &row.step_path)
-                    .await
-                    .map_err(into_problem)?
-                {
-                    if wait.deadline.is_some_and(|at| Utc::now() >= at) {
-                        event_waits::delete(conn, &wait.id)
-                            .await
-                            .map_err(into_problem)?;
-                        fail_step(conn, run, row, graph::TIMEOUT_ERROR).await?;
-                        changed = true;
-                    }
-                } else if event_waits::latest_matched(conn, &run.id, &row.step_path)
-                    .await
-                    .map_err(into_problem)?
-                    .is_some()
-                {
-                    // The trigger path records the event on the step output
-                    // before deleting the open row; a match with no output yet
-                    // completes with an empty object.
-                    complete_step(conn, run, row, &json!({})).await?;
-                    changed = true;
-                }
-            }
             StepKind::Workflow(_) => {
                 if let Some(child) = row.input.as_ref().and_then(|input| input.get("child")) {
                     let child_id = child.as_str().unwrap_or("");
@@ -628,11 +719,15 @@ async fn reconcile(
     Ok(changed)
 }
 
+/// Fails a running step whose own `timeout` passed (§11.1), stopping what it
+/// waits on: an approval expires (§11.4), an event wait closes, an agent
+/// task and a child workflow run are canceled.
 async fn step_timed_out(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     spec: &WorkflowSpec,
     row: &WorkflowStepRow,
+    orphans: &mut Vec<Orphan>,
 ) -> Result<bool, Problem> {
     let Some(step) = graph::find_step(spec, &row.step_path) else {
         return Ok(false);
@@ -644,15 +739,117 @@ async fn step_timed_out(
     if Utc::now() < deadline {
         return Ok(false);
     }
+    let mut error = graph::TIMEOUT_ERROR;
     if let Some(approval_id) = &row.approval_id
         && approvals::expire(conn, approval_id)
             .await
             .map_err(into_problem)?
     {
         emit_approval_state(conn, run, approval_id, &row.step_path, "expired", None).await?;
+        error = graph::EXPIRED_ERROR;
     }
-    fail_step(conn, run, row, graph::TIMEOUT_ERROR).await?;
+    if !fail_step(conn, run, row, error).await? {
+        return Ok(false);
+    }
+    if let Some(child) = stop_step_work(conn, run, row, orphans).await? {
+        cancel_runs(conn, vec![child], orphans).await?;
+    }
     Ok(true)
+}
+
+/// Stops what a step that ended early (timed out, or canceled with its run)
+/// was waiting on: its open event wait closes and its agent task joins
+/// `orphans`. Returns the child workflow run a `workflow` step started, for
+/// the caller to cancel through [`cancel_runs`]. Approvals are expired or
+/// canceled by the caller, which knows which.
+async fn stop_step_work(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRow,
+    orphans: &mut Vec<Orphan>,
+) -> Result<Option<String>, Problem> {
+    if let Some(task) = &row.task_id {
+        orphans.push(Orphan {
+            principal: workflow_principal(run)?,
+            task: task.parse().map_err(into_problem)?,
+        });
+    }
+    if row.step_type == "waitEvent"
+        && let Some(wait) = event_waits::get_open_for_step(conn, &run.id, &row.step_path)
+            .await
+            .map_err(into_problem)?
+    {
+        event_waits::delete(conn, &wait.id)
+            .await
+            .map_err(into_problem)?;
+    }
+    if row.step_type != "workflow" {
+        return Ok(None);
+    }
+    Ok(row
+        .input
+        .as_ref()
+        .and_then(|input| input.get("child"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+/// Cancels workflow runs started by `workflow` steps that ended early, and
+/// every run those started in turn. Iterative, so a nested call chain needs
+/// no recursive future.
+async fn cancel_runs(
+    conn: &mut PgConnection,
+    mut pending: Vec<String>,
+    orphans: &mut Vec<Orphan>,
+) -> Result<(), Problem> {
+    while let Some(id) = pending.pop() {
+        let Some(child) = workflow_runs::get_for_update(conn, &id)
+            .await
+            .map_err(into_problem)?
+        else {
+            continue;
+        };
+        if child.state.is_terminal() {
+            continue;
+        }
+        let grandchildren = finish_one(
+            conn,
+            &child,
+            WorkflowRunState::Canceled,
+            Some("canceled"),
+            None,
+            orphans,
+        )
+        .await?;
+        pending.extend(grandchildren);
+    }
+    Ok(())
+}
+
+/// Why a step could not start.
+enum StartError {
+    /// The step itself cannot start: its CEL did not evaluate, or task
+    /// admission refused it. The step attempt fails with this message, so
+    /// retry, `onFailure` or the run's failure apply (§11.1).
+    Step(String),
+    /// The store or a service is unavailable; the advance rolls back and is
+    /// retried.
+    Unavailable(Problem),
+}
+
+impl From<Problem> for StartError {
+    fn from(problem: Problem) -> Self {
+        Self::Unavailable(problem)
+    }
+}
+
+/// Maps a refusal from task admission: only `unavailable` is retried as a
+/// whole advance; anything else (invalid input, policy, quota) fails the step.
+fn admission_error(problem: Problem) -> StartError {
+    if problem.kind == ProblemKind::Unavailable {
+        return StartError::Unavailable(problem);
+    }
+    StartError::Step(problem.detail.unwrap_or(problem.title))
 }
 
 async fn start_step(
@@ -663,14 +860,14 @@ async fn start_step(
     path: &str,
     step: &WorkflowStep,
     attempt: i32,
-) -> Result<(), Problem> {
+) -> Result<(), StartError> {
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
     let rows = workflow_steps::list_by_run(conn, &run.id)
         .await
         .map_err(into_problem)?;
     let indexed = graph::index_steps(&rows);
-    let scope = graph::scope_at(&run.input, &indexed, path).map_err(into_problem)?;
+    let scope = graph::scope_at(&run.input, &indexed, path).map_err(StartError::Step)?;
     // Condition branches encode the choice in the sign of `attempt`.
     let (attempt, taken) = if matches!(step.kind, StepKind::Condition { .. }) {
         (1, graph::condition_taken(attempt))
@@ -688,11 +885,11 @@ async fn start_step(
     match &step.kind {
         StepKind::Agent(agent) => {
             let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))
-                .map_err(into_problem)?;
+                .map_err(StartError::Step)?;
             let endpoint = match &agent.endpoint {
                 Some(source) => Some(
                     graph::eval_string(source, &scope, &format!("{path}.agent.endpoint"))
-                        .map_err(into_problem)?,
+                        .map_err(StartError::Step)?,
                 ),
                 None => None,
             };
@@ -705,15 +902,21 @@ async fn start_step(
                     CreateTaskRequest {
                         org: org.clone(),
                         project: project.clone(),
-                        agent: agent.agent.parse().map_err(into_problem)?,
-                        operation: agent.operation.parse().map_err(into_problem)?,
+                        agent: agent
+                            .agent
+                            .parse()
+                            .map_err(|err| StartError::Step(format!("{path}.agent.agent: {err}")))?,
+                        operation: agent.operation.parse().map_err(|err| {
+                            StartError::Step(format!("{path}.agent.operation: {err}"))
+                        })?,
                         input: input.clone(),
                         endpoint,
                         idempotency_key: key,
                         trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                     },
                 )
-                .await?;
+                .await
+                .map_err(admission_error)?;
             insert_step(
                 conn,
                 run,
@@ -731,11 +934,11 @@ async fn start_step(
         StepKind::Approval(approval) => {
             let title =
                 graph::eval_string(&approval.title, &scope, &format!("{path}.approval.title"))
-                    .map_err(into_problem)?;
+                    .map_err(StartError::Step)?;
             let description = match &approval.description {
                 Some(source) => Some(
                     graph::eval_string(source, &scope, &format!("{path}.approval.description"))
-                        .map_err(into_problem)?,
+                        .map_err(StartError::Step)?,
                 ),
                 None => None,
             };
@@ -812,8 +1015,10 @@ async fn start_step(
                 (Some(duration), _) => Utc::now() + duration.to_time_delta(),
                 (None, Some(until)) => {
                     let value = graph::eval_string(until, &scope, &format!("{path}.timer.until"))
-                        .map_err(into_problem)?;
-                    value.parse::<DateTime<Utc>>().map_err(into_problem)?
+                        .map_err(StartError::Step)?;
+                    value.parse::<DateTime<Utc>>().map_err(|err| {
+                        StartError::Step(format!("{path}.timer.until: {value:?}: {err}"))
+                    })?
                 }
                 (None, None) => Utc::now(),
             };
@@ -857,7 +1062,7 @@ async fn start_step(
             let input = match &call.input {
                 Some(source) => {
                     graph::eval_input(source, &scope, &format!("{path}.workflow.input"))
-                        .map_err(into_problem)?
+                        .map_err(StartError::Step)?
                 }
                 None => Value::Object(Default::default()),
             };
@@ -899,7 +1104,7 @@ async fn start_step(
         }
         StepKind::Map(map) => {
             let items = graph::eval_input(&map.items, &scope, &format!("{path}.map.items"))
-                .map_err(into_problem)?;
+                .map_err(StartError::Step)?;
             insert_step(
                 conn,
                 run,
@@ -933,7 +1138,46 @@ async fn start_step(
             .await?;
         }
     }
+    schedule_timeout(conn, run, path, step, attempt).await?;
     Ok(())
+}
+
+/// Schedules a durable timer at a running step's `timeout` (§11.1), which is
+/// also an approval's expiry (§11.4) and an event wait's deadline. When it
+/// fires, the timer loop flags the run and the advance fails the step, so
+/// retry, `onFailure` or the run's failure follow without anything else
+/// waking the run.
+async fn schedule_timeout(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    step: &WorkflowStep,
+    attempt: i32,
+) -> Result<(), Problem> {
+    let Some(timeout) = step.timeout else {
+        return Ok(());
+    };
+    let Some(row) = workflow_steps::get(conn, &run.id, path, attempt)
+        .await
+        .map_err(into_problem)?
+    else {
+        return Ok(());
+    };
+    if row.state != WorkflowStepState::Running {
+        return Ok(());
+    }
+    // Due at the same instant `step_timed_out` measures from, the row's
+    // database start time, so the advance the timer wakes sees the timeout.
+    timers::insert(
+        conn,
+        &ulid::Ulid::generate().to_string(),
+        &run.org_id,
+        row.started_at + timeout.to_time_delta(),
+        KIND_WORKFLOW_STEP,
+        &format!("{}/{path}", run.id),
+    )
+    .await
+    .map_err(into_problem)
 }
 
 async fn start_child(
@@ -942,12 +1186,13 @@ async fn start_child(
     _spec: &WorkflowSpec,
     name: &str,
     input: Value,
-) -> Result<String, Problem> {
+) -> Result<String, StartError> {
     let child_row = workflows::get(conn, &parent.org_id, name)
         .await
         .map_err(into_problem)?
-        .ok_or_else(|| into_problem(format!("workflow {name} is not mirrored")))?;
-    let spec: WorkflowSpec = serde_json::from_value(child_row.spec).map_err(into_problem)?;
+        .ok_or_else(|| StartError::Step(format!("workflow {name} is not mirrored")))?;
+    let spec: WorkflowSpec = serde_json::from_value(child_row.spec)
+        .map_err(|err| StartError::Step(format!("workflow {name} has an unreadable spec: {err}")))?;
     let id = ulid::Ulid::generate().to_string();
     let deadline = spec
         .timeout
@@ -1044,36 +1289,34 @@ async fn complete_step(
     {
         return Ok(());
     }
-    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
-    let project: ProjectName = run.project.parse().map_err(into_problem)?;
-    emit_step(
-        conn,
-        &org,
-        &project,
-        &run.workflow,
-        &run.id,
-        &row.step_path,
-        &row.step_type,
-        "succeeded",
-        row.attempt,
-        Some(output),
-        None,
-    )
-    .await
+    emit_step_state(conn, run, row, "succeeded", Some(output), None).await
 }
 
+/// Fails a running step attempt; `false` when it was no longer running.
 async fn fail_step(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     row: &WorkflowStepRow,
     error: &str,
-) -> Result<(), Problem> {
+) -> Result<bool, Problem> {
     if !workflow_steps::fail(conn, &run.id, &row.step_path, row.attempt, error)
         .await
         .map_err(into_problem)?
     {
-        return Ok(());
+        return Ok(false);
     }
+    emit_step_state(conn, run, row, "failed", None, Some(error)).await?;
+    Ok(true)
+}
+
+async fn emit_step_state(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRow,
+    state: &str,
+    output: Option<&Value>,
+    error: Option<&str>,
+) -> Result<(), Problem> {
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
     emit_step(
@@ -1084,10 +1327,10 @@ async fn fail_step(
         &run.id,
         &row.step_path,
         &row.step_type,
-        "failed",
+        state,
         row.attempt,
-        None,
-        Some(error),
+        output,
+        error,
     )
     .await
 }
@@ -1108,13 +1351,32 @@ async fn emit_approval_state(
     .await
 }
 
+/// Moves a run to terminal state `to`. Everything the run still waits on
+/// stops in the same transaction, including child workflow runs; agent tasks
+/// to cancel are pushed onto `orphans` for [`cancel_orphans`] once the
+/// transaction commits.
 async fn finish_run(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     to: WorkflowRunState,
     failure: Option<&str>,
     output: Option<&Value>,
+    orphans: &mut Vec<Orphan>,
 ) -> Result<(), Problem> {
+    let children = finish_one(conn, run, to, failure, output, orphans).await?;
+    cancel_runs(conn, children, orphans).await
+}
+
+/// [`finish_run`] for one run; returns the child workflow runs its
+/// canceled `workflow` steps started, for [`cancel_runs`].
+async fn finish_one(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    to: WorkflowRunState,
+    failure: Option<&str>,
+    output: Option<&Value>,
+    orphans: &mut Vec<Orphan>,
+) -> Result<Vec<String>, Problem> {
     let from = if run.state == WorkflowRunState::Pending {
         WorkflowRunState::Pending
     } else {
@@ -1124,9 +1386,9 @@ async fn finish_run(
         .await
         .map_err(into_problem)?
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    cancel_children(conn, run).await?;
+    let children = cancel_children(conn, run, orphans).await?;
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
     emit_run(
@@ -1148,10 +1410,18 @@ async fn finish_run(
             .await
             .map_err(into_problem)?;
     }
-    Ok(())
+    Ok(children)
 }
 
-async fn cancel_children(conn: &mut PgConnection, run: &WorkflowRunRow) -> Result<(), Problem> {
+/// Stops everything a run that just ended still waits on: open event waits
+/// close, open approvals are canceled, and every running step is marked
+/// `canceled` along with its agent task. Returns the child workflow runs of
+/// the canceled steps.
+async fn cancel_children(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    orphans: &mut Vec<Orphan>,
+) -> Result<Vec<String>, Problem> {
     event_waits::delete_open_for_run(conn, &run.id)
         .await
         .map_err(into_problem)?;
@@ -1174,18 +1444,62 @@ async fn cancel_children(conn: &mut PgConnection, run: &WorkflowRunRow) -> Resul
             .await?;
         }
     }
-    Ok(())
+    let canceled = workflow_steps::cancel_running(conn, &run.id, graph::CANCELED_ERROR)
+        .await
+        .map_err(into_problem)?;
+    let mut children = Vec::new();
+    for row in &canceled {
+        emit_step_state(
+            conn,
+            run,
+            row,
+            "canceled",
+            None,
+            Some(graph::CANCELED_ERROR),
+        )
+        .await?;
+        children.extend(stop_step_work(conn, run, row, orphans).await?);
+    }
+    Ok(children)
 }
 
-/// Cancels a running workflow: steps stop, open approvals are canceled.
-pub async fn cancel_run(store: &Store, id: &str) -> Result<WorkflowRunRow, Problem> {
-    let mut tx = store.engine_tx().await.map_err(into_problem)?;
+/// An agent task whose step ended without it. The task engine's cancel runs
+/// in its own transaction and wakes this workflow through the terminal hook,
+/// so it is called only after the transaction that ended the step commits.
+struct Orphan {
+    principal: Principal,
+    task: TaskId,
+}
+
+/// Cancels the agent tasks of steps that ended without them (§8.5).
+async fn cancel_orphans(deps: &WorkflowDeps, orphans: Vec<Orphan>) {
+    for orphan in orphans {
+        if let Err(err) = deps
+            .tasks
+            .cancel_task(&orphan.principal, &orphan.task)
+            .await
+        {
+            warn!(
+                task = %orphan.task,
+                error = %err.detail.unwrap_or(err.title),
+                "workflow step task cancel failed"
+            );
+        }
+    }
+}
+
+/// Cancels a running workflow: open approvals and event waits close, running
+/// steps are canceled, and their agent tasks and child workflow runs with
+/// them.
+pub async fn cancel_run(deps: &WorkflowDeps, id: &str) -> Result<WorkflowRunRow, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
     let Some(run) = workflow_runs::get_for_update(&mut tx, id)
         .await
         .map_err(into_problem)?
     else {
         return Err(crate::error::not_found("workflow run", id));
     };
+    let mut orphans = Vec::new();
     if !run.state.is_terminal() {
         finish_run(
             &mut tx,
@@ -1193,6 +1507,7 @@ pub async fn cancel_run(store: &Store, id: &str) -> Result<WorkflowRunRow, Probl
             WorkflowRunState::Canceled,
             Some("canceled"),
             None,
+            &mut orphans,
         )
         .await?;
     }
@@ -1201,6 +1516,7 @@ pub async fn cancel_run(store: &Store, id: &str) -> Result<WorkflowRunRow, Probl
         .map_err(into_problem)?
         .ok_or_else(|| crate::error::not_found("workflow run", id))?;
     tx.commit().await.map_err(into_problem)?;
+    cancel_orphans(deps, orphans).await;
     Ok(updated)
 }
 

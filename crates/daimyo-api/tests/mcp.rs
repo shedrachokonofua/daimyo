@@ -211,6 +211,16 @@ impl daimyo_workflow::TaskLauncher for RefusingLauncher {
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
     }
+
+    async fn cancel_task(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
 }
 
 struct Fixture {

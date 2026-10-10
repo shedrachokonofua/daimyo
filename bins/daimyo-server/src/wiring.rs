@@ -653,6 +653,19 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
         };
         Ok((row.state, value))
     }
+
+    async fn cancel_task(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        match self.admission.cancel(principal, task, None).await {
+            // `cancel` refuses a terminal task with a conflict; it is stopped.
+            Err(problem) if problem.kind == daimyo_types::problem::ProblemKind::Conflict => Ok(()),
+            Err(problem) => Err(problem),
+            Ok(_) => Ok(()),
+        }
+    }
 }
 
 /// Flags the workflow that owns a finished task (the engine's `TaskTerminal` port).

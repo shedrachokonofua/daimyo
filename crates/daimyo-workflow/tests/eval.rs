@@ -199,6 +199,16 @@ impl TaskLauncher for EvalLauncher {
         let value = existing.0.is_terminal().then(|| existing.1.clone());
         Ok((existing.0, value))
     }
+
+    async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task.as_str())
+            && !existing.0.is_terminal()
+        {
+            existing.0 = TaskState::Canceled;
+        }
+        Ok(())
+    }
 }
 
 struct BaselineAuthz;
