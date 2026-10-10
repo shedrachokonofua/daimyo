@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE tasks\n        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()\n        WHERE id IN (\n            SELECT id\n            FROM tasks\n            WHERE state = $3 AND deadline > now()\n              AND (lease_expires_at IS NULL OR lease_expires_at < now())\n            ORDER BY id\n            FOR UPDATE SKIP LOCKED\n            LIMIT $4\n        )\n        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,\n                  input, result, blocked, trigger, principal, act, deadline, lease_owner,\n                  lease_expires_at, backend_handle, session_id, created_at, updated_at,\n                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome\n        FROM tasks\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -299,14 +299,22 @@
             "name": "resumes_used"
           }
         }
+      },
+      {
+        "ordinal": 27,
+        "name": "outcome",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "outcome"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Timestamptz",
-        "Text",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -336,8 +344,9 @@
       true,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "1791c5621e6df3f8bbc1d95bc4276a5bb40adb33aaa3408c4233ba891f05aa2d"
+  "hash": "44ad684785779747a8d7259fe5c33745b94d80a8103a194879b214a9464f0594"
 }

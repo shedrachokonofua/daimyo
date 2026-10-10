@@ -11,6 +11,7 @@ pub mod events;
 pub mod files;
 pub mod grants;
 pub mod ids;
+pub mod outcome;
 pub mod principal;
 pub mod problem;
 pub mod session;

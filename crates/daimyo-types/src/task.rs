@@ -134,11 +134,14 @@ pub enum FailureReason {
     Policy,
     /// An output cap (size or event count) was exceeded.
     Limits,
+    /// The outcome's grader rejected the result, or the grader task itself
+    /// failed (§6.4).
+    Outcome,
 }
 
 impl FailureReason {
     /// Every failure reason, in declaration order.
-    pub const ALL: [FailureReason; 10] = [
+    pub const ALL: [FailureReason; 11] = [
         FailureReason::Start,
         FailureReason::Crash,
         FailureReason::Lost,
@@ -149,6 +152,7 @@ impl FailureReason {
         FailureReason::Canceled,
         FailureReason::Policy,
         FailureReason::Limits,
+        FailureReason::Outcome,
     ];
 }
 
@@ -167,6 +171,7 @@ impl FromStr for FailureReason {
             "canceled" => Ok(FailureReason::Canceled),
             "policy" => Ok(FailureReason::Policy),
             "limits" => Ok(FailureReason::Limits),
+            "outcome" => Ok(FailureReason::Outcome),
             other => Err(format!("unknown failure reason {other:?}")),
         }
     }
@@ -185,6 +190,7 @@ impl fmt::Display for FailureReason {
             FailureReason::Canceled => "canceled",
             FailureReason::Policy => "policy",
             FailureReason::Limits => "limits",
+            FailureReason::Outcome => "outcome",
         };
         f.write_str(text)
     }

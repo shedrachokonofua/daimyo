@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used FROM tasks WHERE session_id = $1 AND state = 'pending' ORDER BY created_at, id LIMIT 1",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome FROM tasks WHERE session_id = $1 AND state = 'pending' ORDER BY created_at, id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -299,6 +299,17 @@
             "name": "resumes_used"
           }
         }
+      },
+      {
+        "ordinal": 27,
+        "name": "outcome",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "outcome"
+          }
+        }
       }
     ],
     "parameters": {
@@ -333,8 +344,9 @@
       true,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "e550d9e58cb693c1638b9e9b88fdb2de558dc150eab3ecff4028b64c6e7c89cf"
+  "hash": "b82c8701e599ba654069471e7cd3f0e464ecf8a53b81ba7abfb6f92df74a0c3c"
 }

@@ -338,6 +338,7 @@ async fn overlap_skip_holds_the_slot_without_a_second_run() {
             deadline: at("2026-01-01T02:00:00Z"),
             session_id: None,
             files: serde_json::json!([]),
+            outcome: None,
         },
     )
     .await

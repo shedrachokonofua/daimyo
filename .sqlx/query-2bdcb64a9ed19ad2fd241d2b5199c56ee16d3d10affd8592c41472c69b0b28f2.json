@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT COALESCE(SUM(l.usd), 0)::numeric AS \"total!:Decimal\"\n        FROM ledger l\n        JOIN tasks t ON t.id = l.task_id\n        WHERE t.principal = $1\n          AND t.session_id IS NULL\n          AND t.trigger->>'kind' IN ('api', 'a2a', 'mcp')\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "total!:Decimal",
+        "type_info": "Numeric",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2bdcb64a9ed19ad2fd241d2b5199c56ee16d3d10affd8592c41472c69b0b28f2"
+}

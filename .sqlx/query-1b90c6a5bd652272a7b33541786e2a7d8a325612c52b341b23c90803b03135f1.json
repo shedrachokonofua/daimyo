@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n          AND (lease_owner IS NULL OR lease_owner <> $2)\n        ORDER BY lease_expires_at NULLS LAST\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n          AND (lease_owner IS NULL OR lease_owner <> $2)\n        ORDER BY lease_expires_at NULLS LAST\n        ",
   "describe": {
     "columns": [
       {
@@ -299,6 +299,17 @@
             "name": "resumes_used"
           }
         }
+      },
+      {
+        "ordinal": 27,
+        "name": "outcome",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "outcome"
+          }
+        }
       }
     ],
     "parameters": {
@@ -334,8 +345,9 @@
       true,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "f83e401a9cb433291e7218baebc6e4dcd8fa8966d130f556d383090dcbdb0d1c"
+  "hash": "1b90c6a5bd652272a7b33541786e2a7d8a325612c52b341b23c90803b03135f1"
 }

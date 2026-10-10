@@ -16,6 +16,9 @@ pub const TASK_EVENT_V1: &str = "daimyo.task.event.v1";
 pub const TASK_ARTIFACT_V1: &str = "daimyo.task.artifact.v1";
 /// CloudEvent type: a durable task was relaunched from its journal (§8.7).
 pub const TASK_RESUMED_V1: &str = "daimyo.task.resumed.v1";
+
+/// A grader scored a task's result (§6.4).
+pub const TASK_GRADED_V1: &str = "daimyo.task.graded.v1";
 /// CloudEvent type: a workflow run changed state (§12.1).
 pub const WORKFLOW_RUN_V1: &str = "daimyo.workflow.run.v1";
 /// CloudEvent type: a workflow step changed state (§12.1).
@@ -202,6 +205,7 @@ mod tests {
         assert_eq!(TASK_STATE_V1, "daimyo.task.state.v1");
         assert_eq!(TASK_EVENT_V1, "daimyo.task.event.v1");
         assert_eq!(TASK_ARTIFACT_V1, "daimyo.task.artifact.v1");
+        assert_eq!(TASK_GRADED_V1, "daimyo.task.graded.v1");
         assert_eq!(WORKFLOW_RUN_V1, "daimyo.workflow.run.v1");
         assert_eq!(WORKFLOW_STEP_V1, "daimyo.workflow.step.v1");
         assert_eq!(APPROVAL_V1, "daimyo.approval.v1");

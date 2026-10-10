@@ -508,6 +508,7 @@ async fn step_tasks_report_the_revision_each_task_pinned() {
                 deadline: Utc::now() + ChronoDuration::hours(1),
                 session_id: None,
                 files: serde_json::json!([]),
+                outcome: None,
             },
         )
         .await

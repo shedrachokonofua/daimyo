@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use sqlx::postgres::PgConnection;
 
 use daimyo_types::ids::{OrgName, ProjectName};
@@ -126,4 +127,41 @@ fn next_month(month: NaiveDate) -> NaiveDate {
         mon => (month.year(), mon + 1),
     };
     NaiveDate::from_ymd_opt(year, mon, 1).expect("the first of a month exists")
+}
+
+/// The spend of the tasks `principal` started through calls (§6.4).
+///
+/// A call records its caller's `task:` sub as `principal`, so the sum
+/// covers the grader and every follow-up of one caller's outcome loop.
+pub async fn sum_calls(conn: &mut PgConnection, principal: &str) -> Result<f64> {
+    let total: Decimal = sqlx::query_scalar!(
+        r#"
+        SELECT COALESCE(SUM(l.usd), 0)::numeric AS "total!:Decimal"
+        FROM ledger l
+        JOIN tasks t ON t.id = l.task_id
+        WHERE t.principal = $1
+          AND t.session_id IS NULL
+          AND t.trigger->>'kind' IN ('api', 'a2a', 'mcp')
+        "#,
+        principal
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(total.to_f64().unwrap_or(0.0))
+}
+
+/// Whether a task's spend has been ledgered (§8.4).
+///
+/// A terminal task's settle writes its row, so this tells a caller waiting on
+/// a child whether the child's spend is already countable.
+pub async fn recorded(conn: &mut PgConnection, task_id: &str) -> Result<bool> {
+    let found = sqlx::query_scalar!(
+        r#"
+        SELECT task_id FROM ledger WHERE task_id = $1
+        "#,
+        task_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(found.is_some())
 }
