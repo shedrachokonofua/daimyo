@@ -616,3 +616,132 @@ PASSes, on a **fresh disposable install** built from the images prod runs. UTC t
   Main has since fixed (org-config-namespace RBAC applied into the release namespace; signer keys mounted at
   `/etc/daimyo/signer` inside the read-only config mount → server and migrate pods `StartError`, runc
   `mkdirat(…/rootfs/etc/daimyo, "signer") … Read-only file system`).
+
+---
+
+## Re-run 2026-10-10 (ecb75b8) — fix verification
+
+Tester: RerunK. Second disposable install, on the build that carries the session/readiness fixes
+(`9e161ce`, `ecb75b8`) — installed after Main reported the images were tagged and prod was running them.
+
+### Venue
+
+- `scripts/e2e-aether.sh --keep --m3 --tag ecb75b83ade133cdee116e7f84ead8b22ac9171b` from `~/projects/daimyo`
+  @ `30fa883` (the script now waits for migrations and renders the FQDN S3 endpoint).
+- **server `sha256:fc194176…`, sidecar `sha256:2573c67f…`** — the digests Main gave for `ecb75b8` and the ones
+  prod runs. The agent/example images have no tag for that commit and fell back to `main`
+  (echo `sha256:3497d830…`, caller/browser-probe/sandbox-* unchanged from the previous install).
+- id `6a5a80b0`, org `e2e6a5a8`, ns `daimyo-e2e-6a5a80b0` / `org-e2e6a5a8` / `e2e6a5a8-tasks`, deploy token 76.
+- 2 replicas; the same fixtures as the previous install (k-echo-sess, k-echo-cold, k-echo-trig, k-wf, both
+  policies); no install-local patches were needed — the harness fixes are in the script/chart
+  (`[storage] endpoint` renders as the FQDN, tasks-ns egress has 9000, migrations run before the server:
+  **no crash-loop, no `relation "orgs" does not exist`**).
+- The harness's own probes passed: task 1 `01M4K56HRPGW8CXKQSD24A8T32` succeeded, task 2 (kill the single replica
+  mid slow task) ended succeeded after adoption → K1a re-confirmed on this build too.
+- Raw logs: `/tmp/daimyo-k2/p2-*.log`, install log `/tmp/daimyo-k3/install.log`.
+
+### K-D11 → FIXED
+
+- Session `01M4K5HFDFJPFWJPC5DQF3ASGW` (k-echo-sess), turn 1 `01M4K5HFFC0C4A1PHG6698SNP8` with
+  **`sleepMs: 60000` — twice the 30 s lease TTL**, no kill involved.
+- Result: **`succeeded`** with `{"echo":{"text":"p2 long turn","sleepMs":60000}}`, 5 events, 15:05:12 → 15:06:29.
+- The lease was renewed throughout the turn: **8 distinct `lease_expires_at` values** in the 3 s samples
+  (`…9lkvv-1` holding it continuously) — on `e7be2e6` the same turn saw only 2 renewals 30 s apart and the lease
+  lapsed mid-turn.
+- **0 WARN/ERROR lines** for this session on either replica: no `no transition from running on CancelDone`,
+  no sibling adoption, no unasked `tasks/cancel` to the agent.
+
+### K2 → PASS on this build as well (full cycle)
+
+- Turn 2 `01M4K5KTSZQPNYMN8ZYX8BWQJ5` (`sleepMs: 40000`) `running` at 15:06:32 with lease `…9lkvv-1` exp 15:06:52;
+  both replicas force-killed at 15:06:32.
+- The turn ended **`lost` / reason `lost` at 15:06:52.692** — the instant the dead replica's session lease expired —
+  with 5 events; the session stayed `hot` with its pod and was re-claimed by `…k58pv-1`;
+  `daimyo_active_tasks{org}` = 0 on both replicas (no orphan, no quota leak).
+- Turn 3 `01M4K5MMAHPV9AFYPRA5W2ZGYC` then **succeeded** with `{"echo":{"text":"p2 turn3"}}` on the same session:
+  the §11a.2 cycle (turn ends `lost`, the session survives, the next message runs) works end to end.
+
+### K5c / K-D4b → FIXED
+
+- 15:08:02 `scale sts …-nats --replicas=0`; 15:09:57 back to 1 (ready 15:10:2x). The chart's readiness probe on this
+  build is `{"failureThreshold":3,"httpGet":{"path":"/readyz","port":"http"},"initialDelaySeconds":5,
+  "periodSeconds":5,"successThreshold":1,"timeoutSeconds":2}` — the timeout is 2 s now, and `/readyz` no longer
+  blocks on NATS: during the outage it answered in **0.005-0.029 s** with
+  `{"status":"ready","checks":{"database":"ok","nats":"unavailable","natsError":"timed out after 2s"}}` (on
+  `e7be2e6` the same call took 2.00 s against a 1 s probe timeout).
+- **18 of 18 samples** through the Service: `/readyz` HTTP 200 **and** `GET /v1/tasks?org=…` HTTP 200 for the whole
+  outage; the EndpointSlice stayed `10.244.8.148=true 10.244.6.174=true` at every sample — no replica ever left the
+  Service (on `e7be2e6` both were `false` within 20 s and every request timed out for ~3 min).
+- Writes work during the outage: `POST …/agents/echo/operations/say/tasks` at 15:09:51 → 200, task
+  `01M4K5T5ZGVRTJWFCJ3T1VHCY9` **succeeded** `{"echo":{"text":"p2 during outage","sleepMs":5000}}` — the engine is
+  NATS-independent as §12.2 intends.
+- Outbox: 4 unpublished rows with `attempts` up to 7 during the outage, `daimyo_outbox_failing_rows{org}` 4,
+  draining after NATS returned (2 unpublished of 125 at 15:10:55); `daimyo_nats_up` back to 1 on both replicas.
+- All four streams recreated (`AUDIT/TASKS/TRIGGERS/WORKFLOWS-e2e6a5a8`); trigger resumption: published
+  `daimyo.e2e6a5a8.ext.k5` at 15:10:34 → task `01M4K5VAEYZWVJ1AFKEFJ7TEME` **succeeded**
+  `{"echo":{"text":"trig p2after"}}`, `trigger={"by":"trigger:daimyo.e2e6a5a8.ext.k5","kind":"trigger"}`.
+
+### Session go-cold → resume → close (K-D2 / K-D14) → PASS
+
+- `[storage] endpoint` now renders as `http://e2e-s3.daimyo-e2e-6a5a80b0.svc.cluster.local:9000` and the tasks-ns
+  NetworkPolicy carries 9000, so no install-local patch was needed (K-D15 fixed by 5818aa0 + the FQDN commit).
+- Session `01M4K5YHV1GX3QRAZEJ68T3H5X` (k-echo-cold, idleTtl 2m): turn 1 `01M4K5YHXJJ2WKSWXD3HNH05BS` succeeded
+  15:12:35 → **`cold` at 15:14:53** with
+  `workspace_ref = sessions/marrow/k-echo-cold/01M4K5YHV1GX3QRAZEJ68T3H5X/workspace-1.tar.zst`, `snapshot_seq = 1`,
+  `pod_handle` cleared; the pod `task-01m4k5yhv1gx3qrazej68t3h5x` was **deleted** (`NotFound`) and its grants were
+  revoked (**0 unrevoked**). On `e7be2e6` the same session never left `hot` (the snapshot exec failed and the
+  supervisor retried with a 60 s backoff, attempt 13).
+- **Cold resume**: `POST /v1/sessions/{id}/messages` at 15:14:58 → a new pod with the `restore-workspace` init
+  container (sidecar `sha256:2573c67f…`) → turn 2 `01M4K63C7VMRGPMYK34YKR76ZB` **succeeded**
+  `{"echo":{"text":"p2 cold turn2"}}`; the session went `hot` again with one fresh grant set.
+- **Close**: `POST …:close` → 200 `state=closed`, `ended_at=15:15:45`, `pod_handle` cleared; pod and `-grants`
+  Secret gone within 20 s; `grants_issued where revoked_at is null` → **0**.
+- **K-D14 (mint loop) fixed**: this session lived 3.5 min with 2 turns, one cold and one resume, and produced
+  **14 `grants_issued` rows in total** (1 unrevoked while hot, 0 after close, 9 distinct owners). The same shape on
+  `e7be2e6` produced 846 rows in ~6 min at 3.9 rows/s with 31 LiteLLM keys.
+
+### K1a (harness probe) → PASS on this build
+
+- The install's own task 1 `01M4K56HRPGW8CXKQSD24A8T32` ended succeeded (kata pod, grants Secret swept), and its
+  task 2 — a single-replica kill mid slow task — ended succeeded after adoption (`EXIT=0`, no probe failures).
+
+### K-D12 → FIXED (a replica that loses its advisory lock stops its singleton loops)
+
+- Before: holder `…-k58pv` (10.244.8.148) swept at 15:06:34 and 15:11:34; sibling `…-xrnrv` logged
+  `sweep lock is held by another replica; retrying` at 15:06:35 / 15:11:35.
+- 15:16:25 `pg_ctl stop -m fast` inside `…-dev-postgres-0` (every lock session dies). **Neither server pod
+  restarted** (`restarts=0` on both) — the K-D9/b673ee1 behaviour holds on this build.
+- The stale holder noticed at once: `WARN sandbox reaper lost its lock; stopping until it takes it again`
+  15:16:26.520 and `sweep lock is held by another replica; retrying` 15:21:26.528 — and it **swept no more**: its
+  last `sweep complete` stays at 15:11:34 (nothing at 15:16:34 or 15:21:34). On `e7be2e6` the same replica kept
+  sweeping (14:01:06, 14:06:06) with the lock held elsewhere.
+- The sibling took both loops: `sweeper started every_secs=300` 15:16:35.123, `sweep complete` 15:16:35.125 and
+  15:21:35.132, `sandbox reaper holds its lock` 15:16:35.631; `pg_locks` 5@/6@10.244.6.174.
+- Exactly **one `sweep complete` per 300 s cycle across the pair** (15:16:35, 15:21:35, both from `…-xrnrv`) →
+  §18.4/D17's singleton guarantee survives a database restart again.
+
+### K-D13 → PENDING-IMAGE (not verifiable on `ecb75b8`)
+
+- The label-based reap of a handle-less terminal task's grants Secret and config ConfigMap is `30fa883`, which is
+  newer than these images, so the kd6b scenario (kill while a task is `admitted` with its pod created and no
+  `backend_handle`) was not repeated here. On `e7be2e6` it leaked the pod, the Secret and the ConfigMap
+  (see K-D13 above); re-run it on the next build.
+
+### Summary of the re-run
+
+| Item | e7be2e6 (prod at the time of the first re-run) | ecb75b8 |
+|---|---|---|
+| K2 server kill during a session turn | PASS (turn `lost`, no orphan) | PASS (turn `lost`, turn 3 succeeds) |
+| K-D11 turn longer than the lease TTL | **FAIL** (turn killed `lost` at ~30 s) | **FIXED** (60 s turn succeeded, 8 renewals) |
+| K4b kill during sandbox creation | PASS (orphan pod reaped < 15 s) | not repeated |
+| K5c NATS outage vs API availability | **FAIL** (readyz 2.00 s vs probe 1 s → API down ~3 min) | **FIXED** (18/18 samples 200, endpoints ready) |
+| K6 / K-D9 Postgres blip | PASS (no restarts, API 200, task succeeded) | PASS (no restarts during the K-D12 blip) |
+| K9 sweeper + reaper | PASS (own locks, failover ~2 s, `finished=1` cleanup) | PASS (failover + no double sweep) |
+| K-D12 stale lock holder keeps sweeping | **FAIL** | **FIXED** |
+| K-D13 handle-less task pod/Secret leak | **FAIL** | pending `30fa883` |
+| K-D14 session grant mint loop | **FAIL** (3.9 grants/s, 846 rows) | **FIXED** (14 rows for the whole cycle) |
+| K-D2 cold / close teardown | teardown PASS, cold FAIL | **PASS** (cold + resume + close) |
+| K8 + K-D6 deadline storm | PASS (20/20 timed_out, counted once, no launch past expiry) | not repeated |
+| K-D8 log noise | PASS (0 lines) | not repeated |
+| K-D10 shared signer key | PASS (4/4 relays, 0 × 401) | not repeated |
+| K1b / K3 / K7 | PASS (K-D7 transitions 88-212 ms instead of 30 s) | K1a PASS via the harness probes |
