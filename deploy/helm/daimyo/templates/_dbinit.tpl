@@ -33,10 +33,6 @@
       mkdir -p /etc/daimyo/secrets
       cp /secrets/litellm/admin-key /etc/daimyo/secrets/litellm-admin-key
       chmod 600 /etc/daimyo/secrets/litellm-admin-key
-      {{- if eq .Values.config.signer.kind "transit" }}
-      cp /secrets/openbao/token /etc/daimyo/secrets/openbao-token
-      chmod 600 /etc/daimyo/secrets/openbao-token
-      {{- end }}
       {{- if .Values.natsAccounts.enabled }}
       # NATS account passwords (natsAccounts). The Secret is optional only
       # for the pre-install migrate hook, which runs before it exists; the
@@ -67,11 +63,6 @@
     - name: litellm-admin-key
       mountPath: /secrets/litellm
       readOnly: true
-    {{- if eq .Values.config.signer.kind "transit" }}
-    - name: openbao-token
-      mountPath: /secrets/openbao
-      readOnly: true
-    {{- end }}
     {{- if .Values.natsAccounts.enabled }}
     - name: nats-auth
       mountPath: /secrets/nats
@@ -126,14 +117,6 @@
     items:
       - key: {{ .Values.secretFiles.litellmAdminKey.key }}
         path: admin-key
-{{- if eq .Values.config.signer.kind "transit" }}
-- name: openbao-token
-  secret:
-    secretName: {{ .Values.secretFiles.openbaoToken.secretName }}
-    items:
-      - key: {{ .Values.secretFiles.openbaoToken.key }}
-        path: token
-{{- end }}
 {{- if .Values.natsAccounts.enabled }}
 - name: nats-auth
   secret:

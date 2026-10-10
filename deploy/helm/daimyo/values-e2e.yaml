@@ -83,7 +83,6 @@ config:
   signer:
     kind: local
     address: null
-    tokenFile: null
     # `<org>.pem` (PKCS#8 P-256) per org, mounted from the `daimyo-e2e-signer`
     # Secret the e2e script generates once per install. In-memory keys differ
     # per process: a second replica or a restart would then sign task tokens
@@ -95,7 +94,6 @@ config:
   secrets:
     kind: static
     address: null
-    tokenFile: null
   launcher:
     kind: kata
     runtimeClass: kata

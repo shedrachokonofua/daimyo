@@ -41,7 +41,9 @@ config:
   signer:
     kind: local
     address: null
-    tokenFile: null
+  # No OpenBao on kind: grant secrets come from a fixed map.
+  secrets:
+    kind: static
   litellm:
     upstream: http://litellm.home.shdr.ch
   launcher:

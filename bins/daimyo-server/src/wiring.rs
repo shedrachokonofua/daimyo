@@ -8,7 +8,9 @@ use daimyo_broker::{Broker, BrokerConfig, LiteLlm, OpenBaoKv, SecretStore, Stati
 use daimyo_config::Controller;
 use daimyo_engine::{Engine, EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_streams};
-use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer, TransitSigner};
+use daimyo_identity::{
+    LocalSigner, OpenBao, OpenBaoAuthMethod, Signer, TaskTokenIssuer, TransitSigner,
+};
 use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
 use daimyo_store::{Store, orgs};
 use daimyo_types::crd::{
@@ -32,7 +34,12 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         .map_err(|err| Error::Messaging(err.to_string()))?;
     ensure_streams_for_known_orgs(&store, &nats).await;
 
-    let signer = signer(&config, &store).await?;
+    // One OpenBao login per address and auth method, shared by the Transit
+    // signer and the KV secret store (§18.3).
+    let mut openbao = OpenBaoClients::default();
+    let signer = signer(&config, &store, &mut openbao).await?;
+    let secrets = secrets(&config, &mut openbao)?;
+    openbao.spawn_maintenance();
     let issuer = Arc::new(TaskTokenIssuer::new(
         config.public_base_url.clone(),
         signer.clone(),
@@ -49,7 +56,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             config.api_upstream.clone(),
             config.git.default_base_url.clone(),
         ),
-        secrets(&config)?,
+        secrets.clone(),
     ));
 
     let storage = daimyo_archive::StorageConfig {
@@ -122,7 +129,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             daimyo_api::WorkflowSetup {
                 deps: workflow_deps.clone(),
                 authz: authz_source(store.share()),
-                secrets: secrets(&config)?,
+                secrets: secrets.clone(),
             },
         )
         .await
@@ -158,7 +165,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             daimyo_api::WorkflowSetup {
                 deps: workflow_deps.clone(),
                 authz: authz_source(store.share()),
-                secrets: secrets(&config)?,
+                secrets: secrets.clone(),
             },
         )
         .await
@@ -407,7 +414,11 @@ fn nats_config(config: &Config) -> NatsConfig {
 /// A `local` signer either loads `<org>.pem` files from `pem_dir` or generates
 /// one in-memory key per org; the latter is what the dev config uses, and the
 /// orgs come from the store when the config names none.
-async fn signer(config: &Config, store: &Store) -> Result<Arc<dyn Signer>, Error> {
+async fn signer(
+    config: &Config,
+    store: &Store,
+    bao: &mut OpenBaoClients,
+) -> Result<Arc<dyn Signer>, Error> {
     match config.signer.kind {
         SignerKind::Local => match &config.signer.pem_dir {
             Some(dir) => Ok(Arc::new(LocalSigner::from_pem_dir(dir)?)),
@@ -439,14 +450,8 @@ async fn signer(config: &Config, store: &Store) -> Result<Arc<dyn Signer>, Error
             let address = config.signer.address.clone().ok_or_else(|| {
                 Error::Usage("signer.kind = transit requires signer.address".to_owned())
             })?;
-            let token_file = config.signer.token_file.clone().ok_or_else(|| {
-                Error::Usage("signer.kind = transit requires signer.token_file".to_owned())
-            })?;
-            Ok(Arc::new(TransitSigner::new(
-                reqwest::Client::new(),
-                address,
-                secrecy::SecretString::from(read_secret(&token_file)?),
-            )))
+            let auth = config.signer.openbao_auth().map_err(Error::Usage)?;
+            Ok(Arc::new(TransitSigner::new(bao.client(address, auth))))
         }
     }
 }
@@ -523,19 +528,16 @@ fn authz_source(store: Store) -> Arc<daimyo_api::StoreAuthz> {
 }
 
 /// The secret store the broker mints git and http grants from (§9.1).
-fn secrets(config: &Config) -> Result<Arc<dyn SecretStore>, Error> {
+fn secrets(config: &Config, bao: &mut OpenBaoClients) -> Result<Arc<dyn SecretStore>, Error> {
     match config.secrets.kind {
         SecretsKind::Openbao => {
             let address = config.secrets.address.clone().ok_or_else(|| {
                 Error::Usage("secrets.kind = openbao needs secrets.address".to_owned())
             })?;
-            let token_file = config.secrets.token_file.clone().ok_or_else(|| {
-                Error::Usage("secrets.kind = openbao needs secrets.tokenFile".to_owned())
-            })?;
+            let auth = config.secrets.openbao_auth().map_err(Error::Usage)?;
             Ok(Arc::new(OpenBaoKv::new(
-                address,
+                bao.client(address, auth),
                 config.secrets.mount.clone(),
-                token_file,
             )))
         }
         SecretsKind::Static => {
@@ -546,6 +548,38 @@ fn secrets(config: &Config) -> Result<Arc<dyn SecretStore>, Error> {
                 }
             }
             Ok(Arc::new(store))
+        }
+    }
+}
+
+/// The OpenBao clients the signer and the secret store authenticate with
+/// (§18.3): one per distinct address and auth method, so a signer and a
+/// store pointed at the same OpenBao share one login and one renewal loop.
+#[derive(Default)]
+struct OpenBaoClients {
+    clients: Vec<OpenBao>,
+}
+
+impl OpenBaoClients {
+    /// The client for `address` and `auth`, created on first use.
+    fn client(&mut self, address: Url, auth: OpenBaoAuthMethod) -> OpenBao {
+        if let Some(client) = self
+            .clients
+            .iter()
+            .find(|client| *client.address() == address && *client.method() == auth)
+        {
+            return client.clone();
+        }
+        let client = OpenBao::new(reqwest::Client::new(), address, auth);
+        self.clients.push(client.clone());
+        client
+    }
+
+    /// Starts each client's login and renewal loop; a loop ends once its
+    /// client is dropped.
+    fn spawn_maintenance(self) {
+        for client in self.clients {
+            client.spawn_maintenance();
         }
     }
 }

@@ -4,6 +4,7 @@ use std::io::Write;
 
 use daimyo_broker::OpenBaoKv;
 use daimyo_broker::SecretStore;
+use daimyo_identity::{OpenBao, OpenBaoAuthMethod};
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -13,6 +14,16 @@ fn token_file(token: &str) -> tempfile_path::TempPath {
     let mut file = tempfile_path::NamedTempFile::new().expect("temp file");
     write!(file, "{token}").expect("write token");
     file.into_temp_path()
+}
+
+/// A KV reader on mount `secret` authenticating with the token in `token`.
+fn kv(server: &MockServer, token: &tempfile_path::TempPath) -> OpenBaoKv {
+    let bao = OpenBao::new(
+        reqwest::Client::new(),
+        server.uri().parse().unwrap(),
+        OpenBaoAuthMethod::TokenFile(token.as_ref().to_path_buf()),
+    );
+    OpenBaoKv::new(bao, "secret")
 }
 
 #[tokio::test]
@@ -28,7 +39,7 @@ async fn openbao_reads_a_kv_v2_secret_with_the_token_from_a_file() {
         .await;
 
     let token = token_file("s.token\n");
-    let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
+    let bao = kv(&server, &token);
 
     let value = bao
         .read("orgs/seven30/gitlab", "token")
@@ -54,7 +65,7 @@ async fn openbao_reports_a_missing_key_without_the_secret() {
         .await;
 
     let token = token_file("s.token");
-    let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
+    let bao = kv(&server, &token);
 
     let err = bao
         .read("/orgs/seven30/gitlab/", "absent")
@@ -69,27 +80,32 @@ async fn openbao_reports_a_missing_key_without_the_secret() {
 }
 
 #[tokio::test]
-async fn openbao_reports_a_non_success_status() {
+async fn openbao_reports_the_status_and_message_of_an_error_response() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(403))
+        .respond_with(
+            ResponseTemplate::new(403).set_body_json(json!({ "errors": ["permission denied"] })),
+        )
         .mount(&server)
         .await;
 
     let token = token_file("s.token");
-    let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
+    let bao = kv(&server, &token);
     let err = bao
         .read("orgs/seven30/gitlab", "token")
         .await
         .expect_err("forbidden");
-    assert!(err.to_string().contains("403"), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "reading secret orgs/seven30/gitlab key token: openbao returned 403: permission denied"
+    );
 }
 
 #[tokio::test]
 async fn openbao_rejects_an_empty_token_file() {
     let server = MockServer::start().await;
     let token = token_file("   ");
-    let bao = OpenBaoKv::new(server.uri().parse().unwrap(), "secret", token.as_ref());
+    let bao = kv(&server, &token);
     let err = bao
         .read("orgs/seven30/gitlab", "token")
         .await

@@ -13,7 +13,6 @@ use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer as _;
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use url::Url;
 use wiremock::matchers::{body_json, header, method, path};
@@ -617,11 +616,14 @@ async fn transit_signer_posts_jws_marshaling_and_reads_live_keys() {
         .mount(&server)
         .await;
 
-    let signer = TransitSigner::new(
+    let token_file =
+        std::env::temp_dir().join(format!("daimyo-transit-test-{}", TaskId::generate()));
+    std::fs::write(&token_file, "test-token\n").unwrap();
+    let signer = TransitSigner::new(crate::OpenBao::new(
         reqwest::Client::new(),
         Url::parse(&server.uri()).unwrap(),
-        SecretString::from("test-token"),
-    );
+        crate::OpenBaoAuthMethod::TokenFile(token_file.clone()),
+    ));
     let jwks = signer.jwks(&org()).await.unwrap();
     let keys = jwks["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 1);
@@ -649,6 +651,7 @@ async fn transit_signer_posts_jws_marshaling_and_reads_live_keys() {
     let (kid, raw) = signer.sign_es256(&org(), signing_input).await.unwrap();
     assert_eq!(kid, "2");
     assert_eq!(raw, signature.to_bytes().to_vec());
+    let _ = std::fs::remove_file(&token_file);
 }
 
 #[tokio::test]

@@ -3,8 +3,9 @@
 # The server reads one TOML file (`daimyo.toml`, camelCase keys,
 # `deny_unknown_fields`). This chart renders that file from the `config.*`
 # values into a ConfigMap and mounts it at /etc/daimyo/daimyo.toml, so every
-# key below maps 1:1 onto the Rust `Config` struct. Secrets (DB passwords,
-# the LiteLLM admin key, the OpenBao token) are never in values: they are
+# key below maps 1:1 onto the Rust `Config` struct (except the OpenBao auth
+# keys, which come from `openbao.*`). Secrets (DB passwords,
+# the LiteLLM admin key, an OpenBao token) are never in values: they are
 # mounted from existing Secrets named in `secrets.*` (see `secretFiles.*`
 # for the file layout the server expects).
 
@@ -79,11 +80,33 @@ secretFiles:
     key: admin-key
     # -- Path inside the container. Must match `config.litellm.adminKeyFile`.
     mountPath: /etc/daimyo/secrets/litellm-admin-key
-  openbaoToken:
+
+# -- OpenBao authentication (spec §18.3) for the Transit signer
+# (`config.signer.kind: transit`) and the KV secret store
+# (`config.secrets.kind: openbao`); both share one login. The credential is
+# mounted directly at /var/run/secrets/openbao/token (never copied by
+# `render-config`), so a rotated token reaches the server without a restart.
+openbao:
+  # -- `kubernetes` (preferred: the server logs in with a projected
+  # ServiceAccount token, so no standing credential lives in the cluster) or
+  # `token` (a token from the `openbao.token` Secret, re-read on every request
+  # and renewed at half its TTL). Empty picks `kubernetes` when
+  # `kubernetesAuth.role` is set, else `token`.
+  auth: ""
+  kubernetesAuth:
+    # -- Mount path of the OpenBao Kubernetes auth backend.
+    mount: kubernetes
+    # -- Backend role bound to the server's ServiceAccount (`serviceAccount.name`).
+    role: ""
+    # -- Audience of the projected ServiceAccount token; must match the role's `audience`.
+    audience: https://bao.home.shdr.ch
+    # -- Lifetime of the projected token; the kubelet refreshes it at 80%.
+    expirationSeconds: 3600
+  token:
+    # -- Existing Secret holding the OpenBao token, for `auth: token`.
     secretName: daimyo-openbao
+    # -- Key inside the Secret.
     key: token
-    # -- Path inside the container. Must match `config.signer.tokenFile`.
-    mountPath: /etc/daimyo/secrets/openbao-token
 
 # -- Server configuration, rendered verbatim into daimyo.toml (camelCase,
 # exactly the fields of the Rust `Config` struct).
@@ -134,10 +157,8 @@ config:
     pemDir: null
     # -- Orgs to generate in-memory keys for (`local` without `pemDir`); empty = every org in the store.
     orgs: []
-    # -- OpenBao address, for `transit`.
+    # -- OpenBao address, for `transit` (auth from `openbao.*`).
     address: https://openbao.home.shdr.ch
-    # -- File holding the OpenBao token, for `transit`.
-    tokenFile: /etc/daimyo/secrets/openbao-token
   litellm:
     # -- Model gateway base URL.
     upstream: http://litellm.home.shdr.ch
@@ -146,12 +167,10 @@ config:
   secrets:
     # -- `openbao` (OpenBao KV v2) or `static` (fixed map, dev only).
     kind: openbao
-    # -- OpenBao address, for `openbao`.
+    # -- OpenBao address, for `openbao` (auth from `openbao.*`).
     address: https://openbao.home.shdr.ch
     # -- KV mount inside OpenBao, for `openbao`.
     mount: secret
-    # -- File holding the OpenBao token (mounted from `secretFiles.openbaoToken`).
-    tokenFile: /etc/daimyo/secrets/openbao-token
     # -- Fixed secrets for `static`, as `path -> key -> value` (dev only).
     values: {}
   git:

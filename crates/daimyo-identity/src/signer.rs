@@ -12,12 +12,12 @@ use p256::ecdsa::SigningKey;
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use p256::elliptic_curve::sec1::ToSec1Point;
-use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::SignerError;
 use crate::jwk::{Es256PublicJwk, Jwks};
+use crate::openbao::OpenBao;
 
 /// Signs ES256 JWTs for one org and publishes that org's public keys (§7.2, P4).
 #[async_trait]
@@ -176,39 +176,20 @@ impl Signer for LocalSigner {
 ///
 /// Signing posts to `/v1/transit/sign/daimyo-<org>` with `marshaling_algorithm=jws`.
 /// JWKS comes from non-expired versions of `/v1/transit/keys/daimyo-<org>`.
+/// Authentication is the shared [`OpenBao`] client's (§18.3).
+#[derive(Debug)]
 pub struct TransitSigner {
-    http: reqwest::Client,
-    address: url::Url,
-    token: SecretString,
+    bao: OpenBao,
 }
 
 impl TransitSigner {
-    /// Builds a signer for an OpenBao address. `token` is sent as `X-Vault-Token` and never logged.
-    pub fn new(http: reqwest::Client, address: url::Url, token: SecretString) -> Self {
-        Self {
-            http,
-            address,
-            token,
-        }
+    /// Builds a signer on `bao`, whose token is never logged.
+    pub fn new(bao: OpenBao) -> Self {
+        Self { bao }
     }
 
     fn key_name(org: &OrgName) -> String {
         format!("daimyo-{org}")
-    }
-
-    fn url(&self, path: &str) -> Result<url::Url, SignerError> {
-        self.address
-            .join(path)
-            .map_err(|err| SignerError::Transit(err.to_string()))
-    }
-}
-
-impl std::fmt::Debug for TransitSigner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TransitSigner")
-            .field("address", &self.address.as_str())
-            .field("token", &"***")
-            .finish()
     }
 }
 
@@ -229,30 +210,20 @@ impl Signer for TransitSigner {
         org: &OrgName,
         signing_input: &[u8],
     ) -> Result<(String, Vec<u8>), SignerError> {
-        let path = format!("v1/transit/sign/{}", Self::key_name(org));
-        let response = self
-            .http
-            .post(self.url(&path)?)
-            .header("X-Vault-Token", self.token.expose_secret())
-            .json(&json!({
-                // OpenBao decodes `input` with Go's StdEncoding: standard
-                // alphabet, padded. Unpadded input is rejected with a 400.
-                "input": base64::engine::general_purpose::STANDARD.encode(signing_input),
-                "marshaling_algorithm": "jws",
-            }))
-            .send()
+        let key = Self::key_name(org);
+        let body = self
+            .bao
+            .post(
+                &format!("v1/transit/sign/{key}"),
+                &json!({
+                    // OpenBao decodes `input` with Go's StdEncoding: standard
+                    // alphabet, padded. Unpadded input is rejected with a 400.
+                    "input": base64::engine::general_purpose::STANDARD.encode(signing_input),
+                    "marshaling_algorithm": "jws",
+                }),
+            )
             .await
-            .map_err(|err| SignerError::Transit(err.to_string()))?;
-        let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|err| SignerError::Transit(err.to_string()))?;
-        if !status.is_success() {
-            return Err(SignerError::Transit(format!(
-                "transit sign returned {status}"
-            )));
-        }
+            .map_err(|err| SignerError::Transit(format!("sign with {key}: {err}")))?;
         let signature = body
             .pointer("/data/signature")
             .and_then(Value::as_str)
@@ -261,28 +232,17 @@ impl Signer for TransitSigner {
     }
 
     async fn jwks(&self, org: &OrgName) -> Result<Value, SignerError> {
-        let path = format!("v1/transit/keys/{}", Self::key_name(org));
-        let response = self
-            .http
-            .get(self.url(&path)?)
-            .header("X-Vault-Token", self.token.expose_secret())
-            .send()
+        let key = Self::key_name(org);
+        let body = self
+            .bao
+            .get(&format!("v1/transit/keys/{key}"))
             .await
-            .map_err(|err| SignerError::Transit(err.to_string()))?;
-        let status = response.status();
-        let body: TransitKeyResponse = response
-            .json()
-            .await
-            .map_err(|err| SignerError::Transit(err.to_string()))?;
-        if !status.is_success() {
-            return Err(SignerError::Transit(format!(
-                "transit keys returned {status}"
-            )));
-        }
+            .map_err(|err| SignerError::Transit(format!("read key {key}: {err}")))?;
+        let body: TransitKeyResponse = serde_json::from_value(body)
+            .map_err(|err| SignerError::Transit(format!("transit key {key}: {err}")))?;
         if body.data.key_type != "ecdsa-p256" {
             return Err(SignerError::Transit(format!(
-                "transit key {} is {}, expected ecdsa-p256",
-                Self::key_name(org),
+                "transit key {key} is {}, expected ecdsa-p256",
                 body.data.key_type
             )));
         }

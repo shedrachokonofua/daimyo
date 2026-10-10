@@ -8,7 +8,7 @@ API: http://{{ include "daimyo.fullname" . }}-api:{{ .Values.service.port }} (cl
 Metrics: {{ include "daimyo.fullname" . }}-api:{{ .Values.service.metricsPort }} (cluster-internal GET /metrics)
 
 Next:
-  1. Create the Secrets named in `secrets.*` + `secretFiles.*` (postgres owner/api/engine passwords, S3 `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, litellm admin key{{ if eq .Values.config.signer.kind "transit" }}, openbao token{{ end }}).
+  1. Create the Secrets named in `secrets.*` + `secretFiles.*` (postgres owner/api/engine passwords, S3 `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, litellm admin key{{ if and (include "daimyo.openbaoUsed" .) (eq (include "daimyo.openbaoAuth" .) "token") }}, the OpenBao token in `openbao.token.secretName`{{ end }}).
   2. Apply one Org per entry in `values.orgs` to the cluster, plus its `org-<org>` config namespace contents.
      Label every Daimyo CR (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) with
      `daimyo.shdr.ch/instance: {{ include "daimyo.instance" . }}` (value `config.controller.instance`);

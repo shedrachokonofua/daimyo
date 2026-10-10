@@ -948,13 +948,20 @@ Multiple installs per cluster (production in `daimyo-system` beside disposable e
 |---|---|
 | Namespaces | Contracts for `daimyo-system`, `org-seven30`, `org-attaining`, `org-personal`, `seven30-tasks`, `attaining-tasks`, `personal-tasks` |
 | GitLab Agent | `ci_access` grants from each org's agent repos to its `org-<org>` namespace |
-| OpenBao | Kubernetes auth role for `daimyo-server`; KV `orgs/<org>/…`; Transit keys `daimyo-<org>` |
+| OpenBao | Kubernetes auth role for `daimyo-server` (see below); KV `orgs/<org>/…`; Transit keys `daimyo-<org>` |
 | Keycloak | Client `daimyo` (public, device flow) in each org realm; audience mapper `daimyo` |
 | GitLab | Trust of GitLab CI ID tokens via `Org.spec.issuers`; one bot account per org with minimal memberships |
 | LiteLLM | An admin key for the broker scoped to key management |
 | S3 | Buckets `daimyo-<org>` with lifecycle rules per §17 |
 | Caddy / vcluster | Route `daimyo.home.shdr.ch`; add it to `seven30-egress-external` SNI allowlist |
 | OTel / Grafana | OTLP endpoint; dashboards for §15.4 metrics |
+
+**OpenBao authentication.** The Transit signer (`[signer] kind = "transit"`) and the KV secret store (`[secrets] kind = "openbao"`) share one OpenBao client per address and auth method, so they log in and renew once. Each section sets exactly one of:
+
+- `kubernetes = { mount, role, jwtFile }` — preferred. The server logs in at `v1/auth/<mount>/login` with `{role, jwt}`, where `jwt` is a projected ServiceAccount token (audience `https://bao.home.shdr.ch` on aether) re-read at every login. It logs in at start, renews the client token (`auth/token/renew-self`) at ~2/3 of its lease, and logs in again when renewal fails or the lease reaches its max TTL. No standing credential lives in the cluster. On aether: backend `kubernetes-aether`, role `aether-k8s-daimyo-server` (SA `daimyo-server` in `daimyo-system`, policy `daimyo-server`, token TTL 1h, max 4h).
+- `tokenFile` — a token read from the file on every request, so a rotated file takes effect without a restart. A periodic token is renewed at ~half its TTL (`auth/token/lookup-self`, then `renew-self`). Mint it as an orphan: a child token dies with its parent.
+
+The chart selects the mode with `openbao.auth` (`kubernetes` by default once `openbao.kubernetesAuth.role` is set, else `token`) and mounts the credential directly at `/var/run/secrets/openbao/token`: a projected ServiceAccount token volume, or the `openbao.token` Secret. The `render-config` init container never copies it. OpenBao error responses surface as `openbao returned <status>: <errors>` (for example `openbao returned 403: permission denied`) in logs and failure messages.
 
 ### 18.4 High availability and upgrades
 

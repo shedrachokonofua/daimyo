@@ -66,3 +66,56 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
        `daimyo.shdr.ch/instance: <instance>` (crates/daimyo-config: INSTANCE_LABEL). */ -}}
 {{- default (include "daimyo.fullname" .) ((.Values.config.controller).instance) -}}
 {{- end -}}
+
+{{- define "daimyo.openbaoUsed" -}}
+{{- /* "true" when the Transit signer or the KV secret store talks to OpenBao. */ -}}
+{{- if or (eq .Values.config.signer.kind "transit") (eq .Values.config.secrets.kind "openbao") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "daimyo.openbaoAuth" -}}
+{{- /* `kubernetes` or `token` (spec §18.3). Empty `openbao.auth` picks
+       `kubernetes` when `openbao.kubernetesAuth.role` is set. */ -}}
+{{- $auth := .Values.openbao.auth | default (ternary "kubernetes" "token" (not (empty .Values.openbao.kubernetesAuth.role))) -}}
+{{- if not (has $auth (list "kubernetes" "token")) -}}
+{{- fail (printf "openbao.auth must be kubernetes or token, not %q" $auth) -}}
+{{- end -}}
+{{- if and (eq $auth "kubernetes") (empty .Values.openbao.kubernetesAuth.role) -}}
+{{- fail "openbao.auth=kubernetes needs openbao.kubernetesAuth.role" -}}
+{{- end -}}
+{{- $auth -}}
+{{- end -}}
+
+{{- define "daimyo.openbaoTokenPath" -}}
+{{- /* The projected ServiceAccount token (kubernetes) or the token Secret
+       (token), mounted as a directory so kubelet updates reach the server. */ -}}
+/var/run/secrets/openbao/token
+{{- end -}}
+
+{{- define "daimyo.openbaoAuthToml" -}}
+{{- /* The `[signer]` / `[secrets]` auth keys (bins/daimyo-server/src/config.rs). */ -}}
+{{- if eq (include "daimyo.openbaoAuth" .) "kubernetes" -}}
+kubernetes = { mount = {{ .Values.openbao.kubernetesAuth.mount | quote }}, role = {{ .Values.openbao.kubernetesAuth.role | quote }}, jwtFile = {{ include "daimyo.openbaoTokenPath" . | quote }} }
+{{- else -}}
+tokenFile = {{ include "daimyo.openbaoTokenPath" . | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- define "daimyo.openbaoVolume" -}}
+- name: openbao-token
+  {{- if eq (include "daimyo.openbaoAuth" .) "kubernetes" }}
+  projected:
+    sources:
+      - serviceAccountToken:
+          audience: {{ .Values.openbao.kubernetesAuth.audience | quote }}
+          expirationSeconds: {{ .Values.openbao.kubernetesAuth.expirationSeconds }}
+          path: token
+  {{- else }}
+  secret:
+    secretName: {{ .Values.openbao.token.secretName }}
+    items:
+      - key: {{ .Values.openbao.token.key }}
+        path: token
+  {{- end }}
+{{- end -}}

@@ -84,6 +84,13 @@ spec:
             - name: config
               mountPath: /etc/daimyo
               readOnly: true
+            {{- if include "daimyo.openbaoUsed" . }}
+            # OpenBao credential (spec §18.3), mounted directly so a rotated
+            # projected token or Secret reaches the server without a restart.
+            - name: openbao-token
+              mountPath: /var/run/secrets/openbao
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -111,6 +118,9 @@ spec:
                 - ALL
       volumes:
         {{- include "daimyo.configVolumes" . | nindent 8 }}
+        {{- if include "daimyo.openbaoUsed" . }}
+        {{- include "daimyo.openbaoVolume" . | nindent 8 }}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

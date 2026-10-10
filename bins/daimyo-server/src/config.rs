@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use daimyo_events::NatsAuth;
+use daimyo_identity::OpenBaoAuthMethod;
 use daimyo_types::crd::HarnessKind;
 use serde::Deserialize;
 use url::Url;
@@ -150,9 +151,19 @@ pub struct SignerSection {
     /// OpenBao address, for `transit`.
     #[serde(default)]
     pub address: Option<Url>,
-    /// File holding the OpenBao token, for `transit`.
+    /// File holding an OpenBao token, for `transit`; excludes `kubernetes`.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// OpenBao Kubernetes auth, for `transit`; excludes `tokenFile` (§18.3).
+    #[serde(default)]
+    pub kubernetes: Option<KubernetesAuthSection>,
+}
+
+impl SignerSection {
+    /// The OpenBao auth a `transit` signer uses: `tokenFile` or `kubernetes`.
+    pub fn openbao_auth(&self) -> Result<OpenBaoAuthMethod, String> {
+        openbao_auth("signer", self.token_file.as_ref(), self.kubernetes.as_ref())
+    }
 }
 
 /// Which signer the config selects (P4).
@@ -163,6 +174,53 @@ pub enum SignerKind {
     Local,
     /// OpenBao Transit, key `daimyo-<org>`.
     Transit,
+}
+
+/// OpenBao Kubernetes auth (§18.3): the server logs in to
+/// `v1/auth/<mount>/login` as `role` with its projected ServiceAccount token.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KubernetesAuthSection {
+    /// The auth backend's mount path.
+    #[serde(default = "default_kubernetes_auth_mount")]
+    pub mount: String,
+    /// The backend role bound to the server's ServiceAccount.
+    pub role: String,
+    /// The projected ServiceAccount token whose audience the role accepts.
+    #[serde(default = "default_kubernetes_jwt_file")]
+    pub jwt_file: PathBuf,
+}
+
+/// The default Kubernetes auth mount.
+fn default_kubernetes_auth_mount() -> String {
+    "kubernetes".to_owned()
+}
+
+/// Where the chart mounts the projected OpenBao ServiceAccount token.
+fn default_kubernetes_jwt_file() -> PathBuf {
+    "/var/run/secrets/openbao/token".into()
+}
+
+/// Exactly one of `tokenFile` / `kubernetes` in the `[section]` table.
+fn openbao_auth(
+    section: &str,
+    token_file: Option<&PathBuf>,
+    kubernetes: Option<&KubernetesAuthSection>,
+) -> Result<OpenBaoAuthMethod, String> {
+    match (token_file, kubernetes) {
+        (Some(path), None) => Ok(OpenBaoAuthMethod::TokenFile(path.clone())),
+        (None, Some(auth)) => Ok(OpenBaoAuthMethod::Kubernetes {
+            mount: auth.mount.clone(),
+            role: auth.role.clone(),
+            jwt_file: auth.jwt_file.clone(),
+        }),
+        (None, None) => Err(format!(
+            "{section} needs OpenBao auth: set {section}.kubernetes or {section}.tokenFile"
+        )),
+        (Some(_), Some(_)) => Err(format!(
+            "{section}.kubernetes and {section}.tokenFile exclude each other"
+        )),
+    }
 }
 
 /// The LiteLLM gateway the broker mints keys from.
@@ -187,12 +245,26 @@ pub struct SecretsSection {
     /// KV mount inside OpenBao, for `openbao`.
     #[serde(default = "default_secret_mount")]
     pub mount: String,
-    /// File holding the OpenBao token, for `openbao`.
+    /// File holding an OpenBao token, for `openbao`; excludes `kubernetes`.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// OpenBao Kubernetes auth, for `openbao`; excludes `tokenFile` (§18.3).
+    #[serde(default)]
+    pub kubernetes: Option<KubernetesAuthSection>,
     /// Fixed secrets for `static`, as `path -> key -> value` (dev only).
     #[serde(default)]
     pub values: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+impl SecretsSection {
+    /// The OpenBao auth an `openbao` store uses: `tokenFile` or `kubernetes`.
+    pub fn openbao_auth(&self) -> Result<OpenBaoAuthMethod, String> {
+        openbao_auth(
+            "secrets",
+            self.token_file.as_ref(),
+            self.kubernetes.as_ref(),
+        )
+    }
 }
 
 /// Which secret store the config selects (§9.1).
@@ -843,5 +915,145 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn openbao_auth_is_a_token_file_or_kubernetes() {
+        let transit = |auth: &str| {
+            toml::from_str::<SignerSection>(&format!(
+                "kind = \"transit\"\naddress = \"https://bao.example\"\n{auth}"
+            ))
+            .map(|signer| signer.openbao_auth())
+        };
+        assert_eq!(
+            transit("kubernetes = { mount = \"kubernetes-aether\", role = \"r\" }\n")
+                .unwrap()
+                .unwrap(),
+            OpenBaoAuthMethod::Kubernetes {
+                mount: "kubernetes-aether".to_owned(),
+                role: "r".to_owned(),
+                jwt_file: "/var/run/secrets/openbao/token".into(),
+            }
+        );
+        assert_eq!(
+            transit("tokenFile = \"/t\"\n").unwrap().unwrap(),
+            OpenBaoAuthMethod::TokenFile("/t".into())
+        );
+        let neither = transit("").unwrap().expect_err("no auth");
+        assert!(neither.contains("signer.kubernetes"), "{neither}");
+        let both = transit("tokenFile = \"/t\"\nkubernetes = { role = \"r\" }\n")
+            .unwrap()
+            .expect_err("both");
+        assert!(both.contains("exclude"), "{both}");
+        assert!(
+            transit("kubernetes = { mount = \"m\" }\n").is_err(),
+            "role is required"
+        );
+    }
+
+    /// The server pod's volume and mount named `openbao-token`.
+    fn openbao_volume(docs: &[serde_yaml::Value]) -> (serde_yaml::Value, serde_yaml::Value) {
+        let server = &find(docs, "Deployment", "daimyo-server")["spec"]["template"]["spec"];
+        let volume = server["volumes"]
+            .as_sequence()
+            .expect("volumes")
+            .iter()
+            .find(|v| v["name"] == "openbao-token")
+            .expect("the openbao-token volume")
+            .clone();
+        let mount = server["containers"][0]["volumeMounts"]
+            .as_sequence()
+            .expect("mounts")
+            .iter()
+            .find(|m| m["name"] == "openbao-token")
+            .expect("the openbao-token mount")
+            .clone();
+        let init = server["initContainers"][0]["volumeMounts"]
+            .as_sequence()
+            .expect("init mounts");
+        assert!(
+            !init.iter().any(|m| m["name"] == "openbao-token"),
+            "render-config never copies the OpenBao credential"
+        );
+        (volume, mount)
+    }
+
+    #[test]
+    fn chart_mounts_a_projected_token_for_kubernetes_auth() {
+        let docs = render_chart(&[
+            "--set",
+            "openbao.kubernetesAuth.mount=kubernetes-aether",
+            "--set",
+            "openbao.kubernetesAuth.role=aether-k8s-daimyo-server",
+        ]);
+        let (volume, mount) = openbao_volume(&docs);
+        let source = &volume["projected"]["sources"][0]["serviceAccountToken"];
+        assert_eq!(source["audience"], "https://bao.home.shdr.ch");
+        assert_eq!(source["path"], "token");
+        assert_eq!(mount["mountPath"], "/var/run/secrets/openbao");
+        let server = &find(&docs, "Deployment", "daimyo-server")["spec"]["template"]["spec"];
+        assert_eq!(server["automountServiceAccountToken"], true);
+
+        let config = rendered_config(&docs);
+        let expected = OpenBaoAuthMethod::Kubernetes {
+            mount: "kubernetes-aether".to_owned(),
+            role: "aether-k8s-daimyo-server".to_owned(),
+            jwt_file: "/var/run/secrets/openbao/token".into(),
+        };
+        assert_eq!(config.signer.openbao_auth().unwrap(), expected);
+        assert_eq!(config.secrets.openbao_auth().unwrap(), expected);
+
+        let audience = render_chart(&[
+            "--set",
+            "openbao.kubernetesAuth.role=r",
+            "--set",
+            "openbao.kubernetesAuth.audience=https://bao.example",
+        ]);
+        assert_eq!(
+            openbao_volume(&audience).0["projected"]["sources"][0]["serviceAccountToken"]["audience"],
+            "https://bao.example"
+        );
+    }
+
+    #[test]
+    fn chart_mounts_the_token_secret_for_token_auth() {
+        let docs = render_chart(&[]);
+        let (volume, mount) = openbao_volume(&docs);
+        assert_eq!(volume["secret"]["secretName"], "daimyo-openbao");
+        assert_eq!(volume["secret"]["items"][0]["path"], "token");
+        assert_eq!(mount["mountPath"], "/var/run/secrets/openbao");
+        let config = rendered_config(&docs);
+        let expected = OpenBaoAuthMethod::TokenFile("/var/run/secrets/openbao/token".into());
+        assert_eq!(config.signer.openbao_auth().unwrap(), expected);
+        assert_eq!(config.secrets.openbao_auth().unwrap(), expected);
+
+        // `auth: token` wins over a configured role.
+        let forced = render_chart(&[
+            "--set",
+            "openbao.auth=token",
+            "--set",
+            "openbao.kubernetesAuth.role=r",
+        ]);
+        assert!(openbao_volume(&forced).0["secret"].is_mapping());
+
+        for (args, needle) in [
+            (
+                &["--set", "openbao.auth=kubernetes"][..],
+                "kubernetesAuth.role",
+            ),
+            (
+                &["--set", "config.signer.tokenFile=/t"][..],
+                "config.signer.tokenFile was removed",
+            ),
+            (
+                &["--set", "secretFiles.openbaoToken.secretName=x"][..],
+                "secretFiles.openbaoToken was removed",
+            ),
+        ] {
+            let out = helm_template(args);
+            assert!(!out.status.success(), "{args:?} renders");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(needle), "{args:?}: {stderr}");
+        }
     }
 }

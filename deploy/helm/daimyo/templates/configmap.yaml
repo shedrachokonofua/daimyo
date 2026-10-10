@@ -9,6 +9,9 @@
        rejected below. */ -}}
 {{- if hasKey .Values.config.storage "accessKeyId" }}{{ fail "config.storage.accessKeyId was removed: put the credential in the secrets.s3 Secret (keys AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)" }}{{- end }}
 {{- if hasKey .Values.config.storage "secretAccessKey" }}{{ fail "config.storage.secretAccessKey was removed: put the credential in the secrets.s3 Secret (keys AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)" }}{{- end }}
+{{- if .Values.config.signer.tokenFile }}{{ fail "config.signer.tokenFile was removed: the chart sets OpenBao auth from openbao.* (openbao.kubernetesAuth, or openbao.auth=token with openbao.token)" }}{{- end }}
+{{- if .Values.config.secrets.tokenFile }}{{ fail "config.secrets.tokenFile was removed: the chart sets OpenBao auth from openbao.* (openbao.kubernetesAuth, or openbao.auth=token with openbao.token)" }}{{- end }}
+{{- if (.Values.secretFiles).openbaoToken }}{{ fail "secretFiles.openbaoToken was removed: use openbao.kubernetesAuth, or openbao.auth=token with openbao.token" }}{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -81,8 +84,8 @@ data:
     {{- with .Values.config.signer.address }}
     address = {{ . | quote }}
     {{- end }}
-    {{- with .Values.config.signer.tokenFile }}
-    tokenFile = {{ . | quote }}
+    {{- if eq .Values.config.signer.kind "transit" }}
+    {{ include "daimyo.openbaoAuthToml" . }}
     {{- end }}
 
     [litellm]
@@ -97,8 +100,8 @@ data:
     {{- with .Values.config.secrets.mount }}
     mount = {{ . | quote }}
     {{- end }}
-    {{- with .Values.config.secrets.tokenFile }}
-    tokenFile = {{ . | quote }}
+    {{- if eq .Values.config.secrets.kind "openbao" }}
+    {{ include "daimyo.openbaoAuthToml" . }}
     {{- end }}
     {{- with .Values.config.secrets.values }}
     [secrets.values]
