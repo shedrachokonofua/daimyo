@@ -1328,7 +1328,7 @@ mod tests {
                 token: SecretString::new("glpat-issues"),
             }],
         );
-        let env = super::agent_env(&context, &grants);
+        let env = super::agent_env(&context, &grants, &crate::TraceContext::for_task(&context.id));
         assert_eq!(
             env.get("DAIMYO_HTTP_GITLAB_ISSUES_URL").map(String::as_str),
             Some("http://127.0.0.1:15004/gitlab-issues")
