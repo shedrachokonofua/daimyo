@@ -1633,6 +1633,9 @@ enum Flake {
     /// Every sidecar exec hangs until its timeout, as an upload to a bucket
     /// the egress policy drops does.
     SnapshotHangs,
+    /// Every sidecar exec succeeds with telemetry noise on stderr and a
+    /// stray line ahead of the result on stdout.
+    NoisySnapshot,
 }
 
 /// A [`FakeBackend`] that fails as [`Flake`] says, then behaves.
@@ -1728,7 +1731,19 @@ impl Backend for FlakyBackend {
             tokio::time::sleep(timeout).await;
             return Err(LaunchError::ExecTimeout(timeout));
         }
-        self.inner.exec_in_sidecar(handle, argv, timeout).await
+        let mut output = self.inner.exec_in_sidecar(handle, argv, timeout).await?;
+        if matches!(self.flake, Flake::NoisySnapshot) {
+            // What the qa sidecar printed around its result: telemetry logs
+            // on stderr, and a stray line before the JSON on stdout.
+            output.stderr = br#"{"level":"INFO","message":"TracerProvider.GlobalSet"}
+{"level":"INFO","message":"otlp exporter installed"}
+"#
+            .to_vec();
+            let mut stdout = b"packing /workspace\n".to_vec();
+            stdout.extend_from_slice(&output.stdout);
+            output.stdout = stdout;
+        }
+        Ok(output)
     }
     async fn replace_grants(
         &self,
@@ -2238,4 +2253,37 @@ async fn a_close_returns_at_once_and_a_hung_snapshot_still_tears_the_pod_down() 
         deps.metrics.render()
     );
     assert!(harness.row(&created.id).await.workspace_ref.is_none());
+}
+
+/// The E3 cold-start regression: the snapshot exited 0 and the object was
+/// stored, but the supervisor read a failure (the exec status frame says
+/// `Success`, not `0`), so no session ever went cold. A snapshot that exits
+/// 0 with logs around its result is saved, and the session goes cold.
+#[tokio::test]
+async fn a_snapshot_that_exits_zero_with_noise_is_saved_and_the_session_goes_cold() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::new(Flake::NoisySnapshot);
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    let row = harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(
+        backend.execs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "saved on the first try"
+    );
+    assert!(row.workspace_ref.is_some(), "{row:?}");
+    assert!(row.pod_handle.is_none(), "{row:?}");
+    assert!(
+        deps.metrics
+            .render()
+            .contains(r#"daimyo_session_snapshots_total{org="seven30",outcome="saved"} 1"#),
+        "{}",
+        deps.metrics.render()
+    );
 }

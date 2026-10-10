@@ -364,5 +364,40 @@ fn a_quota_rejection_is_a_capacity_error() {
     );
 }
 
+/// The E3 cold-start regression: the exec status frame's `status` is the
+/// word `Success`, never a number, so every snapshot that exited 0 was read
+/// as exit 1. These are the frames the apiserver sends on the v5 exec
+/// protocol's error channel.
+#[test]
+fn exec_status_frames_carry_the_exit_code() {
+    let frame =
+        |value: serde_json::Value| -> k8s_openapi::apimachinery::pkg::apis::meta::v1::Status {
+            serde_json::from_value(value).expect("status frame decodes")
+        };
+    let success = frame(json!({"metadata": {}, "status": "Success"}));
+    assert_eq!(crate::kata::exit_code(&success), Some(0));
+
+    let exited = frame(json!({
+        "metadata": {},
+        "status": "Failure",
+        "message": "command terminated with non-zero exit code: error executing command [/daimyo-sidecar snapshot], exit code 3",
+        "reason": "NonZeroExitCode",
+        "details": {"causes": [{"reason": "ExitCode", "message": "3"}]},
+    }));
+    assert_eq!(crate::kata::exit_code(&exited), Some(3));
+
+    let broken = frame(json!({
+        "metadata": {},
+        "status": "Failure",
+        "message": "container daimyo-sidecar not found in pod task-x",
+        "reason": "InternalError",
+    }));
+    assert_eq!(
+        crate::kata::exit_code(&broken),
+        None,
+        "a failure without an exit code is no exit code"
+    );
+}
+
 #[cfg(test)]
 mod kube;

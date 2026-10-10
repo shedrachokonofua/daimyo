@@ -131,8 +131,10 @@ fn pack_into(workspace: &Path, file: File) -> Result<(u64, String), Error> {
 
 /// Extracts a tar.zst from `archive` into `dest`, preserving modes and links.
 ///
-/// `dest` is created if missing. Every entry path and every link target is
-/// resolved against `dest` and rejected when it would land outside.
+/// `dest` is created if missing; its own mode is left as it is, so the
+/// archive's root entry (`./`) restores nothing. Every entry path and every
+/// link target is resolved against `dest` and rejected when it would land
+/// outside.
 pub fn unpack(archive: &Path, dest: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(dest).map_err(|source| Error::Io {
         context: format!("creating {}", dest.display()),
@@ -168,6 +170,21 @@ pub fn unpack(archive: &Path, dest: &Path) -> Result<(), Error> {
             entry: raw.display().to_string(),
             source,
         })?;
+        // The `./` entry is the destination itself: the pod's `/workspace`
+        // mount, whose owner and mode belong to the volume (an emptyDir the
+        // sidecar's uid may not chmod). Only the entries under it are restored.
+        if rel.as_os_str().is_empty() {
+            if entry.header().entry_type().is_dir() {
+                continue;
+            }
+            return Err(Error::PathEscape {
+                entry: raw.display().to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a non-directory entry names the destination",
+                ),
+            });
+        }
         let target = dest.join(&rel);
         // `..` was already rejected; this catches a path that still escapes
         // once separators and prefixes are normalized.

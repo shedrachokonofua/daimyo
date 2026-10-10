@@ -129,6 +129,63 @@ async fn an_oversized_tree_is_refused_before_any_upload() {
     assert!(std::fs::read_dir(spool.path()).unwrap().next().is_none());
 }
 
+/// The E3 warm-start regression: a snapshot's first entry is `./`, the
+/// workspace root, and restoring its mode onto `/workspace` (a root-owned
+/// emptyDir) failed with EPERM. The root keeps the volume's own mode; the
+/// entries under it keep theirs.
+#[test]
+fn a_restore_leaves_the_destination_root_mode_alone() {
+    let src = TempDir::new("root-src");
+    let spool = TempDir::new("root-spool");
+    let dest = TempDir::new("root-dest");
+    std::fs::create_dir(src.path().join("private")).unwrap();
+    std::fs::write(src.path().join("private/key.txt"), b"k").unwrap();
+    std::fs::set_permissions(
+        src.path().join("private"),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    std::fs::set_permissions(src.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // The mount root is world-writable, as the pod's emptyDir is.
+    std::fs::set_permissions(dest.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let packed = archive::pack(src.path(), spool.path()).unwrap();
+    let first = {
+        let file = std::fs::File::open(&packed.path).unwrap();
+        let mut tar = tar::Archive::new(zstd::stream::read::Decoder::new(file).unwrap());
+        let mut entries = tar.entries().unwrap();
+        let entry = entries.next().unwrap().unwrap();
+        (
+            entry.path().unwrap().into_owned(),
+            entry.header().mode().unwrap() & 0o7777,
+        )
+    };
+    assert_eq!(
+        first,
+        (Path::new("./").to_path_buf(), 0o700),
+        "the archive carries its root"
+    );
+
+    archive::unpack(&packed.path, dest.path()).unwrap();
+    packed.remove();
+    assert_eq!(
+        std::fs::metadata(dest.path()).unwrap().mode() & 0o7777,
+        0o777,
+        "the destination root keeps its own mode"
+    );
+    assert_eq!(
+        std::fs::metadata(dest.path().join("private"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    assert_eq!(
+        std::fs::read(dest.path().join("private/key.txt")).unwrap(),
+        b"k"
+    );
+}
+
 #[test]
 fn a_tar_entry_that_escapes_the_destination_is_rejected() {
     let dest = TempDir::new("escape");

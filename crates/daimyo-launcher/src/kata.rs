@@ -196,7 +196,6 @@ impl KataPodBackend {
         args: &[String],
     ) -> Result<std::process::Output, LaunchError> {
         use kube::api::AttachParams;
-        use tokio::io::AsyncReadExt;
 
         let handle = PodHandle::from_handle(handle)?;
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &handle.namespace);
@@ -215,36 +214,33 @@ impl KataPodBackend {
             )
             .await
             .map_err(LaunchError::Kubernetes)?;
-        let mut stdout = Vec::new();
-        if let Some(mut reader) = attached.stdout() {
-            reader
-                .read_to_end(&mut stdout)
-                .await
-                .map_err(|err| LaunchError::Handle(format!("sidecar stdout: {err}")))?;
-        }
-        let mut stderr = Vec::new();
-        if let Some(mut reader) = attached.stderr() {
-            reader
-                .read_to_end(&mut stderr)
-                .await
-                .map_err(|err| LaunchError::Handle(format!("sidecar stderr: {err}")))?;
-        }
+        // Both streams are drained together: the exec multiplexes them over
+        // one connection, so a full, unread stderr would stall stdout.
+        let (stdout, stderr) = tokio::try_join!(
+            drain(attached.stdout(), "stdout"),
+            drain(attached.stderr(), "stderr"),
+        )?;
         let status = attached
             .take_status()
             .ok_or_else(|| LaunchError::Handle("exec returned no status channel".to_owned()))?;
         let status = status
             .await
             .ok_or_else(|| LaunchError::Handle("exec status channel closed".to_owned()))?;
-        let code = status
-            .status
-            .as_deref()
-            .and_then(|value| value.parse::<i32>().ok())
-            .unwrap_or(1);
-        if code != 0 {
-            let detail = String::from_utf8_lossy(&stderr);
-            return Err(LaunchError::Handle(format!(
-                "sidecar exited {code}: {detail}"
-            )));
+        match exit_code(&status) {
+            Some(0) => {}
+            Some(code) => {
+                let detail = String::from_utf8_lossy(&stderr);
+                return Err(LaunchError::Handle(format!(
+                    "sidecar exited {code}: {detail}"
+                )));
+            }
+            None => {
+                let detail = String::from_utf8_lossy(&stderr);
+                return Err(LaunchError::Handle(format!(
+                    "sidecar exec failed: {}: {detail}",
+                    status.message.as_deref().unwrap_or("no exit code reported")
+                )));
+            }
         }
         Ok(std::process::Output {
             status: std::process::ExitStatus::default(),
@@ -370,6 +366,49 @@ impl KataPodBackend {
             Err(error) => Err(LaunchError::Probe(error)),
         }
     }
+}
+
+/// Reads one exec stream to its end; an absent stream reads empty.
+async fn drain(
+    reader: Option<impl tokio::io::AsyncRead + Unpin>,
+    name: &str,
+) -> Result<Vec<u8>, LaunchError> {
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    if let Some(mut reader) = reader {
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|err| LaunchError::Handle(format!("sidecar {name}: {err}")))?;
+    }
+    Ok(bytes)
+}
+
+/// The exit code an exec's closing status frame reports.
+///
+/// The frame is a `metav1.Status`: `status` is `"Success"` when the command
+/// exited 0; on `"Failure"` with reason `NonZeroExitCode` the code is the
+/// message of the `ExitCode` cause. `None` is a failure that carries no
+/// exit code: the exec itself failed (no such container, a broken stream).
+pub(crate) fn exit_code(
+    status: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Status,
+) -> Option<i32> {
+    if status.status.as_deref() == Some("Success") {
+        return Some(0);
+    }
+    status
+        .details
+        .as_ref()?
+        .causes
+        .as_ref()?
+        .iter()
+        .find(|cause| cause.reason.as_deref() == Some("ExitCode"))?
+        .message
+        .as_deref()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn start_error(handle: &PodHandle, timeout: Duration, detail: &str) -> LaunchError {

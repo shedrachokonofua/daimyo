@@ -1586,7 +1586,18 @@ async fn save_workspace(
         .exec_in_sidecar(&handle, &args, deps.cfg.snapshot_timeout)
         .await
     {
-        Ok(_) => record_workspace(deps, &session, &key, seq).await,
+        // The exec status says the command exited 0; the result line on
+        // stdout says what it stored. Logs go to stderr and are ignored.
+        Ok(output) => match snapshot_result(&output.stdout) {
+            Some(result) => {
+                tracing::info!(%session, %key, bytes = result.bytes, sha256 = %result.sha256, "saved the session workspace");
+                record_workspace(deps, &session, &key, seq).await
+            }
+            None => Err(format!(
+                "the snapshot exited 0 but printed no result: {}",
+                String::from_utf8_lossy(&output.stdout)
+            )),
+        },
         Err(daimyo_launcher::LaunchError::ExecTimeout(timeout)) => {
             deps.metrics.observe_snapshot(&row.org_id, "timed_out");
             return Err(format!(
@@ -1600,6 +1611,22 @@ async fn save_workspace(
         if recorded.is_ok() { "saved" } else { "failed" },
     );
     recorded.map(|()| Some((key, seq)))
+}
+
+/// What `daimyo-sidecar snapshot` prints on stdout once the object is
+/// stored: one JSON line `{bytes, sha256}` (§11a.2).
+#[derive(serde::Deserialize)]
+struct SnapshotResult {
+    bytes: u64,
+    sha256: String,
+}
+
+/// The last stdout line that is a snapshot result.
+fn snapshot_result(stdout: &[u8]) -> Option<SnapshotResult> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
 }
 
 /// Records the saved workspace object `key` as the session's latest.
@@ -1732,5 +1759,14 @@ mod tests {
     fn a_session_without_grants_has_nothing_to_renew() {
         let now = Utc::now();
         assert!(!renewal_due(None, now + Span::hours(1), now));
+    }
+
+    #[test]
+    fn the_snapshot_result_is_the_last_json_line_on_stdout() {
+        let stdout = b"note: packing /workspace\n{\"bytes\":92,\"sha256\":\"ab12\"}\n";
+        let result = super::snapshot_result(stdout).expect("a result");
+        assert_eq!((result.bytes, result.sha256.as_str()), (92, "ab12"));
+        assert!(super::snapshot_result(b"").is_none());
+        assert!(super::snapshot_result(b"{\"level\":\"INFO\"}\n").is_none());
     }
 }
