@@ -325,6 +325,7 @@ log "rendering chart (release $RELEASE, fullname $FULLNAME)"
   --set config.database.apiUrl="postgres://daimyo_api:__DB_PASSWORD_api__@${PG_SVC}:5432/daimyo" \
   --set config.database.engineUrl="postgres://daimyo_engine:__DB_PASSWORD_engine__@${PG_SVC}:5432/daimyo" \
   --set config.nats.default.url="nats://${NATS_SVC}:4222" \
+  --set config.storage.endpoint="http://e2e-s3.${SYS_NS}.svc.cluster.local:9000" \
   > "$WORK/chart.yaml"
 
 log "applying chart (release-ns objects to $SYS_NS, org RBAC to $CFG_NS and $TASKS_NS)"
