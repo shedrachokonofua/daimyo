@@ -48,46 +48,74 @@ pub async fn healthz() -> Response {
     json_response(json!({ "status": "ok" }))
 }
 
-/// `GET /readyz` — the database and NATS are reachable.
-#[utoipa::path(get, path = "/readyz", tag = "meta", responses((status = 200, description = "The dependencies are reachable.", body = crate::dto::JsonDoc), (status = 503, description = "A dependency is unreachable.", body = crate::dto::JsonDoc)))]
+/// How long `/readyz` waits for NATS before reporting it unavailable.
+const NATS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `GET /readyz` — the database is reachable.
+///
+/// Readiness depends only on Postgres: the outbox and the engine tolerate a
+/// NATS outage, so NATS state is reported in the body and as
+/// `daimyo_nats_up`, never as a failed probe (a NATS outage must not take
+/// every API replica out of the Service).
+#[utoipa::path(get, path = "/readyz", tag = "meta", responses((status = 200, description = "The database is reachable; `checks.nats` reports NATS.", body = crate::dto::JsonDoc), (status = 503, description = "The database is unreachable.", body = crate::dto::JsonDoc)))]
 pub async fn readyz(State(state): State<Arc<ApiState>>) -> Response {
-    let mut checks = serde_json::Map::new();
-    let mut ready = true;
-
-    match state.store().engine_tx().await {
-        Ok(mut tx) => match sqlx::query("SELECT 1").execute(&mut *tx).await {
-            Ok(_) => checks.insert("database".to_owned(), json!("ok")),
-            Err(err) => {
-                ready = false;
-                checks.insert("database".to_owned(), json!(err.to_string()))
-            }
-        },
-        Err(err) => {
-            ready = false;
-            checks.insert("database".to_owned(), json!(err.to_string()))
-        }
+    let database = match state.store().engine_tx().await {
+        Ok(mut tx) => sqlx::query("SELECT 1")
+            .execute(&mut *tx)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
     };
-
-    match state.nats.default_context().query_account().await {
-        Ok(_) => checks.insert("nats".to_owned(), json!("ok")),
-        Err(err) => {
-            ready = false;
-            checks.insert("nats".to_owned(), json!(err.to_string()))
-        }
+    let nats = match tokio::time::timeout(
+        NATS_PROBE_TIMEOUT,
+        state.nats.default_context().query_account(),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("timed out".to_owned()),
     };
-
-    let status = if ready {
-        axum::http::StatusCode::OK
-    } else {
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
-    };
-    let body = json!({ "status": if ready { "ready" } else { "not ready" }, "checks": Value::Object(checks) });
+    state.engine.metrics.set_nats_up(nats.is_ok());
+    let (status, body) = readiness(database, nats);
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
         Json(body),
     )
         .into_response()
+}
+
+/// The probe status and body for the database and NATS check results.
+fn readiness(
+    database: Result<(), String>,
+    nats: Result<(), String>,
+) -> (axum::http::StatusCode, Value) {
+    let ready = database.is_ok();
+    let mut checks = serde_json::Map::new();
+    checks.insert(
+        "database".to_owned(),
+        match &database {
+            Ok(()) => json!("ok"),
+            Err(err) => json!(err),
+        },
+    );
+    checks.insert(
+        "nats".to_owned(),
+        json!(if nats.is_ok() { "ok" } else { "unavailable" }),
+    );
+    if let Err(err) = &nats {
+        tracing::warn!(error = %err, "nats is unavailable; readiness unaffected");
+        checks.insert("natsError".to_owned(), json!(err));
+    }
+    let status = if ready {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({ "status": if ready { "ready" } else { "not ready" }, "checks": Value::Object(checks) });
+    (status, body)
 }
 
 /// A JSON response with no-store caching.
@@ -100,4 +128,25 @@ fn json_response(body: Value) -> Response {
         Json(body),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A NATS outage leaves the replica ready and says so in the body.
+    #[test]
+    fn nats_down_is_reported_but_does_not_fail_readiness() {
+        let (status, body) = readiness(Ok(()), Err("connection refused".to_owned()));
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["status"], json!("ready"));
+        assert_eq!(body["checks"]["nats"], json!("unavailable"));
+
+        let (status, body) = readiness(Ok(()), Ok(()));
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["checks"]["nats"], json!("ok"));
+
+        let (status, _) = readiness(Err("db down".to_owned()), Ok(()));
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

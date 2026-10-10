@@ -96,6 +96,7 @@ pub struct Metrics {
     trigger_consumer_pending: IntGaugeVec,
     approvals_open: IntGaugeVec,
     outbox_failing_rows: IntGaugeVec,
+    nats_up: prometheus::IntGauge,
     task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
     last_values: Arc<Mutex<HashMap<String, f64>>>,
@@ -194,6 +195,14 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let nats_up = prometheus::IntGauge::new(
+            "daimyo_nats_up",
+            "1 when NATS answered the last readiness check, else 0.",
+        )
+        .expect("metric names are valid");
+        registry
+            .register(Box::new(nats_up.clone()))
+            .expect("metric names are unique");
         for collector in [
             tasks_total.clone(),
             admission_rejections_total.clone(),
@@ -235,6 +244,7 @@ impl Metrics {
             trigger_consumer_pending,
             approvals_open,
             outbox_failing_rows,
+            nats_up,
             task_duration_seconds,
             outbox_lag_seconds,
             last_values: Arc::new(Mutex::new(HashMap::new())),
@@ -325,6 +335,11 @@ impl Metrics {
         self.outbox_failing_rows
             .with_label_values(&[org])
             .set(count);
+    }
+
+    /// Records whether NATS answered the last readiness check.
+    pub fn set_nats_up(&self, up: bool) {
+        self.nats_up.set(i64::from(up));
     }
 
     /// Observes the outbox lag for `org` in seconds.
