@@ -655,8 +655,9 @@ impl Controller {
         };
         tracing::info!(instance = %self.config.instance, "config controller holds the lock");
 
-        // Each watch runs under panic supervision: a panic restarts that
-        // kind's watch after a backoff instead of stopping the controller.
+        // Each watch runs supervised: a panic or an error (the store or the
+        // API server briefly unreachable) restarts that kind's watch after a
+        // backoff, and never stops the controller or its siblings.
         let mut tasks = JoinSet::new();
         self.spawn_watch(&mut tasks, &shutdown, mirror_org_owned);
         self.spawn_watch(&mut tasks, &shutdown, apply_project_owned);
@@ -674,7 +675,7 @@ impl Controller {
             shutdown.clone(),
         );
         tasks.spawn(async move {
-            daimyo_supervise::supervise("attestation recheck", &recheck_shutdown, || {
+            daimyo_supervise::supervise_fallible("attestation recheck", &recheck_shutdown, || {
                 attestation_recheck_loop(
                     client.clone(),
                     store.share(),
@@ -682,42 +683,23 @@ impl Controller {
                     recheck_shutdown.clone(),
                 )
             })
-            .await
-            .unwrap_or(Ok(()))
+            .await;
         });
 
-        let mut first_error = None;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
-                joined = tasks.join_next() => {
-                    match joined {
-                        None => break,
-                        Some(Ok(Ok(()))) => {}
-                        Some(Ok(Err(err))) => {
-                            tracing::error!(error = %err, "config watch failed");
-                            first_error.get_or_insert(err);
-                            shutdown.cancel();
-                        }
-                        Some(Err(err)) => {
-                            tracing::error!(error = %err, "config watch task panicked");
-                            shutdown.cancel();
-                        }
-                    }
-                }
+                joined = tasks.join_next() => if joined.is_none() { break },
             }
         }
         drop(guard);
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
-    /// Spawns the watch of `K` under panic supervision.
+    /// Spawns the supervised watch of `K`.
     fn spawn_watch<K>(
         &self,
-        tasks: &mut JoinSet<Result<(), ControllerError>>,
+        tasks: &mut JoinSet<()>,
         shutdown: &CancellationToken,
         on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
     ) where
@@ -736,7 +718,7 @@ impl Controller {
             shutdown.clone(),
         );
         tasks.spawn(async move {
-            daimyo_supervise::supervise(&name, &shutdown, || {
+            daimyo_supervise::supervise_fallible(&name, &shutdown, || {
                 watch_kind(
                     client.clone(),
                     store.share(),
@@ -745,8 +727,7 @@ impl Controller {
                     on_apply,
                 )
             })
-            .await
-            .unwrap_or(Ok(()))
+            .await;
         });
     }
 }

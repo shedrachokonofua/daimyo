@@ -15,7 +15,7 @@ use daimyo_types::ids::TaskId;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::deps::EngineDeps;
 use crate::supervisor::{self, SuperviseOutcome};
@@ -153,15 +153,18 @@ async fn adoption_loop(
         let ttl = deps.cfg.lease_ttl;
         match daimyo_store::tasks::expired_unleased(&mut tx, &replica).await {
             Ok(candidates) => {
+                // An empty scan runs every interval on the lock holder: only
+                // a scan that found something is worth INFO.
+                if candidates.is_empty() {
+                    debug!(replica = %replica, "adoption scan found no candidates");
+                    let _ = tx.commit().await;
+                    continue;
+                }
                 info!(
                     replica = %replica,
                     candidates = candidates.len(),
                     "adoption scan"
                 );
-                if candidates.is_empty() {
-                    let _ = tx.commit().await;
-                    continue;
-                }
                 let expires = Utc::now() + chrono_duration(ttl);
                 let mut claimed = Vec::new();
                 for row in &candidates {

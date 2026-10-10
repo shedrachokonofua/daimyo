@@ -178,4 +178,7 @@ enum Error {
         /// The underlying I/O error.
         source: std::io::Error,
     },
+    /// A role's task panicked outside supervision (an API listener).
+    #[error("a role panicked: {0}")]
+    Panicked(String),
 }

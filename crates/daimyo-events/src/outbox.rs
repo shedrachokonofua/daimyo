@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::time::sleep;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::nats::{NatsRouter, ensure_streams};
@@ -56,7 +56,8 @@ impl OutboxPublisher {
             let guard = match self.store.try_advisory_lock(LockKey::Outbox).await {
                 Ok(Some(guard)) => guard,
                 Ok(None) => {
-                    info!("outbox lock held elsewhere; waiting");
+                    // A standby polls this every few hundred ms: DEBUG only.
+                    debug!("outbox lock held elsewhere; waiting");
                     sleep_or_shutdown(&shutdown, IDLE).await;
                     continue;
                 }

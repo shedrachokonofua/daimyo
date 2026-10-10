@@ -189,8 +189,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
     }
 
-    // Background roles run under panic supervision: a panic restarts that
-    // loop after a backoff instead of stopping the server.
+    // Background roles run supervised: a panic or an error (a transient
+    // database, NATS or Kubernetes failure) restarts that loop after a
+    // backoff instead of stopping the server.
     if roles.engine {
         // The sandbox reaper deletes TTL-expired sandboxes under the sweeps
         // lock (S2); a replica without the lock waits and retries.
@@ -280,6 +281,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     }
 
     if roles.controller {
+        // A bad instance name is a configuration error, not a transient one:
+        // fail startup instead of retrying it forever.
+        daimyo_config::watcher_config(&config.controller.instance)?;
         match kube::Client::try_default().await {
             Ok(client) => {
                 let controller_store = store.share();
@@ -316,25 +320,24 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
     }
 
+    // Only the API listeners end with an error now; that is fatal, and the
+    // process exits non-zero with the first one.
+    let mut first_error = None;
     while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::error!(error = %err, "role failed");
-                shutdown.cancel();
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "role panicked");
-                shutdown.cancel();
-            }
-        }
+        let err = match joined {
+            Ok(Ok(())) => continue,
+            Ok(Err(err)) => err,
+            Err(err) => Error::Panicked(err.to_string()),
+        };
+        tracing::error!(error = %err, "role failed; shutting down");
+        shutdown.cancel();
+        first_error.get_or_insert(err);
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Spawns a background role whose loop `start` builds, restarting it after a
-/// panic (logged with `name`) until `shutdown`; an error it returns still
-/// stops the server, as before.
+/// panic or an error (logged with `name`) until `shutdown`.
 fn spawn_supervised<F, Fut>(
     tasks: &mut tokio::task::JoinSet<Result<(), Error>>,
     name: &'static str,
@@ -346,9 +349,8 @@ fn spawn_supervised<F, Fut>(
 {
     let shutdown = shutdown.clone();
     tasks.spawn(async move {
-        daimyo_supervise::supervise(name, &shutdown, || start(shutdown.clone()))
-            .await
-            .unwrap_or(Ok(()))
+        daimyo_supervise::supervise_fallible(name, &shutdown, || start(shutdown.clone())).await;
+        Ok(())
     });
 }
 
