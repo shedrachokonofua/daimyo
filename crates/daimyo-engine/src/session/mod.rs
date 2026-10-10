@@ -669,22 +669,7 @@ async fn drive_events(
 ) -> Result<(), Problem> {
     let mut sent = after.unwrap_or(0);
     loop {
-        let mut db = store.engine_tx().await.map_err(unavailable)?;
-        // The state is read before the log: once it says closed, the close
-        // has committed and its event is in the log.
-        let closed = sessions::get(&mut db, &session)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| not_found(&session))?
-            .state
-            .is_terminal();
-        sessions::sync_log(&mut db, &session)
-            .await
-            .map_err(unavailable)?;
-        let page = sessions::log_after(&mut db, &session, sent, LOG_PAGE)
-            .await
-            .map_err(unavailable)?;
-        db.commit().await.map_err(unavailable)?;
+        let (closed, page) = session_log_page(&store, &session, sent, LOG_PAGE).await?;
         let full = page.len() as i64 == LOG_PAGE;
         for event in page {
             sent = event.sequence;
@@ -700,6 +685,38 @@ async fn drive_events(
         }
         tokio::time::sleep(LOG_POLL).await;
     }
+}
+
+/// Reads one page of a session's log after `after` (exclusive), oldest first.
+///
+/// Copies any turn events not yet in the log first, so the page is current.
+/// Also answers whether the session was already closed before the page was
+/// read: a closed session's page ends with its close event, so a reader that
+/// gets a short page of a closed session has seen the whole log. The caller
+/// authorizes the read.
+pub async fn session_log_page(
+    store: &daimyo_store::Store,
+    session: &SessionId,
+    after: i64,
+    limit: i64,
+) -> Result<(bool, Vec<CloudEvent>), Problem> {
+    let mut db = store.engine_tx().await.map_err(unavailable)?;
+    // The state is read before the log: once it says closed, the close has
+    // committed and its event is in the log.
+    let closed = sessions::get(&mut db, session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found(session))?
+        .state
+        .is_terminal();
+    sessions::sync_log(&mut db, session)
+        .await
+        .map_err(unavailable)?;
+    let page = sessions::log_after(&mut db, session, after, limit)
+        .await
+        .map_err(unavailable)?;
+    db.commit().await.map_err(unavailable)?;
+    Ok((closed, page))
 }
 
 /// Queues one turn inside the caller's transaction and returns it.

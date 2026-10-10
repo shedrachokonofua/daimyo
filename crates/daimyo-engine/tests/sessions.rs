@@ -1644,7 +1644,9 @@ struct FlakyBackend {
     flake: Flake,
     flaked: std::sync::atomic::AtomicBool,
     execs: std::sync::atomic::AtomicUsize,
-    quota_full: std::sync::atomic::AtomicBool,
+    /// Starts [`Flake::QuotaRejected`] still refuses; `usize::MAX` refuses
+    /// until [`FlakyBackend::free_quota`].
+    quota_refusals: std::sync::atomic::AtomicUsize,
     starts: std::sync::atomic::AtomicUsize,
 }
 
@@ -1655,15 +1657,25 @@ impl FlakyBackend {
             flake,
             flaked: std::sync::atomic::AtomicBool::new(false),
             execs: std::sync::atomic::AtomicUsize::new(0),
-            quota_full: std::sync::atomic::AtomicBool::new(true),
+            quota_refusals: std::sync::atomic::AtomicUsize::new(usize::MAX),
             starts: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
+    /// A [`Flake::QuotaRejected`] backend whose quota refuses only the first
+    /// `refusals` starts.
+    fn quota_refusing(refusals: usize) -> Arc<Self> {
+        let backend = Self::new(Flake::QuotaRejected);
+        backend
+            .quota_refusals
+            .store(refusals, std::sync::atomic::Ordering::SeqCst);
+        backend
+    }
+
     /// Lets [`Flake::QuotaRejected`] starts through from now on.
     fn free_quota(&self) {
-        self.quota_full
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.quota_refusals
+            .store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// How many starts were asked for.
@@ -1684,9 +1696,17 @@ impl Backend for FlakyBackend {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if matches!(self.flake, Flake::QuotaRejected)
-            && self.quota_full.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .quota_refusals
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| (left > 0).then(|| if left == usize::MAX { left } else { left - 1 }),
+                )
+                .is_ok()
         {
-            return Err(LaunchError::Handle(
+            // What KataPodBackend makes of a ResourceQuota 403.
+            return Err(LaunchError::Capacity(
                 "pods \"task-x\" is forbidden: exceeded quota: qa-tasks, requested: requests.cpu=1"
                     .to_owned(),
             ));
@@ -1858,6 +1878,31 @@ async fn a_pod_the_quota_refuses_is_retried_until_it_starts() {
     let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
     assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
     assert!(backend.starts() > 1, "the refused start was retried");
+}
+
+/// E-D13: a session pod the ResourceQuota refuses twice is started on the
+/// third try by the same replica, well before its 30 s lease could lapse
+/// and hand the session to another one.
+#[tokio::test]
+async fn a_session_pod_refused_by_the_quota_twice_starts_on_the_third_try() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = FlakyBackend::quota_refusing(2);
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert_eq!(backend.starts(), 3, "two refused starts, then one that ran");
+    assert!(harness.row(&created.id).await.pod_handle.is_some());
 }
 
 #[tokio::test]

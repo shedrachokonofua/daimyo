@@ -979,9 +979,33 @@ async fn mcp_session_create_send_and_tail() {
         json!({ "sessionId": session }),
     )
     .await;
-    // The tail answers the event-list shape; a queued turn has not completed
-    // yet, so the events may still be empty.
-    assert!(tail["events"].as_array().is_some(), "{tail}");
+    // Without `waitSeconds` the tail still returns the stored log at once
+    // (E7-a): the session's own events and both turns' `pending` events.
+    let events = tail["events"].as_array().expect("an event list");
+    assert!(events.len() >= 3, "{tail}");
+    let sequences: Vec<i64> = events
+        .iter()
+        .map(|event| event["sequence"].as_i64().expect("a sequence"))
+        .collect();
+    assert_eq!(sequences[0], 1, "{tail}");
+    assert!(
+        sequences.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{tail}"
+    );
+    assert_eq!(tail["nextAfter"], json!(sequences.last()), "{tail}");
+
+    // Caught up and no wait: answers at once with nothing, like
+    // `task_events_tail`.
+    let started = std::time::Instant::now();
+    let caught_up = mcp_tool(
+        &client,
+        "session_events_tail",
+        json!({ "sessionId": session, "after": 1_000_000 }),
+    )
+    .await;
+    assert_eq!(caught_up["events"], json!([]), "{caught_up}");
+    assert_eq!(caught_up["nextAfter"], Value::Null, "{caught_up}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     client.cancel().await.expect("the client closes");
 }
 

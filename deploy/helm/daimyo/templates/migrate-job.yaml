@@ -41,9 +41,9 @@ spec:
         - name: migrate
           image: {{ include "daimyo.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # No roles: apply pending migrations, then exit. The server's
-          # `serve` requires at least one role, so every role is off here
-          # and the process runs only the `Store::migrate` step.
+          # No roles: apply pending migrations, then exit. With every role
+          # off the process runs only the `Store::migrate` step and never
+          # contacts NATS, OpenBao or Kubernetes.
           args:
             - --config
             - /etc/daimyo/daimyo.toml

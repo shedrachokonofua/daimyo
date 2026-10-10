@@ -27,6 +27,12 @@
  * goes cold and restored with it; a cold-resumed turn with no stored id
  * (e.g. a session started before the runner kept state) replays the
  * transcript `history` in the prompt instead.
+ *
+ * The id is stored the moment the CLI reports it, and a session's turns
+ * run their CLIs one at a time: a steer turn after an interrupt waits for
+ * the canceled turn's CLI to exit, then resumes its session, so the
+ * interrupted turn's message and finished steps stay in the context
+ * (§11a.3).
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -110,6 +116,8 @@ class LineQueue implements AsyncIterable<unknown> {
 /** Daimyo session id → the CLI's native session id, persisted as JSON. */
 class SessionMap {
   private readonly ids: Record<string, string>;
+  /** The latest CLI run of each session, settled once that CLI has exited. */
+  private readonly runs = new Map<string, Promise<void>>();
 
   constructor(private readonly path: string) {
     try {
@@ -127,6 +135,23 @@ class SessionMap {
     if (this.ids[session] === native) return;
     this.ids[session] = native;
     writeFileSync(this.path, JSON.stringify(this.ids, null, 2));
+  }
+
+  /**
+   * Waits until every earlier CLI run of `session` has exited, then holds
+   * the session until the returned release is called. A canceled turn's
+   * CLI outlives the turn by up to {@link KILL_GRACE_MS}; resuming its
+   * session while it still writes the transcript would lose what it wrote.
+   */
+  async exclusive(session: string): Promise<() => void> {
+    const previous = this.runs.get(session);
+    const own = Promise.withResolvers<void>();
+    this.runs.set(session, own.promise);
+    await previous;
+    return () => {
+      if (this.runs.get(session) === own.promise) this.runs.delete(session);
+      own.resolve();
+    };
   }
 }
 
@@ -217,6 +242,24 @@ async function runTurn(
   ctx: TaskContext,
   input: unknown,
 ): Promise<unknown> {
+  const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
+  try {
+    return await runCli(driver, proxy, sessions, limits, operation, ctx, input);
+  } finally {
+    release?.();
+  }
+}
+
+/** Spawns the CLI for one turn and returns once it has exited. */
+async function runCli(
+  driver: HarnessDriver,
+  proxy: ModelProxy,
+  sessions: SessionMap,
+  limits: Limits,
+  operation: HarnessOperation,
+  ctx: TaskContext,
+  input: unknown,
+): Promise<unknown> {
   const session = ctx.session;
   const resume = session === undefined ? undefined : sessions.get(session.id);
   const prompt = renderPrompt(operation, input, {
@@ -279,6 +322,9 @@ async function runTurn(
       return;
     }
     driver.observe(line as Record<string, unknown>, observation);
+    // Stored at once: a turn interrupted before the CLI exits still hands
+    // its session to the next turn.
+    if (session !== undefined && observation.sessionId !== undefined) sessions.set(session.id, observation.sessionId);
     lines.push(line);
     const reason = haltFor(driver, limits, observation, upstream);
     if (reason !== undefined) stop(reason);
@@ -295,7 +341,6 @@ async function runTurn(
   const exit = await exited;
   unwatch();
 
-  if (session !== undefined && observation.sessionId !== undefined) sessions.set(session.id, observation.sessionId);
   if (ctx.cancelled) return { text };
   if (halt?.kind === "schema") return halt.output;
   if (halt?.kind === "failed") {

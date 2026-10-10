@@ -91,6 +91,8 @@ function agentFor(
     kind?: HarnessKind;
     exit?: number;
     sleepMs?: number;
+    holdMs?: number;
+    termMs?: number;
     mcp?: boolean;
     maxModelErrors?: number;
     modelBaseUrl?: string;
@@ -111,12 +113,14 @@ function agentFor(
       FAKE_CLI_TRANSCRIPT: transcript,
       FAKE_CLI_EXIT: String(opts.exit ?? 0),
       FAKE_CLI_SLEEP_MS: String(opts.sleepMs ?? 0),
+      FAKE_CLI_HOLD_MS: String(opts.holdMs ?? 0),
+      FAKE_CLI_TERM_MS: String(opts.termMs ?? 0),
       FAKE_CLI_MODEL_CALL: opts.modelCall === true ? "1" : undefined,
     },
   });
 }
 
-type Recorded = { argv: string[]; stdin: string; cwd: string; env: Record<string, string> };
+type Recorded = { argv: string[]; stdin: string; cwd: string; env: Record<string, string>; at: number };
 
 function recorded(): Recorded[] {
   return readFileSync(record, "utf-8")
@@ -456,6 +460,46 @@ describe("claude-code runner", () => {
     const outcome = await running.finish();
     expect(outcome.state).toBe("canceled");
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test("a steer after an interrupt resumes the interrupted turn's session once its CLI has exited", async () => {
+    // The first turn's CLI reports its session, then holds (busy in a tool)
+    // until the interrupt, and takes 500 ms to exit after SIGTERM.
+    const agent = agentFor(`${FIXTURES}/claude-harness.jsonl`, { holdMs: 30_000, termMs: 500 });
+    const session = { id: "01JA0STEER000000000000000", turn: 1, resumed: false };
+    const interrupted = await start(agent, { prompt: "The codeword is KIWI. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    // Time for the runner to read the session line.
+    await Bun.sleep(300);
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: interrupted.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+    // The engine sends the steer turn at once, while the canceled CLI is
+    // still exiting.
+    const steer = await start(agent, { prompt: "What is the codeword?" }, { session: { ...session, turn: 2 } });
+    expect((await interrupted.finish()).state).toBe("canceled");
+    expect((await steer.finish()).state).toBe("completed");
+
+    const [first, second] = recorded();
+    expect(first?.argv).not.toContain("--resume");
+    expect(flag(second?.argv ?? [], "--resume")).toBe("6f9e65bd-40fa-4fe6-ac89-28c22e5e1fb9");
+    expect(second?.stdin).toBe("What is the codeword?");
+    // The steer's CLI started only after the interrupted one had exited.
+    const exits = readFileSync(`${record}.exits`, "utf-8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { exitedAt: number });
+    expect(exits).toHaveLength(1);
+    expect(second?.at ?? 0).toBeGreaterThanOrEqual(exits[0]?.exitedAt ?? Infinity);
   });
 });
 

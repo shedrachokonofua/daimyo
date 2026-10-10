@@ -74,14 +74,12 @@ function researcher(modelBaseUrl: string = fake.url): Agent {
   });
 }
 
-async function ask(
-  agent: Agent,
-  operation: string,
-  prompt: string,
-  session?: { id: string; turn: number },
-): Promise<{ state: unknown; types: unknown[]; terminal: unknown }> {
+type Outcome = { state: unknown; types: unknown[]; terminal: unknown };
+
+/** Opens one `message/stream`; the body streams until the task ends. */
+async function post(agent: Agent, operation: string, prompt: string, session?: { id: string; turn: number }): Promise<Response> {
   const task = session === undefined ? TASK : { ...TASK, session: { ...session, resumed: false, history: [] } };
-  const res = await agent.fetch(
+  return agent.fetch(
     new Request("http://agent/", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -100,8 +98,12 @@ async function ask(
       }),
     }),
   );
+}
+
+/** The outcome of a whole `message/stream` body. */
+function outcomeOf(body: string): Outcome {
   const frames: Frame[] = [];
-  for (const line of (await res.text()).split("\n")) {
+  for (const line of body.split("\n")) {
     if (line.startsWith("data:")) frames.push(JSON.parse(line.slice(5).trim()) as Frame);
   }
   const updates = frames.filter((frame) => resultOf(frame)["kind"] === "status-update");
@@ -114,7 +116,44 @@ async function ask(
       const data = statusDataOf(frame);
       return typeof data === "object" && data !== null && "type" in data ? data.type : undefined;
     });
-  return { state: statusOf(final)["state"], types, terminal: statusDataOf(final) };
+  const state = statusOf(final)["state"];
+  // A canceled task ends with the final status alone, no terminal payload.
+  return { state, types, terminal: state === "canceled" ? null : statusDataOf(final) };
+}
+
+async function ask(agent: Agent, operation: string, prompt: string, session?: { id: string; turn: number }): Promise<Outcome> {
+  return outcomeOf(await (await post(agent, operation, prompt, session)).text());
+}
+
+/** Starts an `ask`: resolves with the task id once the snapshot arrives; `finish` reads the rest. */
+async function begin(
+  agent: Agent,
+  prompt: string,
+  session: { id: string; turn: number },
+): Promise<{ taskId: string; finish: () => Promise<Outcome> }> {
+  const res = await post(agent, "ask", prompt, session);
+  if (res.body === null) throw new Error("message/stream returned no body");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let body = "";
+  while (!body.includes("\n\n")) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    body += decoder.decode(value, { stream: true });
+  }
+  const snapshot = body.split("\n").find((line) => line.startsWith("data:"));
+  const taskId = snapshot === undefined ? undefined : resultOf(JSON.parse(snapshot.slice(5).trim()) as Frame)["id"];
+  if (typeof taskId !== "string") throw new Error("the stream did not open with the task snapshot");
+  return {
+    taskId,
+    finish: async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return outcomeOf(body);
+        body += decoder.decode(value, { stream: true });
+      }
+    },
+  };
 }
 
 describe.skipIf(claude === null)("claude-code harness with the real CLI", () => {
@@ -147,6 +186,44 @@ describe.skipIf(claude === null)("claude-code harness with the real CLI", () => 
     const map = JSON.parse(readFileSync(join(workspace, ".daimyo", "harness", "sessions.json"), "utf-8"));
     expect(Object.keys(map)).toEqual([session.id]);
   }, 60_000);
+
+  test("a steer after an interrupt resumes the interrupted turn's conversation", async () => {
+    // The first turn's command blocks, as a `sleep 240` did in the E2E
+    // campaign (E5-a), until the interrupt cancels it.
+    const slow = startFakeAnthropic({ commands: ["sleep 60"] });
+    try {
+      const agent = researcher(slow.url);
+      const session = { id: "01JA0INTERRUPT00000000000", turn: 1 };
+      const interrupted = await begin(agent, "The codeword is KIWI. Run the slow command.", session);
+      // Interrupt once Claude Code has the tool call and is running it.
+      const deadline = Date.now() + 30_000;
+      while (!slow.requests.some((request) => JSON.stringify(request.body["tools"] ?? []).includes('"Bash"'))) {
+        if (Date.now() > deadline) throw new Error("claude never called the model");
+        await Bun.sleep(50);
+      }
+      await Bun.sleep(1_000);
+      const cancel = await agent.fetch(
+        new Request("http://agent/", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: interrupted.taskId } }),
+        }),
+      );
+      expect(cancel.status).toBe(200);
+      // The steer is sent at once, as the engine does after an interrupt.
+      const before = slow.requests.length;
+      const steer = ask(agent, "ask", "What is the codeword?", { ...session, turn: 2 });
+      expect((await interrupted.finish()).state).toBe("canceled");
+      expect((await steer).state).toBe("completed");
+      const resumed = slow.requests
+        .slice(before)
+        .find((request) => request.path.startsWith("/v1/messages") && JSON.stringify(request.body).includes("What is the codeword?"));
+      expect(resumed).toBeDefined();
+      expect(JSON.stringify(resumed?.body["messages"])).toContain("The codeword is KIWI.");
+    } finally {
+      slow.stop();
+    }
+  }, 90_000);
 
   test("a structured operation answers through --json-schema", async () => {
     const outcome = await ask(researcher(), "triage", "Triage the greeting.");

@@ -616,6 +616,7 @@ A session stays on the revision it started with. `POST /v1/sessions/{id}:upgrade
 
 - Messages for a session are queued and run in order; the next turn starts when the current one ends.
 - A message with `interrupt: true` cancels the running turn (A2A `tasks/cancel`, §8.5) and runs next.
+- The interrupted turn's context is kept, not discarded: the next turn continues the same conversation. A harness agent (§6.3) records the CLI's native session id as soon as the CLI reports it, and runs one CLI per session at a time, so the steer turn waits for the canceled CLI to exit and then resumes its session (`claude --resume`, `codex exec resume`, `omp --resume`). What the CLI persisted before it was stopped (the interrupted message and every completed step) is in that context; the tool call it was stopped in has no result.
 - An agent may end a turn with A2A state `input-required`; the turn ends in task state `needs_review` with `blocked.reason = "awaiting_input"`, and the user's reply is the next turn.
 - Turn idempotency key: the client's `Idempotency-Key`, else the message id.
 
@@ -844,7 +845,7 @@ Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated 
 
 ### 14.3 MCP
 
-Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits up to 30 s for the turn's result; `timedOut: true` says the wait ran out with the turn still running), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve` (by `approvalId`), `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
+Streamable HTTP endpoint `/mcp`, authenticated like the REST API. Tools: `agents_list`, `agent_get`, `task_create`, `task_get`, `task_cancel`, `task_events_tail`, `session_create`, `session_send` (optionally waits up to 30 s for the turn's result; `timedOut: true` says the wait ran out with the turn still running), `session_events_tail`, `sessions_list`, `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`, `approval_resolve` (by `approvalId`), `sandbox_create`, `sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`. `task_events_tail` and `session_events_tail` return the stored events after `after` (exclusive, oldest first, at most 200) at once; only when there are none do they long-poll for up to `waitSeconds` (default 0, at most 30) for the first new one.
 
 The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so any `daimyo-server` replica answers any request) and accepts only `Host` values from the `publicBaseUrl` host, loopback, the `apiUpstream` Service DNS names and `mcpAllowedHosts`, refusing others with 403 as DNS-rebinding protection.
 

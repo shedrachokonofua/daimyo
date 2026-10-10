@@ -109,10 +109,18 @@ fn prepare(
 }
 
 /// Starts every selected role and waits for SIGTERM.
+///
+/// With no role selected (`--roles none`, the Helm migrate Job) it only
+/// applies the migrations `--migrate` asks for and returns: NATS, OpenBao and
+/// Kubernetes are never contacted, so the Job needs none of their credentials.
 async fn serve(config: Config, roles: Roles, migrate: bool) -> Result<(), Error> {
     if migrate {
         daimyo_store::Store::migrate(&config.database.owner_url).await?;
         tracing::info!("migrations applied");
+    }
+    if roles == Roles::default() {
+        tracing::info!("no roles selected, exiting");
+        return Ok(());
     }
 
     let shutdown = CancellationToken::new();
@@ -184,4 +192,47 @@ enum Error {
     /// A role's task panicked outside supervision (an API listener).
     #[error("a role panicked: {0}")]
     Panicked(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The dev config with its owner database at `owner` and NATS at a port
+    /// nothing listens on.
+    fn config(owner: &str) -> Config {
+        let dev = include_str!("../../../deploy/dev/daimyo.toml")
+            .replace(
+                "ownerUrl = \"postgres://daimyo:daimyo@localhost:5432/daimyo\"",
+                &format!("ownerUrl = \"{owner}\""),
+            )
+            .replace("nats://localhost:4222", "nats://127.0.0.1:1");
+        toml::from_str(&format!(
+            "{dev}\n[launcher]\nkind = \"fake\"\nsidecarImage = \"sidecar\"\n"
+        ))
+        .expect("the dev config parses")
+    }
+
+    #[tokio::test]
+    async fn roles_none_migrates_and_exits_without_touching_nats() {
+        let base = std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+            panic!(
+                "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
+                 `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
+            )
+        });
+        let owner = daimyo_store::create_test_database(&base)
+            .await
+            .expect("test database");
+        let roles = Roles::parse_list("none").expect("none is a role list");
+        // NATS is unreachable: a server that went on past the migrations
+        // would fail (or hang) connecting to it.
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(60), serve(config(&owner), roles, true))
+                .await
+                .expect("serve returns after migrating");
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
 }
