@@ -336,16 +336,27 @@ with open(path) as fh:
     docs = [d for d in yaml.safe_load_all(fh) if d]
 # One batch per target namespace; cluster-scoped and release-namespace
 # objects go with the release. Anything else is a chart/script mismatch.
+# The server Deployment is applied at 0 replicas: it needs the schema, so it
+# is scaled to the chart's count only once the migrate Job has completed
+# (its intended count goes to `<path>.server-replicas`).
 batches = {"sys": [], "cfg": [], "tasks": []}
+server_replicas = None
 for d in docs:
     ns = d.get("metadata", {}).get("namespace", sys_ns)
     key = {sys_ns: "sys", cfg_ns: "cfg", tasks_ns: "tasks"}.get(ns)
     if key is None:
-        sys.exit(f"chart object {d[kind]}/{d[metadata][name]} targets unexpected namespace {ns}")
+        sys.exit(f"chart object {d['kind']}/{d['metadata']['name']} targets unexpected namespace {ns}")
+    if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-server"):
+        server_replicas = d["spec"].get("replicas", 1)
+        d["spec"]["replicas"] = 0
     batches[key].append(d)
+if server_replicas is None:
+    sys.exit("chart renders no -server Deployment")
 for key, items in batches.items():
     with open(f"{path}.{key}", "w") as fh:
         yaml.safe_dump_all(items, fh, default_flow_style=False)
+with open(f"{path}.server-replicas", "w") as fh:
+    fh.write(f"{server_replicas}\n")
 print(" ".join(f"{k}={len(v)}" for k, v in batches.items()))
 EOF
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml.sys" >/dev/null
@@ -360,7 +371,9 @@ leaked=$("${KUBECTL[@]}" -n default get pods,sts,deploy,svc,cm,jobs,secrets,conf
 # Migrations: the chart's migrate hook is disabled for e2e (helm hooks need
 # real helm). The server needs the rendered daimyo.toml (DB passwords from
 # Secrets), so the Job copies the server Deployment's pod spec — including
-# its render-config initContainer — and overrides only the args.
+# its render-config initContainer — and overrides only the args. The server
+# stays at 0 replicas until the Job completes, so it never starts against an
+# unmigrated database (it crash-looped on `relation "orgs" does not exist`).
 log "running migrations"
 MIGRATE_PATCH=$(python3 - "$WORK/chart.yaml.sys" <<'EOF'
 import sys
@@ -394,6 +407,15 @@ EOF
 )
 echo "$MIGRATE_PATCH" | sed "s/MIGRATE_NAME/${RELEASE}-migrate/" > "$WORK/migrate.yaml"
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/migrate.yaml" >/dev/null
+if ! "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete "job/${RELEASE}-migrate" \
+  --timeout=600s >/dev/null; then
+  "${KUBECTL[@]}" -n "$SYS_NS" logs "job/${RELEASE}-migrate" --all-containers --tail=50 >&2 || true
+  fail "migrate Job ${RELEASE}-migrate did not complete"
+fi
+log "migrations done; starting the server"
+"${KUBECTL[@]}" -n "$SYS_NS" scale "deploy/${FULLNAME}-server" \
+  --replicas="$(cat "$WORK/chart.yaml.server-replicas")" >/dev/null
+"${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
 # --- 6. network policies -------------------------------------------------------
 log "applying NetworkPolicies in $TASKS_NS"
 sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WORK/netpol.yaml"

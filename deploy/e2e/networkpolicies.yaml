@@ -55,10 +55,11 @@ spec:
     # The Daimyo API the sidecar's API grant points at (the
     # `<release>-daimyo-api` Service on 80, plus 8080 directly), and the
     # support Services the server itself dials: the fake LiteLLM admin API
-    # (4000) and the test-issuer discovery/JWKS (8080). This policy selects
-    # every pod in the tasks ns (only task pods live there); the system ns has
-    # no default-deny, so server→support traffic needs no rule — but task
-    # pods' sidecars need API egress, which the first rule covers.
+    # (4000), the test-issuer discovery/JWKS (8080) and the e2e S3 (`e2e-s3`,
+    # 9000) session snapshots are written to. This policy selects every pod
+    # in the tasks ns (only task pods live there); the system ns has no
+    # default-deny, so server→support traffic needs no rule — but task pods'
+    # sidecars need API egress, which the first rule covers.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -83,6 +84,8 @@ spec:
         - port: 4000
           protocol: TCP
         - port: 8080
+          protocol: TCP
+        - port: 9000
           protocol: TCP
     # Registry + proxy pulls (GitLab registry, public images, pip): the
     # sandbox tier would declare these per org; the disposable gate allows
