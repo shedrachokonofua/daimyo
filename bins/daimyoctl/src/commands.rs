@@ -960,6 +960,18 @@ struct ApprovalDoc {
     /// The step waiting on this approval.
     #[serde(default, rename = "stepPath")]
     step_path: Option<String>,
+    /// What the approval parks: `workflow` or `tool` (§9.4).
+    #[serde(default)]
+    kind: String,
+    /// The task whose tool call is parked; tool approvals only.
+    #[serde(default)]
+    task: Option<String>,
+    /// The mcp grant whose tool is parked; absent for a harness built-in.
+    #[serde(default)]
+    server: Option<String>,
+    /// The tool the parked call names; tool approvals only.
+    #[serde(default)]
+    tool: Option<String>,
     /// What the approval asks of a human.
     #[serde(default)]
     title: String,
@@ -984,6 +996,9 @@ struct ApprovalDoc {
     /// Who resolved the approval, once resolved.
     #[serde(default, rename = "resolvedBy")]
     resolved_by: Option<String>,
+    /// The note a tool approval's `deny` returned to the agent (§9.4).
+    #[serde(default)]
+    note: Option<String>,
     /// When the approval expires, when it does.
     #[serde(default, rename = "expiresAt")]
     expires_at: Option<String>,
@@ -1019,6 +1034,8 @@ pub async fn approvals(
                 &Page::from_items(page.items),
                 &[
                     ("ID", |t: &ApprovalDoc| t.id.clone()),
+                    ("KIND", |t: &ApprovalDoc| t.kind.clone()),
+                    ("TOOL", |t: &ApprovalDoc| approval_target(t)),
                     ("TITLE", |t: &ApprovalDoc| t.title.clone()),
                     ("STATE", |t: &ApprovalDoc| t.state.clone()),
                 ],
@@ -1029,12 +1046,18 @@ pub async fn approvals(
             id,
             decision,
             values,
+            note,
         } => {
-            let values = read_values(&values)?;
+            // A tool approval takes no form values (§9.4); a workflow approval
+            // validates whatever it is given against its form schema.
+            let values = match values.as_deref() {
+                Some(spec) => read_values(spec)?,
+                None => json!({}),
+            };
             let approval: ApprovalDoc = client
                 .post(
                     &format!("/v1/approvals/{id}:resolve"),
-                    Some(&json!({ "decision": decision, "values": values })),
+                    Some(&json!({ "decision": decision, "values": values, "note": note })),
                 )
                 .await?;
             if format == Format::Json {
@@ -1059,6 +1082,23 @@ fn read_values(spec: &str) -> Result<Value> {
         return serde_json::from_str(spec).context("the values are not valid JSON");
     }
     bail!("the values must be @path.json or inline JSON");
+}
+
+/// What an approval parks, as one listing column (§9.4, §11.4): the tool a
+/// parked call names, or the workflow run and step a workflow approval waits
+/// on. Empty for an approval that carries neither.
+fn approval_target(approval: &ApprovalDoc) -> String {
+    if let Some(tool) = &approval.tool {
+        return match &approval.server {
+            Some(server) => format!("{server}/{tool}"),
+            None => tool.clone(),
+        };
+    }
+    match (&approval.workflow_run_id, &approval.step_path) {
+        (Some(run), Some(step)) => format!("{run}:{step}"),
+        (Some(run), None) => run.clone(),
+        _ => String::new(),
+    }
 }
 
 /// A sandbox as the API returns it.

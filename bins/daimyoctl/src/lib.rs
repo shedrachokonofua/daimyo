@@ -555,9 +555,12 @@ pub enum ApprovalsAction {
         /// The decision.
         #[arg(long)]
         decision: String,
-        /// The values: `@path.json` or inline JSON.
+        /// The values: `@path.json` or inline JSON. A tool approval takes none.
         #[arg(long)]
-        values: String,
+        values: Option<String>,
+        /// The note a tool approval's `deny` returns to the agent (§9.4).
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 

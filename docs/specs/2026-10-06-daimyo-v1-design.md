@@ -515,6 +515,15 @@ Every tool an agent can call through Daimyo has a policy: `allow` (tasks), `deny
 - **Approvals.** An `ask` decision creates an **approval** (the same resource as workflow approvals, §11.4) with the tool, arguments (secrets redacted), task/session, and requesting agent; emits `daimyo.approval.v1`; and holds the call. Resolution: `allow once`, `allow for this session`, or `deny` with an optional note returned to the agent, via REST, `daimyoctl approvals`, or MCP (`approvals_list`, `approval_resolve`, so from a phone). Unresolved approvals deny after `approvalTimeout` (default 10 min; the task keeps running and the agent sees the denial).
 - **Audit.** Every decision (rule or person) is an audit record with the policy or approver.
 
+Decisions recorded while building M7, where §9.4 left the mechanism open:
+
+- **Two levels, one lattice.** Org-wide entries live on `Org.spec.toolPolicies: [{tool, policy, when?}]` beside the agent-level ones (`mcp` grant entries and `harness.tools`). Each level yields a decision for the call — an `auto` entry resolves its `when` rule first — and the effective decision is the more restrictive of the two, `deny` > `ask` > `allow`, with the agent's own entry winning a tie: an org policy is a floor an agent cannot widen, and an agent may always tighten. When neither level has an entry, the kind's default applies (MCP `ask`, built-in `allow`). A grant's `tools` allowlist stays a hard boundary underneath all of this: an unlisted tool is refused and hidden before any policy is consulted, so an org `allow` cannot widen a grant.
+- **Identity and order.** A built-in is named by its group (`bash`, `files`, `web`); an MCP tool by its name within its grant, and at org level by `<tool>` (any server) or `<grant>/<tool>`. Names are globs (`*`, `?`, as §7.1). Within one list the first matching entry in declaration order wins, so a specific name must precede a glob that would also match it.
+- **Shorthands.** In an `mcp` grant's `tools`, a plain string is that tool allowed (the §9.1 allowlist spelling); in `harness.tools`, `false` or absent is off, `true` is on and allowed, and `deny` is off — a denied group's tools are never given to the CLI, so the model cannot see them.
+- **The decision endpoint.** The sidecar binds `127.0.0.1:15008` only when the grants file carries a policy block, and serves `POST /permission` (`{tool, args}` → `{decision, reason?}`) plus `POST /mcp`, a minimal Streamable-HTTP server exposing one `permission_prompt` tool in the shape Claude Code's `--permission-prompt-tool` speaks. The harness runner probes it once at startup: when it answers, every enabled group goes through the hook (so an org policy binds a group the agent allows) and Claude Code's `MCP_TOOL_TIMEOUT` is raised above the approval timeout; when it does not, built-ins run pre-approved as before. Codex `exec` has no approval channel a headless run can answer, so for Codex an `ask` or `auto` group is switched off like a denied one.
+- **Tool approvals.** They are rows of the same `approvals` table with `kind = 'tool'`, carrying the task, session, mcp server, tool and redacted arguments; their decisions are `allow_once`, `allow_session` and `deny`, and a `deny`'s note is returned to the agent as the refusal's message. `allow_session` records a scope later calls of the same tool match — the same session, or the same task for a one-shot task — so a person is asked once. Assignees are the task's creating principal when it is a user; a task started by a service, trigger or another task has none, and an org `Policy` permitting `approval::resolve` is how its approvals are decided. The sidecar parks through `POST /v1/tasks/{id}/tool-approvals`, polls `GET /v1/tasks/{id}/tool-approvals/{approval}` and reports rule decisions to `POST /v1/tasks/{id}/tool-calls`; all three accept only the task's own token. The expiry is `approvalTimeout` clamped to the task's deadline, a poll past it expires the row, and a sweep under its own advisory lock (D17) expires the rest and cancels the approvals of tasks that ended.
+- **Audit.** A rule decision is an audit row with action `tool::call`, the deciding entry as its policy id (`agent:desktop_*=ask`, `org:*delete*=deny`, `default:mcp-ask`, `allowlist`), and the redacted arguments in its detail; a person's decision is the `approval::resolve` record §11.4 already writes. An `allow` whose audit row could not be written is refused, so no decision escapes the chain. The timeout comes from `[toolPolicies] approvalTimeoutSecs`.
+
 ## 10. Sandboxes
 
 A sandbox is a Kata pod for executing commands and transferring files on behalf of an owner whose own loop runs elsewhere.
@@ -902,7 +911,10 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | `GET` | `/v1/workflow-runs/{id}`, `/v1/workflow-runs/{id}/events` (SSE) |
 | `POST` | `/v1/workflow-runs/{id}:cancel` |
 | `GET` | `/v1/approvals?assignee=me&state=open` |
-| `POST` | `/v1/approvals/{id}:resolve` |
+| `POST` | `/v1/approvals/{id}:resolve` (`note` for a tool approval's `deny`, §9.4) |
+| `POST` | `/v1/tasks/{id}/tool-approvals` (park an `ask` tool call, §9.4) |
+| `GET` | `/v1/tasks/{id}/tool-approvals/{approval}` (the sidecar's poll) |
+| `POST` | `/v1/tasks/{id}/tool-calls` (audit one rule decision) |
 | sandbox routes | §10.1 |
 | `POST` | `/v1/orgs/{org}/webhooks/{name}` |
 | `POST` | `/v1/orgs/{org}/attestations` |
@@ -999,6 +1011,7 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Artifact size | — | 1 GiB |
 | Workspace volume | 2 GiB | 20 GiB |
 | Approval timeout | 72 h | 30 d |
+| Tool approval timeout | 10 min | the task's deadline |
 | Outcome iterations | 3 | 10 |
 | Outcome rubric | — | 64 KiB |
 | Workflow run timeout | 24 h | 30 d |

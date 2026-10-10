@@ -920,13 +920,14 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "approval_resolve" => (
-            "Resolves an open approval (by approvalId from approvals_list) with a decision and values.",
+            "Resolves an open approval (by approvalId from approvals_list) with a decision and values. A tool approval takes no values; its decisions are allow_once, allow_session or deny, and `note` is the reason a deny returns to the agent.",
             json!({
                 "type": "object",
                 "properties": {
                     "approvalId": { "type": "string" },
                     "decision": { "type": "string" },
                     "values": {},
+                    "note": { "type": "string" },
                 },
                 "required": ["approvalId", "decision"],
             }),
@@ -1789,9 +1790,11 @@ struct ApprovalResolveArgs {
     approval_id: String,
     decision: String,
     values: Option<Value>,
+    /// The note a tool approval's `deny` returns to the agent (§9.4).
+    note: Option<String>,
 }
 
-/// `approval_resolve {approvalId, decision, values?}`.
+/// `approval_resolve {approvalId, decision, values?, note?}`.
 ///
 /// Resolves through the approval service when present, else `unavailable`.
 async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
@@ -1800,7 +1803,7 @@ async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     match state.approvals() {
         Some(approvals) => {
             let view = approvals
-                .resolve(
+                .resolve_with_note(
                     principal,
                     &args.approval_id,
                     daimyo_workflow::Resolution {
@@ -1808,6 +1811,7 @@ async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
                         // Absent values are `{}`, like the REST body default.
                         values: args.values.unwrap_or_else(|| json!({})),
                     },
+                    args.note,
                 )
                 .await?;
             Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
