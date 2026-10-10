@@ -1,0 +1,476 @@
+//! Schedule routes (§12.6).
+//!
+//! `GET /v1/orgs/{org}/schedules` lists the org's schedules.
+//! `POST /v1/orgs/{org}/schedules/{name}:pause`, `:resume` and `:run-now`
+//! change one; the `:action` suffix arrives inside the `{name}` segment and
+//! the handler strips it, the same way `/v1/tasks/{id}:cancel` does.
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_store::schedules::{self, KIND_AGENT, KIND_WORKFLOW, ScheduleRow};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use serde::{Deserialize, Serialize};
+
+use crate::extract::Path;
+use crate::state::ApiState;
+
+/// Path parameters of the schedule routes.
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct SchedulePath {
+    /// The organization.
+    #[param(value_type = String)]
+    pub org: OrgName,
+    /// The schedule name, with an optional `:pause`, `:resume` or `:run-now`.
+    #[param(value_type = Option<String>)]
+    pub name: Option<String>,
+}
+
+/// One schedule as the API returns it (§12.6).
+#[derive(Clone, Debug, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDoc {
+    /// `agent` or `workflow`.
+    pub kind: String,
+    /// The agent or workflow the schedule belongs to.
+    pub owner: String,
+    /// Project the owner belongs to.
+    pub project: String,
+    /// Schedule name.
+    pub name: String,
+    /// The 5-field cron expression.
+    pub cron: String,
+    /// IANA timezone the cron is evaluated in.
+    pub timezone: String,
+    /// Whether firing is suspended.
+    pub paused: bool,
+    /// When the schedule is next due.
+    pub next_fire_at: DateTime<Utc>,
+    /// The slot most recently taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_slot: Option<String>,
+    /// The task or workflow run the last fire started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+}
+
+/// A page of schedules.
+#[derive(Clone, Debug, PartialEq, Serialize, utoipa::ToSchema)]
+pub struct SchedulePage {
+    /// The schedules.
+    pub items: Vec<ScheduleDoc>,
+}
+
+/// Which schedule a pause, resume or run-now addresses.
+#[derive(Clone, Debug, PartialEq, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleTarget {
+    /// `agent` or `workflow`.
+    pub kind: String,
+    /// The agent or workflow name.
+    pub owner: String,
+}
+
+/// The run `:run-now` started.
+#[derive(Clone, Debug, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRunDoc {
+    /// The task or workflow run id.
+    pub run_id: String,
+}
+
+/// `GET /v1/orgs/{org}/schedules`.
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/schedules",
+    tag = "schedules",
+    params(("org" = String, Path, description = "Organization name")),
+    responses(
+        (status = 200, description = "The org's schedules.", body = SchedulePage),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_schedules(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<SchedulePath>,
+) -> Response {
+    let mut tx = match state.store().engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
+    };
+    let rows = match schedules::list_by_org(&mut tx, path.org.as_str()).await {
+        Ok(rows) => rows,
+        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
+    };
+    let authorizer = match state.engine.authz.authorizer(&path.org).await {
+        Ok(authorizer) => authorizer,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let mut items = Vec::new();
+    for row in rows {
+        let resource = match resource(&path.org, &row) {
+            Some(resource) => resource,
+            None => continue,
+        };
+        let decision = match authorizer
+            .authorize(
+                state.store(),
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::ScheduleRead,
+                    resource,
+                    context: AuthzContext::default(),
+                },
+                None,
+            )
+            .await
+        {
+            Ok(decision) => decision,
+            Err(err) => {
+                return crate::problem_response(crate::state::unavailable(err.to_string()));
+            }
+        };
+        if decision.allowed {
+            items.push(ScheduleDoc::from(row));
+        }
+    }
+    Json(SchedulePage { items }).into_response()
+}
+
+/// `POST /v1/orgs/{org}/schedules/{name}:pause`, `:resume` or `:run-now`.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/schedules/{name}:pause",
+    tag = "schedules",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("name" = String, Path, description = "Schedule name"),
+    ),
+    request_body = ScheduleTarget,
+    responses(
+        (status = 200, description = "The schedule after the change.", body = ScheduleDoc),
+        (status = 404, description = "No such schedule.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn schedule_action(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(path): Path<SchedulePath>,
+    Json(target): Json<ScheduleTarget>,
+) -> Response {
+    let Some(raw) = path.name.as_deref() else {
+        return crate::problem_response(not_found_schedule(""));
+    };
+    let (name, action) = match raw.rsplit_once(':') {
+        Some((name, action @ ("pause" | "resume" | "run-now"))) => (name, action),
+        _ => return crate::problem_response(not_found_schedule(raw)),
+    };
+    let kind = match target.kind.as_str() {
+        KIND_AGENT | KIND_WORKFLOW => target.kind.as_str(),
+        _ => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail("kind must be \"agent\" or \"workflow\""),
+            );
+        }
+    };
+    let mut tx = match state.store().engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
+    };
+    let Some(row) =
+        (match schedules::get(&mut tx, path.org.as_str(), kind, &target.owner, name).await {
+            Ok(row) => row,
+            Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
+        })
+    else {
+        return crate::problem_response(not_found_schedule(name));
+    };
+    let resource = match resource(&path.org, &row) {
+        Some(resource) => resource,
+        None => return crate::problem_response(not_found_schedule(name)),
+    };
+    let cedar = match action {
+        "pause" => Action::SchedulePause,
+        "resume" => Action::ScheduleResume,
+        _ => Action::ScheduleRun,
+    };
+    let authorizer = match state.engine.authz.authorizer(&path.org).await {
+        Ok(authorizer) => authorizer,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let decision = match authorizer
+        .authorize(
+            state.store(),
+            &AuthzRequest {
+                principal: principal.clone(),
+                action: cedar,
+                resource,
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+    {
+        Ok(decision) => decision,
+        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
+    };
+    if !decision.allowed {
+        return crate::problem_response(
+            Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("the schedule action is not allowed"),
+        );
+    }
+    if action == "run-now" {
+        drop(tx);
+        return run_now(&state, &principal, &row).await;
+    }
+    let paused = action == "pause";
+    let next = if paused {
+        row.next_fire_at
+    } else {
+        match daimyo_cron::Schedule::parse(&row.cron, &row.timezone) {
+            Ok(cron) => cron.next_after(Utc::now()),
+            Err(err) => {
+                return crate::problem_response(
+                    Problem::new(ProblemKind::InvalidInput).with_detail(err.to_string()),
+                );
+            }
+        }
+    };
+    if let Err(err) = schedules::set_paused(
+        &mut tx,
+        path.org.as_str(),
+        kind,
+        &target.owner,
+        name,
+        paused,
+        next,
+    )
+    .await
+    {
+        return crate::problem_response(crate::state::unavailable(err.to_string()));
+    }
+    let updated = match schedules::get(&mut tx, path.org.as_str(), kind, &target.owner, name).await
+    {
+        Ok(Some(updated)) => updated,
+        Ok(None) => return crate::problem_response(not_found_schedule(name)),
+        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
+    };
+    if let Err(err) = tx.commit().await {
+        return crate::problem_response(crate::state::unavailable(err.to_string()));
+    }
+    (StatusCode::OK, Json(ScheduleDoc::from(updated))).into_response()
+}
+
+/// Starts one run of `row` immediately, outside the slot sequence (§12.6).
+/// Starts one run of `row` immediately, outside the slot sequence (§12.6).
+///
+/// The key is `schedule/<kind>/<owner>/<name>/manual/<ulid>`, so a run-now
+/// never collides with a slot and never moves `next_fire_at`.
+/// `POST /v1/orgs/{org}/schedules/{name}:resume`.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/schedules/{name}:resume",
+    tag = "schedules",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("name" = String, Path, description = "Schedule name"),
+    ),
+    request_body = ScheduleTarget,
+    responses((status = 200, description = "The schedule after the change.", body = ScheduleDoc)),
+    security(("bearer" = [])),
+)]
+pub async fn resume_schedule(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<Principal>,
+    Path(path): Path<SchedulePath>,
+    body: Json<ScheduleTarget>,
+) -> Response {
+    schedule_action(state, principal, Path(with_action(path, "resume")), body).await
+}
+
+/// `POST /v1/orgs/{org}/schedules/{name}:run-now`.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/schedules/{name}:run-now",
+    tag = "schedules",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("name" = String, Path, description = "Schedule name"),
+    ),
+    request_body = ScheduleTarget,
+    responses((status = 200, description = "The run that was started.", body = ScheduleRunDoc)),
+    security(("bearer" = [])),
+)]
+pub async fn run_schedule_now(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<Principal>,
+    Path(path): Path<SchedulePath>,
+    body: Json<ScheduleTarget>,
+) -> Response {
+    schedule_action(state, principal, Path(with_action(path, "run-now")), body).await
+}
+
+/// Appends `:action` to the schedule name, the suffix the shared handler reads.
+fn with_action(mut path: SchedulePath, action: &str) -> SchedulePath {
+    let name = path.name.unwrap_or_default();
+    path.name = Some(format!("{name}:{action}"));
+    path
+}
+
+/// Starts one run of a schedule immediately, outside the slot sequence (section 12.6).
+///
+/// The key is schedule/KIND/owner/name/manual/ULID, so a run-now never collides
+/// with a slot and never moves next_fire_at.
+async fn run_now(state: &ApiState, principal: &Principal, row: &ScheduleRow) -> Response {
+    let org = match OrgName::new(row.org_id.clone()) {
+        Ok(org) => org,
+        Err(err) => return crate::problem_response(bad(err.to_string())),
+    };
+    let project = match ProjectName::new(row.project.clone()) {
+        Ok(project) => project,
+        Err(err) => return crate::problem_response(bad(err.to_string())),
+    };
+    let input = match evaluate(&row.input, Utc::now()) {
+        Ok(input) => input,
+        Err(err) => return crate::problem_response(bad(err)),
+    };
+    let key = format!(
+        "schedule/{}/{}/{}/manual/{}",
+        row.kind,
+        row.owner,
+        row.name,
+        ulid::Ulid::generate()
+    );
+    let trigger = daimyo_types::task::TriggerInfo::new(
+        daimyo_types::task::TriggerKind::Schedule,
+        principal.sub(),
+    );
+    let run_id = if row.kind == KIND_WORKFLOW {
+        match state
+            .workflows
+            .start(
+                principal,
+                daimyo_workflow::StartWorkflow {
+                    org,
+                    project,
+                    workflow: row.owner.clone(),
+                    input,
+                    idempotency_key: Some(key),
+                    trigger,
+                },
+            )
+            .await
+        {
+            Ok(view) => view.id,
+            Err(problem) => return crate::problem_response(problem),
+        }
+    } else {
+        let operation = match row
+            .operation
+            .clone()
+            .and_then(|name| daimyo_types::ids::OperationName::new(name).ok())
+        {
+            Some(operation) => operation,
+            None => {
+                return crate::problem_response(bad("the schedule names no operation".to_owned()));
+            }
+        };
+        let agent = match daimyo_types::ids::AgentName::new(row.owner.clone()) {
+            Ok(agent) => agent,
+            Err(err) => return crate::problem_response(bad(err.to_string())),
+        };
+        match state
+            .admission()
+            .create_task(
+                principal,
+                &daimyo_engine::CreateTask {
+                    org,
+                    project,
+                    agent,
+                    operation,
+                    input,
+                    endpoint: row.endpoint.clone(),
+                    idempotency_key: key,
+                    trigger,
+                    deadline: None,
+                    request_id: None,
+                },
+            )
+            .await
+        {
+            Ok(view) => view.id.to_string(),
+            Err(problem) => return crate::problem_response(problem),
+        }
+    };
+    Json(ScheduleRunDoc { run_id }).into_response()
+}
+
+/// Evaluates a schedule's CEL input over `{scheduledAt}`.
+fn evaluate(
+    input: &Option<String>,
+    at: chrono::DateTime<Utc>,
+) -> Result<serde_json::Value, String> {
+    let Some(input) = input else {
+        return Ok(serde_json::json!({}));
+    };
+    let expr = daimyo_expr::Expr::compile(input).map_err(|err| err.to_string())?;
+    let mut scope = daimyo_expr::Scope::new();
+    scope.add("scheduledAt", serde_json::json!(at.to_rfc3339()));
+    expr.eval(&scope, "schedule input")
+        .map_err(|err| err.to_string())
+}
+
+/// An `invalid-input` problem.
+fn bad(detail: String) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+}
+fn resource(org: &OrgName, row: &ScheduleRow) -> Option<Resource> {
+    let project = ProjectName::new(row.project.clone()).ok()?;
+    match row.kind.as_str() {
+        KIND_AGENT => Some(Resource::Agent {
+            org: org.clone(),
+            project,
+            agent: AgentName::new(row.owner.clone()).ok()?,
+        }),
+        KIND_WORKFLOW => Some(Resource::Workflow {
+            org: org.clone(),
+            project,
+            workflow: row.owner.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// A missing schedule.
+fn not_found_schedule(name: &str) -> Problem {
+    Problem::new(ProblemKind::NotFound).with_detail(format!("schedule {name} not found"))
+}
+
+impl From<ScheduleRow> for ScheduleDoc {
+    /// The API view of a stored schedule.
+    fn from(row: ScheduleRow) -> Self {
+        Self {
+            kind: row.kind,
+            owner: row.owner,
+            project: row.project,
+            name: row.name,
+            cron: row.cron,
+            timezone: row.timezone,
+            paused: row.paused,
+            next_fire_at: row.next_fire_at,
+            last_slot: row.last_slot,
+            last_run_id: row.last_run_id,
+        }
+    }
+}

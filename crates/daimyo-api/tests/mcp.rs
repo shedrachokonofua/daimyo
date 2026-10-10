@@ -59,6 +59,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "sandbox_read_file",
     "sandbox_write_file",
     "sandbox_delete",
+    "schedules_list",
 ];
 
 /// The admin URL of the dev PostgreSQL.
@@ -478,6 +479,7 @@ fn agent_spec() -> AgentSpec {
         sandboxes: Vec::new(),
         calls: Vec::new(),
         triggers: Vec::new(),
+        schedules: Vec::new(),
         endpoints: Default::default(),
         sessions: None,
     }

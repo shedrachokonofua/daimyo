@@ -106,6 +106,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         Command::Workflows { action } => {
             daimyoctl::commands::workflows(&client, action, format).await
         }
+        Command::Schedules { action } => {
+            daimyoctl::commands::schedules(&client, action, org, format).await
+        }
         Command::Approvals { action } => {
             daimyoctl::commands::approvals(&client, action, org, format).await
         }

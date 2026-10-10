@@ -65,6 +65,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "sandbox_read_file",
     "sandbox_write_file",
     "sandbox_delete",
+    "schedules_list",
 ];
 
 /// Longest `task_events_tail`/`session_events_tail` long-poll when no new event arrives (§14.3).
@@ -574,6 +575,10 @@ fn handler_for(name: &str) -> Handler {
         "sandbox_write_file" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(sandbox_write_file(ctx)) as _
         }),
+
+        "schedules_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(schedules_list(ctx)) as _)
+        }
         "sandbox_delete" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_delete(ctx)) as _)
         }
@@ -595,6 +600,14 @@ fn handler_for(name: &str) -> Handler {
 /// The description and JSON input schema of a tool.
 fn tool_shape(name: &str) -> (&'static str, Value) {
     match name {
+        "schedules_list" => (
+            "Lists the cron schedules of an org the caller may read.",
+            json!({
+                "type": "object",
+                "properties": { "org": { "type": "string" } },
+                "required": ["org"],
+            }),
+        ),
         "agents_list" => (
             "Lists the agents of an org the caller may read.",
             json!({
@@ -866,6 +879,84 @@ struct AgentsListArgs {
 }
 
 /// `agents_list {org}`: every agent the caller may read, with revisions.
+/// Arguments of `schedules_list`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+struct SchedulesListArgs {
+    /// The organization.
+    org: OrgName,
+}
+
+/// `schedules_list {org}`: the org's schedules the caller may read (§12.6).
+async fn schedules_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SchedulesListArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+    let authorizer = state
+        .engine
+        .authz
+        .authorizer(&args.org)
+        .await
+        .map_err(|problem| {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
+        })?;
+    let mut tx = state.store().engine_tx().await.map_err(store_unavailable)?;
+    let rows = daimyo_store::schedules::list_by_org(&mut tx, args.org.as_str())
+        .await
+        .map_err(store_unavailable)?;
+    drop(tx);
+    let mut items = Vec::new();
+    for row in rows {
+        let resource = match row.kind.as_str() {
+            "agent" => Resource::Agent {
+                org: args.org.clone(),
+                project: match daimyo_types::ids::ProjectName::new(row.project.clone()) {
+                    Ok(project) => project,
+                    Err(_) => continue,
+                },
+                agent: match daimyo_types::ids::AgentName::new(row.owner.clone()) {
+                    Ok(agent) => agent,
+                    Err(_) => continue,
+                },
+            },
+            "workflow" => Resource::Workflow {
+                org: args.org.clone(),
+                project: match daimyo_types::ids::ProjectName::new(row.project.clone()) {
+                    Ok(project) => project,
+                    Err(_) => continue,
+                },
+                workflow: row.owner.clone(),
+            },
+            _ => continue,
+        };
+        let decision = authorizer
+            .authorize(
+                state.store(),
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::ScheduleRead,
+                    resource,
+                    context: AuthzContext::default(),
+                },
+                None,
+            )
+            .await
+            .map_err(store_unavailable)?;
+        if decision.allowed {
+            items.push(json!({
+                "kind": row.kind,
+                "owner": row.owner,
+                "name": row.name,
+                "cron": row.cron,
+                "timezone": row.timezone,
+                "paused": row.paused,
+                "nextFireAt": row.next_fire_at,
+            }));
+        }
+    }
+    Ok(json!({ "schedules": items }))
+}
+
 async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: AgentsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
@@ -1852,6 +1943,7 @@ mod tests {
             "workflow_run_script" => WorkflowRunScriptArgs,
             "workflow_save" => WorkflowSaveArgs,
             "approvals_list" => ApprovalsListArgs,
+            "schedules_list" => SchedulesListArgs,
             "approval_resolve" => ApprovalResolveArgs,
             "sandbox_create" => SandboxCreateArgs,
             "sandbox_exec" => SandboxExecArgs,

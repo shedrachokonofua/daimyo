@@ -570,6 +570,7 @@ fn agent_spec() -> AgentSpec {
         sandboxes: Vec::new(),
         calls: Vec::new(),
         triggers: Vec::new(),
+        schedules: Vec::new(),
         endpoints: BTreeMap::new(),
         sessions: None,
     }

@@ -133,7 +133,13 @@ pub enum Command {
         #[command(subcommand)]
         action: EvalAction,
     },
-    /// Verify the org's audit hash chain (§15.2).
+    /// List, pause, resume or run schedules (section 12.6).
+    Schedules {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: SchedulesAction,
+    },
+    /// Verify the org audit hash chain (section 15.2).
     Audit {
         /// The subcommand.
         #[command(subcommand)]
@@ -440,6 +446,73 @@ pub enum WorkflowsAction {
 }
 
 /// The `approvals` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SchedulesAction {
+    /// List the org schedules.
+    Ls {
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Read one schedule.
+    Get {
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// agent or workflow.
+        #[arg(long)]
+        kind: String,
+        /// The agent or workflow the schedule belongs to.
+        #[arg(long)]
+        owner: String,
+        /// The schedule name.
+        name: String,
+    },
+    /// Stop a schedule firing.
+    Pause {
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// agent or workflow.
+        #[arg(long)]
+        kind: String,
+        /// The agent or workflow the schedule belongs to.
+        #[arg(long)]
+        owner: String,
+        /// The schedule name.
+        name: String,
+    },
+    /// Let a paused schedule fire again.
+    Resume {
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// agent or workflow.
+        #[arg(long)]
+        kind: String,
+        /// The agent or workflow the schedule belongs to.
+        #[arg(long)]
+        owner: String,
+        /// The schedule name.
+        name: String,
+    },
+    /// Start one run now, outside the slot sequence.
+    RunNow {
+        /// The organization (defaults to --org).
+        #[arg(long)]
+        org: Option<String>,
+        /// agent or workflow.
+        #[arg(long)]
+        kind: String,
+        /// The agent or workflow the schedule belongs to.
+        #[arg(long)]
+        owner: String,
+        /// The schedule name.
+        name: String,
+    },
+}
+
+/// The approvals subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ApprovalsAction {
     /// List approvals.

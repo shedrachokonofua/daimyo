@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, ApprovalsAction, AuditAction, SandboxAction, SessionsAction, TasksAction,
-    WorkflowsAction,
+    AgentsAction, ApprovalsAction, AuditAction, SandboxAction, SchedulesAction, SessionsAction,
+    TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1404,4 +1404,101 @@ fn parse_org_project(target: &str) -> Result<(String, String)> {
         anyhow::bail!("the target {target:?} has more than org/project");
     }
     Ok((org.to_owned(), project.to_owned()))
+}
+
+/// One schedule as the API returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct ScheduleDoc {
+    /// `agent` or `workflow`.
+    kind: String,
+    /// The agent or workflow the schedule belongs to.
+    owner: String,
+    /// Schedule name.
+    name: String,
+    /// The cron expression.
+    cron: String,
+    /// Whether firing is suspended.
+    paused: bool,
+    /// When the schedule is next due.
+    #[serde(rename = "nextFireAt")]
+    next_fire_at: String,
+}
+
+/// Lists, reads, pauses, resumes or runs schedules (§12.6).
+pub async fn schedules(
+    client: &Client,
+    action: SchedulesAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    let verb = match &action {
+        SchedulesAction::Ls { .. } => None,
+        SchedulesAction::Get { .. } => None,
+        SchedulesAction::Pause { .. } => Some("pause"),
+        SchedulesAction::Resume { .. } => Some("resume"),
+        SchedulesAction::RunNow { .. } => Some("run-now"),
+    };
+    match action {
+        SchedulesAction::Ls { org: action } => {
+            let org = crate::resolve_org(action, org)?;
+            let page: Page<ScheduleDoc> = client.get(&format!("/v1/orgs/{org}/schedules")).await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("KIND", |row: &ScheduleDoc| row.kind.clone()),
+                    ("OWNER", |row: &ScheduleDoc| row.owner.clone()),
+                    ("NAME", |row: &ScheduleDoc| row.name.clone()),
+                    ("CRON", |row: &ScheduleDoc| row.cron.clone()),
+                    ("PAUSED", |row: &ScheduleDoc| row.paused.to_string()),
+                    ("NEXT", |row: &ScheduleDoc| row.next_fire_at.clone()),
+                ],
+                format,
+            );
+        }
+        SchedulesAction::Get {
+            org: action,
+            kind,
+            owner,
+            name,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let page: Page<ScheduleDoc> = client.get(&format!("/v1/orgs/{org}/schedules")).await?;
+            let Some(found) = page
+                .items
+                .iter()
+                .find(|row| row.kind == kind && row.owner == owner && row.name == name)
+            else {
+                bail!("schedule {kind}/{owner}/{name} not found");
+            };
+            print_json(found, format);
+        }
+        SchedulesAction::Pause {
+            org: action,
+            kind,
+            owner,
+            name,
+        }
+        | SchedulesAction::Resume {
+            org: action,
+            kind,
+            owner,
+            name,
+        }
+        | SchedulesAction::RunNow {
+            org: action,
+            kind,
+            owner,
+            name,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let answer: Value = client
+                .post(
+                    &format!("/v1/orgs/{org}/schedules/{name}:{}", verb.expect("verb")),
+                    Some(&json!({ "kind": kind, "owner": owner })),
+                )
+                .await?;
+            print_json(&answer, format);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }

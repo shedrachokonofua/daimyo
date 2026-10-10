@@ -18,6 +18,7 @@ use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
 use crate::routes::audit::{AuditBreakDoc, AuditVerifyDoc};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
+use crate::routes::schedules::{ScheduleDoc, SchedulePage, ScheduleRunDoc, ScheduleTarget};
 use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
 use crate::state::ApiState;
 
@@ -60,6 +61,10 @@ use crate::state::ApiState;
         crate::routes::scripts::save_script,
         crate::routes::scripts::report_script_call,
         crate::routes::scripts::poll_script_call,
+        crate::routes::schedules::list_schedules,
+        crate::routes::schedules::schedule_action,
+        crate::routes::schedules::resume_schedule,
+        crate::routes::schedules::run_schedule_now,
         crate::routes::approvals::list_approvals,
         crate::routes::approvals::resolve_approval,
         crate::routes::webhooks::receive_webhook,
@@ -106,6 +111,10 @@ use crate::state::ApiState;
         AttestationDoc,
         Page<AttestationDoc>,
         AuditVerifyDoc,
+        ScheduleDoc,
+        SchedulePage,
+        ScheduleRunDoc,
+        ScheduleTarget,
         AuditBreakDoc,
         CreateAttestationRequest,
         CreateTaskRequest,
@@ -136,7 +145,8 @@ use crate::state::ApiState;
         (name = "webhooks", description = "Verified external event ingress."),
         (name = "agents", description = "Read agents, their revisions and endpoints."),
         (name = "attestations", description = "Post and list conformance attestations."),
-        (name = "audit", description = "Verify the org's audit hash chain."),
+        (name = "audit", description = "Verify the org audit hash chain."),
+        (name = "schedules", description = "List, pause, resume and run cron schedules."),
         (name = "datasets", description = "Upload and read org datasets."),
         (name = "files", description = "Presigned upload, download, listing and deletion of org files."),
         (name = "sandboxes", description = "Create sandboxes, execute in them and transfer files."),
