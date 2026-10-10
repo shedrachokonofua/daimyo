@@ -66,6 +66,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "sandbox_write_file",
     "sandbox_delete",
     "schedules_list",
+    "files_upload",
+    "files_list",
+    "files_get",
 ];
 
 /// Longest `task_events_tail`/`session_events_tail` long-poll when no new event arrives (§14.3).
@@ -579,6 +582,15 @@ fn handler_for(name: &str) -> Handler {
         "schedules_list" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(schedules_list(ctx)) as _)
         }
+        "files_upload" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_upload(ctx)) as _)
+        }
+        "files_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_list(ctx)) as _)
+        }
+        "files_get" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_get(ctx)) as _)
+        }
         "sandbox_delete" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_delete(ctx)) as _)
         }
@@ -615,6 +627,45 @@ fn parse_outcome(
 /// The description and JSON input schema of a tool.
 fn tool_shape(name: &str) -> (&'static str, Value) {
     match name {
+        "files_upload" => (
+            "Stores an inline base64 body of at most 10 MiB, or with no body returns a presigned PUT for a larger upload.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "key": { "type": "string", "description": "object key under a writable prefix; defaults to users/<caller>/<ulid>" },
+                    "project": { "type": "string" },
+                    "contentType": { "type": "string" },
+                    "expiresAt": { "type": "string", "format": "date-time" },
+                    "body": { "type": "string", "description": "base64 bytes, at most 10 MiB" },
+                },
+                "required": ["org"],
+            }),
+        ),
+        "files_list" => (
+            "Lists the org files under a prefix the caller may read.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "prefix": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
+                "required": ["org"],
+            }),
+        ),
+        "files_get" => (
+            "Returns a presigned GET for one org file the caller may read.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "key": { "type": "string" },
+                },
+                "required": ["org", "key"],
+            }),
+        ),
         "schedules_list" => (
             "Lists the cron schedules of an org the caller may read.",
             json!({
@@ -664,6 +715,19 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                             "maxIterations": { "type": "number" },
                         },
                         "required": ["rubric"],
+                    },
+                    "files": {
+                        "type": "array",
+                        "description": "objects copied into /workspace/inputs before the agent starts",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string" },
+                                "prefix": { "type": "string" },
+                                "path": { "type": "string" },
+                            },
+                            "required": ["path"],
+                        },
                     },
                 },
                 "required": ["org", "project", "agent", "operation", "input"],
@@ -744,6 +808,19 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                             "maxIterations": { "type": "number" },
                         },
                         "required": ["rubric"],
+                    },
+                    "files": {
+                        "type": "array",
+                        "description": "objects copied into /workspace/inputs before the turn runs",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string" },
+                                "prefix": { "type": "string" },
+                                "path": { "type": "string" },
+                            },
+                            "required": ["path"],
+                        },
                     },
                 },
                 "required": ["sessionId", "input"],
@@ -1154,9 +1231,11 @@ struct TaskCreateArgs {
     endpoint: Option<String>,
     idempotency_key: Option<String>,
     outcome: Option<Value>,
+    #[serde(default)]
+    files: Vec<daimyo_types::files::FileInput>,
 }
 
-/// `task_create {org, project, agent, operation, input, endpoint?}`.
+/// `task_create {org, project, agent, operation, input, endpoint?, files?}`.
 async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: TaskCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
@@ -1179,7 +1258,7 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         ),
         deadline: None,
         request_id: None,
-        files: Vec::new(),
+        files: args.files,
         outcome,
     };
     let view = state.admission().create_task(principal, &request).await?;
@@ -1328,6 +1407,8 @@ struct SessionSendArgs {
     wait: Option<bool>,
     idempotency_key: Option<String>,
     outcome: Option<Value>,
+    #[serde(default)]
+    files: Vec<daimyo_types::files::FileInput>,
 }
 
 /// `session_send {sessionId, input, interrupt?, wait?, idempotencyKey?}`.
@@ -1361,7 +1442,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
                 trigger: daimyo_types::task::TriggerKind::Mcp,
-                files: Vec::new(),
+                files: args.files,
                 outcome,
             },
         )
@@ -2013,6 +2094,9 @@ mod tests {
             "workflow_save" => WorkflowSaveArgs,
             "approvals_list" => ApprovalsListArgs,
             "schedules_list" => SchedulesListArgs,
+            "files_upload" => FilesUploadArgs,
+            "files_list" => FilesListArgs,
+            "files_get" => FilesGetArgs,
             "approval_resolve" => ApprovalResolveArgs,
             "sandbox_create" => SandboxCreateArgs,
             "sandbox_exec" => SandboxExecArgs,
@@ -2132,4 +2216,135 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{tool}: the required arguments suffice: {err}"));
         }
     }
+}
+
+/// Arguments of `files_upload`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct FilesUploadArgs {
+    org: OrgName,
+    key: Option<String>,
+    project: Option<String>,
+    content_type: Option<String>,
+    /// RFC 3339 expiry, at most 30 days out (§11c.2).
+    expires_at: Option<String>,
+    body: Option<String>,
+}
+
+/// Arguments of `files_list`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct FilesListArgs {
+    org: OrgName,
+    prefix: Option<String>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
+/// Arguments of `files_get`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct FilesGetArgs {
+    org: OrgName,
+    key: String,
+}
+
+/// `files_upload {org, key?, project?, contentType?, expiresAt?, body?}`.
+///
+/// With `body` (base64, at most the §17 10 MiB inline cap) the bytes are
+/// stored directly; without it the tool answers with a presigned PUT the
+/// caller uploads to, exactly as the REST route does (§11c.2).
+async fn files_upload(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: FilesUploadArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let expires_at = match &args.expires_at {
+        Some(at) => Some(
+            chrono::DateTime::parse_from_rfc3339(at)
+                .map_err(|_| {
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail("expiresAt must be an RFC 3339 timestamp")
+                })?
+                .with_timezone(&chrono::Utc),
+        ),
+        None => None,
+    };
+    let request = daimyo_engine::files::UploadRequest {
+        key: args.key,
+        project: args.project,
+        content_type: args.content_type,
+        expires_at,
+    };
+    match args.body {
+        Some(body) => {
+            let key = daimyo_engine::files::upload_inline(
+                &state.engine,
+                principal,
+                &args.org,
+                request,
+                &body,
+                None,
+            )
+            .await?;
+            Ok(json!({ "key": key, "stored": true }))
+        }
+        None => {
+            let upload = daimyo_engine::files::presign_upload(
+                &state.engine,
+                principal,
+                &args.org,
+                request,
+                None,
+            )
+            .await?;
+            Ok(json!({
+                "key": upload.key,
+                "url": upload.url.to_string(),
+                "expiresAt": upload.expires_at,
+                "stored": false,
+            }))
+        }
+    }
+}
+
+/// `files_list {org, prefix?, cursor?, limit?}` — the files the caller may read.
+async fn files_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: FilesListArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let (entries, next) = daimyo_engine::files::list_files(
+        &state.engine,
+        principal,
+        &args.org,
+        args.prefix.as_deref().unwrap_or(""),
+        args.cursor.as_deref(),
+        args.limit.unwrap_or(100).clamp(1, 500),
+    )
+    .await?;
+    let files: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "key": entry.key,
+                "owner": entry.owner,
+                "project": entry.project,
+                "contentType": entry.content_type,
+                "sizeBytes": entry.size_bytes,
+                "expiresAt": entry.expires_at,
+                "createdAt": entry.created_at,
+            })
+        })
+        .collect();
+    Ok(json!({ "files": files, "nextCursor": next }))
+}
+
+/// `files_get {org, key}` — a presigned GET for one file.
+async fn files_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: FilesGetArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let url =
+        daimyo_engine::files::presign_download(&state.engine, principal, &args.org, &args.key)
+            .await?;
+    Ok(json!({ "key": args.key, "url": url.to_string() }))
 }

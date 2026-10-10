@@ -203,7 +203,9 @@ pub const MAX_INPUT_BYTES: i64 = 1024 * 1024 * 1024;
 /// it, the remainder of each key preserved) is set. `path` is where the
 /// copy lands under `/workspace/inputs`: relative, no `..`, and for a
 /// `prefix` the directory the remaining key is appended to.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct FileInput {
     /// A single object key.
@@ -212,7 +214,10 @@ pub struct FileInput {
     /// Every object under this prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
-    /// Where the copy lands, relative to the inputs directory.
+    /// Where the copy lands, relative to the inputs directory. Empty is
+    /// refused by validation, so a client that omits it gets a clear error
+    /// rather than a deserialization failure.
+    #[serde(default)]
     pub path: String,
 }
 
