@@ -87,7 +87,9 @@ config:
     # Secret the e2e script generates once per install. In-memory keys differ
     # per process: a second replica or a restart would then sign task tokens
     # the other process rejects (401).
-    pemDir: /etc/daimyo/signer
+    # Outside /etc/daimyo: the config volume is mounted read-only there and the
+    # root filesystem is read-only, so runc cannot create a mountpoint under it.
+    pemDir: /etc/daimyo-signer
   litellm:
     # Overridden per run: the fake LiteLLM Service in the system namespace.
     upstream: http://daimyo-e2e-fake-litellm:4000
@@ -142,7 +144,7 @@ extraVolumes:
       secretName: daimyo-e2e-signer
 extraVolumeMounts:
   - name: signer-keys
-    mountPath: /etc/daimyo/signer
+    mountPath: /etc/daimyo-signer
     readOnly: true
 
 resources:
