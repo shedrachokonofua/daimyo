@@ -225,7 +225,10 @@ async fn a_ready_pod_is_located_by_its_ip() {
             ..KataConfig::new("sidecar")
         },
     );
-    let spec = spec();
+    let mut spec = spec();
+    // The fixture's deadline is fixed in the past; the readiness wait is
+    // bounded by the task's deadline, so this task gets one an hour out.
+    spec.deadline = chrono::Utc::now() + chrono::TimeDelta::hours(1);
 
     let (handle, url) = backend.start(&spec).await.unwrap();
     assert_eq!(url.port(), Some(port));
@@ -234,6 +237,27 @@ async fn a_ready_pod_is_located_by_its_ip() {
         backend.locate(&handle).await.unwrap().unwrap().port(),
         Some(port)
     );
+}
+
+/// The readiness wait ends at the task's deadline when that comes before
+/// the start timeout: a task out of time is not started late (§8.5).
+#[tokio::test]
+async fn the_readiness_wait_ends_at_the_task_deadline() {
+    let mut steps = creates();
+    steps.push(Step::Body(
+        StatusCode::OK,
+        serde_json::to_string(&pending_pod()).unwrap(),
+    ));
+    // The default start timeout is minutes; the deadline is a second away.
+    let backend = KataPodBackend::new(scripted(steps), config());
+    let mut spec = spec();
+    spec.deadline = chrono::Utc::now() + chrono::TimeDelta::seconds(1);
+
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), backend.start(&spec))
+        .await
+        .expect("the wait ends at the deadline, not the start timeout")
+        .unwrap_err();
+    assert!(matches!(error, LaunchError::Start { .. }), "{error}");
 }
 
 #[tokio::test]
