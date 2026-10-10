@@ -268,7 +268,7 @@ pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Op
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id
+               ended_at, next_sequence, a2a_task_id, failure_message
         FROM tasks
         WHERE id = $1
         FOR UPDATE

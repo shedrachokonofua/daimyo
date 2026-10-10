@@ -479,6 +479,7 @@ async fn a_deleted_sandbox_reads_back_as_deleted() {
             owner: "user:shdrch".to_owned(),
             expires_at: Utc::now() + TimeDelta::hours(1),
             labels: json!({"purpose": "e2e"}),
+            pod: daimyo_sandbox::pod_name(id),
         },
     )
     .await

@@ -1260,16 +1260,18 @@ async fn a_scrape_refreshes_the_sandbox_approval_and_trigger_gauges() {
         .org_tx(&org)
         .await
         .expect("an org transaction");
+    let sandbox_id = ulid::Ulid::generate().to_string();
     daimyo_store::sandboxes::insert(
         &mut tx,
         &daimyo_store::sandboxes::NewSandbox {
-            id: ulid::Ulid::generate().to_string(),
+            id: sandbox_id.clone(),
             org: org.clone(),
             class: SANDBOX_CLASS.to_owned(),
             owner_kind: daimyo_store::sandboxes::OwnerKind::Principal,
             owner: "user:alice".to_owned(),
             expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
             labels: json!({}),
+            pod: daimyo_sandbox::pod_name(&sandbox_id),
         },
     )
     .await
