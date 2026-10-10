@@ -505,6 +505,7 @@ async fn seed(store: &Store, issuer: &Url) {
             deadline: chrono::Utc::now() + chrono::Duration::hours(1),
             session_id: None,
             files: serde_json::json!([]),
+            outcome: None,
         },
     )
     .await
@@ -2513,4 +2514,183 @@ async fn audit_verify_reports_the_chain_to_admins_only() {
         doc["paths"].get("/v1/orgs/{org}/audit:verify").is_some(),
         "openapi lists the verify route"
     );
+}
+
+/// Seeds the grader agent an outcome resolves to (§6.4).
+async fn seed_grader(fixture: &Fixture) {
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    seed_grader_in(&mut tx).await;
+    tx.commit().await.expect("the grader commits");
+}
+
+/// Seeds the grader agent inside the caller's transaction.
+async fn seed_grader_in(tx: &mut sqlx::PgConnection) {
+    let compiled = json!({
+        "image": "registry.gitlab.home.shdr.ch/seven30/grader@sha256:4f",
+        "contract": "v1",
+        "operations": [{
+            "name": "grade",
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object", "required": ["passed", "criteria"] },
+        }],
+        "resources": { "cpu": "1", "memory": "2Gi", "workspace": "4Gi" },
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "config": { "bundle": "marrow", "version": 1 },
+        "configContents": {},
+        "contentHash": "hash-grader",
+    });
+    daimyo_store::agents::upsert(&mut *tx, ORG, PROJECT, "grader", &json!({}), 1)
+        .await
+        .expect("the grader agent is written");
+    daimyo_store::revisions::insert(&mut *tx, ORG, "grader", "r-1", "hash-grader", &compiled)
+        .await
+        .expect("the grader revision is written");
+    daimyo_store::revisions::set_ready(&mut *tx, ORG, "grader", "r-1", true, &json!([]))
+        .await
+        .expect("the grader revision is ready");
+    daimyo_store::endpoints::upsert(&mut *tx, ORG, "grader", "stable", "r-1", None, None)
+        .await
+        .expect("the grader endpoint is written");
+}
+
+/// POSTs a task carrying `outcome` under a fresh idempotency key.
+async fn post_outcome(fixture: &Fixture, outcome: Value) -> axum::response::Response {
+    let token = fixture.token("alice");
+    let mut request = request(
+        "POST",
+        &tasks_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" }, "outcome": outcome })),
+    );
+    request.headers_mut().insert(
+        "idempotency-key",
+        ulid::Ulid::generate().to_string().parse().unwrap(),
+    );
+    fixture.call(request).await
+}
+
+/// The outcome the task was admitted with, read back from the store.
+async fn stored_outcome(fixture: &Fixture, id: &str) -> Value {
+    let mut tx = fixture
+        .store
+        .engine_tx()
+        .await
+        .expect("an engine transaction");
+    let row = daimyo_store::tasks::get(&mut tx, &id.parse().unwrap())
+        .await
+        .expect("the task is read")
+        .expect("the task exists");
+    tx.commit().await.expect("the read commits");
+    row.outcome.expect("the task carries an outcome")
+}
+
+#[tokio::test]
+async fn an_outcome_is_resolved_and_stored_on_the_task() {
+    let fixture = Fixture::new().await;
+    seed_grader(&fixture).await;
+    let response = post_outcome(
+        &fixture,
+        json!({ "rubric": "cite sources", "grader": "grader.grade", "maxIterations": 2 }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = json_body(response)
+        .await
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("the task has an id")
+        .to_owned();
+    let stored = stored_outcome(&fixture, &id).await;
+    assert_eq!(stored["rubric"], "cite sources");
+    assert_eq!(stored["maxIterations"], 2);
+    assert_eq!(stored["iteration"], 0);
+    assert_eq!(stored["grader"]["agent"], "grader");
+    assert_eq!(stored["grader"]["operation"], "grade");
+    assert_eq!(stored["grader"]["project"], PROJECT);
+    // A task that has not ended omits its grades (§6.4).
+    let token = fixture.token("alice");
+    let read = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert!(json_body(read).await.get("grades").is_none());
+}
+
+#[tokio::test]
+async fn an_omitted_grader_resolves_to_the_built_in_grader() {
+    let fixture = Fixture::new().await;
+    seed_grader(&fixture).await;
+    let response = post_outcome(&fixture, json!({ "rubric": "cite sources" })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = json_body(response)
+        .await
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let stored = stored_outcome(&fixture, &id).await;
+    // The defaults: three attempts and the org's built-in grader (§6.4.1).
+    assert_eq!(stored["maxIterations"], 3);
+    assert_eq!(stored["grader"]["project"], "grader");
+    assert_eq!(stored["grader"]["agent"], "grader");
+    assert_eq!(stored["grader"]["operation"], "grade");
+}
+
+#[tokio::test]
+async fn a_bad_outcome_is_invalid_input() {
+    let fixture = Fixture::new().await;
+    seed_grader(&fixture).await;
+    for (outcome, detail) in [
+        (json!({ "rubric": "" }), "empty"),
+        (
+            json!({ "rubric": "ok", "maxIterations": 0 }),
+            "between 1 and",
+        ),
+        (
+            json!({ "rubric": "ok", "maxIterations": 11 }),
+            "between 1 and",
+        ),
+        (
+            json!({ "rubric": "ok", "grader": "no-such.grade" }),
+            "no ready revision",
+        ),
+    ] {
+        let response = post_outcome(&fixture, outcome).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{detail}"
+        );
+        let body = json_body(response).await;
+        assert!(
+            body["detail"].as_str().unwrap_or_default().contains(detail),
+            "{detail}: {body}"
+        );
+    }
+}
+
+/// A rubric in a ConfigMap needs the cluster; without one the create is
+/// `unavailable`, never a silent "no such key" (§6.4, §16).
+#[tokio::test]
+async fn a_config_map_rubric_without_a_cluster_is_unavailable() {
+    let fixture = Fixture::new().await;
+    seed_grader(&fixture).await;
+    let response = post_outcome(
+        &fixture,
+        json!({ "rubric": { "configMap": "rubrics", "key": "cite.md" } }),
+    )
+    .await;
+    assert_problem(response, StatusCode::SERVICE_UNAVAILABLE, "unavailable").await;
 }

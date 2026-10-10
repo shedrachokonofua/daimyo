@@ -597,6 +597,21 @@ fn handler_for(name: &str) -> Handler {
     }
 }
 
+/// Decodes a tool's `outcome` argument (§6.4).
+///
+/// The argument is raw JSON so the advertised shape stays the documentation:
+/// a bad object is the caller's `invalid-input`, named by its field.
+fn parse_outcome(
+    value: Option<Value>,
+) -> Result<Option<daimyo_types::outcome::OutcomeRequest>, Problem> {
+    value
+        .map(|value| {
+            serde_json::from_value(value).map_err(|err| {
+                Problem::new(ProblemKind::InvalidInput).with_detail(format!("outcome: {err}"))
+            })
+        })
+        .transpose()
+}
 /// The description and JSON input schema of a tool.
 fn tool_shape(name: &str) -> (&'static str, Value) {
     match name {
@@ -640,6 +655,16 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "input": {},
                     "endpoint": { "type": "string" },
                     "idempotencyKey": { "type": "string" },
+                    "outcome": {
+                        "type": "object",
+                        "description": "Grade the result against a rubric and iterate on the feedback (§6.4).",
+                        "properties": {
+                            "rubric": {},
+                            "grader": { "type": "string" },
+                            "maxIterations": { "type": "number" },
+                        },
+                        "required": ["rubric"],
+                    },
                 },
                 "required": ["org", "project", "agent", "operation", "input"],
             }),
@@ -686,6 +711,16 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "maxLifetime": { "type": "string" },
                     "message": {},
                     "idempotencyKey": { "type": "string" },
+                    "outcome": {
+                        "type": "object",
+                        "description": "Grade the first turn's result against a rubric (§6.4).",
+                        "properties": {
+                            "rubric": {},
+                            "grader": { "type": "string" },
+                            "maxIterations": { "type": "number" },
+                        },
+                        "required": ["rubric"],
+                    },
                 },
                 "required": ["org", "project", "agent", "operation"],
             }),
@@ -700,6 +735,16 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "interrupt": { "type": "boolean" },
                     "wait": { "type": "boolean" },
                     "idempotencyKey": { "type": "string" },
+                    "outcome": {
+                        "type": "object",
+                        "description": "Grade this turn's result against a rubric (§6.4).",
+                        "properties": {
+                            "rubric": {},
+                            "grader": { "type": "string" },
+                            "maxIterations": { "type": "number" },
+                        },
+                        "required": ["rubric"],
+                    },
                 },
                 "required": ["sessionId", "input"],
             }),
@@ -1108,12 +1153,16 @@ struct TaskCreateArgs {
     input: Value,
     endpoint: Option<String>,
     idempotency_key: Option<String>,
+    outcome: Option<Value>,
 }
 
 /// `task_create {org, project, agent, operation, input, endpoint?}`.
 async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: TaskCreateArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
+    let outcome = parse_outcome(args.outcome)?;
+    let outcome =
+        crate::outcome::resolve_for(state, &args.org, &args.project, outcome.as_ref()).await?;
     let request = daimyo_engine::CreateTask {
         org: args.org,
         project: args.project,
@@ -1131,6 +1180,7 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         deadline: None,
         request_id: None,
         files: Vec::new(),
+        outcome,
     };
     let view = state.admission().create_task(principal, &request).await?;
     Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
@@ -1231,14 +1281,18 @@ struct SessionCreateArgs {
     max_lifetime: Option<String>,
     message: Option<Value>,
     idempotency_key: Option<String>,
+    outcome: Option<Value>,
 }
 
-/// `session_create {org, project, agent, operation, message?, …}`.
+/// `session_create {org, project, agent, operation, message?, outcome?, …}`.
 async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionCreateArgs = parse_args(ctx)?;
     let idle_ttl = parse_tool_duration(args.idle_ttl.as_deref(), "idleTtl")?;
     let max_lifetime = parse_tool_duration(args.max_lifetime.as_deref(), "maxLifetime")?;
     let (state, principal) = ctx.service.parts();
+    let outcome = parse_outcome(args.outcome)?;
+    let outcome =
+        crate::outcome::resolve_for(state, &args.org, &args.project, outcome.as_ref()).await?;
     let view = state
         .sessions()
         .create(
@@ -1256,6 +1310,7 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                     .idempotency_key
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
                 trigger: daimyo_types::task::TriggerKind::Mcp,
+                outcome,
             },
         )
         .await?;
@@ -1272,6 +1327,7 @@ struct SessionSendArgs {
     interrupt: Option<bool>,
     wait: Option<bool>,
     idempotency_key: Option<String>,
+    outcome: Option<Value>,
 }
 
 /// `session_send {sessionId, input, interrupt?, wait?, idempotencyKey?}`.
@@ -1283,6 +1339,16 @@ struct SessionSendArgs {
 async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionSendArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
+    // A turn's outcome covers that turn only (§6.4); its scope is the
+    // session's org and project.
+    let outcome = parse_outcome(args.outcome)?;
+    let outcome = match outcome.as_ref() {
+        None => None,
+        Some(request) => {
+            let view = state.sessions().get(principal, &args.session_id).await?;
+            crate::outcome::resolve_for(state, &view.org, &view.project, Some(request)).await?
+        }
+    };
     let mut turn = state
         .sessions()
         .send(
@@ -1296,6 +1362,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
                 trigger: daimyo_types::task::TriggerKind::Mcp,
                 files: Vec::new(),
+                outcome,
             },
         )
         .await?;

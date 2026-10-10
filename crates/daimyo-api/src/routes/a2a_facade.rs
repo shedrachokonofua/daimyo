@@ -493,6 +493,7 @@ async fn send_message(
         deadline: None,
         request_id: None,
         files: Vec::new(),
+        outcome: None,
     };
     let task = match state.admission().create_task(principal, &request).await {
         Ok(view) => view,
@@ -854,6 +855,7 @@ async fn session_turn(
                         message: Some(input.clone()),
                         idempotency_key: key.clone(),
                         trigger: TriggerKind::A2a,
+                        outcome: None,
                     },
                 )
                 .await;
@@ -891,6 +893,7 @@ async fn send_turn(
                 idempotency_key: key.to_owned(),
                 trigger: TriggerKind::A2a,
                 files: Vec::new(),
+                outcome: None,
             },
         )
         .await

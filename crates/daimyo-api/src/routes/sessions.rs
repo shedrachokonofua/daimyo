@@ -51,6 +51,10 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub message: Option<serde_json::Value>,
+    /// Grade the first turn's result against a rubric (§6.4).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
 }
 
 /// The body of `POST /v1/sessions/{id}/messages` (§14.1).
@@ -63,6 +67,10 @@ pub struct SendMessageRequest {
     /// Cancels the running turn and runs this message next (§11a.3).
     #[serde(default)]
     pub interrupt: bool,
+    /// Grade this turn's result against a rubric (§6.4).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
 }
 
 /// One turn as the messages route returns it: the session, the turn's task and
@@ -190,6 +198,13 @@ pub async fn create_session(
     let Some(max_lifetime) = parse_duration(body.max_lifetime.as_deref(), "maxLifetime") else {
         return crate::problem_response(bad_duration("maxLifetime"));
     };
+    let outcome =
+        match crate::outcome::resolve_for(&state, &path.org, &path.project, body.outcome.as_ref())
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(problem) => return crate::problem_response(problem),
+        };
     let request = CreateSession {
         org: path.org,
         project: path.project,
@@ -201,6 +216,7 @@ pub async fn create_session(
         message: body.message,
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
+        outcome,
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
@@ -300,12 +316,29 @@ pub async fn send_message(
     let Some(key) = idempotency_key(&headers) else {
         return crate::problem_response(missing_key());
     };
+    // A turn's outcome covers that turn only (§6.4); its scope is the
+    // session's org and project.
+    let outcome = match body.outcome.as_ref() {
+        None => None,
+        Some(request) => {
+            let view = match state.sessions().get(&principal, &session).await {
+                Ok(view) => view,
+                Err(problem) => return crate::problem_response(problem),
+            };
+            match crate::outcome::resolve_for(&state, &view.org, &view.project, Some(request)).await
+            {
+                Ok(outcome) => outcome,
+                Err(problem) => return crate::problem_response(problem),
+            }
+        }
+    };
     let message = SendMessage {
         input: body.input,
         interrupt: body.interrupt,
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
+        outcome,
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),
@@ -539,6 +572,7 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
             blocked: turn.task.blocked.clone(),
             created_at: turn.task.created_at,
             updated_at: turn.task.updated_at,
+            grades: turn.task.grades.clone(),
             ended_at: turn.task.ended_at,
             deadline: turn.task.deadline,
         },

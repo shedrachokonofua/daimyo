@@ -78,6 +78,18 @@ pub enum Command {
         /// Idempotency key; a ULID is generated when absent.
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Grade the result against this rubric file and iterate on the
+        /// feedback (§6.4).
+        #[arg(long)]
+        rubric: Option<PathBuf>,
+        /// The grader, `<agent>.<operation>` or
+        /// `<project>/<agent>.<operation>`; absent means the org's
+        /// built-in grader.
+        #[arg(long, requires = "rubric")]
+        grader: Option<String>,
+        /// Attempts the agent gets for the outcome, 1–10 (default 3).
+        #[arg(long, requires = "rubric")]
+        max_iterations: Option<u32>,
     },
     /// Hold a conversation with a session-enabled agent (§14.4).
     Chat {

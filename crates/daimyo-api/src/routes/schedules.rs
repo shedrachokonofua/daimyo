@@ -408,6 +408,7 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
                     deadline: None,
                     request_id: None,
                     files: Vec::new(),
+                    outcome: None,
                 },
             )
             .await

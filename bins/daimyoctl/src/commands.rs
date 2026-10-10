@@ -234,7 +234,19 @@ pub async fn agents(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Starts a task and, when asked, follows it to its terminal state.
+/// The outcome `daimyoctl run --rubric` asks for (§6.4).
+pub struct RunOutcome {
+    /// Rubric markdown, read from this file.
+    pub rubric: std::path::PathBuf,
+    /// Grader ref; absent means the org's built-in grader.
+    pub grader: Option<String>,
+    /// Attempts allowed; absent means the server default.
+    pub max_iterations: Option<u32>,
+}
+/// Starts a task and, when asked, follows it to its terminal state. With
+/// `--rubric`, the result is graded and the task iterates on the feedback
+/// (§6.4).
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     client: &Client,
     target: &str,
@@ -242,6 +254,7 @@ pub async fn run(
     follow: bool,
     endpoint: Option<String>,
     idempotency_key: Option<String>,
+    outcome: Option<RunOutcome>,
     format: Format,
 ) -> Result<ExitCode> {
     let (org, project, agent, operation) = parse_target(target)?;
@@ -252,12 +265,26 @@ pub async fn run(
     .context("the input file is not valid JSON")?;
     let key = idempotency_key.unwrap_or_else(|| ulid::Ulid::generate().to_string());
 
+    let mut body = json!({ "input": input, "endpoint": endpoint });
+    if let Some(outcome) = outcome {
+        let rubric = std::fs::read_to_string(&outcome.rubric).with_context(|| {
+            format!(
+                "the rubric file {} could not be read",
+                outcome.rubric.display()
+            )
+        })?;
+        body["outcome"] = json!({
+            "rubric": rubric,
+            "grader": outcome.grader,
+            "maxIterations": outcome.max_iterations,
+        });
+    }
     let task: TaskDoc = client
         .post_with_key(
             &format!(
                 "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{operation}/tasks"
             ),
-            Some(&json!({ "input": input, "endpoint": endpoint })),
+            Some(&body),
             &key,
         )
         .await?;

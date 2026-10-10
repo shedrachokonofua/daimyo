@@ -66,7 +66,15 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             follow,
             endpoint,
             idempotency_key,
+            rubric,
+            grader,
+            max_iterations,
         } => {
+            let outcome = rubric.map(|rubric| daimyoctl::commands::RunOutcome {
+                rubric,
+                grader,
+                max_iterations,
+            });
             daimyoctl::commands::run(
                 &client,
                 &target,
@@ -74,6 +82,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 follow,
                 endpoint,
                 idempotency_key,
+                outcome,
                 format,
             )
             .await

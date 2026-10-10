@@ -14,6 +14,7 @@ mod auth;
 mod dto;
 mod extract;
 mod health;
+mod outcome;
 pub mod routes;
 mod state;
 

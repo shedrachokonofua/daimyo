@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use daimyo_types::contract::Blocked;
 use daimyo_types::crd::Condition;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::outcome::Grade;
 use daimyo_types::task::{FailureReason, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,6 +58,12 @@ pub struct TaskView {
     /// When the task must be finished by.
     #[schema(value_type = String, format = DateTime)]
     pub deadline: DateTime<Utc>,
+    /// Every grade of the task's outcome, oldest attempt first (§6.4).
+    ///
+    /// Absent until the task ends: a running task has not been graded yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub grades: Vec<Grade>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
@@ -222,6 +229,10 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     #[schema(value_type = Array<Object>)]
     pub files: Vec<daimyo_types::files::FileInput>,
+    /// Grade the result against a rubric and iterate on the feedback (§6.4).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
 }
 
 /// Query parameters of `GET /v1/tasks`.

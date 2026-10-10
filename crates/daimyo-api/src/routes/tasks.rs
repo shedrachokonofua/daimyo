@@ -83,6 +83,13 @@ pub async fn create_task(
         );
     };
 
+    let outcome =
+        match crate::outcome::resolve_for(&state, &path.org, &path.project, body.outcome.as_ref())
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(problem) => return crate::problem_response(problem),
+        };
     let request = CreateTask {
         org: path.org,
         project: path.project,
@@ -95,6 +102,7 @@ pub async fn create_task(
         deadline,
         request_id: Some(crate::request_id(&headers)),
         files: body.files,
+        outcome,
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),
@@ -330,6 +338,7 @@ fn task_doc(view: &TaskView) -> TaskDoc {
         updated_at: view.updated_at,
         ended_at: view.ended_at,
         deadline: view.deadline,
+        grades: view.grades.clone(),
     }
 }
 
