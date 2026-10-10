@@ -2609,7 +2609,7 @@ spec:
             "steps": []
         }))
         .unwrap();
-        assert!(spec.validate().unwrap_err().contains("no steps"));
+        assert!(spec.validate().unwrap_err().contains("neither steps nor a script"));
 
         let spec: WorkflowSpec = serde_json::from_value(json!({
             "project": "siege",
