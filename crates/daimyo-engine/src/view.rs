@@ -31,7 +31,8 @@ pub struct CreateTask {
     pub idempotency_key: String,
     /// How the task was started.
     pub trigger: TriggerInfo,
-    /// Requested deadline, bounded by the operation's and by the 8 h maximum (§17).
+    /// Requested deadline: over zero and at most the 8 h maximum, else
+    /// `invalid-input` (§17); the operation's deadline may shorten it.
     pub deadline: Option<Duration>,
     /// Request id for audit correlation, when the task came from a request.
     pub request_id: Option<String>,

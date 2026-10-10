@@ -2953,3 +2953,244 @@ async fn a_deadline_passing_while_starting_times_out_without_a_grace() {
     );
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
+
+/// Counts the task rows, or only those in `state`.
+async fn count_tasks(harness: &Harness, state: Option<&str>) -> i64 {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tasks WHERE $1::text IS NULL OR state = $1")
+            .bind(state)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count");
+    let _ = tx.commit().await;
+    count
+}
+
+/// Runs `requests` through one admission at once, released together by a barrier.
+async fn admit_concurrently(
+    harness: &Harness,
+    requests: Vec<CreateTask>,
+) -> Vec<Result<daimyo_engine::TaskView, Problem>> {
+    let admission = Arc::new(harness.admission(Duration::from_secs(30)));
+    let barrier = Arc::new(tokio::sync::Barrier::new(requests.len()));
+    let handles: Vec<_> = requests
+        .into_iter()
+        .map(|request| {
+            let admission = admission.clone();
+            let barrier = barrier.clone();
+            let principal = harness.principal();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                admission.create_task(&principal, &request).await
+            })
+        })
+        .collect();
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        results.push(handle.await.expect("admission task"));
+    }
+    results
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_creates_with_one_key_make_exactly_one_task() {
+    let harness = Harness::new(None).await;
+    // Several rounds, each with a fresh key: one round can serialize by luck.
+    for round in 1..=4 {
+        let request = harness.request(AGENT, json!({"race": round}));
+        let results = admit_concurrently(&harness, vec![request; 8]).await;
+        let ids: std::collections::BTreeSet<TaskId> = results
+            .into_iter()
+            .map(|result| result.expect("every racer gets the task").id)
+            .collect();
+        assert_eq!(ids.len(), 1, "round {round}: every racer returns one task: {ids:?}");
+        assert_eq!(count_tasks(&harness, None).await, round, "one key, one row");
+    }
+}
+
+#[tokio::test]
+async fn a_key_reused_for_another_target_or_body_is_idempotency_key_reused() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    let request = harness.request(AGENT, json!({"n": 1}));
+    let first = admission
+        .create_task(&principal, &request)
+        .await
+        .expect("first");
+
+    let mut other_agent = harness.request(STRICT_AGENT, json!({"n": 1}));
+    other_agent.idempotency_key = request.idempotency_key.clone();
+    let mut other_body = harness.request(AGENT, json!({"n": 2}));
+    other_body.idempotency_key = request.idempotency_key.clone();
+    let mut other_deadline = request.clone();
+    other_deadline.deadline = Some(Duration::from_secs(60));
+    for reused in [other_agent, other_body, other_deadline] {
+        let problem = admission
+            .create_task(&principal, &reused)
+            .await
+            .expect_err("a reused key on another request is refused");
+        assert_eq!(problem.status(), 422);
+        assert_eq!(
+            problem.type_uri(),
+            "https://daimyo.home.shdr.ch/errors/idempotency-key-reused"
+        );
+    }
+
+    // The same request still replays the task it created.
+    let replay = admission
+        .create_task(&principal, &request)
+        .await
+        .expect("replay");
+    assert_eq!(replay.id, first.id);
+
+    // Another principal's key is its own: it never sees the first task.
+    let stranger = Principal::User {
+        org: harness.org.clone(),
+        id: "stranger".to_owned(),
+        groups: Vec::new(),
+    };
+    let theirs = admission
+        .create_task(&stranger, &request)
+        .await
+        .expect("another principal's request");
+    assert_ne!(theirs.id, first.id);
+    assert_eq!(count_tasks(&harness, None).await, 2);
+}
+
+#[tokio::test]
+async fn a_retry_after_a_quota_rejection_is_admitted_once_capacity_frees() {
+    let harness = Harness::new(Some(1)).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    let first = admission
+        .create_task(&principal, &harness.request(AGENT, json!({"n": 1})))
+        .await
+        .expect("first admitted");
+
+    let retried = harness.request(AGENT, json!({"n": 2}));
+    let problem = admission
+        .create_task(&principal, &retried)
+        .await
+        .expect_err("quota exceeded");
+    assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
+    // Still full: the retry is rejected again, not answered with the old row.
+    let problem = admission
+        .create_task(&principal, &retried)
+        .await
+        .expect_err("still over quota");
+    assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
+
+    admission
+        .cancel(&principal, &first.id, None)
+        .await
+        .expect("cancel frees the slot");
+    let admitted = admission
+        .create_task(&principal, &retried)
+        .await
+        .expect("the retry is admitted once capacity frees");
+    assert_eq!(admitted.state, TaskState::Admitted);
+    let replay = admission
+        .create_task(&principal, &retried)
+        .await
+        .expect("replay");
+    assert_eq!(replay.id, admitted.id, "the admitted retry now owns the key");
+    assert_eq!(count_tasks(&harness, Some("rejected")).await, 2);
+    assert_eq!(count_tasks(&harness, Some("admitted")).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn parallel_creates_never_exceed_the_org_quota() {
+    let harness = Harness::new(Some(2)).await;
+    let requests = (0..6)
+        .map(|n| harness.request(AGENT, json!({"n": n})))
+        .collect();
+    let results = admit_concurrently(&harness, requests).await;
+
+    let admitted = results.iter().filter(|result| result.is_ok()).count();
+    for problem in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert_eq!(problem.kind, ProblemKind::QuotaExceeded, "{problem:?}");
+    }
+    assert_eq!(admitted, 2, "exactly the quota is admitted");
+    assert_eq!(count_tasks(&harness, Some("admitted")).await, 2);
+    assert_eq!(count_tasks(&harness, Some("rejected")).await, 4);
+}
+
+#[tokio::test]
+async fn a_zero_deadline_is_invalid_input() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let mut request = harness.request(AGENT, json!({}));
+    request.deadline = Some(Duration::ZERO);
+    let problem = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect_err("a zero deadline is refused");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+    assert_eq!(problem.status(), 422);
+    assert_eq!(count_tasks(&harness, None).await, 0, "no row is created");
+}
+
+#[tokio::test]
+async fn a_deadline_over_the_maximum_is_invalid_input() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let mut request = harness.request(AGENT, json!({}));
+    request.deadline = Some(Duration::from_secs(9 * 3600));
+    let problem = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect_err("9h is over the 8h maximum");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+    assert!(
+        problem.detail.as_deref().unwrap_or_default().contains("8h"),
+        "{problem:?}"
+    );
+    assert_eq!(count_tasks(&harness, None).await, 0, "no row is created");
+
+    // The maximum itself is admitted.
+    let mut request = harness.request(AGENT, json!({}));
+    request.deadline = Some(Duration::from_secs(8 * 3600));
+    let task = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("8h is the maximum");
+    // `created_at` is the database's transaction start, the deadline the
+    // engine's clock a moment later: equal to 8h up to that gap.
+    let gap = (task.deadline - task.created_at - chrono::Duration::hours(8)).abs();
+    assert!(gap < chrono::Duration::minutes(1), "8h deadline, off by {gap}");
+}
+
+#[tokio::test]
+async fn a_task_for_an_agent_outside_the_path_project_is_not_found() {
+    let harness = Harness::new(None).await;
+    let mut request = harness.request(AGENT, json!({}));
+    request.project = ProjectName::new("elsewhere").unwrap();
+    let problem = harness
+        .admission(Duration::from_secs(30))
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect_err("the agent is not in that project");
+    assert_eq!(problem.kind, ProblemKind::NotFound, "{problem:?}");
+    assert_eq!(problem.status(), 404);
+    assert_eq!(count_tasks(&harness, None).await, 0, "no row is created");
+}
+
+#[tokio::test]
+async fn an_unknown_agent_or_endpoint_is_not_found() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let unknown_agent = harness.request("ghost", json!({}));
+    let mut unknown_endpoint = harness.request(AGENT, json!({}));
+    unknown_endpoint.endpoint = Some("nowhere".to_owned());
+    for request in [unknown_agent, unknown_endpoint] {
+        let problem = admission
+            .create_task(&harness.principal(), &request)
+            .await
+            .expect_err("nothing to resolve");
+        assert_eq!(problem.kind, ProblemKind::NotFound, "{problem:?}");
+        assert_eq!(problem.status(), 404);
+    }
+    assert_eq!(count_tasks(&harness, None).await, 0, "no row is created");
+}

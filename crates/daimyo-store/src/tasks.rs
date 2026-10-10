@@ -494,6 +494,26 @@ pub async fn clear_backend_handle(conn: &mut PgConnection, task: &TaskId) -> Res
     Ok(())
 }
 
+/// The class of the two-key advisory locks that serialize admission per org
+/// (`b"adm\0"`); the two-key space never overlaps the one-key locks.
+const ADMISSION_LOCK_CLASS: i32 = 0x6164_6d00;
+
+/// Serializes task admission within `org` until the caller's transaction ends
+/// (§8.2 step 5).
+///
+/// The quota check counts active tasks, then inserts one. Without this lock
+/// two concurrent admissions both count below the limit and both insert. The
+/// lock is released by the commit that makes the new row visible, so the
+/// next admission's count includes it.
+pub async fn lock_admission(conn: &mut PgConnection, org: &OrgName) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(ADMISSION_LOCK_CLASS)
+        .bind(org.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Counts the non-terminal tasks of an org (§8.2 quota check).
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();

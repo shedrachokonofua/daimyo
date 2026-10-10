@@ -1,5 +1,12 @@
 //! Queries over the `idempotency_keys` table (§8.2).
+//!
+//! Keys are scoped by `(org, scope, principal, key)`. Task admission claims
+//! keys per principal and binds each to a hash of the request it admitted;
+//! the other scopes (`sandbox`, `workflow_runs`, `sessions` and session-turn
+//! tasks) record keys without a principal, which is the empty string.
 
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
@@ -15,7 +22,7 @@ pub async fn get(
         r#"
         SELECT resource_id
         FROM idempotency_keys
-        WHERE org_id = $1 AND scope = $2 AND key = $3
+        WHERE org_id = $1 AND scope = $2 AND principal = '' AND key = $3
         "#,
         org_id,
         scope,
@@ -36,9 +43,9 @@ pub async fn insert(
 ) -> Result<()> {
     sqlx::query!(
         r#"
-        INSERT INTO idempotency_keys (org_id, scope, key, resource_id)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (org_id, scope, key) DO NOTHING
+        INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id)
+        VALUES ($1, $2, '', $3, $4)
+        ON CONFLICT (org_id, scope, principal, key) DO NOTHING
         "#,
         org_id,
         scope,
@@ -48,4 +55,164 @@ pub async fn insert(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// One principal's idempotency key in one org and scope.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRef<'a> {
+    /// The org the key lives in.
+    pub org_id: &'a str,
+    /// The kind of resource the key creates, such as `tasks`.
+    pub scope: &'a str,
+    /// The `sub` of the principal that sent the key.
+    pub principal: &'a str,
+    /// The key itself.
+    pub key: &'a str,
+}
+
+/// What [`claim`] found under a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// This transaction now holds the key, bound to the resource it named.
+    Owned,
+    /// An earlier request holds the key.
+    Held {
+        /// The resource that request created.
+        resource_id: String,
+        /// The hash of that request; `None` for keys recorded before hashes were.
+        request_hash: Option<String>,
+    },
+}
+
+/// Claims `key` for a resource this transaction is about to create.
+///
+/// Insert-or-fetch on the key's primary key, before the resource exists: a
+/// concurrent claim of the same key waits on the uncommitted row, then either
+/// finds it ([`Claim::Held`]) or, when the first transaction rolled back or
+/// [`release`]d the key, claims it itself. So exactly one request creates the
+/// resource and every other one is answered with it.
+pub async fn claim(
+    conn: &mut PgConnection,
+    key: KeyRef<'_>,
+    resource_id: &str,
+    request_hash: &str,
+) -> Result<Claim> {
+    loop {
+        let inserted = sqlx::query_scalar!(
+            r#"
+            INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (org_id, scope, principal, key) DO NOTHING
+            RETURNING resource_id
+            "#,
+            key.org_id,
+            key.scope,
+            key.principal,
+            key.key,
+            resource_id,
+            request_hash
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        if inserted.is_some() {
+            return Ok(Claim::Owned);
+        }
+        let held = sqlx::query!(
+            r#"
+            SELECT resource_id, request_hash
+            FROM idempotency_keys
+            WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4
+            "#,
+            key.org_id,
+            key.scope,
+            key.principal,
+            key.key
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        // `None`: the holder released the key between the two statements, so
+        // it is free to claim again.
+        if let Some(held) = held {
+            return Ok(Claim::Held {
+                resource_id: held.resource_id,
+                request_hash: held.request_hash,
+            });
+        }
+    }
+}
+
+/// Releases a key this transaction [`claim`]ed for `resource_id`.
+///
+/// A request that was refused (a quota or budget rejection) must not keep its
+/// key, or a retry of it would be answered with the refusal forever.
+pub async fn release(conn: &mut PgConnection, key: KeyRef<'_>, resource_id: &str) -> Result<()> {
+    sqlx::query!(
+        r#"
+        DELETE FROM idempotency_keys
+        WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4 AND resource_id = $5
+        "#,
+        key.org_id,
+        key.scope,
+        key.principal,
+        key.key,
+        resource_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The hex SHA-256 of `request` in canonical JSON: object members sorted by
+/// name, no whitespace. Two requests hash alike exactly when they are equal
+/// JSON, whatever order their members were sent in.
+pub fn request_hash(request: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hash_canonical(&mut hasher, request);
+    hex::encode(hasher.finalize())
+}
+
+fn hash_canonical(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<(&String, &Value)> = map.iter().collect();
+            members.sort_unstable_by_key(|(name, _)| *name);
+            hasher.update(b"{");
+            for (index, (name, member)) in members.into_iter().enumerate() {
+                if index > 0 {
+                    hasher.update(b",");
+                }
+                hasher.update(Value::from(name.as_str()).to_string().as_bytes());
+                hasher.update(b":");
+                hash_canonical(hasher, member);
+            }
+            hasher.update(b"}");
+        }
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    hasher.update(b",");
+                }
+                hash_canonical(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        scalar => hasher.update(scalar.to_string().as_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn request_hash_ignores_member_order_but_not_values() {
+        let a = json!({"agent": "echo", "input": {"x": [1, 2], "y": "z"}});
+        let b = json!({"input": {"y": "z", "x": [1, 2]}, "agent": "echo"});
+        let c = json!({"agent": "echo", "input": {"x": [2, 1], "y": "z"}});
+        assert_eq!(request_hash(&a), request_hash(&b));
+        assert_ne!(request_hash(&a), request_hash(&c));
+        assert_eq!(request_hash(&a).len(), 64);
+    }
 }

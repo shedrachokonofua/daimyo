@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id)\n        VALUES ($1, $2, '', $3, $4)\n        ON CONFLICT (org_id, scope, principal, key) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7d826a3ad7dcf19d961dd1c474903127e43a7b39f5c469e970dc9fa4f231b755"
+}

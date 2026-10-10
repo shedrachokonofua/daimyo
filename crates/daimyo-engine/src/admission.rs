@@ -53,9 +53,13 @@ impl Admission {
 
     /// Admits one task, in the order §8.2 fixes.
     ///
-    /// A repeated `idempotency_key` returns the task the first call created.
-    /// Authorization failures create no row; quota failures create a `rejected`
-    /// row and return `quota-exceeded`.
+    /// A repeated `idempotency_key` from the same principal returns the task
+    /// the first call created; the key is claimed before any row is inserted,
+    /// so concurrent repeats create one task. The same key with a different
+    /// target, body or deadline is `idempotency-key-reused`. Authorization
+    /// failures create no row; quota and budget failures create a `rejected`
+    /// row, return `quota-exceeded` or `budget-exceeded`, and release the key
+    /// so a retry is admitted afresh.
     pub async fn create_task(
         &self,
         principal: &Principal,
@@ -63,8 +67,20 @@ impl Admission {
     ) -> Result<TaskView, Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
 
-        // 1. Resolve the endpoint to a Ready revision.
+        // 1. Resolve the endpoint to a Ready revision. The agent must belong to
+        // the request's project: Cedar evaluates that project, so a caller
+        // naming another one would otherwise borrow its policies.
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let Some(agent_row) = agents::get(&mut tx, req.org.as_str(), req.agent.as_str())
+            .await
+            .map_err(unavailable)?
+            .filter(|row| row.project == req.project.as_str())
+        else {
+            return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
+                "agent {} not found in project {}",
+                req.agent, req.project
+            )));
+        };
         let revision = match resolve_endpoint(
             &mut tx,
             req.org.as_str(),
@@ -80,8 +96,11 @@ impl Admission {
                     .with_detail(format!("agent {agent} not found"))
                     .with_extra("agent", json!(agent)));
             }
-            Err(ResolveError::NotFound { agent, endpoint })
-            | Err(ResolveError::NotReady { agent, endpoint }) => {
+            Err(ResolveError::NotFound { agent, endpoint }) => {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("endpoint {endpoint} of {agent} not found")));
+            }
+            Err(ResolveError::NotReady { agent, endpoint }) => {
                 return Err(Problem::new(ProblemKind::RevisionNotReady)
                     .with_detail(format!(
                         "endpoint {endpoint} of {agent} has no ready revision"
@@ -146,32 +165,60 @@ impl Admission {
                 .with_extra("errors", Value::Array(errors)));
         }
 
-        // 4. Idempotency: a repeated key returns the task it already created.
-        if let Some(existing) = idempotency::get(
-            &mut tx,
-            req.org.as_str(),
-            IDEMPOTENCY_SCOPE,
-            &req.idempotency_key,
-        )
-        .await
-        .map_err(unavailable)?
-        {
-            let task = parse_task_id(&existing)?;
-            return load_view(&mut tx, &task).await;
-        }
-
+        // The requested deadline is input too: positive and at most the §17
+        // maximum. The operation's deadline may still shorten it.
         let operation_deadline = operation.deadline.map(|d| Duration::from_secs(d.as_secs()));
-        let deadline = compute_deadline(req.deadline, operation_deadline, &self.deps.cfg);
+        let deadline = compute_deadline(req.deadline, operation_deadline, &self.deps.cfg)?;
         let deadline_at =
             Utc::now() + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
 
+        // 4. Idempotency: claim the principal's key for the task about to be
+        // created, before any row exists. A concurrent repeat waits on the
+        // claim and is answered with this task; a key already bound to another
+        // request is refused rather than answered with an unrelated task.
+        let task = TaskId::generate();
+        let sub = principal.sub();
+        let key = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: IDEMPOTENCY_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        let hash = request_hash(req, endpoint);
+        match idempotency::claim(&mut tx, key, task.as_str(), &hash)
+            .await
+            .map_err(unavailable)?
+        {
+            idempotency::Claim::Owned => {}
+            idempotency::Claim::Held {
+                resource_id,
+                request_hash: held,
+            } => {
+                if held.is_some_and(|held| held != hash) {
+                    return Err(Problem::new(ProblemKind::IdempotencyKeyReused).with_detail(
+                        "this Idempotency-Key was already used for a different request; \
+                         send a new key",
+                    ));
+                }
+                let existing = parse_task_id(&resource_id)?;
+                return load_view(&mut tx, &existing).await;
+            }
+        }
+
         // 5. Quotas: org, then project, then agent; the first exceeded scope
-        // is reported (Q4).
-        if let Some((scope, limit, active)) = quota_exceeded(&mut tx, req, &self.deps.cfg).await? {
+        // is reported (Q4). Count-and-insert is serialized per org, so
+        // concurrent admissions never overrun a limit.
+        tasks::lock_admission(&mut tx, &req.org)
+            .await
+            .map_err(unavailable)?;
+        if let Some((scope, limit, active)) =
+            quota_exceeded(&mut tx, req, &agent_row, &self.deps.cfg).await?
+        {
             // A rejected row is terminal from birth: it is inserted with its
             // failure reason, and the rejection event rides the same transaction.
-            let task = insert_task(
+            insert_task(
                 &mut tx,
+                &task,
                 req,
                 principal,
                 &revision,
@@ -179,6 +226,9 @@ impl Admission {
                 deadline_at,
             )
             .await?;
+            idempotency::release(&mut tx, key, task.as_str())
+                .await
+                .map_err(unavailable)?;
             let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
             record_rejection(&mut tx, &task, &events, FailureReason::Limits).await?;
             audit_admission(
@@ -221,8 +271,9 @@ impl Admission {
         if let Some((scope, remaining_usd)) =
             budget_exceeded(&mut tx, req, &compiled, &req.operation).await?
         {
-            let task = insert_task(
+            insert_task(
                 &mut tx,
+                &task,
                 req,
                 principal,
                 &revision,
@@ -230,6 +281,9 @@ impl Admission {
                 deadline_at,
             )
             .await?;
+            idempotency::release(&mut tx, key, task.as_str())
+                .await
+                .map_err(unavailable)?;
             let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
             record_rejection(&mut tx, &task, &events, FailureReason::Budget).await?;
             audit_admission(
@@ -268,8 +322,9 @@ impl Admission {
 
         // Admitted: the row is inserted `pending` and moved to `admitted` in
         // the same transaction, so the engine only ever observes `admitted`.
-        let task = insert_task(
+        insert_task(
             &mut tx,
+            &task,
             req,
             principal,
             &revision,
@@ -675,30 +730,80 @@ fn denied(decision: Decision) -> Problem {
         .with_extra("policies", json!(decision.policy_ids))
 }
 
-/// The deadline a task is subject to: the shortest of the requested deadline, the
-/// operation's deadline and the 8 h maximum, or the 1 h default (§17).
+/// The deadline a task is subject to: the shorter of the requested deadline
+/// and the operation's, or the 1 h default (§17).
+///
+/// A requested deadline of zero, or over the 8 h maximum, is `invalid-input`
+/// rather than silently clamped: the task would otherwise run to a deadline
+/// the caller did not ask for.
 fn compute_deadline(
     requested: Option<Duration>,
     operation: Option<Duration>,
     cfg: &crate::config::EngineConfig,
-) -> Duration {
+) -> Result<Duration, Problem> {
+    if let Some(requested) = requested {
+        if requested.is_zero() {
+            return Err(invalid_deadline("deadline must be greater than 0s".to_owned()));
+        }
+        if requested > cfg.deadline_max {
+            return Err(invalid_deadline(format!(
+                "deadline exceeds the maximum of {}",
+                human_duration(cfg.deadline_max)
+            )));
+        }
+    }
     let mut deadline = requested.or(operation).unwrap_or(cfg.deadline_default);
     if let Some(operation) = operation {
         deadline = deadline.min(operation);
     }
-    deadline.min(cfg.deadline_max)
+    Ok(deadline.min(cfg.deadline_max))
 }
 
-/// Inserts the task row and records its idempotency key in the same transaction.
+/// An `invalid-input` problem about the requested deadline.
+fn invalid_deadline(message: String) -> Problem {
+    Problem::new(ProblemKind::InvalidInput)
+        .with_detail(message.clone())
+        .with_extra(
+            "errors",
+            json!([{ "field": "deadline", "message": message }]),
+        )
+}
+
+/// `d` in the largest whole unit of h, m or s, as deadlines are written.
+fn human_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs > 0 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The hash an idempotency key is bound to: everything that selects and shapes
+/// the task, so the same key on another target or body is told apart (§8.2).
+fn request_hash(req: &CreateTask, endpoint: &str) -> String {
+    idempotency::request_hash(&json!({
+        "project": req.project.as_str(),
+        "agent": req.agent.as_str(),
+        "operation": req.operation.as_str(),
+        "endpoint": endpoint,
+        "deadline": req.deadline.map(|d| d.as_secs()),
+        "input": &req.input,
+    }))
+}
+
+/// Inserts the task row `id`, whose idempotency key the caller claimed.
 async fn insert_task(
     conn: &mut PgConnection,
+    id: &TaskId,
     req: &CreateTask,
     principal: &Principal,
     revision: &RevisionId,
     state: TaskState,
     deadline: DateTime<Utc>,
-) -> Result<TaskId, Problem> {
-    let id = TaskId::generate();
+) -> Result<(), Problem> {
     tasks::insert(
         conn,
         &NewTask {
@@ -719,16 +824,7 @@ async fn insert_task(
     )
     .await
     .map_err(unavailable)?;
-    idempotency::insert(
-        conn,
-        req.org.as_str(),
-        IDEMPOTENCY_SCOPE,
-        &req.idempotency_key,
-        id.as_str(),
-    )
-    .await
-    .map_err(unavailable)?;
-    Ok(id)
+    Ok(())
 }
 
 /// Writes the `rejected` event and stamps the failure reason onto a task that
@@ -758,6 +854,7 @@ async fn record_rejection(
 async fn quota_exceeded(
     conn: &mut PgConnection,
     req: &CreateTask,
+    agent_row: &agents::AgentRow,
     cfg: &crate::config::EngineConfig,
 ) -> Result<Option<(String, u32, i64)>, Problem> {
     let org_row = orgs::get(conn, req.org.as_str())
@@ -789,11 +886,7 @@ async fn quota_exceeded(
         }
     }
 
-    if let Some(agent_row) = agents::get(conn, req.org.as_str(), req.agent.as_str())
-        .await
-        .map_err(unavailable)?
-        && let Some(limit) = agent_quota_of(&agent_row.spec)?
-    {
+    if let Some(limit) = agent_quota_of(&agent_row.spec)? {
         let active = tasks::count_active_by_agent(conn, &req.org, &req.agent)
             .await
             .map_err(unavailable)?;

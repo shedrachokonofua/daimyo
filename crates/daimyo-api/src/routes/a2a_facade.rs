@@ -1206,7 +1206,10 @@ fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
                 .clone()
                 .unwrap_or_else(|| "the task does not exist".to_owned()),
         ),
-        ProblemKind::RevisionNotReady | ProblemKind::Conflict | ProblemKind::InvalidInput => (
+        ProblemKind::RevisionNotReady
+        | ProblemKind::Conflict
+        | ProblemKind::InvalidInput
+        | ProblemKind::IdempotencyKeyReused => (
             CODE_INVALID_PARAMS,
             problem
                 .detail

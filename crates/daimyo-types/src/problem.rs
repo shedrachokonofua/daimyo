@@ -19,6 +19,9 @@ pub enum ProblemKind {
     NotFound,
     /// 422: the input failed schema validation.
     InvalidInput,
+    /// 422: the `Idempotency-Key` was already used by this principal for a
+    /// different request (another target, body or deadline).
+    IdempotencyKeyReused,
     /// 409: the resolved revision is not ready.
     RevisionNotReady,
     /// 409: the resource is in a conflicting state.
@@ -46,6 +49,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => "policy-denied",
             ProblemKind::NotFound => "not-found",
             ProblemKind::InvalidInput => "invalid-input",
+            ProblemKind::IdempotencyKeyReused => "idempotency-key-reused",
             ProblemKind::RevisionNotReady => "revision-not-ready",
             ProblemKind::Conflict => "conflict",
             ProblemKind::QuotaExceeded => "quota-exceeded",
@@ -61,7 +65,7 @@ impl ProblemKind {
             ProblemKind::Unauthenticated => 401,
             ProblemKind::PolicyDenied => 403,
             ProblemKind::NotFound => 404,
-            ProblemKind::InvalidInput => 422,
+            ProblemKind::InvalidInput | ProblemKind::IdempotencyKeyReused => 422,
             ProblemKind::RevisionNotReady | ProblemKind::Conflict => 409,
             ProblemKind::QuotaExceeded => 429,
             ProblemKind::BudgetExceeded => 402,
@@ -77,6 +81,7 @@ impl ProblemKind {
             ProblemKind::PolicyDenied => "Policy denied",
             ProblemKind::NotFound => "Not found",
             ProblemKind::InvalidInput => "Invalid input",
+            ProblemKind::IdempotencyKeyReused => "Idempotency key reused",
             ProblemKind::RevisionNotReady => "Revision not ready",
             ProblemKind::Conflict => "Conflict",
             ProblemKind::QuotaExceeded => "Quota exceeded",
@@ -179,6 +184,11 @@ mod tests {
             (ProblemKind::PolicyDenied, 403, "policy-denied"),
             (ProblemKind::NotFound, 404, "not-found"),
             (ProblemKind::InvalidInput, 422, "invalid-input"),
+            (
+                ProblemKind::IdempotencyKeyReused,
+                422,
+                "idempotency-key-reused",
+            ),
             (ProblemKind::RevisionNotReady, 409, "revision-not-ready"),
             (ProblemKind::Conflict, 409, "conflict"),
             (ProblemKind::QuotaExceeded, 429, "quota-exceeded"),

@@ -378,11 +378,11 @@ Every transition is one PostgreSQL transaction that updates `tasks`, appends to 
 
 A task is created by an API call, an A2A message, an MCP tool call, a trigger, or a workflow step. Admission, in order:
 
-1. Resolve the agent endpoint to a `Ready` revision (canary weight applied).
+1. Resolve the agent endpoint to a `Ready` revision (canary weight applied). The agent must belong to the requested project; an agent outside it, an unknown agent, or an unknown endpoint is `not-found`, and an endpoint whose revision is not ready is `revision-not-ready`.
 2. Cedar: `agent::invoke` on the operation.
 3. Validate input against the operation's input schema.
-4. Idempotency: API calls must send `Idempotency-Key`; trigger-created tasks use the JetStream message ID; workflow steps use `workflow_run_id/step_id/attempt`. A repeated key returns the existing task.
-5. Quotas: concurrent tasks per org, project, and agent.
+4. Idempotency: API calls must send `Idempotency-Key`; trigger-created tasks use the JetStream message ID; workflow steps use `workflow_run_id/step_id/attempt`. A key is scoped to the org and the principal that sent it, and bound to a hash of the request (project, agent, operation, endpoint, deadline, input). The key is claimed before the task row is inserted, so concurrent repeats create one task and all return it. A repeated key with the same request returns the existing task; with a different request it is refused with `idempotency-key-reused`. A quota or budget rejection does not keep the key: retrying it with the same key is admitted once capacity frees.
+5. Quotas: concurrent tasks per org, project, and agent. Admissions within an org are serialized for the count and insert, so concurrent requests never exceed a limit.
 6. Budget: projected spend (operation `budgetUsd` grant) must fit the project and org monthly remainder in `ledger`.
 
 Rejections return RFC 9457 problems (§16) and are audited; no task row is created for authorization failures, and a `rejected` task row is created for quota and budget failures so callers can observe them.
@@ -904,6 +904,7 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | `policy-denied` | 403 | `policies` |
 | `not-found` | 404 | — |
 | `invalid-input` | 422 | `errors` (JSON Schema validation output) |
+| `idempotency-key-reused` | 422 | — |
 | `revision-not-ready` | 409 | `conditions` |
 | `conflict` | 409 | — |
 | `quota-exceeded` | 429 | `limit`, `retry_after` |
@@ -932,6 +933,8 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Workflow run timeout | 24 h | 30 d |
 | Event and workflow stream retention | 30 d | — |
 | Archive / artifact retention | 365 d / 180 d | — |
+
+A requested task deadline must be greater than zero and at most the maximum; anything else is `invalid-input` (422), never clamped. An operation's `deadline` still shortens a longer requested one.
 
 ## 18. Deployment and operations
 
