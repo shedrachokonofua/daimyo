@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 daimyo-types.workspace = true
-cel-interpreter.workspace = true
+daimyo-supervise.workspace = true
+cel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

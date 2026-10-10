@@ -30,6 +30,7 @@ use daimyo_types::problem::Problem;
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -74,10 +75,26 @@ impl WorkflowEngine {
     /// step already finished (a crash between the task's terminal commit and
     /// the hook still advances the workflow), so `run` also owns that timer.
     pub async fn run(self, shutdown: CancellationToken) {
-        let deps = self.deps.clone();
-        let timers = tokio::spawn(timer_loop(deps, shutdown.clone()));
-        let reconcile = self.deps.clone();
-        let reconciler = tokio::spawn(reconcile_loop(reconcile, shutdown.clone()));
+        // A `JoinSet` aborts both loops when this future is dropped, including
+        // when the advance loop panics; a panic inside either loop restarts
+        // only that loop.
+        let mut loops = JoinSet::new();
+        let timer_deps = self.deps.clone();
+        let timer_shutdown = shutdown.clone();
+        loops.spawn(async move {
+            daimyo_supervise::supervise("workflow timer loop", &timer_shutdown, || {
+                timer_loop(timer_deps.clone(), timer_shutdown.clone())
+            })
+            .await;
+        });
+        let reconcile_deps = self.deps.clone();
+        let reconcile_shutdown = shutdown.clone();
+        loops.spawn(async move {
+            daimyo_supervise::supervise("workflow reconcile loop", &reconcile_shutdown, || {
+                reconcile_loop(reconcile_deps.clone(), reconcile_shutdown.clone())
+            })
+            .await;
+        });
         loop {
             if shutdown.is_cancelled() {
                 break;
@@ -87,8 +104,7 @@ impl WorkflowEngine {
                 _ = advance_round(&self.deps) => {}
             }
         }
-        timers.abort();
-        reconciler.abort();
+        loops.abort_all();
         info!(replica = %self.deps.replica_id, "workflow engine stopped");
     }
 

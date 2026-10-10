@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::Duration as StdDuration;
 
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::runtime::watcher::{self, Event};
@@ -655,64 +655,36 @@ impl Controller {
         };
         tracing::info!(instance = %self.config.instance, "config controller holds the lock");
 
+        // Each watch runs under panic supervision: a panic restarts that
+        // kind's watch after a backoff instead of stopping the controller.
         let mut tasks = JoinSet::new();
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            mirror_org_owned,
-        ));
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            apply_project_owned,
-        ));
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            apply_bundle_owned,
-        ));
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            apply_agent_owned,
-        ));
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            apply_sandbox_class_owned,
-        ));
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            apply_workflow_owned,
-        ));
-        tasks.spawn(watch_kind(
-            self.client.clone(),
-            self.store.share(),
-            shutdown.clone(),
-            self.config.clone(),
-            apply_policy_owned,
-        ));
+        self.spawn_watch(&mut tasks, &shutdown, mirror_org_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_project_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_bundle_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_agent_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_sandbox_class_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_workflow_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_policy_owned);
         // The attestation recheck (M5, F3): revisions compiled before their
         // attestation arrived become `Ready` without a spec change.
-        tasks.spawn(attestation_recheck_loop(
+        let (client, store, config, recheck_shutdown) = (
             self.client.clone(),
             self.store.share(),
             self.config.clone(),
             shutdown.clone(),
-        ));
+        );
+        tasks.spawn(async move {
+            daimyo_supervise::supervise("attestation recheck", &recheck_shutdown, || {
+                attestation_recheck_loop(
+                    client.clone(),
+                    store.share(),
+                    config.clone(),
+                    recheck_shutdown.clone(),
+                )
+            })
+            .await
+            .unwrap_or(Ok(()))
+        });
 
         let mut first_error = None;
         loop {
@@ -740,6 +712,42 @@ impl Controller {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Spawns the watch of `K` under panic supervision.
+    fn spawn_watch<K>(
+        &self,
+        tasks: &mut JoinSet<Result<(), ControllerError>>,
+        shutdown: &CancellationToken,
+        on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
+    ) where
+        K: kube::Resource<DynamicType = ()>
+            + Clone
+            + DeserializeOwned
+            + std::fmt::Debug
+            + Send
+            + 'static,
+    {
+        let name = format!("config watch {}", K::kind(&()));
+        let (client, store, config, shutdown) = (
+            self.client.clone(),
+            self.store.share(),
+            self.config.clone(),
+            shutdown.clone(),
+        );
+        tasks.spawn(async move {
+            daimyo_supervise::supervise(&name, &shutdown, || {
+                watch_kind(
+                    client.clone(),
+                    store.share(),
+                    shutdown.clone(),
+                    config.clone(),
+                    on_apply,
+                )
+            })
+            .await
+            .unwrap_or(Ok(()))
+        });
     }
 }
 
@@ -1217,8 +1225,8 @@ where
 /// Reconciles that fail or settle [`Settled::Waiting`] are retried with
 /// backoff (see [`WatchQueue`]); the generation gate would otherwise leave
 /// them unreconciled until the next spec change. An object that does not
-/// decode as `K` is logged and reported (see [`report_invalid`]) once per
-/// generation, and the others keep reconciling.
+/// decode as `K`, or whose reconcile panics, is logged and reported (see
+/// [`report_invalid`]) once per generation, and the others keep reconciling.
 ///
 /// A deleted object's store rows are removed at once ([`remove_deleted`]).
 /// After every complete list (the first one and each relist), rows of
@@ -1324,7 +1332,33 @@ where
         for object in batch {
             let result = match &object {
                 Watched::Valid(valid) => {
-                    on_apply(store.share(), client.clone(), valid.clone(), config.clone()).await
+                    // Taken before the await: `&K` is not `Send`.
+                    let metadata = valid.meta().clone();
+                    let apply =
+                        on_apply(store.share(), client.clone(), valid.clone(), config.clone());
+                    // A panic reconciling one object marks that object, like
+                    // one that does not decode, and the others keep going.
+                    match std::panic::AssertUnwindSafe(apply).catch_unwind().await {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            let panic = daimyo_supervise::panic_message(payload.as_ref());
+                            tracing::error!(
+                                kind = %K::kind(&()),
+                                namespace = metadata.namespace.as_deref().unwrap_or_default(),
+                                name = metadata.name.as_deref().unwrap_or_default(),
+                                panic,
+                                "reconcile panicked; object reported not ready"
+                            );
+                            let invalid = Invalid {
+                                metadata,
+                                status: None,
+                                error: format!("the controller failed on this object: {panic}"),
+                            };
+                            report_invalid::<K>(client.clone(), &invalid)
+                                .await
+                                .map(|()| Settled::Done)
+                        }
+                    }
                 }
                 Watched::Invalid(invalid) => {
                     tracing::warn!(
@@ -1368,8 +1402,9 @@ where
     }
 }
 
-/// Reports an object that does not decode as `K` on its status:
-/// `Ready=False` with reason `InvalidSpec` and the decode error as message.
+/// Reports an object that does not decode as `K` (or whose reconcile
+/// panicked) on its status: `Ready=False` with reason `InvalidSpec` and the
+/// error as message.
 async fn report_invalid<K>(client: kube::Client, invalid: &Invalid) -> Result<(), ControllerError>
 where
     K: kube::Resource<DynamicType = ()>

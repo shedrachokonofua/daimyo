@@ -905,6 +905,7 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | `quota-exceeded` | 429 | `limit`, `retry_after` |
 | `budget-exceeded` | 402 | `scope`, `remainingUsd` |
 | `unavailable` | 503 | `retry_after` |
+| `internal` | 500 | — (the request's handler panicked) |
 
 ## 17. Defaults and limits
 

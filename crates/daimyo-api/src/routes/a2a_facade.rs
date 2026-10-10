@@ -1220,7 +1220,7 @@ fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
                 .clone()
                 .unwrap_or_else(|| "quota exceeded".to_owned()),
         ),
-        ProblemKind::Unavailable => (
+        ProblemKind::Unavailable | ProblemKind::Internal => (
             CODE_INTERNAL_ERROR,
             problem
                 .detail

@@ -38,10 +38,22 @@ impl Engine {
     pub async fn run(self, shutdown: CancellationToken) {
         let (adopted, mut adopted_tasks) = mpsc::channel::<TaskId>(CLAIM_BATCH as usize);
         // The adoption loop lives in a `JoinSet` so that dropping this future —
-        // on shutdown or on a hard kill of the replica — aborts it and releases
-        // the advisory lock with it, instead of leaving the lock held.
+        // on shutdown, a hard kill of the replica, or a panic in the claim
+        // loop — aborts it and releases the advisory lock with it, instead of
+        // leaving the lock held. A panic inside it restarts only that loop.
         let mut loops = JoinSet::new();
-        loops.spawn(adoption_loop(self.deps.clone(), shutdown.clone(), adopted));
+        let adoption_deps = self.deps.clone();
+        let adoption_shutdown = shutdown.clone();
+        loops.spawn(async move {
+            daimyo_supervise::supervise("adoption loop", &adoption_shutdown, || {
+                adoption_loop(
+                    adoption_deps.clone(),
+                    adoption_shutdown.clone(),
+                    adopted.clone(),
+                )
+            })
+            .await;
+        });
 
         let mut supervisors = JoinSet::new();
         loop {

@@ -6,10 +6,17 @@
 //! `steps`, `item`, `index`, `iteration`, `event`); evaluation enforces a
 //! result size cap and reports evaluation failures with the expression's
 //! role attached.
+//!
+//! Expressions are user input (CRD fields), so a panic inside the parser or
+//! the interpreter is caught here and reported as a compile or evaluation
+//! error for that expression: it must never take down the controller or
+//! engine task that asked.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
-use cel_interpreter::{Context, Program, Value as CelValue};
+use cel::{Context, Program, Value as CelValue};
+use daimyo_supervise::panic_message;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -64,15 +71,24 @@ pub struct Expr {
 impl Expr {
     /// Compiles `source`, returning [`ExprError::Compile`] with the parser
     /// diagnostics when it does not parse.
+    ///
+    /// A parser panic is caught and reported as a compile error naming the
+    /// expression, the same as a syntax error.
     pub fn compile(source: &str) -> Result<Self, ExprError> {
-        Program::compile(source)
-            .map(|program| Self {
-                source: source.to_owned(),
-                program,
-            })
+        let program = catch_unwind(|| Program::compile(source))
+            .map_err(|payload| ExprError::Compile {
+                message: format!(
+                    "the CEL parser failed on {source:?}: {}",
+                    panic_message(payload.as_ref())
+                ),
+            })?
             .map_err(|err| ExprError::Compile {
                 message: err.to_string(),
-            })
+            })?;
+        Ok(Self {
+            source: source.to_owned(),
+            program,
+        })
     }
 
     /// The source text this expression was compiled from.
@@ -91,13 +107,7 @@ impl Expr {
             ExprError::Scope { name, message } => ExprError::Scope { name, message },
             other => other,
         })?;
-        let value = self
-            .program
-            .execute(&context)
-            .map_err(|err| ExprError::Eval {
-                role: role.clone(),
-                message: err.to_string(),
-            })?;
+        let value = self.execute(&context, &role)?;
         let json = cel_to_json(&value).map_err(|message| ExprError::Eval {
             role: role.clone(),
             message,
@@ -115,13 +125,7 @@ impl Expr {
     pub fn eval_bool(&self, scope: &Scope, role: impl Into<String>) -> Result<bool, ExprError> {
         let role = role.into();
         let context = scope.context()?;
-        let value = self
-            .program
-            .execute(&context)
-            .map_err(|err| ExprError::Eval {
-                role: role.clone(),
-                message: err.to_string(),
-            })?;
+        let value = self.execute(&context, &role)?;
         match value {
             CelValue::Bool(flag) => Ok(flag),
             other => Err(ExprError::Eval {
@@ -129,6 +133,27 @@ impl Expr {
                 message: format!("expected bool, got {}", other.type_of()),
             }),
         }
+    }
+
+    /// Runs the program, reporting an interpreter error or panic as
+    /// [`ExprError::Eval`] naming `role`.
+    fn execute(&self, context: &Context<'_, '_>, role: &str) -> Result<CelValue, ExprError> {
+        // Nothing observes `self.program` or `context` after a panic: the
+        // error is returned and the context dropped, so no broken invariant
+        // can leak out of the unwind.
+        catch_unwind(AssertUnwindSafe(|| self.program.execute(context)))
+            .map_err(|payload| ExprError::Eval {
+                role: role.to_owned(),
+                message: format!(
+                    "the CEL interpreter failed on {:?}: {}",
+                    self.source,
+                    panic_message(payload.as_ref())
+                ),
+            })?
+            .map_err(|err| ExprError::Eval {
+                role: role.to_owned(),
+                message: err.to_string(),
+            })
     }
 }
 
@@ -197,7 +222,7 @@ impl Scope {
     }
 
     /// Builds the interpreter context, converting each present value to CEL.
-    fn context(&self) -> Result<Context<'_>, ExprError> {
+    fn context(&self) -> Result<Context<'static, 'static>, ExprError> {
         let mut context = Context::default();
         for (name, value) in [
             ("input", &self.input),
@@ -283,7 +308,7 @@ fn cel_to_json(value: &CelValue) -> Result<Value, String> {
 /// Converts JSON to a CEL value; `f64` values that are not finite have no CEL
 /// form and are rejected.
 fn json_to_cel(value: &Value) -> Result<CelValue, String> {
-    cel_interpreter::to_value(value.clone()).map_err(|err| err.to_string())
+    cel::to_value(value.clone()).map_err(|err| err.to_string())
 }
 
 /// Serialized bytes of `value`, used for the W1 result cap.
@@ -393,6 +418,17 @@ mod tests {
         let err = Expr::compile("event.data.").unwrap_err();
         assert!(matches!(err, ExprError::Compile { .. }), "{err:?}");
         assert!(!err.to_string().is_empty());
+    }
+
+    /// Each of these panicked `cel-interpreter` 0.10's parser ("entered
+    /// unreachable code" in antlr4rust 0.3); `input.(( +` in an Agent's
+    /// `promptTemplate` crash-looped the server.
+    #[test]
+    fn malformed_expressions_that_panicked_the_parser_are_compile_errors() {
+        for source in ["input.(( +", "(", ")", "+", "!", ".", "1 + (", "\"x"] {
+            let err = Expr::compile(source).unwrap_err();
+            assert!(matches!(err, ExprError::Compile { .. }), "{source}: {err:?}");
+        }
     }
 
     #[test]

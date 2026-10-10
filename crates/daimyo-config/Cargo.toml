@@ -13,6 +13,7 @@ daimyo-expr.workspace = true
 daimyo-authz.workspace = true
 async-trait.workspace = true
 daimyo-store.workspace = true
+daimyo-supervise.workspace = true
 kube.workspace = true
 kube-runtime.workspace = true
 k8s-openapi.workspace = true

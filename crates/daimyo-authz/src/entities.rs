@@ -1,8 +1,12 @@
 //! Translation of principals, resources and context into Cedar entities.
 
 use std::collections::HashSet;
+use std::str::FromStr;
 
-use cedar_policy::{Context, Entities, Entity, EntityUid, Request, RestrictedExpression, Schema};
+use cedar_policy::{
+    Context, Entities, Entity, EntityId, EntityTypeName, EntityUid, Request, RestrictedExpression,
+    Schema,
+};
 use daimyo_types::principal::Principal;
 use serde_json::{Value, json};
 
@@ -51,7 +55,7 @@ pub(crate) fn compile(
     let (principal, mut entities) = principal_entities(&req.principal);
     entities.extend(resource_entities(&req.resource));
     let resource = resource_uid(&req.resource);
-    let entities = Entities::from_entities(entities, Some(schema))
+    let entities = Entities::from_entities(first_per_uid(entities), Some(schema))
         .expect("constructed entities conform to the schema");
     let request =
         Request::new(principal, action, resource, context, Some(schema)).map_err(Box::new)?;
@@ -63,6 +67,22 @@ fn context_json(context: &AuthzContext) -> Value {
         "calls": context.calls,
         "sandboxes": context.sandboxes,
     })
+}
+
+/// Keeps the first entity built for each uid: Cedar rejects an entity slice
+/// that lists a uid twice with different contents (`Duplicate`).
+///
+/// The principal's entities come first, so when the resource is the
+/// principal itself (a task reading its own record with its task token) the
+/// principal's entity wins: its attributes come from the verified token, not
+/// from the stored record. Shared ancestors such as the `Org` collapse the
+/// same way.
+fn first_per_uid(entities: Vec<Entity>) -> Vec<Entity> {
+    let mut seen = HashSet::with_capacity(entities.len());
+    entities
+        .into_iter()
+        .filter(|entity| seen.insert(entity.uid()))
+        .collect()
 }
 
 fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
@@ -413,10 +433,12 @@ fn action_uid(action: Action) -> EntityUid {
     uid("Action", action.cedar_id())
 }
 
+/// Builds `kind::"id"` without parsing, so ids carrying quotes, backslashes or
+/// any other characters from tokens and request paths stay plain ids.
 fn uid(kind: &str, id: &str) -> EntityUid {
-    format!(r#"{kind}::"{id}""#)
-        .parse()
-        .unwrap_or_else(|err| panic!("entity uid {kind}::{id:?} is valid cedar: {err}"))
+    let kind = EntityTypeName::from_str(kind)
+        .unwrap_or_else(|err| panic!("entity type {kind} is a valid cedar name: {err}"));
+    EntityUid::from_type_name_and_id(kind, EntityId::new(id))
 }
 
 fn parents_of(parents: &[(&str, &str)]) -> HashSet<EntityUid> {

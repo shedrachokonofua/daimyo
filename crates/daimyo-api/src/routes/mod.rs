@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{MethodRouter, get, post};
+use daimyo_types::problem::{Problem, ProblemKind};
+use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::auth::authenticate;
 use crate::state::ApiState;
@@ -172,7 +174,8 @@ pub fn mounted_paths() -> Vec<&'static str> {
 ///
 /// The authentication middleware runs before every `/v1` route; the OIDC
 /// discovery, JWKS and probe endpoints stay unauthenticated because agents and
-/// orchestrators reach them before any token exists.
+/// orchestrators reach them before any token exists. A handler panic is
+/// answered with a 500 `internal` problem.
 pub fn router(state: ApiState) -> Router {
     let shared = Arc::new(state);
     let api = authenticated_routes()
@@ -181,16 +184,64 @@ pub fn router(state: ApiState) -> Router {
             shared.clone(),
             authenticate,
         ));
-    Router::new()
+    let routes = Router::new()
         .merge(api)
         .merge(mcp_routes().router)
         .merge(public_routes().router)
-        .with_state(shared)
+        .with_state(shared);
+    catch_panics(routes)
+}
+
+/// Turns a handler panic into a 500 `internal` problem.
+fn catch_panics(routes: Router) -> Router {
+    routes.layer(CatchPanicLayer::custom(panic_problem))
+}
+
+/// Answers a request whose handler panicked with a 500 problem instead of
+/// dropping the connection (which a task's sidecar reports as a 502).
+fn panic_problem(payload: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
+    tracing::error!(
+        panic = daimyo_supervise::panic_message(payload.as_ref()),
+        "request handler panicked"
+    );
+    crate::problem_response(
+        Problem::new(ProblemKind::Internal).with_detail("the request handler failed"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mounted_paths;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_handler_panic_is_a_500_problem() {
+        async fn boom() -> &'static str {
+            panic!("handler bug")
+        }
+        let routes = catch_panics(Router::new().route("/boom", get(boom)));
+        let response = routes
+            .oneshot(Request::get("/boom").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["status"], 500);
+        assert_eq!(
+            problem["type"],
+            "https://daimyo.home.shdr.ch/errors/internal"
+        );
+    }
 
     /// Every mounted path appears in the OpenAPI document. A path whose
     /// handler takes an action suffix in its last segment (`{id}:cancel`)

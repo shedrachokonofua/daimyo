@@ -34,6 +34,8 @@ pub enum ProblemKind {
     BudgetExceeded,
     /// 503: Daimyo cannot serve the request right now.
     Unavailable,
+    /// 500: the server failed while handling the request (a handler panic).
+    Internal,
 }
 
 impl ProblemKind {
@@ -49,6 +51,7 @@ impl ProblemKind {
             ProblemKind::QuotaExceeded => "quota-exceeded",
             ProblemKind::BudgetExceeded => "budget-exceeded",
             ProblemKind::Unavailable => "unavailable",
+            ProblemKind::Internal => "internal",
         }
     }
 
@@ -63,6 +66,7 @@ impl ProblemKind {
             ProblemKind::QuotaExceeded => 429,
             ProblemKind::BudgetExceeded => 402,
             ProblemKind::Unavailable => 503,
+            ProblemKind::Internal => 500,
         }
     }
 
@@ -78,6 +82,7 @@ impl ProblemKind {
             ProblemKind::QuotaExceeded => "Quota exceeded",
             ProblemKind::BudgetExceeded => "Budget exceeded",
             ProblemKind::Unavailable => "Unavailable",
+            ProblemKind::Internal => "Internal error",
         }
     }
 }
@@ -179,6 +184,7 @@ mod tests {
             (ProblemKind::QuotaExceeded, 429, "quota-exceeded"),
             (ProblemKind::BudgetExceeded, 402, "budget-exceeded"),
             (ProblemKind::Unavailable, 503, "unavailable"),
+            (ProblemKind::Internal, 500, "internal"),
         ];
         for (kind, status, slug) in expected {
             assert_eq!(kind.status(), *status);

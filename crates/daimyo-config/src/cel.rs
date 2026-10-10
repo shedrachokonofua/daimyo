@@ -184,6 +184,39 @@ mod tests {
         );
     }
 
+    /// `input.(( +` panicked the CEL parser inside the controller's watch
+    /// task and crash-looped the server; it must be an ordinary not-ready
+    /// condition, as must the other inputs that panicked the old parser.
+    #[test]
+    fn parser_panic_inputs_are_cel_invalid_not_a_crash() {
+        let agent: AgentSpec = serde_json::from_value(json!({
+            "project": "personal",
+            "harness": {"kind": "claude-code", "model": "opus"},
+            "operations": [{"name": "triage", "promptTemplate": "input.(( +"}],
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.gitlab",
+                "filter": "(",
+                "input": "!",
+                "operation": "triage"
+            }]
+        }))
+        .unwrap();
+        let conditions = validate_agent_cel(&agent);
+        assert_eq!(conditions.len(), 3, "{conditions:?}");
+        for condition in &conditions {
+            assert_eq!(condition.r#type, "Ready");
+            assert_eq!(condition.status, "False");
+            assert_eq!(condition.reason, CEL_INVALID_REASON);
+        }
+        assert!(
+            conditions[2]
+                .message
+                .contains("operations[triage].promptTemplate"),
+            "{}",
+            conditions[2].message
+        );
+    }
+
     #[test]
     fn section_11_2_workflow_compiles_clean() {
         let workflow: daimyo_types::crd::Workflow = serde_yaml::from_str(

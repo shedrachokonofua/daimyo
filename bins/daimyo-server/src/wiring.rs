@@ -189,46 +189,61 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
     }
 
+    // Background roles run under panic supervision: a panic restarts that
+    // loop after a backoff instead of stopping the server.
     if roles.engine {
         // The sandbox reaper deletes TTL-expired sandboxes under the sweeps
         // lock (S2); a replica without the lock waits and retries.
         let reaper = sandbox.clone();
-        let reaper_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            reaper.task_reaper(reaper_shutdown).await;
-            Ok(())
+        spawn_supervised(&mut tasks, "sandbox reaper", &shutdown, move |shutdown| {
+            let reaper = reaper.clone();
+            async move {
+                reaper.task_reaper(shutdown).await;
+                Ok(())
+            }
         });
-        let engine = Engine::new(deps.clone());
-        let engine_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            engine.run(engine_shutdown).await;
-            Ok(())
+        let engine_deps = deps.clone();
+        spawn_supervised(&mut tasks, "task engine", &shutdown, move |shutdown| {
+            let engine = Engine::new(engine_deps.clone());
+            async move {
+                engine.run(shutdown).await;
+                Ok(())
+            }
         });
         // The session supervisor (§11a): one lease per hot session.
-        let sessions = daimyo_engine::session::SessionEngine::new(deps.clone());
-        let sessions_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            sessions.run(sessions_shutdown).await;
-            Ok(())
+        let session_deps = deps.clone();
+        spawn_supervised(&mut tasks, "session engine", &shutdown, move |shutdown| {
+            let sessions = daimyo_engine::session::SessionEngine::new(session_deps.clone());
+            async move {
+                sessions.run(shutdown).await;
+                Ok(())
+            }
         });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
-        let workflow_engine = daimyo_workflow::WorkflowEngine::new(workflow_deps.clone());
-        let workflow_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            workflow_engine.run(workflow_shutdown).await;
-            Ok(())
+        let engine_workflow_deps = workflow_deps.clone();
+        spawn_supervised(&mut tasks, "workflow engine", &shutdown, move |shutdown| {
+            let workflow_engine =
+                daimyo_workflow::WorkflowEngine::new(engine_workflow_deps.clone());
+            async move {
+                workflow_engine.run(shutdown).await;
+                Ok(())
+            }
         });
         // The trigger consumer (§12.3, W6): durable per-org consumers over the
         // trigger and state streams, starting tasks idempotently.
-        let triggers = daimyo_workflow::TriggerConsumer::new(
-            workflow_deps.clone(),
-            authz_source(store.share()),
-            nats.clone(),
-        );
-        let triggers_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            triggers.run(triggers_shutdown).await;
-            Ok(())
+        let trigger_deps = workflow_deps.clone();
+        let trigger_authz = authz_source(store.share());
+        let trigger_nats = nats.clone();
+        spawn_supervised(&mut tasks, "trigger consumer", &shutdown, move |shutdown| {
+            let triggers = daimyo_workflow::TriggerConsumer::new(
+                trigger_deps.clone(),
+                trigger_authz.clone(),
+                trigger_nats.clone(),
+            );
+            async move {
+                triggers.run(shutdown).await;
+                Ok(())
+            }
         });
 
         // The broker sweeper (§9.3) under `LockKey::Sweeps`: revokes
@@ -236,49 +251,51 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // whose finish did not complete, and reconciles provisional ledger
         // rows older than 5 minutes — all idempotent and retried every sweep.
         let sweeper_deps = deps.clone();
-        let sweeper_broker = deps.broker.clone();
         let sweeper_store = store.share();
-        let sweeper_shutdown = shutdown.clone();
-        tasks.spawn(async move {
+        spawn_supervised(&mut tasks, "broker sweeper", &shutdown, move |shutdown| {
             sweep_loop(
-                sweeper_deps,
-                sweeper_broker,
-                sweeper_store,
-                sweeper_shutdown,
+                sweeper_deps.clone(),
+                sweeper_deps.broker.clone(),
+                sweeper_store.share(),
+                shutdown,
             )
-            .await
         });
 
         // Daily audit export at 00:15 UTC for the previous day (§15.2).
         let export_deps = deps.clone();
         let export_store = store.share();
         let export_storage = storage.clone();
-        let export_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            audit_export_loop(export_deps, export_store, export_storage, export_shutdown).await;
-            Ok(())
+        spawn_supervised(&mut tasks, "audit export", &shutdown, move |shutdown| {
+            let run = audit_export_loop(
+                export_deps.clone(),
+                export_store.share(),
+                export_storage.clone(),
+                shutdown,
+            );
+            async move {
+                run.await;
+                Ok(())
+            }
         });
     }
 
     if roles.controller {
         match kube::Client::try_default().await {
             Ok(client) => {
-                let controller = Controller::new(
-                    client,
-                    store.share(),
-                    daimyo_config::ControllerConfig {
-                        require_attestations: config.require_attestations,
-                        harness_images: config.harness.images.clone(),
-                        instance: config.controller.instance.clone(),
-                        ..daimyo_config::ControllerConfig::default()
-                    },
-                );
-                let controller_shutdown = shutdown.clone();
-                tasks.spawn(async move {
-                    controller
-                        .run(controller_shutdown)
-                        .await
-                        .map_err(Error::from)
+                let controller_store = store.share();
+                let controller_config = daimyo_config::ControllerConfig {
+                    require_attestations: config.require_attestations,
+                    harness_images: config.harness.images.clone(),
+                    instance: config.controller.instance.clone(),
+                    ..daimyo_config::ControllerConfig::default()
+                };
+                spawn_supervised(&mut tasks, "config controller", &shutdown, move |shutdown| {
+                    let controller = Controller::new(
+                        client.clone(),
+                        controller_store.share(),
+                        controller_config.clone(),
+                    );
+                    async move { controller.run(shutdown).await.map_err(Error::from) }
                 });
             }
             Err(err) => {
@@ -288,11 +305,14 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     }
 
     if roles.outbox {
-        let publisher = OutboxPublisher::new(store.share(), nats.clone());
-        let outbox_shutdown = shutdown.clone();
-        tasks.spawn(async move {
-            publisher.run(outbox_shutdown).await;
-            Ok(())
+        let outbox_store = store.share();
+        let outbox_nats = nats.clone();
+        spawn_supervised(&mut tasks, "outbox publisher", &shutdown, move |shutdown| {
+            let publisher = OutboxPublisher::new(outbox_store.share(), outbox_nats.clone());
+            async move {
+                publisher.run(shutdown).await;
+                Ok(())
+            }
         });
     }
 
@@ -310,6 +330,26 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         }
     }
     Ok(())
+}
+
+/// Spawns a background role whose loop `start` builds, restarting it after a
+/// panic (logged with `name`) until `shutdown`; an error it returns still
+/// stops the server, as before.
+fn spawn_supervised<F, Fut>(
+    tasks: &mut tokio::task::JoinSet<Result<(), Error>>,
+    name: &'static str,
+    shutdown: &CancellationToken,
+    mut start: F,
+) where
+    F: FnMut(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), Error>> + Send + 'static,
+{
+    let shutdown = shutdown.clone();
+    tasks.spawn(async move {
+        daimyo_supervise::supervise(name, &shutdown, || start(shutdown.clone()))
+            .await
+            .unwrap_or(Ok(()))
+    });
 }
 
 /// Every CRD as one YAML document, for `daimyo-server crds`.

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 daimyo-types.workspace = true
 daimyo-store.workspace = true
+daimyo-supervise.workspace = true
 daimyo-expr.workspace = true
 daimyo-events.workspace = true
 daimyo-authz.workspace = true

@@ -15,10 +15,17 @@ publish = false
 incremental = false
 debug = false
 
+# Panics must unwind: the server catches them at its isolation boundaries
+# (CEL parsing, axum handlers, supervised background loops) and keeps
+# serving. `panic = "abort"` would turn each of those into a process exit.
+[profile.release]
+panic = "unwind"
+
 [workspace.dependencies]
 # --- internal crates -------------------------------------------------------
 daimyo-types = { path = "crates/daimyo-types", version = "0.1.0" }
 daimyo-store = { path = "crates/daimyo-store", version = "0.1.0" }
+daimyo-supervise = { path = "crates/daimyo-supervise", version = "0.1.0" }
 daimyo-identity = { path = "crates/daimyo-identity", version = "0.1.0" }
 daimyo-authz = { path = "crates/daimyo-authz", version = "0.1.0" }
 daimyo-expr = { path = "crates/daimyo-expr", version = "0.1.0" }
@@ -117,7 +124,9 @@ async-nats = { version = "0.50.0", default-features = false, features = [
 
 # --- policy, expressions, schemas -----------------------------------------
 cedar-policy = "4.13.0"
-cel-interpreter = "0.10.0"
+# `cel` (formerly `cel-interpreter`): 0.10's antlr4rust 0.3 parser panicked on
+# inputs as small as `(` or `input.(( +`; 0.15 (antlr4rust 0.6) reports them.
+cel = "0.15.0"
 jsonschema = "0.58.6"
 
 # --- identity --------------------------------------------------------------

@@ -249,6 +249,41 @@ fn task_principals_are_not_covered_by_the_default_permits() {
     );
 }
 
+/// A task reading its own record (its token through the implicit API grant)
+/// makes the principal and the resource the same `Task` entity with
+/// different attributes (the stored record's owner is the submitting user).
+/// Cedar rejected that slice as `Duplicate` and the handler panicked.
+#[test]
+fn a_task_reading_itself_is_decided_without_panicking() {
+    let own_record = || {
+        request(
+            task_principal("seven30"),
+            Action::TaskRead,
+            task_resource("seven30", "user:shdrch"),
+        )
+    };
+    let denied = authorizer(&[]).authorize(&own_record());
+    assert!(!denied.allowed, "no baseline permit applies, got {denied:?}");
+
+    let permitting = authorizer(&[(
+        "org-task-self-read",
+        r#"permit(principal is Task, action == Action::"task::read", resource is Task) when { resource == principal };"#,
+    )]);
+    let allowed = permitting.authorize(&own_record());
+    assert!(allowed.allowed, "an org permit applies, got {allowed:?}");
+}
+
+#[test]
+fn ids_with_cedar_metacharacters_are_plain_ids() {
+    let authz = authorizer(&[]);
+    let decision = authz.authorize(&request(
+        user("seven30", r#"sh"d\rch"#, &[r#"re"viewers"#]),
+        Action::TaskRead,
+        task_resource("seven30", "user:shdrch"),
+    ));
+    assert!(decision.allowed, "got {decision:?}");
+}
+
 #[test]
 fn approval_resolve_requires_an_assignee_match() {
     let authz = authorizer(&[(
