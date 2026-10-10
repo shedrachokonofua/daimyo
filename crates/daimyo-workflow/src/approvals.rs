@@ -131,21 +131,17 @@ impl Approvals {
         };
         let org = approval.org_id.parse().map_err(into_problem)?;
         let project = approval.project.parse().map_err(into_problem)?;
-        let authorizer = self.authz.authorizer(principal.org()).await?;
-        let decision = authorizer.authorize(&AuthzRequest {
-            principal: principal.clone(),
-            action: Action::ApprovalResolve,
-            resource: Resource::Approval {
+        self.authorize(
+            principal,
+            Action::ApprovalResolve,
+            Resource::Approval {
                 org,
                 workflow_run: Some(approval.workflow_run_id.clone()),
                 id: approval.id.clone(),
                 assignees: approval.assignees.clone(),
             },
-            context: daimyo_authz::AuthzContext::default(),
-        });
-        if !decision.allowed {
-            return Err(denied(&decision.policy_ids));
-        }
+        )
+        .await?;
         if !approval
             .decisions
             .iter()
@@ -214,6 +210,7 @@ impl Approvals {
         Ok(view)
     }
 
+    /// Evaluates and audits one Cedar request against the principal's org.
     async fn authorize(
         &self,
         principal: &Principal,
@@ -221,12 +218,19 @@ impl Approvals {
         resource: Resource,
     ) -> Result<(), Problem> {
         let authorizer = self.authz.authorizer(principal.org()).await?;
-        let decision = authorizer.authorize(&AuthzRequest {
-            principal: principal.clone(),
-            action,
-            resource,
-            context: daimyo_authz::AuthzContext::default(),
-        });
+        let decision = authorizer
+            .authorize(
+                &self.deps.store,
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action,
+                    resource,
+                    context: daimyo_authz::AuthzContext::default(),
+                },
+                None,
+            )
+            .await
+            .map_err(into_problem)?;
         if decision.allowed {
             Ok(())
         } else {

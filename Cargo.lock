@@ -948,6 +948,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "p256",
+ "parking_lot",
  "rand 0.10.3",
  "reqwest",
  "rmcp",
@@ -996,11 +997,14 @@ name = "daimyo-authz"
 version = "0.1.0"
 dependencies = [
  "cedar-policy",
+ "daimyo-store",
  "daimyo-types",
  "insta",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

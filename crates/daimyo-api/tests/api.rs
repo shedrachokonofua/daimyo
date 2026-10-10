@@ -246,15 +246,35 @@ struct Fixture {
     task_issuer: Arc<TaskTokenIssuer>,
 }
 
+/// The fixture's default signer: a local key for each test org.
+fn default_signer() -> Arc<dyn Signer> {
+    Arc::new(LocalSigner::generate([
+        OrgName::new(ORG).unwrap(),
+        OrgName::new(OTHER).unwrap(),
+    ]))
+}
+
 impl Fixture {
     /// Builds a fixture over a fresh database, authorizing with the baseline.
     async fn new() -> Self {
-        Self::with_authz(Arc::new(BaselineAuthz)).await
+        Self::build(Arc::new(BaselineAuthz), default_signer()).await
     }
 
     /// Builds a fixture over a fresh database whose engine authorizes with
     /// `authz`.
     async fn with_authz(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
+        Self::build(authz, default_signer()).await
+    }
+
+    /// Builds a fixture over a fresh database whose task tokens and JWKS come
+    /// from `signer`.
+    async fn with_signer(signer: Arc<dyn Signer>) -> Self {
+        Self::build(Arc::new(BaselineAuthz), signer).await
+    }
+
+    /// Builds a fixture over a fresh database whose engine authorizes with
+    /// `authz` and whose task tokens and JWKS come from `signer`.
+    async fn build(authz: Arc<dyn daimyo_engine::AuthzSource>, signer: Arc<dyn Signer>) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -265,10 +285,6 @@ impl Fixture {
             .expect("the store connects");
 
         let issuer = TestIssuer::spawn().await;
-        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([
-            OrgName::new(ORG).unwrap(),
-            OrgName::new(OTHER).unwrap(),
-        ]));
         let task_issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
@@ -1028,13 +1044,192 @@ async fn task_creation_and_denial_append_audit_rows() {
             .await
             .expect("audit rows");
     let _ = conn.commit().await;
+    // Each request records its Cedar decision, then admission records the
+    // outcome: created, or refused by the quota after Cedar allowed it.
     assert_eq!(
         rows,
         vec![
             ("agent::invoke".to_owned(), "allow".to_owned()),
+            ("agent::invoke".to_owned(), "allow".to_owned()),
+            ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "deny".to_owned()),
         ],
         "create and deny both append audit rows"
+    );
+}
+
+#[tokio::test]
+async fn policy_decisions_append_allow_and_deny_rows_to_a_verifying_chain() {
+    let fixture = Fixture::new().await;
+    let task = seeded_task(&fixture).await;
+    let resource = format!("orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/tasks/{task}");
+
+    // The owner's org allows the read.
+    let allowed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}"),
+            Some(&fixture.token("alice")),
+            None,
+        ))
+        .await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+
+    // A task of another org is refused by the org boundary.
+    let foreign = TaskId::generate();
+    let token = fixture.task_token(OTHER, &foreign).await;
+    let denied = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{task}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let today = chrono::Utc::now().date_naive();
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let own = daimyo_store::audit::list_day(&mut conn, &OrgName::new(ORG).unwrap(), today)
+        .await
+        .expect("seven30's audit rows");
+    let other = daimyo_store::audit::list_day(&mut conn, &OrgName::new(OTHER).unwrap(), today)
+        .await
+        .expect("other's audit rows");
+    let _ = conn.commit().await;
+
+    let allow = own
+        .iter()
+        .find(|row| row.action == "task::read")
+        .expect("the allowed read is audited");
+    assert_eq!(allow.decision, "allow");
+    assert_eq!(allow.principal, "user:alice");
+    assert_eq!(allow.resource, resource);
+    assert!(!allow.policy_ids.is_empty(), "a permit determined the allow");
+
+    // The denial lands on the chain of the org that authenticated the caller.
+    let deny = other
+        .iter()
+        .find(|row| row.action == "task::read")
+        .expect("the denied read is audited");
+    assert_eq!(deny.decision, "deny");
+    assert_eq!(
+        deny.principal,
+        format!("task:{OTHER}/{PROJECT}/{AGENT}/{foreign}")
+    );
+    assert_eq!(deny.resource, resource);
+    assert_eq!(deny.policy_ids, vec!["baseline-org-boundary".to_owned()]);
+    assert!(deny.act.is_some(), "a task's denial names its act chain");
+
+    daimyo_store::audit::verify(&own).expect("seven30's chain verifies");
+    daimyo_store::audit::verify(&other).expect("other's chain verifies");
+}
+
+/// A signer that records which orgs it is asked about and can fail JWKS
+/// reads like OpenBao Transit.
+struct ProbeSigner {
+    inner: LocalSigner,
+    asked: parking_lot::Mutex<Vec<String>>,
+    fail: bool,
+}
+
+/// The OpenBao URL a failing [`ProbeSigner`] puts in its error.
+const TRANSIT_URL: &str = "https://bao.internal.example/v1/transit/keys/daimyo-seven30";
+
+impl ProbeSigner {
+    fn new(fail: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalSigner::generate([OrgName::new(ORG).unwrap(), OrgName::new(OTHER).unwrap()]),
+            asked: parking_lot::Mutex::new(Vec::new()),
+            fail,
+        })
+    }
+
+    /// How many times the signer was asked about `org`, by any method.
+    fn asked_about(&self, org: &str) -> usize {
+        self.asked
+            .lock()
+            .iter()
+            .filter(|asked| *asked == org)
+            .count()
+    }
+
+    fn record(&self, org: &OrgName) {
+        self.asked.lock().push(org.to_string());
+    }
+}
+
+#[async_trait::async_trait]
+impl Signer for ProbeSigner {
+    async fn kid(&self, org: &OrgName) -> Result<String, daimyo_identity::SignerError> {
+        self.record(org);
+        self.inner.kid(org).await
+    }
+
+    async fn sign_es256(
+        &self,
+        org: &OrgName,
+        signing_input: &[u8],
+    ) -> Result<(String, Vec<u8>), daimyo_identity::SignerError> {
+        self.record(org);
+        self.inner.sign_es256(org, signing_input).await
+    }
+
+    async fn jwks(&self, org: &OrgName) -> Result<Value, daimyo_identity::SignerError> {
+        self.record(org);
+        if self.fail {
+            return Err(daimyo_identity::SignerError::Transit(format!(
+                "GET {TRANSIT_URL}: 503 Service Unavailable"
+            )));
+        }
+        self.inner.jwks(org).await
+    }
+}
+
+#[tokio::test]
+async fn issuer_endpoints_of_an_unknown_org_are_not_found_without_the_signer() {
+    let signer = ProbeSigner::new(false);
+    let fixture = Fixture::with_signer(signer.clone()).await;
+    for path in [
+        "/orgs/nosuchorg/.well-known/openid-configuration",
+        "/orgs/nosuchorg/jwks.json",
+    ] {
+        let response = fixture.call(request("GET", path, None, None)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(signer.asked_about("nosuchorg"), 0, "the signer is never asked");
+
+    let before = signer.asked_about(ORG);
+    let known = fixture
+        .call(request("GET", &format!("/orgs/{ORG}/jwks.json"), None, None))
+        .await;
+    assert_eq!(known.status(), StatusCode::OK);
+    assert_eq!(
+        signer.asked_about(ORG),
+        before + 1,
+        "a real org's keys come from the signer"
+    );
+}
+
+#[tokio::test]
+async fn a_signer_failure_does_not_leak_the_openbao_url() {
+    let signer = ProbeSigner::new(true);
+    let fixture = Fixture::with_signer(signer.clone()).await;
+    let before = signer.asked_about(ORG);
+    let response = fixture
+        .call(request("GET", &format!("/orgs/{ORG}/jwks.json"), None, None))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(signer.asked_about(ORG), before + 1, "the signer was asked");
+    let body = json_body(response).await;
+    let text = body.to_string();
+    assert!(
+        !text.contains("bao.internal.example") && !text.contains("transit"),
+        "the problem names no internal URL: {text}"
+    );
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/unavailable")
     );
 }
 

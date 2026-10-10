@@ -64,16 +64,26 @@ pub async fn list_agents(
         let Ok(name) = AgentName::new(row.name.clone()) else {
             continue;
         };
-        let decision = authorizer.authorize(&AuthzRequest {
-            principal: principal.clone(),
-            action: Action::AgentRead,
-            resource: Resource::Agent {
-                org: path.org.clone(),
-                project,
-                agent: name.clone(),
-            },
-            context: AuthzContext::default(),
-        });
+        let decision = match authorizer
+            .authorize(
+                state.store(),
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::AgentRead,
+                    resource: Resource::Agent {
+                        org: path.org.clone(),
+                        project,
+                        agent: name.clone(),
+                    },
+                    context: AuthzContext::default(),
+                },
+                None,
+            )
+            .await
+        {
+            Ok(decision) => decision,
+            Err(err) => return crate::problem_response(crate::state::unavailable_store(err)),
+        };
         if !decision.allowed {
             continue;
         }

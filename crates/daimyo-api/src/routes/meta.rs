@@ -18,13 +18,19 @@ use crate::state::ApiState;
     path = "/orgs/{org}/.well-known/openid-configuration",
     tag = "meta",
     params(("org" = String, Path, description = "Organization name")),
-    responses((status = 200, description = "The org's OIDC discovery document.", body = crate::dto::JsonDoc)),
+    responses(
+        (status = 200, description = "The org's OIDC discovery document.", body = crate::dto::JsonDoc),
+        (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+    ),
 )]
 pub async fn openid_configuration(
     State(state): State<Arc<ApiState>>,
     Path(org): Path<OrgName>,
 ) -> Response {
-    json_response(state.discovery(&org).await)
+    match state.discovery(&org).await {
+        Ok(document) => json_response(document),
+        Err(problem) => crate::problem_response(problem),
+    }
 }
 
 /// `GET /orgs/{org}/jwks.json` — the keys task tokens are signed with (§7.2).
@@ -33,7 +39,11 @@ pub async fn openid_configuration(
     path = "/orgs/{org}/jwks.json",
     tag = "meta",
     params(("org" = String, Path, description = "Organization name")),
-    responses((status = 200, description = "The org's JSON Web Key Set.", body = crate::dto::JsonDoc)),
+    responses(
+        (status = 200, description = "The org's JSON Web Key Set.", body = crate::dto::JsonDoc),
+        (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+        (status = 503, description = "The org's signing keys are unavailable.", body = crate::dto::ProblemDoc),
+    ),
 )]
 pub async fn jwks(State(state): State<Arc<ApiState>>, Path(org): Path<OrgName>) -> Response {
     match state.jwks(&org).await {

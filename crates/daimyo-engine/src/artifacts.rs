@@ -44,7 +44,7 @@ where
 {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let row = crate::admission::load_row(&mut tx, task).await?;
-    let view = authorize_artifact_write(deps, principal, &row, name).await?;
+    let view = authorize_artifact_write(deps, principal, &row, name, request_id).await?;
     authorize_turn_artifact(deps, &mut tx, principal, &row, &view, Action::SessionUse).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("artifact storage is not configured")
@@ -94,7 +94,7 @@ where
         &crate::audit::AuditRecord {
             org: view.org.clone(),
             principal: principal.sub(),
-            act: crate::admission::principal_act(principal),
+            act: daimyo_authz::act_chain(principal),
             action: "artifact::write".to_owned(),
             resource: format!(
                 "agents/{}/tasks/{task}/artifacts/{name}",
@@ -211,6 +211,7 @@ async fn authorize_artifact_write(
     principal: &Principal,
     row: &daimyo_store::tasks::TaskRow,
     name: &str,
+    request_id: Option<&str>,
 ) -> Result<crate::TaskView, Problem> {
     let view = crate::TaskView::from_row(row).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
@@ -222,40 +223,41 @@ async fn authorize_artifact_write(
     }
     // Users with `task::read`/owner rule per §7.4 write through the same check
     // the reads use; Cedar decides.
-    let authorizer = deps.authz.authorizer(principal.org()).await?;
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action: Action::ArtifactWrite,
-        resource: Resource::Artifact {
+    let decision = authorize(
+        deps,
+        principal,
+        Action::ArtifactWrite,
+        Resource::Artifact {
             org: view.org.clone(),
             id: name.to_owned(),
             task: view.id.clone(),
         },
-        context: daimyo_authz::AuthzContext::default(),
-    });
+        request_id,
+    )
+    .await?;
     if decision.allowed {
         return Ok(view);
     }
     // Fall back to `task::read`: owners read their tasks, so they may attach
     // artifacts to them.
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action: Action::TaskRead,
-        resource: Resource::Task {
+    let decision = authorize(
+        deps,
+        principal,
+        Action::TaskRead,
+        Resource::Task {
             org: view.org.clone(),
             project: view.project.clone(),
             agent: view.agent.clone(),
             task: view.id.clone(),
             owner: row.principal.clone(),
         },
-        context: daimyo_authz::AuthzContext::default(),
-    });
+        request_id,
+    )
+    .await?;
     if decision.allowed {
         Ok(view)
     } else {
-        Err(Problem::new(ProblemKind::PolicyDenied)
-            .with_detail("the request is not permitted")
-            .with_extra("policies", json!(decision.policy_ids)))
+        Err(denied(decision))
     }
 }
 
@@ -273,24 +275,54 @@ async fn authorize_artifact_read(
     if principal.task_id().is_some_and(|id| id == &view.id) {
         return Ok(view);
     }
-    let authorizer = deps.authz.authorizer(principal.org()).await?;
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action: Action::ArtifactRead,
-        resource: Resource::Artifact {
+    let decision = authorize(
+        deps,
+        principal,
+        Action::ArtifactRead,
+        Resource::Artifact {
             org: view.org.clone(),
             id: name.to_owned(),
             task: view.id.clone(),
         },
-        context: daimyo_authz::AuthzContext::default(),
-    });
+        None,
+    )
+    .await?;
     if decision.allowed {
         Ok(view)
     } else {
-        Err(Problem::new(ProblemKind::PolicyDenied)
-            .with_detail("the request is not permitted")
-            .with_extra("policies", json!(decision.policy_ids)))
+        Err(denied(decision))
     }
+}
+
+/// Evaluates and audits one Cedar request against the principal's org.
+async fn authorize(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    resource: Resource,
+    request_id: Option<&str>,
+) -> Result<daimyo_authz::Decision, Problem> {
+    let authorizer = deps.authz.authorizer(principal.org()).await?;
+    authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource,
+                context: daimyo_authz::AuthzContext::default(),
+            },
+            request_id,
+        )
+        .await
+        .map_err(unavailable)
+}
+
+/// A `policy-denied` problem naming the policies that refused the request.
+fn denied(decision: daimyo_authz::Decision) -> Problem {
+    Problem::new(ProblemKind::PolicyDenied)
+        .with_detail("the request is not permitted")
+        .with_extra("policies", json!(decision.policy_ids))
 }
 
 fn unavailable(err: impl std::fmt::Display) -> Problem {

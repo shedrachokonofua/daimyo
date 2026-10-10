@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-authz"
-description = "Cedar entities, baseline policies and authorization evaluation."
+description = "Cedar entities, baseline policies and audited authorization evaluation."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+daimyo-store.workspace = true
 daimyo-types.workspace = true
 cedar-policy.workspace = true
 serde.workspace = true
@@ -16,3 +17,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

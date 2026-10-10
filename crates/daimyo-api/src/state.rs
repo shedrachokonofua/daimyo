@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use daimyo_authz::Authorizer;
+use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
 use daimyo_engine::{AuthzSource, EngineDeps};
 use daimyo_events::NatsRouter;
 use daimyo_identity::{Authenticator, IssuerConfig, Signer, TaskTokenIssuer};
@@ -13,6 +13,7 @@ use daimyo_sandbox::PolicySource;
 use daimyo_store::{Store, StoreError, approvals, endpoints, orgs, revisions, workflow_runs};
 use daimyo_types::crd::OrgSpec;
 use daimyo_types::ids::{OrgName, RevisionId};
+use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_workflow::{Approvals, WorkflowAdmission, WorkflowDeps};
 use serde_json::Value;
@@ -327,17 +328,56 @@ impl ApiState {
         OrgName::new(sandbox.org_id).map_err(|_| not_found("resource", id))
     }
 
+    /// Refuses a request naming `resource` in an org other than the
+    /// principal's, where the service would otherwise act in the principal's
+    /// own org.
+    ///
+    /// Cedar's org boundary decides the refusal, so it is audited like every
+    /// other decision and the problem names the policy that refused it.
+    pub async fn refuse_cross_org(
+        &self,
+        principal: &Principal,
+        action: Action,
+        resource: Resource,
+    ) -> Problem {
+        let authorizer = match self.engine.authz.authorizer(principal.org()).await {
+            Ok(authorizer) => authorizer,
+            Err(problem) => return problem,
+        };
+        let request = AuthzRequest {
+            principal: principal.clone(),
+            action,
+            resource,
+            context: AuthzContext::default(),
+        };
+        match authorizer.authorize(self.store(), &request, None).await {
+            Ok(decision) => Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("the request names an organization the caller is not in")
+                .with_extra("policies", serde_json::json!(decision.policy_ids)),
+            Err(err) => unavailable_store(err),
+        }
+    }
+
     /// The org's issuer document, for `/.well-known/openid-configuration`.
-    pub async fn discovery(&self, org: &OrgName) -> Value {
-        self.issuer.discovery(org).await
+    ///
+    /// `not-found` when no such org is configured: only real orgs are issuers.
+    pub async fn discovery(&self, org: &OrgName) -> Result<Value, Problem> {
+        self.org_spec(org).await?;
+        Ok(self.issuer.discovery(org).await)
     }
 
     /// The org's JWKS, for `/jwks.json`.
+    ///
+    /// `not-found` when no such org is configured, before the signer is asked,
+    /// so unauthenticated callers cannot make it look up arbitrary keys. A
+    /// signer failure is logged with its cause; the problem names none of it,
+    /// since the cause carries internal URLs such as the Transit key's.
     pub async fn jwks(&self, org: &OrgName) -> Result<Value, Problem> {
-        self.issuer
-            .jwks(org)
-            .await
-            .map_err(|err| unavailable(format!("the org's keys are unavailable: {err}")))
+        self.org_spec(org).await?;
+        self.issuer.jwks(org).await.map_err(|err| {
+            tracing::warn!(%org, error = %err, "org signing keys are unavailable");
+            unavailable(format!("the signing keys of org {org} are unavailable"))
+        })
     }
 
     /// The `jwks_uri` of `issuer`, from the discovery cache when it is fresh.

@@ -846,9 +846,13 @@ async fn admission_decisions_are_audited() {
             .await
             .expect("audit rows");
     let _ = tx.commit().await;
+    // Each request records its Cedar decision, then admission records the
+    // outcome: created, or refused by the quota after Cedar allowed it.
     assert_eq!(
         rows,
         vec![
+            ("agent::invoke".to_owned(), "allow".to_owned()),
+            ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "deny".to_owned()),
         ],
@@ -1324,6 +1328,35 @@ async fn task_principal_calling_outside_its_calls_is_denied() {
             .is_some_and(|ids| ids.iter().any(|id| id == "baseline-task-calls")),
         "the denial names baseline-task-calls, got {policies}"
     );
+
+    // The denial is audited although no task row exists, and the chain holds.
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let rows =
+        daimyo_store::audit::list_day(&mut tx, &harness.org, chrono::Utc::now().date_naive())
+            .await
+            .expect("audit rows");
+    let _ = tx.commit().await;
+    let deny = rows
+        .iter()
+        .find(|row| row.decision == "deny")
+        .expect("the denial is audited");
+    assert_eq!(deny.principal, caller.sub());
+    assert_eq!(deny.action, "agent::invoke");
+    assert_eq!(
+        deny.resource,
+        format!(
+            "orgs/{}/projects/{}/agents/{AGENT}/operations/{}",
+            harness.org,
+            harness.project,
+            harness.request(AGENT, json!({})).operation
+        )
+    );
+    assert!(
+        deny.policy_ids.iter().any(|id| id == "baseline-task-calls"),
+        "the row names the forbid, got {:?}",
+        deny.policy_ids
+    );
+    daimyo_store::audit::verify(&rows).expect("the chain verifies");
 }
 
 /// The engine deletes a task's sandboxes on every terminal transition (§10).

@@ -224,9 +224,19 @@ pub async fn create_sandbox(
     Json(body): Json<CreateSandboxRequest>,
 ) -> Response {
     if path.org != *principal.org() {
+        // The service creates in the caller's own org, so another org is
+        // refused here, through the audited org boundary.
         return crate::problem_response(
-            Problem::new(ProblemKind::PolicyDenied)
-                .with_detail("the request names an organization the caller is not in"),
+            state
+                .refuse_cross_org(
+                    &principal,
+                    daimyo_authz::Action::SandboxCreate,
+                    daimyo_authz::Resource::SandboxClass {
+                        org: path.org.clone(),
+                        class: body.class.clone(),
+                    },
+                )
+                .await,
         );
     }
     let ttl = match parse_ttl(body.ttl.as_deref()) {

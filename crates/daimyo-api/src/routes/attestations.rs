@@ -127,14 +127,24 @@ pub async fn create_attestation(
         Ok(authorizer) => authorizer,
         Err(problem) => return crate::problem_response(problem),
     };
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action: Action::AttestationWrite,
-        resource: Resource::Org {
-            org: path.org.clone(),
-        },
-        context: AuthzContext::default(),
-    });
+    let decision = match authorizer
+        .authorize(
+            state.store(),
+            &AuthzRequest {
+                principal: principal.clone(),
+                action: Action::AttestationWrite,
+                resource: Resource::Org {
+                    org: path.org.clone(),
+                },
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+    {
+        Ok(decision) => decision,
+        Err(err) => return crate::problem_response(unavailable_store(err)),
+    };
     if !decision.allowed {
         return crate::problem_response(
             daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied)

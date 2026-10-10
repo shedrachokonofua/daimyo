@@ -1,31 +1,48 @@
-//! The `Store`: two PostgreSQL pools, RLS session setup and singleton locks.
+//! The `Store`: the PostgreSQL pools, RLS session setup and singleton locks.
 
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::Connection;
-use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 
 use daimyo_types::ids::{IdError, OrgName};
 
+use crate::audit::{self, AuditRecord, AuditRow};
 use crate::error::{Result, StoreError};
 use crate::lock::{AdvisoryLockGuard, LockKey};
 
 /// The migrations in `./migrations`, embedded at build time.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-/// Daimyo's database access: one RLS-enforced pool for request handlers and one
-/// `BYPASSRLS` pool for the cross-org loops (P6).
+/// The most connections the audit pool opens.
+///
+/// Decision audits are short single-row transactions, so a handful serves every
+/// concurrent request; the pool only has to exist apart from the engine pool.
+const AUDIT_POOL_SIZE: u32 = 4;
+
+/// The longest an audit append waits for its org's chain lock.
+///
+/// Every chain holder commits within one short transaction, so a wait this
+/// long means the caller holds the lock itself (it appended in a transaction
+/// still open, then authorized). The append then fails, and the request with
+/// it, instead of waiting forever.
+const AUDIT_LOCK_TIMEOUT: &str = "15s";
+
+/// Daimyo's database access: one RLS-enforced pool for request handlers, one
+/// `BYPASSRLS` pool for the cross-org loops (P6), and a small `BYPASSRLS` pool
+/// reserved for authorization audits.
 pub struct Store {
     api: PgPool,
     engine: PgPool,
+    audit: PgPool,
     engine_url: String,
 }
 
 impl Store {
-    /// Connects both pools; `api_url` must be the RLS-enforced role and
+    /// Connects the pools; `api_url` must be the RLS-enforced role and
     /// `engine_url` the `BYPASSRLS` role.
     pub async fn connect(api_url: &str, engine_url: &str) -> Result<Self> {
         let api = PgPoolOptions::new()
@@ -36,9 +53,16 @@ impl Store {
             .max_connections(10)
             .connect(engine_url)
             .await?;
+        let audit = PgPoolOptions::new()
+            .max_connections(AUDIT_POOL_SIZE)
+            .connect_lazy_with(
+                PgConnectOptions::from_str(engine_url)?
+                    .options([("lock_timeout", AUDIT_LOCK_TIMEOUT)]),
+            );
         Ok(Self {
             api,
             engine,
+            audit,
             engine_url: engine_url.to_owned(),
         })
     }
@@ -88,6 +112,22 @@ impl Store {
         Ok(self.engine.acquire().await?)
     }
 
+    /// Appends `rec` to its org's audit chain in a transaction of its own.
+    ///
+    /// The record commits whatever the caller's transactions do, so a refused
+    /// request that rolls its work back still leaves its denial on the chain.
+    /// It runs on the dedicated audit pool: callers authorize while holding an
+    /// engine transaction, and taking a second engine connection there could
+    /// exhaust the engine pool with every holder waiting on the next.
+    ///
+    /// The caller must not hold the org's audit lock, that is, must not have
+    /// appended to the same org's chain in a transaction still open, or the
+    /// append waits on the caller forever.
+    pub async fn append_audit(&self, rec: &AuditRecord) -> Result<AuditRow> {
+        let mut conn = self.audit.acquire().await?;
+        audit::append(&mut conn, rec).await
+    }
+
     /// Another handle on the same pools.
     ///
     /// Pools are reference-counted, so the controller's watches can each hold
@@ -96,11 +136,12 @@ impl Store {
         Self {
             api: self.api.clone(),
             engine: self.engine.clone(),
+            audit: self.audit.clone(),
             engine_url: self.engine_url.clone(),
         }
     }
 
-    /// Closes both pools, waiting until every connection returns.
+    /// Closes the pools, waiting until every connection returns.
     ///
     /// [`TestDatabase`] holds a clone and calls this on drop, so the drop's
     /// `DROP DATABASE` never waits on the test's own pooled connections. The
@@ -109,6 +150,7 @@ impl Store {
     pub async fn close(&self) {
         self.api.close().await;
         self.engine.close().await;
+        self.audit.close().await;
     }
 
     /// Tries to take a session-level advisory lock on a dedicated connection

@@ -299,16 +299,23 @@ async fn stable_revision(
         .map_err(|problem| {
             Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
         })?;
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action: Action::AgentRead,
-        resource: Resource::Agent {
-            org: path.org.clone(),
-            project: path.project.clone(),
-            agent: path.agent.clone(),
-        },
-        context: AuthzContext::default(),
-    });
+    let decision = authorizer
+        .authorize(
+            state.store(),
+            &AuthzRequest {
+                principal: principal.clone(),
+                action: Action::AgentRead,
+                resource: Resource::Agent {
+                    org: path.org.clone(),
+                    project: path.project.clone(),
+                    agent: path.agent.clone(),
+                },
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(crate::state::unavailable_store)?;
     if !decision.allowed {
         return Err(Problem::new(ProblemKind::PolicyDenied)
             .with_detail(format!(

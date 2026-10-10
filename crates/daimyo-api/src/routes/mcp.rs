@@ -788,16 +788,23 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         let Ok(name) = AgentName::new(row.name.clone()) else {
             continue;
         };
-        let decision = authorizer.authorize(&AuthzRequest {
-            principal: principal.clone(),
-            action: Action::AgentRead,
-            resource: Resource::Agent {
-                org: args.org.clone(),
-                project: project.clone(),
-                agent: name.clone(),
-            },
-            context: AuthzContext::default(),
-        });
+        let decision = authorizer
+            .authorize(
+                state.store(),
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::AgentRead,
+                    resource: Resource::Agent {
+                        org: args.org.clone(),
+                        project: project.clone(),
+                        agent: name.clone(),
+                    },
+                    context: AuthzContext::default(),
+                },
+                None,
+            )
+            .await
+            .map_err(store_unavailable)?;
         if !decision.allowed {
             continue;
         }
@@ -833,16 +840,23 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
         .map_err(|problem| {
             Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
         })?;
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action: Action::AgentRead,
-        resource: Resource::Agent {
-            org: args.org.clone(),
-            project: args.project.clone(),
-            agent: args.agent.clone(),
-        },
-        context: AuthzContext::default(),
-    });
+    let decision = authorizer
+        .authorize(
+            state.store(),
+            &AuthzRequest {
+                principal: principal.clone(),
+                action: Action::AgentRead,
+                resource: Resource::Agent {
+                    org: args.org.clone(),
+                    project: args.project.clone(),
+                    agent: args.agent.clone(),
+                },
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(store_unavailable)?;
     if !decision.allowed {
         return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
             "agent {}/{}/{} may not be read",
@@ -1344,10 +1358,18 @@ async fn sandbox_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     let args: Args = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     if principal.org() != &args.org {
-        return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
-            "sandbox org {} does not match the caller's org",
-            args.org
-        )));
+        // The service creates in the caller's own org, so another org is
+        // refused here, through the audited org boundary.
+        return Err(state
+            .refuse_cross_org(
+                principal,
+                daimyo_authz::Action::SandboxCreate,
+                daimyo_authz::Resource::SandboxClass {
+                    org: args.org.clone(),
+                    class: args.class.clone(),
+                },
+            )
+            .await);
     }
     let ttl = match args.ttl {
         None => None,

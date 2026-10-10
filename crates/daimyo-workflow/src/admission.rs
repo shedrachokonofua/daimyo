@@ -53,9 +53,6 @@ impl WorkflowAdmission {
         principal: &Principal,
         req: StartWorkflow,
     ) -> Result<WorkflowRunView, Problem> {
-        if principal.org() != &req.org {
-            return Err(denied(&[]));
-        }
         self.authorize(
             principal,
             Action::WorkflowStart,
@@ -178,6 +175,8 @@ impl WorkflowAdmission {
         WorkflowRunView::from_row(&row)
     }
 
+    /// Evaluates and audits one Cedar request; a cross-org request is refused
+    /// here too, by the baseline org boundary.
     async fn authorize(
         &self,
         principal: &Principal,
@@ -185,12 +184,19 @@ impl WorkflowAdmission {
         resource: Resource,
     ) -> Result<(), Problem> {
         let authorizer = self.authz.authorizer(principal.org()).await?;
-        let decision = authorizer.authorize(&AuthzRequest {
-            principal: principal.clone(),
-            action,
-            resource,
-            context: daimyo_authz::AuthzContext::default(),
-        });
+        let decision = authorizer
+            .authorize(
+                &self.deps.store,
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action,
+                    resource,
+                    context: daimyo_authz::AuthzContext::default(),
+                },
+                None,
+            )
+            .await
+            .map_err(into_problem)?;
         if decision.allowed {
             Ok(())
         } else {

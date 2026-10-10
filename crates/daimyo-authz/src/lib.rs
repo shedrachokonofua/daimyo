@@ -1,8 +1,10 @@
-//! Cedar entities, baseline policies and authorization evaluation (spec §7.4).
+//! Cedar entities, baseline policies and audited authorization (spec §7.4).
 //!
 //! [`Authorizer`] loads the embedded schema and the baseline policies, then
 //! validates any org policies against that schema. [`Authorizer::authorize`]
-//! evaluates one request and reports the policy ids that determined it.
+//! evaluates one request, reports the policy ids that determined it, and
+//! appends the decision to the audit chain. It is the only way to evaluate a
+//! request, so no decision, allow or deny, escapes the audit (§15.2).
 
 #![warn(missing_docs)]
 
@@ -10,6 +12,8 @@ mod action;
 mod entities;
 mod error;
 mod resource;
+#[cfg(test)]
+mod tests;
 
 pub use action::Action;
 pub use entities::{AuthzContext, AuthzRequest};
@@ -20,6 +24,10 @@ use cedar_policy::{
     Authorizer as CedarAuthorizer, Decision as CedarDecision, Policy, PolicyId, PolicySet, Schema,
     Validator,
 };
+use daimyo_store::audit::{self, AuditRecord};
+use daimyo_store::{Store, StoreError};
+use daimyo_types::principal::{Actor, Principal};
+use serde_json::{Value, json};
 
 /// The Cedar schema covering every §7.4 entity and action.
 const SCHEMA: &str = include_str!("../schema.cedarschema");
@@ -94,12 +102,51 @@ impl Authorizer {
         })
     }
 
-    /// Authorizes one request against the baseline and the org's policies.
+    /// Authorizes one request and appends the decision to the audit chain.
+    ///
+    /// The record lands on the principal's org chain with the principal, its
+    /// `act` chain, the action, the resource and the determining policy ids.
+    /// It commits on its own (see [`Store::append_audit`]), so a denial is
+    /// recorded even though the refused request rolls its work back.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`StoreError`] when the audit record cannot be written. The
+    /// decision is withheld then: callers must fail closed rather than act on
+    /// an unaudited decision.
+    pub async fn authorize(
+        &self,
+        store: &Store,
+        req: &AuthzRequest,
+        request_id: Option<&str>,
+    ) -> Result<Decision, StoreError> {
+        let decision = self.evaluate(req);
+        store
+            .append_audit(&AuditRecord {
+                org: req.principal.org().clone(),
+                principal: req.principal.sub(),
+                act: act_chain(&req.principal),
+                action: req.action.cedar_id().to_owned(),
+                resource: req.resource.to_string(),
+                decision: if decision.allowed {
+                    audit::Decision::Allow
+                } else {
+                    audit::Decision::Deny
+                },
+                policy_ids: decision.policy_ids.clone(),
+                request_id: request_id.map(str::to_owned),
+                detail: json!({}),
+            })
+            .await?;
+        Ok(decision)
+    }
+
+    /// Evaluates one request against the baseline and the org's policies.
     ///
     /// A request that cannot be expressed against the schema — an action that
     /// does not apply to the resource's type — is denied with no determining
     /// policy, since no policy could permit it.
-    pub fn authorize(&self, req: &AuthzRequest) -> Decision {
+    fn evaluate(&self, req: &AuthzRequest) -> Decision {
         let compiled = match entities::compile(&self.schema, req) {
             Ok(compiled) => compiled,
             Err(_) => {
@@ -125,6 +172,22 @@ impl Authorizer {
     /// The schema the authorizer validates and evaluates against.
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+}
+
+/// The `act` chain recorded for `principal`, on its audit records and on the
+/// tasks it creates.
+///
+/// A task acts for whoever started it, so its chain names the task first and
+/// then the chain the task's token carries (RFC 8693). Users and services act
+/// for themselves and carry no chain.
+pub fn act_chain(principal: &Principal) -> Option<Value> {
+    match principal {
+        Principal::Task { act, .. } => {
+            let actor = Actor::new(principal.sub(), act.clone());
+            Some(serde_json::to_value(&actor).expect("actor serializes"))
+        }
+        _ => None,
     }
 }
 

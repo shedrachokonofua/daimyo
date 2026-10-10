@@ -363,12 +363,20 @@ impl Sessions {
             1,
         )
         .await?;
+        // The first turn authorizes `session::use` before the mutation audit
+        // joins this transaction: the decision audit takes the org's chain
+        // lock on its own connection, and `append_in` holds that lock here
+        // until commit, so the other order would wait on itself.
+        let row = load_row(&mut tx, &id).await?;
+        let turn = self
+            .first_turn(&mut tx, principal, &row, &caller, first, &req.idempotency_key)
+            .await?;
         audit::append_in(
             &mut tx,
             &AuditRecord {
                 org: req.org.clone(),
                 principal: principal.sub(),
-                act: admission::principal_act(principal),
+                act: daimyo_authz::act_chain(principal),
                 action: "session::create".to_owned(),
                 resource: format!("agents/{}/sessions/{id}", req.agent),
                 decision: audit::Decision::Allow,
@@ -379,11 +387,6 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
-
-        let row = load_row(&mut tx, &id).await?;
-        let turn = self
-            .first_turn(&mut tx, principal, &row, &caller, first, &req.idempotency_key)
-            .await?;
         let view = load_view(&mut tx, &id).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok((view, turn))
@@ -549,7 +552,7 @@ impl Sessions {
             &AuditRecord {
                 org: row.org().map_err(row_unreadable)?,
                 principal: principal.sub(),
-                act: admission::principal_act(principal),
+                act: daimyo_authz::act_chain(principal),
                 action: "session::close".to_owned(),
                 resource: format!("agents/{}/sessions/{id}", row.agent),
                 decision: audit::Decision::Allow,
@@ -855,7 +858,7 @@ async fn queue_turn(
             trigger: serde_json::to_value(TriggerInfo::new(TriggerKind::Api, principal.sub()))
                 .expect("trigger serializes"),
             principal: principal.sub(),
-            act: admission::principal_act(principal),
+            act: daimyo_authz::act_chain(principal),
             deadline,
             session_id: Some(session.to_string()),
         },
@@ -1158,6 +1161,7 @@ async fn authorize_session(
     Ok(view)
 }
 
+/// Evaluates and audits one Cedar request against the principal's org.
 async fn authorize(
     deps: &EngineDeps,
     principal: &Principal,
@@ -1166,12 +1170,19 @@ async fn authorize(
     caller: &daimyo_authz::AuthzContext,
 ) -> Result<Decision, Problem> {
     let authorizer = deps.authz.authorizer(principal.org()).await?;
-    Ok(authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action,
-        resource,
-        context: caller.clone(),
-    }))
+    authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource,
+                context: caller.clone(),
+            },
+            None,
+        )
+        .await
+        .map_err(unavailable)
 }
 
 trait DecisionExt {

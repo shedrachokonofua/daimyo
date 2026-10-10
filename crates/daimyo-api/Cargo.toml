@@ -58,6 +58,7 @@ daimyo-sandbox.workspace = true
 futures.workspace = true
 kube.workspace = true
 rand.workspace = true
+parking_lot.workspace = true
 rmcp.workspace = true
 http-body-util.workspace = true
 p256.workspace = true

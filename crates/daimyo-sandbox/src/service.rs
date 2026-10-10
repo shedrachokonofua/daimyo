@@ -571,7 +571,8 @@ impl SandboxService {
         crate::exec::put_archive(target(&pods, &row), relative.as_deref(), archive).await
     }
 
-    /// Evaluates `action` through Cedar and refuses with the determining policies.
+    /// Evaluates and audits `action` through Cedar and refuses with the
+    /// determining policies.
     async fn authorize(
         &self,
         principal: &Principal,
@@ -582,12 +583,18 @@ impl SandboxService {
         let authorizer = Authorizer::new(&policies).map_err(|err| SandboxError::Invalid {
             detail: format!("org policy failed to parse: {err}"),
         })?;
-        let decision = authorizer.authorize(&AuthzRequest {
-            principal: principal.clone(),
-            action,
-            resource,
-            context: self.task_context(principal).await?,
-        });
+        let decision = authorizer
+            .authorize(
+                &self.store,
+                &AuthzRequest {
+                    principal: principal.clone(),
+                    action,
+                    resource,
+                    context: self.task_context(principal).await?,
+                },
+                None,
+            )
+            .await?;
         if decision.allowed {
             Ok(decision)
         } else {

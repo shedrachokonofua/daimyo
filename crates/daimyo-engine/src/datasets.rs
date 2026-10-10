@@ -42,7 +42,7 @@ pub async fn write_dataset<S>(
 where
     S: Stream<Item = std::io::Result<Bytes>> + Send,
 {
-    authorize_dataset(deps, principal, org, name, Action::DatasetWrite).await?;
+    authorize_dataset(deps, principal, org, name, Action::DatasetWrite, request_id).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("dataset storage is not configured")
     })?;
@@ -76,7 +76,7 @@ where
         &crate::audit::AuditRecord {
             org: org.clone(),
             principal: principal.sub(),
-            act: crate::admission::principal_act(principal),
+            act: daimyo_authz::act_chain(principal),
             action: "dataset::write".to_owned(),
             resource: format!("datasets/{name}"),
             decision: crate::audit::Decision::Allow,
@@ -102,7 +102,7 @@ pub async fn read_dataset(
     name: &str,
 ) -> Result<futures::stream::BoxStream<'static, object_store::Result<Bytes>>, Problem> {
     daimyo_archive::validate_name(name).map_err(|_| invalid_name(name))?;
-    authorize_dataset(deps, principal, org, name, Action::DatasetRead).await?;
+    authorize_dataset(deps, principal, org, name, Action::DatasetRead, None).await?;
     let archive = deps.archive.as_ref().ok_or_else(|| {
         Problem::new(ProblemKind::Unavailable).with_detail("dataset storage is not configured")
     })?;
@@ -138,8 +138,8 @@ const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 1000;
 
 /// Lists the org's datasets the principal may read (`dataset::read` per
-/// dataset), by name after `cursor`, at most `limit` per page. Returns the
-/// page and the cursor of the next one.
+/// dataset, each decision audited), by name after `cursor`, at most `limit`
+/// per page. Returns the page and the cursor of the next one.
 pub async fn list_datasets(
     deps: &EngineDeps,
     principal: &Principal,
@@ -158,12 +158,18 @@ pub async fn list_datasets(
     let bucket = org_bucket(&mut tx, org.as_str()).await?;
     drop(tx);
     let listed = archive.list_datasets(&bucket).await.map_err(unavailable)?;
-    let mut page: Vec<DatasetEntry> = listed
+    let mut page: Vec<DatasetEntry> = Vec::new();
+    for meta in listed
         .into_iter()
         .filter(|meta| cursor.is_none_or(|cursor| meta.name.as_str() > cursor))
-        .filter(|meta| {
-            authorizer
-                .authorize(&AuthzRequest {
+    {
+        if page.len() > limit {
+            break;
+        }
+        let decision = authorizer
+            .authorize(
+                &deps.store,
+                &AuthzRequest {
                     principal: principal.clone(),
                     action: Action::DatasetRead,
                     resource: Resource::Dataset {
@@ -171,16 +177,19 @@ pub async fn list_datasets(
                         name: meta.name.clone(),
                     },
                     context: daimyo_authz::AuthzContext::default(),
-                })
-                .allowed
-        })
-        .take(limit + 1)
-        .map(|meta| DatasetEntry {
-            name: meta.name,
-            size: meta.size,
-            updated: meta.updated,
-        })
-        .collect();
+                },
+                None,
+            )
+            .await
+            .map_err(unavailable)?;
+        if decision.allowed {
+            page.push(DatasetEntry {
+                name: meta.name,
+                size: meta.size,
+                updated: meta.updated,
+            });
+        }
+    }
     let next = if page.len() > limit {
         page.truncate(limit);
         page.last().map(|entry| entry.name.clone())
@@ -194,24 +203,33 @@ pub async fn list_datasets(
 fn invalid_name(name: &str) -> Problem {
     Problem::new(ProblemKind::InvalidInput).with_detail(format!("dataset name {name:?} is invalid"))
 }
-/// Authorizes a dataset read or write through Cedar on the dataset.
+
+/// Authorizes, and audits, a dataset read or write through Cedar on the dataset.
 async fn authorize_dataset(
     deps: &EngineDeps,
     principal: &Principal,
     org: &OrgName,
     name: &str,
     action: Action,
+    request_id: Option<&str>,
 ) -> Result<(), Problem> {
     let authorizer = deps.authz.authorizer(principal.org()).await?;
-    let decision = authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action,
-        resource: Resource::Dataset {
-            org: org.clone(),
-            name: name.to_owned(),
-        },
-        context: daimyo_authz::AuthzContext::default(),
-    });
+    let decision = authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource: Resource::Dataset {
+                    org: org.clone(),
+                    name: name.to_owned(),
+                },
+                context: daimyo_authz::AuthzContext::default(),
+            },
+            request_id,
+        )
+        .await
+        .map_err(unavailable)?;
     if decision.allowed {
         Ok(())
     } else {

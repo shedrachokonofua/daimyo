@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
+use crate::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
@@ -105,7 +105,7 @@ fn authorizer(policies: &[(&str, &str)]) -> Authorizer {
 #[test]
 fn cross_org_is_denied_even_when_an_org_policy_permits_it() {
     let authz = authorizer(&[("org-allow-all", r#"permit(principal, action, resource);"#)]);
-    let decision = authz.authorize(&request(
+    let decision = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::AgentInvoke,
         operation_resource("attaining", "say"),
@@ -130,7 +130,7 @@ fn task_principal_cannot_invoke_an_operation_outside_its_calls() {
         operation_resource("seven30", "say"),
     );
     req.context.calls = vec!["marrow.shape".to_owned()];
-    let decision = authz.authorize(&req);
+    let decision = authz.evaluate(&req);
     assert!(!decision.allowed);
     assert!(
         decision
@@ -146,7 +146,7 @@ fn task_principal_cannot_invoke_an_operation_outside_its_calls() {
         "org-task-invoke",
         r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
     )]);
-    let decision = permitting.authorize(&req);
+    let decision = permitting.evaluate(&req);
     assert!(
         decision.allowed,
         "a listed call must be permitted, got {decision:?}"
@@ -159,7 +159,7 @@ fn org_forbid_overrides_the_default_permit() {
         "org-no-cancel",
         r#"forbid(principal, action == Action::"task::cancel", resource is Task);"#,
     )]);
-    let decision = authz.authorize(&request(
+    let decision = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::TaskCancel,
         task_resource("seven30", "user:shdrch"),
@@ -175,7 +175,7 @@ fn org_forbid_overrides_the_default_permit() {
 #[test]
 fn decision_names_the_determining_policies() {
     let authz = authorizer(&[]);
-    let decision = authz.authorize(&request(
+    let decision = authz.evaluate(&request(
         service("seven30", "ci:seven30/marrow"),
         Action::AgentRead,
         agent_resource("seven30"),
@@ -223,7 +223,7 @@ fn users_and_services_get_the_default_permits_inside_their_org() {
         ),
     ];
     for (principal, action, resource) in cases {
-        let decision = authz.authorize(&request(principal.clone(), action, resource));
+        let decision = authz.evaluate(&request(principal.clone(), action, resource));
         assert!(
             decision.allowed,
             "{principal:?} {action} must be allowed, got {decision:?}"
@@ -234,7 +234,7 @@ fn users_and_services_get_the_default_permits_inside_their_org() {
 #[test]
 fn task_principals_are_not_covered_by_the_default_permits() {
     let authz = authorizer(&[]);
-    let decision = authz.authorize(&request(
+    let decision = authz.evaluate(&request(
         task_principal("seven30"),
         Action::TaskRead,
         task_resource(
@@ -262,7 +262,7 @@ fn approval_resolve_requires_an_assignee_match() {
         assignees: assignees.iter().map(|id| (*id).to_owned()).collect(),
     };
 
-    let by_user = authz.authorize(&request(
+    let by_user = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::ApprovalResolve,
         approval(&["user:shdrch"]),
@@ -272,7 +272,7 @@ fn approval_resolve_requires_an_assignee_match() {
         "the assignee user must resolve, got {by_user:?}"
     );
 
-    let by_group = authz.authorize(&request(
+    let by_group = authz.evaluate(&request(
         user("seven30", "shdrch", &["reviewers"]),
         Action::ApprovalResolve,
         approval(&["reviewers"]),
@@ -282,7 +282,7 @@ fn approval_resolve_requires_an_assignee_match() {
         "a member of an assignee group must resolve, got {by_group:?}"
     );
 
-    let stranger = authz.authorize(&request(
+    let stranger = authz.evaluate(&request(
         user("seven30", "other", &["observers"]),
         Action::ApprovalResolve,
         approval(&["user:shdrch", "reviewers"]),
@@ -295,7 +295,7 @@ fn approval_resolve_requires_an_assignee_match() {
             .any(|id| id == "baseline-approval-assignee")
     );
 
-    let machine = authz.authorize(&request(
+    let machine = authz.evaluate(&request(
         service("seven30", "ci:seven30/marrow"),
         Action::ApprovalResolve,
         approval(&["ci:seven30/marrow"]),
@@ -314,7 +314,7 @@ fn task_principal_writes_artifacts_only_for_itself() {
         id: "log".to_owned(),
         task: TaskId::new(task).expect("task id"),
     };
-    let own = authz.authorize(&request(
+    let own = authz.evaluate(&request(
         task_principal("seven30"),
         Action::ArtifactWrite,
         artifact("01J00000000000000000000000"),
@@ -324,7 +324,7 @@ fn task_principal_writes_artifacts_only_for_itself() {
         "a task may write its own artifact, got {own:?}"
     );
 
-    let other = authz.authorize(&request(
+    let other = authz.evaluate(&request(
         task_principal("seven30"),
         Action::ArtifactWrite,
         artifact("01J00000000000000000000001"),
@@ -356,7 +356,7 @@ fn task_principal_sandbox_rules() {
     };
     let mut req = request(task_principal("seven30"), Action::SandboxCreate, class);
     req.context.sandboxes = vec!["build".to_owned()];
-    let denied = authz.authorize(&req);
+    let denied = authz.evaluate(&req);
     assert!(!denied.allowed);
     assert!(
         denied
@@ -366,7 +366,7 @@ fn task_principal_sandbox_rules() {
     );
 
     req.context.sandboxes = vec!["siege".to_owned()];
-    let allowed = authz.authorize(&req);
+    let allowed = authz.evaluate(&req);
     assert!(
         allowed.allowed,
         "a listed sandbox class must be creatable, got {allowed:?}"
@@ -379,7 +379,7 @@ fn task_principal_sandbox_rules() {
         class: "siege".to_owned(),
     };
     // A task-owned sandbox records the bare task id as its owner.
-    let own = authz.authorize(&request(
+    let own = authz.evaluate(&request(
         task_principal("seven30"),
         Action::SandboxUse,
         sandbox("01J00000000000000000000000"),
@@ -390,7 +390,7 @@ fn task_principal_sandbox_rules() {
         "task:seven30/marrow/marrow/01J00000000000000000000000",
         "user:shdrch",
     ] {
-        let foreign = authz.authorize(&request(
+        let foreign = authz.evaluate(&request(
             task_principal("seven30"),
             Action::SandboxUse,
             sandbox(owner),
@@ -417,7 +417,7 @@ fn org_services_may_write_attestations_but_tasks_may_not() {
     let org_resource = Resource::Org {
         org: org("seven30"),
     };
-    let user_decision = authz.authorize(&request(
+    let user_decision = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::AttestationWrite,
         org_resource.clone(),
@@ -426,7 +426,7 @@ fn org_services_may_write_attestations_but_tasks_may_not() {
         user_decision.allowed,
         "users may attest, got {user_decision:?}"
     );
-    let service_decision = authz.authorize(&request(
+    let service_decision = authz.evaluate(&request(
         service("seven30", "ci:seven30/marrow"),
         Action::AttestationWrite,
         org_resource.clone(),
@@ -435,7 +435,7 @@ fn org_services_may_write_attestations_but_tasks_may_not() {
         service_decision.allowed,
         "services may attest, got {service_decision:?}"
     );
-    let task_decision = authz.authorize(&request(
+    let task_decision = authz.evaluate(&request(
         task_principal("seven30"),
         Action::AttestationWrite,
         org_resource,
@@ -444,7 +444,7 @@ fn org_services_may_write_attestations_but_tasks_may_not() {
         !task_decision.allowed,
         "tasks may not attest, got {task_decision:?}"
     );
-    let cross_org = authz.authorize(&request(
+    let cross_org = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::AttestationWrite,
         Resource::Org {
@@ -471,7 +471,7 @@ fn session_resource(org_name: &str, owner: &str, call: &str) -> Resource {
 #[test]
 fn session_create_follows_agent_invoke_defaults() {
     let authz = authorizer(&[]);
-    let user_create = authz.authorize(&request(
+    let user_create = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::SessionCreate,
         operation_resource("seven30", "say"),
@@ -485,7 +485,7 @@ fn session_create_follows_agent_invoke_defaults() {
         vec!["baseline-default-session-create".to_owned()]
     );
 
-    let service_create = authz.authorize(&request(
+    let service_create = authz.evaluate(&request(
         service("seven30", "ci:seven30/marrow"),
         Action::SessionCreate,
         operation_resource("seven30", "say"),
@@ -495,7 +495,7 @@ fn session_create_follows_agent_invoke_defaults() {
         "services may create sessions, got {service_create:?}"
     );
 
-    let task_create = authz.authorize(&request(
+    let task_create = authz.evaluate(&request(
         task_principal("seven30"),
         Action::SessionCreate,
         operation_resource("seven30", "say"),
@@ -505,7 +505,7 @@ fn session_create_follows_agent_invoke_defaults() {
         "tasks get no default create permit, got {task_create:?}"
     );
 
-    let cross_org = authz.authorize(&request(
+    let cross_org = authz.evaluate(&request(
         user("seven30", "shdrch", &[]),
         Action::SessionCreate,
         operation_resource("attaining", "say"),
@@ -526,7 +526,7 @@ fn task_principal_creates_sessions_only_on_agents_in_calls() {
             operation_resource("seven30", op),
         );
         req.context.calls = vec!["marrow.say".to_owned()];
-        let decision = authz.authorize(&req);
+        let decision = authz.evaluate(&req);
         match op {
             "say" => assert!(
                 decision.policy_ids.is_empty(),
@@ -554,7 +554,7 @@ fn task_principal_creates_sessions_only_on_agents_in_calls() {
         operation_resource("seven30", "say"),
     );
     req.context.calls = vec!["marrow.say".to_owned()];
-    let decision = permitting.authorize(&req);
+    let decision = permitting.evaluate(&req);
     assert!(
         decision.allowed,
         "a listed call must be creatable, got {decision:?}"
@@ -574,7 +574,7 @@ fn session_use_read_close_are_owner_only() {
         Action::SessionClose,
     ] {
         let owner =
-            authorizer(&[]).authorize(&request(user("seven30", "shdrch", &[]), action, mine()));
+            authorizer(&[]).evaluate(&request(user("seven30", "shdrch", &[]), action, mine()));
         assert!(owner.allowed, "the owner may {action}, got {owner:?}");
         assert!(
             owner
@@ -584,19 +584,19 @@ fn session_use_read_close_are_owner_only() {
         );
 
         let stranger =
-            authorizer(&[]).authorize(&request(user("seven30", "other", &[]), action, mine()));
+            authorizer(&[]).evaluate(&request(user("seven30", "other", &[]), action, mine()));
         assert!(
             !stranger.allowed,
             "a non-owner may not {action} by default, got {stranger:?}"
         );
 
-        let widened = authz.authorize(&request(user("seven30", "other", &[]), action, mine()));
+        let widened = authz.evaluate(&request(user("seven30", "other", &[]), action, mine()));
         assert!(
             widened.allowed,
             "an org policy may widen session access, got {widened:?}"
         );
 
-        let cross_org = authorizer(&[]).authorize(&request(
+        let cross_org = authorizer(&[]).evaluate(&request(
             user("seven30", "shdrch", &[]),
             action,
             session_resource("attaining", "user:shdrch", "marrow.say"),

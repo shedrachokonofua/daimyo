@@ -104,8 +104,9 @@ impl Admission {
                 ))
             })?;
 
-        // 2. Cedar: agent::invoke on the operation. Denied requests leave no row.
-        // A Task principal carries the calls of the revision it pins (rule 2).
+        // 2. Cedar: agent::invoke on the operation. Denied requests leave no
+        // task row; the decision itself is audited either way. A Task
+        // principal carries the calls of the revision it pins (rule 2).
         let caller = caller_context(&mut tx, principal).await;
         let decision = authorize(
             &self.deps,
@@ -118,6 +119,7 @@ impl Admission {
                 operation: req.operation.clone(),
             },
             &caller,
+            req.request_id.as_deref(),
         )
         .await?;
         if !decision.allowed {
@@ -336,6 +338,7 @@ impl Admission {
             Action::TaskCancel,
             &row,
             &caller,
+            request_id,
         )
         .await?;
         if view.state.is_terminal() {
@@ -357,7 +360,7 @@ impl Admission {
             &crate::audit::AuditRecord {
                 org: view.org.clone(),
                 principal: principal.sub(),
-                act: principal_act(principal),
+                act: daimyo_authz::act_chain(principal),
                 action: "task::cancel".to_owned(),
                 resource: format!("agents/{}/tasks/{task}", view.agent.as_str()),
                 decision: crate::audit::Decision::Allow,
@@ -383,7 +386,7 @@ impl Admission {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, task).await?;
         let caller = caller_context(&mut tx, principal).await;
-        authorize_task(&self.deps, &mut tx, principal, Action::TaskRead, &row, &caller).await
+        authorize_task(&self.deps, &mut tx, principal, Action::TaskRead, &row, &caller, None).await
     }
 
     /// Lists tasks, newest first, authorized against the requested scope.
@@ -413,6 +416,7 @@ impl Admission {
                 agent: scope_agent(&query.agent),
             },
             &caller,
+            None,
         )
         .await?
         .or_deny()?;
@@ -542,6 +546,7 @@ async fn authorize_task(
     action: Action,
     row: &tasks::TaskRow,
     caller: &AuthzContext,
+    request_id: Option<&str>,
 ) -> Result<TaskView, Problem> {
     let view = TaskView::from_row(row).map_err(row_unreadable)?;
     let decision = authorize(
@@ -556,6 +561,7 @@ async fn authorize_task(
             owner: row.principal.clone(),
         },
         caller,
+        request_id,
     )
     .await?;
     decision.or_deny()?;
@@ -570,7 +576,8 @@ async fn authorize_task(
     Ok(view)
 }
 
-/// Evaluates one Cedar request against the org the principal belongs to.
+/// Evaluates and audits one Cedar request against the org the principal
+/// belongs to.
 ///
 /// A `Task` principal is checked with the `calls` and `sandboxes` of the
 /// revision it pins (rule 2); users and services carry an empty context.
@@ -580,14 +587,22 @@ async fn authorize(
     action: Action,
     resource: Resource,
     caller: &AuthzContext,
+    request_id: Option<&str>,
 ) -> Result<Decision, Problem> {
     let authorizer = deps.authz.authorizer(principal.org()).await?;
-    Ok(authorizer.authorize(&AuthzRequest {
-        principal: principal.clone(),
-        action,
-        resource,
-        context: caller.clone(),
-    }))
+    authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource,
+                context: caller.clone(),
+            },
+            request_id,
+        )
+        .await
+        .map_err(unavailable)
 }
 
 /// Loads the `calls` and `sandboxes` of the revision `principal` pins (§7.4 rule 2).
@@ -678,7 +693,7 @@ async fn insert_task(
             input: req.input.clone(),
             trigger: serde_json::to_value(&req.trigger).expect("trigger serializes"),
             principal: principal.sub(),
-            act: principal_act(principal),
+            act: daimyo_authz::act_chain(principal),
             deadline,
             session_id: None,
         },
@@ -695,20 +710,6 @@ async fn insert_task(
     .await
     .map_err(unavailable)?;
     Ok(id)
-}
-
-/// The delegation chain a `Task` principal carries into the new task (§7.3, S5).
-///
-/// The new task's `act` links the caller: `{sub: <caller sub>, act: <caller act>}`.
-/// Users and services delegate nothing, so their tasks carry no chain.
-pub(crate) fn principal_act(principal: &Principal) -> Option<Value> {
-    match principal {
-        Principal::Task { act, .. } => {
-            let actor = daimyo_types::principal::Actor::new(principal.sub(), act.as_ref().cloned());
-            Some(serde_json::to_value(&actor).expect("actor serializes"))
-        }
-        _ => None,
-    }
 }
 
 /// Writes the `rejected` event and stamps the failure reason onto a task that
@@ -937,7 +938,7 @@ async fn audit_admission(
         &crate::audit::AuditRecord {
             org: principal.org().clone(),
             principal: principal.sub(),
-            act: principal_act(principal),
+            act: daimyo_authz::act_chain(principal),
             action: audit.action.to_owned(),
             resource: audit.resource,
             decision: audit.decision,

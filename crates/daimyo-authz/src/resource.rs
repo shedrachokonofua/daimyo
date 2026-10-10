@@ -1,5 +1,7 @@
 //! The resources an authorization request can name (spec §7.4).
 
+use std::fmt;
+
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 
 /// The resource an [`crate::Action`] is attempted against.
@@ -136,4 +138,59 @@ pub enum Resource {
         /// revision-scoped `calls` of a creating `Task` principal.
         call: String,
     },
+}
+
+/// The resource's path, as audit records name it: `orgs/<org>/…`, with the
+/// org always first so a cross-org request shows which org it reached for.
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Org { org } => write!(f, "orgs/{org}"),
+            Self::Project { org, project } => write!(f, "orgs/{org}/projects/{project}"),
+            Self::Agent {
+                org,
+                project,
+                agent,
+            } => write!(f, "orgs/{org}/projects/{project}/agents/{agent}"),
+            Self::Operation {
+                org,
+                project,
+                agent,
+                operation,
+            } => write!(
+                f,
+                "orgs/{org}/projects/{project}/agents/{agent}/operations/{operation}"
+            ),
+            Self::Task {
+                org,
+                project,
+                agent,
+                task,
+                ..
+            } => write!(f, "orgs/{org}/projects/{project}/agents/{agent}/tasks/{task}"),
+            Self::Workflow {
+                org,
+                project,
+                workflow,
+            } => write!(f, "orgs/{org}/projects/{project}/workflows/{workflow}"),
+            Self::WorkflowRun {
+                org, workflow, id, ..
+            } => write!(f, "orgs/{org}/workflows/{workflow}/runs/{id}"),
+            Self::Approval { org, id, .. } => write!(f, "orgs/{org}/approvals/{id}"),
+            Self::Sandbox { org, id, .. } => write!(f, "orgs/{org}/sandboxes/{id}"),
+            Self::SandboxClass { org, class } => write!(f, "orgs/{org}/sandbox-classes/{class}"),
+            Self::Artifact { org, id, task } => write!(f, "orgs/{org}/tasks/{task}/artifacts/{id}"),
+            Self::Dataset { org, name } => write!(f, "orgs/{org}/datasets/{name}"),
+            Self::Session {
+                org,
+                project,
+                agent,
+                session,
+                ..
+            } => write!(
+                f,
+                "orgs/{org}/projects/{project}/agents/{agent}/sessions/{session}"
+            ),
+        }
+    }
 }
