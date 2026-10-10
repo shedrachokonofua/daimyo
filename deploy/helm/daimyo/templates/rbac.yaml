@@ -53,9 +53,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "get", "list", "watch", "delete"]
+  # Exec goes over a WebSocket: an HTTP GET the API server authorizes as
+  # `get`, and from Kubernetes 1.35 also as `create`. SPDY clients only need
+  # `create`, which is why kubectl's fallback works without `get`.
   - apiGroups: [""]
     resources: ["pods/exec"]
-    verbs: ["create"]
+    verbs: ["create", "get"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]

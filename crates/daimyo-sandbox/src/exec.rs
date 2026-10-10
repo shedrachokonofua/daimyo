@@ -589,4 +589,45 @@ mod tests {
             Some("command did not run: container not running".to_owned())
         );
     }
+
+    /// The verbs the chart's tasks-namespace Role grants on `pods/exec`.
+    fn chart_exec_verbs() -> Vec<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/helm/daimyo/templates/rbac.yaml"
+        );
+        let rbac = std::fs::read_to_string(path).expect("the chart's rbac.yaml");
+        let mut lines = rbac.lines();
+        lines
+            .find(|line| line.trim() == r#"resources: ["pods/exec"]"#)
+            .expect("a pods/exec rule in rbac.yaml");
+        let verbs = lines
+            .next()
+            .and_then(|line| line.trim().strip_prefix("verbs:"))
+            .expect("the verbs line of the pods/exec rule");
+        serde_json::from_str(verbs.trim()).expect("verbs as a flow list")
+    }
+
+    /// kube-rs execs over a WebSocket, which is an HTTP GET that the API server
+    /// authorizes as `get pods/exec` (and, from Kubernetes 1.35, also as
+    /// `create`). A Role with only `create` lets SPDY clients like kubectl's
+    /// fallback through but refuses every sandbox exec with a 403.
+    #[test]
+    fn the_chart_grants_every_verb_the_exec_upgrade_needs() {
+        let request = kube::core::Request::new("/api/v1/namespaces/tasks/pods")
+            .exec("sandbox-x", ["true"], &attach_params(true))
+            .expect("an exec request");
+        let verb = match *request.method() {
+            http::Method::GET => "get",
+            http::Method::POST => "create",
+            ref other => panic!("unexpected exec method {other}"),
+        };
+        let granted = chart_exec_verbs();
+        for needed in [verb, "create"] {
+            assert!(
+                granted.iter().any(|granted| granted == needed),
+                "the tasks Role grants pods/exec {granted:?} but exec needs {needed:?}"
+            );
+        }
+    }
 }

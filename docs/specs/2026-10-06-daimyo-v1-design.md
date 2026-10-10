@@ -925,7 +925,7 @@ Multiple installs per cluster (production in `daimyo-system` beside disposable e
 ### 18.2 RBAC for `daimyo-server`
 
 - Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status.
-- In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create, `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
+- In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create/get (exec runs over a WebSocket, an HTTP GET), `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
 - No cluster-admin; no access to other namespaces.
 
 ### 18.3 External dependencies and the aether changes they need
