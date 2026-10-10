@@ -252,8 +252,41 @@ spec:
 
 ### 6.4 Outcomes (M7)
 
-A task (or session turn) may carry `outcome: {rubric: <markdown> | {configMap, key}, grader?: <agent ref, default the built-in harness grader>, maxIterations: 1–10 (default 3)}`. After the agent's result, Daimyo runs the grader as a separate task with a fresh context on `{rubric, result, artifacts}`; the grader returns `{passed, criteria: [{name, passed, note}]}`. If it fails and iterations remain, the feedback is sent to the agent as the next turn (same pod for session/harness agents; a new task with the feedback in `input.feedback` otherwise). The task's final view includes every grade; the outcome's verdict decides `succeeded` vs `failed` with reason `outcome`. Grader spend counts against the same budget.
+A task (or session turn) may carry an **outcome**: Daimyo grades the agent's result against a rubric and, while the grade fails and iterations remain, sends the feedback back so the agent tries again.
 
+```json
+"outcome": {
+  "rubric": "# Must cite sources\n- every claim names its source",
+  "grader": "qa/checker.grade",
+  "maxIterations": 3
+}
+```
+
+| Field | Rule |
+|---|---|
+| `rubric` | Markdown text, or `{configMap, key}` resolved from the org's config namespace at admission. Required, non-empty, at most 64 KiB. A missing ConfigMap key, an empty rubric or one over the cap is `invalid-input` (422). |
+| `grader` | `<agent>.<operation>` in the same project, or `<project>/<agent>.<operation>` in the same org. Absent means the org's built-in grader (§6.4.1). The named operation must exist on a `Ready` revision of `stable`; otherwise `invalid-input`. |
+| `maxIterations` | 1–10, default 3. One iteration is one agent attempt plus the grade of its result. |
+
+**The loop.** The agent attempt runs exactly as a task without an outcome. When it ends with a schema-valid result, Daimyo starts the grader as its own task, fresh context, input `{rubric, result, artifacts}` where `artifacts` is `[{name}]` of the artifacts the attempt stored. The grader's output schema is `{passed: bool, criteria: [{name, passed, note?}]}`; output that does not match it fails the outcome with reason `outcome` and message `grader output did not match its schema`, without retrying.
+
+- **Pass.** The attempt ends `succeeded`. The result stored is the agent's result; the grades are recorded beside it.
+- **Fail, iterations left.** The feedback goes back to the agent. A session turn or a harness agent stays in its pod: the same task goes back to `running` and receives another `message/stream`, its input the previous input plus `feedback` (the grade, `{passed, criteria, iteration}`). An image agent gets a new task of the same operation and principal, its endpoint re-resolved from `stable` (a task row keeps no endpoint, so a caller admitted on another endpoint retries on `stable`) and its deadline the caller's remainder, with that `feedback` merged into `input`; the new task carries the outcome with one fewer iteration allowed and names the caller in `outcome.caller`, and the original task waits, non-terminal, until the follow-up ends. The caller's task (the one the API returned) is the one whose verdict is final: the follow-up's terminal state, result and failure reason fold onto it, and every grade is recorded against it whichever attempt produced it.
+- **Fail, no iteration left.** The task ends `failed` with reason `outcome`.
+- **The attempt itself fails** (agent error, schema, budget, deadline, cancel, lost, limits, start): the outcome loop stops and that failure stands. No grader runs. Cancelling the task cancels its in-flight grader and follow-up through the call cascade (§8.5).
+- **The grader task fails** (any terminal state but `succeeded`): the outcome fails with reason `outcome` and a message naming the grader's state. It is not retried.
+
+**Grades.** Every grade is a row of `task_grades` (org, task, iteration starting at 1, `passed`, `criteria`, the grader's task id, when) and a `daimyo.task.graded.v1` event on the task's event subject with that data. `GET /v1/tasks/{id}` includes `grades` (every attempt's grade, in order) once the task is terminal, and omits the field before that. The same list is in the archive record.
+
+**Budget.** The grader task and every follow-up are calls of the caller's task (§7.3), so Cedar sees them as the caller's principal acting through the task. Their spend is ledgered on their own task rows; the caller's archive cost sums its calls' ledger rows in, and `daimyo_spend_usd_total` counts each task's own spend under its own org, project and agent — which is what "grader spend counts against the same budget" means. Each of them is still admitted against the org and project budget on its own projection.
+
+**Surfaces.** REST body field `outcome` on task create and on session create and send (a turn's outcome covers that turn only). MCP `task_create`, `session_create` and `session_send` take the same object. `daimyoctl run` takes `--rubric <file.md>` (with optional `--grader` and `--max-iterations`).
+
+**Limits.** `maxIterations` above 10 or below 1 is `invalid-input`. A follow-up past the caller's deadline ends the outcome `timed_out`.
+
+#### 6.4.1 Built-in grader
+
+An org's built-in grader is the agent `grader` in project `grader`, operation `grade`: a declarative harness agent (§6.3) on `claude-code` with the `moira/flash` model alias, `maxTurns: 1`, and a fixed system prompt that grades `{rubric, result, artifacts}` and returns only the grade JSON. Its input schema requires `rubric` (string) and `result` (object) and allows `artifacts` (array of `{name}`); its output schema is the grade object above. Daimyo does not create it: an org that wants the default applies that `Agent` (the chart ships it as an example), and a task that names no grader while the org has none is `invalid-input`.
 ### 6.5 Runtime state: PostgreSQL
 
 All tables carry `org_id`; row-level security restricts every query to the org of the authenticated principal (§7.5).
@@ -417,7 +450,7 @@ The engine relays each A2A event into `task_events` and the outbox. On the termi
 
 ### 8.6 Failure reasons
 
-`start`, `crash`, `lost`, `timeout`, `budget`, `schema`, `agent_error`, `canceled`, `policy`, `limits`. The same enum appears in the API, events, metrics, and archive.
+`start`, `crash`, `lost`, `timeout`, `budget`, `schema`, `agent_error`, `canceled`, `policy`, `limits`, `outcome` (§6.4: the grader rejected the result, or the grader task itself failed). The same enum appears in the API, events, metrics, and archive.
 
 ### 8.7 Durable tasks (M7)
 
@@ -710,6 +743,7 @@ A **memory store** is a named, versioned directory of text documents (markdown b
 | `daimyo.task.state.v1` | A task changes state |
 | `daimyo.task.event.v1` | An agent emits a progress event (§13.4) |
 | `daimyo.task.artifact.v1` | An artifact is stored |
+| `daimyo.task.graded.v1` | A grader scored a task's result (§6.4) |
 | `daimyo.workflow.run.v1` | A workflow run changes state |
 | `daimyo.workflow.step.v1` | A workflow step changes state |
 | `daimyo.approval.v1` | An approval is created, resolved, or expires |
@@ -926,7 +960,7 @@ A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm
 ### 15.4 Telemetry
 
 - Traces: OpenTelemetry OTLP/HTTP to aether's collector (`[otel] endpoint`); the server installs one subscriber that both logs and exports. Root span `task` per task, started at admission with a trace id and span id derived from the task id (the first 24 bytes of SHA-256 of `daimyo.task.trace/<task id>`), so the supervisor, an adopter on another replica and the pod all name the same trace without storing it; the root links to the admitting request's span. Its `traceparent` goes on every A2A request and into `TRACEPARENT` for the agent and the sidecar. The sidecar opens a span per proxied call, child of the caller's `traceparent` (else of `TRACEPARENT`), forwards that span's `traceparent` upstream, and exports to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, which the launcher sets from `[otel] endpoint`.
-- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}` (`org`, `project`, `agent` quotas, `budget`, `sessions`), `active_tasks{org}`, `active_sandboxes{org}`, `spend_usd_total{org,project,agent}` (USD, fractional), `lease_adoptions_total{result}` (`adopted`, `missed`), `session_snapshots_total{org,outcome}` (`saved`, `failed`, `timed_out`), `outbox_lag_seconds{org}` (commit to JetStream ack, per published row), `outbox_failing_rows{org}`, `trigger_consumer_pending{org}`, `workflow_steps_total{type,state}` (per published step event), `approvals_open{org}`. The gauges are refreshed from the store and JetStream on every scrape. The chart annotates server pods with `prometheus.io/scrape` and can create a Prometheus Operator `ServiceMonitor` (`metrics.serviceMonitor.enabled`).
+- Metrics (Prometheus, prefix `daimyo_`): `tasks_total{org,project,agent,state,reason}`, `task_duration_seconds`, `admission_rejections_total{limit}` (`org`, `project`, `agent` quotas, `budget`, `sessions`), `active_tasks{org}`, `active_sandboxes{org}`, `spend_usd_total{org,project,agent}` (USD, fractional), `lease_adoptions_total{result}` (`adopted`, `missed`), `session_snapshots_total{org,outcome}` (`saved`, `failed`, `timed_out`), `outbox_lag_seconds{org}` (commit to JetStream ack, per published row), `outbox_failing_rows{org}`, `trigger_consumer_pending{org}`, `workflow_steps_total{type,state}` (per published step event), `approvals_open{org}`, `outcome_grades_total{org,verdict}` (`passed`, `failed`; one per grade, §6.4). The gauges are refreshed from the store and JetStream on every scrape. The chart annotates server pods with `prometheus.io/scrape` and can create a Prometheus Operator `ServiceMonitor` (`metrics.serviceMonitor.enabled`).
 - Logs: JSON, one flat object per line: `timestamp`, `level`, `target`, `message`, the event's fields and the fields of its enclosing spans. Task-scoped spans carry `org`, `project`, `agent`, `task_id`, `trace_id`.
 
 ## 16. Errors
@@ -965,6 +999,8 @@ API errors are RFC 9457 `application/problem+json` with `type` URIs under `https
 | Artifact size | — | 1 GiB |
 | Workspace volume | 2 GiB | 20 GiB |
 | Approval timeout | 72 h | 30 d |
+| Outcome iterations | 3 | 10 |
+| Outcome rubric | — | 64 KiB |
 | Workflow run timeout | 24 h | 30 d |
 | Event and workflow stream retention | 30 d | — |
 | Archive / artifact retention | 365 d / 180 d | — |
