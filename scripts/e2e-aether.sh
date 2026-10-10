@@ -327,22 +327,29 @@ log "rendering chart (release $RELEASE, fullname $FULLNAME)"
   --set config.nats.default.url="nats://${NATS_SVC}:4222" \
   > "$WORK/chart.yaml"
 
-log "applying chart (release-ns objects to $SYS_NS, tasks-ns RBAC to $TASKS_NS)"
-python3 - "$WORK/chart.yaml" "$SYS_NS" "$TASKS_NS" <<'EOF'
+log "applying chart (release-ns objects to $SYS_NS, org RBAC to $CFG_NS and $TASKS_NS)"
+python3 - "$WORK/chart.yaml" "$SYS_NS" "$CFG_NS" "$TASKS_NS" <<'EOF'
 import sys
 import yaml
-path, sys_ns, tasks_ns = sys.argv[1], sys.argv[2], sys.argv[3]
+path, sys_ns, cfg_ns, tasks_ns = sys.argv[1:5]
 with open(path) as fh:
     docs = [d for d in yaml.safe_load_all(fh) if d]
-sys_docs = [d for d in docs if d.get("metadata", {}).get("namespace", sys_ns) != tasks_ns]
-tasks_docs = [d for d in docs if d.get("metadata", {}).get("namespace") == tasks_ns]
-with open(path + ".sys", "w") as fh:
-    yaml.safe_dump_all(sys_docs, fh, default_flow_style=False)
-with open(path + ".tasks", "w") as fh:
-    yaml.safe_dump_all(tasks_docs, fh, default_flow_style=False)
-print(f"sys={len(sys_docs)} tasks={len(tasks_docs)}")
+# One batch per target namespace; cluster-scoped and release-namespace
+# objects go with the release. Anything else is a chart/script mismatch.
+batches = {"sys": [], "cfg": [], "tasks": []}
+for d in docs:
+    ns = d.get("metadata", {}).get("namespace", sys_ns)
+    key = {sys_ns: "sys", cfg_ns: "cfg", tasks_ns: "tasks"}.get(ns)
+    if key is None:
+        sys.exit(f"chart object {d[kind]}/{d[metadata][name]} targets unexpected namespace {ns}")
+    batches[key].append(d)
+for key, items in batches.items():
+    with open(f"{path}.{key}", "w") as fh:
+        yaml.safe_dump_all(items, fh, default_flow_style=False)
+print(" ".join(f"{k}={len(v)}" for k, v in batches.items()))
 EOF
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/chart.yaml.sys" >/dev/null
+[ -s "$WORK/chart.yaml.cfg" ] && "${KUBECTL[@]}" -n "$CFG_NS" apply -f "$WORK/chart.yaml.cfg" >/dev/null
 "${KUBECTL[@]}" -n "$TASKS_NS" apply -f "$WORK/chart.yaml.tasks" >/dev/null
 # Guard: every namespaced object must land in a disposable e2e namespace —
 # never `default` (an early revision applied the whole chart without `-n`).
