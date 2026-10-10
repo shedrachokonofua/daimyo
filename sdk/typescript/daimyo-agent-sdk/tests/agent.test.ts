@@ -540,3 +540,29 @@ describe("session", () => {
     expect(history?.map((e) => e.role)).toEqual(["user", "agent"]);
   });
 });
+
+describe("event stream keepalive", () => {
+  test("a quiet stream carries SSE comments and still ends with the result", async () => {
+    // The harness waits minutes on a model call with nothing to emit; with no
+    // bytes on the wire Bun (10s default) and other hops cut the stream and
+    // the engine marks the task lost.
+    const agent = new Agent("echo", { config: {}, keepaliveMs: 20 });
+    agent.operation("say", { inputSchema: { type: "object" }, outputSchema: { type: "object" } })(
+      async () => {
+        await Bun.sleep(150);
+        return { ok: true };
+      },
+    );
+    const res = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(streamRequest({})),
+      }),
+    );
+    const text = await res.text();
+    expect(text.split(": keepalive\n\n").length - 1).toBeGreaterThanOrEqual(3);
+    const frames = await collect(new Response(text));
+    expect(statusOf(last(frames))["state"]).toBe("completed");
+  });
+});

@@ -48,12 +48,18 @@ export type AgentOptions = {
   /** Job mode (spec §13.6): same contract, no model endpoint exposed. */
   job?: boolean;
   cancelGrace?: number;
+  /** Milliseconds between SSE keepalive comments on a quiet event stream.
+   *  A model turn or tool call can be silent for minutes; without bytes on
+   *  the wire, idle timeouts on the path cut the stream. */
+  keepaliveMs?: number;
   /** Resume hook invoked before the handler when `session.resumed` is true. */
   onResume?: ResumeHook;
 };
 
 /** Seconds an agent has to stop after `tasks/cancel` (spec §13.5). */
 export const CANCEL_GRACE_SECONDS = 60;
+/** Default interval between SSE keepalive comments. */
+export const KEEPALIVE_MS = 15_000;
 
 type Outcome =
   | { kind: "result"; result: unknown }
@@ -105,6 +111,7 @@ export class Agent {
   private readonly config: unknown;
   private readonly job: boolean;
   private readonly cancelGrace: number;
+  private readonly keepaliveMs: number;
   private onResumeHook: ResumeHook | undefined;
   private readonly operations = new Map<string, Operation>();
   private readonly tasks = new Map<string, Task>();
@@ -118,6 +125,7 @@ export class Agent {
     this.config = opts.config;
     this.job = opts.job ?? false;
     this.cancelGrace = opts.cancelGrace ?? CANCEL_GRACE_SECONDS;
+    this.keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
     this.onResumeHook = opts.onResume;
   }
 
@@ -190,7 +198,10 @@ export class Agent {
   /** Serve the agent until interrupted. Bun-first; falls back to node:http. */
   async serve(host = "0.0.0.0", port = 8080): Promise<void> {
     if (typeof Bun !== "undefined") {
-      Bun.serve({ hostname: host, port, fetch: (req: Request) => this.handleRequest(req) });
+      // idleTimeout 0: Bun's default 10s idle timeout closes an event stream
+      // while the agent waits on a slow model call (the engine then marks
+      // the task lost). Keepalive comments cover any other hop.
+      Bun.serve({ hostname: host, port, idleTimeout: 0, fetch: (req: Request) => this.handleRequest(req) });
       return;
     }
     const server = createServer(async (req, res) => {
@@ -216,6 +227,8 @@ export class Agent {
       }
       res.end();
     });
+    // No per-request deadline: event streams last as long as the task.
+    server.requestTimeout = 0;
     const { promise, resolve } = Promise.withResolvers<void>();
     server.listen(port, host, resolve);
     await promise;
@@ -376,7 +389,14 @@ export class Agent {
                 }
                 const pending = Promise.withResolvers<void>();
                 waiter = pending.resolve;
-                await pending.promise;
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                const quiet = new Promise<"quiet">((resolve) => {
+                  timer = setTimeout(() => resolve("quiet"), this.keepaliveMs);
+                });
+                const woke = await Promise.race([pending.promise, quiet]);
+                clearTimeout(timer);
+                // An SSE comment: ignored by every consumer, keeps the stream warm.
+                if (woke === "quiet") controller.enqueue(new TextEncoder().encode(": keepalive\n\n"));
                 continue;
               }
               if (next === null) {
