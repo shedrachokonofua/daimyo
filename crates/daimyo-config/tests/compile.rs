@@ -439,6 +439,133 @@ async fn latest_resolves_to_the_newest_ready_revision() {
     assert_eq!(resolved, RevisionId::new("r-2").unwrap());
 }
 
+/// D-9: reverting the spec to an earlier revision's content creates nothing
+/// (the hash dedups to that revision), and `latest` must follow the spec back
+/// to it rather than stay on the highest revision number.
+#[tokio::test]
+async fn latest_follows_a_spec_reverted_to_an_earlier_revision() {
+    let store = fresh_store().await;
+    let schemas = InMemorySchemas::new();
+    let image = format!("registry.example/echo@{DIGEST}");
+    let bundles = bundle(&[(1, json!({"n": 1})), (2, json!({"n": 2}))]);
+    let mut outcomes = Vec::new();
+    for (generation, version) in [(1, 1), (2, 2), (3, 1)] {
+        let (outcome, _) = reconcile_agent(
+            &store,
+            &schemas,
+            &org(),
+            &agent_name(),
+            generation,
+            &agent(&image, version),
+            Some(&bundles),
+            &open_config(),
+        )
+        .await
+        .unwrap();
+        outcomes.push(outcome);
+    }
+    assert_eq!(
+        outcomes[2],
+        ReconcileOutcome::Unchanged {
+            revision: RevisionId::new("r-1").unwrap(),
+        },
+        "{outcomes:?}"
+    );
+
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        agent_name().as_str(),
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await
+    .expect("latest");
+    assert_eq!(resolved, RevisionId::new("r-1").unwrap());
+}
+
+/// An agent that declares no endpoints (the §6.3 example) still gets a
+/// `stable` endpoint on `latest`, so tasks can reach it.
+#[tokio::test]
+async fn an_agent_without_endpoints_gets_stable_on_latest() {
+    let store = fresh_store().await;
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.endpoints.clear();
+    reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        Some(&bundle(&[(1, json!({"n": 1}))])),
+        &open_config(),
+    )
+    .await
+    .unwrap();
+
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        agent_name().as_str(),
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await
+    .expect("default stable endpoint");
+    assert_eq!(resolved, RevisionId::new("r-1").unwrap());
+}
+
+/// An endpoint removed from `Agent.spec.endpoints` stops routing: its row is
+/// deleted on the next reconcile, even when the content (and so the revision)
+/// is unchanged.
+#[tokio::test]
+async fn an_endpoint_removed_from_the_spec_is_deleted() {
+    let store = fresh_store().await;
+    let schemas = InMemorySchemas::new();
+    let image = format!("registry.example/echo@{DIGEST}");
+    let bundles = bundle(&[(1, json!({"n": 1}))]);
+    let mut with_canary = agent(&image, 1);
+    with_canary.endpoints.insert(
+        "canary".to_owned(),
+        EndpointSpec {
+            revision: RevisionRef::Pinned(RevisionId::new("r-1").unwrap()),
+            weight: Some(10),
+        },
+    );
+    let without_canary = agent(&image, 1);
+    for (generation, spec) in [(1, &with_canary), (2, &without_canary)] {
+        reconcile_agent(
+            &store,
+            &schemas,
+            &org(),
+            &agent_name(),
+            generation,
+            spec,
+            Some(&bundles),
+            &open_config(),
+        )
+        .await
+        .unwrap();
+        let mut tx = store.engine_tx().await.unwrap();
+        let rows = daimyo_store::endpoints::list(&mut tx, org().as_str(), agent_name().as_str())
+            .await
+            .unwrap();
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+        let expected: &[&str] = if generation == 1 {
+            &["canary", "stable"]
+        } else {
+            &["stable"]
+        };
+        assert_eq!(names, expected, "generation {generation}: {rows:?}");
+        if generation == 2 {
+            assert_eq!(rows[0].canary_revision, None, "{rows:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn canary_weight_boundaries_are_exact() {
     let store = fresh_store().await;
@@ -606,10 +733,22 @@ async fn attestation_flips_the_revision_ready() {
     .expect("attestation inserts");
     tx.commit().await.expect("commit");
 
+    // The controller may run on another replica than the API that recorded
+    // the attestation: the flip is announced so it refreshes the Agent status
+    // at once rather than at its next periodic recheck.
+    let mut gate = store
+        .listen(daimyo_store::attestations::GATE_CHANNEL)
+        .await
+        .expect("listen");
     let changed = daimyo_config::recheck_attestations(&store, &org(), &agent_name(), true)
         .await
         .expect("recheck");
     assert_eq!(changed, 1);
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(10), gate.recv())
+        .await
+        .expect("the gate flip is announced")
+        .expect("listener");
+    assert_eq!(notification.payload(), "seven30/echo");
     let mut tx = store.engine_tx().await.unwrap();
     let row = daimyo_store::revisions::get(&mut tx, "seven30", "echo", revision.as_str())
         .await

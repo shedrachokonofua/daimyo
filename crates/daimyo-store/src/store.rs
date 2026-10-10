@@ -141,6 +141,17 @@ impl Store {
         }
     }
 
+    /// A `LISTEN` connection on `channel`, as the engine role.
+    ///
+    /// The listener opens its own connection rather than holding one of the
+    /// engine pool's, and reconnects on its own; a notification sent while it
+    /// was reconnecting is lost, so callers keep a periodic fallback.
+    pub async fn listen(&self, channel: &str) -> Result<sqlx::postgres::PgListener> {
+        let mut listener = sqlx::postgres::PgListener::connect(&self.engine_url).await?;
+        listener.listen(channel).await?;
+        Ok(listener)
+    }
+
     /// Closes the pools, waiting until every connection returns.
     ///
     /// [`TestDatabase`] holds a clone and calls this on drop, so the drop's

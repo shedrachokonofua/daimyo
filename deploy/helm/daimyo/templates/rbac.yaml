@@ -39,9 +39,12 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- end }}
 ---
-{{- /* Per-org Roles in `<org>-tasks`: pods, exec, logs, grants Secrets and config ConfigMaps only. */ -}}
+{{- /* Per org: Roles in `<org>-tasks` (pods, exec, logs, grants Secrets and
+       config ConfigMaps only) and in the `org-<org>` config namespace
+       (read ConfigMaps: `systemPrompt.configMap` and `configmap://` refs). */ -}}
 {{- range $org := .Values.orgs }}
 {{- $tasks := $org.tasksNamespace | default (printf "%s-tasks" $org.name) }}
+{{- $config := $org.configNamespace | default (printf "org-%s" $org.name) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -80,6 +83,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "daimyo.fullname" $ }}-tasks
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "daimyo.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+---
+# The config namespace: read the ConfigMaps agents and workflows reference
+# (`systemPrompt.configMap`, `configmap://` schema refs).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "daimyo.fullname" $ }}-config
+  namespace: {{ $config }}
+  labels:
+    {{- include "daimyo.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "daimyo.fullname" $ }}-config
+  namespace: {{ $config }}
+  labels:
+    {{- include "daimyo.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "daimyo.fullname" $ }}-config
 subjects:
   - kind: ServiceAccount
     name: {{ include "daimyo.serviceAccountName" $ }}

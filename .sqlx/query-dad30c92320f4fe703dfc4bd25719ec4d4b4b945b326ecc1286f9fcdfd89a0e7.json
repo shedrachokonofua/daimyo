@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE agents\n        SET current_revision = $3\n        WHERE org_id = $1 AND name = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dad30c92320f4fe703dfc4bd25719ec4d4b4b945b326ecc1286f9fcdfd89a0e7"
+}

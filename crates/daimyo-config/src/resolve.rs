@@ -109,7 +109,8 @@ pub(crate) struct ResolvedEndpoint {
 /// `stable` is the endpoint named `stable` or, when absent, the only endpoint
 /// without a weight. A weighted endpoint is the canary of `stable` (§15.3);
 /// its own row still records the revision it pins so it can be addressed by
-/// name. Returns `None` when `revision: latest` has no ready revision yet.
+/// name. Returns `None` when `revision: latest` and the agent's current
+/// revision is not ready (yet): the caller keeps the endpoint's previous row.
 pub(crate) async fn resolve_spec(
     conn: &mut PgConnection,
     org: &str,
@@ -130,32 +131,29 @@ async fn pinned_revision(
 ) -> Result<Option<String>, daimyo_store::StoreError> {
     match revision {
         daimyo_types::crd::RevisionRef::Pinned(id) => Ok(Some(id.to_string())),
-        daimyo_types::crd::RevisionRef::Latest => newest_ready(conn, org, agent).await,
+        daimyo_types::crd::RevisionRef::Latest => current_ready(conn, org, agent).await,
     }
 }
 
-/// The ready revision with the highest `r-<n>` number.
+/// The revision compiled from the agent's current spec, when it is ready.
 ///
-/// `revisions::latest_ready` orders ids as text, which puts `r-10` before `r-2`.
-async fn newest_ready(
+/// Not the highest `r-<n>`: a spec reverted to earlier content dedups to the
+/// earlier revision (§6.2), and `latest` must run what the spec says.
+async fn current_ready(
     conn: &mut PgConnection,
     org: &str,
     agent: &str,
 ) -> Result<Option<String>, daimyo_store::StoreError> {
-    let mut newest: Option<(u32, String)> = None;
-    let mut number = 1u32;
-    while let Ok(id) = RevisionId::from_number(number) {
-        match revisions::get(conn, org, agent, id.as_str()).await? {
-            Some(row) => {
-                if row.ready && newest.as_ref().is_none_or(|(best, _)| number > *best) {
-                    newest = Some((number, row.id));
-                }
-                number += 1;
-            }
-            None => break,
-        }
-    }
-    Ok(newest.map(|(_, id)| id))
+    let Some(current) = daimyo_store::agents::get(conn, org, agent)
+        .await?
+        .and_then(|row| row.current_revision)
+    else {
+        return Ok(None);
+    };
+    Ok(revisions::get(conn, org, agent, &current)
+        .await?
+        .filter(|row| row.ready)
+        .map(|row| row.id))
 }
 
 /// Attaches the canary of `stable` onto the stable endpoint row (§15.3).

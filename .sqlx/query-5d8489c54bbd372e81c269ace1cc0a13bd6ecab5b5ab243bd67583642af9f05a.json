@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT project, name, spec, generation, next_revision\n        FROM agents\n        WHERE org_id = $1 AND name = $2\n        ",
+  "query": "\n        SELECT project, name, spec, generation, next_revision, current_revision\n        FROM agents\n        WHERE org_id = $1\n        ORDER BY name\n        ",
   "describe": {
     "columns": [
       {
@@ -57,11 +57,21 @@
             "name": "next_revision"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "current_revision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agents",
+            "name": "current_revision"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
         "Text"
       ]
     },
@@ -70,8 +80,9 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "ef6c8b2ec771c69838355320d38127ce2fea337bc2dee8c99c73db8121a25a70"
+  "hash": "5d8489c54bbd372e81c269ace1cc0a13bd6ecab5b5ab243bd67583642af9f05a"
 }

@@ -191,9 +191,8 @@ build:
     - cargo build --workspace
 
 # Chart render tests (POSIX sh + awk + helm, alpine/helm image): the S3
-# secret must never render into a ConfigMap. When the peer RevisionAndRbac
-# `helm-rbac` job lands on main, merge the two script lists into one
-# `helm-test` job.
+# secret never renders into a ConfigMap, and the per-org RBAC (spec §18.2)
+# is what the chart promises. No cluster.
 helm-test:
   stage: check
   image:
@@ -201,6 +200,7 @@ helm-test:
     entrypoint: [""]
   script:
     - sh deploy/helm/storage-secret-test.sh
+    - sh deploy/helm/rbac-test.sh
 
 rust-test:
   stage: test

@@ -966,6 +966,7 @@ Multiple installs per cluster (production in `daimyo-system` beside disposable e
 ### 18.2 RBAC for `daimyo-server`
 
 - Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status.
+- In each `org-<org>` config namespace: `configmaps` get/list/watch, so `systemPrompt.configMap` and `configmap://` schema refs resolve.
 - In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create/get (exec runs over a WebSocket, an HTTP GET), `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
 - No cluster-admin; no access to other namespaces.
 

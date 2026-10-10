@@ -76,7 +76,7 @@ pub(crate) async fn render(
                 Err(err) => {
                     conditions.push(not_ready(
                         ConditionReason::PromptRefMissing,
-                        format!("system prompt: {err}"),
+                        format!("system prompt {err}"),
                     ));
                     None
                 }

@@ -198,8 +198,9 @@ config:
 
 # -- Orgs served by this deployment. For each entry the chart creates one
 # Role + RoleBinding in `<org>-tasks` (spec §18.2: pods/exec/log, secrets,
-# configmaps only in task namespaces). `configNamespace` defaults to
-# `org-<name>`, `tasksNamespace` to `<name>-tasks`.
+# configmaps only in task namespaces) and one in the `org-<org>` config
+# namespace (configmaps get/list/watch, for prompt and schema refs).
+# `configNamespace` defaults to `org-<name>`, `tasksNamespace` to `<name>-tasks`.
 orgs:
   - name: seven30
   - name: attaining
@@ -213,7 +214,8 @@ serviceAccount:
   name: daimyo-server
 
 # -- RBAC (spec §18.2). The ClusterRole reads/watches the Daimyo CRDs
-# cluster-wide and patches their status; per-org Roles cover `*-tasks`.
+# cluster-wide and patches their status; per-org Roles cover `*-tasks` and
+# ConfigMap reads in `org-*`.
 rbac:
   create: true
 

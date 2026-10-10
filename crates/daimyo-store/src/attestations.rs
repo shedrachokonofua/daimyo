@@ -119,6 +119,24 @@ pub async fn has_passing(
     Ok(found)
 }
 
+/// The `NOTIFY` channel announcing that an agent's attestation gate flipped
+/// a revision's `Ready` in the store. The controller listens on it to refresh
+/// the `Agent` status at once instead of at its next periodic recheck; the
+/// API replica that recorded the attestation may not be the one running the
+/// controller, so the signal goes through PostgreSQL.
+pub const GATE_CHANNEL: &str = "daimyo_attestation_gate";
+
+/// Announces on [`GATE_CHANNEL`] that `agent`'s gate flipped; the payload is
+/// `<org>/<agent>`. Delivered when the surrounding transaction commits.
+pub async fn notify_gate_changed(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<()> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(GATE_CHANNEL)
+        .bind(format!("{org_id}/{agent}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Lists attestations of an org, newest first, optionally filtered by image digest.
 pub async fn list(
     conn: &mut PgConnection,

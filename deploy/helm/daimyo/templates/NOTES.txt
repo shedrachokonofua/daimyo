@@ -13,4 +13,4 @@ Next:
      Label every Daimyo CR (Org, Project, Agent, ConfigBundle, SandboxClass, Workflow, Policy) with
      `daimyo.shdr.ch/instance: {{ include "daimyo.instance" . }}` (value `config.controller.instance`);
      this install's controller ignores CRs without it.
-  3. `kubectl get tasks-namespaces` RBAC is per-org (`<org>-tasks` RoleBindings from `values.orgs[]`).
+  3. `kubectl get tasks-namespaces` RBAC is per-org (`<org>-tasks` and `org-<org>` RoleBindings from `values.orgs[]`).

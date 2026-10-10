@@ -99,3 +99,27 @@ pub async fn list(conn: &mut PgConnection, org_id: &str, agent: &str) -> Result<
         })
         .collect())
 }
+
+/// Deletes the agent's endpoints whose names are not in `keep`.
+///
+/// The controller mirrors `Agent.spec.endpoints` as a whole, so an endpoint
+/// removed from the spec stops routing. Returns how many rows went.
+pub async fn delete_except(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    keep: &[String],
+) -> Result<u64> {
+    let done = sqlx::query!(
+        r#"
+        DELETE FROM agent_endpoints
+        WHERE org_id = $1 AND agent = $2 AND NOT (name = ANY($3))
+        "#,
+        org_id,
+        agent,
+        keep
+    )
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
+}

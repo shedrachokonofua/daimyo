@@ -153,8 +153,10 @@ pub trait SchemaResolver: Send + Sync {
 /// A failure talking to the schema source, distinct from a missing reference.
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaResolveError {
-    /// The ConfigMap API call failed.
-    #[error("reading configmap {name}/{key}: {source}")]
+    /// The ConfigMap API call failed. The message is one sentence (the API
+    /// status message), not the client's debug dump, because it lands on the
+    /// agent's `Ready` condition.
+    #[error("configmap {name}/{key} could not be read: {}", kube_failure(.source))]
     Kube {
         /// ConfigMap name.
         name: String,
@@ -175,6 +177,23 @@ pub enum SchemaResolveError {
         #[source]
         source: serde_json::Error,
     },
+}
+
+/// Describes a failed ConfigMap read for a condition message.
+fn kube_failure(err: &kube::Error) -> String {
+    match err {
+        kube::Error::Api(status) if status.code == 403 => {
+            "daimyo-server is not allowed to read ConfigMaps in this namespace (403 Forbidden)"
+                .to_owned()
+        }
+        kube::Error::Api(status) if !status.message.is_empty() => {
+            format!("{} ({})", status.message, status.code)
+        }
+        kube::Error::Api(status) => {
+            format!("the API server answered {} {}", status.code, status.reason)
+        }
+        other => other.to_string(),
+    }
 }
 
 /// Resolves schema refs from ConfigMaps in one namespace (P3).
@@ -1080,6 +1099,69 @@ mod tests {
         assert_eq!(
             compiled.config_contents["harness"]["systemPrompt"],
             "Cite every claim."
+        );
+    }
+
+    /// A ConfigMap source the server may not read, as `org-*` was before the
+    /// chart granted `get configmaps` there (D-11).
+    struct ForbiddenConfigMaps;
+
+    #[async_trait]
+    impl SchemaResolver for ForbiddenConfigMaps {
+        async fn resolve_text(
+            &self,
+            name: &str,
+            key: &str,
+        ) -> Result<Option<String>, SchemaResolveError> {
+            let status = kube::core::Status::failure(
+                &format!(
+                    "configmaps \"{name}\" is forbidden: User \"system:serviceaccount:daimyo-system:daimyo-server\" \
+                     cannot get resource \"configmaps\" in API group \"\" in the namespace \"org-qa\""
+                ),
+                "Forbidden",
+            )
+            .with_code(403);
+            Err(SchemaResolveError::Kube {
+                name: name.to_owned(),
+                key: key.to_owned(),
+                source: kube::Error::Api(status.boxed()),
+            })
+        }
+    }
+
+    fn prompt_ref_message(failure: &[Condition]) -> &str {
+        failure
+            .iter()
+            .find(|condition| condition.reason == reason::PROMPT_REF_MISSING)
+            .map(|condition| condition.message.as_str())
+            .unwrap_or_else(|| panic!("no PromptRefMissing in {failure:?}"))
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_missing_prompt_configmap_is_one_clean_sentence() {
+        let mut spec = harness_agent();
+        spec.harness.as_mut().unwrap().system_prompt =
+            Some(PromptSource::ConfigMap(ConfigMapKey {
+                config_map: "d-no-such-cm".to_owned(),
+                key: "prompt.md".to_owned(),
+            }));
+        let missing = compile(&spec).await.expect_err("configmap missing");
+        assert_eq!(
+            prompt_ref_message(&missing),
+            "system prompt configmap d-no-such-cm/prompt.md was not found"
+        );
+        let forbidden = compile_revision(
+            &spec,
+            Some(&json!({})),
+            &ForbiddenConfigMaps,
+            &harness_images(),
+        )
+        .await
+        .expect_err("configmap forbidden");
+        assert_eq!(
+            prompt_ref_message(&forbidden),
+            "system prompt configmap d-no-such-cm/prompt.md could not be read: \
+             daimyo-server is not allowed to read ConfigMaps in this namespace (403 Forbidden)"
         );
     }
 

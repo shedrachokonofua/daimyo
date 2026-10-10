@@ -22,7 +22,7 @@ use daimyo_store::mirror::MirroredKind;
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{
     Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Policy,
-    Project, SandboxClass, Status, Workflow, config_namespace,
+    Project, RevisionRef, SandboxClass, Status, Workflow, config_namespace,
 };
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
@@ -48,6 +48,16 @@ pub enum ReconcileOutcome {
     /// The store already holds a newer generation of the agent than the one
     /// passed, so nothing was compiled and the stored spec was left alone.
     Superseded,
+}
+
+impl ReconcileOutcome {
+    /// The revision the reconciled spec compiled to, unless superseded.
+    pub fn revision(&self) -> Option<&RevisionId> {
+        match self {
+            Self::Unchanged { revision } | Self::Compiled { revision, .. } => Some(revision),
+            Self::Superseded => None,
+        }
+    }
 }
 
 /// The label naming the install whose controller reconciles a CR (§18).
@@ -333,7 +343,17 @@ pub async fn reconcile_agent(
             }
         }
     };
-
+    // `revision: latest` follows the spec's own revision, which a revert to
+    // earlier content dedups to an older id than the newest one (§6.2).
+    if let Some(current) = outcome.revision() {
+        daimyo_store::agents::set_current_revision(
+            &mut tx,
+            org.as_str(),
+            agent_name.as_str(),
+            current.as_str(),
+        )
+        .await?;
+    }
     upsert_endpoints(&mut tx, org.as_str(), agent_name.as_str(), &agent.endpoints).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok((outcome, conditions))
@@ -438,6 +458,14 @@ pub async fn recheck_attestations(
         {
             upsert_endpoints(&mut tx, org.as_str(), agent_name.as_str(), &spec.endpoints).await?;
         }
+        // The controller may run on another replica: tell it the gate moved
+        // so it refreshes the `Agent` status now (delivered on commit).
+        daimyo_store::attestations::notify_gate_changed(
+            &mut tx,
+            org.as_str(),
+            agent_name.as_str(),
+        )
+        .await?;
     }
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok(changed)
@@ -570,12 +598,32 @@ fn parse_revision(id: String) -> Result<RevisionId, ControllerError> {
     })
 }
 
+/// Mirrors the agent's endpoints into the store (§15.3): rows for endpoints
+/// no longer in the spec are deleted. An agent that declares none (the §6.3
+/// example) gets `{stable: {revision: latest}}`, so it is reachable once it
+/// compiles.
 async fn upsert_endpoints(
     conn: &mut PgConnection,
     org: &str,
     agent: &str,
     endpoints: &std::collections::BTreeMap<String, EndpointSpec>,
 ) -> Result<(), ControllerError> {
+    let defaulted;
+    let endpoints = if endpoints.is_empty() {
+        defaulted = std::collections::BTreeMap::from([(
+            "stable".to_owned(),
+            EndpointSpec {
+                revision: RevisionRef::Latest,
+                weight: None,
+            },
+        )]);
+        &defaulted
+    } else {
+        endpoints
+    };
+    // An endpoint removed from the spec must stop routing.
+    let names: Vec<String> = endpoints.keys().cloned().collect();
+    daimyo_store::endpoints::delete_except(conn, org, agent, &names).await?;
     let Some(stable) = endpoints
         .keys()
         .find(|name| name.as_str() == "stable")
@@ -734,19 +782,27 @@ impl Controller {
 /// Re-evaluates the attestation gate on an interval until shutdown (M5, F3).
 ///
 /// Failures are logged and retried on the next tick: a missed tick only
-/// delays `Ready`, and the attestation `POST` route rechecks immediately.
-/// Agents whose status still says `AttestationMissing` are then reconciled
-/// again, so their `Ready` condition follows the store without a spec change.
+/// delays `Ready`. The attestation `POST` route rechecks the store at once
+/// and announces each flip on [`daimyo_store::attestations::GATE_CHANNEL`];
+/// the loop wakes on that too, so the `Agent` status follows within moments
+/// rather than at the next tick. Agents whose status still says
+/// `AttestationMissing` are then reconciled again, so their `Ready` condition
+/// follows the store without a spec change.
 async fn attestation_recheck_loop(
     client: kube::Client,
     store: Store,
     config: ControllerConfig,
     shutdown: CancellationToken,
 ) -> Result<(), ControllerError> {
+    let mut listener = listen_for_gate_changes(&store).await;
     loop {
-        tokio::select! {
+        let ticked = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            () = tokio::time::sleep(config.attestation_recheck_interval) => {}
+            () = tokio::time::sleep(config.attestation_recheck_interval) => true,
+            () = next_gate_change(&mut listener) => false,
+        };
+        if ticked && listener.is_none() {
+            listener = listen_for_gate_changes(&store).await;
         }
         match recheck_all_attestations(&store, config.require_attestations).await {
             Ok(changed) => {
@@ -761,6 +817,30 @@ async fn attestation_recheck_loop(
         {
             tracing::warn!(error = %err, "attestation status refresh failed");
         }
+    }
+}
+
+/// Listens on the attestation gate channel; `None` (logged) when the
+/// listener cannot connect, leaving the interval as the only trigger.
+async fn listen_for_gate_changes(store: &Store) -> Option<sqlx::postgres::PgListener> {
+    match store.listen(daimyo_store::attestations::GATE_CHANNEL).await {
+        Ok(listener) => Some(listener),
+        Err(err) => {
+            tracing::warn!(error = %err, "attestation gate listener failed to start");
+            None
+        }
+    }
+}
+
+/// Resolves on the next gate notification, or never while there is no
+/// listener. A failed listener is dropped; the next tick starts another.
+async fn next_gate_change(listener: &mut Option<sqlx::postgres::PgListener>) {
+    let Some(active) = listener else {
+        return std::future::pending().await;
+    };
+    if let Err(err) = active.recv().await {
+        tracing::warn!(error = %err, "attestation gate listener failed");
+        *listener = None;
     }
 }
 

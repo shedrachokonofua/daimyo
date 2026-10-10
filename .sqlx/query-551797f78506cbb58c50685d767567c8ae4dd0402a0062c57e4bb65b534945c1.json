@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM agent_endpoints\n        WHERE org_id = $1 AND agent = $2 AND NOT (name = ANY($3))\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "551797f78506cbb58c50685d767567c8ae4dd0402a0062c57e4bb65b534945c1"
+}

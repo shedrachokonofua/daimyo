@@ -18,6 +18,9 @@ pub struct AgentRow {
     pub generation: i64,
     /// Next revision number to hand out (already incremented past the last).
     pub next_revision: i32,
+    /// The revision compiled from `spec`, the target of `revision: latest`
+    /// (§6.2). `None` until the spec's first reconcile.
+    pub current_revision: Option<String>,
 }
 
 /// Inserts or updates the mirrored agent row.
@@ -68,7 +71,7 @@ pub async fn upsert(
 pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<AgentRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT project, name, spec, generation, next_revision
+        SELECT project, name, spec, generation, next_revision, current_revision
         FROM agents
         WHERE org_id = $1 AND name = $2
         "#,
@@ -83,6 +86,7 @@ pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Op
         spec: row.spec,
         generation: row.generation,
         next_revision: row.next_revision,
+        current_revision: row.current_revision,
     }))
 }
 
@@ -90,7 +94,7 @@ pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Op
 pub async fn list(conn: &mut PgConnection, org_id: &str) -> Result<Vec<AgentRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT project, name, spec, generation, next_revision
+        SELECT project, name, spec, generation, next_revision, current_revision
         FROM agents
         WHERE org_id = $1
         ORDER BY name
@@ -107,8 +111,35 @@ pub async fn list(conn: &mut PgConnection, org_id: &str) -> Result<Vec<AgentRow>
             spec: row.spec,
             generation: row.generation,
             next_revision: row.next_revision,
+            current_revision: row.current_revision,
         })
         .collect())
+}
+
+/// Records `revision` as the one compiled from the agent's stored spec.
+///
+/// A spec whose content matches an earlier revision (a revert) points back at
+/// that revision, so `revision: latest` follows the spec, not the highest
+/// revision number.
+pub async fn set_current_revision(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    revision: &str,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE agents
+        SET current_revision = $3
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name,
+        revision
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Allocates the next revision number for an agent, atomically incrementing the
