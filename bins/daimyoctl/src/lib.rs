@@ -338,6 +338,14 @@ pub enum SessionsAction {
         /// The session id.
         id: String,
     },
+    /// Fork a session into a new one at a turn (§8.7).
+    Fork {
+        /// The session id.
+        id: String,
+        /// The parent turn the fork ends at; the last queued turn when absent.
+        #[arg(long)]
+        at_turn: Option<u32>,
+    },
 }
 
 /// The `sandbox` subcommands (§14.4).

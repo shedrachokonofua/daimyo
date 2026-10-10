@@ -2844,3 +2844,243 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
     // never started here, so nothing can have launched.
     assert!(backend.specs().is_empty(), "no pod was started");
 }
+
+#[tokio::test]
+async fn forking_a_session_at_a_turn_copies_its_context() {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    // deps_with sets the org bucket; the broker is rebuilt with the server
+    // storage credential so the journal sink can be minted.
+    let deps0 = deps_with(&harness, backend.clone(), true).await;
+    let storage = daimyo_archive::StorageConfig::from_env();
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    let broker = Arc::new(Broker::new(
+        harness.keys.clone(),
+        issuer,
+        BrokerConfig {
+            litellm_upstream: Url::parse("http://litellm.test").unwrap(),
+            api_upstream: Url::parse("http://daimyo.test").unwrap(),
+            git_upstream: Url::parse("http://git.test").unwrap(),
+            tool_approval_timeout_secs: 0,
+            storage: Some(daimyo_broker::S3Upstream {
+                endpoint: storage.endpoint.parse().unwrap(),
+                access_key_id: storage.access_key_id,
+                secret_access_key: storage.secret_access_key,
+                region: storage.region,
+            }),
+        },
+        Arc::new(StaticSecrets::new()),
+    ));
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: backend.clone(),
+        broker,
+        archive: deps0.archive.clone(),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: deps0.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    // The journal the session's sidecar streamed: two turns of events and a
+    // state chain whose increment belongs to turn 2.
+    let parent_prefix =
+        daimyo_archive::journal::session_prefix("marrow", "marrow", created.id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let put = |key: String, value: Value| {
+        let stores = stores.clone();
+        async move {
+            daimyo_archive::journal::write_object(
+                &stores,
+                "daimyo-dev",
+                &key,
+                bytes::Bytes::from(serde_json::to_vec(&value).unwrap()),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    put(
+        format!("{parent_prefix}events-000000000001.jsonl"),
+        json!({"lines": 1}),
+    )
+    .await;
+    put(
+        format!("{parent_prefix}state/base-1.tar.zst"),
+        json!({"base": 1}),
+    )
+    .await;
+    put(
+        format!("{parent_prefix}state/inc-1-1.tar.zst"),
+        json!({"inc": 1}),
+    )
+    .await;
+    put(
+        format!("{parent_prefix}manifest.json"),
+        json!({
+            "version": 1,
+            "lastSequence": 4,
+            "segments": [
+                {"key": format!("{parent_prefix}events-000000000001.jsonl"), "firstSequence": 1, "lastSequence": 2, "turn": 1},
+                {"key": format!("{parent_prefix}events-000000000003.jsonl"), "firstSequence": 3, "lastSequence": 4, "turn": 2}
+            ],
+            "chains": [{
+                "generation": 1,
+                "base": {"key": format!("{parent_prefix}state/base-1.tar.zst"), "bytes": 1, "sha256": "00", "turn": 1},
+                "increments": [{"key": format!("{parent_prefix}state/inc-1-1.tar.zst"), "bytes": 1, "sha256": "01", "turn": 2}]
+            }],
+            "updated": "2026-10-10T00:00:00Z"
+        }),
+    )
+    .await;
+
+    // Fork at turn 1.
+    let forked = sessions
+        .fork(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::fork::ForkSession {
+                at_turn: Some(1),
+                idempotency_key: "fork-1".into(),
+            },
+        )
+        .await
+        .expect("forked");
+    assert_ne!(forked.id, created.id, "the fork is a new session");
+    assert_eq!(forked.state, SessionState::Cold, "a fork starts cold");
+    assert_eq!(forked.owner, harness.principal().sub());
+
+    let row = harness.row(&forked.id).await;
+    assert_eq!(row.forked_from.as_deref(), Some(created.id.as_str()));
+    assert_eq!(row.forked_at_turn, Some(1));
+    assert_eq!(
+        row.next_turn, 2,
+        "the fork's turns continue after the fork point"
+    );
+
+    // The fork's manifest: the parent's objects, filtered to turn 1 — the
+    // turn-2 increment and segment are gone, the sequence ends at 2.
+    let fork_prefix =
+        daimyo_archive::journal::session_prefix("marrow", "marrow", forked.id.as_str());
+    let manifest = daimyo_archive::journal::read_object(
+        &stores,
+        "daimyo-dev",
+        &format!("{fork_prefix}manifest.json"),
+    )
+    .await
+    .expect("read")
+    .expect("the fork wrote its manifest");
+    let manifest: daimyo_archive::journal::Manifest =
+        serde_json::from_slice(&manifest).expect("manifest");
+    assert_eq!(manifest.last_sequence, 2);
+    assert!(
+        manifest.segments.is_empty(),
+        "a fork starts its own segments"
+    );
+    let chain = manifest.restore_chain().expect("a chain");
+    assert!(
+        chain.increments.is_empty(),
+        "the turn-2 increment is not copied"
+    );
+    assert!(
+        chain.base.key.starts_with(&parent_prefix),
+        "the parent's immutable object is shared, not copied"
+    );
+
+    // The fork's first turn: it restores the copied chain and carries the
+    // parent's turn 1 as history.
+    send(&sessions, &harness, &forked.id, 3).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &forked.id, |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let launches: Vec<_> = backend
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.journal_restore.is_some())
+        .collect();
+    assert_eq!(
+        launches.len(),
+        1,
+        "the fork's launch restores its journal chain"
+    );
+    assert!(
+        launches[0].restore.is_none(),
+        "no snapshot restore beside the journal"
+    );
+    let sink = launches[0]
+        .grants
+        .journal
+        .as_ref()
+        .expect("the forked pod journals on");
+    assert_eq!(sink.prefix, fork_prefix);
+    assert_eq!(
+        sink.start_sequence, 3,
+        "the fork continues the parent's sequence"
+    );
+
+    let resumed: Vec<_> = backend
+        .messages()
+        .into_iter()
+        .filter_map(|message| message.task.session)
+        .filter(|session| session.id == forked.id && session.resumed)
+        .collect();
+    assert_eq!(resumed.len(), 1, "the fork's first turn resumes");
+    assert_eq!(
+        resumed[0].turn, 2,
+        "the fork numbers its own turns after the fork point"
+    );
+    let history = resumed[0].history.as_ref().expect("history");
+    assert!(
+        history.iter().any(|entry| entry.turn == 1
+            && entry.role == daimyo_types::contract::SessionRole::User
+            && entry
+                .input
+                .as_ref()
+                .and_then(|input| input.get("n"))
+                .and_then(Value::as_i64)
+                == Some(1)),
+        "the parent's turn 1 is the fork's context: {history:?}"
+    );
+    assert!(
+        !history.iter().any(|entry| entry
+            .input
+            .as_ref()
+            .and_then(|input| input.get("n"))
+            .and_then(Value::as_i64)
+            == Some(2)),
+        "turn 2 is past the fork point and is not copied"
+    );
+
+    // The parent is untouched and keeps its own turns.
+    let parent_row = harness.row(&created.id).await;
+    assert_eq!(parent_row.next_turn, 3, "the parent's numbering is its own");
+    assert!(parent_row.forked_from.is_none());
+}

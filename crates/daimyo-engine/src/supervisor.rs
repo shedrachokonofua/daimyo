@@ -39,7 +39,7 @@ const LAUNCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between two launch attempts the cluster had no capacity for.
 const LAUNCH_RETRY_MAX: Duration = Duration::from_secs(15);
 /// How often a durable task's sidecar archives its journal (§8.7).
-const JOURNAL_INTERVAL_SECS: u64 = 5;
+pub(crate) const JOURNAL_INTERVAL_SECS: u64 = 5;
 
 /// Outcome of supervising one task.
 #[derive(Debug)]

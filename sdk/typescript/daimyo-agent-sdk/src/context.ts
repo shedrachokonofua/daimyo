@@ -26,6 +26,25 @@ export type SessionScope = {
   history: SessionHistoryEntry[];
 };
 
+/** The tool call a crash interrupted, as the resumed agent receives it (spec §8.7). */
+export type InterruptedToolCall = {
+  id: string;
+  name: string;
+  args: unknown;
+  /** The MCP grant the call targeted, when it was an MCP tool. */
+  server?: string;
+  /** Any output already journaled for the call. */
+  output?: unknown;
+};
+/** The `resume` object of a relaunched durable task (spec §8.7). */
+export type TaskResumeScope = {
+  /** The sequence of the last event the journal committed. */
+  lastEvent: number;
+  /** The tool call the crash interrupted, when one was in flight. */
+  interrupted?: InterruptedToolCall;
+  /** The journal's location in the org bucket. */
+  journal: string;
+};
 /** The `task` object of the message data part (spec §13.2). */
 export type TaskScope = {
   id: string;
@@ -39,6 +58,8 @@ export type TaskScope = {
   trigger: Trigger;
   /** Present only for turns of a session-enabled agent (spec §11a.4). */
   session?: SessionScope;
+  /** Present only on the relaunch of a durable task (spec §8.7). */
+  resume?: TaskResumeScope;
 };
 
 /** Validate the `task` object of a message data part; throws on mismatch. */
@@ -74,6 +95,7 @@ export function parseTaskScope(data: unknown): TaskScope {
     deadline: rec["deadline"] as string,
     trigger: { kind: trigger["kind"] as string, by: trigger["by"] as string },
     session: rec["session"] === undefined ? undefined : parseSessionScope(rec["session"]),
+    resume: rec["resume"] === undefined ? undefined : parseResumeScope(rec["resume"]),
   };
 }
 
@@ -143,6 +165,8 @@ export class TaskContext {
   readonly task: TaskScope;
   /** The session this turn belongs to, or `undefined` for one-shot tasks (§11a.4). */
   readonly session: SessionScope | undefined;
+  /** The resume context of a relaunched durable task, or `undefined` (§8.7). */
+  readonly resume: TaskResumeScope | undefined;
   readonly config: unknown;
   readonly taskId: string;
   /** Aborted when `tasks/cancel` arrives for this task. */
@@ -160,6 +184,7 @@ export class TaskContext {
   }) {
     this.task = opts.task;
     this.session = opts.task.session;
+    this.resume = opts.task.resume;
     this.config = opts.config;
     this.job = opts.job;
     this.taskId = opts.taskId;
@@ -207,4 +232,35 @@ export class TaskContext {
     this.signal.addEventListener("abort", () => resolve(), { once: true });
     await promise;
   }
+}
+
+/** Validate the `resume` object of a relaunched durable task; throws on mismatch. */
+export function parseResumeScope(data: unknown): TaskResumeScope {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new Error("resume is not a valid resume scope: must be an object");
+  }
+  const rec = data as Record<string, unknown>;
+  if (typeof rec["lastEvent"] !== "number" || !Number.isInteger(rec["lastEvent"])) {
+    throw new Error("resume is not a valid resume scope: lastEvent must be an integer");
+  }
+  if (typeof rec["journal"] !== "string") {
+    throw new Error("resume is not a valid resume scope: journal must be a string");
+  }
+  const interrupted = rec["interrupted"];
+  if (interrupted !== undefined) {
+    if (
+      typeof interrupted !== "object" ||
+      interrupted === null ||
+      Array.isArray(interrupted) ||
+      typeof (interrupted as Record<string, unknown>)["id"] !== "string" ||
+      typeof (interrupted as Record<string, unknown>)["name"] !== "string"
+    ) {
+      throw new Error("resume is not a valid resume scope: interrupted needs id and name");
+    }
+  }
+  return {
+    lastEvent: rec["lastEvent"] as number,
+    interrupted: interrupted as InterruptedToolCall | undefined,
+    journal: rec["journal"] as string,
+  };
 }

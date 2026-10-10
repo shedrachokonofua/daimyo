@@ -746,6 +746,21 @@ pub async fn sessions(
                 println!("session {} upgraded", session.id);
             }
         }
+        SessionsAction::Fork { id, at_turn } => {
+            let body = match at_turn {
+                Some(at_turn) => serde_json::json!({ "atTurn": at_turn }),
+                None => serde_json::json!({}),
+            };
+            let key = ulid::Ulid::generate().to_string();
+            let session: SessionDoc = client
+                .post_with_key(&format!("/v1/sessions/{id}:fork"), Some(&body), &key)
+                .await?;
+            if format == Format::Json {
+                print_json(&session, format);
+            } else {
+                println!("forked {id} into {}", session.id);
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

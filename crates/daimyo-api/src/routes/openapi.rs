@@ -45,6 +45,7 @@ use crate::state::ApiState;
         crate::routes::sessions::session_events,
         crate::routes::sessions::close_session,
         crate::routes::sessions::upgrade_session,
+        crate::routes::sessions::fork_session,
         crate::routes::datasets::list_datasets,
         crate::routes::datasets::put_dataset,
         crate::routes::datasets::get_dataset,

@@ -400,10 +400,30 @@ impl Guard {
                 return Ok(None);
             }
         };
-        let restore = self.restore_url().await?;
-        let resumed = restore.is_some();
+        let journal_manifest = self.journal_manifest().await;
+        let journal_restore = match &journal_manifest {
+            Some(manifest) => {
+                crate::journal::restore(
+                    &self.deps,
+                    &self.bucket().await?,
+                    &self.journal_prefix(),
+                    manifest,
+                )
+                .await
+            }
+            None => None,
+        };
+        // A fork restores its copied journal chain; otherwise the saved
+        // workspace snapshot remains the cold path (§11a.2, §8.7).
+        let restore = if journal_restore.is_some() {
+            None
+        } else {
+            self.restore_url().await?
+        };
+        let resumed = restore.is_some() || journal_restore.is_some();
         let (inputs, presigned) = self.next_turn_inputs().await?;
-        let spec = self.launch_spec(set.file, restore, presigned)?;
+        let set = self.with_journal_sink(set, &journal_manifest).await;
+        let spec = self.launch_spec(set.file, restore, journal_restore, presigned)?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
@@ -948,7 +968,16 @@ impl Guard {
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(u32::try_from(count).unwrap_or(1))
+        // A fork numbers its turns after the parent's fork point, so the
+        // transcript it replays stays monotone (§8.7).
+        let offset = self
+            .row
+            .forked_from
+            .as_ref()
+            .and(self.row.forked_at_turn)
+            .unwrap_or(0)
+            .max(0) as u32;
+        Ok(u32::try_from(count).unwrap_or(1) + offset)
     }
 
     /// The transcript, oldest turns dropped until it fits 256 KiB (§11a.4).
@@ -960,14 +989,44 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        let rows = sqlx::query!(
+        // A forked session replays the parent's turns up to the fork point
+        // before its own, so the transcript the agent sees is the context the
+        // fork copied (§8.7).
+        /// One turn's transcript fields; both queries below map into it, so
+        // the parent's rows and the session's own can share one vec.
+        struct TurnRow {
+            input: Value,
+            result: Option<Value>,
+        }
+        let mut rows: Vec<TurnRow> = Vec::new();
+        if let (Some(from), Some(at_turn)) = (&self.row.forked_from, self.row.forked_at_turn) {
+            let parent = sqlx::query!(
+                "SELECT input, result, created_at FROM tasks WHERE session_id = $1 AND state NOT IN ('pending') \
+                 ORDER BY created_at, id LIMIT $2",
+                from,
+                i64::from(at_turn),
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            rows.extend(parent.into_iter().map(|row| TurnRow {
+                input: row.input,
+                result: row.result,
+            }));
+        }
+        let own = sqlx::query!(
             "SELECT input, result, created_at FROM tasks WHERE session_id = $1 AND state NOT IN ('pending') \
-             ORDER BY created_at",
+             ORDER BY created_at, id LIMIT $2",
             session.as_str(),
+            i64::MAX,
         )
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        rows.extend(own.into_iter().map(|row| TurnRow {
+            input: row.input,
+            result: row.result,
+        }));
         let mut entries = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let turn = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -1006,6 +1065,57 @@ impl Guard {
     }
 
     /// A presigned GET for the saved workspace, when the session has one.
+    /// The journal prefix of this session (§8.7).
+    fn journal_prefix(&self) -> String {
+        daimyo_archive::journal::session_prefix(&self.row.project, &self.row.agent, &self.row.id)
+    }
+
+    /// The session's journal manifest, when it has one.
+    async fn journal_manifest(&self) -> Option<daimyo_archive::journal::Manifest> {
+        let bucket = self.bucket().await.ok()?;
+        crate::journal::read_manifest(&self.deps, &bucket, &self.journal_prefix()).await
+    }
+
+    /// Attaches the journal sink to a freshly minted set: session pods
+    /// journal continuously (§8.7), so a crash mid-turn and a fork both have
+    /// the context. A sink that cannot be built launches the pod without a
+    /// journal; the warning names why.
+    async fn with_journal_sink(
+        &self,
+        mut set: MintedSet,
+        manifest: &Option<daimyo_archive::journal::Manifest>,
+    ) -> MintedSet {
+        let start_sequence = manifest.as_ref().map_or(1, |m| m.last_sequence + 1);
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            warn!("no session journal sink: the store is unreachable");
+            return set;
+        };
+        let context = match self.grant_context(self.row.expires_at) {
+            Ok(context) => context,
+            Err(err) => {
+                warn!(error = %err, "no session journal sink: the grant context is unreadable");
+                return set;
+            }
+        };
+        match self
+            .deps
+            .broker
+            .journal_sink(
+                &mut tx,
+                &context,
+                self.journal_prefix(),
+                crate::supervisor::JOURNAL_INTERVAL_SECS,
+                start_sequence,
+                None,
+            )
+            .await
+        {
+            Ok(sink) => set.file = set.file.clone().with_journal(sink),
+            Err(err) => warn!(error = %err, "no session journal sink"),
+        }
+        set
+    }
+
     async fn restore_url(&self) -> Result<Option<url::Url>, String> {
         let Some(key) = &self.row.workspace_ref else {
             return Ok(None);
@@ -1414,6 +1524,7 @@ impl Guard {
         &self,
         grants: GrantsFile,
         restore: Option<url::Url>,
+        journal_restore: Option<daimyo_launcher::JournalRestore>,
         files: Option<String>,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
         let context = self.grant_context(self.row.expires_at)?;
@@ -1428,7 +1539,7 @@ impl Guard {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.org()?),
             restore,
-            journal_restore: None,
+            journal_restore,
             files,
             workspace_readonly_in_sidecar: true,
         })

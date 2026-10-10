@@ -408,7 +408,12 @@ pub async fn session_action(
     state: State<Arc<ApiState>>,
     principal: axum::Extension<daimyo_types::principal::Principal>,
     Path(session): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
+    if session.ends_with(":fork") {
+        return fork_session(state, principal, Path(session), headers, body).await;
+    }
     if session.ends_with(":upgrade") {
         upgrade_session(state, principal, Path(session)).await
     } else {
@@ -593,4 +598,77 @@ fn sse_frame(event: &daimyo_types::events::CloudEvent) -> String {
 /// An SSE comment, used for stream-level notices.
 fn sse_comment(text: &str) -> String {
     format!(": {text}\n\n")
+}
+
+/// The body of `POST /v1/sessions/{id}:fork` (§8.7).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSessionRequest {
+    /// The parent turn the fork's context ends at; the parent's last queued
+    /// turn when absent.
+    #[serde(default)]
+    pub at_turn: Option<u32>,
+}
+
+/// `POST /v1/sessions/{id}:fork`.
+///
+/// Copies the session's workspace and journal up to a turn into a new
+/// session that continues independently (§8.7).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:fork",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = ForkSessionRequest,
+    responses(
+        (status = 200, description = "The forked session.", body = SessionDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "atTurn is outside the parent's turns, or the Idempotency-Key is missing.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn fork_session(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(session) = action_target(&session, ":fork") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let request: ForkSessionRequest = if body.is_empty() {
+        ForkSessionRequest { at_turn: None }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                return crate::problem_response(
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("the body is not a fork request: {error}")),
+                );
+            }
+        }
+    };
+    match state
+        .sessions()
+        .fork(
+            &principal,
+            &session,
+            &daimyo_engine::session::fork::ForkSession {
+                at_turn: request.at_turn,
+                idempotency_key: key,
+            },
+        )
+        .await
+    {
+        Ok(view) => Json(session_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
 }

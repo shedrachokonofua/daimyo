@@ -16,6 +16,8 @@
 // session signature for no runtime gain, as it would in admission.
 #![allow(clippy::result_large_err)]
 
+pub mod fork;
+pub use fork::ForkSession;
 mod supervise;
 mod transcript;
 

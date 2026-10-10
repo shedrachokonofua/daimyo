@@ -86,3 +86,16 @@ export function mcpServers(): McpServer[] | undefined {
   }
   return parsed as McpServer[];
 }
+
+/** `1` when the pod journals its progress to the sidecar (spec §8.7). */
+export const JOURNAL = "DAIMYO_JOURNAL";
+
+/** Whether this pod journals (§8.7): the engine sets `DAIMYO_JOURNAL=1`. */
+export function journalEnabled(): boolean {
+  return process.env[JOURNAL] === "1";
+}
+
+/** The sidecar's journal endpoint on the readiness port (§8.7). */
+export function journalUrl(): string {
+  return "http://127.0.0.1:15000/journal/events";
+}
