@@ -134,6 +134,15 @@ impl FakeLauncher {
         }
     }
 
+    /// Kills the task's VM: the task ends Lost with no result (§8.5).
+    fn lose(&self, task: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Lost;
+            existing.output = Value::Null;
+        }
+    }
+
     /// Stops holding an operation, so later starts of it complete immediately.
     fn release(&self, key: &str) {
         self.inner
@@ -725,4 +734,86 @@ async fn a_deterministic_key_collision_is_an_error() {
         2,
         "no task for the collision"
     );
+}
+
+#[tokio::test]
+async fn a_lost_runner_is_restarted_and_replays_without_duplicate_calls() {
+    let world = World::new(&[("siege/echo", json!({"echoed": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
+    world
+        .mirror(
+            "audit",
+            script_spec(
+                "const first = await agent('siege/echo', {n: 1});
+             const second = await agent('siege/echo', {n: 2});
+             return {first, second};",
+            ),
+        )
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+
+    let first_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let first = report(&world, &run, ".", 0, None, echo_call(1)).await;
+    assert!(first.done, "the first call finished");
+    assert_eq!(world.launcher.starts().len(), 2, "runner plus one call");
+
+    // The runner VM dies: its task is lost without a result, and the engine
+    // restarts the script as the next attempt (§11.5 Durability).
+    world.launcher.lose(&first_task);
+    world.drain(&run, 4).await;
+    let second_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    assert_ne!(second_task, first_task, "the engine started a new runner");
+
+    // The restarted runner replays the finished call from its stored step and
+    // does not start a second echo task for it.
+    let again = report(&world, &run, ".", 0, None, echo_call(1)).await;
+    assert_eq!(again, first, "the replay returned the stored output");
+    assert_eq!(
+        world.launcher.starts().len(),
+        3,
+        "the replay started nothing"
+    );
+
+    // The script continues past the replay: the second call runs fresh and
+    // the new runner's result becomes the run's output.
+    let second = report(&world, &run, ".", 1, None, echo_call(2)).await;
+    assert!(second.done, "the second call finished");
+    assert_eq!(world.launcher.starts().len(), 4, "one echo per call");
+    world.launcher.complete(
+        &second_task,
+        json!({"first": {"echoed": true}, "second": {"echoed": true}}),
+    );
+    let state = world.drain(&run, 4).await;
+    assert_eq!(state, WorkflowRunState::Succeeded);
+
+    // The lost attempt is recorded failed and the restart succeeded.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = workflow_steps::list_by_run(&mut tx, &run)
+        .await
+        .expect("steps");
+    drop(tx);
+    let attempts: Vec<(i32, WorkflowStepState)> = rows
+        .iter()
+        .filter(|row| row.step_path == "script")
+        .map(|row| (row.attempt, row.state))
+        .collect();
+    assert_eq!(
+        attempts,
+        vec![
+            (1, WorkflowStepState::Failed),
+            (2, WorkflowStepState::Succeeded)
+        ],
+        "the lost attempt failed and the restart succeeded"
+    );
+}
+
+fn echo_call(n: i64) -> ScriptCall {
+    ScriptCall::Agent {
+        agent: "siege".to_owned(),
+        operation: "echo".to_owned(),
+        input: json!({"n": n}),
+        endpoint: None,
+        timeout: None,
+    }
 }

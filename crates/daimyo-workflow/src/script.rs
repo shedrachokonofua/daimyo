@@ -132,7 +132,7 @@ pub async fn report_call(
 ) -> Result<ScriptCallOutcome, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
     let run = running_script(&mut tx, run_id).await?;
-    authorize_runner(principal, &run)?;
+    authorize_runner(&mut tx, principal, &run).await?;
     let spec = engine::load_spec(&mut tx, &run).await?;
     let script = spec
         .script
@@ -183,6 +183,17 @@ pub async fn start_runner(
     {
         return Ok(());
     }
+    start_runner_attempt(conn, deps, run, spec, 1).await
+}
+
+/// Starts attempt `attempt` of the runner and records its step row.
+async fn start_runner_attempt(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    attempt: i32,
+) -> Result<(), Problem> {
     let script = spec
         .script
         .as_ref()
@@ -200,7 +211,7 @@ pub async fn start_runner(
                 operation: OperationName::new(RUNNER_OPERATION).map_err(into_problem)?,
                 input: input.clone(),
                 endpoint: None,
-                idempotency_key: launcher::idempotency_key(&run.id, RUNNER_STEP, 1),
+                idempotency_key: launcher::idempotency_key(&run.id, RUNNER_STEP, attempt),
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
             },
         )
@@ -211,7 +222,7 @@ pub async fn start_runner(
         RUNNER_STEP,
         RUNNER_STEP,
         "script",
-        1,
+        attempt,
         Some(input),
         Some(engine::StepTask {
             id: started.id.to_string(),
@@ -223,24 +234,47 @@ pub async fn start_runner(
     .await
 }
 
+/// Restarts the script after the runner VM died (§11.5 Durability).
+///
+/// A lost runner task never delivered the script's result, so the run cannot
+/// proceed or end from it. The lost attempt is recorded failed and a fresh
+/// runner task starts as the next attempt; the replay in `report_call` then
+/// returns each finished call's stored output and re-attaches to the calls
+/// still running, so no agent runs twice. Restarts are bounded by the run's
+/// deadline: `advance` ends a run whose deadline passed before driving the
+/// script again.
+pub async fn restart_runner(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    lost: &WorkflowStepRow,
+) -> Result<(), Problem> {
+    engine::fail_step(
+        conn,
+        run,
+        lost,
+        "the runner VM died; the engine restarts the script",
+    )
+    .await?;
+    start_runner_attempt(conn, deps, run, spec, lost.attempt + 1).await
+}
+
 /// Completes a script run from the runner's result (§11.5).
 ///
-/// The engine calls this when the runner task reaches a terminal state. A
-/// succeeded runner's `result` becomes the workflow run's output; anything
-/// else fails the run.
+/// The engine calls this when the runner task of attempt `runner` reaches a
+/// terminal state. A succeeded runner's `result` becomes the workflow run's
+/// output; anything else fails the run.
 pub async fn finish_from_runner(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
+    runner: &WorkflowStepRow,
     state: TaskState,
     value: Option<&Value>,
 ) -> Result<(), Problem> {
-    let row = workflow_steps::get(conn, &run.id, RUNNER_STEP, 1)
-        .await
-        .map_err(into_problem)?
-        .ok_or_else(|| into_problem("the script runner step is missing"))?;
     if state == TaskState::Succeeded {
         let output = value.cloned().unwrap_or(Value::Null);
-        engine::complete_step(conn, run, &row, &output).await?;
+        engine::complete_step(conn, run, runner, &output).await?;
         engine::finish_run(
             conn,
             run,
@@ -252,7 +286,7 @@ pub async fn finish_from_runner(
         .await?;
     } else {
         let error = format!("workflow-runner {state}");
-        engine::fail_step(conn, run, &row, &error).await?;
+        engine::fail_step(conn, run, runner, &error).await?;
         engine::finish_run(
             conn,
             run,
@@ -330,14 +364,36 @@ async fn running_script(conn: &mut PgConnection, run_id: &str) -> Result<Workflo
 }
 
 /// Only the runner task of this run may report its calls (§11.5).
-fn authorize_runner(principal: &Principal, run: &WorkflowRunRow) -> Result<(), Problem> {
-    match principal {
-        Principal::Task { org, task, .. } if org.as_str() == run.org_id => {
-            let _ = task;
+///
+/// The principal must name the task of one of the run's runner-step attempts;
+/// a task of another run, or one this run never started, is denied.
+async fn authorize_runner(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    run: &WorkflowRunRow,
+) -> Result<(), Problem> {
+    let denied = || {
+        Problem::new(ProblemKind::PolicyDenied)
+            .with_detail("only the workflow-runner task may report script calls")
+    };
+    let Principal::Task { org, task, .. } = principal else {
+        return Err(denied());
+    };
+    if org.as_str() != run.org_id {
+        return Err(denied());
+    }
+    let step = workflow_steps::find_by_task(conn, task.as_str())
+        .await
+        .map_err(into_problem)?;
+    match step {
+        Some(step)
+            if step.workflow_run_id == run.id
+                && step.step_path == RUNNER_STEP
+                && step.org_id == run.org_id =>
+        {
             Ok(())
         }
-        _ => Err(Problem::new(ProblemKind::PolicyDenied)
-            .with_detail("only the workflow-runner task may report script calls")),
+        _ => Err(denied()),
     }
 }
 
@@ -631,7 +687,7 @@ pub async fn poll_call(
 ) -> Result<ScriptCallOutcome, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
     let run = running_script(&mut tx, run_id).await?;
-    authorize_runner(principal, &run)?;
+    authorize_runner(&mut tx, principal, &run).await?;
     let row = workflow_steps::get(&mut tx, run_id, step_path, 1)
         .await
         .map_err(into_problem)?

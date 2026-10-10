@@ -551,7 +551,10 @@ async fn drive_script(
     rows: &[WorkflowStepRow],
     orphans: &mut Vec<Orphan>,
 ) -> Result<bool, Problem> {
-    let runner = rows.iter().find(|row| row.step_path == script::RUNNER_STEP);
+    let runner = rows
+        .iter()
+        .filter(|row| row.step_path == script::RUNNER_STEP)
+        .max_by_key(|row| row.attempt);
     let Some(runner) = runner else {
         script::start_runner(conn, deps, run, spec).await?;
         return Ok(true);
@@ -567,7 +570,15 @@ async fn drive_script(
     if !state.is_terminal() {
         return Ok(false);
     }
-    script::finish_from_runner(conn, run, state, value.as_ref()).await?;
+    if state == TaskState::Lost {
+        // The runner VM died, so the script never delivered its result (§11.5
+        // Durability). Restart it: the replay returns each finished call's
+        // stored output and re-attaches to the calls still running, and the
+        // run's deadline bounds the restarts.
+        script::restart_runner(conn, deps, run, spec, runner).await?;
+        return Ok(true);
+    }
+    script::finish_from_runner(conn, run, runner, state, value.as_ref()).await?;
     // The run ending cancels nothing of its own: child tasks belong to the
     // script's call steps, which finish_run stops.
     let _ = orphans;
