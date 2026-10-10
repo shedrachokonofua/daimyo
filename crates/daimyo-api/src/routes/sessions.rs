@@ -529,6 +529,7 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
             revision: turn.task.revision.clone(),
             state: turn.task.state,
             failure_reason: turn.task.failure_reason,
+            failure_message: turn.task.failure_message.clone(),
             result: turn.task.result.clone(),
             blocked: turn.task.blocked.clone(),
             created_at: turn.task.created_at,

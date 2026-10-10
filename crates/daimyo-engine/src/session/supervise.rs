@@ -447,9 +447,16 @@ impl Guard {
                     ..TaskPatch::default()
                 },
             ),
-            Terminal::Failed { .. } => (
-                TaskInput::AgentFailed,
+            // An agent stopped by its model budget reports `budget` (§8.6);
+            // every other failure is the agent's own error. Its message is
+            // the turn's failure message either way.
+            Terminal::Failed { message, reason } => (
+                match reason {
+                    Some(FailureReason::Budget) => TaskInput::BudgetExceeded,
+                    _ => TaskInput::AgentFailed,
+                },
                 TaskPatch {
+                    failure_message: (!message.is_empty()).then(|| message.clone()),
                     ended: true,
                     ..TaskPatch::default()
                 },
@@ -1254,6 +1261,8 @@ fn agent_env(
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
     }
+    // One local reverse-proxy URL per `http` grant (§9.1, §13.3).
+    vars.extend(env::http_grant_vars(&grants.grants));
     vars
 }
 

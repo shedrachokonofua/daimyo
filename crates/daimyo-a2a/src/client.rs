@@ -8,6 +8,7 @@
 use std::pin::Pin;
 
 use daimyo_types::contract::{AgentEvent, Blocked, TaskMessage};
+use daimyo_types::task::FailureReason;
 use futures::{Stream, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
@@ -45,10 +46,15 @@ pub enum Terminal {
     Result(Value),
     /// `{"blocked": {"reason", "details"}}`; the engine maps this to `needs_review`.
     Blocked(Blocked),
-    /// Task state `failed` or `rejected`; the engine maps this to `agent_error`.
+    /// Task state `failed` or `rejected`; the engine maps this to `agent_error`,
+    /// or to `budget` when the agent reports that reason.
     Failed {
         /// The agent's explanation, when it sent one.
         message: String,
+        /// The failure reason the agent reported in the data part's
+        /// `reason`; only `budget` is recognised (§8.6), anything else is
+        /// `None`.
+        reason: Option<FailureReason>,
     },
     /// Task state `canceled`.
     Canceled,
@@ -210,12 +216,21 @@ impl A2aClient {
         }
     }
 
+    /// Opens a streaming call.
+    ///
+    /// An agent may refuse the call with a plain JSON-RPC error instead of an
+    /// event stream (for example an operation it does not implement); that
+    /// answer is the agent's own verdict, so it surfaces as [`A2aError::Rpc`]
+    /// with the agent's message, never as a transport or framing failure.
     async fn stream<P: Serialize>(&self, method: &str, params: &P) -> Result<A2aStream, A2aError> {
         let request = JsonRpcRequest::new(self.request_id(), method, params);
         let response = self.post(&request).send().await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
+            if let Some(error) = rpc_error(&body) {
+                return Err(error);
+            }
             let body = body.chars().take(512).collect();
             return Err(A2aError::Status { status, body });
         }
@@ -226,6 +241,12 @@ impl A2aClient {
             .unwrap_or("")
             .to_owned();
         if !content_type.starts_with("text/event-stream") {
+            if content_type.starts_with("application/json") {
+                let body = response.text().await.unwrap_or_default();
+                if let Some(error) = rpc_error(&body) {
+                    return Err(error);
+                }
+            }
             return Err(A2aError::Malformed(format!(
                 "expected text/event-stream, got {content_type:?}"
             )));
@@ -261,6 +282,12 @@ impl A2aClient {
         }
         Ok(url)
     }
+}
+
+/// The JSON-RPC error a non-stream answer carries, when it is one.
+fn rpc_error(body: &str) -> Option<A2aError> {
+    let response: JsonRpcResponse<Value> = serde_json::from_str(body).ok()?;
+    response.error.as_ref().map(A2aError::rpc)
 }
 
 /// Maps a stream of JSON-RPC responses onto contract items.
@@ -375,6 +402,7 @@ fn map_status(event: &TaskStatusUpdateEvent) -> Result<MapOutcome, A2aError> {
         TaskState::Canceled => Terminal::Canceled,
         TaskState::Failed | TaskState::Rejected => Terminal::Failed {
             message: failure_message(event, data),
+            reason: failure_reason(data),
         },
         TaskState::Completed => completed_terminal(data)?,
         other => {
@@ -411,6 +439,12 @@ fn completed_terminal(data: Option<&Map<String, Value>>) -> Result<Terminal, A2a
             "completed task has neither result nor blocked".to_owned(),
         )),
     }
+}
+
+/// The reason a failed task's data part reports; only `budget` counts.
+fn failure_reason(data: Option<&Map<String, Value>>) -> Option<FailureReason> {
+    let reason = data?.get("reason")?.as_str()?;
+    (reason == FailureReason::Budget.to_string()).then_some(FailureReason::Budget)
 }
 
 fn failure_message(event: &TaskStatusUpdateEvent, data: Option<&Map<String, Value>>) -> String {

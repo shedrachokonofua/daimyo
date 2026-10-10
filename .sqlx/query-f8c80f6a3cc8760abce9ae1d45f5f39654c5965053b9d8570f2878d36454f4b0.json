@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT event\n        FROM task_events\n        WHERE task_id = $1\n          AND event->>'type' = $2\n          AND event->'data'->>'state' = $3\n        ORDER BY sequence DESC\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "task_events",
+            "name": "event"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f8c80f6a3cc8760abce9ae1d45f5f39654c5965053b9d8570f2878d36454f4b0"
+}

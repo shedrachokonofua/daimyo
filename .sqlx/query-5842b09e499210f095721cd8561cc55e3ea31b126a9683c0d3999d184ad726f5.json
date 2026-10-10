@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id\n        FROM tasks\n        WHERE lease_expires_at IS NOT NULL\n          AND lease_expires_at < $1\n          AND state <> ALL($2::text[])\n        ORDER BY lease_expires_at\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message\n        FROM tasks\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -266,12 +266,22 @@
             "name": "a2a_task_id"
           }
         }
+      },
+      {
+        "ordinal": 24,
+        "name": "failure_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "failure_message"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Timestamptz",
-        "TextArray"
+        "Text"
       ]
     },
     "nullable": [
@@ -298,8 +308,9 @@
       false,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "9afa55eea7de9b0ab834a08bd4af6f71ba6295958994ba855f8d38c730fef9cc"
+  "hash": "5842b09e499210f095721cd8561cc55e3ea31b126a9683c0d3999d184ad726f5"
 }

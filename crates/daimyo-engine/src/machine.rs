@@ -74,8 +74,16 @@ pub fn next_state(
         (TaskState::Pending | TaskState::Admitted, Cancel { deadline: false }) => {
             (TaskState::Canceled, Some(FailureReason::Canceled))
         }
+        // A deadline that passes before the task runs leaves no agent to
+        // stop: it times out at once, without a cancel grace (§8.5).
+        (TaskState::Admitted | TaskState::Starting, Cancel { deadline: true }) => {
+            (TaskState::TimedOut, Some(FailureReason::Timeout))
+        }
         (TaskState::Admitted, Launched) => (TaskState::Starting, None),
         (TaskState::Starting, StartFailed) => (TaskState::Failed, Some(FailureReason::Start)),
+        // The agent refused the stream itself (a JSON-RPC error answer): the
+        // diagram's `starting → failed`, with the agent's own verdict.
+        (TaskState::Starting, AgentFailed) => (TaskState::Failed, Some(FailureReason::AgentError)),
         (TaskState::Starting, Cancel { deadline: false }) => (TaskState::Canceling, None),
         (TaskState::Starting, Streamed) => (TaskState::Running, None),
         (TaskState::Running, Result { valid: true }) => (TaskState::Succeeded, None),
@@ -127,6 +135,12 @@ mod tests {
                 TaskInput::StartFailed,
                 TaskState::Failed,
                 Some(FailureReason::Start),
+            ),
+            (
+                TaskState::Starting,
+                TaskInput::AgentFailed,
+                TaskState::Failed,
+                Some(FailureReason::AgentError),
             ),
             (
                 TaskState::Starting,
@@ -217,6 +231,18 @@ mod tests {
                 TaskInput::Cancel { deadline: false },
                 TaskState::Canceling,
                 None,
+            ),
+            (
+                TaskState::Admitted,
+                TaskInput::Cancel { deadline: true },
+                TaskState::TimedOut,
+                Some(FailureReason::Timeout),
+            ),
+            (
+                TaskState::Starting,
+                TaskInput::Cancel { deadline: true },
+                TaskState::TimedOut,
+                Some(FailureReason::Timeout),
             ),
         ];
         // Admission may reject for any failure reason (§8.2, §8.6).

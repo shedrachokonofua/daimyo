@@ -212,6 +212,22 @@ pub mod env {
         format!("DAIMYO_HTTP_{}_URL", name.to_uppercase().replace('-', "_"))
     }
 
+    /// One `DAIMYO_HTTP_<GRANT>_URL` variable per `http` grant (§9.1, §13.3),
+    /// valued with the sidecar's local reverse proxy for the grant,
+    /// `http://127.0.0.1:15004/<grant>`.
+    pub fn http_grant_vars(grants: &[crate::grants::IssuedGrant]) -> Vec<(String, String)> {
+        grants
+            .iter()
+            .filter_map(|grant| match grant {
+                crate::grants::IssuedGrant::Http { name, .. } => Some((
+                    http_grant_url(name),
+                    format!("http://127.0.0.1:{}/{name}", crate::contract::ports::HTTP),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `DAIMYO_MCP_SERVERS`: JSON list of the task's local MCP endpoints (§13.3).
     pub const MCP_SERVERS: &str = "DAIMYO_MCP_SERVERS";
 
@@ -458,6 +474,35 @@ mod tests {
         assert_eq!(
             env::http_grant_url("gitlab-issues"),
             "DAIMYO_HTTP_GITLAB_ISSUES_URL"
+        );
+        let grants = [
+            crate::grants::IssuedGrant::Http {
+                name: "gitlab-issues".into(),
+                upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
+                path_prefixes: vec!["/projects".into()],
+                header: "PRIVATE-TOKEN".into(),
+                token: crate::grants::SecretString::new("glpat-issues"),
+            },
+            crate::grants::IssuedGrant::Http {
+                name: "pagerduty".into(),
+                upstream: url::Url::parse("https://api.pagerduty.com").unwrap(),
+                path_prefixes: vec!["/incidents".into()],
+                header: "Authorization".into(),
+                token: crate::grants::SecretString::new("pd"),
+            },
+        ];
+        assert_eq!(
+            env::http_grant_vars(&grants),
+            vec![
+                (
+                    "DAIMYO_HTTP_GITLAB_ISSUES_URL".to_owned(),
+                    "http://127.0.0.1:15004/gitlab-issues".to_owned()
+                ),
+                (
+                    "DAIMYO_HTTP_PAGERDUTY_URL".to_owned(),
+                    "http://127.0.0.1:15004/pagerduty".to_owned()
+                ),
+            ]
         );
         assert_eq!(env::MCP_SERVERS, "DAIMYO_MCP_SERVERS");
         assert_eq!(ports::MODEL, 15001);

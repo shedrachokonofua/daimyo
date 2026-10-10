@@ -317,6 +317,7 @@ fn task_doc(view: &TaskView) -> TaskDoc {
         revision: view.revision.clone(),
         state: view.state,
         failure_reason: view.failure_reason,
+        failure_message: view.failure_message.clone(),
         result: view.result.clone(),
         blocked: view.blocked.clone(),
         created_at: view.created_at,

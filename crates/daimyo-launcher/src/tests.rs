@@ -336,5 +336,29 @@ async fn fake_backend_serves_the_echo_agent() {
     backend.finish(&handle).await.unwrap();
 }
 
+/// A ResourceQuota denial of the task pod is a transient lack of capacity,
+/// so the engine retries the launch instead of failing the task (§8.3).
+#[test]
+fn a_quota_rejection_is_a_capacity_error() {
+    fn api_error(code: u16, message: &str) -> ::kube::Error {
+        let status: ::kube::core::Status = serde_json::from_value(json!({
+            "status": "Failure",
+            "code": code,
+            "reason": "Forbidden",
+            "message": message,
+        }))
+        .expect("status decodes");
+        ::kube::Error::Api(Box::new(status))
+    }
+    let quota = "pods \"task-01m4hrc8\" is forbidden: exceeded quota: namespace-quota, \
+                 requested: requests.cpu=500m, used: requests.cpu=7650m, limited: requests.cpu=8";
+    let error = crate::kata::create_error(api_error(403, quota));
+    assert!(error.is_capacity(), "{error}");
+    assert!(error.to_string().contains("exceeded quota"), "{error}");
+
+    let denied = crate::kata::create_error(api_error(403, "pods is forbidden: violates PodSecurity"));
+    assert!(!denied.is_capacity(), "other denials stay permanent: {denied}");
+}
+
 #[cfg(test)]
 mod kube;

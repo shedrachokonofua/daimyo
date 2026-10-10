@@ -19,6 +19,11 @@ pub enum LaunchError {
     /// The Kubernetes API rejected a call.
     #[error("kubernetes api: {0}")]
     Kubernetes(#[source] kube::Error),
+    /// The cluster has no room for the task right now, e.g. a namespace
+    /// `ResourceQuota` rejected the pod ("exceeded quota"). Transient: the
+    /// engine retries the launch with backoff until the task's deadline.
+    #[error("no capacity for the task: {0}")]
+    Capacity(String),
     /// The agent could not be reached for a readiness probe.
     #[error("agent readiness probe: {0}")]
     Probe(#[source] reqwest::Error),
@@ -28,4 +33,11 @@ pub enum LaunchError {
     /// A persisted handle did not have the shape this backend wrote.
     #[error("backend handle: {0}")]
     Handle(String),
+}
+
+impl LaunchError {
+    /// Whether the launch may succeed later without any change to the task.
+    pub fn is_capacity(&self) -> bool {
+        matches!(self, Self::Capacity(_))
+    }
 }

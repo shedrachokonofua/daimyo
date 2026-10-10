@@ -58,6 +58,22 @@ pub(crate) async fn finish_task(deps: &Arc<EngineDeps>, row: &TaskRow) {
     }
 }
 
+/// Releases what a supervisor holds after another writer ended its task.
+///
+/// The writer that committed the terminal transition settles the task
+/// exactly once: ledger, archive and the terminal metrics. A supervisor that
+/// finds the task ended under it may have minted grants or started an
+/// instance since, so it revokes and finishes again (both idempotent), but it
+/// never writes a second archive record or counts the task a second time.
+pub(crate) async fn release_superseded(deps: &Arc<EngineDeps>, row: &TaskRow) {
+    let Ok(task) = row.task_id() else {
+        return;
+    };
+    revoke(deps, &task).await;
+    finish_backend(deps, row).await;
+    cleanup_task_sandboxes(deps, &task).await;
+}
+
 /// Whether the stored trigger marks the task as created by a workflow step.
 ///
 /// A malformed trigger reads as not-a-workflow child, so the hook never

@@ -78,6 +78,9 @@ struct TaskDoc {
     /// Why the task failed, once it has.
     #[serde(default, rename = "failureReason")]
     failure_reason: Option<String>,
+    /// What went wrong, in the words of the agent or the launcher.
+    #[serde(default, rename = "failureMessage")]
+    failure_message: Option<String>,
     /// When the task must be finished by.
     deadline: String,
     /// The agent's result, once succeeded.

@@ -350,10 +350,12 @@ stateDiagram-v2
   pending --> rejected: denied
   pending --> canceled: cancel
   admitted --> canceled: cancel
+  admitted --> timed_out: deadline
   admitted --> starting: grants minted
   starting --> running: agent ready, stream open
-  starting --> failed: start error
+  starting --> failed: start error, agent refused the stream
   starting --> canceling: cancel
+  starting --> timed_out: deadline
   running --> succeeded: result valid
   running --> needs_review: agent reports blocked
   running --> failed: agent error, schema invalid, budget
@@ -393,19 +395,21 @@ Rejections return RFC 9457 problems (§16) and are audited; no task row is creat
    - Native sidecar `daimyo-sidecar` (init container with `restartPolicy: Always`) mounting the grants Secret; the agent container does not mount it.
    - Agent container: revision image by digest, non-secret environment (§13.3), `/workspace` emptyDir sized by `resources.workspace`, `/run/config/bundle.json` from a per-revision ConfigMap, restricted security context, no privilege escalation.
    - Labels `daimyo.shdr.ch/org`, `/project`, `/agent`, `/task`; no owner reference, so tasks survive Daimyo restarts.
+   - A pod the cluster has no capacity for (a namespace `ResourceQuota` rejects it, "exceeded quota") is transient: the task moves to `starting` with the rejection on its state event (`message`), and the launch is retried with backoff (1 s doubling to 15 s) until the task's deadline, then fails `start` with the rejection as its message.
 3. Wait for sidecar and agent readiness (`/readyz`) with a 120-second start timeout; failure → `failed` with reason `start`.
 4. Open the A2A stream (`message/stream`) with the task input (§13.2); state → `running`.
 
 ### 8.4 Streaming and completion
 
-The engine relays each A2A event into `task_events` and the outbox. On the terminal A2A event it validates the result against the output schema: valid → `succeeded`; `{blocked}` → `needs_review`; invalid → `failed` with reason `schema`; agent-reported failure → `failed` with reason `agent_error`. Then it reads final spend from LiteLLM for the task's model key into `ledger`, revokes grants, deletes the pod and the Secret, and writes the archive record (§15.1).
+The engine relays each A2A event into `task_events` and the outbox. On the terminal A2A event it validates the result against the output schema: valid → `succeeded`; `{blocked}` → `needs_review`; invalid → `failed` with reason `schema`; agent-reported failure (a `failed` terminal, or a JSON-RPC error answer to `message/stream`) → `failed` with reason `agent_error`, or `budget` when the failed terminal's data part says `"reason": "budget"`. A failure's message (the agent's own, or the launch error) is kept on the task as `failureMessage` (§14.1) and on its terminal `daimyo.task.state.v1` event as `message`. Then it reads final spend from LiteLLM for the task's model key into `ledger`, revokes grants, deletes the pod and the Secret, and writes the archive record (§15.1). The writer of the terminal transition settles the task exactly once (one ledger row, one archive record, one `daimyo_tasks_total` count).
 
 ### 8.5 Liveness, adoption, cancellation
 
 - The engine replica that started a task holds a lease row (`tasks.lease_owner`, `lease_expires_at`, renewed every 10 s, TTL 30 s).
 - If a lease expires, any replica adopts the task: if the pod still exists it reattaches with A2A `tasks/resubscribe`; if the pod is gone and no terminal event was recorded the task becomes `lost`. The resubscribe replays the A2A task's event history; the replayed events already stored in `task_events` are skipped, so each agent event is recorded (and counted against the caps) once.
-- Cancellation (API, deadline timer, or workflow): state `canceling`, send A2A `tasks/cancel`, wait 60 s, delete the pod. Deadline-triggered cancellation ends in `timed_out`; others in `canceled`. A task that has not launched (`pending`, `admitted`) moves straight to `canceled`; cancelling a terminal task is `409 conflict`.
-- Output caps: inline result ≤ 1 MiB, events ≤ 64 KiB each, ≤ 50,000 events per task; exceeding a cap fails the task with reason `limits`.
+- Cancellation (API, deadline timer, or workflow): state `canceling`, send A2A `tasks/cancel`, wait 60 s, delete the pod. The supervising replica keeps renewing the lease through the wait. A replica that adopts a `canceling` task gives the agent only what is left of the 60 s, counted from the `canceling` transition, and ends it as that transition's reason says. Deadline-triggered cancellation ends in `timed_out`; others in `canceled`. A task that has not launched (`pending`, `admitted`) moves straight to `canceled`; cancelling a terminal task is `409 conflict`.
+- The deadline is enforced from admission on: a task whose deadline passes before it is `running` (still `admitted`, or starting its pod; the readiness wait is bounded by the deadline) moves straight to `timed_out`. No agent acknowledged it, so there is no `tasks/cancel` and no grace; a task already past its deadline mints no grants and starts no pod. A launch the cluster still has no capacity for at the deadline fails `start` with the rejection instead (§8.3).
+- Output caps: inline result ≤ 1 MiB, events ≤ 64 KiB each, ≤ 50,000 events per task; exceeding a cap fails the task with reason `limits`, and a result over the cap is not stored.
 
 ### 8.6 Failure reasons
 
@@ -795,7 +799,7 @@ Progress is sent as A2A `status-update` events whose data part is one event of t
 | `checkpoint` | `label`, free-form `state` |
 | `done` | `result` or `blocked` |
 
-The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. A2A task state `failed` maps to run `failed` with reason `agent_error`.
+The terminal A2A event carries the result as a data part: `{"result": {…}}`, validated against the output schema, or `{"blocked": {"reason": "…", "details": {…}}}`, which maps to `needs_review`. A2A task state `failed` maps to run `failed` with reason `agent_error`, its data part's `message` kept as the task's failure message; a failed data part with `"reason": "budget"` (the agent's model budget ran out) maps to reason `budget` instead. A JSON-RPC error answer to `message/stream` is an agent-reported failure too (`agent_error`, with the error's message).
 
 Artifacts larger than 256 KiB are uploaded with `PUT $DAIMYO_API_URL/v1/tasks/{id}/artifacts/{name}` (stored in the org bucket) and referenced by an `artifact` event. stdout and stderr are captured for debugging only and are never parsed as events.
 

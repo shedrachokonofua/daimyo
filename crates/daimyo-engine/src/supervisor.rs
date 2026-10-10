@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
-use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
+use chrono::{DateTime, Utc};
+use daimyo_a2a::{A2aClient, A2aError, A2aStream, StreamItem, Terminal};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, LaunchSpec};
 use daimyo_store::tasks::{self, TaskPatch};
@@ -19,7 +19,7 @@ use daimyo_types::contract::{TaskContext, TaskMessage, env, ports};
 use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::TaskId;
-use daimyo_types::task::TaskState;
+use daimyo_types::task::{FailureReason, TaskState};
 use futures::StreamExt;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
@@ -32,6 +32,12 @@ use crate::machine::{TaskInput, next_state};
 
 /// How often a supervisor looks for a cancellation request while streaming.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
+
+/// The first wait before a launch the cluster had no capacity for is retried.
+const LAUNCH_RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between two launch attempts the cluster had no capacity for.
+const LAUNCH_RETRY_MAX: Duration = Duration::from_secs(15);
 
 /// Outcome of supervising one task.
 #[derive(Debug)]
@@ -153,6 +159,11 @@ impl Supervisor {
     async fn run(&mut self, shutdown: &CancellationToken) -> SuperviseOutcome {
         let outcome = match self.row.state {
             TaskState::Admitted => self.start(shutdown).await,
+            // A task that was waiting for cluster capacity holds no instance
+            // yet: its launch resumes instead of a reattach.
+            TaskState::Starting if self.row.backend_handle.is_none() => {
+                self.start(shutdown).await
+            }
             TaskState::Starting | TaskState::Running | TaskState::Canceling => {
                 self.reattach(shutdown).await
             }
@@ -168,22 +179,46 @@ impl Supervisor {
         }
     }
 
-    /// Starts an admitted task, unless it must never launch.
+    /// Starts a task that holds no instance yet, unless it must never launch.
     ///
     /// A cancel requested before launch ends the task in `canceled` without
-    /// minting grants or starting an instance (§8.1). A task adopted after its
-    /// deadline never launches either: there is no pod to reattach to and no
-    /// time left to start one.
+    /// minting grants or starting an instance (§8.1). A task whose deadline
+    /// already passed never launches either: it times out at once, with no
+    /// grants minted and no agent to wait for (§8.5).
     async fn start(&mut self, shutdown: &CancellationToken) -> Result<SuperviseOutcome, StepError> {
         if self.cancel_requested().await? {
-            self.transition(TaskInput::Cancel { deadline: false }, TaskPatch::default())
-                .await?;
-            return Ok(SuperviseOutcome::Terminal(self.row.state));
+            return self.cancel_unlaunched().await;
         }
         if self.past_deadline() {
-            return self.lost().await;
+            return self.time_out_unstarted().await;
         }
         self.launch(shutdown).await
+    }
+
+    /// Ends a task whose deadline passed before it ran (§8.5).
+    ///
+    /// No agent acknowledged the task, so there is none to stop and no
+    /// cancel grace to wait out: the task is `timed_out` at once, and the
+    /// settlement finishes whatever instance it has.
+    async fn time_out_unstarted(&mut self) -> Result<SuperviseOutcome, StepError> {
+        self.transition(TaskInput::Cancel { deadline: true }, TaskPatch::default())
+            .await?;
+        Ok(SuperviseOutcome::Terminal(self.row.state))
+    }
+
+    /// Ends a task that has no instance on a cancel request (§8.1).
+    ///
+    /// An `admitted` task cancels straight to `canceled`; a `starting` task
+    /// that waited for capacity passes through `canceling`, with no agent to
+    /// wait for.
+    async fn cancel_unlaunched(&mut self) -> Result<SuperviseOutcome, StepError> {
+        self.transition(TaskInput::Cancel { deadline: false }, TaskPatch::default())
+            .await?;
+        if self.row.state == TaskState::Canceling {
+            self.transition(TaskInput::CancelDone { deadline: false }, TaskPatch::default())
+                .await?;
+        }
+        Ok(SuperviseOutcome::Terminal(self.row.state))
     }
 
     /// Mints grants, starts the backend and streams the task (§8.3).
@@ -193,13 +228,19 @@ impl Supervisor {
     ) -> Result<SuperviseOutcome, StepError> {
         let grants = self.mint_grants().await?;
         let spec = self.launch_spec(grants);
-        let (handle, url) = match self.deps.backend.start(&spec).await {
-            Ok(started) => started,
-            Err(err) => return self.fail_start(&err).await,
+        let (handle, url) = match self.start_instance(&spec, shutdown).await? {
+            Launch::Started(started) => started,
+            Launch::Ended(outcome) => return Ok(outcome),
         };
         self.persist_handle(&handle).await?;
-        self.transition(TaskInput::Launched, TaskPatch::default())
-            .await?;
+        if self.row.state == TaskState::Admitted {
+            self.transition(TaskInput::Launched, TaskPatch::default())
+                .await?;
+        }
+        // The deadline may pass while the instance starts.
+        if self.past_deadline() {
+            return self.time_out_unstarted().await;
+        }
 
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
             .with_traceparent(self.trace.traceparent());
@@ -216,7 +257,93 @@ impl Supervisor {
                 }
                 Ok(outcome)
             }
+            // The agent answered the stream with a JSON-RPC error (for
+            // example an operation it does not implement): that is the
+            // agent's own verdict, not a launch failure (§8.4, §13.4).
+            Err(A2aError::Rpc { code, message }) => {
+                warn!(code, %message, "the agent refused the task stream");
+                self.transition_noted(TaskInput::AgentFailed, TaskPatch::default(), Some(message))
+                    .await?;
+                Ok(SuperviseOutcome::Terminal(self.row.state))
+            }
             Err(err) => self.fail_start(&err).await,
+        }
+    }
+
+    /// Starts the backend instance, waiting out a cluster without capacity.
+    ///
+    /// A capacity rejection (a namespace `ResourceQuota`) is transient: the
+    /// launch is retried with backoff until the task's deadline, then fails
+    /// `start` with the rejection. The first rejection moves the task to
+    /// `starting` (its grants are minted, §8.1) with the reason on the state
+    /// event, so callers see why it waits. Meanwhile the lease is renewed,
+    /// a cancel request ends the task, and shutdown hands it to another
+    /// replica, which resumes the launch.
+    async fn start_instance(
+        &mut self,
+        spec: &LaunchSpec,
+        shutdown: &CancellationToken,
+    ) -> Result<Launch, StepError> {
+        let mut backoff = LAUNCH_RETRY_FIRST;
+        loop {
+            let err = match self.deps.backend.start(spec).await {
+                Ok(started) => return Ok(Launch::Started(started)),
+                Err(err) if err.is_capacity() => err,
+                // A start the deadline cut short (the backend bounds its
+                // readiness wait by it) is a timeout, not a broken launch.
+                Err(_) if self.past_deadline() => {
+                    return self.time_out_unstarted().await.map(Launch::Ended);
+                }
+                Err(err) => return self.fail_start(&err).await.map(Launch::Ended),
+            };
+            let left = (self.row.deadline - Utc::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            if left.is_zero() {
+                return self.fail_start(&err).await.map(Launch::Ended);
+            }
+            if self.row.state == TaskState::Admitted {
+                warn!(error = %err, "no capacity for the task; retrying the launch until its deadline");
+                self.transition_noted(
+                    TaskInput::Launched,
+                    TaskPatch::default(),
+                    Some(err.to_string()),
+                )
+                .await?;
+            }
+            if let Some(outcome) = self.wait_for_capacity(backoff.min(left), shutdown).await? {
+                return Ok(Launch::Ended(outcome));
+            }
+            backoff = (backoff * 2).min(LAUNCH_RETRY_MAX);
+        }
+    }
+
+    /// Waits `wait` before the next launch attempt; `Some` ends supervision.
+    async fn wait_for_capacity(
+        &mut self,
+        wait: Duration,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<SuperviseOutcome>, StepError> {
+        let wake = tokio::time::sleep(wait);
+        tokio::pin!(wake);
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
+        cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(Some(SuperviseOutcome::Shutdown));
+                }
+                _ = &mut wake => return Ok(None),
+                _ = heartbeat.tick() => self.touch_lease().await,
+                _ = cancel_poll.tick() => {
+                    if self.cancel_requested().await? {
+                        return self.cancel_unlaunched().await.map(Some);
+                    }
+                }
+            }
         }
     }
 
@@ -260,10 +387,13 @@ impl Supervisor {
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
             .with_traceparent(self.trace.traceparent());
+        let recorded = self.row.a2a_task_id.clone();
+        if self.row.state == TaskState::Canceling {
+            return self.resume_cancel(&client, recorded, shutdown).await;
+        }
         // The adopter verifies the resubscribe names the recorded A2A task before
         // the tail is consumed: a stream whose opening names a different A2A task
         // belongs to a replaced backend instance, never to this Daimyo task (§8.5).
-        let recorded = self.row.a2a_task_id.clone();
         let opened = match recorded.clone() {
             Some(a2a_task_id) => client.resubscribe(&a2a_task_id).await,
             None => client.message_stream(&self.message()).await,
@@ -343,12 +473,17 @@ impl Supervisor {
                 _ = heartbeat.tick() => {
                     self.touch_lease().await;
                 }
-                _ = &mut deadline_sleep, if self.row.state == TaskState::Running => {
-                    return self.begin_cancel(&client, &mut stream, true).await;
+                _ = &mut deadline_sleep, if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
+                    // Before the agent acknowledged the task there is no
+                    // one to stop: no grace (§8.5).
+                    if self.row.state == TaskState::Starting {
+                        return self.time_out_unstarted().await;
+                    }
+                    return self.begin_cancel(&client, &mut stream, true, shutdown).await;
                 }
                 _ = cancel_poll.tick(), if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
                     if self.cancel_requested().await? {
-                        return self.begin_cancel(&client, &mut stream, false).await;
+                        return self.begin_cancel(&client, &mut stream, false, shutdown).await;
                     }
                 }
                 item = stream.next() => {
@@ -358,7 +493,7 @@ impl Supervisor {
                             // event at the latest: a terminal event is the
                             // A2A task's final verdict, so it moves the Daimyo task even
                             // when the replay never caught up (§8.5).
-                            if let Some(outcome) = self.on_item(&client, item).await? {
+                            if let Some(outcome) = self.on_item(item).await? {
                                 return Ok(outcome);
                             }
                         }
@@ -415,20 +550,7 @@ impl Supervisor {
     }
 
     /// Handles one stream item. `Some` ends supervision.
-    async fn on_item(
-        &mut self,
-        client: &A2aClient,
-        item: StreamItem,
-    ) -> Result<Option<SuperviseOutcome>, StepError> {
-        if self.row.state == TaskState::Canceling {
-            // A replica adopted a task that was already cancelling; the stream is
-            // still open, so wait out the grace period on it.
-            let mut empty: A2aStream = Box::pin(futures::stream::empty());
-            return Ok(Some(
-                self.begin_cancel(client, &mut empty, self.deadline_cancel())
-                    .await?,
-            ));
-        }
+    async fn on_item(&mut self, item: StreamItem) -> Result<Option<SuperviseOutcome>, StepError> {
         match item {
             StreamItem::Started {
                 task_id: a2a_task_id,
@@ -528,38 +650,55 @@ impl Supervisor {
         {
             return Ok(SuperviseOutcome::Terminal(self.row.state));
         }
-        let (input, patch) = match terminal {
+        let (input, patch, message) = match terminal {
             Terminal::Result(result) => {
                 let bytes = serde_json::to_vec(&result)
                     .expect("result serializes")
                     .len();
-                let input = if bytes > self.deps.cfg.caps.max_result_bytes {
-                    TaskInput::LimitExceeded
+                // A result over the cap fails the task and is never stored:
+                // the row and the API serve only results within the §17 limit.
+                if bytes > self.deps.cfg.caps.max_result_bytes {
+                    let message = format!(
+                        "the result is {bytes} bytes, over the {} byte limit",
+                        self.deps.cfg.caps.max_result_bytes
+                    );
+                    (TaskInput::LimitExceeded, TaskPatch::default(), Some(message))
                 } else {
-                    TaskInput::Result {
+                    let input = TaskInput::Result {
                         valid: self.result_valid(&result),
-                    }
-                };
-                let patch = TaskPatch {
-                    result: Some(result),
-                    ..TaskPatch::default()
-                };
-                (input, patch)
+                    };
+                    let patch = TaskPatch {
+                        result: Some(result),
+                        ..TaskPatch::default()
+                    };
+                    (input, patch, None)
+                }
             }
             Terminal::Blocked(blocked) => {
                 let patch = TaskPatch {
                     blocked: Some(serde_json::to_value(&blocked).expect("blocked serializes")),
                     ..TaskPatch::default()
                 };
-                (TaskInput::Blocked, patch)
+                (TaskInput::Blocked, patch, None)
             }
-            Terminal::Failed { message } => {
-                warn!(%message, "agent reported a failure");
-                (TaskInput::AgentFailed, TaskPatch::default())
+            Terminal::Failed { message, reason } => {
+                warn!(%message, ?reason, "agent reported a failure");
+                // An agent stopped by its model budget reports `budget`
+                // (§8.6); every other failure is the agent's own error.
+                let input = match reason {
+                    Some(FailureReason::Budget) => TaskInput::BudgetExceeded,
+                    _ => TaskInput::AgentFailed,
+                };
+                let message = (!message.is_empty()).then_some(message);
+                (input, TaskPatch::default(), message)
             }
-            Terminal::Canceled => (TaskInput::AgentFailed, TaskPatch::default()),
+            Terminal::Canceled => (
+                TaskInput::AgentFailed,
+                TaskPatch::default(),
+                Some("the agent canceled the task unasked".to_owned()),
+            ),
         };
-        self.transition(input, patch).await?;
+        self.transition_noted(input, patch, message).await?;
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
 
@@ -569,36 +708,142 @@ impl Supervisor {
         client: &A2aClient,
         stream: &mut A2aStream,
         deadline: bool,
+        shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
-        if self.row.state != TaskState::Canceling {
-            self.transition(TaskInput::Cancel { deadline }, TaskPatch::default())
-                .await?;
-        }
-        if let Some(a2a_task_id) = self.row.a2a_task_id.clone()
-            && let Err(err) = client.cancel(&a2a_task_id).await
-        {
-            warn!(error = %err, "tasks/cancel failed; the grace period still applies");
-        }
-        self.await_agent_stop(stream, deadline).await
+        self.transition(TaskInput::Cancel { deadline }, TaskPatch::default())
+            .await?;
+        let grace = self.deps.cfg.cancel_grace;
+        self.await_agent_stop(client, stream, deadline, grace, shutdown)
+            .await
     }
 
-    /// Waits out the grace period for the agent's terminal event (§13.5).
+    /// Continues a cancellation another supervisor began (§8.5).
+    ///
+    /// The agent keeps only what is left of its grace, counted from when the
+    /// task entered `canceling`, and the outcome follows why it did:
+    /// `timed_out` for the deadline, `canceled` otherwise. The recorded A2A
+    /// task's stream is reopened to relay its last events and see it stop;
+    /// the agent is never started anew, and when the stream cannot be
+    /// reopened the rest of the grace is waited out all the same.
+    async fn resume_cancel(
+        &mut self,
+        client: &A2aClient,
+        recorded: Option<String>,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let (entered, deadline) = self.cancel_origin().await?;
+        let elapsed = (Utc::now() - entered).to_std().unwrap_or(Duration::ZERO);
+        let grace = self.deps.cfg.cancel_grace.saturating_sub(elapsed);
+        let resubscribed = match recorded {
+            Some(a2a_task_id) => match client.resubscribe(&a2a_task_id).await {
+                Ok(stream) => Some(stream),
+                Err(err) => {
+                    warn!(error = %err, "resubscribe of a canceling task failed; waiting out the rest of its grace");
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut stream: A2aStream = match resubscribed {
+            Some(stream) => {
+                // The replay repeats the events already stored (§8.5).
+                let stored = self.stored_progress().await?;
+                self.skip_replayed = stored;
+                self.relayed = stored;
+                stream
+            }
+            None => Box::pin(futures::stream::pending()),
+        };
+        self.await_agent_stop(client, &mut stream, deadline, grace, shutdown)
+            .await
+    }
+
+    /// When the task entered `canceling`, and whether its deadline did it.
+    async fn cancel_origin(&self) -> Result<(DateTime<Utc>, bool), StepError> {
+        let task = self.task_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let event =
+            task_events::last_state_event(&mut tx, &task, &TaskState::Canceling.to_string())
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let timeout = FailureReason::Timeout.to_string();
+        Ok(match event {
+            Some(event) => (
+                event.time,
+                event.data.get("reason").and_then(Value::as_str) == Some(timeout.as_str()),
+            ),
+            // Every `canceling` row has its transition event; a row without
+            // one gets the whole grace rather than none.
+            None => (Utc::now(), self.past_deadline()),
+        })
+    }
+
+    /// Asks the agent to stop, then waits up to `grace` for it (§8.5, §13.5).
+    ///
+    /// The lease is renewed throughout, so no replica adopts the task while
+    /// its agent still has time to stop; `tasks/cancel` runs alongside the
+    /// wait, so a slow agent cannot stall the renewal either. Whatever the
+    /// agent sends next ends the wait: a terminal event, a closed or severed
+    /// stream, or the grace running out. Shutdown hands the task, still
+    /// `canceling`, to the replica that adopts it, which waits out the rest.
     async fn await_agent_stop(
         &mut self,
+        client: &A2aClient,
         stream: &mut A2aStream,
         deadline: bool,
+        grace: Duration,
+        shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
-        let grace = tokio::time::Instant::now() + self.deps.cfg.cancel_grace;
-        loop {
-            let remaining = grace.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
+        let cancel = {
+            let client = client.clone();
+            let a2a_task_id = self.row.a2a_task_id.clone();
+            async move {
+                match a2a_task_id {
+                    Some(a2a_task_id) => client.cancel(&a2a_task_id).await,
+                    None => Ok(()),
+                }
             }
-            // Whatever the agent sends next ends the wait: a terminal event, a
-            // closed stream, or the grace period running out.
-            match tokio::time::timeout(remaining, stream.next()).await {
-                Ok(Some(Ok(StreamItem::Event(event)))) => self.relay(event).await?,
-                _ => break,
+        };
+        tokio::pin!(cancel);
+        let mut cancel_sent = false;
+        let expired = tokio::time::sleep(grace);
+        tokio::pin!(expired);
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(SuperviseOutcome::Shutdown);
+                }
+                _ = &mut expired => break,
+                _ = heartbeat.tick() => self.touch_lease().await,
+                sent = &mut cancel, if !cancel_sent => {
+                    cancel_sent = true;
+                    if let Err(err) = sent {
+                        warn!(error = %err, "tasks/cancel failed; the grace period still applies");
+                    }
+                }
+                item = stream.next() => match item {
+                    Some(Ok(StreamItem::Event(event))) => self.relay(event).await?,
+                    // A resubscribe opens with the replayed A2A task; one
+                    // naming another A2A task belongs to a replaced instance,
+                    // whose events are not this task's (§8.5).
+                    Some(Ok(StreamItem::Started { task_id })) => {
+                        if self.row.a2a_task_id.as_deref() != Some(task_id.as_str()) {
+                            *stream = Box::pin(futures::stream::pending());
+                        }
+                    }
+                    _ => break,
+                },
             }
         }
         self.transition(TaskInput::CancelDone { deadline }, TaskPatch::default())
@@ -617,14 +862,16 @@ impl Supervisor {
                     .await?
             }
             TaskState::Canceling => {
-                let deadline = self.deadline_cancel();
+                let (_, deadline) = self.cancel_origin().await?;
                 self.transition(TaskInput::CancelDone { deadline }, TaskPatch::default())
                     .await?
             }
             _ => {
                 warn!("task never launched and is lost");
-                self.transition(TaskInput::Launched, TaskPatch::default())
-                    .await?;
+                if self.row.state == TaskState::Admitted {
+                    self.transition(TaskInput::Launched, TaskPatch::default())
+                        .await?;
+                }
                 self.transition(TaskInput::StartFailed, TaskPatch::default())
                     .await?
             }
@@ -632,7 +879,7 @@ impl Supervisor {
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
 
-    /// Records a start failure as `failed/start` (§8.3).
+    /// Records a start failure as `failed/start` with its cause (§8.3).
     async fn fail_start(
         &mut self,
         err: impl std::fmt::Display,
@@ -642,16 +889,26 @@ impl Supervisor {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
         }
-        self.transition(TaskInput::StartFailed, TaskPatch::default())
+        self.transition_noted(TaskInput::StartFailed, TaskPatch::default(), Some(err.to_string()))
             .await?;
         Ok(SuperviseOutcome::Terminal(TaskState::Failed))
     }
 
     /// Applies one state-machine edge and persists it (§8.1).
-    async fn transition(
+    async fn transition(&mut self, input: TaskInput, patch: TaskPatch) -> Result<(), StepError> {
+        self.transition_noted(input, patch, None).await
+    }
+
+    /// Applies one edge whose state event carries `message` (§8.1, §12.1).
+    ///
+    /// The message says why: the cause of a failure, or what a `starting`
+    /// task waits for. A terminal edge also records it as the task's
+    /// `failure_message`, which the task view serves (§14.1).
+    async fn transition_noted(
         &mut self,
         input: TaskInput,
         mut patch: TaskPatch,
+        message: Option<String>,
     ) -> Result<(), StepError> {
         // The lease is refreshed on every transition this supervisor owns, so
         // a slow agent stream can never let the task look adoptable mid-turn:
@@ -662,7 +919,13 @@ impl Supervisor {
             .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
         patch.failure_reason = reason;
         patch.ended = to.is_terminal();
-        let event = self.events.state(to, reason);
+        let mut event = self.events.state(to, reason);
+        if let Some(message) = message {
+            event.data["message"] = Value::String(message.clone());
+            if to.is_terminal() {
+                patch.failure_message = Some(message);
+            }
+        }
         let subject = self.events.state_subject();
         let task = self.task_id()?;
         let mut tx = self
@@ -700,9 +963,11 @@ impl Supervisor {
     ///
     /// A caller may end a task that has not launched yet straight in
     /// `canceled` (§8.1) while this supervisor is minting grants or starting
-    /// the instance. Whatever it created since is settled again (settling is
-    /// idempotent), so the grants are revoked and the instance finished, and
-    /// supervision ends on the state the row reached.
+    /// the instance. The writer that ended the task already settled it —
+    /// ledger, archive and metrics, exactly once — so this supervisor only
+    /// releases what it may have created since: the grants are revoked and
+    /// the instance finished again (both idempotent), and supervision ends on
+    /// the state the row reached.
     async fn superseded(&mut self, task: &TaskId, input: TaskInput) -> StepError {
         let Some(row) = crate::completion::load_row(&self.deps, task).await else {
             return StepError::Failed(format!("task {task} could not be reread"));
@@ -712,7 +977,7 @@ impl Supervisor {
         }
         warn!(%task, state = %row.state, "the task ended under its supervisor");
         self.row = row;
-        crate::completion::finish_task(&self.deps, &self.row).await;
+        crate::completion::release_superseded(&self.deps, &self.row).await;
         StepError::Superseded(self.row.state)
     }
 
@@ -865,11 +1130,6 @@ impl Supervisor {
         tokio::time::sleep(left)
     }
 
-    /// Whether the cancel was triggered by the deadline rather than a caller.
-    fn deadline_cancel(&self) -> bool {
-        self.past_deadline()
-    }
-
     /// Whether the deadline has passed.
     fn past_deadline(&self) -> bool {
         Utc::now() >= self.row.deadline
@@ -1007,11 +1267,21 @@ fn agent_env(
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
     }
+    // One local reverse-proxy URL per `http` grant (§9.1, §13.3).
+    vars.extend(env::http_grant_vars(&grants.grants));
     vars
 }
 
 fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
+}
+
+/// How starting the backend instance ended.
+enum Launch {
+    /// The instance is up: its handle and the agent's base URL.
+    Started((Handle, url::Url)),
+    /// Supervision ended before an instance started.
+    Ended(SuperviseOutcome),
 }
 
 /// A step the supervisor could not complete.
@@ -1020,4 +1290,49 @@ enum StepError {
     Failed(String),
     /// Another writer moved the task to the terminal state given (§8.1).
     Superseded(TaskState),
+}
+
+#[cfg(test)]
+mod tests {
+    use daimyo_types::contract::TaskContext;
+    use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+    use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+    use daimyo_types::task::{TriggerInfo, TriggerKind};
+
+    /// Every `http` grant reaches the agent as `DAIMYO_HTTP_<GRANT>_URL`, the
+    /// sidecar's local proxy for it (§13.3).
+    #[test]
+    fn the_agent_env_names_each_http_grant() {
+        let task = TaskId::generate();
+        let context = TaskContext {
+            id: task.clone(),
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            config_version: 1,
+            deadline: chrono::Utc::now(),
+            trigger: TriggerInfo {
+                kind: TriggerKind::Api,
+                by: "user:test".to_owned(),
+            },
+            session: None,
+        };
+        let grants = GrantsFile::new(
+            task,
+            vec![IssuedGrant::Http {
+                name: "gitlab-issues".into(),
+                upstream: url::Url::parse("https://gitlab.home.shdr.ch/api/v4").unwrap(),
+                path_prefixes: vec!["/projects".into()],
+                header: "PRIVATE-TOKEN".into(),
+                token: SecretString::new("glpat-issues"),
+            }],
+        );
+        let env = super::agent_env(&context, &grants);
+        assert_eq!(
+            env.get("DAIMYO_HTTP_GITLAB_ISSUES_URL").map(String::as_str),
+            Some("http://127.0.0.1:15004/gitlab-issues")
+        );
+        assert!(!env.values().any(|value| value.contains("glpat")), "no secret in the env");
+    }
 }

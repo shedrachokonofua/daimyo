@@ -175,6 +175,41 @@ async fn malformed_event_is_an_error() {
     );
 }
 
+/// An agent that refuses `message/stream` with a plain JSON-RPC error (an
+/// operation it does not implement) reports its own verdict: the client
+/// surfaces it as [`A2aError::Rpc`] with the agent's message, not as a
+/// framing failure.
+#[tokio::test]
+async fn a_json_rpc_error_answer_to_the_stream_is_an_rpc_error() {
+    use axum::Router;
+    use axum::routing::post;
+
+    let app = Router::new().route(
+        "/",
+        post(|| async {
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "error": {"code": -32601, "message": "unknown operation explode"},
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+
+    let agent = client(&format!("http://127.0.0.1:{port}").parse().unwrap());
+    let Err(error) = agent.message_stream(&message(json!({}))).await else {
+        panic!("a JSON-RPC error answer opens no stream");
+    };
+    assert!(
+        matches!(&error, A2aError::Rpc { code: -32601, message } if message == "unknown operation explode"),
+        "got {error:?}"
+    );
+}
+
 /// A task stream outlives the unary timeout: the engine's client once had a
 /// 30 s total timeout that cut every longer task (it went `lost`).
 #[tokio::test]

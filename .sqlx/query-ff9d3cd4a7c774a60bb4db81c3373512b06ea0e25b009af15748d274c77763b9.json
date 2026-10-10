@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id\n        FROM tasks\n        WHERE id = $1\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message FROM tasks WHERE session_id = $1 AND state = 'pending' ORDER BY created_at, id LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -266,6 +266,17 @@
             "name": "a2a_task_id"
           }
         }
+      },
+      {
+        "ordinal": 24,
+        "name": "failure_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "failure_message"
+          }
+        }
       }
     ],
     "parameters": {
@@ -297,8 +308,9 @@
       false,
       true,
       false,
+      true,
       true
     ]
   },
-  "hash": "38dcb93efb191ecd4708938910107c091c541aa1296b5360139532f45269551b"
+  "hash": "ff9d3cd4a7c774a60bb4db81c3373512b06ea0e25b009af15748d274c77763b9"
 }

@@ -36,6 +36,9 @@ pub struct TaskView {
     /// Why the task failed, once it has.
     #[schema(value_type = Option<String>)]
     pub failure_reason: Option<FailureReason>,
+    /// What went wrong, in the words of the agent or the launcher, when the
+    /// task failed with a message.
+    pub failure_message: Option<String>,
     /// The agent's result, once succeeded.
     #[schema(value_type = Option<Object>)]
     pub result: Option<Value>,

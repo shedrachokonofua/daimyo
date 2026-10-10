@@ -129,3 +129,39 @@ pub async fn count_of_type(
     .await?;
     Ok(count)
 }
+
+/// The latest `daimyo.task.state.v1` event that moved the task into `state`.
+///
+/// An adopter reads when the task entered `canceling`, and why, so it
+/// continues the cancellation grace instead of restarting or skipping it
+/// (§8.5).
+pub async fn last_state_event(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    state: &str,
+) -> Result<Option<CloudEvent>> {
+    let event = sqlx::query_scalar!(
+        r#"
+        SELECT event
+        FROM task_events
+        WHERE task_id = $1
+          AND event->>'type' = $2
+          AND event->'data'->>'state' = $3
+        ORDER BY sequence DESC
+        LIMIT 1
+        "#,
+        task.as_str(),
+        daimyo_types::events::TASK_STATE_V1,
+        state
+    )
+    .fetch_optional(conn)
+    .await?;
+    event
+        .map(|event| {
+            serde_json::from_value(event).map_err(|_| StoreError::InvalidValue {
+                entity: "task event",
+                value: "not a CloudEvent".to_owned(),
+            })
+        })
+        .transpose()
+}

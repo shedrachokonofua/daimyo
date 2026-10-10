@@ -57,6 +57,9 @@ pub struct TaskView {
     pub state: TaskState,
     /// Why the task failed, when it did.
     pub failure_reason: Option<FailureReason>,
+    /// What went wrong, in the words of the agent or the launcher, when the
+    /// task failed with a message (§8.6).
+    pub failure_message: Option<String>,
     /// The agent's result, once `succeeded`.
     pub result: Option<Value>,
     /// The agent's blocked report, once `needs_review`.
@@ -84,6 +87,7 @@ impl TaskView {
             agent: parse("agent", &row.agent)?,
             operation: parse("operation", &row.operation)?,
             revision: parse("revision", &row.revision)?,
+            failure_message: row.failure_message.clone(),
             state: row.state,
             failure_reason: row.failure_reason,
             result: row.result.clone(),

@@ -35,6 +35,12 @@ pub enum Mode {
     Blocked,
     /// End the task in state `failed`.
     Failed,
+    /// Emit one text event, then never end and ignore `tasks/cancel`.
+    Stubborn,
+    /// Answer `message/stream` with a JSON-RPC error instead of a stream.
+    Refuse,
+    /// End the task in state `failed` with reason `budget`.
+    Budget,
 }
 
 /// A running scripted agent.
@@ -144,13 +150,19 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     let mode = match message.input.get("mode").and_then(Value::as_str) {
         Some("blocked") => Mode::Blocked,
         Some("failed") => Mode::Failed,
+        Some("budget") => Mode::Budget,
+        Some("stubborn") => Mode::Stubborn,
+        Some("refuse") => Mode::Refuse,
         _ => Mode::Echo,
     };
+    if mode == Mode::Refuse {
+        return failure(request.id.clone(), -32601, "unknown operation explode");
+    }
     sse(request.id, events(mode, message.input))
 }
 
 /// The stream one mode produces: the opening task, one event, one terminal.
-fn events(mode: Mode, input: Value) -> impl futures::Stream<Item = StreamResult> + Send + 'static {
+fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, StreamResult> {
     let task_id = "task-scripted".to_owned();
     let opening = StreamResult::Task(Task {
         kind: KIND_TASK.to_owned(),
@@ -172,7 +184,7 @@ fn events(mode: Mode, input: Value) -> impl futures::Stream<Item = StreamResult>
         false,
     );
     let terminal = match mode {
-        Mode::Echo => status_event(
+        Mode::Echo | Mode::Refuse => status_event(
             &task_id,
             TaskState::Completed,
             json!({"result": {"echo": input}}),
@@ -190,8 +202,19 @@ fn events(mode: Mode, input: Value) -> impl futures::Stream<Item = StreamResult>
             json!({"message": "the agent could not continue"}),
             true,
         ),
+        Mode::Budget => status_event(
+            &task_id,
+            TaskState::Failed,
+            json!({"message": "Budget has been exceeded", "reason": "budget"}),
+            true,
+        ),
+        Mode::Stubborn => {
+            return futures::stream::iter([opening, working])
+                .chain(futures::stream::pending())
+                .boxed();
+        }
     };
-    futures::stream::iter([opening, working, terminal])
+    futures::stream::iter([opening, working, terminal]).boxed()
 }
 
 /// One `status-update` event whose data part is a contract event (§13.4).

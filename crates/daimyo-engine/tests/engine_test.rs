@@ -1009,6 +1009,21 @@ async fn agent_failure_becomes_failed_with_reason_agent_error() {
     assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::AgentError));
     assert_eq!(backend.count("finish"), 1);
+    // The agent's own message reaches the task view and the terminal state
+    // event, not only the server log.
+    let view = admission
+        .get(&harness.principal(), &created.id)
+        .await
+        .expect("view");
+    assert_eq!(
+        view.failure_message.as_deref(),
+        Some("the agent could not continue")
+    );
+    let last = state_events(&harness, &created.id)
+        .await
+        .pop()
+        .expect("state events");
+    assert_eq!(last["message"], "the agent could not continue");
 }
 
 #[tokio::test]
@@ -1863,12 +1878,22 @@ async fn an_admitted_task_past_its_deadline_is_not_stranded() {
     shutdown.cancel();
     engine.await.expect("engine stops");
 
-    assert!(row.state.is_terminal());
+    // A task whose deadline passed before it ran times out at once (§8.5):
+    // no grants, no instance, no cancel grace.
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
     assert_eq!(
         harness.keys.created().len(),
         0,
         "no grants are minted for a task that never launches"
     );
+    assert_eq!(harness.backend.count("start"), 0, "no instance is started");
+    let states: Vec<Value> = state_events(&harness, &created.id)
+        .await
+        .into_iter()
+        .map(|data| data["state"].clone())
+        .collect();
+    assert_eq!(states, vec![json!("admitted"), json!("timed_out")]);
 }
 
 #[tokio::test]
@@ -2400,4 +2425,531 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
             .any(|grant| matches!(grant, IssuedGrant::Mcp { name, .. } if name == "web")),
         "the mcp grant was minted"
     );
+}
+
+/// Engine dependencies like `base`, with their own config and a metrics
+/// registry the caller may share between replicas.
+fn replica_of(
+    base: &Arc<daimyo_engine::EngineDeps>,
+    metrics: &daimyo_engine::Metrics,
+    cfg: EngineConfig,
+) -> Arc<daimyo_engine::EngineDeps> {
+    Arc::new(daimyo_engine::EngineDeps {
+        store: base.store.share(),
+        backend: base.backend.clone(),
+        broker: base.broker.clone(),
+        archive: base.archive.clone(),
+        metrics: metrics.clone(),
+        a2a_http: base.a2a_http.clone(),
+        authz: base.authz.clone(),
+        cfg,
+        sandbox: base.sandbox.clone(),
+        workflow: base.workflow.clone(),
+    })
+}
+
+/// How many terminal tasks `metrics` counted in `daimyo_tasks_total`.
+fn tasks_total(metrics: &daimyo_engine::Metrics) -> f64 {
+    metrics
+        .render()
+        .lines()
+        .filter(|line| line.starts_with("daimyo_tasks_total{"))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
+}
+
+/// The data of every `daimyo.task.state.v1` event of a task, oldest first.
+async fn state_events(harness: &Harness, task: &TaskId) -> Vec<Value> {
+    harness
+        .events(task)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == daimyo_types::events::TASK_STATE_V1)
+        .map(|event| event.event.data)
+        .collect()
+}
+
+/// Polls until `count` reports at least `want`, with a 30 s deadline.
+async fn poll_count(count: impl Fn() -> usize, want: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while count() < want {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never reached {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Regression (D4): the canceling replica renews the lease while the agent
+/// has its grace, so no other replica adopts the task early, and the task is
+/// finished — settled, archived, counted — exactly once.
+#[tokio::test]
+async fn a_canceling_task_keeps_its_lease_until_the_agent_stops() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Stubborn).await);
+    let base = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let grace = Duration::from_secs(3);
+    let metrics = daimyo_engine::Metrics::new();
+    let first = replica_of(
+        &base,
+        &metrics,
+        EngineConfig {
+            cancel_grace: grace,
+            ..base.cfg.clone()
+        },
+    );
+    let admission = Admission::new(first.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "stubborn"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(first.clone());
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
+    // A second replica scans for adoptable tasks for the whole grace.
+    let (other, other_shutdown) = start_engine(replica_of(
+        &base,
+        &metrics,
+        EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            cancel_grace: grace,
+            ..base.cfg.clone()
+        },
+    ));
+
+    admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect("cancel");
+    harness
+        .wait_for_state(&created.id, TaskState::Canceling)
+        .await;
+    let canceling_at = tokio::time::Instant::now();
+    // Several lease TTLs pass inside the grace: the task stays canceling
+    // under the first replica's lease, which never runs out.
+    while canceling_at.elapsed() < grace - Duration::from_millis(800) {
+        let row = harness.row(&created.id).await;
+        assert_eq!(
+            row.state,
+            TaskState::Canceling,
+            "the task ended {:?} into a {grace:?} grace",
+            canceling_at.elapsed()
+        );
+        assert_eq!(
+            row.lease_owner.as_deref(),
+            Some(first.cfg.replica_id.as_str()),
+            "no replica adopted the canceling task"
+        );
+        assert!(
+            row.lease_expires_at.expect("leased") > chrono::Utc::now(),
+            "the lease is renewed during the grace"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let row = harness.terminal(&created.id).await;
+    let elapsed = canceling_at.elapsed();
+    poll_count(|| backend.count("finish"), 1).await;
+    shutdown.cancel();
+    other_shutdown.cancel();
+    engine.await.expect("engine stops");
+    other.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert!(
+        elapsed >= grace - Duration::from_millis(500),
+        "the agent got its whole grace, not {elapsed:?}"
+    );
+    assert_eq!(tasks_total(&metrics), 1.0, "the task is counted once");
+    assert_eq!(backend.count("finish"), 1, "the task is finished once");
+    let canceled = state_events(&harness, &created.id)
+        .await
+        .into_iter()
+        .filter(|data| data["state"] == "canceled")
+        .count();
+    assert_eq!(canceled, 1);
+}
+
+/// Regression (D4): a replica that adopts a `canceling` task gives the agent
+/// what is left of its grace: it neither ends the task at once nor starts
+/// the grace over.
+#[tokio::test]
+async fn an_adopted_canceling_task_waits_out_the_rest_of_its_grace() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Stubborn).await);
+    let base = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let grace = Duration::from_secs(3);
+    let first = replica_of(
+        &base,
+        &base.metrics,
+        EngineConfig {
+            cancel_grace: grace,
+            ..base.cfg.clone()
+        },
+    );
+    let admission = Admission::new(first.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "stubborn"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, _first_shutdown) = start_engine(first.clone());
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
+    admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect("cancel");
+    harness
+        .wait_for_state(&created.id, TaskState::Canceling)
+        .await;
+    let canceling_at = tokio::time::Instant::now();
+    // The canceling replica dies; its lease runs out and another adopts.
+    engine.abort();
+    let metrics = daimyo_engine::Metrics::new();
+    let (second, second_shutdown) = start_engine(replica_of(
+        &base,
+        &metrics,
+        EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            cancel_grace: grace,
+            ..base.cfg.clone()
+        },
+    ));
+    let row = harness.terminal(&created.id).await;
+    let elapsed = canceling_at.elapsed();
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert!(
+        elapsed >= grace - Duration::from_millis(500),
+        "the adopter ended the task {elapsed:?} into a {grace:?} grace"
+    );
+    // Adoption waits for the lease to expire, so a restarted grace would
+    // end at least a lease TTL after the original one.
+    assert!(
+        elapsed < grace + LEASE_TTL,
+        "the adopter restarted the grace: {elapsed:?}"
+    );
+    assert_eq!(tasks_total(&metrics), 1.0);
+}
+
+/// Regression (D10): a result over the cap fails the task with `limits` and
+/// is never stored or served.
+#[tokio::test]
+async fn an_oversized_result_fails_limits_and_is_not_stored() {
+    let harness = Harness::new(None).await;
+    let base = harness.deps(Duration::from_secs(30));
+    let mut cfg = base.cfg.clone();
+    cfg.caps.max_result_bytes = 1024;
+    let deps = replica_of(&base, &base.metrics, cfg);
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"blob": "x".repeat(2048)})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Limits));
+    assert_eq!(row.result, None, "the oversized result is not stored");
+    let view = admission
+        .get(&harness.principal(), &created.id)
+        .await
+        .expect("view");
+    assert_eq!(view.result, None, "the oversized result is not served");
+    assert!(
+        view.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("over the 1024 byte limit")),
+        "{:?}",
+        view.failure_message
+    );
+}
+
+/// Regression (D6): an agent that answers `message/stream` with a JSON-RPC
+/// error reported a failure itself: `agent_error` with its message, not
+/// `start`.
+#[tokio::test]
+async fn a_json_rpc_error_answer_to_the_stream_is_an_agent_error() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Refuse).await);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "refuse"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    poll_count(|| backend.count("finish"), 1).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::AgentError));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("unknown operation explode")
+    );
+    let last = state_events(&harness, &created.id)
+        .await
+        .pop()
+        .expect("state events");
+    assert_eq!(last["state"], "failed");
+    assert_eq!(last["reason"], "agent_error");
+    assert_eq!(last["message"], "unknown operation explode");
+}
+
+/// An agent stopped by its model budget reports reason `budget` on its
+/// failed terminal: the task fails `budget` (§8.6), not `agent_error`, with
+/// the agent's message.
+#[tokio::test]
+async fn an_agent_reported_budget_failure_fails_budget() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Budget).await);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "budget"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Budget));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("Budget has been exceeded")
+    );
+}
+
+/// A backend whose first `rejections` starts find no cluster capacity, as a
+/// namespace `ResourceQuota` rejects a task pod.
+struct QuotaBackend {
+    inner: Arc<RecordingBackend>,
+    rejections: AtomicU64,
+    attempts: AtomicU64,
+}
+
+/// The message a ResourceQuota rejection of a task pod carries.
+const QUOTA_MESSAGE: &str = "pods \"task-x\" is forbidden: exceeded quota: namespace-quota, \
+                             requested: requests.cpu=500m, used: requests.cpu=7650m, \
+                             limited: requests.cpu=8";
+
+impl QuotaBackend {
+    fn new(rejections: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: RecordingBackend::new(),
+            rejections: AtomicU64::new(rejections),
+            attempts: AtomicU64::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl Backend for QuotaBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let rejected = self
+            .rejections
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok();
+        if rejected {
+            return Err(LaunchError::Capacity(QUOTA_MESSAGE.to_owned()));
+        }
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv).await
+    }
+}
+
+/// Regression (D8): a launch the cluster has no capacity for is retried with
+/// backoff, with one `starting` event naming why, and the task runs once
+/// capacity frees up.
+#[tokio::test]
+async fn a_quota_rejected_launch_is_retried_until_capacity_frees() {
+    let harness = Harness::new(None).await;
+    let backend = QuotaBackend::new(2);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.failure_message, None);
+    assert_eq!(backend.attempts.load(Ordering::SeqCst), 3);
+    let states = state_events(&harness, &created.id).await;
+    let names: Vec<&str> = states
+        .iter()
+        .map(|data| data["state"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, vec!["admitted", "starting", "running", "succeeded"]);
+    assert!(
+        states[1]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("exceeded quota")),
+        "the starting event says why the task waits: {}",
+        states[1]
+    );
+}
+
+/// Regression (D8): a task the cluster never has room for fails `start` at
+/// its deadline, with the quota rejection as its message.
+#[tokio::test]
+async fn a_launch_that_never_fits_fails_start_at_the_deadline() {
+    let harness = Harness::new(None).await;
+    let backend = QuotaBackend::new(u64::MAX);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(AGENT, json!({"x": 1}));
+    request.deadline = Some(Duration::from_secs(2));
+    let created = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    assert!(
+        backend.attempts.load(Ordering::SeqCst) >= 2,
+        "the launch was retried"
+    );
+    assert!(
+        row.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("exceeded quota")),
+        "{:?}",
+        row.failure_message
+    );
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+/// A backend whose instances take `delay` to start.
+struct SlowBackend {
+    inner: Arc<RecordingBackend>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl Backend for SlowBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv).await
+    }
+}
+
+/// A deadline that passes while the task is still starting times it out as
+/// soon as the instance is up, without running the agent and without a
+/// cancel grace (§8.5); the instance is finished.
+#[tokio::test]
+async fn a_deadline_passing_while_starting_times_out_without_a_grace() {
+    let harness = Harness::new(None).await;
+    let inner = RecordingBackend::new();
+    let backend: Arc<dyn Backend> = Arc::new(SlowBackend {
+        inner: inner.clone(),
+        delay: Duration::from_secs(2),
+    });
+    let base = harness.deps_with_backend(Duration::from_secs(30), backend);
+    let deps = replica_of(
+        &base,
+        &base.metrics,
+        EngineConfig {
+            cancel_grace: Duration::from_secs(20),
+            ..base.cfg.clone()
+        },
+    );
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(AGENT, json!({"sleepMs": 60_000}));
+    request.deadline = Some(Duration::from_secs(1));
+    let created = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted");
+    let began = tokio::time::Instant::now();
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    let elapsed = began.elapsed();
+    poll_count(|| inner.count("finish"), 1).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "no cancel grace before the agent ran: {elapsed:?}"
+    );
+    let states: Vec<Value> = state_events(&harness, &created.id)
+        .await
+        .into_iter()
+        .map(|data| data["state"].clone())
+        .collect();
+    assert_eq!(
+        states,
+        vec![json!("admitted"), json!("starting"), json!("timed_out")]
+    );
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }

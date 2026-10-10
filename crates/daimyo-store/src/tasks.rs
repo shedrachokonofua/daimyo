@@ -59,6 +59,7 @@ macro_rules! task_row {
             ended_at: row.ended_at,
             next_sequence: row.next_sequence,
             a2a_task_id: row.a2a_task_id,
+            failure_message: row.failure_message,
         })
     }};
 }
@@ -114,6 +115,8 @@ pub struct TaskRow {
     pub next_sequence: i64,
     /// The agent-side A2A task id, once the stream was acknowledged (§8.5).
     pub a2a_task_id: Option<String>,
+    /// Why the task failed, in the words of the agent or the launcher (§8.6).
+    pub failure_message: Option<String>,
 }
 
 impl TaskRow {
@@ -176,6 +179,8 @@ pub struct TaskPatch {
     pub lease_expires_at: Option<DateTime<Utc>>,
     /// Sets `session_id`.
     pub session_id: Option<String>,
+    /// Sets `failure_message`.
+    pub failure_message: Option<String>,
     /// Stamps `ended_at`, i.e. the task reached a terminal state.
     pub ended: bool,
 }
@@ -242,7 +247,7 @@ pub async fn get(conn: &mut PgConnection, task: &TaskId) -> Result<Option<TaskRo
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id
+               ended_at, next_sequence, a2a_task_id, failure_message
         FROM tasks
         WHERE id = $1
         "#,
@@ -260,7 +265,7 @@ pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Ve
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id
+               ended_at, next_sequence, a2a_task_id, failure_message
         FROM tasks
         WHERE ($1::text IS NULL OR org_id = $1)
           AND ($2::text IS NULL OR project = $2)
@@ -309,6 +314,7 @@ pub async fn transition(
             backend_handle = COALESCE($6::jsonb, backend_handle),
             lease_owner = COALESCE($7::text, lease_owner),
             session_id = COALESCE($8::text, session_id),
+            failure_message = COALESCE($12::text, failure_message),
             lease_expires_at = CASE
                 WHEN $9::timestamptz IS NULL THEN lease_expires_at ELSE $9::timestamptz
             END,
@@ -319,7 +325,8 @@ pub async fn transition(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, next_sequence - 1 AS "sequence!"
+                  ended_at, next_sequence, a2a_task_id, failure_message,
+                  next_sequence - 1 AS "sequence!"
         "#,
         task.as_str(),
         to.to_string(),
@@ -331,7 +338,8 @@ pub async fn transition(
         patch.session_id,
         patch.lease_expires_at,
         patch.ended,
-        from.to_string()
+        from.to_string(),
+        patch.failure_message
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -433,7 +441,7 @@ pub async fn expired_leases(conn: &mut PgConnection, now: DateTime<Utc>) -> Resu
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id
+               ended_at, next_sequence, a2a_task_id, failure_message
         FROM tasks
         WHERE lease_expires_at IS NOT NULL
           AND lease_expires_at < $1
@@ -577,7 +585,7 @@ pub async fn claim_admitted(
         RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
                   input, result, blocked, trigger, principal, act, deadline, lease_owner,
                   lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id
+                  ended_at, next_sequence, a2a_task_id, failure_message
         "#,
         owner,
         expires_at,
@@ -631,7 +639,7 @@ pub async fn expired_unleased(conn: &mut PgConnection, owner: &str) -> Result<Ve
         SELECT id, org_id, project, agent, operation, revision, state, failure_reason,
                input, result, blocked, trigger, principal, act, deadline, lease_owner,
                lease_expires_at, backend_handle, session_id, created_at, updated_at,
-               ended_at, next_sequence, a2a_task_id
+               ended_at, next_sequence, a2a_task_id, failure_message
         FROM tasks
         WHERE state = ANY($1::text[])
           AND (

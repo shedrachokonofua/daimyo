@@ -372,7 +372,7 @@ impl Conformance {
                     blocked.reason
                 ),
             ),
-            Some(Terminal::Failed { message }) => {
+            Some(Terminal::Failed { message, .. }) => {
                 CheckResult::fail(&name, format!("the agent failed: {message}"))
             }
             Some(Terminal::Canceled) => CheckResult::fail(
