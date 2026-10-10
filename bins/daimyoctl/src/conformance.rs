@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use daimyo_conformance::{
     Conformance, ConformanceSpec, DockerRuntime, KubeConformanceConfig, KubernetesRuntime, Report,
-    UrlRuntime, spec_from_agent_yaml,
+    UrlRuntime, spec_from_yaml,
 };
 
 use crate::client::Client;
@@ -28,23 +28,62 @@ pub enum ConformanceRuntime {
     Url,
 }
 
+/// Where the conformance spec comes from: `--agent` plus input overrides.
+#[derive(Clone, Debug, Default)]
+pub struct SpecSource {
+    /// A conformance spec file or an Agent CR (`--agent`).
+    pub agent: Option<PathBuf>,
+    /// `--sample-input <operation>=<json>` overrides.
+    pub sample_input: Vec<String>,
+    /// `--cancel-input <operation>=<json>` overrides.
+    pub cancel_input: Vec<String>,
+}
+
+/// Placement of the conformance pod under `--runtime kubernetes`.
+#[derive(Clone, Debug)]
+pub struct KubeOptions {
+    /// `--namespace`.
+    pub namespace: Option<String>,
+    /// `--runtime-class`.
+    pub runtime_class: Option<String>,
+    /// `--pull-secret`, repeatable.
+    pub pull_secret: Vec<String>,
+    /// `--sidecar-image`.
+    pub sidecar_image: String,
+}
+
+impl KubeOptions {
+    /// The kit config these options describe, validated so a missing
+    /// sidecar image fails before any cluster call.
+    pub fn config(self) -> Result<KubeConformanceConfig> {
+        let defaults = KubeConformanceConfig::default();
+        let cfg = KubeConformanceConfig {
+            namespace: self.namespace.unwrap_or(defaults.namespace.clone()),
+            runtime_class: self.runtime_class.unwrap_or(defaults.runtime_class.clone()),
+            image_pull_secrets: self.pull_secret,
+            fake_sidecar_image: self.sidecar_image,
+            ..defaults
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
 /// Runs `daimyoctl conformance <image>`.
 #[allow(clippy::too_many_arguments)]
 pub async fn conformance(
     client: &Client,
     image: &str,
-    agent: Option<PathBuf>,
+    source: SpecSource,
     runtime: ConformanceRuntime,
     url: Option<String>,
-    namespace: Option<String>,
-    runtime_class: Option<String>,
-    pull_secret: Vec<String>,
+    kube: KubeOptions,
     format: Format,
     attest: bool,
     server: &str,
     org: Option<String>,
 ) -> Result<ExitCode> {
-    let spec = load_spec(agent.as_deref())?;
+    let spec = load_spec(&source)?;
     let conformance = Conformance::new(spec);
     let report = match runtime {
         ConformanceRuntime::Docker => {
@@ -52,15 +91,10 @@ pub async fn conformance(
             conformance.run(&runtime, image).await
         }
         ConformanceRuntime::Kubernetes => {
+            let cfg = kube.config()?;
             let kube = kube::Client::try_default()
                 .await
                 .context("no kubernetes cluster is reachable for the kubernetes runtime")?;
-            let cfg = KubeConformanceConfig {
-                namespace: namespace.unwrap_or_else(|| "daimyo-conformance".to_owned()),
-                runtime_class: runtime_class.unwrap_or_else(|| "kata".to_owned()),
-                image_pull_secrets: pull_secret,
-                ..KubeConformanceConfig::default()
-            };
             let runtime = KubernetesRuntime::new(kube, cfg);
             conformance.run(&runtime, image).await
         }
@@ -88,16 +122,17 @@ pub fn report_exit_code(report: &daimyo_conformance::Report) -> ExitCode {
     }
 }
 
-/// Loads the conformance spec: an Agent CR document (`--agent`), else the
-/// operations the echo agents share.
-fn load_spec(agent: Option<&std::path::Path>) -> Result<ConformanceSpec> {
-    match agent {
+/// Loads the conformance spec: a spec file or Agent CR (`--agent`), else the
+/// operations the echo agents share, then applies `--sample-input` and
+/// `--cancel-input`.
+pub fn load_spec(source: &SpecSource) -> Result<ConformanceSpec> {
+    let mut spec = match &source.agent {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("the agent file {} could not be read", path.display()))?;
-            spec_from_agent_yaml(&text).map_err(|error| {
+            spec_from_yaml(&text).map_err(|error| {
                 anyhow::anyhow!("the agent file is not a conformance spec: {error}")
-            })
+            })?
         }
         None => ConformanceSpec::from_yaml_str(
             r#"
@@ -110,8 +145,23 @@ operations:
 configBundle: {}
 "#,
         )
-        .map_err(|error| anyhow::anyhow!("the built-in spec does not parse: {error}")),
+        .map_err(|error| anyhow::anyhow!("the built-in spec does not parse: {error}"))?,
+    };
+    for (flag, values, sample) in [
+        ("--sample-input", &source.sample_input, true),
+        ("--cancel-input", &source.cancel_input, false),
+    ] {
+        for value in values {
+            let (operation, json) = value
+                .split_once('=')
+                .with_context(|| format!("{flag} {value:?} is not <operation>=<json>"))?;
+            let input: serde_json::Value = serde_json::from_str(json)
+                .with_context(|| format!("{flag} for {operation} is not JSON"))?;
+            spec.set_input(operation, input, sample)
+                .map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
+        }
     }
+    Ok(spec)
 }
 
 /// The `--url` of the `url` runtime as a URL.

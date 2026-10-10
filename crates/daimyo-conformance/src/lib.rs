@@ -21,12 +21,14 @@ mod tests;
 pub use canary::Canary;
 pub use error::{Error, Result};
 pub use fake::FakeServices;
-pub use kube::{KubeConformanceConfig, KubeMount, KubernetesRuntime, pod_manifest};
+pub use kube::{
+    KubeConformanceConfig, KubeMount, KubernetesRuntime, default_sidecar_image, pod_manifest,
+};
 pub use report::{CheckResult, CheckStatus, Report};
 pub use run::{CONTRACT_VERSION, Conformance, KIT_VERSION, Timeouts};
 pub use runtime::{
     AgentInstance, AgentRuntime, DockerRuntime, ExecOutput, Mount, RunningAgent, SidecarEndpoints,
     UrlRuntime,
 };
-pub use spec::{ConformanceSpec, ExpectedOperation, spec_from_agent_yaml};
+pub use spec::{ConformanceSpec, ExpectedOperation, spec_from_agent_yaml, spec_from_yaml};
 pub use testing::BrokenAgent;

@@ -47,3 +47,82 @@ async fn conformance_exits_nonzero_for_the_broken_agent() {
     assert!(!report.passed(), "the broken agent must fail");
     assert_ne!(report_exit_code(&report), std::process::ExitCode::SUCCESS);
 }
+
+#[test]
+fn the_sidecar_image_defaults_to_the_matching_daimyo_sidecar() {
+    use clap::Parser;
+    let cli = daimyoctl::Cli::try_parse_from([
+        "daimyoctl",
+        "conformance",
+        "--runtime",
+        "kubernetes",
+        "agent:latest",
+    ])
+    .expect("the arguments parse");
+    let daimyoctl::Command::Conformance { sidecar_image, .. } = cli.command else {
+        panic!("conformance parses as the conformance command");
+    };
+    assert!(
+        sidecar_image.starts_with("registry.gitlab.home.shdr.ch/so/daimyo/daimyo-sidecar:"),
+        "{sidecar_image}"
+    );
+    assert_eq!(sidecar_image, daimyo_conformance::default_sidecar_image());
+}
+
+#[test]
+fn an_empty_sidecar_image_fails_before_any_cluster_call() {
+    let options = daimyoctl::conformance::KubeOptions {
+        namespace: None,
+        runtime_class: None,
+        pull_secret: Vec::new(),
+        sidecar_image: String::new(),
+    };
+    let error = options.config().expect_err("an empty image is rejected");
+    assert!(format!("{error:#}").contains("--sidecar-image"), "{error:#}");
+    let options = daimyoctl::conformance::KubeOptions {
+        namespace: Some("ns".to_owned()),
+        runtime_class: None,
+        pull_secret: Vec::new(),
+        sidecar_image: "registry.example/sidecar:1".to_owned(),
+    };
+    let cfg = options.config().expect("a named image is valid");
+    assert_eq!(cfg.fake_sidecar_image, "registry.example/sidecar:1");
+    assert_eq!(cfg.namespace, "ns");
+    assert_eq!(cfg.runtime_class, "kata");
+}
+
+#[test]
+fn a_spec_file_and_sample_input_flags_supply_inputs() {
+    let path = std::env::temp_dir().join(format!("conformance-spec-{}.yaml", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"
+operations:
+  - name: ask
+    inputSchema: { type: object, required: [prompt] }
+    outputSchema: { type: object }
+    sampleInput: { prompt: from-file }
+"#,
+    )
+    .unwrap();
+    let spec = daimyoctl::conformance::load_spec(&daimyoctl::conformance::SpecSource {
+        agent: Some(path.clone()),
+        sample_input: vec![r#"ask={"prompt":"from-flag"}"#.to_owned()],
+        cancel_input: vec![r#"ask={"prompt":"wait"}"#.to_owned()],
+    });
+    std::fs::remove_file(&path).ok();
+    let spec = spec.expect("the spec file loads");
+    assert_eq!(
+        spec.operations[0].sample_input,
+        serde_json::json!({"prompt": "from-flag"})
+    );
+    assert_eq!(
+        spec.cancel_input_for("ask"),
+        Some(serde_json::json!({"prompt": "wait"}))
+    );
+    let bad = daimyoctl::conformance::load_spec(&daimyoctl::conformance::SpecSource {
+        sample_input: vec!["say".to_owned()],
+        ..Default::default()
+    });
+    assert!(bad.is_err());
+}

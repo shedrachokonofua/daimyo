@@ -92,6 +92,10 @@ pub enum Command {
         /// Lifetime of a new session, e.g. `7d`.
         #[arg(long)]
         max_lifetime: Option<String>,
+        /// The input property each line fills; by default the operation's
+        /// single required string property, else `prompt`, else `text`.
+        #[arg(long)]
+        field: Option<String>,
     },
     /// List, read, close or upgrade sessions.
     Sessions {
@@ -133,9 +137,20 @@ pub enum Command {
     Conformance {
         /// The agent image to check.
         image: String,
-        /// An Agent CR document (YAML) the card and schemas are read from.
+        /// A conformance spec file or an Agent CR document (YAML or JSON) the
+        /// operations, schemas and inputs are read from. A spec file lists
+        /// `operations[]` with `name`, `inputSchema`, `outputSchema` and the
+        /// optional `sampleInput` and `cancelInput`, plus an optional
+        /// `configBundle`; a document with `kind` is read as an Agent CR.
         #[arg(long)]
         agent: Option<PathBuf>,
+        /// The sample input of an operation, `<operation>=<json>`, repeatable.
+        #[arg(long, value_name = "OPERATION=JSON")]
+        sample_input: Vec<String>,
+        /// The long-running (cancel) input of an operation,
+        /// `<operation>=<json>`, repeatable.
+        #[arg(long, value_name = "OPERATION=JSON")]
+        cancel_input: Vec<String>,
         /// How the kit starts the image.
         #[arg(long, value_enum, default_value = "docker")]
         runtime: conformance::ConformanceRuntime,
@@ -151,6 +166,11 @@ pub enum Command {
         /// An `imagePullSecret` for the pod, repeatable.
         #[arg(long)]
         pull_secret: Vec<String>,
+        /// The fake-sidecar image of conformance pods (with
+        /// `--runtime kubernetes`); defaults to the daimyo-sidecar image
+        /// matching this build.
+        #[arg(long, default_value_t = daimyo_conformance::default_sidecar_image())]
+        sidecar_image: String,
         /// Post the report as an attestation for `--org`.
         #[arg(long)]
         attest: bool,

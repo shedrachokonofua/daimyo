@@ -428,12 +428,17 @@ struct TurnDoc {
 /// Creates the session (or continues `--session`), then reads stdin: each
 /// line is a turn whose events are streamed as they arrive. `/interrupt`
 /// cancels the running turn, `/close` ends the session, `/quit` leaves.
+/// End of input and fatal errors close the session too.
+///
+/// Each line fills the input property `field`, else the one
+/// [`chat_input_field`] picks from the operation's input schema.
 pub async fn chat(
     client: &Client,
     target: &str,
     session: Option<String>,
     idle_ttl: Option<String>,
     max_lifetime: Option<String>,
+    field: Option<String>,
     format: Format,
 ) -> Result<ExitCode> {
     chat_from(
@@ -442,6 +447,7 @@ pub async fn chat(
         session,
         idle_ttl,
         max_lifetime,
+        field,
         format,
         tokio::io::stdin(),
     )
@@ -449,16 +455,30 @@ pub async fn chat(
 }
 
 /// Runs [`chat`] with `reader` as its stdin, so tests script the REPL.
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_from(
     client: &Client,
     target: &str,
     session: Option<String>,
     idle_ttl: Option<String>,
     max_lifetime: Option<String>,
+    field: Option<String>,
     format: Format,
     reader: impl tokio::io::AsyncRead + Unpin,
 ) -> Result<ExitCode> {
     let (org, project, agent, operation) = parse_target(target)?;
+    let field = match field {
+        Some(field) => field,
+        None => {
+            let schema = operation_input_schema(client, &org, &project, &agent, &operation)
+                .await
+                .unwrap_or_else(|error| {
+                    eprintln!("the input schema of {target} could not be read: {error:#}");
+                    None
+                });
+            chat_input_field(schema.as_ref())
+        }
+    };
     let session = match session {
         Some(session) => session,
         None => {
@@ -482,44 +502,142 @@ pub async fn chat_from(
         }
     };
 
-    let mut lines = tokio::io::BufReader::new(reader).lines();
+    match chat_loop(client, &session, &field, format, reader).await {
+        Ok(ChatEnd::Quit) => Ok(ExitCode::SUCCESS),
+        Ok(ChatEnd::Close) => {
+            close_session(client, &session, format).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            // A fatal error must not leave the session hot.
+            if let Err(close) = close_session(client, &session, format).await {
+                eprintln!("session {session} could not be closed: {close:#}");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// How the chat REPL ended.
+enum ChatEnd {
+    /// `/quit`: leave the session hot.
+    Quit,
+    /// `/close` or end of input: close the session.
+    Close,
+}
+
+/// Reads REPL lines from `reader` and sends each as a turn.
+async fn chat_loop(
+    client: &Client,
+    session: &str,
+    field: &str,
+    format: Format,
+    reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<ChatEnd> {
     use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await.context("stdin could not be read")? {
         match chat_line(&line) {
             None => {}
-            Some(ChatLine::Quit) => return Ok(ExitCode::SUCCESS),
-            Some(ChatLine::Close) => {
-                let closed: SessionDoc = client
-                    .post(&format!("/v1/sessions/{session}:close"), None)
-                    .await?;
-                if format == Format::Table {
-                    println!("session {} is {}", closed.id, closed.state);
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
+            Some(ChatLine::Quit) => return Ok(ChatEnd::Quit),
+            Some(ChatLine::Close) => return Ok(ChatEnd::Close),
             Some(ChatLine::Message(text)) => {
-                send_turn(client, &session, &text, false, format).await?;
+                send_turn(client, session, field, &text, false, format).await?;
             }
             Some(ChatLine::Interrupt(text)) => {
-                send_turn(client, &session, &text, true, format).await?;
+                send_turn(client, session, field, &text, true, format).await?;
             }
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(ChatEnd::Close)
+}
+
+/// Closes `session` and reports its final state.
+async fn close_session(client: &Client, session: &str, format: Format) -> Result<()> {
+    let closed: SessionDoc = client
+        .post(&format!("/v1/sessions/{session}:close"), None)
+        .await?;
+    if format == Format::Table {
+        println!("session {} is {}", closed.id, closed.state);
+    }
+    Ok(())
+}
+
+/// Reads `operation`'s input schema from the agent card (the stable
+/// revision's compiled operations); `None` when the card lacks it.
+async fn operation_input_schema(
+    client: &Client,
+    org: &str,
+    project: &str,
+    agent: &str,
+    operation: &str,
+) -> Result<Option<Value>> {
+    let card: Value = client
+        .get(&format!(
+            "/a2a/{org}/{project}/{agent}/.well-known/agent-card.json"
+        ))
+        .await?;
+    Ok(card_input_schema(&card, operation))
+}
+
+/// Finds `operation`'s input schema in an agent card, whose skill description
+/// reads `Operation <name>. Input schema: <json>. Output schema: <json>.`.
+pub fn card_input_schema(card: &Value, operation: &str) -> Option<Value> {
+    let skill = card
+        .get("skills")?
+        .as_array()?
+        .iter()
+        .find(|skill| skill.get("id").and_then(Value::as_str) == Some(operation))?;
+    let description = skill.get("description")?.as_str()?;
+    let (_, rest) = description.split_once("Input schema: ")?;
+    serde_json::Deserializer::from_str(rest)
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+}
+
+/// The input property a chat line fills: the single required string
+/// property, else `prompt` when the schema has one, else `text`.
+pub fn chat_input_field(schema: Option<&Value>) -> String {
+    let Some(schema) = schema else {
+        return "text".to_owned();
+    };
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|required| required.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if let [only] = required.as_slice()
+        && properties
+            .and_then(|properties| properties.get(*only))
+            .and_then(|property| property.get("type"))
+            .and_then(Value::as_str)
+            == Some("string")
+    {
+        return (*only).to_owned();
+    }
+    if properties.is_some_and(|properties| properties.contains_key("prompt")) {
+        return "prompt".to_owned();
+    }
+    "text".to_owned()
 }
 
 /// Sends one turn and streams its events until the turn's task ends.
 async fn send_turn(
     client: &Client,
     session: &str,
+    field: &str,
     text: &str,
     interrupt: bool,
     format: Format,
 ) -> Result<()> {
+    let mut input = serde_json::Map::new();
+    input.insert(field.to_owned(), Value::String(text.to_owned()));
     let turn: TurnDoc = client
         .post_with_key(
             &format!("/v1/sessions/{session}/messages"),
-            Some(&json!({ "input": { "text": text }, "interrupt": interrupt })),
+            Some(&json!({ "input": input, "interrupt": interrupt })),
             &ulid::Ulid::generate().to_string(),
         )
         .await?;
@@ -995,8 +1113,8 @@ pub async fn sandbox(
             src,
             dst,
         } => {
-            let (src_id, src_path) = split_sandbox_path(&src);
-            let (dst_id, dst_path) = split_sandbox_path(&dst);
+            let (src_id, src_path) = split_sandbox_path(&src)?;
+            let (dst_id, dst_path) = split_sandbox_path(&dst)?;
             match (src_id, dst_id) {
                 (Some(id), None) => {
                     // Download: sandbox path to a local path.
@@ -1061,18 +1179,29 @@ pub async fn sandbox(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Splits `<id>:/workspace/path` into its sandbox id and guest path.
+/// Splits `<id>:/workspace/path` into its sandbox id and the guest path
+/// relative to `/workspace`, which is what the files and archive routes take.
 ///
-/// Returns `(None, None)` when `spec` is a local path.
-fn split_sandbox_path(spec: &str) -> (Option<String>, Option<String>) {
+/// Returns `(None, None)` when `spec` is a local path. A relative guest path
+/// passes through; an absolute one outside `/workspace` is an error.
+pub fn split_sandbox_path(spec: &str) -> Result<(Option<String>, Option<String>)> {
     let (id, path) = match spec.split_once(':') {
         Some((id, path)) => (id, path),
-        None => return (None, None),
+        None => return Ok((None, None)),
     };
     if id.is_empty() || id.contains('/') || path.is_empty() {
-        return (None, None);
+        return Ok((None, None));
     }
-    (Some(id.to_owned()), Some(path.to_owned()))
+    let relative = if path == "/workspace" || path == "/workspace/" {
+        ".".to_owned()
+    } else if let Some(rest) = path.strip_prefix("/workspace/") {
+        rest.trim_start_matches('/').to_owned()
+    } else if path.starts_with('/') {
+        bail!("the sandbox path {path} is outside /workspace; use <id>:/workspace/<path>");
+    } else {
+        path.to_owned()
+    };
+    Ok((Some(id.to_owned()), Some(relative)))
 }
 
 /// Percent-encodes a file or archive path for a query string or URL segment.

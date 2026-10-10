@@ -83,9 +83,18 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             session,
             idle_ttl,
             max_lifetime,
+            field,
         } => {
-            daimyoctl::commands::chat(&client, &target, session, idle_ttl, max_lifetime, format)
-                .await
+            daimyoctl::commands::chat(
+                &client,
+                &target,
+                session,
+                idle_ttl,
+                max_lifetime,
+                field,
+                format,
+            )
+            .await
         }
         Command::Sessions { action } => {
             daimyoctl::commands::sessions(&client, action, org, format).await
@@ -104,23 +113,33 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         Command::Conformance {
             image,
             agent,
+            sample_input,
+            cancel_input,
             runtime,
             url,
             namespace,
             runtime_class,
             pull_secret,
+            sidecar_image,
             attest,
             org: action_org,
         } => {
             daimyoctl::conformance::conformance(
                 &client,
                 &image,
-                agent,
+                daimyoctl::conformance::SpecSource {
+                    agent,
+                    sample_input,
+                    cancel_input,
+                },
                 runtime,
                 url,
-                namespace,
-                runtime_class,
-                pull_secret,
+                daimyoctl::conformance::KubeOptions {
+                    namespace,
+                    runtime_class,
+                    pull_secret,
+                    sidecar_image,
+                },
                 format,
                 attest,
                 &cli.server,

@@ -326,7 +326,7 @@ build:daimyoctl:
     IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target ctl
+    BUILD_ARGS: --target ctl --build-arg DAIMYO_GIT_SHA=$CI_COMMIT_SHA
 
 # Python example agents: the SDK plus the example's own directory.
 .python-agent:

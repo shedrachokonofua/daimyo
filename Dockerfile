@@ -72,6 +72,8 @@ FROM cacher AS builder-ctl
 COPY crates/ crates/
 COPY bins/ bins/
 COPY .sqlx/ .sqlx/
+# The commit daimyoctl pairs its default conformance sidecar image with.
+ARG DAIMYO_GIT_SHA=""
 RUN cargo build --release --bin daimyoctl \
     && strip target/release/daimyoctl \
     && ls -la target/release/daimyoctl

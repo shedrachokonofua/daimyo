@@ -388,9 +388,18 @@ fn workflow_run_doc() -> Value {
     })
 }
 
-/// Serves the session routes `chat_from` issues, then returns the base URL
-/// once the listener accepts connections.
-async fn chat_api() -> String {
+/// What the chat mock saw: each turn's `input` and the `:close` calls.
+#[derive(Default)]
+struct ChatLog {
+    inputs: Vec<Value>,
+    closes: usize,
+}
+
+/// Serves the session routes `chat_from` issues plus an agent card whose
+/// `say` operation requires `prompt`, then returns the base URL once the
+/// listener accepts connections and the log of what it saw.
+async fn chat_api() -> (String, std::sync::Arc<parking_lot::Mutex<ChatLog>>) {
+    let log = std::sync::Arc::new(parking_lot::Mutex::new(ChatLog::default()));
     let session = Json(json!({
         "id": "01JA0EXK2CHVARG90P8QW3S7D5", "org": "seven30",
         "project": "marrow", "agent": "echo", "operation": "say",
@@ -403,6 +412,18 @@ async fn chat_api() -> String {
     }));
     let app = Router::new()
         .route(
+            "/a2a/{org}/{project}/{agent}/.well-known/agent-card.json",
+            get(|| async {
+                Json(json!({
+                    "name": "echo",
+                    "skills": [{
+                        "id": "say", "name": "say", "tags": ["daimyo"],
+                        "description": "Operation say. Input schema: {\"properties\":{\"prompt\":{\"type\":\"string\"}},\"required\":[\"prompt\"],\"type\":\"object\"}. Output schema: {\"type\":\"object\"}."
+                    }]
+                }))
+            }),
+        )
+        .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions",
             axum::routing::post({
                 let session = session.clone();
@@ -413,12 +434,41 @@ async fn chat_api() -> String {
             }),
         )
         .route(
+            "/v1/sessions/{id}",
+            axum::routing::post({
+                let session = session.clone();
+                let log = log.clone();
+                move || {
+                    let mut closed = session.0.clone();
+                    closed["state"] = json!("closed");
+                    log.lock().closes += 1;
+                    async move { Json(closed) }
+                }
+            }),
+        )
+        .route(
             "/v1/sessions/{id}/messages",
             axum::routing::post({
                 let session = session.clone();
-                move || {
+                let log = log.clone();
+                move |Json(body): Json<Value>| {
                     let session = session.clone();
+                    // A turn whose text is `fail` is rejected, as a schema
+                    // mismatch would be.
+                    let fail = body["input"]
+                        .as_object()
+                        .is_some_and(|input| input.values().any(|value| value == "fail"));
+                    log.lock().inputs.push(body["input"].clone());
                     async move {
+                        use axum::response::IntoResponse;
+                        if fail {
+                            return (
+                                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(json!({"type": "about:blank", "title": "invalid input",
+                                    "status": 422})),
+                            )
+                                .into_response();
+                        }
                         Json(json!({
                             "session": session.0,
                             "task": {
@@ -434,6 +484,7 @@ async fn chat_api() -> String {
                             },
                             "turn": 1,
                         }))
+                        .into_response()
                     }
                 }
             }),
@@ -451,30 +502,123 @@ async fn chat_api() -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    format!("http://{address}")
+    (format!("http://{address}"), log)
 }
 
-#[tokio::test]
-async fn chat_scripts_two_messages_and_leaves() {
-    let server = chat_api().await;
+/// Runs `chat_from` against the mock with `script` as stdin.
+async fn chat_script(
+    server: String,
+    field: Option<String>,
+    script: &'static str,
+) -> anyhow::Result<std::process::ExitCode> {
     let client = Client::new(ClientConfig {
         server,
         token: Some("token".to_owned()),
     })
     .expect("client builds");
-    let input = tokio::io::BufReader::new("hello\nsecond\n/quit\n".as_bytes());
-    let code = daimyoctl::commands::chat_from(
+    daimyoctl::commands::chat_from(
         &client,
         "seven30/marrow/echo.say",
         None,
         None,
         None,
+        field,
         Format::Table,
-        input,
+        tokio::io::BufReader::new(script.as_bytes()),
     )
     .await
-    .expect("chat succeeds");
+}
+
+#[tokio::test]
+async fn chat_scripts_two_messages_and_leaves() {
+    let (server, log) = chat_api().await;
+    let code = chat_script(server, None, "hello\nsecond\n/quit\n")
+        .await
+        .expect("chat succeeds");
     assert_eq!(code, std::process::ExitCode::SUCCESS);
+    let log = log.lock();
+    // The card's `say` requires the string `prompt`, so lines fill it.
+    assert_eq!(
+        log.inputs,
+        vec![json!({"prompt": "hello"}), json!({"prompt": "second"})]
+    );
+    assert_eq!(log.closes, 0, "/quit leaves the session hot");
+}
+
+#[tokio::test]
+async fn chat_closes_the_session_at_end_of_input() {
+    let (server, log) = chat_api().await;
+    chat_script(server, Some("text".to_owned()), "hello\n")
+        .await
+        .expect("chat succeeds");
+    let log = log.lock();
+    assert_eq!(log.inputs, vec![json!({"text": "hello"})], "--field wins");
+    assert_eq!(log.closes, 1, "EOF closes the session");
+}
+
+#[tokio::test]
+async fn chat_closes_the_session_on_a_fatal_error() {
+    let (server, log) = chat_api().await;
+    chat_script(server, None, "fail\nnever sent\n")
+        .await
+        .expect_err("the rejected turn is fatal");
+    let log = log.lock();
+    assert_eq!(log.inputs.len(), 1, "chat stops at the fatal turn");
+    assert_eq!(log.closes, 1, "a fatal error closes the session");
+}
+
+#[test]
+fn chat_input_field_follows_the_schema() {
+    use daimyoctl::commands::chat_input_field;
+    assert_eq!(chat_input_field(None), "text");
+    let prompt = json!({"type": "object", "required": ["prompt"],
+        "properties": {"prompt": {"type": "string"}}});
+    assert_eq!(chat_input_field(Some(&prompt)), "prompt");
+    let question = json!({"type": "object", "required": ["question"],
+        "properties": {"question": {"type": "string"}, "prompt": {"type": "string"}}});
+    assert_eq!(chat_input_field(Some(&question)), "question");
+    let optional = json!({"type": "object", "properties": {"prompt": {"type": "string"}}});
+    assert_eq!(chat_input_field(Some(&optional)), "prompt");
+    let two = json!({"type": "object", "required": ["a", "b"],
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}});
+    assert_eq!(chat_input_field(Some(&two)), "text");
+    let number = json!({"type": "object", "required": ["n"],
+        "properties": {"n": {"type": "integer"}}});
+    assert_eq!(chat_input_field(Some(&number)), "text");
+}
+
+#[test]
+fn card_input_schema_reads_the_skill_description() {
+    let card = json!({"skills": [
+        {"id": "other", "description": "Operation other. Input schema: {}. Output schema: {}."},
+        {"id": "say", "description": "Operation say. Input schema: {\"required\":[\"prompt\"]}. Output schema: {\"type\":\"object\"}."}
+    ]});
+    assert_eq!(
+        daimyoctl::commands::card_input_schema(&card, "say"),
+        Some(json!({"required": ["prompt"]}))
+    );
+    assert_eq!(daimyoctl::commands::card_input_schema(&card, "missing"), None);
+}
+
+#[test]
+fn sandbox_paths_are_relative_to_the_workspace() {
+    use daimyoctl::commands::split_sandbox_path;
+    let split = |spec: &str| split_sandbox_path(spec).expect("the path parses");
+    assert_eq!(
+        split("sbx1:/workspace/src/main.rs"),
+        (Some("sbx1".to_owned()), Some("src/main.rs".to_owned()))
+    );
+    assert_eq!(
+        split("sbx1:/workspace"),
+        (Some("sbx1".to_owned()), Some(".".to_owned()))
+    );
+    assert_eq!(
+        split("sbx1:notes.txt"),
+        (Some("sbx1".to_owned()), Some("notes.txt".to_owned()))
+    );
+    assert_eq!(split("./local/file"), (None, None));
+    let error = split_sandbox_path("sbx1:/etc/passwd").expect_err("outside /workspace");
+    assert!(error.to_string().contains("outside /workspace"), "{error}");
 }
 
 /// Serves the two `GET` routes `eval compare` issues, then returns the base

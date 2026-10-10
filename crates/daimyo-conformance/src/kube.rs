@@ -35,6 +35,22 @@ pub const FAKE_MODEL_TOKEN_ENV: &str = "DAIMYO_FAKE_MODEL_TOKEN";
 /// Env var carrying the fake API's canary into the sidecar container.
 pub const FAKE_API_TOKEN_ENV: &str = "DAIMYO_FAKE_API_TOKEN";
 
+/// The registry repository of the daimyo-sidecar image.
+pub const SIDECAR_IMAGE_REPOSITORY: &str = "registry.gitlab.home.shdr.ch/so/daimyo/daimyo-sidecar";
+
+/// The daimyo-sidecar tag this build pairs with: the commit it was built from
+/// (`DAIMYO_GIT_SHA` at compile time, as the image pipeline sets it), else
+/// the crate version.
+pub const SIDECAR_IMAGE_TAG: &str = match option_env!("DAIMYO_GIT_SHA") {
+    Some(sha) if !sha.is_empty() => sha,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+/// The daimyo-sidecar image matching this build.
+pub fn default_sidecar_image() -> String {
+    format!("{SIDECAR_IMAGE_REPOSITORY}:{SIDECAR_IMAGE_TAG}")
+}
+
 /// How [`KubernetesRuntime`] places the conformance pod.
 #[derive(Clone, Debug)]
 pub struct KubeConformanceConfig {
@@ -57,18 +73,37 @@ pub struct KubeConformanceConfig {
 }
 
 impl Default for KubeConformanceConfig {
-    /// `kata` runtime class and the §13.3 sidecar ports.
+    /// `kata` runtime class, the §13.3 sidecar ports and the daimyo-sidecar
+    /// image matching this build.
     fn default() -> Self {
         Self {
             namespace: "daimyo-conformance".to_owned(),
             runtime_class: "kata".to_owned(),
             image_pull_secrets: Vec::new(),
-            fake_sidecar_image: String::new(),
+            fake_sidecar_image: default_sidecar_image(),
             agent_port: daimyo_types::contract::ports::AGENT,
             model_port: daimyo_types::contract::ports::MODEL,
             api_port: daimyo_types::contract::ports::API,
             service_account: String::new(),
         }
+    }
+}
+
+impl KubeConformanceConfig {
+    /// Rejects a config the pod cannot start from: an empty sidecar image or
+    /// namespace.
+    pub fn validate(&self) -> Result<()> {
+        if self.fake_sidecar_image.trim().is_empty() {
+            return Err(Error::Runtime(
+                "the kubernetes runtime needs a sidecar image (--sidecar-image)".to_owned(),
+            ));
+        }
+        if self.namespace.trim().is_empty() {
+            return Err(Error::Runtime(
+                "the kubernetes runtime needs a namespace".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -139,29 +174,45 @@ impl AgentRuntime for KubernetesRuntime {
             .ok_or_else(|| {
                 Error::Runtime("KubernetesRuntime::prepare was not called first".to_owned())
             })?;
+        self.cfg.validate()?;
         let (kube_mounts, config_maps) = self.materialize_mounts(&name, &mounts)?;
-        let cms: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.cfg.namespace);
-        for config_map in &config_maps {
-            cms.create(&PostParams::default(), config_map)
-                .await
-                .map_err(Error::Kubernetes)?;
-        }
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.cfg.namespace);
-        let pod = pod_manifest(image, &env, &self.cfg, &name, &canary, &kube_mounts);
-        pods.create(&PostParams::default(), &pod)
-            .await
-            .map_err(Error::Kubernetes)?;
         let owned: Vec<String> = config_maps
             .iter()
             .map(|config_map| config_map.name_any())
             .collect();
-        let (base_url, forward) = port_forward(
-            self.client.clone(),
-            &self.cfg.namespace,
-            &name,
-            self.cfg.agent_port,
-        )
-        .await?;
+        let started = async {
+            let cms: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.cfg.namespace);
+            for config_map in &config_maps {
+                cms.create(&PostParams::default(), config_map)
+                    .await
+                    .map_err(Error::Kubernetes)?;
+            }
+            let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.cfg.namespace);
+            let pod = pod_manifest(image, &env, &self.cfg, &name, &canary, &kube_mounts);
+            pods.create(&PostParams::default(), &pod)
+                .await
+                .map_err(Error::Kubernetes)?;
+            port_forward(
+                self.client.clone(),
+                &self.cfg.namespace,
+                &name,
+                self.cfg.agent_port,
+            )
+            .await
+        }
+        .await;
+        let (base_url, forward) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // Whatever was created before the failure must not leak.
+                if let Err(cleanup) =
+                    delete_all(&self.client, &self.cfg.namespace, &name, &owned).await
+                {
+                    tracing::warn!(%cleanup, pod = %name, "the failed conformance pod was not cleaned up");
+                }
+                return Err(error);
+            }
+        };
         Ok(RunningAgent::new(
             base_url,
             Arc::new(KubeInstance {
@@ -511,14 +562,28 @@ impl AgentInstance for KubeInstance {
 
     async fn stop(&self) -> Result<()> {
         self.forward.abort();
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-        delete_ignore_missing(&pods, &self.name).await?;
-        let cms: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.namespace);
-        for config_map in &self.config_maps {
-            delete_ignore_missing(&cms, config_map).await?;
-        }
-        Ok(())
+        delete_all(&self.client, &self.namespace, &self.name, &self.config_maps).await
     }
+}
+
+/// Deletes the pod `name` and its `config_maps`, attempting every deletion
+/// even when one fails; the first failure is the result.
+async fn delete_all(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    config_maps: &[String],
+) -> Result<()> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let mut outcome = delete_ignore_missing(&pods, name).await;
+    let cms: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    for config_map in config_maps {
+        let deleted = delete_ignore_missing(&cms, config_map).await;
+        if outcome.is_ok() {
+            outcome = deleted;
+        }
+    }
+    outcome
 }
 
 /// Deletes `name`, treating "not found" as success so stop is idempotent.
@@ -552,6 +617,111 @@ fn exit_code_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_config_names_the_matching_sidecar_image() {
+        let cfg = KubeConformanceConfig::default();
+        assert_eq!(
+            cfg.fake_sidecar_image,
+            format!("{SIDECAR_IMAGE_REPOSITORY}:{SIDECAR_IMAGE_TAG}")
+        );
+        assert!(!SIDECAR_IMAGE_TAG.is_empty());
+        cfg.validate().expect("the default config is valid");
+    }
+
+    #[test]
+    fn an_empty_sidecar_image_fails_validation() {
+        let cfg = KubeConformanceConfig {
+            fake_sidecar_image: " ".to_owned(),
+            ..KubeConformanceConfig::default()
+        };
+        let error = cfg.validate().expect_err("an empty image is rejected");
+        assert!(error.to_string().contains("--sidecar-image"), "{error}");
+    }
+
+    /// A fake API server: ConfigMap creation succeeds, pod creation is
+    /// rejected, and every DELETE path is recorded.
+    async fn rejecting_api() -> (Client, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use axum::http::{StatusCode, Uri};
+        let deleted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let status = |code: u16, reason: &str| {
+            serde_json::json!({
+                "kind": "Status", "apiVersion": "v1", "metadata": {},
+                "status": "Failure", "message": reason, "reason": reason, "code": code,
+            })
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/configmaps",
+                axum::routing::post(|body: axum::Json<serde_json::Value>| async move {
+                    (StatusCode::CREATED, body)
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/{ns}/pods",
+                axum::routing::post(move || async move {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        axum::Json(status(422, "Invalid")),
+                    )
+                }),
+            )
+            .fallback({
+                let deleted = deleted.clone();
+                move |method: axum::http::Method, uri: Uri| {
+                    let deleted = deleted.clone();
+                    async move {
+                        if method == axum::http::Method::DELETE {
+                            deleted.lock().push(uri.path().to_owned());
+                        }
+                        (StatusCode::NOT_FOUND, axum::Json(status(404, "NotFound")))
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the fake API binds");
+        let address = listener.local_addr().expect("local address");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let config = kube::Config::new(
+            format!("http://{address}")
+                .parse()
+                .expect("the fake API URL parses"),
+        );
+        (
+            Client::try_from(config).expect("the kube client builds"),
+            deleted,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rejected_pod_leaves_no_config_map_behind() {
+        let (client, deleted) = rejecting_api().await;
+        let runtime = KubernetesRuntime::new(client, KubeConformanceConfig::default());
+        runtime
+            .prepare(Canary::generate())
+            .await
+            .expect("prepare succeeds");
+        let file = std::env::temp_dir().join(format!("kube-leak-{}.json", ulid::Ulid::generate()));
+        std::fs::write(&file, "{}").expect("the mount file is written");
+        let mounts = vec![Mount {
+            host_path: file.display().to_string(),
+            container_path: "/run/config/bundle.json".to_owned(),
+            read_only: true,
+        }];
+        let result = runtime.start("agent:latest", BTreeMap::new(), mounts).await;
+        std::fs::remove_file(&file).ok();
+        assert!(result.is_err(), "the pod was rejected");
+        let deleted = deleted.lock().clone();
+        assert!(
+            deleted
+                .iter()
+                .any(|path| path.contains("/configmaps/daimyo-conformance-")),
+            "the ConfigMap was deleted: {deleted:?}"
+        );
+    }
 
     fn test_config() -> KubeConformanceConfig {
         KubeConformanceConfig {

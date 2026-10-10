@@ -168,7 +168,8 @@ impl Conformance {
             run.push(check);
             samples.push(record);
         }
-        run.push(events_check(&run.errors));
+        let events: usize = samples.iter().map(|record| record.events).sum();
+        run.push(events_check(events, &run.errors));
 
         let target = self.spec.operations.iter().find_map(|operation| {
             self.spec
@@ -791,11 +792,17 @@ fn remaining(start: Instant, bound: Duration) -> Duration {
 }
 
 /// The §13.4 vocabulary check: every stream item error is a non-vocabulary
-/// event, because the client decodes events strictly.
-fn events_check(errors: &[String]) -> CheckResult {
+/// event, because the client decodes events strictly. With no events at all
+/// (`events` decoded, no errors) the vocabulary is untested, so it skips.
+fn events_check(events: usize, errors: &[String]) -> CheckResult {
     const VOCABULARY: &str =
         "text, reasoning, tool_call, tool_result, file_change, artifact, checkpoint, done";
-    if errors.is_empty() {
+    if errors.is_empty() && events == 0 {
+        CheckResult::skip(
+            "events",
+            "the sample streams produced no events; the vocabulary is untested",
+        )
+    } else if errors.is_empty() {
         CheckResult::pass(
             "events",
             format!("every event used the §13.4 vocabulary ({VOCABULARY})"),
@@ -990,6 +997,15 @@ impl ResubscribeCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::CheckStatus;
+
+    #[test]
+    fn no_events_skips_the_events_check() {
+        assert_eq!(events_check(0, &[]).status, CheckStatus::Skip);
+        assert_eq!(events_check(2, &[]).status, CheckStatus::Pass);
+        let bogus = ["bogus_event is not in the vocabulary".to_owned()];
+        assert_eq!(events_check(0, &bogus).status, CheckStatus::Fail);
+    }
 
     #[test]
     fn an_unconfirmed_trailing_idle_is_not_a_status_failure() {

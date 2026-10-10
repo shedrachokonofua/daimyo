@@ -93,6 +93,53 @@ impl ConformanceSpec {
     }
 }
 
+impl ConformanceSpec {
+    /// Sets `operation`'s sample input (`sample`) or cancel input, replacing
+    /// what the spec declared. An unknown operation is an error.
+    pub fn set_input(&mut self, operation: &str, input: Value, sample: bool) -> Result<()> {
+        let Some(declared) = self
+            .operations
+            .iter_mut()
+            .find(|op| op.name.as_str() == operation)
+        else {
+            return Err(Error::Spec(format!(
+                "the spec declares no operation {operation}"
+            )));
+        };
+        if sample {
+            declared.sample_input = input;
+        } else {
+            declared.cancel_input = Some(input);
+        }
+        Ok(())
+    }
+}
+
+/// Reads a conformance spec file or an Agent CR (YAML or JSON).
+///
+/// A document with `kind` is an Agent CR ([`spec_from_agent_yaml`]); any
+/// other document is a conformance spec:
+///
+/// ```yaml
+/// operations:
+///   - name: ask                    # the operation (card skill id)
+///     inputSchema: { type: object, required: [prompt] }
+///     outputSchema: { type: object }
+///     sampleInput: { prompt: hello }  # optional, `{}` when omitted
+///     cancelInput: { prompt: wait }   # optional long-running input
+/// configBundle: {}                 # optional, mounted at /run/config/bundle.json
+/// ```
+pub fn spec_from_yaml(text: &str) -> Result<ConformanceSpec> {
+    let document: serde_yaml::Value =
+        serde_yaml::from_str(text).map_err(|error| Error::Spec(error.to_string()))?;
+    if document.get("kind").is_some() {
+        spec_from_agent_yaml(text)
+    } else {
+        ConformanceSpec::from_yaml_str(text)
+            .map_err(|error| Error::Spec(format!("not a conformance spec: {error}")))
+    }
+}
+
 /// Builds a spec from an Agent CR document (YAML), e.g. `kind: Agent`.
 ///
 /// Schemas must be inline: `configmap://` references cannot be resolved by an
@@ -141,6 +188,36 @@ fn inline(schema: Option<&SchemaRef>, name: &OperationName, field: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spec_file_and_an_agent_cr_both_load() {
+        let spec = spec_from_yaml(SPEC).expect("a conformance spec file loads");
+        assert_eq!(
+            spec.operations[0].sample_input,
+            serde_json::json!({"text": "hello"})
+        );
+        let cr = "kind: Agent\napiVersion: daimyo.shdr.ch/v1alpha1\nmetadata: { name: echo }\n";
+        let error = spec_from_yaml(cr).expect_err("a broken CR is an error");
+        assert!(error.to_string().contains("not an Agent CR"), "{error}");
+    }
+
+    #[test]
+    fn set_input_overrides_sample_and_cancel_inputs() {
+        let mut spec = ConformanceSpec::from_yaml_str(SPEC).unwrap();
+        spec.set_input("blocked", serde_json::json!({"prompt": "hi"}), true)
+            .unwrap();
+        spec.set_input("blocked", serde_json::json!({"prompt": "wait"}), false)
+            .unwrap();
+        assert_eq!(
+            spec.operations[1].sample_input,
+            serde_json::json!({"prompt": "hi"})
+        );
+        assert_eq!(
+            spec.cancel_input_for("blocked"),
+            Some(serde_json::json!({"prompt": "wait"}))
+        );
+        assert!(spec.set_input("missing", Value::Null, true).is_err());
+    }
 
     const SPEC: &str = r#"
 operations:
