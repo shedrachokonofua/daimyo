@@ -380,7 +380,10 @@ async fn send_following(
         }
         uri = next;
     }
-    tracing::debug!(max = MAX_REDIRECTS, "refusing an over-long upstream redirect chain");
+    tracing::debug!(
+        max = MAX_REDIRECTS,
+        "refusing an over-long upstream redirect chain"
+    );
     Err(Refusal::Redirect)
 }
 
@@ -648,14 +651,19 @@ mod tests {
 
     #[test]
     fn same_origin_redirects_resolve() {
-        let current: http::Uri = "http://deskplane-mcp.deskplane.svc:8100/mcp".parse().unwrap();
+        let current: http::Uri = "http://deskplane-mcp.deskplane.svc:8100/mcp"
+            .parse()
+            .unwrap();
         assert_eq!(
             redirect_target(&current, &location("/mcp/")).unwrap(),
             "http://deskplane-mcp.deskplane.svc:8100/mcp/"
         );
         assert_eq!(
-            redirect_target(&current, &location("http://deskplane-mcp.deskplane.svc:8100/mcp?a=1#f"))
-                .unwrap(),
+            redirect_target(
+                &current,
+                &location("http://deskplane-mcp.deskplane.svc:8100/mcp?a=1#f")
+            )
+            .unwrap(),
             "http://deskplane-mcp.deskplane.svc:8100/mcp?a=1"
         );
         let default_port: http::Uri = "http://mcp.internal/mcp".parse().unwrap();
@@ -668,8 +676,18 @@ mod tests {
     #[test]
     fn cross_origin_and_unusable_redirects_are_refused() {
         let current: http::Uri = "http://mcp.internal:8100/mcp".parse().unwrap();
-        for refused in ["http://evil.example/mcp", "http://mcp.internal:8101/mcp", "https://mcp.internal:8100/mcp", "//evil.example/mcp", "http://[::1"] {
-            assert_eq!(redirect_target(&current, &location(refused)), None, "{refused}");
+        for refused in [
+            "http://evil.example/mcp",
+            "http://mcp.internal:8101/mcp",
+            "https://mcp.internal:8100/mcp",
+            "//evil.example/mcp",
+            "http://[::1",
+        ] {
+            assert_eq!(
+                redirect_target(&current, &location(refused)),
+                None,
+                "{refused}"
+            );
         }
         assert_eq!(redirect_target(&current, &http::HeaderMap::new()), None);
     }

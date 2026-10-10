@@ -143,7 +143,6 @@ fn install_signal_handlers(shutdown: CancellationToken) {
     });
 }
 
-
 /// Every failure the server can report at startup.
 #[derive(Debug, thiserror::Error)]
 enum Error {

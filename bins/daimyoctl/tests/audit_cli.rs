@@ -24,15 +24,17 @@ fn audit_verify_takes_the_org_positionally_or_from_the_global_flag() {
     };
     assert_eq!(org.as_deref(), Some("seven30"));
 
-    let cli =
-        Cli::try_parse_from(["daimyoctl", "--org", "qa", "audit", "verify"]).expect("parses");
+    let cli = Cli::try_parse_from(["daimyoctl", "--org", "qa", "audit", "verify"]).expect("parses");
     let Command::Audit {
         action: AuditAction::Verify { org },
     } = cli.command
     else {
         panic!("audit verify");
     };
-    assert_eq!(daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(), "qa");
+    assert_eq!(
+        daimyoctl::resolve_org(org, cli.org.as_deref()).unwrap(),
+        "qa"
+    );
 }
 
 /// Serves `audit:verify`: `seven30` verifies, `tampered` breaks at index 2.

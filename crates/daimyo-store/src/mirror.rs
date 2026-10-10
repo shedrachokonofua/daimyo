@@ -114,14 +114,19 @@ pub async fn delete(
 /// Org rows list as `(org_id, org_id)`. Agents include endpoint rows left
 /// without an agent row. Cross-org by nature, so callers pass an
 /// engine-pool connection.
-pub async fn list_keys(conn: &mut PgConnection, kind: MirroredKind) -> Result<Vec<(String, String)>> {
+pub async fn list_keys(
+    conn: &mut PgConnection,
+    kind: MirroredKind,
+) -> Result<Vec<(String, String)>> {
     let keys = match kind {
-        MirroredKind::Org => sqlx::query!(r#"SELECT org_id AS "org_id!", org_id AS "name!" FROM orgs"#)
-            .fetch_all(conn)
-            .await?
-            .into_iter()
-            .map(|row| (row.org_id, row.name))
-            .collect(),
+        MirroredKind::Org => {
+            sqlx::query!(r#"SELECT org_id AS "org_id!", org_id AS "name!" FROM orgs"#)
+                .fetch_all(conn)
+                .await?
+                .into_iter()
+                .map(|row| (row.org_id, row.name))
+                .collect()
+        }
         MirroredKind::Project => sqlx::query!("SELECT org_id, name FROM projects")
             .fetch_all(conn)
             .await?

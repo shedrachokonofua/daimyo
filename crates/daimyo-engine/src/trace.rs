@@ -58,7 +58,14 @@ impl TraceContext {
     ///
     /// Called once, by admission, inside the admitting request's span: the
     /// root starts a new trace and links back to that request's span.
-    pub fn record_root(&self, task: &TaskId, org: &str, project: &str, agent: &str, operation: &str) {
+    pub fn record_root(
+        &self,
+        task: &TaskId,
+        org: &str,
+        project: &str,
+        agent: &str,
+        operation: &str,
+    ) {
         let request = tracing::Span::current()
             .context()
             .span()
@@ -95,7 +102,8 @@ impl TraceContext {
             agent,
             trace_id = %self.trace_id(),
         );
-        let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(self.root.clone()));
+        let _ = span
+            .set_parent(opentelemetry::Context::new().with_remote_span_context(self.root.clone()));
         span
     }
 }

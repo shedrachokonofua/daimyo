@@ -435,7 +435,11 @@ async fn arm_retry_timer(
     wake: &graph::RetryWake,
 ) -> Result<(), Problem> {
     let id = format!("retry/{}/{}/{}", run.id, wake.path, wake.attempt);
-    if timers::get(conn, &id).await.map_err(into_problem)?.is_some() {
+    if timers::get(conn, &id)
+        .await
+        .map_err(into_problem)?
+        .is_some()
+    {
         return Ok(());
     }
     timers::insert(

@@ -614,14 +614,23 @@ async fn another_principal_neither_lists_the_session_nor_reads_its_turns() {
 
     let sessions = format!("/v1/sessions?org={ORG}");
     let alices = listed(&fixture, &alice, &sessions).await;
-    assert!(alices.contains(&session) && alices.contains(&newer), "{alices:?}");
-    assert!(!alices.contains(&own), "alice lists bob's session: {alices:?}");
+    assert!(
+        alices.contains(&session) && alices.contains(&newer),
+        "{alices:?}"
+    );
+    assert!(
+        !alices.contains(&own),
+        "alice lists bob's session: {alices:?}"
+    );
     let bobs = listed(&fixture, &bob, &sessions).await;
     assert_eq!(bobs, vec![own.clone()], "bob lists only his own session");
     let first = listed(&fixture, &bob, &format!("{sessions}&limit=1")).await;
     assert_eq!(first, vec![own], "a page refills past unreadable sessions");
 
-    for path in [format!("/v1/tasks/{turn}"), format!("/v1/tasks/{turn}/events")] {
+    for path in [
+        format!("/v1/tasks/{turn}"),
+        format!("/v1/tasks/{turn}/events"),
+    ] {
         let response = fixture.call(request("GET", &path, Some(&bob), None)).await;
         assert!(
             matches!(
@@ -642,19 +651,37 @@ async fn another_principal_neither_lists_the_session_nor_reads_its_turns() {
     let bobs = listed(&fixture, &bob, &tasks).await;
     assert!(!bobs.contains(&turn), "bob lists alice's turn: {bobs:?}");
 
-    let read = rpc(&fixture.base, &bob, "tasks/get", json!({ "id": turn }), "g-1").await;
+    let read = rpc(
+        &fixture.base,
+        &bob,
+        "tasks/get",
+        json!({ "id": turn }),
+        "g-1",
+    )
+    .await;
     assert!(
         read.get("error").is_some() && read.get("result").is_none(),
         "A2A tasks/get answers alice's turn to bob: {read}"
     );
-    let read = rpc(&fixture.base, &alice, "tasks/get", json!({ "id": turn }), "g-2").await;
+    let read = rpc(
+        &fixture.base,
+        &alice,
+        "tasks/get",
+        json!({ "id": turn }),
+        "g-2",
+    )
+    .await;
     assert!(read.get("error").is_none(), "{read}");
 }
 
 /// Adds an org policy row; the store-backed authorizer reads it per request.
 async fn add_policy(fixture: &Fixture, name: &str, text: &str) {
     let org = OrgName::new(ORG).unwrap();
-    let mut tx = fixture.store.org_tx(&org).await.expect("an org transaction");
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
     daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, 1)
         .await
         .expect("the policy is written");
@@ -686,7 +713,11 @@ async fn a_forbid_on_session_use_refuses_a_create_with_a_message() {
     let response = fixture.call(create).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let problem = json_body(response).await;
-    assert_eq!(problem["policies"], json!(["forbid-session-use"]), "{problem}");
+    assert_eq!(
+        problem["policies"],
+        json!(["forbid-session-use"]),
+        "{problem}"
+    );
 
     let context = daimyo_types::ids::SessionId::generate().to_string();
     let sent = rpc(
@@ -697,7 +728,10 @@ async fn a_forbid_on_session_use_refuses_a_create_with_a_message() {
         "1",
     )
     .await;
-    assert!(sent.get("error").is_some(), "A2A bypasses the forbid: {sent}");
+    assert!(
+        sent.get("error").is_some(),
+        "A2A bypasses the forbid: {sent}"
+    );
 
     assert!(
         listed(&fixture, &alice, &format!("/v1/sessions?org={ORG}"))
@@ -725,7 +759,9 @@ async fn session_use_and_read_decisions_are_audited() {
     let session = create_session(&fixture, &alice, "key-audit").await;
     send_message(&fixture, &alice, &session, "turn-audit").await;
     let path = format!("/v1/sessions/{session}");
-    let response = fixture.call(request("GET", &path, Some(&alice), None)).await;
+    let response = fixture
+        .call(request("GET", &path, Some(&alice), None))
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let response = fixture.call(request("GET", &path, Some(&bob), None)).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);

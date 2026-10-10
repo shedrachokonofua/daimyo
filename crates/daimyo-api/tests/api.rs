@@ -1019,10 +1019,20 @@ async fn a_scrape_refreshes_the_sandbox_approval_and_trigger_gauges() {
         String::from_utf8(raw_body(response).await).expect("metrics are text")
     };
     let before = scrape().await;
-    assert_eq!(sample(&before, r#"daimyo_active_sandboxes{org="seven30"}"#), Some(0.0));
-    assert_eq!(sample(&before, r#"daimyo_approvals_open{org="seven30"}"#), Some(0.0));
+    assert_eq!(
+        sample(&before, r#"daimyo_active_sandboxes{org="seven30"}"#),
+        Some(0.0)
+    );
+    assert_eq!(
+        sample(&before, r#"daimyo_approvals_open{org="seven30"}"#),
+        Some(0.0)
+    );
 
-    let mut tx = fixture.store.org_tx(&org).await.expect("an org transaction");
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
     daimyo_store::sandboxes::insert(
         &mut tx,
         &daimyo_store::sandboxes::NewSandbox {
@@ -1084,8 +1094,14 @@ async fn a_scrape_refreshes_the_sandbox_approval_and_trigger_gauges() {
         .expect("the event is stored");
 
     let after = scrape().await;
-    assert_eq!(sample(&after, r#"daimyo_active_sandboxes{org="seven30"}"#), Some(1.0));
-    assert_eq!(sample(&after, r#"daimyo_approvals_open{org="seven30"}"#), Some(1.0));
+    assert_eq!(
+        sample(&after, r#"daimyo_active_sandboxes{org="seven30"}"#),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample(&after, r#"daimyo_approvals_open{org="seven30"}"#),
+        Some(1.0)
+    );
     let pending = sample(&after, r#"daimyo_trigger_consumer_pending{org="seven30"}"#)
         .expect("the trigger gauge has a sample");
     assert!(pending >= 1.0, "the unconsumed event is pending: {pending}");
@@ -1201,7 +1217,10 @@ async fn policy_decisions_append_allow_and_deny_rows_to_a_verifying_chain() {
     assert_eq!(allow.decision, "allow");
     assert_eq!(allow.principal, "user:alice");
     assert_eq!(allow.resource, resource);
-    assert!(!allow.policy_ids.is_empty(), "a permit determined the allow");
+    assert!(
+        !allow.policy_ids.is_empty(),
+        "a permit determined the allow"
+    );
 
     // The denial lands on the chain of the org that authenticated the caller.
     let deny = other
@@ -1235,7 +1254,10 @@ const TRANSIT_URL: &str = "https://bao.internal.example/v1/transit/keys/daimyo-s
 impl ProbeSigner {
     fn new(fail: bool) -> Arc<Self> {
         Arc::new(Self {
-            inner: LocalSigner::generate([OrgName::new(ORG).unwrap(), OrgName::new(OTHER).unwrap()]),
+            inner: LocalSigner::generate([
+                OrgName::new(ORG).unwrap(),
+                OrgName::new(OTHER).unwrap(),
+            ]),
             asked: parking_lot::Mutex::new(Vec::new()),
             fail,
         })
@@ -1293,11 +1315,20 @@ async fn issuer_endpoints_of_an_unknown_org_are_not_found_without_the_signer() {
         let response = fixture.call(request("GET", path, None, None)).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
-    assert_eq!(signer.asked_about("nosuchorg"), 0, "the signer is never asked");
+    assert_eq!(
+        signer.asked_about("nosuchorg"),
+        0,
+        "the signer is never asked"
+    );
 
     let before = signer.asked_about(ORG);
     let known = fixture
-        .call(request("GET", &format!("/orgs/{ORG}/jwks.json"), None, None))
+        .call(request(
+            "GET",
+            &format!("/orgs/{ORG}/jwks.json"),
+            None,
+            None,
+        ))
         .await;
     assert_eq!(known.status(), StatusCode::OK);
     assert_eq!(
@@ -1313,7 +1344,12 @@ async fn a_signer_failure_does_not_leak_the_openbao_url() {
     let fixture = Fixture::with_signer(signer.clone()).await;
     let before = signer.asked_about(ORG);
     let response = fixture
-        .call(request("GET", &format!("/orgs/{ORG}/jwks.json"), None, None))
+        .call(request(
+            "GET",
+            &format!("/orgs/{ORG}/jwks.json"),
+            None,
+            None,
+        ))
         .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(signer.asked_about(ORG), before + 1, "the signer was asked");
@@ -1869,7 +1905,11 @@ async fn datasets_list_by_name_with_a_cursor() {
         .as_array()
         .expect("items")
         .iter()
-        .filter(|item| item["name"].as_str().is_some_and(|name| name.starts_with(&prefix)))
+        .filter(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
         .collect();
     assert_eq!(mine.len(), 3, "{page}");
     assert_eq!(mine[0]["name"], json!(format!("{prefix}-a")));
@@ -1918,7 +1958,12 @@ async fn invalid_dataset_and_artifact_names_are_unprocessable_on_get() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let get = fixture
-        .call(request("GET", &dataset_path("bad%20name"), Some(&token), None))
+        .call(request(
+            "GET",
+            &dataset_path("bad%20name"),
+            Some(&token),
+            None,
+        ))
         .await;
     assert_eq!(get.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let get = fixture
@@ -1944,7 +1989,11 @@ async fn cross_org_lists_without_an_org_are_unprocessable_not_unauthenticated() 
     let token = fixture.token("alice");
     for path in ["/v1/tasks", "/v1/approvals?assignee=me&state=open"] {
         let response = fixture.call(request("GET", path, Some(&token), None)).await;
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}"
+        );
         let problem = json_body(response).await;
         assert_eq!(problem["reason"], json!("org-required"), "{path}");
     }

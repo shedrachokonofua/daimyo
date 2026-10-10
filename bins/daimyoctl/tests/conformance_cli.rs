@@ -78,7 +78,10 @@ fn an_empty_sidecar_image_fails_before_any_cluster_call() {
         sidecar_image: String::new(),
     };
     let error = options.config().expect_err("an empty image is rejected");
-    assert!(format!("{error:#}").contains("--sidecar-image"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("--sidecar-image"),
+        "{error:#}"
+    );
     let options = daimyoctl::conformance::KubeOptions {
         namespace: Some("ns".to_owned()),
         runtime_class: None,

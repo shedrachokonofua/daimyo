@@ -109,9 +109,8 @@ where
         .fmt_fields(JsonFields::new())
         .event_format(FlatJson)
         .with_writer(writer);
-    let spans = provider.map(|provider| {
-        tracing_opentelemetry::layer().with_tracer(provider.tracer(service))
-    });
+    let spans = provider
+        .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer(service)));
     tracing_subscriber::registry()
         .with(filter)
         .with(logs)
@@ -275,9 +274,7 @@ where
         let metadata = event.metadata();
         line.insert(
             "timestamp".to_owned(),
-            Value::String(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-            ),
+            Value::String(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
         );
         line.insert(
             "level".to_owned(),

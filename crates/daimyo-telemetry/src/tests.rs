@@ -71,7 +71,11 @@ fn log_lines_are_flat_and_carry_the_task_span_fields() {
     assert_eq!(line["trace_id"], "0123");
     assert_eq!(line["attempt"], 2);
     assert_eq!(line["level"], "INFO");
-    assert!(line["timestamp"].as_str().is_some_and(|ts| ts.ends_with('Z')));
+    assert!(
+        line["timestamp"]
+            .as_str()
+            .is_some_and(|ts| ts.ends_with('Z'))
+    );
 }
 
 #[test]
@@ -118,7 +122,11 @@ fn traceparents_round_trip_and_garbage_is_rejected() {
     let value = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     let parsed = parse_traceparent(value).expect("valid");
     assert_eq!(format_traceparent(&parsed), value);
-    for garbage in ["", "00-xyz", "00-00000000000000000000000000000000-0000000000000000-01"] {
+    for garbage in [
+        "",
+        "00-xyz",
+        "00-00000000000000000000000000000000-0000000000000000-01",
+    ] {
         assert!(parse_traceparent(garbage).is_none(), "{garbage:?}");
     }
 }
@@ -175,9 +183,11 @@ fn spans_reach_an_otlp_collector() {
     tracing::subscriber::with_default(
         subscriber("daimyo-test", Buffer::default(), Some(&provider)),
         || {
-            let root = start_span_with_ids(TRACE, SPAN, || {
-                tracing::info_span!(parent: None, "collector-probe")
-            });
+            let root = start_span_with_ids(
+                TRACE,
+                SPAN,
+                || tracing::info_span!(parent: None, "collector-probe"),
+            );
             root.in_scope(|| tracing::info!("probing"));
         },
     );

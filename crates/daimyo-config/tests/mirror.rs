@@ -61,13 +61,27 @@ async fn policy_names(store: &Store) -> Vec<String> {
 /// Mirrors agent `name` with ready revision `r-<revision>` behind `stable`.
 async fn put_agent(store: &Store, name: &str, revision: u32) {
     let mut tx = store.engine_tx().await.unwrap();
-    daimyo_store::agents::upsert(&mut tx, ORG, "marrow", name, &json!({"project": "marrow"}), 1)
-        .await
-        .unwrap();
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        "marrow",
+        name,
+        &json!({"project": "marrow"}),
+        1,
+    )
+    .await
+    .unwrap();
     let id = format!("r-{revision}");
-    daimyo_store::revisions::insert(&mut tx, ORG, name, &id, &format!("hash-{revision}"), &json!({}))
-        .await
-        .unwrap();
+    daimyo_store::revisions::insert(
+        &mut tx,
+        ORG,
+        name,
+        &id,
+        &format!("hash-{revision}"),
+        &json!({}),
+    )
+    .await
+    .unwrap();
     daimyo_store::revisions::set_ready(&mut tx, ORG, name, &id, true, &json!([]))
         .await
         .unwrap();
@@ -128,13 +142,19 @@ async fn a_deleted_policy_no_longer_permits() {
         r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
     )
     .await;
-    assert!(task_may_invoke(&store).await, "the permit applies while the Policy exists");
+    assert!(
+        task_may_invoke(&store).await,
+        "the permit applies while the Policy exists"
+    );
 
     remove_deleted::<Policy>(&store, &key(Some(NAMESPACE), "task-invoke"))
         .await
         .expect("rows removed");
     assert!(policy_names(&store).await.is_empty());
-    assert!(!task_may_invoke(&store).await, "the deleted permit no longer applies");
+    assert!(
+        !task_may_invoke(&store).await,
+        "the deleted permit no longer applies"
+    );
 }
 
 #[tokio::test]
@@ -151,18 +171,38 @@ async fn a_deleted_agent_is_not_found_and_a_recreated_one_numbers_on() {
         "new tasks for a deleted agent are refused as not found"
     );
     let mut tx = store.engine_tx().await.unwrap();
-    assert!(daimyo_store::agents::get(&mut tx, ORG, "echo").await.unwrap().is_none());
-    assert!(daimyo_store::endpoints::list(&mut tx, ORG, "echo").await.unwrap().is_empty());
+    assert!(
+        daimyo_store::agents::get(&mut tx, ORG, "echo")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        daimyo_store::endpoints::list(&mut tx, ORG, "echo")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        daimyo_store::revisions::list(&mut tx, ORG, "echo").await.unwrap().len(),
+        daimyo_store::revisions::list(&mut tx, ORG, "echo")
+            .await
+            .unwrap()
+            .len(),
         1,
         "revisions stay for history"
     );
 
     // Created again, the agent's next revision is not a reused id.
-    daimyo_store::agents::upsert(&mut tx, ORG, "marrow", "echo", &json!({"project": "marrow"}), 1)
-        .await
-        .unwrap();
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        "marrow",
+        "echo",
+        &json!({"project": "marrow"}),
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         daimyo_store::agents::alloc_revision_number(&mut tx, ORG, "echo")
             .await
@@ -180,7 +220,9 @@ async fn resync_removes_objects_deleted_while_unwatched() {
     put_agent(&store, "missed", 1).await;
     let mut tx = store.engine_tx().await.unwrap();
     for org in [ORG, "gone"] {
-        daimyo_store::orgs::upsert(&mut tx, org, &json!({}), 1).await.unwrap();
+        daimyo_store::orgs::upsert(&mut tx, org, &json!({}), 1)
+            .await
+            .unwrap();
     }
     tx.commit().await.unwrap();
 
@@ -212,5 +254,10 @@ async fn resync_removes_objects_deleted_while_unwatched() {
     assert_eq!(left, [ORG]);
 
     // A second resync over the same list removes nothing.
-    assert!(resync_deleted::<Policy>(&store, &live).await.unwrap().is_empty());
+    assert!(
+        resync_deleted::<Policy>(&store, &live)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

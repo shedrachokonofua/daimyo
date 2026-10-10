@@ -56,7 +56,8 @@ pub fn trace<B>(request: &mut Request<B>, task: &str, root: Option<&str>) -> tra
         .into_iter()
         .chain(root)
         .find_map(|value| {
-            daimyo_telemetry::parse_traceparent(value).map(|context| (value.trim().to_owned(), context))
+            daimyo_telemetry::parse_traceparent(value)
+                .map(|context| (value.trim().to_owned(), context))
         });
     let span = tracing::info_span!(
         "sidecar.proxy",
@@ -353,7 +354,9 @@ mod tests {
 
     #[test]
     fn an_empty_path_is_the_upstream_url_itself() {
-        let base: http::Uri = "http://deskplane-mcp.deskplane.svc:8100/mcp".parse().unwrap();
+        let base: http::Uri = "http://deskplane-mcp.deskplane.svc:8100/mcp"
+            .parse()
+            .unwrap();
         assert_eq!(
             join_upstream(&base, "").unwrap(),
             "http://deskplane-mcp.deskplane.svc:8100/mcp"
@@ -368,7 +371,10 @@ mod tests {
             "http://mcp.internal/mcp/"
         );
         let root: http::Uri = "http://mcp.internal:8100".parse().unwrap();
-        assert_eq!(join_upstream(&root, "").unwrap(), "http://mcp.internal:8100/");
+        assert_eq!(
+            join_upstream(&root, "").unwrap(),
+            "http://mcp.internal:8100/"
+        );
     }
 
     const ROOT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";

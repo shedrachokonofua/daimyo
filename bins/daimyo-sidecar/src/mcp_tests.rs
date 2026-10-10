@@ -103,10 +103,19 @@ async fn spawn_upstream(upstream: Arc<McpUpstream>) -> String {
     let app = axum::Router::new()
         .route("/mcp", axum::routing::post(answer))
         .route("/mcp/", axum::routing::post(answer))
-        .route("/moved", axum::routing::any(move || redirect(moved.clone())))
-        .route("/moved/", axum::routing::any(move || redirect(moved_slash.clone())))
+        .route(
+            "/moved",
+            axum::routing::any(move || redirect(moved.clone())),
+        )
+        .route(
+            "/moved/",
+            axum::routing::any(move || redirect(moved_slash.clone())),
+        )
         .route("/loop", axum::routing::any(|| redirect("/loop".to_owned())))
-        .route("/loop/", axum::routing::any(|| redirect("/loop/".to_owned())))
+        .route(
+            "/loop/",
+            axum::routing::any(|| redirect("/loop/".to_owned())),
+        )
         .fallback(answer)
         .with_state(upstream);
     tokio::spawn(async move {
@@ -601,7 +610,8 @@ async fn assert_same_origin_redirect_is_followed(tools: Option<Vec<String>>) {
     let filtered = tools.is_some();
     let (shutdown, handle, _server) = start(mcp_grants(&format!("{base}/moved"), tools)).await;
 
-    let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let request =
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
     let (status, headers, body) = post(&request).await;
     assert_eq!(status, StatusCode::OK, "the redirect was not followed");
     assert_eq!(

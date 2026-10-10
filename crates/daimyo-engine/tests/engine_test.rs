@@ -1524,9 +1524,14 @@ async fn an_unready_revision_is_a_revision_not_ready_problem() {
 async fn a_deleted_agent_refuses_new_tasks_as_not_found() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("tx");
-    daimyo_store::mirror::delete(&mut tx, daimyo_store::mirror::MirroredKind::Agent, ORG, AGENT)
-        .await
-        .expect("agent rows removed");
+    daimyo_store::mirror::delete(
+        &mut tx,
+        daimyo_store::mirror::MirroredKind::Agent,
+        ORG,
+        AGENT,
+    )
+    .await
+    .expect("agent rows removed");
     tx.commit().await.expect("agent rows removed");
     let problem = harness
         .admission(Duration::from_secs(30))
@@ -1621,7 +1626,8 @@ async fn a_task_keeps_one_traceparent_across_replicas_and_counts_its_adoption() 
     let seen = recorder.seen.lock().clone();
     assert!(seen.len() >= 2, "the launch and the resubscribe: {seen:?}");
     assert!(
-        seen.iter().all(|value| value.as_deref() == Some(expected.as_str())),
+        seen.iter()
+            .all(|value| value.as_deref() == Some(expected.as_str())),
         "every A2A request carries the task's traceparent {expected}: {seen:?}"
     );
     assert!(

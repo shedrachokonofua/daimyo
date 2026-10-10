@@ -717,7 +717,11 @@ async fn an_expired_lease_is_adopted_even_though_its_claim_cleared_the_flag() {
     let adopted = world.run_row(&orphan).await;
     assert_ne!(adopted.lease_owner.as_deref(), Some("dead-pod"));
     let live = world.run_row(&leased).await;
-    assert_eq!(live.state, WorkflowRunState::Pending, "a live lease is kept");
+    assert_eq!(
+        live.state,
+        WorkflowRunState::Pending,
+        "a live lease is kept"
+    );
     assert_eq!(live.lease_owner.as_deref(), Some("live-pod"));
 }
 
@@ -821,7 +825,10 @@ async fn a_retry_starts_when_its_backoff_elapses() {
         "attempt 2 after a 1 s backoff, {:?} after the failure",
         failed.elapsed()
     );
-    assert!(failed.elapsed() >= Duration::from_secs(1), "the backoff held");
+    assert!(
+        failed.elapsed() >= Duration::from_secs(1),
+        "the backoff held"
+    );
     assert_eq!(world.launcher.starts().len(), 2);
 }
 
@@ -845,7 +852,9 @@ async fn container_steps_run_until_their_children_settle() {
             ])),
         )
         .await;
-    let id = world.start("containers", json!({"items": ["a", "b"]})).await;
+    let id = world
+        .start("containers", json!({"items": ["a", "b"]}))
+        .await;
     daimyo_workflow::advance_until_idle(&world.deps, &id)
         .await
         .expect("elements started");
@@ -890,7 +899,9 @@ async fn container_steps_run_until_their_children_settle() {
     );
 
     // An element that fails for good fails the map, then the run.
-    let failing = world.start("containers", json!({"items": ["a", "b"]})).await;
+    let failing = world
+        .start("containers", json!({"items": ["a", "b"]}))
+        .await;
     daimyo_workflow::advance_until_idle(&world.deps, &failing)
         .await
         .expect("elements started");

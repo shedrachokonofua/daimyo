@@ -267,7 +267,14 @@ impl Sessions {
                     .await?;
             }
             let turn = self
-                .first_turn(&mut tx, principal, &row, &caller, first, &req.idempotency_key)
+                .first_turn(
+                    &mut tx,
+                    principal,
+                    &row,
+                    &caller,
+                    first,
+                    &req.idempotency_key,
+                )
                 .await?;
             let view = load_view(&mut tx, &id).await?;
             tx.commit().await.map_err(unavailable)?;
@@ -369,7 +376,14 @@ impl Sessions {
         // until commit, so the other order would wait on itself.
         let row = load_row(&mut tx, &id).await?;
         let turn = self
-            .first_turn(&mut tx, principal, &row, &caller, first, &req.idempotency_key)
+            .first_turn(
+                &mut tx,
+                principal,
+                &row,
+                &caller,
+                first,
+                &req.idempotency_key,
+            )
             .await?;
         audit::append_in(
             &mut tx,

@@ -225,10 +225,7 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
     // The sidecar continues the task's trace on every proxied call (§15.4):
     // the root span the agent also gets, and where to export, if anywhere.
     let vars: Vec<EnvVar> = [
-        (
-            env::TRACEPARENT,
-            spec.env.get(env::TRACEPARENT).cloned(),
-        ),
+        (env::TRACEPARENT, spec.env.get(env::TRACEPARENT).cloned()),
         (env::OTLP_TRACES_ENDPOINT, cfg.otlp_traces_endpoint.clone()),
     ]
     .into_iter()

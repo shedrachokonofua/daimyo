@@ -410,7 +410,10 @@ fn record_with_detail(org: &str, index: usize) -> AuditRecord {
     nested.insert("alpha".to_owned(), serde_json::json!([{"y": 1, "x": 2}]));
     let mut detail = serde_json::Map::new();
     detail.insert("revision".to_owned(), serde_json::json!("r-1"));
-    detail.insert("run".to_owned(), serde_json::json!("01M4H2NGHPFQ9NEEDFEG8HJFX1"));
+    detail.insert(
+        "run".to_owned(),
+        serde_json::json!("01M4H2NGHPFQ9NEEDFEG8HJFX1"),
+    );
     detail.insert("context".to_owned(), serde_json::Value::Object(nested));
     let mut act = serde_json::Map::new();
     act.insert("sub".to_owned(), serde_json::json!("user:alice"));
@@ -438,12 +441,20 @@ async fn a_chain_read_back_verifies_whatever_the_detail_key_order() {
         .expect("list day");
     assert_eq!(rows.len(), 3);
     assert_eq!(
-        rows[0].detail.as_object().unwrap().keys().next().map(String::as_str),
+        rows[0]
+            .detail
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .map(String::as_str),
         Some("run"),
         "jsonb returns detail keys in its own order"
     );
     audit::verify(&rows).expect("the stored chain verifies");
-    let report = audit::verify_org(&mut conn, &org).await.expect("verify org");
+    let report = audit::verify_org(&mut conn, &org)
+        .await
+        .expect("verify org");
     assert_eq!(
         report,
         audit::ChainReport {
@@ -476,7 +487,9 @@ async fn verify_org_reports_the_first_tampered_record() {
     )
     .await;
 
-    let report = audit::verify_org(&mut conn, &org).await.expect("verify org");
+    let report = audit::verify_org(&mut conn, &org)
+        .await
+        .expect("verify org");
     assert_eq!(
         report,
         audit::ChainReport {
@@ -525,7 +538,11 @@ async fn the_app_roles_cannot_update_or_delete_audit_rows() {
                 .as_database_error()
                 .and_then(|db| db.code())
                 .map(|code| code.into_owned());
-            assert_eq!(code.as_deref(), Some("42501"), "{role}: {statement}: {error}");
+            assert_eq!(
+                code.as_deref(),
+                Some("42501"),
+                "{role}: {statement}: {error}"
+            );
         }
         // Appends still work: the role may read and insert.
         let mut tx = conn.begin().await.expect("begin");
@@ -554,7 +571,10 @@ async fn the_app_roles_cannot_update_or_delete_audit_rows() {
     let report = audit::verify_org(&mut owner, &OrgName::new("seven30").unwrap())
         .await
         .expect("verify");
-    assert_eq!(report.broken, None, "refused rewrites leave the chain intact");
+    assert_eq!(
+        report.broken, None,
+        "refused rewrites leave the chain intact"
+    );
 }
 
 #[tokio::test]
@@ -605,7 +625,10 @@ async fn migrate_rehashes_rows_from_the_legacy_chain_version() {
     .fetch_one(&mut conn)
     .await
     .expect("read back");
-    assert_eq!(hash, first.hash, "rows before the first legacy row keep their hash");
+    assert_eq!(
+        hash, first.hash,
+        "rows before the first legacy row keep their hash"
+    );
     assert_eq!(legacy, 0, "every row is on the canonical chain version");
     // The trigger is back on after the rehash.
     sqlx::query("DELETE FROM audit")

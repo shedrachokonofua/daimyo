@@ -120,7 +120,12 @@ impl AccountsServer {
             default: self.conn("daimyo"),
             orgs: ORGS
                 .iter()
-                .map(|org| (OrgName::new(*org).expect("org"), self.conn(&format!("org-{org}"))))
+                .map(|org| {
+                    (
+                        OrgName::new(*org).expect("org"),
+                        self.conn(&format!("org-{org}")),
+                    )
+                })
                 .collect(),
         }
     }
@@ -177,11 +182,19 @@ async fn router_logs_each_org_into_its_own_account() {
         .expect("alpha's stream lives in alpha's account");
     assert_eq!(triggers.get_info().await.expect("info").state.messages, 1);
     assert!(
-        router.for_org(&beta).get_stream("TRIGGERS-alpha").await.is_err(),
+        router
+            .for_org(&beta)
+            .get_stream("TRIGGERS-alpha")
+            .await
+            .is_err(),
         "beta's account must not see alpha's streams"
     );
     assert!(
-        router.for_org(&alpha).get_stream("TRIGGERS-beta").await.is_err(),
+        router
+            .for_org(&alpha)
+            .get_stream("TRIGGERS-beta")
+            .await
+            .is_err(),
         "alpha's account must not see beta's streams"
     );
     assert!(
@@ -225,7 +238,10 @@ async fn connections_without_valid_credentials_are_refused() {
         orgs: HashMap::new(),
     })
     .await;
-    assert!(anonymous_router.is_err(), "the router needs credentials too");
+    assert!(
+        anonymous_router.is_err(),
+        "the router needs credentials too"
+    );
 
     let wrong = server.conn("org-alpha");
     let NatsAuth::UserPassword { password_file, .. } = &wrong.auth else {

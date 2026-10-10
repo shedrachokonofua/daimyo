@@ -396,7 +396,16 @@ impl Admission {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, task).await?;
         let caller = caller_context(&mut tx, principal).await;
-        authorize_task(&self.deps, &mut tx, principal, Action::TaskRead, &row, &caller, None).await
+        authorize_task(
+            &self.deps,
+            &mut tx,
+            principal,
+            Action::TaskRead,
+            &row,
+            &caller,
+            None,
+        )
+        .await
     }
 
     /// Lists tasks, newest first, authorized against the requested scope.

@@ -74,10 +74,19 @@ mod tests {
     #[test]
     fn names_the_first_invalid_line() {
         let err = validate(&[b"{\"a\":1}\nnot json\n{}\n"]).unwrap_err();
-        assert!(matches!(err, ArchiveError::InvalidJsonLines { line: 2, .. }), "{err:?}");
+        assert!(
+            matches!(err, ArchiveError::InvalidJsonLines { line: 2, .. }),
+            "{err:?}"
+        );
         let err = validate(&[b"{}\n{\"open\":"]).unwrap_err();
-        assert!(matches!(err, ArchiveError::InvalidJsonLines { line: 2, .. }), "{err:?}");
+        assert!(
+            matches!(err, ArchiveError::InvalidJsonLines { line: 2, .. }),
+            "{err:?}"
+        );
         let err = validate(&[b"hello world"]).unwrap_err();
-        assert!(matches!(err, ArchiveError::InvalidJsonLines { line: 1, .. }), "{err:?}");
+        assert!(
+            matches!(err, ArchiveError::InvalidJsonLines { line: 1, .. }),
+            "{err:?}"
+        );
     }
 }

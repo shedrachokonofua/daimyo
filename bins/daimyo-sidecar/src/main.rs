@@ -163,4 +163,3 @@ fn grants_arg(args: &[String]) -> Option<PathBuf> {
         _ => None,
     }
 }
-

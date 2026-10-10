@@ -24,8 +24,8 @@ use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::events::{
     AUDIT_V1, CloudEvent, SANDBOX_V1, SESSION_V1, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind,
-    WORKFLOW_RUN_V1, WORKFLOW_STEP_V1,
-    audit_subject, sandbox_subject, session_subject, source, task_subject,
+    WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, audit_subject, sandbox_subject, session_subject, source,
+    task_subject,
 };
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
@@ -38,7 +38,9 @@ struct Recorded(parking_lot::Mutex<Vec<(String, Duration, String)>>);
 
 impl daimyo_events::PublishObserver for Recorded {
     fn published(&self, org: &str, lag: Duration, event: &CloudEvent) {
-        self.0.lock().push((org.to_owned(), lag, event.r#type.clone()));
+        self.0
+            .lock()
+            .push((org.to_owned(), lag, event.r#type.clone()));
     }
 }
 
@@ -329,7 +331,10 @@ async fn unroutable_row_does_not_block_later_rows_and_retries_with_backoff() {
     }
 
     // Before the backoff passes, a pass leaves the row alone.
-    assert_eq!(publish_batch(&store, &nats, None).await.expect("publish"), 0);
+    assert_eq!(
+        publish_batch(&store, &nats, None).await.expect("publish"),
+        0
+    );
     assert_eq!(outbox_row(&store, stuck).await.attempts, 1);
 
     // Once due it is retried, fails again, and backs off longer.
@@ -582,7 +587,9 @@ async fn task_event_stream_replays_then_tails_without_a_gap() {
     // A live event committed after the replay must arrive exactly once.
     let live = progress_event(&org, &task_id, "more");
     append_progress(&store, &org, &task_id, &live).await;
-    publish_batch(&store, &nats, None).await.expect("publish live");
+    publish_batch(&store, &nats, None)
+        .await
+        .expect("publish live");
 
     let second = next_event(&mut events).await;
     assert_eq!(second.sequence, 3);
@@ -674,7 +681,9 @@ async fn task_sequences(
     let events = std::pin::pin!(events);
     tokio::time::timeout(
         Duration::from_secs(20),
-        events.map(|item| item.expect("event").sequence).collect::<Vec<_>>(),
+        events
+            .map(|item| item.expect("event").sequence)
+            .collect::<Vec<_>>(),
     )
     .await
     .expect("the stream ends after the terminal event")
@@ -706,7 +715,9 @@ async fn concurrent_task_readers_each_receive_every_event() {
         .expect("to running");
         tx.commit().await.expect("commit");
     }
-    publish_batch(&store, &nats, None).await.expect("publish running");
+    publish_batch(&store, &nats, None)
+        .await
+        .expect("publish running");
 
     let mut readers: Vec<_> = (0..3)
         .map(|_| {
@@ -729,9 +740,17 @@ async fn concurrent_task_readers_each_receive_every_event() {
 
     // The live events reach the readers only through their JetStream tails.
     for text in ["a", "b", "c", "d"] {
-        append_progress(&store, &org, &task_id, &progress_event(&org, &task_id, text)).await;
+        append_progress(
+            &store,
+            &org,
+            &task_id,
+            &progress_event(&org, &task_id, text),
+        )
+        .await;
     }
-    publish_batch(&store, &nats, None).await.expect("publish progress");
+    publish_batch(&store, &nats, None)
+        .await
+        .expect("publish progress");
     {
         let mut tx = store.engine_tx().await.expect("tx");
         tasks::transition(
@@ -770,7 +789,12 @@ async fn concurrent_task_readers_each_receive_every_event() {
 }
 
 /// Drains a workflow run's event stream to its end, returning the stream sequences.
-async fn workflow_sequences(nats: &NatsRouter, org: &OrgName, run: &str, after: Option<u64>) -> Vec<u64> {
+async fn workflow_sequences(
+    nats: &NatsRouter,
+    org: &OrgName,
+    run: &str,
+    after: Option<u64>,
+) -> Vec<u64> {
     let events = std::pin::pin!(workflow_event_stream(
         nats.clone(),
         org.clone(),
@@ -803,9 +827,21 @@ async fn workflow_run_read_resume_and_reread_each_get_their_events() {
     let mut published = Vec::new();
     for (kind, r#type, data) in [
         ("run", WORKFLOW_RUN_V1, json!({"state": "running"})),
-        ("step", WORKFLOW_STEP_V1, json!({"step": "fetch", "state": "succeeded"})),
-        ("step", WORKFLOW_STEP_V1, json!({"step": "shape", "state": "succeeded"})),
-        ("step", WORKFLOW_STEP_V1, json!({"step": "send", "state": "succeeded"})),
+        (
+            "step",
+            WORKFLOW_STEP_V1,
+            json!({"step": "fetch", "state": "succeeded"}),
+        ),
+        (
+            "step",
+            WORKFLOW_STEP_V1,
+            json!({"step": "shape", "state": "succeeded"}),
+        ),
+        (
+            "step",
+            WORKFLOW_STEP_V1,
+            json!({"step": "send", "state": "succeeded"}),
+        ),
         ("run", WORKFLOW_RUN_V1, json!({"state": "succeeded"})),
     ] {
         let event = CloudEvent::new(
@@ -830,16 +866,25 @@ async fn workflow_run_read_resume_and_reread_each_get_their_events() {
     let all = workflow_sequences(&nats, &org, &run, None).await;
     assert_eq!(all, published, "a plain read yields the whole run");
     let resumed = workflow_sequences(&nats, &org, &run, Some(published[1])).await;
-    assert_eq!(resumed, &published[2..], "a resume yields only what follows `after`");
+    assert_eq!(
+        resumed,
+        &published[2..],
+        "a resume yields only what follows `after`"
+    );
     let again = workflow_sequences(&nats, &org, &run, None).await;
-    assert_eq!(again, published, "a later plain read yields the whole run again");
+    assert_eq!(
+        again, published,
+        "a later plain read yields the whole run again"
+    );
 
-    let concurrent = futures::future::join_all(
-        (0..3).map(|_| workflow_sequences(&nats, &org, &run, None)),
-    )
-    .await;
+    let concurrent =
+        futures::future::join_all((0..3).map(|_| workflow_sequences(&nats, &org, &run, None)))
+            .await;
     for (reader, sequences) in concurrent.iter().enumerate() {
-        assert_eq!(sequences, &published, "concurrent reader {reader} gets every event");
+        assert_eq!(
+            sequences, &published,
+            "concurrent reader {reader} gets every event"
+        );
     }
     assert!(
         await_consumers(&nats, &org, "WORKFLOWS", 0).await,

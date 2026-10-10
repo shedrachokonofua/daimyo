@@ -291,14 +291,19 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     instance: config.controller.instance.clone(),
                     ..daimyo_config::ControllerConfig::default()
                 };
-                spawn_supervised(&mut tasks, "config controller", &shutdown, move |shutdown| {
-                    let controller = Controller::new(
-                        client.clone(),
-                        controller_store.share(),
-                        controller_config.clone(),
-                    );
-                    async move { controller.run(shutdown).await.map_err(Error::from) }
-                });
+                spawn_supervised(
+                    &mut tasks,
+                    "config controller",
+                    &shutdown,
+                    move |shutdown| {
+                        let controller = Controller::new(
+                            client.clone(),
+                            controller_store.share(),
+                            controller_config.clone(),
+                        );
+                        async move { controller.run(shutdown).await.map_err(Error::from) }
+                    },
+                );
             }
             Err(err) => {
                 tracing::warn!(error = %err, "no kubernetes cluster reachable; the controller role is idle");

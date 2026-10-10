@@ -255,7 +255,10 @@ mod tests {
             .map(|path| path.replace("{*", "{"))
             .filter(|path| {
                 !documented.iter().any(|doc| {
-                    *doc == path || doc.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with(':'))
+                    *doc == path
+                        || doc
+                            .strip_prefix(path.as_str())
+                            .is_some_and(|rest| rest.starts_with(':'))
                 })
             })
             .collect();

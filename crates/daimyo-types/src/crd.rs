@@ -639,9 +639,9 @@ impl<'de> Deserialize<'de> for RevisionRef {
                 if value == "latest" {
                     return Ok(RevisionRef::Latest);
                 }
-                RevisionId::new(value).map(RevisionRef::Pinned).map_err(|_| {
-                    E::invalid_value(serde::de::Unexpected::Str(value), &self)
-                })
+                RevisionId::new(value)
+                    .map(RevisionRef::Pinned)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Str(value), &self))
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(

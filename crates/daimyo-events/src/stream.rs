@@ -42,7 +42,11 @@ struct Tail {
 }
 
 impl Tail {
-    async fn open(stream: JsStream, filter_subject: String, deliver: DeliverPolicy) -> Result<Self> {
+    async fn open(
+        stream: JsStream,
+        filter_subject: String,
+        deliver: DeliverPolicy,
+    ) -> Result<Self> {
         let consumer = stream
             .create_consumer(PullConfig {
                 // No name and no durable name: the server creates an ephemeral
@@ -218,12 +222,7 @@ async fn replay_new(
     }
 }
 
-async fn open_tail(
-    store: &Store,
-    nats: &NatsRouter,
-    org: &OrgName,
-    task: &TaskId,
-) -> Result<Tail> {
+async fn open_tail(store: &Store, nats: &NatsRouter, org: &OrgName, task: &TaskId) -> Result<Tail> {
     let mut db = store.engine_tx().await?;
     let row = tasks::get(&mut db, task)
         .await?

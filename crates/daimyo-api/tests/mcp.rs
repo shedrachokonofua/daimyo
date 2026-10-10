@@ -332,7 +332,8 @@ impl Fixture {
             )
             .await
             .expect("the api state builds");
-            replicas.push(Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+            replicas
+                .push(Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
             let app = router(state);
             tokio::spawn(async move {
                 axum::serve(listener, app).await.expect("the api serves");

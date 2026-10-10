@@ -703,12 +703,7 @@ impl Controller {
         shutdown: &CancellationToken,
         on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
     ) where
-        K: Mirrored
-            + Clone
-            + DeserializeOwned
-            + std::fmt::Debug
-            + Send
-            + 'static,
+        K: Mirrored + Clone + DeserializeOwned + std::fmt::Debug + Send + 'static,
     {
         let name = format!("config watch {}", K::kind(&()));
         let (client, store, config, shutdown) = (
@@ -1222,12 +1217,7 @@ async fn watch_kind<K>(
     on_apply: fn(Store, kube::Client, K, ControllerConfig) -> WatchFut,
 ) -> Result<(), ControllerError>
 where
-    K: Mirrored
-        + Clone
-        + DeserializeOwned
-        + std::fmt::Debug
-        + Send
-        + 'static,
+    K: Mirrored + Clone + DeserializeOwned + std::fmt::Debug + Send + 'static,
 {
     let mut stream = Box::pin(watch_events::<K>(client.clone(), &config.instance)?);
     let mut queue = WatchQueue::new(&config.instance);

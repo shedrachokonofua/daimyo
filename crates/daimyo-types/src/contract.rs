@@ -451,7 +451,10 @@ mod tests {
         assert_eq!(env::WORKSPACE, "DAIMYO_WORKSPACE");
         assert_eq!(env::CONFIG, "DAIMYO_CONFIG");
         assert_eq!(env::TRACEPARENT, "TRACEPARENT");
-        assert_eq!(env::OTLP_TRACES_ENDPOINT, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+        assert_eq!(
+            env::OTLP_TRACES_ENDPOINT,
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+        );
         assert_eq!(
             env::http_grant_url("gitlab-issues"),
             "DAIMYO_HTTP_GITLAB_ISSUES_URL"

@@ -292,12 +292,15 @@ const KNOWN_CONTRACTS: &[&str] = &["v1"];
 /// Rejects an attestation whose digest is not `sha256:<64 lowercase hex>` or
 /// whose contract is not a known version.
 fn validate_attestation(body: &CreateAttestationRequest) -> Result<(), Problem> {
-    let digest_ok = body.image_digest.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    });
+    let digest_ok = body
+        .image_digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
     if !digest_ok {
         return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
             "imageDigest {:?} is not sha256:<64 lowercase hex digits>",

@@ -823,7 +823,11 @@ async fn the_start_route_serves_workflow_runs() {
     .await;
     assert_eq!(read.get("id").and_then(Value::as_str), Some(id.as_str()));
     let tasks = fixture.call(start("tasks")).await;
-    assert_eq!(tasks.status(), StatusCode::NOT_FOUND, "no `/tasks` start route");
+    assert_eq!(
+        tasks.status(),
+        StatusCode::NOT_FOUND,
+        "no `/tasks` start route"
+    );
 }
 
 /// A good token verifies but a bad one does not, for `gitlabToken` webhooks.

@@ -376,7 +376,6 @@ impl Metrics {
         }
         body
     }
-
 }
 
 impl daimyo_events::PublishObserver for Metrics {

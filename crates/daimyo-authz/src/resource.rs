@@ -167,7 +167,10 @@ impl fmt::Display for Resource {
                 agent,
                 task,
                 ..
-            } => write!(f, "orgs/{org}/projects/{project}/agents/{agent}/tasks/{task}"),
+            } => write!(
+                f,
+                "orgs/{org}/projects/{project}/agents/{agent}/tasks/{task}"
+            ),
             Self::Workflow {
                 org,
                 project,

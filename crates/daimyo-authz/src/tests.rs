@@ -263,7 +263,10 @@ fn a_task_reading_itself_is_decided_without_panicking() {
         )
     };
     let denied = authorizer(&[]).evaluate(&own_record());
-    assert!(!denied.allowed, "no baseline permit applies, got {denied:?}");
+    assert!(
+        !denied.allowed,
+        "no baseline permit applies, got {denied:?}"
+    );
 
     let permitting = authorizer(&[(
         "org-task-self-read",

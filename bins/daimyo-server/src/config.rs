@@ -577,10 +577,8 @@ mod tests {
         let config = dev("").unwrap();
         assert_eq!(config.nats.default.auth, NatsAuth::None, "dev: one account");
 
-        let config = dev(
-            "[nats.orgs.\"seven30\"]\nurl = \"nats://n:4222\"\n\
-             user = \"org-seven30\"\npasswordFile = \"/p/org-seven30\"\n",
-        )
+        let config = dev("[nats.orgs.\"seven30\"]\nurl = \"nats://n:4222\"\n\
+             user = \"org-seven30\"\npasswordFile = \"/p/org-seven30\"\n")
         .unwrap();
         assert_eq!(
             config.nats.orgs["seven30"].auth,
@@ -595,8 +593,10 @@ mod tests {
             "passwordFile = \"/p\"\n",
             "credsFile = \"/c\"\nuser = \"u\"\npasswordFile = \"/p\"\n",
         ] {
-            let err = dev(&format!("[nats.orgs.\"x1\"]\nurl = \"nats://n:4222\"\n{bad}"))
-                .expect_err(bad);
+            let err = dev(&format!(
+                "[nats.orgs.\"x1\"]\nurl = \"nats://n:4222\"\n{bad}"
+            ))
+            .expect_err(bad);
             assert!(err.to_string().contains("nats `"), "{err}");
         }
     }
@@ -654,8 +654,13 @@ mod tests {
                 .expect("secret");
         let data = secret.data.expect("secret data");
         let text = |key: &str| {
-            String::from_utf8(data.get(key).unwrap_or_else(|| panic!("key {key}")).0.clone())
-                .expect("utf-8")
+            String::from_utf8(
+                data.get(key)
+                    .unwrap_or_else(|| panic!("key {key}"))
+                    .0
+                    .clone(),
+            )
+            .expect("utf-8")
         };
         let accounts = text("accounts.conf");
         let mut users = vec![("DAIMYO".to_owned(), "daimyo".to_owned())];
@@ -777,8 +782,7 @@ mod tests {
             let clients = &policy["spec"]["ingress"][0];
             assert_eq!(clients["ports"][0]["port"], 4222);
             assert_eq!(
-                policy["spec"]["ingress"][1]["ports"][0]["port"],
-                6222,
+                policy["spec"]["ingress"][1]["ports"][0]["port"], 6222,
                 "routes between NATS pods"
             );
             clients["from"]
@@ -803,8 +807,11 @@ mod tests {
             [daimyo, harness]
         );
         let off = render_chart(&["--set", "networkPolicy.nats.create=false"]);
-        assert!(!off.iter().any(|doc| doc["kind"] == "NetworkPolicy"
-            && doc["metadata"]["name"] == "daimyo-nats"));
+        assert!(
+            !off.iter()
+                .any(|doc| doc["kind"] == "NetworkPolicy"
+                    && doc["metadata"]["name"] == "daimyo-nats")
+        );
     }
 
     #[test]

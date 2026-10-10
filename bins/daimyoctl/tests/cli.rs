@@ -18,9 +18,7 @@ use serde_json::{Value, json};
 
 use daimyoctl::client::{Client, ClientConfig};
 use daimyoctl::output::Format;
-use daimyoctl::{
-    ApprovalsAction, Cli, Command, SandboxAction, TasksAction, WorkflowsAction,
-};
+use daimyoctl::{ApprovalsAction, Cli, Command, SandboxAction, TasksAction, WorkflowsAction};
 
 /// Parses `args` as a `daimyoctl` invocation.
 fn parse(args: &[&str]) -> Cli {
@@ -597,7 +595,10 @@ fn card_input_schema_reads_the_skill_description() {
         daimyoctl::commands::card_input_schema(&card, "say"),
         Some(json!({"required": ["prompt"]}))
     );
-    assert_eq!(daimyoctl::commands::card_input_schema(&card, "missing"), None);
+    assert_eq!(
+        daimyoctl::commands::card_input_schema(&card, "missing"),
+        None
+    );
 }
 
 #[test]
@@ -692,7 +693,10 @@ async fn workflows_start_posts_to_the_workflow_runs_route() {
         token: Some("token".to_owned()),
     })
     .expect("client builds");
-    let file = std::env::temp_dir().join(format!("daimyoctl-wf-input-{}.json", ulid::Ulid::generate()));
+    let file = std::env::temp_dir().join(format!(
+        "daimyoctl-wf-input-{}.json",
+        ulid::Ulid::generate()
+    ));
     std::fs::write(&file, r#"{"dataset": "two.jsonl"}"#).expect("the input file is written");
     let result = daimyoctl::commands::workflows(
         &client,

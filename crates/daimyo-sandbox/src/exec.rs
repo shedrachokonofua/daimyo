@@ -108,9 +108,7 @@ pub async fn read_file(
     let site = target.site("read_file");
     let guest = path::guest_path(relative);
     preflight(target, &site, &guest, relative, Expect::File).await?;
-    let attached = target
-        .attach(&site, ["cat", "--", &guest], false)
-        .await?;
+    let attached = target.attach(&site, ["cat", "--", &guest], false).await?;
     Ok(Box::pin(collect_stdout(site, attached)))
 }
 

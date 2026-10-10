@@ -427,7 +427,10 @@ mod tests {
     fn malformed_expressions_that_panicked_the_parser_are_compile_errors() {
         for source in ["input.(( +", "(", ")", "+", "!", ".", "1 + (", "\"x"] {
             let err = Expr::compile(source).unwrap_err();
-            assert!(matches!(err, ExprError::Compile { .. }), "{source}: {err:?}");
+            assert!(
+                matches!(err, ExprError::Compile { .. }),
+                "{source}: {err:?}"
+            );
         }
     }
 
