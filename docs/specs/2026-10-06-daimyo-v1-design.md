@@ -629,7 +629,7 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 | Field | Meaning |
 |---|---|
 | `id`, org, project, owner | as for sessions; `name` unique per org |
-| `class` | a `MachineClass` (`ubuntu`, …): image by digest, resources, disk size, capabilities (`docker`) |
+| `class` | a `MachineClass` (`ubuntu`, `desktop`, …): image by digest, resources, disk size, capabilities (`docker`, `desktop`, `browser`) |
 | `state` | `provisioning` → `running` ⇄ `stopped` → `deleted`; `failed` on unrecoverable errors |
 | `disk` | a Ceph RBD PVC `machine-<id>-disk` (StorageClass `ceph-rbd`) holding the upper layer of an overlay root: the machine entrypoint (privileged inside the Kata guest) mounts `overlay(lower = class image root, upper = PVC)` and `pivot_root`s into it before exec'ing systemd, so everything written anywhere — packages, `/etc`, `/home`, Docker images — persists across stop/resume and is captured by snapshots |
 | `snapshots` | named `VolumeSnapshot`s (class `ceph-rbd`) |
@@ -644,7 +644,9 @@ A **machine** is a persistent, full Linux computer for an agent or a person: an 
 
 - **SSH/SCP**: `daimyoctl machine ssh <name>` and `scp` via `ProxyCommand daimyoctl machine tunnel <name> 22`. The tunnel is a WebSocket on the Daimyo API that authenticates the caller (Cedar `machine::connect`) and forwards bytes to the pod's sshd through the Kubernetes port-forward API. The owner's SSH public keys are injected at create time and on `machine keys add`.
 - **Port URLs**: `machine expose <name> <port> [--public]` serves `https://<name>-<port>.m.daimyo.home.shdr.ch` through one wildcard route to the Daimyo API, which reverse-proxies (HTTP + WebSocket) to the pod. Private by default (OIDC session cookie or bearer token with `machine::connect`); `--public` needs an org policy permit.
-- **Desktop, browser, and other tools**: through `mcp` grants (§9.1). Any MCP server works: a desktop or browser-automation MCP server gives agents desktops, CDP browsers, and web tools without Daimyo building any of that.
+- **Desktop** (class `desktop`: `ubuntu` plus XFCE, a KasmVNC web desktop, and Chrome): `daimyoctl machine desktop <name>` opens `https://<name>-desktop.m.daimyo.home.shdr.ch`, the KasmVNC endpoint served through the same authenticated port-URL path (Keycloak login, Cedar `machine::connect`), so a person gets a persistent Linux desktop in the browser, phone included. The desktop's home and Chrome profile live on the machine's disk, so logins and open tabs survive stop and resume.
+- **Browser for agents**: Chrome in a `desktop` machine runs with remote debugging on localhost. `machine prompt` tasks get a local Playwright MCP server (`browser`, preinstalled in the class image) in `DAIMYO_MCP_SERVERS`, so Claude Code, Codex or omp can drive the same browser a person sees in the desktop and hand control back and forth. Tasks elsewhere can be granted that browser with an `mcp` grant whose URL is the machine's internal endpoint (`http://machine-<id>.<org>-tasks.svc:8931/mcp`), authorized by Cedar `machine::connect` for the task principal.
+- **Web data tools** (search, scrape at scale, crawl, monitors, document parsing) stay outside Daimyo: any MCP server through `mcp` grants (§9.1).
 
 ### 11b.3 Interfaces, authorization, limits
 
