@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::pull::Config as PullConfig;
+use async_nats::jetstream::consumer::pull::{Config as PullConfig, Stream as PullStream};
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
+use async_nats::jetstream::stream::Stream as JsStream;
 use daimyo_store::Store;
 use daimyo_store::task_events;
 use daimyo_store::tasks;
@@ -22,6 +23,74 @@ use crate::nats::{NatsRouter, ensure_streams, stream_name};
 const PAGE: i64 = 100;
 /// How long a tail waits for the next live event before rechecking the task.
 const TAIL_WAIT: Duration = Duration::from_secs(2);
+/// How long the server keeps a tail's consumer after its reader stops pulling.
+/// A closed tail deletes its consumer at once; this only reaps consumers whose
+/// delete never ran (the process died mid-stream).
+const TAIL_INACTIVE: Duration = Duration::from_secs(60);
+
+/// One reader's JetStream tail: an unnamed ephemeral consumer of its own.
+///
+/// Every SSE request opens its own consumer, so concurrent readers of one task
+/// or workflow run each receive every event and each can start at its own
+/// position (`after` / `Last-Event-ID`). A shared, fixed-name consumer split
+/// the messages between readers and refused a second deliver policy. Dropping
+/// the tail deletes the consumer.
+struct Tail {
+    stream: JsStream,
+    consumer: String,
+    messages: PullStream,
+}
+
+impl Tail {
+    async fn open(stream: JsStream, filter_subject: String, deliver: DeliverPolicy) -> Result<Self> {
+        let consumer = stream
+            .create_consumer(PullConfig {
+                // No name and no durable name: the server creates an ephemeral
+                // consumer under a name of its own choosing.
+                name: None,
+                durable_name: None,
+                filter_subject,
+                deliver_policy: deliver,
+                ack_policy: AckPolicy::None,
+                inactive_threshold: TAIL_INACTIVE,
+                memory_storage: true,
+                ..Default::default()
+            })
+            .await?;
+        let name = consumer.cached_info().name.clone();
+        let messages = consumer.messages().await?;
+        Ok(Self {
+            stream,
+            consumer: name,
+            messages,
+        })
+    }
+
+    /// The next message, or `None` when nothing arrived within [`TAIL_WAIT`].
+    async fn next(
+        &mut self,
+    ) -> Option<Option<std::result::Result<async_nats::jetstream::Message, Error>>> {
+        timeout(TAIL_WAIT, self.messages.next())
+            .await
+            .ok()
+            .map(|next| next.map(|item| item.map_err(|err| Error::Nats(Box::new(err)))))
+    }
+}
+
+impl Drop for Tail {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let stream = self.stream.clone();
+        let consumer = std::mem::take(&mut self.consumer);
+        runtime.spawn(async move {
+            if let Err(err) = stream.delete_consumer(&consumer).await {
+                tracing::debug!(error = %err, consumer, "deleting an SSE tail consumer failed");
+            }
+        });
+    }
+}
 
 /// Replays `task`'s events after `after`, then tails its JetStream subjects (P8).
 ///
@@ -30,7 +99,7 @@ const TAIL_WAIT: Duration = Duration::from_secs(2);
 /// tails `daimyo.<org>.tasks.<project>.<agent>.<task>.>` and drops any sequence
 /// already yielded, so the hand-off neither gaps nor duplicates. It ends after
 /// yielding the task's terminal state event (`daimyo.task.state.v1` whose
-/// `data.state` is terminal).
+/// `data.state` is terminal), or once the reader goes away.
 pub fn task_event_stream(
     store: Store,
     nats: NatsRouter,
@@ -80,11 +149,10 @@ async fn drive(
         }
     }
 
-    let mut messages = open_tail(&store, &nats, &org, &task).await?;
+    let mut tail = open_tail(&store, &nats, &org, &task).await?;
     loop {
-        let next = timeout(TAIL_WAIT, messages.next()).await;
-        match next {
-            Ok(Some(Ok(message))) => {
+        match tail.next().await {
+            Some(Some(Ok(message))) => {
                 let event: CloudEvent = serde_json::from_slice(&message.payload)?;
                 // A message published while the replay was reading can still
                 // arrive on the tail. Anything at or below the replay cursor
@@ -103,9 +171,12 @@ async fn drive(
                     return Ok(());
                 }
             }
-            Ok(Some(Err(err))) => return Err(Error::Nats(Box::new(err))),
-            Ok(None) => return Ok(()),
-            Err(_) => {
+            Some(Some(Err(err))) => return Err(err),
+            Some(None) => return Ok(()),
+            None => {
+                if tx.is_closed() {
+                    return Ok(());
+                }
                 // Nothing live arrived. A terminal event committed before the
                 // consumer attached is still only in PostgreSQL.
                 if replay_new(&store, &task, &mut cursor, &mut seen, &tx).await? {
@@ -152,7 +223,7 @@ async fn open_tail(
     nats: &NatsRouter,
     org: &OrgName,
     task: &TaskId,
-) -> Result<async_nats::jetstream::consumer::pull::Stream> {
+) -> Result<Tail> {
     let mut db = store.engine_tx().await?;
     let row = tasks::get(&mut db, task)
         .await?
@@ -177,18 +248,7 @@ async fn open_tail(
         .get_stream(stream_name(org, "TASKS"))
         .await
         .map_err(|err| Error::Nats(Box::new(err)))?;
-    let consumer = stream
-        .create_consumer(PullConfig {
-            name: Some(format!("sse-{task}")),
-            durable_name: None,
-            filter_subject: filter,
-            deliver_policy: DeliverPolicy::New,
-            ack_policy: AckPolicy::None,
-            inactive_threshold: Duration::from_secs(60),
-            ..Default::default()
-        })
-        .await?;
-    Ok(consumer.messages().await?)
+    Tail::open(stream, filter, DeliverPolicy::New).await
 }
 
 fn is_terminal_state(event: &CloudEvent) -> bool {
@@ -212,7 +272,7 @@ const WORKFLOW_TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_
 /// JetStream stream sequence, i.e. the previous SSE id) and then tails live
 /// events. Items carry the stream sequence first, because workflow
 /// CloudEvents carry no per-run sequence. The stream ends after yielding the
-/// terminal `daimyo.workflow.run.v1` state event.
+/// terminal `daimyo.workflow.run.v1` state event, or once the reader goes away.
 pub fn workflow_event_stream(
     nats: NatsRouter,
     org: OrgName,
@@ -252,22 +312,15 @@ async fn drive_workflow(
         },
         None => DeliverPolicy::All,
     };
-    let consumer = stream
-        .create_consumer(PullConfig {
-            name: Some(format!("sse-wf-{run}")),
-            durable_name: None,
-            filter_subject: format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.>"),
-            deliver_policy: deliver,
-            ack_policy: AckPolicy::None,
-            inactive_threshold: Duration::from_secs(60),
-            ..Default::default()
-        })
-        .await?;
-    let mut messages = consumer.messages().await?;
+    let mut tail = Tail::open(
+        stream,
+        format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.>"),
+        deliver,
+    )
+    .await?;
     loop {
-        let next = timeout(TAIL_WAIT, messages.next()).await;
-        match next {
-            Ok(Some(Ok(message))) => {
+        match tail.next().await {
+            Some(Some(Ok(message))) => {
                 let sequence = message.info().map(|info| info.stream_sequence).unwrap_or(0);
                 let event: CloudEvent = serde_json::from_slice(&message.payload)?;
                 let terminal = is_terminal_workflow_event(&event);
@@ -278,10 +331,13 @@ async fn drive_workflow(
                     return Ok(());
                 }
             }
-            Ok(Some(Err(err))) => return Err(Error::Nats(Box::new(err))),
-            Ok(None) => return Ok(()),
-            Err(_) => {
+            Some(Some(Err(err))) => return Err(err),
+            Some(None) => return Ok(()),
+            None => {
                 // No live event yet; the run may still be advancing.
+                if tx.is_closed() {
+                    return Ok(());
+                }
             }
         }
     }

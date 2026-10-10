@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use daimyo_events::{
     DUPLICATE_WINDOW, LIMITS_MAX_AGE, NatsConfig, NatsConn, NatsRouter, OutboxPublisher,
-    TRIGGERS_MAX_AGE, ensure_streams, publish_batch, task_event_stream,
+    TRIGGERS_MAX_AGE, ensure_streams, publish_batch, task_event_stream, workflow_event_stream,
 };
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::task_events;
@@ -24,6 +24,7 @@ use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::events::{
     AUDIT_V1, CloudEvent, SANDBOX_V1, SESSION_V1, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind,
+    WORKFLOW_RUN_V1, WORKFLOW_STEP_V1,
     audit_subject, sandbox_subject, session_subject, source, task_subject,
 };
 use daimyo_types::ids::{
@@ -626,4 +627,205 @@ async fn next_event(
         .expect("event arrives")
         .expect("stream open")
         .expect("event")
+}
+
+/// The consumers on `<kind>-<org>`; each SSE tail owns one while it reads.
+async fn consumer_count(nats: &NatsRouter, org: &OrgName, kind: &str) -> usize {
+    let mut stream = nats
+        .for_org(org)
+        .get_stream(format!("{kind}-{org}"))
+        .await
+        .expect("stream");
+    stream.info().await.expect("info").state.consumer_count
+}
+
+/// Polls until `<kind>-<org>` has `want` consumers; returns whether it got there.
+async fn await_consumers(nats: &NatsRouter, org: &OrgName, kind: &str, want: usize) -> bool {
+    for _ in 0..50 {
+        if consumer_count(nats, org, kind).await == want {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Drains a task event stream to its end, returning the sequences it yielded.
+async fn task_sequences(
+    events: impl futures::Stream<Item = daimyo_events::Result<CloudEvent>>,
+) -> Vec<i64> {
+    let events = std::pin::pin!(events);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        events.map(|item| item.expect("event").sequence).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("the stream ends after the terminal event")
+}
+
+/// D-H5: every SSE reader gets its own consumer. A fixed-name consumer per task
+/// split the live events between concurrent readers ([1-5], [1,3,4,5], [1,4,5]).
+#[tokio::test]
+async fn concurrent_task_readers_each_receive_every_event() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let task = new_task(&org, TaskState::Pending);
+    let task_id = task.id.clone();
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        tasks::insert(&mut tx, &task).await.expect("insert");
+        tasks::transition(
+            &mut tx,
+            &task_id,
+            TaskState::Pending,
+            TaskState::Running,
+            None,
+            TaskPatch::default(),
+            state_event(&org, &task_id, "running"),
+            &subject(&org, &task_id, TaskSubjectKind::State),
+        )
+        .await
+        .expect("to running");
+        tx.commit().await.expect("commit");
+    }
+    publish_batch(&store, &nats).await.expect("publish running");
+
+    let mut readers: Vec<_> = (0..3)
+        .map(|_| {
+            Box::pin(task_event_stream(
+                store.share(),
+                nats.clone(),
+                org.clone(),
+                task_id.clone(),
+                None,
+            ))
+        })
+        .collect();
+    // Each reader replays `running` from PostgreSQL, then attaches its tail.
+    for reader in &mut readers {
+        assert_eq!(next_event(&mut reader.as_mut()).await.sequence, 1);
+    }
+    // The fixed-name consumer never reached three; proceed either way so the
+    // event assertions below report what each reader actually got.
+    await_consumers(&nats, &org, "TASKS", 3).await;
+
+    // The live events reach the readers only through their JetStream tails.
+    for text in ["a", "b", "c", "d"] {
+        append_progress(&store, &org, &task_id, &progress_event(&org, &task_id, text)).await;
+    }
+    publish_batch(&store, &nats).await.expect("publish progress");
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        tasks::transition(
+            &mut tx,
+            &task_id,
+            TaskState::Running,
+            TaskState::Succeeded,
+            None,
+            TaskPatch {
+                ended: true,
+                ..TaskPatch::default()
+            },
+            state_event(&org, &task_id, "succeeded"),
+            &subject(&org, &task_id, TaskSubjectKind::State),
+        )
+        .await
+        .expect("to succeeded");
+        tx.commit().await.expect("commit");
+    }
+    publish_batch(&store, &nats)
+        .await
+        .expect("publish terminal");
+
+    let got = futures::future::join_all(readers.into_iter().map(task_sequences)).await;
+    for (reader, sequences) in got.iter().enumerate() {
+        assert_eq!(
+            sequences,
+            &vec![2, 3, 4, 5, 6],
+            "reader {reader} gets every live event after the replayed one"
+        );
+    }
+    assert!(
+        await_consumers(&nats, &org, "TASKS", 0).await,
+        "each closed stream deletes its consumer"
+    );
+}
+
+/// Drains a workflow run's event stream to its end, returning the stream sequences.
+async fn workflow_sequences(nats: &NatsRouter, org: &OrgName, run: &str, after: Option<u64>) -> Vec<u64> {
+    let events = std::pin::pin!(workflow_event_stream(
+        nats.clone(),
+        org.clone(),
+        ProjectName::new("marrow").unwrap(),
+        "triage".to_owned(),
+        run.to_owned(),
+        after,
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        events
+            .map(|item| item.expect("workflow event").0)
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("the stream ends after the terminal run event")
+}
+
+/// D-H5: a workflow-run read, a resume from `after`, and a plain re-read each
+/// get their own consumer. The fixed-name consumer refused the resume ("deliver
+/// policy can not be updated", 10012) and handed the re-read nothing.
+#[tokio::test]
+async fn workflow_run_read_resume_and_reread_each_get_their_events() {
+    let org = unique_org();
+    let nats = router().await;
+    let js = nats.for_org(&org);
+    ensure_streams(js, &org).await.expect("streams");
+    let project = ProjectName::new("marrow").unwrap();
+    let run = TaskId::generate().to_string().to_lowercase();
+    let mut published = Vec::new();
+    for (kind, r#type, data) in [
+        ("run", WORKFLOW_RUN_V1, json!({"state": "running"})),
+        ("step", WORKFLOW_STEP_V1, json!({"step": "fetch", "state": "succeeded"})),
+        ("step", WORKFLOW_STEP_V1, json!({"step": "shape", "state": "succeeded"})),
+        ("step", WORKFLOW_STEP_V1, json!({"step": "send", "state": "succeeded"})),
+        ("run", WORKFLOW_RUN_V1, json!({"state": "succeeded"})),
+    ] {
+        let event = CloudEvent::new(
+            source(&org, &project),
+            format!("workflows/triage/runs/{run}"),
+            r#type,
+            0,
+            data,
+        );
+        let ack = js
+            .publish(
+                format!("daimyo.{org}.workflows.{project}.triage.{run}.{kind}"),
+                serde_json::to_vec(&event).expect("encode").into(),
+            )
+            .await
+            .expect("publish")
+            .await
+            .expect("ack");
+        published.push(ack.sequence);
+    }
+
+    let all = workflow_sequences(&nats, &org, &run, None).await;
+    assert_eq!(all, published, "a plain read yields the whole run");
+    let resumed = workflow_sequences(&nats, &org, &run, Some(published[1])).await;
+    assert_eq!(resumed, &published[2..], "a resume yields only what follows `after`");
+    let again = workflow_sequences(&nats, &org, &run, None).await;
+    assert_eq!(again, published, "a later plain read yields the whole run again");
+
+    let concurrent = futures::future::join_all(
+        (0..3).map(|_| workflow_sequences(&nats, &org, &run, None)),
+    )
+    .await;
+    for (reader, sequences) in concurrent.iter().enumerate() {
+        assert_eq!(sequences, &published, "concurrent reader {reader} gets every event");
+    }
+    assert!(
+        await_consumers(&nats, &org, "WORKFLOWS", 0).await,
+        "each closed stream deletes its consumer"
+    );
 }
