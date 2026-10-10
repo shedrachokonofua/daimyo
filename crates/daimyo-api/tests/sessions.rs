@@ -715,6 +715,52 @@ async fn a_forbid_on_session_use_refuses_a_create_with_a_message() {
     create_session(&fixture, &alice, "key-no-message").await;
 }
 
+/// D9: `session::use` and `session::read` decisions land in the audit chain,
+/// allows and denials alike (§7.4, §11a.5).
+#[tokio::test]
+async fn session_use_and_read_decisions_are_audited() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    let session = create_session(&fixture, &alice, "key-audit").await;
+    send_message(&fixture, &alice, &session, "turn-audit").await;
+    let path = format!("/v1/sessions/{session}");
+    let response = fixture.call(request("GET", &path, Some(&alice), None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = fixture.call(request("GET", &path, Some(&bob), None)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut sent = request(
+        "POST",
+        &format!("{path}/messages"),
+        Some(&bob),
+        Some(json!({ "input": { "text": "bob" } })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "turn-bob".parse().unwrap());
+    assert_eq!(fixture.call(sent).await.status(), StatusCode::FORBIDDEN);
+
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, decision FROM audit \
+         WHERE action IN ('session::use', 'session::read') ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("audit rows");
+    let _ = conn.commit().await;
+    for (action, decision) in [
+        ("session::use", "allow"),
+        ("session::read", "allow"),
+        ("session::read", "deny"),
+        ("session::use", "deny"),
+    ] {
+        assert!(
+            rows.iter().any(|row| row.0 == action && row.1 == decision),
+            "no {action} {decision} row in {rows:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_openapi_document_lists_the_session_paths() {
     let fixture = Fixture::new().await;
