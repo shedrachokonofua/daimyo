@@ -1029,7 +1029,7 @@ if [ "$M8" -eq 1 ]; then
   # structural exactly-once guarantee, so one row per slot also means one
   # task per slot. Manual run-now keys are excluded.
   fires_sql() {
-    psql_q "SELECT k.key || '|' || t.id || '|' || t.state || '|' || to_char(t.created_at AT TIME ZONE 'UTC', 'YYYYMMDDTHH24MISS') || '|' || t.principal || '|' || (t.trigger ->> 'kind') || '|' || coalesce(t.input ->> 'text', '') FROM idempotency_keys k JOIN tasks t ON t.id = k.resource_id WHERE k.org_id = '${ORG}' AND k.scope = 'tasks' AND k.key LIKE 'schedule/agent/ticker/every-minute/%' AND k.key NOT LIKE '%/manual/%' ORDER BY k.key"
+    psql_q "SELECT k.key || '|' || t.id || '|' || t.state || '|' || to_char(t.created_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISS') || '|' || t.principal || '|' || (t.trigger ->> 'kind') || '|' || coalesce(t.input ->> 'text', '') FROM idempotency_keys k JOIN tasks t ON t.id = k.resource_id WHERE k.org_id = '${ORG}' AND k.scope = 'tasks' AND k.key LIKE 'schedule/agent/ticker/every-minute/%' AND k.key NOT LIKE '%/manual/%' ORDER BY k.key"
   }
   KILLED=0
   KILL_DONE=""
@@ -1037,7 +1037,7 @@ if [ "$M8" -eq 1 ]; then
   deadline=$(( $(date +%s) + 600 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
     fires_sql > "$WORK/sched-fires.log" || true
-    SLOTS=$(grep -c . "$WORK/sched-fires.log" || true)
+    SLOTS=$(grep -c '^schedule/agent/ticker/every-minute/' "$WORK/sched-fires.log" || true)
     if [ "$KILLED" -eq 0 ] && [ "$SLOTS" -ge 1 ]; then
       sec=$(( 10#$(date -u +%S) ))
       # Kill early in the minute, so the restart fits before the next slot.
@@ -1056,14 +1056,14 @@ if [ "$M8" -eq 1 ]; then
   done
   [ "$KILLED" -eq 1 ] || fail "the server kill never ran (saw ${SLOTS} slot(s))"
   fires_sql > "$WORK/sched-fires.log" || true
-  SLOTS=$(grep -c . "$WORK/sched-fires.log" || true)
+  SLOTS=$(grep -c '^schedule/agent/ticker/every-minute/' "$WORK/sched-fires.log" || true)
   [ "$SLOTS" -ge 3 ] || { cat "$WORK/sched-fires.log" >&2; fail "only ${SLOTS} slot(s) fired across the kill"; }
   log "=== M8 SCHEDULES EVIDENCE: fired slots (key|task|state|created|principal|trigger|input) ==="
-  tee "$WORK/sched-fires.log" >&2
+  cat "$WORK/sched-fires.log" >&2
   psql_q "SELECT last_slot, next_fire_at, paused, last_run_id FROM schedules WHERE ${SCHED_WHERE}" > "$WORK/sched-row.log"
-  tee "$WORK/sched-row.log" >&2
+  cat "$WORK/sched-row.log" >&2
   metrics_get /metrics | grep "^daimyo_schedule_" > "$WORK/sched-metrics.log" || true
-  tee "$WORK/sched-metrics.log" >&2
+  cat "$WORK/sched-metrics.log" >&2
   python3 - "$WORK/sched-fires.log" "$WORK/sched-row.log" "$WORK/sched-metrics.log" "$KILL_DONE" "$SCHED_PRIN" <<'EOF'
 import sys
 from datetime import datetime, timezone
@@ -1075,7 +1075,7 @@ slots = []
 for key, task, state, created, principal, kind, text in rows:
     slot_text = key.rsplit("/", 1)[1]
     slot = datetime.strptime(slot_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-    created_at = datetime.strptime(created, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+    created_at = datetime.strptime(created, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
     assert principal == prin, f"{task}: principal {principal!r} != {prin!r}"
     assert kind == "schedule", f"{task}: trigger kind {kind!r}"
     rfc = slot.strftime("%Y-%m-%dT%H:%M:%S+00:00")
