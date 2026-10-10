@@ -5,6 +5,8 @@
 //! returns the URL. Completion records the size; deletion removes the object
 //! and the row. Every mutation appends an audit row.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::BASE64_STANDARD;
 use chrono::{DateTime, Duration, Utc};
 use daimyo_authz::{Action, AuthzRequest, Resource};
 use daimyo_types::files::{self, ObjectKey};
@@ -749,4 +751,119 @@ pub async fn presign_inputs(
     Ok(Some(
         serde_json::to_string(&out).map_err(|err| err.to_string())?,
     ))
+}
+
+/// An inline `files_upload` body is at most 10 MiB (§17); larger ones take
+/// the presigned flow.
+pub const MAX_INLINE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Stores a body directly and records the row (§11c.2).
+///
+/// The MCP `files_upload` accepts inline bodies to [`MAX_INLINE_BYTES`];
+/// larger ones are pointed at the presigned flow. The row, its size and the
+/// audit trail are written exactly as a presigned upload and its completion
+/// would write them, so both paths leave the same record behind.
+pub async fn upload_inline(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    request: UploadRequest,
+    body: &str,
+    request_id: Option<&str>,
+) -> Result<String, Problem> {
+    let body = BASE64_STANDARD
+        .decode(body)
+        .map_err(|_| invalid("the inline body is not valid base64".to_owned()))?;
+    if body.len() > MAX_INLINE_BYTES {
+        return Err(invalid(format!(
+            "an inline body is at most {MAX_INLINE_BYTES} bytes; use the presigned upload"
+        )));
+    }
+    let key = match &request.key {
+        Some(key) => files::validate_key(key).map_err(|err| invalid(err.to_string()))?,
+        None => files::validate_key(&format!("users/{}/{}", principal.sub(), ulid())).unwrap(),
+    };
+    if !files::api_writable(&key) {
+        return Err(invalid(format!(
+            "key {key} is written by the engine, not the files API"
+        )));
+    }
+    let expires = check_expiry(request.expires_at).map_err(|err| *err)?;
+    authorize(
+        deps,
+        principal,
+        org,
+        &key,
+        FileAttrs {
+            owner: principal.sub().as_str(),
+            project: request.project.as_deref(),
+        },
+        Action::FileWrite,
+        request_id,
+    )
+    .await?;
+    enforce_quota(deps, org).await?;
+
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let inserted = daimyo_store::files::insert(
+        &mut tx,
+        org.as_str(),
+        &daimyo_store::files::NewFile {
+            key: key.as_str().to_owned(),
+            owner: principal.sub(),
+            project: request.project.clone(),
+            content_type: request.content_type.clone(),
+            expires_at: expires,
+        },
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
+    if !inserted {
+        return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+            "file {key} already exists and is owned by someone else"
+        )));
+    }
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "file::write",
+        key.as_str(),
+        request_id,
+        json!({"op": "upload", "inline": true}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+
+    // The bytes go straight to the bucket; the size is recorded as a
+    // completion would record it.
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    let store = archive
+        .stores()
+        .for_bucket(&bucket)
+        .map_err(|err| *unavailable(err))?;
+    use object_store::ObjectStoreExt;
+    store
+        .put(
+            &object_store::path::Path::from(key.as_str()),
+            bytes::Bytes::from(body),
+        )
+        .await
+        .map_err(|err| *unavailable(err))?;
+
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), body.len() as i64)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    Ok(key.as_str().to_owned())
 }

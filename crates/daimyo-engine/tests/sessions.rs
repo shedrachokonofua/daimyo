@@ -2483,3 +2483,167 @@ async fn a_close_on_another_replica_saves_and_tears_down_once() {
         "the grants are revoked once"
     );
 }
+
+/// Points the harness org at the `daimyo-dev` bucket and uploads `bytes` to
+/// `key` with a row the caller owns, so the Cedar owner rule allows the read.
+async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
+    use object_store::ObjectStoreExt;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::orgs::get(&mut conn, ORG)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut spec = row.spec.clone();
+    spec["storage"] = json!({"bucket": "daimyo-dev"});
+    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+        .await
+        .unwrap();
+    daimyo_store::files::insert(
+        &mut conn,
+        ORG,
+        &daimyo_store::files::NewFile {
+            key: key.to_owned(),
+            owner: "user:shdrch".to_owned(),
+            project: None,
+            content_type: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("row inserted");
+    conn.close().await.unwrap();
+    let store: Arc<dyn object_store::ObjectStore> =
+        daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env())
+            .for_bucket("daimyo-dev")
+            .expect("bucket");
+    store
+        .put(
+            &object_store::path::Path::from(key),
+            bytes::Bytes::from_static(bytes).into(),
+        )
+        .await
+        .expect("object written");
+}
+
+/// Deps over the harness store with a recording backend and the dev archive.
+fn deps_with_capture(
+    harness: &Harness,
+    backend: Arc<RecordingBackend>,
+) -> (Arc<EngineDeps>, Arc<RecordingBackend>) {
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("inputs-{}", ulid::Ulid::generate());
+    (
+        Arc::new(EngineDeps {
+            store: harness.deps.store.share(),
+            backend: backend.clone(),
+            broker: harness.deps.broker.clone(),
+            archive: Some(Arc::new(daimyo_archive::TaskArchive::new(stores))),
+            metrics: Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz: harness.deps.authz.clone(),
+            cfg,
+            sandbox: None,
+            workflow: None,
+        }),
+        backend,
+    )
+}
+
+/// A turn carrying file inputs has them presigned into the session pod's
+/// launch spec, so the pod copies them into `/workspace/inputs` before the
+/// agent sees the turn (§11c.2).
+#[tokio::test]
+async fn a_session_turn_file_inputs_reach_the_pod() {
+    let harness = Harness::new(Duration::from_secs(30), Duration::from_secs(86_400), 5).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"for the session").await;
+
+    let (deps, backend) = deps_with_capture(&harness, RecordingBackend::new());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+
+    let turn = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 1}),
+                interrupt: false,
+                idempotency_key: "with-inputs".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: vec![daimyo_types::files::FileInput {
+                    key: Some(key.clone()),
+                    prefix: None,
+                    path: "notes/n.txt".to_owned(),
+                }],
+            },
+        )
+        .await
+        .expect("the turn is queued");
+
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |t| {
+        t.id == turn.task.id.as_str() && t.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    // The pod was launched with the turn's inputs presigned into it.
+    let specs = backend.specs();
+    let files = specs
+        .iter()
+        .find_map(|spec| spec.files.clone())
+        .expect("a launch spec carried the file inputs");
+    let parsed: Value = serde_json::from_str(&files).expect("a JSON list");
+    assert_eq!(parsed[0]["path"], json!("notes/n.txt"));
+    let url = parsed[0]["url"].as_str().expect("a presigned url");
+    assert!(url.contains(&key), "the url names the object: {url}");
+    assert!(
+        url.contains("X-Amz-Signature") || url.contains("Signature"),
+        "the url is presigned: {url}"
+    );
+}
+
+/// A turn whose inputs the caller may not read is refused and queues nothing,
+/// so no pod is started for it (§11c.2).
+#[tokio::test]
+async fn an_unreadable_session_turn_input_queues_no_turn() {
+    let harness = Harness::new(Duration::from_secs(30), Duration::from_secs(86_400), 5).await;
+    let (deps, backend) = deps_with_capture(&harness, RecordingBackend::new());
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+
+    let problem = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 1}),
+                interrupt: false,
+                idempotency_key: "denied".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: vec![daimyo_types::files::FileInput {
+                    key: Some(format!("users/someone-else/{}", ulid::Ulid::generate())),
+                    prefix: None,
+                    path: "n.txt".to_owned(),
+                }],
+            },
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(problem.kind, ProblemKind::PolicyDenied);
+
+    // The send was refused before a turn row or a pod existed: the engine was
+    // never started here, so nothing can have launched.
+    assert!(backend.specs().is_empty(), "no pod was started");
+}
