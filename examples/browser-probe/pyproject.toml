@@ -7,3 +7,7 @@ dependencies = ["daimyo-agent-sdk==0.1.0", "playwright==1.57.0"]
 
 [tool.uv.sources]
 daimyo-agent-sdk = { path = "../../sdk/python/daimyo-agent-sdk" }
+
+[tool.setuptools]
+# Only the agent module ships; test_agent.py stays out of the wheel.
+py-modules = ["agent"]

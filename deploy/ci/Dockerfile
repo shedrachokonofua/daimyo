@@ -9,7 +9,7 @@
 #   awscli              — S3 bucket setup, exactly like deploy/dev/compose.yaml's
 #                         minio-init service (rustfs validates SigV4 strictly;
 #                         hand-rolled curl signatures get 400s)
-#   nats-server         — tests that start their own NATS with an accounts
+#   nats-server         — tests that start their own NATS server with an accounts
 #                         config (daimyo-events accounts_test, the chart test)
 #   helm                — the chart render test (daimyo-server config tests)
 #
