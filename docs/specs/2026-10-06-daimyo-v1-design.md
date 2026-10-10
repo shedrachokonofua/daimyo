@@ -317,7 +317,7 @@ When a task creates another task or a sandbox through the Daimyo API, the new re
 
 Entities: `User`, `Service`, `Task`, `Group`, `Org`, `Project`, `Agent`, `Operation`, `Task` (as resource), `Workflow`, `WorkflowRun`, `Approval`, `Sandbox`, `SandboxClass`.
 
-Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`.
+Actions: `agent::invoke`, `agent::read`, `task::read`, `task::cancel`, `workflow::start`, `workflow::read`, `workflow::cancel`, `approval::read`, `approval::resolve`, `sandbox::create`, `sandbox::use`, `sandbox::delete`, `artifact::read`, `artifact::write`, `audit::verify` (no baseline permit; org admins get it from an org `Policy`).
 
 Built-in baseline policies (always on):
 
@@ -837,6 +837,7 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | sandbox routes | §10.1 |
 | `POST` | `/v1/orgs/{org}/webhooks/{name}` |
 | `POST` | `/v1/orgs/{org}/attestations` |
+| `GET` | `/v1/orgs/{org}/audit:verify` (§15.2) |
 | `GET` | `/v1/orgs/{org}/agents`, `/v1/orgs/{org}/agents/{agent}` (with revisions and endpoints) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
@@ -859,7 +860,7 @@ The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so
 
 ### 14.4 `daimyoctl`
 
-`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`.
+`daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`, `daimyoctl audit verify <org>`.
 
 ## 15. Observability, audit, archive, quality loop
 
@@ -869,7 +870,13 @@ On every terminal state the engine writes `tasks/<project>/<agent>/<yyyy>/<mm>/<
 
 ### 15.2 Audit
 
-Every mutation and admission decision appends an `audit` row: timestamp, org, principal, `act` chain, action, resource, decision, policy IDs, request ID, and `prev_hash`/`hash` (SHA-256 over the previous hash and the canonical record), forming a hash chain per org. A daily job exports the day's records to `audit/<yyyy>/<mm>/<dd>.jsonl` and verifies the chain.
+Every mutation and admission decision appends an `audit` row: timestamp, org, principal, `act` chain, action, resource, decision, policy IDs, request ID, and `prev_hash`/`hash`, forming a hash chain per org. `hash` is SHA-256 over the previous hash's hex followed by the canonical record: the row without `id`, `prev_hash` and `hash`, rendered as JSON with no whitespace and object keys sorted recursively by UTF-16 code unit (RFC 8785 style), so neither map insertion order nor jsonb's key order changes it. `chain_version` records the hashing scheme: 2 is canonical JSON; rows written as version 1 (insertion-ordered JSON, which could not be verified once read back) are rehashed once by the schema owner on migration.
+
+The table is append-only: the application roles hold only `SELECT` and `INSERT` on `audit`, and a trigger refuses `UPDATE`, `DELETE` and `TRUNCATE` from any role; only the table owner can disable it. The hash is unkeyed (no per-org HMAC): append-only grants and the trigger stop the application from rewriting history, and the daily export to the org bucket is the external copy against which an owner-level rewrite is detected.
+
+`GET /v1/orgs/{org}/audit:verify` (and `daimyoctl audit verify <org>`) verifies the org's whole chain on demand and returns `ok`, the number of records checked, and the first record that breaks the chain (its index in the org's chain, `audit.id` and reason). It requires `audit::verify` on the `Org`, which no baseline policy grants: org admins get it from an org `Policy`.
+
+A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm>/<dd>.jsonl` and verifies the day's segment against the last hash before it. Every replica runs the job; each (org, day) export holds a transaction-scoped advisory lock and records itself in `audit_exports`, so exactly one replica writes each day and the others skip it.
 
 ### 15.3 Quality loop (v1 subset)
 

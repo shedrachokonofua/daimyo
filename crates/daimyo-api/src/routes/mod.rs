@@ -5,6 +5,7 @@ pub mod agents;
 pub mod approvals;
 pub mod artifacts;
 pub mod attestations;
+pub mod audit;
 pub mod datasets;
 pub mod mcp;
 pub mod meta;
@@ -106,6 +107,7 @@ fn authenticated_routes() -> Routes {
             "/v1/orgs/{org}/attestations",
             post(attestations::create_attestation).get(attestations::list_attestations),
         )
+        .route("/v1/orgs/{org}/audit:verify", get(audit::verify_audit))
         .route("/v1/orgs/{org}/sandboxes", post(sandboxes::create_sandbox))
         .route(
             "/v1/sandboxes/{id}",

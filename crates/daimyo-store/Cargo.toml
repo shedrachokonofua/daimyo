@@ -21,3 +21,8 @@ sha2.workspace = true
 hex.workspace = true
 rust_decimal.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The server build enables `preserve_order` through cedar-policy-core; the
+# audit chain tests must hash under the same map ordering.
+serde_json = { workspace = true, features = ["preserve_order"] }

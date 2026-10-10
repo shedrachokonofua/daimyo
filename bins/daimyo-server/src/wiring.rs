@@ -790,9 +790,12 @@ async fn export_day(
         // Settle first so the export covers spend recorded just before midnight.
         daimyo_engine::reconcile_provisional(deps, 5).await;
         match exporter.export_day(store, &org, day).await {
-            Ok(report) => tracing::info!(
+            Ok(Some(report)) => tracing::info!(
                 %org, day = %day, records = report.records, key = %report.key,
                 broken = ?report.broken, "audit day exported"
+            ),
+            Ok(None) => tracing::debug!(
+                %org, day = %day, "audit day already exported by another replica"
             ),
             Err(err) => tracing::warn!(%org, day = %day, error = %err, "audit export failed"),
         }

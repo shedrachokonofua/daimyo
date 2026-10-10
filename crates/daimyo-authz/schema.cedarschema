@@ -100,7 +100,8 @@ action
   "session::create",
   "session::use",
   "session::read",
-  "session::close"
+  "session::close",
+  "audit::verify"
 appliesTo {
   principal: [User, Service, Task],
   resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, Session],

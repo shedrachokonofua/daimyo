@@ -247,8 +247,14 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Builds a fixture over a fresh database.
+    /// Builds a fixture over a fresh database, authorizing with the baseline.
     async fn new() -> Self {
+        Self::with_authz(Arc::new(BaselineAuthz)).await
+    }
+
+    /// Builds a fixture over a fresh database whose engine authorizes with
+    /// `authz`.
+    async fn with_authz(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -300,7 +306,7 @@ impl Fixture {
             ))),
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
-            authz: Arc::new(BaselineAuthz),
+            authz,
             cfg: EngineConfig::default(),
             sandbox: None,
             workflow: None,
@@ -1669,4 +1675,91 @@ async fn a_task_token_cannot_write_a_dataset() {
         ))
         .await;
     assert_eq!(put.status(), StatusCode::FORBIDDEN);
+}
+
+/// Grants `audit::verify` to the org's `admins` group, as an org admin
+/// `Policy` would; everything else is the baseline.
+struct AuditAdmins;
+
+#[async_trait::async_trait]
+impl daimyo_engine::AuthzSource for AuditAdmins {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [(
+            "audit-admins".to_owned(),
+            r#"permit (principal is User, action == Action::"audit::verify", resource is Org) when { principal.groups.contains("admins") };"#.to_owned(),
+        )];
+        Ok(Arc::new(
+            daimyo_authz::Authorizer::new(&policies).expect("the policy parses"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn audit_verify_reports_the_chain_to_admins_only() {
+    let fixture = Fixture::with_authz(Arc::new(AuditAdmins)).await;
+    // A task creation appends an `agent::invoke` row whose detail carries
+    // several keys, which jsonb hands back in its own order.
+    let mut created = request(
+        "POST",
+        &tasks_path(),
+        Some(&fixture.token("alice")),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    created
+        .headers_mut()
+        .insert("idempotency-key", "k-verify".parse().unwrap());
+    assert_eq!(fixture.call(created).await.status(), StatusCode::OK);
+
+    let path = format!("/v1/orgs/{ORG}/audit:verify");
+    let denied = fixture
+        .call(request("GET", &path, Some(&fixture.token("bob")), None))
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "no baseline grant");
+
+    let admin = fixture.issuer.token("alice", &["admins"]);
+    let ok = fixture
+        .call(request("GET", &path, Some(&admin), None))
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = json_body(ok).await;
+    assert_eq!(body["ok"], json!(true), "{body}");
+    let records = body["records"].as_u64().expect("records");
+    assert!(records >= 1, "{body}");
+    assert!(body.get("broken").is_none(), "{body}");
+
+    // An app role may still append; a forged row that does not link breaks
+    // the chain and verify names it.
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    let forged: i64 = sqlx::query_scalar(
+        "INSERT INTO audit (org_id, principal, action, resource, decision, prev_hash, hash, chain_version) \
+         VALUES ($1, 'user:mallory', 'agent::invoke', 'agents/echo', 'allow', 'forged', 'forged', 2) \
+         RETURNING id",
+    )
+    .bind(ORG)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("forged row");
+    tx.commit().await.expect("commit");
+
+    let broken = fixture
+        .call(request("GET", &path, Some(&admin), None))
+        .await;
+    assert_eq!(broken.status(), StatusCode::OK);
+    let body = json_body(broken).await;
+    assert_eq!(body["ok"], json!(false), "{body}");
+    assert_eq!(body["records"], json!(records + 1), "{body}");
+    assert_eq!(body["broken"]["index"], json!(records), "{body}");
+    assert_eq!(body["broken"]["id"], json!(forged), "{body}");
+
+    let openapi = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    let doc = json_body(openapi).await;
+    assert!(
+        doc["paths"].get("/v1/orgs/{org}/audit:verify").is_some(),
+        "openapi lists the verify route"
+    );
 }

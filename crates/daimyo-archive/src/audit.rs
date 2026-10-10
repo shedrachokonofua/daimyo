@@ -1,7 +1,7 @@
 //! Daily export of an org's audit chain to its bucket (§15.2).
 
 use chrono::{DateTime, NaiveDate, Utc};
-use daimyo_store::Store;
+use daimyo_store::{Store, StoreError};
 use daimyo_store::audit::{self, AuditRow, ChainBreak};
 use daimyo_types::ids::OrgName;
 use object_store::ObjectStoreExt as _;
@@ -38,7 +38,14 @@ impl AuditExporter {
         }
     }
 
-    /// Exports `day` for `org` and reports whether the day's chain verifies.
+    /// Exports `day` for `org` and reports whether the day's chain verifies;
+    /// `None` when another replica already exported the day.
+    ///
+    /// Every replica runs the daily export, so the export runs in one engine
+    /// transaction that holds [`audit::claim_export`]'s advisory lock on
+    /// (org, day) until it commits the [`audit::record_export`] row: a second
+    /// replica waits for the first, then finds the row and skips. A failed
+    /// export rolls back and leaves the day for the next attempt.
     ///
     /// The day's records are read with [`audit::list_day`] and written to
     /// `audit/<yyyy>/<mm>/<dd>.jsonl` whether or not the chain holds: a broken
@@ -48,8 +55,11 @@ impl AuditExporter {
         store: &Store,
         org: &OrgName,
         day: NaiveDate,
-    ) -> Result<ExportReport> {
-        let mut conn = store.engine_conn().await?;
+    ) -> Result<Option<ExportReport>> {
+        let mut conn = store.engine_tx().await?;
+        if !audit::claim_export(&mut conn, org, day).await? {
+            return Ok(None);
+        }
         let rows = audit::list_day(&mut conn, org, day).await?;
 
         // A day is a segment of the org's chain, so it only verifies when its
@@ -76,11 +86,14 @@ impl AuditExporter {
             )
             .await?;
 
-        Ok(ExportReport {
+        audit::record_export(&mut conn, org, day, rows.len()).await?;
+        conn.commit().await.map_err(StoreError::from)?;
+
+        Ok(Some(ExportReport {
             key,
             records: rows.len(),
             broken,
-        })
+        }))
     }
 }
 

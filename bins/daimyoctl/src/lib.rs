@@ -133,6 +133,12 @@ pub enum Command {
         #[command(subcommand)]
         action: EvalAction,
     },
+    /// Verify the org's audit hash chain (§15.2).
+    Audit {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: AuditAction,
+    },
     /// Check an agent image against the agent contract (M5).
     Conformance {
         /// The agent image to check.
@@ -189,6 +195,16 @@ pub fn resolve_org(command: Option<String>, global: Option<&str>) -> Result<Stri
     command
         .or_else(|| global.map(str::to_owned))
         .context("the command needs an org: pass --org or set DAIMYO_ORG")
+}
+
+/// The `audit` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AuditAction {
+    /// Verify the org's whole audit chain; exits non-zero when it is broken.
+    Verify {
+        /// The organization (defaults to the global `--org`).
+        org: Option<String>,
+    },
 }
 
 /// The `agents` subcommands.

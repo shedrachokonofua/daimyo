@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, ApprovalsAction, SandboxAction, SessionsAction, TasksAction, WorkflowsAction,
+    AgentsAction, ApprovalsAction, AuditAction, SandboxAction, SessionsAction, TasksAction,
+    WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1276,4 +1277,60 @@ fn build_tar(path: &std::path::Path) -> Result<Vec<u8>> {
         .into_inner()
         .context("the archive could not be finished")?;
     Ok(bytes)
+}
+
+/// The outcome of verifying an org's audit chain, as the API returns it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct AuditVerifyDoc {
+    /// Whether the whole chain verifies.
+    pub ok: bool,
+    /// Records checked.
+    pub records: u64,
+    /// The first record that breaks the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<AuditBreakDoc>,
+}
+
+/// The first record that does not link to the one before it.
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct AuditBreakDoc {
+    /// Position in the org's chain; 0 is the org's first record.
+    pub index: u64,
+    /// The record's `audit.id`.
+    pub id: i64,
+    /// Why the record does not verify.
+    pub reason: String,
+}
+
+/// Runs the `audit` subcommands; `verify` exits non-zero on a broken chain.
+pub async fn audit(
+    client: &Client,
+    action: AuditAction,
+    global_org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        AuditAction::Verify { org } => {
+            let org = crate::resolve_org(org, global_org)?;
+            let doc: AuditVerifyDoc = client
+                .get(&format!("/v1/orgs/{org}/audit:verify"))
+                .await
+                .with_context(|| format!("the audit chain of {org} could not be verified"))?;
+            if format == Format::Json {
+                print_json(&doc, format);
+            } else if let Some(broken) = &doc.broken {
+                println!(
+                    "audit chain of {org} is broken at record {} (index {}): {}",
+                    broken.id, broken.index, broken.reason
+                );
+            } else {
+                println!("audit chain of {org} verifies ({} records)", doc.records);
+            }
+            Ok(if doc.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+    }
 }

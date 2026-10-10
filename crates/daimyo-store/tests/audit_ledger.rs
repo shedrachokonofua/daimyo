@@ -167,11 +167,12 @@ async fn verify_detects_a_modified_row() {
         .await
         .expect("append");
 
-    sqlx::query("UPDATE audit SET detail = '{\"note\": \"tampered\"}'::jsonb WHERE id = $1")
-        .bind(second.id)
-        .execute(&mut conn)
-        .await
-        .expect("tamper");
+    tamper(
+        &mut conn,
+        "UPDATE audit SET detail = '{\"note\": \"tampered\"}'::jsonb WHERE id = $1",
+        second.id,
+    )
+    .await;
 
     let rows = audit::list_day(
         &mut conn,
@@ -379,4 +380,236 @@ async fn rls_confines_audit_and_ledger_to_the_org() {
         .await
         .expect("count ledger");
     assert_eq!((audits, ledger), (0, 0), "another org sees nothing");
+}
+
+/// Runs `statement` (binding `id`) as the owner with the append-only trigger
+/// disabled for its transaction: the only way to rewrite an audit row.
+async fn tamper(conn: &mut PgConnection, statement: &'static str, id: i64) {
+    let mut tx = conn.begin().await.expect("begin");
+    sqlx::query("ALTER TABLE audit DISABLE TRIGGER audit_append_only")
+        .execute(&mut *tx)
+        .await
+        .expect("disable trigger");
+    sqlx::query(statement)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("tamper");
+    sqlx::query("ALTER TABLE audit ENABLE TRIGGER audit_append_only")
+        .execute(&mut *tx)
+        .await
+        .expect("enable trigger");
+    tx.commit().await.expect("commit");
+}
+
+/// A record whose `detail` keys are inserted in an order jsonb does not keep
+/// (jsonb orders keys by length, then bytes), nested objects included.
+fn record_with_detail(org: &str, index: usize) -> AuditRecord {
+    let mut nested = serde_json::Map::new();
+    nested.insert("zeta".to_owned(), serde_json::json!(index));
+    nested.insert("alpha".to_owned(), serde_json::json!([{"y": 1, "x": 2}]));
+    let mut detail = serde_json::Map::new();
+    detail.insert("revision".to_owned(), serde_json::json!("r-1"));
+    detail.insert("run".to_owned(), serde_json::json!("01M4H2NGHPFQ9NEEDFEG8HJFX1"));
+    detail.insert("context".to_owned(), serde_json::Value::Object(nested));
+    let mut act = serde_json::Map::new();
+    act.insert("sub".to_owned(), serde_json::json!("user:alice"));
+    act.insert("act".to_owned(), serde_json::json!({"sub": "ci:deploy"}));
+    AuditRecord {
+        act: Some(serde_json::Value::Object(act)),
+        detail: serde_json::Value::Object(detail),
+        ..record(org, "agent::invoke")
+    }
+}
+
+#[tokio::test]
+async fn a_chain_read_back_verifies_whatever_the_detail_key_order() {
+    let owner_url = fresh_database().await;
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let org = OrgName::new("seven30").unwrap();
+    for index in 0..3 {
+        audit::append(&mut conn, &record_with_detail("seven30", index))
+            .await
+            .expect("append");
+    }
+
+    let rows = audit::list_day(&mut conn, &org, Utc::now().date_naive())
+        .await
+        .expect("list day");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0].detail.as_object().unwrap().keys().next().map(String::as_str),
+        Some("run"),
+        "jsonb returns detail keys in its own order"
+    );
+    audit::verify(&rows).expect("the stored chain verifies");
+    let report = audit::verify_org(&mut conn, &org).await.expect("verify org");
+    assert_eq!(
+        report,
+        audit::ChainReport {
+            records: 3,
+            broken: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn verify_org_reports_the_first_tampered_record() {
+    let owner_url = fresh_database().await;
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let org = OrgName::new("seven30").unwrap();
+    // Another org's records interleave; the index counts only seven30's.
+    audit::append(&mut conn, &record_with_detail("attaining", 0))
+        .await
+        .expect("append other org");
+    let mut ids = Vec::new();
+    for index in 0..4 {
+        let row = audit::append(&mut conn, &record_with_detail("seven30", index))
+            .await
+            .expect("append");
+        ids.push(row.id);
+    }
+    tamper(
+        &mut conn,
+        "UPDATE audit SET resource = 'agents/echo/TAMPERED' WHERE id = $1",
+        ids[2],
+    )
+    .await;
+
+    let report = audit::verify_org(&mut conn, &org).await.expect("verify org");
+    assert_eq!(
+        report,
+        audit::ChainReport {
+            records: 3,
+            broken: Some(audit::ChainBreak::Broken {
+                index: 2,
+                id: ids[2],
+                reason: "hash does not match the record",
+            }),
+        }
+    );
+    let other = audit::verify_org(&mut conn, &OrgName::new("attaining").unwrap())
+        .await
+        .expect("verify other org");
+    assert_eq!(other.broken, None, "the other org's chain is untouched");
+}
+
+#[tokio::test]
+async fn the_app_roles_cannot_update_or_delete_audit_rows() {
+    let owner_url = fresh_database().await;
+    let mut owner = PgConnection::connect(&owner_url).await.expect("connect");
+    let row = audit::append(&mut owner, &record("seven30", "agent::invoke"))
+        .await
+        .expect("append");
+    let database = owner_url.rsplit('/').next().unwrap();
+
+    for role in ["daimyo_api", "daimyo_engine"] {
+        let mut conn = PgConnection::connect(&url_for(&base_url(), role, database))
+            .await
+            .expect("connect as app role");
+        for statement in [
+            "UPDATE audit SET resource = 'x' WHERE id = $1",
+            "DELETE FROM audit WHERE id = $1",
+        ] {
+            let mut tx = conn.begin().await.expect("begin");
+            sqlx::query("SELECT set_config('app.org_id', 'seven30', true)")
+                .execute(&mut *tx)
+                .await
+                .expect("set org");
+            let error = sqlx::query(statement)
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await
+                .expect_err("an app role must not rewrite the audit log");
+            let code = error
+                .as_database_error()
+                .and_then(|db| db.code())
+                .map(|code| code.into_owned());
+            assert_eq!(code.as_deref(), Some("42501"), "{role}: {statement}: {error}");
+        }
+        // Appends still work: the role may read and insert.
+        let mut tx = conn.begin().await.expect("begin");
+        sqlx::query("SELECT set_config('app.org_id', 'seven30', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("set org");
+        audit::append_in(&mut tx, &record("seven30", "task::cancel"))
+            .await
+            .expect("the app role still appends");
+        tx.commit().await.expect("commit");
+    }
+
+    // The trigger refuses even the owner, who holds every privilege.
+    for statement in [
+        "UPDATE audit SET resource = 'x' WHERE id = $1",
+        "DELETE FROM audit WHERE id = $1",
+    ] {
+        let error = sqlx::query(statement)
+            .bind(row.id)
+            .execute(&mut owner)
+            .await
+            .expect_err("the trigger refuses rewrites");
+        assert!(error.to_string().contains("append-only"), "{error}");
+    }
+    let report = audit::verify_org(&mut owner, &OrgName::new("seven30").unwrap())
+        .await
+        .expect("verify");
+    assert_eq!(report.broken, None, "refused rewrites leave the chain intact");
+}
+
+#[tokio::test]
+async fn migrate_rehashes_rows_from_the_legacy_chain_version() {
+    let owner_url = fresh_database().await;
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let org = OrgName::new("seven30").unwrap();
+    let first = audit::append(&mut conn, &record_with_detail("seven30", 0))
+        .await
+        .expect("append");
+    // Rows as the pre-canonical code wrote them: version 1, hashed over
+    // insertion-ordered JSON that no longer matches what jsonb returns.
+    for index in 0..2 {
+        sqlx::query(
+            r#"
+            INSERT INTO audit (org_id, principal, action, resource, decision, detail,
+                               prev_hash, hash, chain_version)
+            VALUES ('seven30', 'user:shdrch', 'agent::invoke', 'agents/marrow', 'allow',
+                    jsonb_build_object('revision', 'r-1', 'run', $1::text), 'legacy', 'legacy', 1)
+            "#,
+        )
+        .bind(format!("run-{index}"))
+        .execute(&mut conn)
+        .await
+        .expect("legacy row");
+    }
+    audit::append(&mut conn, &record_with_detail("seven30", 3))
+        .await
+        .expect("append after legacy rows");
+    let before = audit::verify_org(&mut conn, &org).await.expect("verify");
+    assert!(before.broken.is_some(), "legacy rows do not verify");
+
+    Store::migrate(&owner_url).await.expect("migrate again");
+
+    let after = audit::verify_org(&mut conn, &org).await.expect("verify");
+    assert_eq!(
+        after,
+        audit::ChainReport {
+            records: 4,
+            broken: None
+        }
+    );
+    let (hash, legacy): (String, i64) = sqlx::query_as(
+        "SELECT (SELECT hash FROM audit WHERE id = $1), \
+                (SELECT count(*) FROM audit WHERE chain_version < 2)",
+    )
+    .bind(first.id)
+    .fetch_one(&mut conn)
+    .await
+    .expect("read back");
+    assert_eq!(hash, first.hash, "rows before the first legacy row keep their hash");
+    assert_eq!(legacy, 0, "every row is on the canonical chain version");
+    // The trigger is back on after the rehash.
+    sqlx::query("DELETE FROM audit")
+        .execute(&mut conn)
+        .await
+        .expect_err("the trigger is re-enabled");
 }

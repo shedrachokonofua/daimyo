@@ -3,6 +3,12 @@
 //! Each org has its own chain. [`append`] serializes writers for one org with a
 //! transaction-scoped advisory lock, so concurrent appends from separate
 //! connections still produce a single linear chain.
+//!
+//! A record hashes as canonical JSON (RFC 8785 style: no whitespace, object
+//! keys sorted recursively by UTF-16 code unit), so the hash does not depend
+//! on map insertion order or on jsonb's key order when the row is read back.
+//! Rows written before canonicalization (`chain_version` 1) are rehashed once
+//! by [`rehash_legacy`] when the schema owner migrates.
 
 use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use serde_json::{Value, json};
@@ -17,6 +23,13 @@ use crate::error::{Result, StoreError};
 /// The `prev_hash` of the first record of an org's chain (Q6).
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The `chain_version` of rows hashed over canonical JSON. Version 1 rows
+/// hashed JSON in map insertion order and are rehashed by [`rehash_legacy`].
+pub const CHAIN_VERSION: i16 = 2;
+
+/// Rows read per query when verifying a whole org chain.
+const VERIFY_PAGE: i64 = 1000;
 
 /// A decision recorded in the audit log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +76,12 @@ pub struct AuditRecord {
     pub detail: Value,
 }
 /// One row of the audit chain.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, sqlx::FromRow)]
 pub struct AuditRow {
     /// Row id, the chain order within the table.
     pub id: i64,
     /// Org the record belongs to.
+    #[sqlx(rename = "org_id")]
     pub org: String,
     /// When the record was written.
     pub ts: DateTime<Utc>,
@@ -106,6 +120,16 @@ pub enum ChainBreak {
         /// Why it failed.
         reason: &'static str,
     },
+}
+
+/// The outcome of verifying an org's whole chain with [`verify_org`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainReport {
+    /// Records read, up to and including the first broken one.
+    pub records: u64,
+    /// The first record that does not link, with its index in the org's
+    /// chain (0 is the org's first record); `None` when the chain verifies.
+    pub broken: Option<ChainBreak>,
 }
 
 /// Appends a record to the org's chain and an `daimyo.audit.v1` outbox row.
@@ -166,9 +190,9 @@ async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<Aud
         r#"
         INSERT INTO audit (
             org_id, ts, principal, act, action, resource, decision, policy_ids,
-            request_id, detail, prev_hash, hash
+            request_id, detail, prev_hash, hash, chain_version
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         RETURNING id
         "#,
         rec.org.as_str(),
@@ -182,7 +206,8 @@ async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<Aud
         rec.request_id.clone(),
         &detail,
         &prev_hash,
-        &hash
+        &hash,
+        CHAIN_VERSION
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -324,6 +349,167 @@ pub async fn last_hash_before(
     Ok(hash)
 }
 
+/// Verifies `org`'s whole chain from its first record, reading it in pages so
+/// memory stays bounded however long the chain is.
+///
+/// The report's break index counts from the org's first record, so it names
+/// the same position whichever page the break falls in.
+pub async fn verify_org(conn: &mut PgConnection, org: &OrgName) -> Result<ChainReport> {
+    let mut prev_hash = GENESIS_PREV_HASH.to_owned();
+    let mut after = 0_i64;
+    let mut seen = 0_usize;
+    loop {
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            r#"
+            SELECT id, org_id, ts, principal, act, action, resource, decision,
+                   policy_ids, request_id, detail, prev_hash, hash
+            FROM audit
+            WHERE org_id = $1 AND id > $2
+            ORDER BY id
+            LIMIT $3
+            "#,
+        )
+        .bind(org.as_str())
+        .bind(after)
+        .bind(VERIFY_PAGE)
+        .fetch_all(&mut *conn)
+        .await?;
+        let Some(last) = rows.last() else {
+            return Ok(ChainReport {
+                records: seen as u64,
+                broken: None,
+            });
+        };
+        if let Err(ChainBreak::Broken { index, id, reason }) = verify_from(&rows, &prev_hash) {
+            return Ok(ChainReport {
+                records: (seen + index + 1) as u64,
+                broken: Some(ChainBreak::Broken {
+                    index: seen + index,
+                    id,
+                    reason,
+                }),
+            });
+        }
+        seen += rows.len();
+        after = last.id;
+        prev_hash.clone_from(&last.hash);
+    }
+}
+
+/// Rehashes every org's chain from its first `chain_version` 1 record, the
+/// rows hashed before canonical JSON (§15.2), and returns how many rows it
+/// rewrote.
+///
+/// Runs as the table owner from [`crate::Store::migrate`]: it disables the
+/// append-only trigger inside its own transaction, which also takes the
+/// table's `ACCESS EXCLUSIVE` lock so no append interleaves. Rows before an
+/// org's first version 1 record are left untouched. Once every row is
+/// version 2 this is a single cheap query.
+pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
+    let pending: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM audit WHERE chain_version < $1)")
+            .bind(CHAIN_VERSION)
+            .fetch_one(&mut *conn)
+            .await?;
+    if !pending {
+        return Ok(0);
+    }
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    sqlx::query("ALTER TABLE audit DISABLE TRIGGER audit_append_only")
+        .execute(&mut *tx)
+        .await?;
+    // Re-read under the table lock: an append may have landed since the check.
+    let starts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT org_id, min(id) FROM audit WHERE chain_version < $1 GROUP BY org_id",
+    )
+    .bind(CHAIN_VERSION)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut rewritten = 0_u64;
+    for (org, first) in starts {
+        let anchor: Option<String> = sqlx::query_scalar(
+            "SELECT hash FROM audit WHERE org_id = $1 AND id < $2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&org)
+        .bind(first)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut prev_hash = anchor.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            r#"
+            SELECT id, org_id, ts, principal, act, action, resource, decision,
+                   policy_ids, request_id, detail, prev_hash, hash
+            FROM audit
+            WHERE org_id = $1 AND id >= $2
+            ORDER BY id
+            "#,
+        )
+        .bind(&org)
+        .bind(first)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            let hash = chain_hash(&prev_hash, &canonical_record(&row_shape_of(&row)));
+            sqlx::query(
+                "UPDATE audit SET prev_hash = $1, hash = $2, chain_version = $3 WHERE id = $4",
+            )
+            .bind(&prev_hash)
+            .bind(&hash)
+            .bind(CHAIN_VERSION)
+            .bind(row.id)
+            .execute(&mut *tx)
+            .await?;
+            prev_hash = hash;
+            rewritten += 1;
+        }
+    }
+    sqlx::query("ALTER TABLE audit ENABLE TRIGGER audit_append_only")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rewritten)
+}
+
+/// Claims the export of `org`'s `day` for this replica.
+///
+/// Takes a transaction-scoped advisory lock on (org, day), held until the
+/// caller's transaction ends, and returns `false` when another replica has
+/// already recorded the day with [`record_export`]. A second replica blocks
+/// here until the first commits, then sees its row and skips, so exactly one
+/// replica exports each day; a failed export rolls back and leaves the day
+/// claimable.
+pub async fn claim_export(conn: &mut PgConnection, org: &OrgName, day: NaiveDate) -> Result<bool> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("audit-export:{org}:{day}"))
+        .execute(&mut *conn)
+        .await?;
+    let exported: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_exports WHERE org_id = $1 AND day = $2)",
+    )
+    .bind(org.as_str())
+    .bind(day)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(!exported)
+}
+
+/// Records that `org`'s `day` was exported with `records` records, inside the
+/// transaction that holds the [`claim_export`] lock.
+pub async fn record_export(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    day: NaiveDate,
+    records: usize,
+) -> Result<()> {
+    sqlx::query("INSERT INTO audit_exports (org_id, day, records) VALUES ($1, $2, $3)")
+        .bind(org.as_str())
+        .bind(day)
+        .bind(i64::try_from(records).unwrap_or(i64::MAX))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// The hashable view of a stored row (Q6).
 fn row_shape_of(row: &AuditRow) -> Value {
     json!({
@@ -348,10 +534,52 @@ fn chain_hash(prev_hash: &str, canonical: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Renders a record as canonical JSON: no whitespace and keys in a fixed
-/// order, so the same record always hashes to the same value.
+/// Renders a record as canonical JSON (RFC 8785 style): no whitespace and
+/// object keys sorted recursively by UTF-16 code unit, so the same record
+/// hashes to the same value whatever order its maps were built or stored in.
+/// jsonb reorders object keys, and `serde_json`'s `preserve_order` (enabled
+/// through cedar-policy-core) keeps whichever order a map arrived in.
 fn canonical_record(record: &Value) -> String {
-    record.to_string()
+    let mut out = Vec::with_capacity(512);
+    write_canonical(record, &mut out);
+    String::from_utf8(out).expect("serde_json writes UTF-8")
+}
+
+/// Appends the canonical form of `value` to `out`.
+fn write_canonical(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push(b'{');
+            for (position, (key, item)) in entries.into_iter().enumerate() {
+                if position > 0 {
+                    out.push(b',');
+                }
+                write_json(key, out);
+                out.push(b':');
+                write_canonical(item, out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (position, item) in items.iter().enumerate() {
+                if position > 0 {
+                    out.push(b',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(b']');
+        }
+        scalar => write_json(scalar, out),
+    }
+}
+
+/// Appends `value` as compact JSON; strings and numbers use `serde_json`'s
+/// escaping and number formatting.
+fn write_json<T: serde::Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) {
+    serde_json::to_writer(out, value).expect("a JSON scalar always serializes into memory");
 }
 
 /// The record as it enters the hash: the row without `id`, `prev_hash` and
@@ -377,5 +605,49 @@ impl From<ChainBreak> for StoreError {
             entity: "audit chain",
             value: error.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds an object with keys in exactly the given order. Under
+    /// `preserve_order` (the dev-dependency enables it, as the server build
+    /// does) the map keeps that order; without it the order is sorted anyway.
+    fn object(entries: &[(&str, Value)]) -> Value {
+        let mut map = serde_json::Map::new();
+        for (key, value) in entries {
+            map.insert((*key).to_owned(), value.clone());
+        }
+        Value::Object(map)
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_recursively() {
+        let inner = object(&[("z", json!(1)), ("y", json!("é"))]);
+        let value = object(&[
+            ("b", json!([inner])),
+            ("a", object(&[("d", Value::Null), ("c", json!(1.5))])),
+        ]);
+        assert_eq!(
+            canonical_record(&value),
+            r#"{"a":{"c":1.5,"d":null},"b":[{"y":"é","z":1}]}"#
+        );
+    }
+
+    #[test]
+    fn canonical_json_ignores_insertion_order() {
+        let one = object(&[("revision", json!("r-1")), ("run", json!("01M4"))]);
+        let other = object(&[("run", json!("01M4")), ("revision", json!("r-1"))]);
+        assert_eq!(canonical_record(&one), canonical_record(&other));
+    }
+
+    #[test]
+    fn canonical_json_orders_keys_by_utf16_code_unit() {
+        // U+1F600 encodes as the surrogate pair 0xD83D 0xDE00, below U+FF61,
+        // so UTF-16 order puts it first where code point order would not.
+        let value = object(&[("\u{FF61}", json!(2)), ("\u{1F600}", json!(1))]);
+        assert_eq!(canonical_record(&value), "{\"\u{1F600}\":1,\"\u{FF61}\":2}");
     }
 }

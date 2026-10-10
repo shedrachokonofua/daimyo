@@ -43,13 +43,21 @@ impl Store {
         })
     }
 
-    /// Runs the pending migrations as the schema owner.
+    /// Runs the pending migrations as the schema owner, then rehashes any
+    /// audit rows still on the pre-canonical chain version
+    /// ([`crate::audit::rehash_legacy`]), which only the owner may rewrite.
     pub async fn migrate(owner_url: &str) -> Result<()> {
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect(owner_url)
             .await?;
         MIGRATOR.run(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let rehashed = crate::audit::rehash_legacy(&mut conn).await?;
+        if rehashed > 0 {
+            tracing::info!(rows = rehashed, "audit chain rehashed to canonical JSON");
+        }
+        drop(conn);
         pool.close().await;
         Ok(())
     }

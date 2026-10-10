@@ -16,6 +16,7 @@ use crate::dto::{
 };
 use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
+use crate::routes::audit::{AuditBreakDoc, AuditVerifyDoc};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
 use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
 use crate::state::ApiState;
@@ -57,6 +58,7 @@ use crate::state::ApiState;
         crate::routes::agents::get_agent,
         crate::routes::attestations::create_attestation,
         crate::routes::attestations::list_attestations,
+        crate::routes::audit::verify_audit,
         crate::routes::sandboxes::create_sandbox,
         crate::routes::sandboxes::get_sandbox,
         crate::routes::sandboxes::exec_sandbox,
@@ -94,6 +96,8 @@ use crate::state::ApiState;
         EndpointView,
         AttestationDoc,
         Page<AttestationDoc>,
+        AuditVerifyDoc,
+        AuditBreakDoc,
         CreateAttestationRequest,
         CreateTaskRequest,
         ListTasksQuery, JsonDoc, ProblemDoc,
@@ -119,6 +123,7 @@ use crate::state::ApiState;
         (name = "webhooks", description = "Verified external event ingress."),
         (name = "agents", description = "Read agents, their revisions and endpoints."),
         (name = "attestations", description = "Post and list conformance attestations."),
+        (name = "audit", description = "Verify the org's audit hash chain."),
         (name = "datasets", description = "Upload and read org datasets."),
         (name = "sandboxes", description = "Create sandboxes, execute in them and transfer files."),
         (name = "a2a", description = "Agents as A2A 0.3.0 endpoints (§14.2)."),

@@ -465,7 +465,8 @@ async fn export_writes_the_days_records_and_verifies_the_chain() {
     let report = exporter()
         .export_day(&store, &org, day)
         .await
-        .expect("export");
+        .expect("export")
+        .expect("the only exporter exports the day");
     assert_eq!(
         report,
         ExportReport {
@@ -497,19 +498,27 @@ async fn export_reports_the_first_broken_record_of_a_tampered_chain() {
     append_chain(&store, &org, 4).await;
 
     // Tamper with the third record: its hash no longer covers what is stored.
-    let mut conn = store.engine_conn().await.expect("conn");
-    sqlx::query(sqlx::AssertSqlSafe(
-        "UPDATE audit SET detail = '{\"n\": 99}'::jsonb WHERE id = 3".to_owned(),
-    ))
-    .execute(&mut *conn)
-    .await
-    .expect("tamper");
+    // Only the owner can, and only with the append-only trigger disabled; the
+    // test store's API pool connects as the owner.
+    let mut tx = store.org_tx(&org).await.expect("owner tx");
+    for statement in [
+        "ALTER TABLE audit DISABLE TRIGGER audit_append_only",
+        "UPDATE audit SET detail = '{\"n\": 99}'::jsonb WHERE id = 3",
+        "ALTER TABLE audit ENABLE TRIGGER audit_append_only",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *tx)
+            .await
+            .expect("tamper");
+    }
+    tx.commit().await.expect("commit");
 
     let _serialized = export_lock().await;
     let report = exporter()
         .export_day(&store, &org, Utc::now().date_naive())
         .await
-        .expect("export");
+        .expect("export")
+        .expect("the only exporter exports the day");
 
     match report.broken.expect("the chain must not verify") {
         ChainBreak::Broken { index, id, reason } => {
@@ -518,6 +527,47 @@ async fn export_reports_the_first_broken_record_of_a_tampered_chain() {
             assert!(reason.contains("hash"), "reason: {reason}");
         }
     }
+}
+
+#[tokio::test]
+async fn concurrent_exporters_write_a_day_once() {
+    let store = store().await;
+    let org = OrgName::new("seven30").unwrap();
+    append_chain(&store, &org, 2).await;
+    let day = Utc::now().date_naive();
+
+    // Two replicas wake at 00:15 together; one exports, the other skips.
+    let _serialized = export_lock().await;
+    let replica = store.share();
+    let (one, other) = (exporter(), exporter());
+    let (first, second) = tokio::join!(
+        one.export_day(&store, &org, day),
+        other.export_day(&replica, &org, day),
+    );
+    let reports: Vec<ExportReport> = [first.expect("first"), second.expect("second")]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(reports.len(), 1, "exactly one replica exports the day");
+    assert_eq!(reports[0].records, 2);
+    assert_eq!(reports[0].broken, None);
+
+    // A replica that wakes after the export finished skips as well.
+    let late = exporter()
+        .export_day(&replica, &org, day)
+        .await
+        .expect("late export");
+    assert_eq!(late, None);
+
+    let mut conn = store.engine_conn().await.expect("conn");
+    let exports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_exports WHERE org_id = $1 AND day = $2")
+            .bind(org.as_str())
+            .bind(day)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count exports");
+    assert_eq!(exports, 1);
 }
 
 #[tokio::test]

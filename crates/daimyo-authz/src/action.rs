@@ -50,6 +50,9 @@ pub enum Action {
     SessionRead,
     /// `session::close` — close a session.
     SessionClose,
+    /// `audit::verify` — verify the org's audit hash chain. No baseline
+    /// policy permits it: org admins get it from an org `Policy`.
+    AuditVerify,
 }
 
 impl Action {
@@ -77,6 +80,7 @@ impl Action {
             Self::SessionUse => "session::use",
             Self::SessionRead => "session::read",
             Self::SessionClose => "session::close",
+            Self::AuditVerify => "audit::verify",
         }
     }
 }
