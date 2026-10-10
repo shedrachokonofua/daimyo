@@ -1094,7 +1094,7 @@ async fn the_event_stream_opens_on_a_queued_turn() {
         default: daimyo_events::NatsConn {
             url: std::env::var("DAIMYO_TEST_NATS_URL")
                 .unwrap_or_else(|_| "nats://localhost:4222".to_owned()),
-            creds_file: None,
+            auth: daimyo_events::NatsAuth::None,
         },
         orgs: Default::default(),
     })

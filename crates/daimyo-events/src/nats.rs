@@ -18,13 +18,31 @@ pub const TRIGGERS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// this long, covering a crash between publish and `mark_published` (§12.2).
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(2 * 60);
 
+/// How a connection authenticates to its NATS account (§7.5, P7).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NatsAuth {
+    /// No credentials: the server's default account (dev, single-account mode).
+    #[default]
+    None,
+    /// A NATS `.creds` file (user JWT plus nkey seed).
+    CredsFile(PathBuf),
+    /// A user whose password is the contents of `password_file`; one trailing
+    /// newline is ignored.
+    UserPassword {
+        /// NATS user name; the server config places it in one account.
+        user: String,
+        /// File holding the user's password.
+        password_file: PathBuf,
+    },
+}
+
 /// Connection options for one NATS account (P7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NatsConn {
     /// Server URL, e.g. `nats://localhost:4222`.
     pub url: String,
-    /// Optional NATS credentials file for this account.
-    pub creds_file: Option<PathBuf>,
+    /// How this connection authenticates; the user picks the account.
+    pub auth: NatsAuth,
 }
 
 /// Server config mapping each org to a NATS account (P7).
@@ -70,8 +88,27 @@ impl NatsRouter {
 
 async fn connect_context(conn: &NatsConn) -> Result<Context> {
     let mut options = async_nats::ConnectOptions::new();
-    if let Some(path) = &conn.creds_file {
-        options = options.credentials_file(path).await?;
+    match &conn.auth {
+        NatsAuth::None => {}
+        NatsAuth::CredsFile(path) => {
+            options = options.credentials_file(path).await?;
+        }
+        NatsAuth::UserPassword {
+            user,
+            password_file,
+        } => {
+            let password = tokio::fs::read_to_string(password_file)
+                .await
+                .map_err(|source| Error::PasswordFile {
+                    path: password_file.clone(),
+                    source,
+                })?;
+            let password = password
+                .strip_suffix('\n')
+                .map(|p| p.strip_suffix('\r').unwrap_or(p))
+                .unwrap_or(&password);
+            options = options.user_and_password(user.clone(), password.to_owned());
+        }
     }
     let client = options
         .connect(&conn.url)

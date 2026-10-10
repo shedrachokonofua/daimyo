@@ -335,7 +335,7 @@ fn nats_config(config: &Config) -> NatsConfig {
     NatsConfig {
         default: NatsConn {
             url: config.nats.default.url.clone(),
-            creds_file: config.nats.default.creds_file.clone(),
+            auth: config.nats.default.auth.clone(),
         },
         orgs: config
             .nats
@@ -346,7 +346,7 @@ fn nats_config(config: &Config) -> NatsConfig {
                     OrgName::new(org.clone()).expect("config org names are validated"),
                     NatsConn {
                         url: conn.url.clone(),
-                        creds_file: conn.creds_file.clone(),
+                        auth: conn.auth.clone(),
                     },
                 )
             })

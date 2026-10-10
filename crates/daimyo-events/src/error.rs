@@ -26,6 +26,14 @@ pub enum Error {
     /// The credentials file for an org could not be read.
     #[error("reading nats credentials: {0}")]
     Credentials(#[from] std::io::Error),
+    /// The password file of an org's NATS user could not be read.
+    #[error("reading nats password file {path}: {source}")]
+    PasswordFile {
+        /// The configured password file.
+        path: std::path::PathBuf,
+        /// Why reading it failed.
+        source: std::io::Error,
+    },
     /// The task being tailed does not exist.
     #[error("task {0} not found")]
     TaskNotFound(String),

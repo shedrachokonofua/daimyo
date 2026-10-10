@@ -270,7 +270,7 @@ impl Fixture {
         let nats = NatsRouter::connect(&NatsConfig {
             default: NatsConn {
                 url: nats_url(),
-                creds_file: None,
+                auth: daimyo_events::NatsAuth::None,
             },
             orgs: Default::default(),
         })

@@ -35,6 +35,12 @@ pdb:
 
 networkPolicy:
   create: false
+  # The production NATS policy (and per-org NATS accounts, on by default);
+  # harness pods labelled `app.kubernetes.io/part-of: daimyo-e2e` keep
+  # client access to NATS.
+  nats:
+    create: true
+    allowE2eHarness: true
 
 migrate:
   enabled: false

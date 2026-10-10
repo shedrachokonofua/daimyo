@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use daimyo_events::NatsAuth;
 use daimyo_types::crd::HarnessKind;
 use serde::Deserialize;
 use url::Url;
@@ -88,13 +89,48 @@ pub struct NatsSection {
 
 /// One NATS account's connection.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(try_from = "NatsConnToml")]
 pub struct NatsConnSection {
     /// Server URL, e.g. `nats://localhost:4222`.
     pub url: String,
-    /// Optional credentials file for this account.
+    /// How the connection authenticates; the user selects the account (§7.5).
+    pub auth: NatsAuth,
+}
+
+/// [`NatsConnSection`] as written: `credsFile`, or `user` plus `passwordFile`,
+/// or neither (the server's default account, dev).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct NatsConnToml {
+    url: String,
     #[serde(default)]
-    pub creds_file: Option<PathBuf>,
+    creds_file: Option<PathBuf>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    password_file: Option<PathBuf>,
+}
+
+impl TryFrom<NatsConnToml> for NatsConnSection {
+    type Error = String;
+
+    fn try_from(raw: NatsConnToml) -> Result<Self, String> {
+        let auth = match (raw.creds_file, raw.user, raw.password_file) {
+            (None, None, None) => NatsAuth::None,
+            (Some(path), None, None) => NatsAuth::CredsFile(path),
+            (None, Some(user), Some(password_file)) => NatsAuth::UserPassword {
+                user,
+                password_file,
+            },
+            (None, Some(_), None) | (None, None, Some(_)) => {
+                return Err("nats `user` and `passwordFile` must be set together".to_owned());
+            }
+            (Some(_), _, _) => {
+                return Err("nats `credsFile` excludes `user` and `passwordFile`".to_owned());
+            }
+        };
+        Ok(Self { url: raw.url, auth })
+    }
 }
 
 /// How task tokens are signed (P4).
@@ -534,5 +570,271 @@ mod tests {
         );
         config.api_upstream = Url::parse("http://daimyo-api:8080").unwrap();
         assert_eq!(config.mcp_hosts(), ["daimyo-api", "daimyo.lan"]);
+    }
+
+    #[test]
+    fn nats_connections_take_a_creds_file_or_a_password_user() {
+        let config = dev("").unwrap();
+        assert_eq!(config.nats.default.auth, NatsAuth::None, "dev: one account");
+
+        let config = dev(
+            "[nats.orgs.\"seven30\"]\nurl = \"nats://n:4222\"\n\
+             user = \"org-seven30\"\npasswordFile = \"/p/org-seven30\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.nats.orgs["seven30"].auth,
+            NatsAuth::UserPassword {
+                user: "org-seven30".to_owned(),
+                password_file: "/p/org-seven30".into(),
+            }
+        );
+
+        for bad in [
+            "user = \"u\"\n",
+            "passwordFile = \"/p\"\n",
+            "credsFile = \"/c\"\nuser = \"u\"\npasswordFile = \"/p\"\n",
+        ] {
+            let err = dev(&format!("[nats.orgs.\"x1\"]\nurl = \"nats://n:4222\"\n{bad}"))
+                .expect_err(bad);
+            assert!(err.to_string().contains("nats `"), "{err}");
+        }
+    }
+
+    /// `helm template daimyo deploy/helm/daimyo` with `args`; `helm` comes
+    /// from `DAIMYO_TEST_HELM` (default `helm` on `PATH`).
+    fn helm_template(args: &[&str]) -> std::process::Output {
+        let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/helm/daimyo");
+        let helm = std::env::var("DAIMYO_TEST_HELM").unwrap_or_else(|_| "helm".to_owned());
+        std::process::Command::new(&helm)
+            .args(["template", "daimyo"])
+            .arg(&chart)
+            .args(["--namespace", "daimyo-system"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("cannot run `{helm}` ({err}); set DAIMYO_TEST_HELM"))
+    }
+
+    /// The rendered chart's documents.
+    fn render_chart(args: &[&str]) -> Vec<serde_yaml::Value> {
+        let out = helm_template(args);
+        assert!(
+            out.status.success(),
+            "helm template failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_yaml::Deserializer::from_slice(&out.stdout)
+            .map(|doc| serde_yaml::Value::deserialize(doc).expect("yaml document"))
+            .filter(|doc| !doc.is_null())
+            .collect()
+    }
+
+    fn find<'a>(docs: &'a [serde_yaml::Value], kind: &str, name: &str) -> &'a serde_yaml::Value {
+        docs.iter()
+            .find(|doc| doc["kind"] == kind && doc["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("chart renders no {kind} {name}"))
+    }
+
+    fn rendered_config(docs: &[serde_yaml::Value]) -> Config {
+        let toml = find(docs, "ConfigMap", "daimyo-config")["data"]["daimyo.toml"]
+            .as_str()
+            .expect("daimyo.toml");
+        toml::from_str(toml).expect("the rendered daimyo.toml parses")
+    }
+
+    const CHART_ORGS: [&str; 3] = ["seven30", "attaining", "personal"];
+
+    #[test]
+    fn chart_renders_an_account_per_org() {
+        let docs = render_chart(&[]);
+
+        // The Secret: one password per user and the accounts config.
+        let secret: k8s_openapi::api::core::v1::Secret =
+            serde_yaml::from_value(find(&docs, "Secret", "daimyo-nats-auth").clone())
+                .expect("secret");
+        let data = secret.data.expect("secret data");
+        let text = |key: &str| {
+            String::from_utf8(data.get(key).unwrap_or_else(|| panic!("key {key}")).0.clone())
+                .expect("utf-8")
+        };
+        let accounts = text("accounts.conf");
+        let mut users = vec![("DAIMYO".to_owned(), "daimyo".to_owned())];
+        users.extend(CHART_ORGS.map(|org| (org.to_owned(), format!("org-{org}"))));
+        for (account, user) in &users {
+            let password = text(user);
+            assert_eq!(password.len(), 40, "{user}: generated password");
+            assert!(
+                accounts.contains(&format!(
+                    "  \"{account}\": {{\n    jetstream: enabled\n    users: [{{user: \"{user}\", password: \"{password}\"}}]\n  }}"
+                )),
+                "account {account} with user {user} in:\n{accounts}"
+            );
+        }
+        assert_eq!(data.len(), users.len() + 1, "only users and accounts.conf");
+
+        // NATS includes the accounts from the mounted Secret...
+        let nats_conf = find(&docs, "ConfigMap", "daimyo-nats-config")["data"]["nats.conf"]
+            .as_str()
+            .expect("nats.conf");
+        assert!(
+            nats_conf.contains("include ../nats-auth/accounts.conf;"),
+            "{nats_conf}"
+        );
+        let nats = &find(&docs, "StatefulSet", "daimyo-nats")["spec"]["template"]["spec"];
+        let volume = nats["volumes"]
+            .as_sequence()
+            .expect("volumes")
+            .iter()
+            .find(|v| v["secret"]["secretName"] == "daimyo-nats-auth")
+            .expect("the accounts Secret is a NATS volume");
+        let container = nats["containers"]
+            .as_sequence()
+            .expect("containers")
+            .iter()
+            .find(|c| c["name"] == "nats")
+            .expect("nats container");
+        assert!(
+            container["volumeMounts"]
+                .as_sequence()
+                .expect("mounts")
+                .iter()
+                .any(|m| m["name"] == volume["name"] && m["mountPath"] == "/etc/nats-auth"),
+            "the accounts Secret is mounted at /etc/nats-auth"
+        );
+
+        // ...and the config is one nats-server accepts.
+        let dir = std::env::temp_dir().join(format!("daimyo-chart-nats-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("nats-config")).expect("dir");
+        std::fs::create_dir_all(dir.join("nats-auth")).expect("dir");
+        std::fs::write(dir.join("nats-config/nats.conf"), nats_conf).expect("write");
+        std::fs::write(dir.join("nats-auth/accounts.conf"), &accounts).expect("write");
+        let nats_server =
+            std::env::var("DAIMYO_TEST_NATS_SERVER").unwrap_or_else(|_| "nats-server".to_owned());
+        let check = std::process::Command::new(&nats_server)
+            .args(["-t", "-c"])
+            .arg(dir.join("nats-config/nats.conf"))
+            .env("SERVER_NAME", "daimyo-nats-0")
+            .output()
+            .unwrap_or_else(|err| {
+                panic!("cannot run `{nats_server}` ({err}); set DAIMYO_TEST_NATS_SERVER")
+            });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            check.status.success(),
+            "nats-server rejects the rendered config: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        // The server logs each org into its own account.
+        let config = rendered_config(&docs);
+        assert_eq!(
+            config.nats.default.auth,
+            NatsAuth::UserPassword {
+                user: "daimyo".to_owned(),
+                password_file: "/etc/daimyo/secrets/nats/daimyo".into(),
+            }
+        );
+        assert_eq!(config.nats.orgs.len(), CHART_ORGS.len());
+        for org in CHART_ORGS {
+            let conn = &config.nats.orgs[org];
+            assert_eq!(conn.url, "nats://daimyo-nats:4222");
+            assert_eq!(
+                conn.auth,
+                NatsAuth::UserPassword {
+                    user: format!("org-{org}"),
+                    password_file: format!("/etc/daimyo/secrets/nats/org-{org}").into(),
+                }
+            );
+        }
+        let server = &find(&docs, "Deployment", "daimyo-server")["spec"]["template"]["spec"];
+        let projected: Vec<&str> = server["volumes"]
+            .as_sequence()
+            .expect("volumes")
+            .iter()
+            .find(|v| v["secret"]["secretName"] == "daimyo-nats-auth")
+            .expect("the server mounts the accounts Secret")["secret"]["items"]
+            .as_sequence()
+            .expect("items")
+            .iter()
+            .map(|item| item["key"].as_str().expect("key"))
+            .collect();
+        assert_eq!(
+            projected,
+            ["daimyo", "org-seven30", "org-attaining", "org-personal"],
+            "the server gets the passwords, not accounts.conf"
+        );
+    }
+
+    #[test]
+    fn chart_limits_nats_clients_to_daimyo_pods() {
+        let ingress = |docs: &[serde_yaml::Value]| {
+            let policy = find(docs, "NetworkPolicy", "daimyo-nats");
+            assert_eq!(
+                policy["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/name"],
+                "nats"
+            );
+            assert_eq!(policy["spec"]["policyTypes"][0], "Ingress");
+            let clients = &policy["spec"]["ingress"][0];
+            assert_eq!(clients["ports"][0]["port"], 4222);
+            assert_eq!(
+                policy["spec"]["ingress"][1]["ports"][0]["port"],
+                6222,
+                "routes between NATS pods"
+            );
+            clients["from"]
+                .as_sequence()
+                .expect("peers")
+                .iter()
+                .map(|peer| {
+                    assert!(peer["namespaceSelector"].is_null(), "same namespace only");
+                    serde_yaml::to_string(&peer["podSelector"]["matchLabels"]).expect("yaml")
+                })
+                .collect::<Vec<_>>()
+        };
+        let daimyo = "app.kubernetes.io/name: daimyo\napp.kubernetes.io/instance: daimyo\n";
+        let harness = "app.kubernetes.io/part-of: daimyo-e2e\n";
+
+        assert_eq!(ingress(&render_chart(&[])), [daimyo]);
+        assert_eq!(
+            ingress(&render_chart(&[
+                "--set",
+                "networkPolicy.nats.allowE2eHarness=true"
+            ])),
+            [daimyo, harness]
+        );
+        let off = render_chart(&["--set", "networkPolicy.nats.create=false"]);
+        assert!(!off.iter().any(|doc| doc["kind"] == "NetworkPolicy"
+            && doc["metadata"]["name"] == "daimyo-nats"));
+    }
+
+    #[test]
+    fn chart_without_nats_accounts_shares_one_account() {
+        let docs = render_chart(&[
+            "--set",
+            "natsAccounts.enabled=false",
+            "--set",
+            "nats.config.merge=null",
+            "--set-json",
+            "nats.podTemplate.patch=[]",
+            "--set-json",
+            "nats.container.patch=[]",
+        ]);
+        assert!(
+            !docs.iter().any(|doc| doc["kind"] == "Secret"
+                && doc["metadata"]["name"] == "daimyo-nats-auth")
+        );
+        let config = rendered_config(&docs);
+        assert_eq!(config.nats.default.auth, NatsAuth::None);
+        assert!(config.nats.orgs.is_empty());
+
+        // Turning accounts off but leaving the subchart's include would crash
+        // NATS on a missing file: the chart refuses to render.
+        let out = helm_template(&["--set", "natsAccounts.enabled=false"]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("natsAccounts.enabled=false"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

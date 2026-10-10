@@ -36,8 +36,13 @@ data:
 
     [nats.default]
     url = {{ .Values.config.nats.default.url | quote }}
+    {{- if .Values.natsAccounts.enabled }}
+    user = "daimyo"
+    passwordFile = "/etc/daimyo/secrets/nats/daimyo"
+    {{- else }}
     {{- with .Values.config.nats.default.credsFile }}
     credsFile = {{ . | quote }}
+    {{- end }}
     {{- end }}
     {{- range $org, $conn := .Values.config.nats.orgs }}
 
@@ -45,6 +50,23 @@ data:
     url = {{ $conn.url | quote }}
     {{- with $conn.credsFile }}
     credsFile = {{ . | quote }}
+    {{- end }}
+    {{- with $conn.user }}
+    user = {{ . | quote }}
+    {{- end }}
+    {{- with $conn.passwordFile }}
+    passwordFile = {{ . | quote }}
+    {{- end }}
+    {{- end }}
+    {{- if .Values.natsAccounts.enabled }}
+    {{- range .Values.orgs }}
+    {{- if not (hasKey $.Values.config.nats.orgs .name) }}
+
+    [nats.orgs.{{ .name | quote }}]
+    url = {{ $.Values.config.nats.default.url | quote }}
+    user = {{ printf "org-%s" .name | quote }}
+    passwordFile = {{ printf "/etc/daimyo/secrets/nats/org-%s" .name | quote }}
+    {{- end }}
     {{- end }}
     {{- end }}
 

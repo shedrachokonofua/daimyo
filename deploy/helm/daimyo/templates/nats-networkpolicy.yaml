@@ -1,0 +1,43 @@
+{{- /* NATS NetworkPolicy (spec §7.5; values `networkPolicy.nats`): the
+       subchart's pods accept client connections (4222) only from this
+       release's daimyo pods (server and migrate), and optionally from the
+       e2e harness; route traffic (6222) only from each other. Monitoring
+       (8222) is left to kubelet probes, which policies do not filter. */ -}}
+{{- if and .Values.nats.enabled .Values.networkPolicy.nats.create }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "daimyo.fullname" . }}-nats
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nats
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/component: nats
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "daimyo.selectorLabels" . | nindent 14 }}
+        {{- if .Values.networkPolicy.nats.allowE2eHarness }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: daimyo-e2e
+        {{- end }}
+      ports:
+        - port: 4222
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+              app.kubernetes.io/component: nats
+      ports:
+        - port: 6222
+          protocol: TCP
+{{- end }}

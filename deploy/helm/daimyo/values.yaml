@@ -117,11 +117,15 @@ config:
     engineUrl: postgres://daimyo_engine:__DB_PASSWORD_engine__@daimyo-pg-rw:5432/daimyo
   nats:
     default:
-      # -- NATS server URL. Points at the subchart by default.
+      # -- NATS server URL. Points at the subchart by default. With
+      # `natsAccounts.enabled` every org in `orgs[]` connects here too.
       url: nats://daimyo-nats:4222
-      # -- Optional credentials file for this account.
+      # -- Optional credentials file for this account. Ignored when
+      # `natsAccounts.enabled` (the server then logs in as user `daimyo`).
       credsFile: null
-    # -- Per-org NATS overrides, keyed by org name (plan decision P7).
+    # -- Per-org NATS overrides, keyed by org name (plan decision P7): each
+    # `{url, credsFile}` or `{url, user, passwordFile}`. An override replaces
+    # the connection `natsAccounts` generates for that org.
     orgs: {}
   signer:
     # -- `local` (PEM files / in-memory) or `transit` (OpenBao, key `daimyo-<org>`).
@@ -234,6 +238,29 @@ pdb:
 networkPolicy:
   # -- Create per-org egress/ingress policies.
   create: true
+  # -- NetworkPolicy on the NATS subchart's pods (spec §7.5): client traffic
+  # (4222) only from this release's daimyo pods (server and migrate), route
+  # traffic (6222) only between the NATS pods. Rendered when `nats.enabled`.
+  nats:
+    create: true
+    # -- Also admit NATS clients labelled `app.kubernetes.io/part-of:
+    # daimyo-e2e` in the release namespace (the e2e harness).
+    allowE2eHarness: false
+
+# -- NATS accounts (spec §7.5, §12.2): every org in `orgs[]` gets its own
+# account `<org>` with user `org-<org>`; account `DAIMYO` (user `daimyo`)
+# serves the server's org-less probes and any org missing from `orgs[]`.
+# Accounts share no exports or imports, and clients without credentials are
+# refused. The chart keeps the passwords in Secret `<release>-nats-auth`
+# (keys `daimyo`, `org-<org>`, plus the rendered `accounts.conf`), generating
+# each one once and reusing it on upgrades; the server reads its copies from
+# `/etc/daimyo/secrets/nats/<user>`. Needs the subchart wiring under
+# `nats.config.merge`, `nats.podTemplate.patch` and `nats.container.patch`.
+# With `enabled: false` (external NATS, configured by hand via
+# `config.nats.*`) drop that wiring too: set `nats.config.merge` to `{}`
+# and both patches to `[]`.
+natsAccounts:
+  enabled: true
 
 # -- CNPG Cluster `daimyo-pg` (spec §18.1: 2 instances, backup to S3).
 # Requires the CloudNativePG operator in the cluster.
@@ -286,6 +313,30 @@ nats:
         pvc:
           enabled: true
           size: 10Gi
+    # -- `natsAccounts` wiring: include the accounts from the chart's Secret
+    # (mounted below; the path is relative to /etc/nats-config/nats.conf).
+    merge:
+      00$include: ../nats-auth/accounts.conf
+  podTemplate:
+    patch:
+      - op: add
+        path: /spec/volumes/-
+        value:
+          name: daimyo-nats-auth
+          secret:
+            secretName:
+              $tplYaml: "{{ .Release.Name }}-nats-auth"
+            items:
+              - key: accounts.conf
+                path: accounts.conf
+  container:
+    patch:
+      - op: add
+        path: /volumeMounts/-
+        value:
+          name: daimyo-nats-auth
+          mountPath: /etc/nats-auth
+          readOnly: true
   natsBox:
     enabled: false
 

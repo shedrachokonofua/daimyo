@@ -37,6 +37,18 @@
       cp /secrets/openbao/token /etc/daimyo/secrets/openbao-token
       chmod 600 /etc/daimyo/secrets/openbao-token
       {{- end }}
+      {{- if .Values.natsAccounts.enabled }}
+      # NATS account passwords (natsAccounts). The Secret is optional only
+      # for the pre-install migrate hook, which runs before it exists; the
+      # server fails at connect when its password file is missing.
+      mkdir -p /etc/daimyo/secrets/nats
+      for f in /secrets/nats/*; do
+        if [ -f "$f" ]; then
+          cp "$f" "/etc/daimyo/secrets/nats/$(basename "$f")"
+          chmod 600 "/etc/daimyo/secrets/nats/$(basename "$f")"
+        fi
+      done
+      {{- end }}
   volumeMounts:
     - name: config-tmpl
       mountPath: /tmpl
@@ -58,6 +70,11 @@
     {{- if eq .Values.config.signer.kind "transit" }}
     - name: openbao-token
       mountPath: /secrets/openbao
+      readOnly: true
+    {{- end }}
+    {{- if .Values.natsAccounts.enabled }}
+    - name: nats-auth
+      mountPath: /secrets/nats
       readOnly: true
     {{- end }}
   resources:
@@ -116,5 +133,18 @@
     items:
       - key: {{ .Values.secretFiles.openbaoToken.key }}
         path: token
+{{- end }}
+{{- if .Values.natsAccounts.enabled }}
+- name: nats-auth
+  secret:
+    secretName: {{ .Release.Name }}-nats-auth
+    optional: true
+    items:
+      - key: daimyo
+        path: daimyo
+      {{- range .Values.orgs }}
+      - key: {{ printf "org-%s" .name }}
+        path: {{ printf "org-%s" .name }}
+      {{- end }}
 {{- end }}
 {{- end -}}

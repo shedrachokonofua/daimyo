@@ -9,6 +9,9 @@
 #   awscli              — S3 bucket setup, exactly like deploy/dev/compose.yaml's
 #                         minio-init service (rustfs validates SigV4 strictly;
 #                         hand-rolled curl signatures get 400s)
+#   nats-server         — tests that start their own NATS with an accounts
+#                         config (daimyo-events accounts_test, the chart test)
+#   helm                — the chart render test (daimyo-server config tests)
 #
 # Rebuilt by the `build:ci` job when this directory changes; check/test jobs
 # run on the image that change produced (via `needs`, optional when skipped).
@@ -21,6 +24,16 @@ RUN apt-get update \
         curl \
         postgresql-client \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=docker.io/library/nats:2.11-alpine /usr/local/bin/nats-server /usr/local/bin/nats-server
+
+ARG HELM_VERSION=3.19.1
+RUN curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-$(dpkg --print-architecture).tar.gz" \
+        | tar -xz -C /tmp \
+    && mv "/tmp/linux-$(dpkg --print-architecture)/helm" /usr/local/bin/helm \
+    && rm -rf "/tmp/linux-$(dpkg --print-architecture)" \
+    && helm version --short \
+    && nats-server --version
 
 ARG UV_VERSION=0.12.22
 ARG BUN_VERSION=1.3.14
