@@ -40,17 +40,26 @@ spec:
           ports:
             - name: http
               containerPort: 4000
+          # The container pip-installs its requirements before it listens,
+          # which under the 250m CPU limit can take minutes. Liveness and
+          # readiness only start once the startup probe passes, so a slow
+          # install is not killed mid-way (E2E C-R4: exit 137 at ~70 s); the
+          # budget (48 x 5 s) matches the e2e script's 240 s rollout wait.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 4000
+            periodSeconds: 5
+            failureThreshold: 48
           readinessProbe:
             httpGet:
               path: /healthz
               port: 4000
-            initialDelaySeconds: 5
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: 4000
-            initialDelaySeconds: 15
             periodSeconds: 10
           resources:
             requests:

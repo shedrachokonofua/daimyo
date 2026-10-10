@@ -12,15 +12,15 @@ use serde_json::{Value, json};
 
 use daimyo_store::Store;
 use daimyo_types::crd::{
-    BundleVersion, ConfigBundleSpec, ConfigRef, Duration, EndpointSpec, HarnessKind, OperationSpec,
-    PromptSource, Resources, RevisionRef, SchemaRef,
+    Agent, BundleVersion, ConfigBundleSpec, ConfigRef, Duration, EndpointSpec, HarnessKind,
+    OperationSpec, Org, PromptSource, Resources, RevisionRef, SchemaRef, Status,
 };
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
 
 use daimyo_config::reason;
 use daimyo_config::{
-    ControllerConfig, HarnessImages, InMemorySchemas, ReconcileOutcome, compile_revision,
-    reconcile_agent, resolve_endpoint, waits_on_dependency,
+    ControllerConfig, HarnessImages, INSTANCE_LABEL, InMemorySchemas, ReconcileOutcome, apply_org,
+    compile_revision, reconcile_agent, resolve_endpoint, waits_on_dependency,
 };
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1103,5 +1103,141 @@ async fn grant_secret_outside_the_org_path_is_not_ready() {
     assert!(
         matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
         "{outcome:?}"
+    );
+}
+
+/// A kube client answering requests with `responses` in order, recording
+/// each request as `(method and uri, body)`. An unscripted request fails.
+fn scripted_kube(
+    responses: Vec<Value>,
+) -> (
+    kube::Client,
+    tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+) {
+    type Body = kube::client::Body;
+    let (service, mut handle) =
+        tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+    handle.allow(16);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut responses = responses.into_iter();
+        while let Some((request, send)) = handle.next_request().await {
+            let line = format!("{} {}", request.method(), request.uri());
+            let body = request.into_body().collect_bytes().await.unwrap();
+            let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let _ = tx.send((line, body));
+            let Some(response) = responses.next() else {
+                continue;
+            };
+            send.send_response(
+                http::Response::builder()
+                    .status(200)
+                    .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                    .unwrap(),
+            );
+        }
+    });
+    (kube::Client::new(service, "default"), rx)
+}
+
+/// The E2E C-R3 regression: a new Org generation recompiles the org's
+/// agents, so narrowing `spec.secrets.openbaoPath` away from a ready
+/// agent's grant secret patches that agent `Ready=False` with
+/// `SecretOutsideOrg` instead of leaving it ready until the mint refuses it.
+#[tokio::test]
+async fn an_org_change_recompiles_its_agents() {
+    let store = fresh_store().await;
+    let config = open_config();
+    let labels = BTreeMap::from([(INSTANCE_LABEL.to_owned(), config.instance.clone())]);
+    let mut conn = store.engine_conn().await.unwrap();
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        org().as_str(),
+        &json!({"secrets": {"openbaoPath": "orgs/seven30"}}),
+        1,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    // Generation 1 of the agent compiles ready inside the org's path.
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.grants = vec![http_secret_grant("orgs/seven30/gitlab")];
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &spec,
+        Some(&bundle(&[(1, json!({"prompt": "hi"}))])),
+        &config,
+    )
+    .await
+    .expect("reconcile");
+    assert!(
+        matches!(outcome, ReconcileOutcome::Compiled { ready: true, .. }),
+        "{outcome:?}"
+    );
+    let mut live = Agent::new(agent_name().as_str(), spec);
+    live.metadata.namespace = Some("org-seven30".to_owned());
+    live.metadata.uid = Some("agent-uid".to_owned());
+    live.metadata.generation = Some(1);
+    live.metadata.resource_version = Some("1".to_owned());
+    live.metadata.labels = Some(labels.clone());
+    live.status = Some(Status { conditions });
+
+    // The org moves its secrets elsewhere: generation 2.
+    let mut changed: Org = serde_json::from_value(json!({
+        "apiVersion": "daimyo.shdr.ch/v1alpha1",
+        "kind": "Org",
+        "metadata": {"name": org().as_str(), "uid": "org-uid", "generation": 2},
+        "spec": {
+            "issuers": [],
+            "namespaces": {"config": "org-seven30", "tasks": "seven30-tasks"},
+            "storage": {"bucket": "daimyo"},
+            "secrets": {"openbaoPath": "orgs/other"},
+        },
+    }))
+    .expect("org");
+    changed.metadata.labels = Some(labels);
+    let agents = json!({
+        "apiVersion": "daimyo.shdr.ch/v1alpha1",
+        "kind": "AgentList",
+        "metadata": {"resourceVersion": "2"},
+        "items": [&live],
+    });
+    let (client, mut requests) = scripted_kube(vec![
+        agents,
+        serde_json::to_value(&live).unwrap(),
+        serde_json::to_value(&changed).unwrap(),
+    ]);
+    apply_org(&store, client, &changed, &config)
+        .await
+        .expect("org applied");
+
+    let (list, _) = requests.recv().await.unwrap();
+    assert!(
+        list.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents?")
+            && list.contains("labelSelector="),
+        "{list}"
+    );
+    let (patch, body) = requests.recv().await.unwrap();
+    assert!(
+        patch.starts_with(
+            "PATCH /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/agents/echo/status?"
+        ),
+        "{patch}"
+    );
+    let ready = body["status"]["conditions"]
+        .as_array()
+        .and_then(|conditions| conditions.iter().find(|c| c["type"] == "Ready"))
+        .unwrap_or_else(|| panic!("a Ready condition in {body}"));
+    assert_eq!(ready["status"], "False", "{body}");
+    assert_eq!(ready["reason"], reason::SECRET_OUTSIDE_ORG, "{body}");
+    let (org_patch, _) = requests.recv().await.unwrap();
+    assert!(
+        org_patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30/status?"),
+        "{org_patch}"
     );
 }

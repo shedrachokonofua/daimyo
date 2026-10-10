@@ -24,7 +24,7 @@ pub use compile::{
 };
 pub use controller::{
     Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, DEPENDENCY_REASONS,
-    INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, image_digest,
+    INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, apply_org, image_digest,
     instance_selector, recheck_all_attestations, recheck_attestations, reconcile_agent,
     remove_deleted, resync_deleted, waits_on_dependency, watcher_config,
 };

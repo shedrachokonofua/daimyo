@@ -692,8 +692,10 @@ impl Controller {
     /// labelled [`INSTANCE_LABEL`] with this install's instance (§18), and
     /// an object is reconciled once per `metadata.generation`: status-only
     /// updates, the controller's own patches among them, do not retrigger it.
-    /// A reconcile that fails or waits on a missing dependency (a bundle
-    /// version, ConfigMap or harness image) is retried with backoff.
+    /// A new `Org` or `ConfigBundle` generation also recompiles the agents it
+    /// feeds (see [`apply_org`], [`apply_bundle`]). A reconcile that fails or
+    /// waits on a missing dependency (a bundle version, ConfigMap or harness
+    /// image) is retried with backoff.
     pub async fn run(self, shutdown: CancellationToken) -> Result<(), ControllerError> {
         // Reject a bad instance before taking the lock.
         watcher_config(&self.config.instance)?;
@@ -715,7 +717,7 @@ impl Controller {
         // API server briefly unreachable) restarts that kind's watch after a
         // backoff, and never stops the controller or its siblings.
         let mut tasks = JoinSet::new();
-        self.spawn_watch(&mut tasks, &shutdown, mirror_org_owned);
+        self.spawn_watch(&mut tasks, &shutdown, apply_org_owned);
         self.spawn_watch(&mut tasks, &shutdown, apply_project_owned);
         self.spawn_watch(&mut tasks, &shutdown, apply_bundle_owned);
         self.spawn_watch(&mut tasks, &shutdown, apply_agent_owned);
@@ -881,14 +883,14 @@ async fn refresh_unattested_agents(
 
 type WatchFut = Pin<Box<dyn Future<Output = Result<Settled, ControllerError>> + Send>>;
 
-fn mirror_org_owned(
+fn apply_org_owned(
     store: Store,
     client: kube::Client,
     org: Org,
-    _config: ControllerConfig,
+    config: ControllerConfig,
 ) -> WatchFut {
     Box::pin(async move {
-        mirror_org(&store, client, &org).await?;
+        apply_org(&store, client, &org, &config).await?;
         Ok(Settled::Done)
     })
 }
@@ -1490,7 +1492,23 @@ where
     Ok(())
 }
 
-async fn mirror_org(store: &Store, client: kube::Client, org: &Org) -> Result<(), ControllerError> {
+/// Mirrors one org into the store, then recompiles every live `Agent` of
+/// this install in the org's config namespace, patching an agent's status
+/// only when it changed.
+///
+/// An agent's compile reads org-wide inputs from the store, the grant secret
+/// scope `spec.secrets.openbaoPath` (§7.5) among them, so a new Org
+/// generation must reach its agents: a revision whose grant secret now falls
+/// outside the org's path goes `Ready=False` (`SecretOutsideOrg`) at once
+/// rather than staying ready until the broker refuses it at mint. Agents are
+/// recompiled as in [`apply_bundle`]; the first error is returned so the org
+/// is retried.
+pub async fn apply_org(
+    store: &Store,
+    client: kube::Client,
+    org: &Org,
+    config: &ControllerConfig,
+) -> Result<(), ControllerError> {
     let name = org.name_any();
     let org_name = OrgName::new(&name).map_err(|source| ControllerError::InvalidId {
         entity: "org",
@@ -1507,6 +1525,18 @@ async fn mirror_org(store: &Store, client: kube::Client, org: &Org) -> Result<()
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+
+    recompile_agents(
+        store,
+        &client,
+        &config_namespace(&org_name),
+        None,
+        config,
+        "org",
+        |_| true,
+    )
+    .await?;
+
     let api: Api<Org> = Api::all(client);
     patch_status(
         &api,
@@ -1562,10 +1592,8 @@ pub async fn apply_project(
 ///
 /// Agents are read from the cluster, not the store, so an agent whose first
 /// reconcile ran before this bundle existed (and so may not be compiled or
-/// stored yet) still recompiles here. Each compiles from its live spec and
-/// generation; the store's generation guard keeps a concurrent reconcile of
-/// a newer generation from being reverted. A failing agent does not stop
-/// the others; the first error is returned so the bundle is retried.
+/// stored yet) still recompiles here. The first error is returned so the
+/// bundle is retried.
 pub async fn apply_bundle(
     store: &Store,
     client: kube::Client,
@@ -1579,33 +1607,16 @@ pub async fn apply_bundle(
     mirror_versions(&mut tx, org.as_str(), &name, &bundle.spec).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-    // Undecodable agents are skipped; their watch reports them.
-    let api: Api<Watched<Agent>> = Api::namespaced_with(client.clone(), &namespace, &());
-    let agents = api
-        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
-        .await?;
-    let mut first_error = None;
-    for agent in agents.into_iter().filter_map(|agent| match agent {
-        Watched::Valid(agent) if pins_bundle(&agent.spec, &name) => Some(agent),
-        _ => None,
-    }) {
-        match reconcile_live_agent(store, client.clone(), &agent, Some(&bundle.spec), config).await
-        {
-            Ok((outcome, patched)) => tracing::info!(
-                agent = %agent.name_any(),
-                ?outcome,
-                patched,
-                "recompiled after bundle change"
-            ),
-            Err(err) => {
-                tracing::warn!(agent = %agent.name_any(), error = %err, "recompile after bundle change failed");
-                first_error.get_or_insert(err);
-            }
-        }
-    }
-    if let Some(err) = first_error {
-        return Err(err);
-    }
+    recompile_agents(
+        store,
+        &client,
+        &namespace,
+        Some(&bundle.spec),
+        config,
+        "bundle",
+        |agent| pins_bundle(&agent.spec, &name),
+    )
+    .await?;
 
     let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
     patch_status(
@@ -1616,6 +1627,55 @@ pub async fn apply_bundle(
     )
     .await?;
     Ok(())
+}
+
+/// Recompiles this install's live agents in `namespace` that `selected`
+/// keeps, with `bundle` when the caller has it, after a change to the
+/// `trigger` kind they depend on; each status is patched only if it changed.
+///
+/// Each agent compiles from its live spec and generation; the store's
+/// generation guard keeps a concurrent reconcile of a newer generation from
+/// being reverted. Undecodable agents are skipped (their watch reports
+/// them). A failing agent does not stop the others; the first error is
+/// returned.
+async fn recompile_agents(
+    store: &Store,
+    client: &kube::Client,
+    namespace: &str,
+    bundle: Option<&ConfigBundleSpec>,
+    config: &ControllerConfig,
+    trigger: &str,
+    selected: impl Fn(&Agent) -> bool,
+) -> Result<(), ControllerError> {
+    let api: Api<Watched<Agent>> = Api::namespaced_with(client.clone(), namespace, &());
+    let agents = api
+        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
+        .await?;
+    let mut first_error = None;
+    for agent in agents.into_iter().filter_map(|agent| match agent {
+        Watched::Valid(agent) if selected(&agent) => Some(agent),
+        _ => None,
+    }) {
+        match reconcile_live_agent(store, client.clone(), &agent, bundle, config).await {
+            Ok((outcome, patched)) => tracing::info!(
+                agent = %agent.name_any(),
+                trigger,
+                ?outcome,
+                patched,
+                "recompiled after a dependency changed"
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    agent = %agent.name_any(),
+                    trigger,
+                    error = %err,
+                    "recompile after a dependency changed failed"
+                );
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Whether `agent` pins a version of bundle `name`.
