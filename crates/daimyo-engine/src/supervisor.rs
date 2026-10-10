@@ -922,7 +922,9 @@ impl Supervisor {
     ///
     /// The message says why: the cause of a failure, or what a `starting`
     /// task waits for. A terminal edge also records it as the task's
-    /// `failure_message`, which the task view serves (§14.1).
+    /// `failure_message`, which the task view serves (§14.1). A cancel a
+    /// parent's end requested carries the request's message, e.g. "parent
+    /// task <id> ended canceled" (§7.3).
     async fn transition_noted(
         &mut self,
         input: TaskInput,
@@ -934,6 +936,13 @@ impl Supervisor {
         // adoption only sees tasks whose owner stopped writing.
         self.touch_lease().await;
         let from = self.row.state;
+        let message = match (message, input) {
+            (
+                None,
+                TaskInput::Cancel { deadline: false } | TaskInput::CancelDone { deadline: false },
+            ) => self.cancel_message().await?,
+            (message, _) => message,
+        };
         let (to, reason) = next_state(from, input)
             .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
         patch.failure_reason = reason;
@@ -1073,6 +1082,24 @@ impl Supervisor {
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         Ok(requested)
+    }
+
+    /// Why the cancel was requested, when a parent's end requested it (§8.5).
+    async fn cancel_message(&self) -> Result<Option<String>, StepError> {
+        let task = self.task_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let message = tasks::cancel_message(&mut tx, &task)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        Ok(message)
     }
 
     /// Extends the task's lease while this supervisor owns it.

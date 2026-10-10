@@ -65,7 +65,7 @@ impl Principal {
                 agent,
                 task,
                 ..
-            } => format!("task:{org}/{project}/{agent}/{task}"),
+            } => task_sub(org, project, agent, task),
         }
     }
 
@@ -76,6 +76,20 @@ impl Principal {
             _ => None,
         }
     }
+}
+
+/// The `sub` of the `Task` principal of task `task` (§7.2):
+/// `task:<org>/<project>/<agent>/<task>`.
+///
+/// A task created through a call records it as its `principal`, which is how
+/// the tasks a task called are found again (§7.3).
+pub fn task_sub(
+    org: impl std::fmt::Display,
+    project: impl std::fmt::Display,
+    agent: impl std::fmt::Display,
+    task: impl std::fmt::Display,
+) -> String {
+    format!("task:{org}/{project}/{agent}/{task}")
 }
 
 /// One link of an RFC 8693 `act` delegation chain.

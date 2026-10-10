@@ -10,6 +10,7 @@ use sqlx::postgres::PgConnection;
 
 use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::principal::task_sub;
 use daimyo_types::task::{FailureReason, TaskState};
 
 use crate::error::{Result, StoreError};
@@ -312,6 +313,11 @@ pub async fn list(conn: &mut PgConnection, filter: &TaskFilter<'_>) -> Result<Ve
 /// Moves a task from `from` to `to`, appending `event` to `task_events` and the
 /// outbox in the same transaction (§8.1).
 ///
+/// A transition that cancels, times out or loses the task also asks the
+/// live tasks it started through a call to cancel, in the same transaction
+/// (§7.3, §8.5): see [`cancel_calls`]. A crash between the two cannot skip
+/// the cascade.
+///
 /// Fails with [`StoreError::StaleState`] when the task is not in `from`, so a
 /// racing replica cannot double-apply a transition.
 // The signature is fixed by the M1 plan's shared contract.
@@ -399,10 +405,67 @@ pub async fn transition(
     .await?;
 
     let sequence = row.sequence;
-    Ok(Transitioned {
-        task: task_row!(row)?,
-        sequence,
-    })
+    let task = task_row!(row)?;
+    if let Some(ended) = ends_calls(to, reason) {
+        cancel_calls(&mut *conn, &task, ended).await?;
+    }
+    Ok(Transitioned { task, sequence })
+}
+
+/// The state a task moving to `to` ends its calls for, if the move ends them
+/// (§7.3).
+///
+/// Cancellation, the deadline and a lost instance end the calls; `canceling`
+/// already does, naming the state the cancellation ends in. A task that
+/// finishes on its own (`succeeded`, `failed`, `needs_review`) leaves its
+/// calls to finish too.
+fn ends_calls(to: TaskState, reason: Option<FailureReason>) -> Option<TaskState> {
+    match to {
+        TaskState::Canceling if reason == Some(FailureReason::Timeout) => Some(TaskState::TimedOut),
+        TaskState::Canceling => Some(TaskState::Canceled),
+        TaskState::Canceled | TaskState::TimedOut | TaskState::Lost => Some(to),
+        _ => None,
+    }
+}
+
+/// Asks every live task `parent` started through a call to cancel, because
+/// the parent ended `ended` (§7.3, §8.5).
+///
+/// A call runs as the parent's `Task` principal, so its task records the
+/// parent's `task:<org>/<project>/<agent>/<id>` sub as `principal`, with an
+/// `api`, `a2a` or `mcp` trigger. Tasks the parent's events triggered carry
+/// the trigger's own principal, and session turns and workflow steps follow
+/// their session's or run's lifecycle, so none of them is touched. Only the
+/// direct calls are flagged: each cancels its own calls when its cancel
+/// lands. A task already asked to cancel keeps the message it was asked with.
+/// Returns how many tasks were flagged.
+pub async fn cancel_calls(
+    conn: &mut PgConnection,
+    parent: &TaskRow,
+    ended: TaskState,
+) -> Result<u64> {
+    let principal = task_sub(&parent.org_id, &parent.project, &parent.agent, &parent.id);
+    let message = format!("parent task {} ended {ended}", parent.id);
+    let active: Vec<String> = ACTIVE_STATES.iter().map(ToString::to_string).collect();
+    let flagged = sqlx::query!(
+        r#"
+        UPDATE tasks
+        SET cancel_requested = true,
+            cancel_message = CASE WHEN cancel_requested THEN cancel_message ELSE $2 END,
+            updated_at = now()
+        WHERE principal = $1
+          AND ended_at IS NULL
+          AND state = ANY($3::text[])
+          AND session_id IS NULL
+          AND trigger->>'kind' IN ('api', 'a2a', 'mcp')
+        "#,
+        principal,
+        message,
+        &active
+    )
+    .execute(conn)
+    .await?;
+    Ok(flagged.rows_affected())
 }
 
 /// Takes the lease on a task for `owner` until `expires_at`.
@@ -776,6 +839,23 @@ pub async fn cancel_requested(conn: &mut PgConnection, task: &TaskId) -> Result<
     .fetch_optional(conn)
     .await?;
     Ok(requested.unwrap_or(false))
+}
+
+/// Why a cancel was requested for the task, when a parent's end requested it
+/// (§8.5): the message the task's cancel records. `None` for a caller's own
+/// cancel.
+pub async fn cancel_message(conn: &mut PgConnection, task: &TaskId) -> Result<Option<String>> {
+    let message = sqlx::query_scalar!(
+        r#"
+        SELECT cancel_message
+        FROM tasks
+        WHERE id = $1
+        "#,
+        task.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(message.flatten())
 }
 
 /// Drops the lease `owner` holds, so another replica adopts the task at once.

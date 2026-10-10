@@ -3308,3 +3308,242 @@ async fn an_unknown_agent_or_endpoint_is_not_found() {
     }
     assert_eq!(count_tasks(&harness, None).await, 0, "no row is created");
 }
+
+/// The agent whose tasks call: `caller.say` (itself) and `marrow.say`.
+const CALLER: &str = "caller";
+
+/// Seeds [`CALLER`] and returns engine dependencies whose authorizer admits
+/// its calls (§7.4 rule 2).
+async fn seed_caller(harness: &Harness) -> Arc<daimyo_engine::EngineDeps> {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        CALLER,
+        json!({"type": "object"}),
+        vec![format!("{CALLER}.say"), format!("{AGENT}.say")],
+    )
+    .await;
+    tx.commit().await.expect("seed caller");
+    harness.deps_with_backend_and_authz(
+        Duration::from_secs(30),
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_task_invoke(),
+    )
+}
+
+/// The `Task` principal of `task`, an [`CALLER`] task, as its calls present
+/// it (§7.3).
+fn caller_principal(harness: &Harness, task: &TaskId) -> Principal {
+    Principal::Task {
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new(CALLER).unwrap(),
+        task: task.clone(),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: Some(Actor::new("user:shdrch", None)),
+    }
+}
+
+/// Whether a cancel was requested on the task.
+async fn cancel_flagged(harness: &Harness, task: &TaskId) -> bool {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let requested = tasks::cancel_requested(&mut tx, task)
+        .await
+        .expect("cancel_requested");
+    let _ = tx.commit().await;
+    requested
+}
+
+/// Asserts the task ended `canceled` because `parent` ended `state` (§7.3).
+fn assert_canceled_by_parent(row: &TaskRow, parent: &TaskId, state: &str) {
+    assert_eq!(row.state, TaskState::Canceled, "task {}", row.id);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some(format!("parent task {parent} ended {state}").as_str()),
+        "task {}",
+        row.id
+    );
+}
+
+/// Cancelling a task cancels the task it called and, through it, the
+/// task that one called (§7.3, §8.5).
+#[tokio::test]
+async fn cancelling_a_task_cancels_its_calls_down_the_tree() {
+    let harness = Harness::new(None).await;
+    let deps = seed_caller(&harness).await;
+    let admission = Admission::new(deps.clone());
+    let sleep = json!({"sleepMs": 60_000});
+    let parent = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(CALLER, sleep.clone()),
+        )
+        .await
+        .expect("parent admitted");
+    let child = admission
+        .create_task(
+            &caller_principal(&harness, &parent.id),
+            &harness.request(CALLER, sleep.clone()),
+        )
+        .await
+        .expect("child admitted");
+    let grandchild = admission
+        .create_task(
+            &caller_principal(&harness, &child.id),
+            &harness.request(AGENT, sleep),
+        )
+        .await
+        .expect("grandchild admitted");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    for task in [&parent.id, &child.id, &grandchild.id] {
+        harness.wait_for_state(task, TaskState::Running).await;
+    }
+    admission
+        .cancel(&harness.principal(), &parent.id, None)
+        .await
+        .expect("cancel");
+
+    let parent_row = harness.terminal(&parent.id).await;
+    let child_row = harness.terminal(&child.id).await;
+    let grandchild_row = harness.terminal(&grandchild.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(parent_row.state, TaskState::Canceled);
+    assert_eq!(parent_row.failure_message, None, "a caller's own cancel");
+    assert_canceled_by_parent(&child_row, &parent.id, "canceled");
+    assert_canceled_by_parent(&grandchild_row, &child.id, "canceled");
+}
+
+/// A task that runs past its deadline cancels its calls on the way to
+/// `timed_out` (§7.3, §8.5).
+#[tokio::test]
+async fn a_task_timing_out_cancels_its_calls() {
+    let harness = Harness::new(None).await;
+    let deps = seed_caller(&harness).await;
+    let admission = Admission::new(deps.clone());
+    let mut request = harness.request(CALLER, json!({"sleepMs": 60_000}));
+    request.deadline = Some(Duration::from_secs(3));
+    let parent = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("parent admitted");
+    let child = admission
+        .create_task(
+            &caller_principal(&harness, &parent.id),
+            &harness.request(AGENT, json!({"sleepMs": 60_000})),
+        )
+        .await
+        .expect("child admitted");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    let parent_row = harness.terminal(&parent.id).await;
+    let child_row = harness.terminal(&child.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(parent_row.state, TaskState::TimedOut);
+    assert_canceled_by_parent(&child_row, &parent.id, "timed_out");
+}
+
+/// A call that already finished keeps its outcome when its caller is
+/// cancelled (§7.3).
+#[tokio::test]
+async fn cancelling_a_task_leaves_its_finished_calls_alone() {
+    let harness = Harness::new(None).await;
+    let deps = seed_caller(&harness).await;
+    let admission = Admission::new(deps.clone());
+    let parent = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(CALLER, json!({"sleepMs": 60_000})),
+        )
+        .await
+        .expect("parent admitted");
+    let done = admission
+        .create_task(
+            &caller_principal(&harness, &parent.id),
+            &harness.request(AGENT, json!({})),
+        )
+        .await
+        .expect("call admitted");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    let done_row = harness.terminal(&done.id).await;
+    assert_eq!(done_row.state, TaskState::Succeeded);
+    harness.wait_for_state(&parent.id, TaskState::Running).await;
+    admission
+        .cancel(&harness.principal(), &parent.id, None)
+        .await
+        .expect("cancel");
+    assert_eq!(
+        harness.terminal(&parent.id).await.state,
+        TaskState::Canceled
+    );
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    let row = harness.row(&done.id).await;
+    assert_eq!(
+        row.state,
+        TaskState::Succeeded,
+        "the finished call is untouched"
+    );
+    assert_eq!(row.failure_reason, None);
+    assert_eq!(row.failure_message, None);
+    assert_eq!(row.ended_at, done_row.ended_at);
+    assert!(!cancel_flagged(&harness, &done.id).await);
+}
+
+/// A task the caller's event triggered is not a call: cancelling the caller
+/// leaves it running (§7.3).
+#[tokio::test]
+async fn cancelling_a_task_leaves_tasks_its_events_triggered_alone() {
+    let harness = Harness::new(None).await;
+    let deps = seed_caller(&harness).await;
+    let admission = Admission::new(deps.clone());
+    let sleep = json!({"sleepMs": 60_000});
+    let parent = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(CALLER, sleep.clone()),
+        )
+        .await
+        .expect("parent admitted");
+    // A trigger on the parent's state event starts the task as the
+    // trigger's service principal (§12.3).
+    let trigger = Principal::Service {
+        org: harness.org.clone(),
+        id: format!("trigger:daimyo.{ORG}.tasks.{}.state", parent.id),
+    };
+    let mut request = harness.request(AGENT, sleep);
+    request.trigger = TriggerInfo::new(TriggerKind::Trigger, trigger.sub());
+    let triggered = admission
+        .create_task(&trigger, &request)
+        .await
+        .expect("triggered task admitted");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    for task in [&parent.id, &triggered.id] {
+        harness.wait_for_state(task, TaskState::Running).await;
+    }
+    admission
+        .cancel(&harness.principal(), &parent.id, None)
+        .await
+        .expect("cancel");
+    assert_eq!(
+        harness.terminal(&parent.id).await.state,
+        TaskState::Canceled
+    );
+    // The cascade commits with the parent's transitions, so the flag is
+    // final by now; a few cancel polls later the task still runs.
+    assert!(!cancel_flagged(&harness, &triggered.id).await);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(harness.row(&triggered.id).await.state, TaskState::Running);
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+}
