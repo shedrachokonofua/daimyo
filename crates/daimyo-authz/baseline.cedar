@@ -211,6 +211,20 @@ unless {
   || (principal is User && principal.groups.containsAny(resource.assignees))
 };
 
+// Approvals (§11.4): a user reads an approval it is an assignee of, directly or
+// through one of its groups, the same test rule 3 applies to resolution. The
+// approval list answers with the rows this permit covers (§15.2).
+@id("baseline-approval-read-assignee")
+permit (
+  principal is User,
+  action == Action::"approval::read",
+  resource is Approval
+)
+when {
+  resource.assignees.contains(principal.name)
+  || principal.groups.containsAny(resource.assignees)
+};
+
 // Default permits: users and services of an org may invoke and read agents and
 // read and cancel tasks within their org. Rule 1 still confines them to their
 // own org, and any org `forbid` overrides these permits.

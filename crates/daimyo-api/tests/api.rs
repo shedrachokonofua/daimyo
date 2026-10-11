@@ -3177,8 +3177,9 @@ async fn a_request_naming_no_org_takes_the_org_its_issuer_trusts() {
     let token = solo.token("solo-user", &[]);
 
     // The spec's approvals form (§14.1), with no org: the request resolves to
-    // the org, and the org's own policy answers. The baseline grants users no
-    // `approval::read`, so the answer is a policy denial, not an org-required one.
+    // the org, and the baseline answers it. The baseline lets a user list the
+    // approvals it is assigned, with no org `Policy`; this user is assigned
+    // none, so the page is empty rather than a policy denial (§7.4, §15.2).
     let approvals = fixture
         .call(request(
             "GET",
@@ -3187,7 +3188,8 @@ async fn a_request_naming_no_org_takes_the_org_its_issuer_trusts() {
             None,
         ))
         .await;
-    assert_problem(approvals, StatusCode::FORBIDDEN, "policy-denied").await;
+    assert_eq!(approvals.status(), StatusCode::OK);
+    assert_eq!(json_body(approvals).await["items"], json!([]));
 
     // A list the baseline permits names no org and answers from the solo org.
     let tasks = fixture
@@ -3310,5 +3312,109 @@ async fn lists_page_on_an_opaque_cursor_and_each_list_is_audited() {
             ("memory::read".to_owned(), "allow".to_owned(), stores),
         ],
         "one row per allowed list request, no per-item rows"
+    );
+}
+
+/// A user with no org `Policy` lists the open approvals assigned to it, by user
+/// id or by group, and never another user's: the baseline grants
+/// `approval::read` on an assignee's approvals, the list filters each row by
+/// it, and each list writes one audit row with the rows shown and withheld
+/// (§7.4, §15.2).
+#[tokio::test]
+async fn an_assignee_lists_its_approvals_with_no_org_policy() {
+    let fixture = Fixture::new().await;
+    let org = OrgName::new(ORG).unwrap();
+    let token = fixture.issuer.token("alice", &["group:reviewers"]);
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    let mut ids = Vec::new();
+    for assignees in [
+        vec!["user:alice"],
+        vec!["group:reviewers"],
+        vec!["user:bob"],
+    ] {
+        let id = ulid::Ulid::generate().to_string();
+        daimyo_store::approvals::insert(
+            &mut tx,
+            &daimyo_store::approvals::NewApproval {
+                id: id.clone(),
+                org: ORG.to_owned(),
+                project: PROJECT.to_owned(),
+                workflow_run_id: ulid::Ulid::generate().to_string(),
+                step_path: "steps.gate".to_owned(),
+                title: "ship it?".to_owned(),
+                description: None,
+                assignees: assignees.into_iter().map(str::to_owned).collect(),
+                form: json!({}),
+                decisions: vec!["accept".to_owned()],
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("the approval is written");
+        ids.push(id);
+    }
+    tx.commit().await.expect("the rows commit");
+    let mut expected = vec![ids[0].clone(), ids[1].clone()];
+    expected.sort();
+    let own = fixture
+        .call(request(
+            "GET",
+            "/v1/approvals?org=seven30&assignee=me&state=open",
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(own.status(), StatusCode::OK);
+    let mut listed: Vec<String> = json_body(own).await["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("an id").to_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, expected, "the user and its group's approvals");
+    // Naming another user lists nothing of theirs: the row is withheld.
+    let others = fixture
+        .call(request(
+            "GET",
+            "/v1/approvals?org=seven30&assignee=user%3Abob&state=open",
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(others.status(), StatusCode::OK);
+    let page = json_body(others).await;
+    assert_eq!(page["items"], json!([]));
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT decision, resource, detail->>'shown', detail->>'withheld' \
+         FROM audit WHERE action = 'approval::read' ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("audit rows");
+    let _ = conn.commit().await;
+    let collection = format!("orgs/{ORG}/approvals");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "allow".to_owned(),
+                collection.clone(),
+                Some("2".to_owned()),
+                Some("0".to_owned())
+            ),
+            (
+                "allow".to_owned(),
+                collection,
+                Some("0".to_owned()),
+                Some("1".to_owned())
+            ),
+        ],
+        "one row per list, with the rows shown and withheld"
     );
 }

@@ -848,3 +848,77 @@ fn a_workflow_schedule_reads_only_its_own_runs() {
         );
     }
 }
+
+fn approval_resource(assignees: &[&str]) -> Resource {
+    Resource::Approval {
+        org: org("seven30"),
+        workflow_run: None,
+        id: "approval-1".to_owned(),
+        assignees: assignees.iter().map(|id| (*id).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn an_assignee_reads_its_approval_with_no_org_policy() {
+    let authz = authorizer(&[]);
+    let by_user = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::ApprovalRead,
+        approval_resource(&["user:shdrch"]),
+    ));
+    assert!(
+        by_user.allowed,
+        "the assignee user must read, got {by_user:?}"
+    );
+    assert!(
+        by_user
+            .policy_ids
+            .iter()
+            .any(|id| id == "baseline-approval-read-assignee"),
+        "the assignee permit must determine the decision, got {:?}",
+        by_user.policy_ids
+    );
+    let by_group = authz.evaluate(&request(
+        user("seven30", "shdrch", &["group:seven30-developer"]),
+        Action::ApprovalRead,
+        approval_resource(&["user:other", "group:seven30-developer"]),
+    ));
+    assert!(
+        by_group.allowed,
+        "a member of an assignee group must read, got {by_group:?}"
+    );
+    let stranger = authz.evaluate(&request(
+        user("seven30", "other", &["observers"]),
+        Action::ApprovalRead,
+        approval_resource(&["user:shdrch", "reviewers"]),
+    ));
+    assert!(
+        !stranger.allowed,
+        "a non-assignee must not read, got {stranger:?}"
+    );
+    assert!(
+        stranger.policy_ids.is_empty(),
+        "no permit applies to a non-assignee, got {stranger:?}"
+    );
+    let unassigned = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::ApprovalRead,
+        approval_resource(&[]),
+    ));
+    assert!(
+        !unassigned.allowed,
+        "an unassigned approval has no baseline reader, got {unassigned:?}"
+    );
+    let machine = authz.evaluate(&request(
+        service("seven30", "ci:seven30/marrow"),
+        Action::ApprovalRead,
+        approval_resource(&["ci:seven30/marrow"]),
+    ));
+    assert!(!machine.allowed, "rule 3 matches users, not services");
+    let other_org = authz.evaluate(&request(
+        user("attaining", "shdrch", &[]),
+        Action::ApprovalRead,
+        approval_resource(&["user:shdrch"]),
+    ));
+    assert!(!other_org.allowed, "rule 1 confines the read to its org");
+}

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use daimyo_authz::{Action, AuthzRequest, Resource};
+use daimyo_authz::{Action, AuthzRequest, ListDecision, Resource};
 use daimyo_store::approvals::{self, ApprovalKind, ApprovalRow, ApprovalState, NewToolApproval};
 use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
 use daimyo_store::{tasks, workflow_runs};
@@ -132,30 +132,21 @@ impl Approvals {
         }
     }
 
-    /// Lists open approvals visible to `principal`.
+    /// Lists open approvals `principal` may read.
     ///
     /// `assignee = me` (or an absent assignee) lists the approvals assigned to
     /// the principal's own `sub` and, for users, to each of their groups
     /// (§11.4: assignees are users or groups). An explicit assignee lists
-    /// only that `sub` or group. Listing still requires `approval::read`.
+    /// only that `sub` or group. A row is listed only when `approval::read`
+    /// permits it for this principal. The list is one admission decision and
+    /// writes one audit row (§15.2).
     pub async fn list(
         &self,
         principal: &Principal,
         query: ApprovalQuery,
     ) -> Result<Page<ApprovalView>, Problem> {
         let org = query.org.unwrap_or_else(|| principal.org().clone());
-        self.authorize(
-            principal,
-            Action::ApprovalRead,
-            Resource::Approval {
-                org: org.clone(),
-                workflow_run: None,
-                id: "*".to_owned(),
-                assignees: Vec::new(),
-            },
-            json!({}),
-        )
-        .await?;
+        let authorizer = self.authz.authorizer(principal.org()).await?;
         let assignees: Vec<String> = match query.assignee.as_deref() {
             None | Some("me") => {
                 let mut all = vec![principal.sub()];
@@ -191,12 +182,47 @@ impl Approvals {
         }
         let mut rows: Vec<ApprovalRow> = merged.into_values().collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.created_at));
+        drop(tx);
         let mut items = Vec::new();
+        let mut withheld = 0;
         for row in rows.iter().take(limit as usize) {
-            items.push(ApprovalView::from_row(row)?);
+            let readable = authorizer
+                .evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::ApprovalRead,
+                    resource: Resource::Approval {
+                        org: org.clone(),
+                        workflow_run: (!row.workflow_run_id.is_empty())
+                            .then(|| row.workflow_run_id.clone()),
+                        id: row.id.clone(),
+                        assignees: row.assignees.clone(),
+                    },
+                    context: daimyo_authz::AuthzContext::default(),
+                })
+                .allowed;
+            if readable {
+                items.push(ApprovalView::from_row(row)?);
+            } else {
+                withheld += 1;
+            }
         }
+        daimyo_authz::audit_list(
+            &self.deps.store,
+            principal,
+            &ListDecision {
+                action: Action::ApprovalRead,
+                collection: &format!("orgs/{org}/approvals"),
+                shown: items.len(),
+                withheld,
+            },
+            None,
+        )
+        .await
+        .map_err(into_problem)?;
+        // The cursor names the last row examined, shown or withheld, so a page
+        // of withheld rows still leads to the next page.
         let next_cursor = (overflow || rows.len() as i64 > limit)
-            .then(|| items.last().map(|item| item.id.clone()))
+            .then(|| rows.get(limit as usize - 1).map(|row| row.id.clone()))
             .flatten();
         Ok(Page { items, next_cursor })
     }
