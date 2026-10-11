@@ -180,8 +180,12 @@ async fn start_creates_the_secret_the_config_map_and_the_pod_then_polls() {
         .with_start_timeout(std::time::Duration::from_millis(1500));
     let spec = spec();
 
+    // The fixture's deadline is in the past, so the readiness wait ends at once
+    // with the pod still unplaced: a capacity shortage, which the engine
+    // retries with backoff until the task deadline and then fails `start` with
+    // the rejection as its message (§8.3).
     let error = backend.start(&spec).await.unwrap_err();
-    assert!(matches!(error, LaunchError::Start { .. }), "{error}");
+    assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
 
     let seen = paths(&mut seen, 4).await;
     assert!(
@@ -296,8 +300,10 @@ async fn creates_are_idempotent_when_the_objects_already_exist() {
         .with_start_timeout(std::time::Duration::from_millis(1500));
     let spec = spec();
 
+    // The pod is still unplaced when the readiness wait ends: the same
+    // capacity shortage (§8.3).
     let error = backend.start(&spec).await.unwrap_err();
-    assert!(matches!(error, LaunchError::Start { .. }), "{error}");
+    assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
     let seen = paths(&mut seen, 7).await;
     assert_eq!(
         seen.iter().filter(|path| path.starts_with("POST")).count(),
