@@ -16,6 +16,7 @@
 //! the supervisor must admit next.
 
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
@@ -330,6 +331,57 @@ pub async fn set_workspace(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// The session's last reading of its model spend and the turn whose end took
+/// it (§8.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpendReading {
+    /// Cumulative spend across the session's unrevoked model keys, in USD.
+    pub usd: Decimal,
+    /// The turn that took the reading; `None` before any turn took one.
+    pub turn: Option<String>,
+}
+
+/// Reads the session's last spend reading. A session with none reads zero
+/// with no turn.
+pub async fn spend_reading(conn: &mut PgConnection, id: &SessionId) -> Result<SpendReading> {
+    let row = sqlx::query_as::<_, (Decimal, Option<String>)>(
+        "SELECT spend_read_usd, spend_read_turn FROM sessions WHERE id = $1",
+    )
+    .bind(id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(match row {
+        Some((usd, turn)) => SpendReading { usd, turn },
+        None => SpendReading {
+            usd: Decimal::ZERO,
+            turn: None,
+        },
+    })
+}
+
+/// Moves the session's spend reading to `reading` when it still holds `from`,
+/// and reports whether it did. A caller claims the reading first and moves
+/// the ledger only when the claim holds, so two writers never count one spend
+/// twice.
+pub async fn set_spend_reading(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    from: Decimal,
+    reading: &SpendReading,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE sessions SET spend_read_usd = $3, spend_read_turn = $4 \
+         WHERE id = $1 AND spend_read_usd = $2",
+    )
+    .bind(id.as_str())
+    .bind(from)
+    .bind(reading.usd)
+    .bind(reading.turn.as_deref())
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// Records when the session's minted grants expire (X5).

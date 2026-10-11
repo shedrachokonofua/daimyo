@@ -20,9 +20,10 @@ use chrono::{DateTime, Utc};
 use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, TaskRecord, Timings};
 use daimyo_config::CompiledRevision;
 use daimyo_store::ledger::{LedgerRow, ProvisionalRow};
+use daimyo_store::sessions::{self, SpendReading};
 use daimyo_store::tasks::{self, TaskRow};
 use daimyo_types::contract::TaskContext;
-use daimyo_types::ids::{AgentName, ProjectName, TaskId};
+use daimyo_types::ids::{AgentName, ProjectName, SessionId, TaskId};
 use daimyo_types::task::{FailureReason, TaskState, fit_failure_message};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -388,8 +389,7 @@ enum KeySpend {
 /// What settling a task wrote to `ledger` (§8.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Recorded {
-    /// The row's USD figure. `None` when no reading was possible at all: a
-    /// session turn's model key belongs to its session, not to the turn.
+    /// The row's USD figure. `None` when no reading was possible at all.
     usd: Option<f64>,
     /// Whether the figure is final. A provisional row waits for the sweeper.
     settled: bool,
@@ -402,7 +402,9 @@ struct Recorded {
 /// final at zero. Otherwise the row is final only when every key reports a
 /// positive spend: a zero reading is what LiteLLM shows before it flushes a
 /// key's last calls, so it is provisional until [`reconcile_provisional`]
-/// reads the key again.
+/// reads the key again. A session turn holds no key of its own: its figure is
+/// the growth of the session's spend since the previous reading
+/// ([`record_turn_spend`]).
 async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded> {
     let task = match row.task_id() {
         Ok(task) => task,
@@ -411,6 +413,15 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
             return None;
         }
     };
+    if let Some(session) = row.session_id.as_deref() {
+        return match session.parse::<SessionId>() {
+            Ok(session) => record_turn_spend(deps, row, &task, &session).await,
+            Err(err) => {
+                warn!(task_id = %task, error = %err, "ledger record skipped: bad session id");
+                None
+            }
+        };
+    }
     let mut tx = match deps.store.engine_tx().await {
         Ok(tx) => tx,
         Err(err) => {
@@ -428,11 +439,6 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
     let recorded = if !keys.is_empty() {
         let (usd, settled) = figure(&read_keys(deps, &task, &keys).await);
         Recorded { usd, settled }
-    } else if row.session_id.is_some() {
-        Recorded {
-            usd: None,
-            settled: false,
-        }
     } else {
         Recorded {
             usd: Some(0.0),
@@ -455,6 +461,107 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
         return None;
     }
     Some(recorded)
+}
+
+/// Records a session turn's spend (§8.4): the growth of the session's
+/// cumulative model spend since the previous reading, moved onto this turn.
+///
+/// The reading is the sum over every unrevoked key of the session. The turn
+/// that held the previous reading is superseded now and settles at its figure:
+/// the spend after it is this turn's. The turn's own row is final when the
+/// reading is final, as for any task. A turn already recorded keeps its figure,
+/// so a second settle changes nothing. With no whole reading yet (a key has no
+/// figure), the row waits at zero and the next whole reading takes the spend.
+async fn record_turn_spend(
+    deps: &Arc<EngineDeps>,
+    row: &TaskRow,
+    task: &TaskId,
+    session: &SessionId,
+) -> Option<Recorded> {
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "ledger record skipped: no transaction");
+            return None;
+        }
+    };
+    match daimyo_store::ledger::entry(&mut tx, task.as_str()).await {
+        Ok(Some(existing)) => {
+            return Some(Recorded {
+                usd: existing.usd.to_f64(),
+                settled: !existing.provisional,
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "ledger record skipped: row unreadable");
+            return None;
+        }
+    }
+    let keys = match session_model_keys(&mut tx, session).await {
+        Ok(keys) => keys,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "ledger record skipped: grants unreadable");
+            return None;
+        }
+    };
+    let prior = match sessions::spend_reading(&mut tx, session).await {
+        Ok(prior) => prior,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "ledger record skipped: reading unreadable");
+            return None;
+        }
+    };
+    let mut superseded = None;
+    let figure = match read_session(deps, task, &keys).await {
+        Some(reading) => {
+            if let Some(previous) = prior.turn.as_deref() {
+                match move_turn(&mut tx, previous, Decimal::ZERO, true).await {
+                    Ok(moved) => superseded = moved,
+                    Err(err) => {
+                        warn!(task_id = %task, error = %err, "ledger record skipped: previous turn unsettled");
+                        return None;
+                    }
+                }
+            }
+            let claim = SpendReading {
+                usd: reading.usd,
+                turn: Some(task.to_string()),
+            };
+            if let Err(err) = claim_reading(&mut tx, session, prior.usd, &claim).await {
+                warn!(task_id = %task, error = %err, "ledger record skipped");
+                return None;
+            }
+            Some((
+                (reading.usd - prior.usd).max(Decimal::ZERO),
+                reading.settled,
+            ))
+        }
+        None => None,
+    };
+    let (usd, settled) = figure.unwrap_or((Decimal::ZERO, false));
+    let ledger_row = match ledger_row(row, usd.to_f64().unwrap_or(0.0), !settled) {
+        Ok(ledger_row) => ledger_row,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "ledger record skipped: bad row");
+            return None;
+        }
+    };
+    if let Err(err) = daimyo_store::ledger::record(&mut tx, &ledger_row).await {
+        warn!(task_id = %task, error = %err, "ledger record failed");
+        return None;
+    }
+    if let Err(err) = tx.commit().await {
+        warn!(task_id = %task, error = %err, "ledger record did not commit");
+        return None;
+    }
+    if let Some((previous, metered)) = superseded {
+        meter(deps, &previous, metered);
+    }
+    Some(Recorded {
+        usd: figure.map(|(usd, _)| usd.to_f64().unwrap_or(0.0)),
+        settled,
+    })
 }
 
 /// Settles provisional ledger rows recorded more than `older_than_minutes`
@@ -500,12 +607,16 @@ async fn settle_provisional(deps: &Arc<EngineDeps>, stale: ProvisionalRow, now: 
             return;
         }
     };
-    // A session turn's key belongs to its session: there is no per-turn
-    // figure to read, so its row stays as recorded.
-    if load_row(deps, &task)
+    if let Some(session) = load_row(deps, &task)
         .await
-        .is_some_and(|task_row| task_row.session_id.is_some())
+        .and_then(|task_row| task_row.session_id)
     {
+        match session.parse::<SessionId>() {
+            Ok(session) => settle_session_turn(deps, &task, &session, stale.recorded_at, now).await,
+            Err(err) => {
+                warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row")
+            }
+        }
         return;
     }
     let mut tx = match deps.store.engine_tx().await {
@@ -564,6 +675,339 @@ async fn settle_provisional(deps: &Arc<EngineDeps>, stale: ProvisionalRow, now: 
     revoke(deps, &task).await;
 }
 
+/// Settles a provisional session turn (§8.4).
+///
+/// The session's latest reader is corrected by the spend that landed since its
+/// reading, and is final once that figure is final or it has waited past
+/// [`PROVISIONAL_HOLD`]. A final turn still takes a later correction, since the
+/// session's keys are what that spend came from. Any other turn was superseded
+/// when a later reading took over the session's spend, so it is final at its
+/// figure.
+async fn settle_session_turn(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+    session: &SessionId,
+    recorded_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) {
+    let (prior, keys) = match session_state(deps, session).await {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    if prior.turn.as_deref() != Some(task.as_str()) {
+        finalize_turn(deps, task).await;
+        return;
+    }
+    let overdue = now - recorded_at >= PROVISIONAL_HOLD;
+    let Some(reading) = read_session(deps, task, &keys).await else {
+        if overdue {
+            finalize_turn(deps, task).await;
+        }
+        return;
+    };
+    let delta = (reading.usd - prior.usd).max(Decimal::ZERO);
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    let moved = match move_turn(&mut tx, task.as_str(), delta, reading.settled || overdue).await {
+        Ok(moved) => moved,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    let Some((before, metered)) = moved else {
+        return;
+    };
+    let claim = SpendReading {
+        usd: reading.usd,
+        turn: prior.turn,
+    };
+    if let Err(err) = claim_reading(&mut tx, session, prior.usd, &claim).await {
+        warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+        return;
+    }
+    if let Err(err) = tx.commit().await {
+        warn!(task_id = %task, error = %err, "provisional reconciliation did not commit");
+        return;
+    }
+    meter(deps, &before, metered);
+}
+
+/// Finalizes a session turn at its figure, for a turn that a later reading
+/// superseded or whose session keys are gone (§8.4).
+async fn finalize_turn(deps: &EngineDeps, task: &TaskId) {
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    let moved = match move_turn(&mut tx, task.as_str(), Decimal::ZERO, true).await {
+        Ok(moved) => moved,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        warn!(task_id = %task, error = %err, "provisional reconciliation did not commit");
+        return;
+    }
+    if let Some((before, metered)) = moved {
+        meter(deps, &before, metered);
+    }
+}
+
+/// Attributes the spend since the session's last reading to the turn that took
+/// it, before the session's model keys are revoked (§8.4). With `close`, that
+/// turn settles: the keys are going, so no later reading can move it. A session
+/// whose turns took no reading yet keeps its reading, so the spend waits for
+/// the first whole reading.
+pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId, close: bool) {
+    let grants = match TaskId::new(session.to_string()) {
+        Ok(grants) => grants,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend settle skipped");
+            return;
+        }
+    };
+    let (prior, keys) = match session_state(deps, session).await {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend settle skipped");
+            return;
+        }
+    };
+    let Some(turn) = prior.turn.clone() else {
+        return;
+    };
+    let Some(reading) = read_session(deps, &grants, &keys).await else {
+        warn!(%session, "session spend read failed before revocation; the spend since the last reading is lost");
+        return;
+    };
+    let delta = (reading.usd - prior.usd).max(Decimal::ZERO);
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend settle skipped");
+            return;
+        }
+    };
+    let moved = match move_turn(&mut tx, &turn, delta, close || reading.settled).await {
+        Ok(moved) => moved,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend settle skipped");
+            return;
+        }
+    };
+    let Some((before, metered)) = moved else {
+        return;
+    };
+    let claim = SpendReading {
+        usd: reading.usd,
+        turn: Some(turn),
+    };
+    if let Err(err) = claim_reading(&mut tx, session, prior.usd, &claim).await {
+        warn!(%session, error = %err, "session spend settle skipped");
+        return;
+    }
+    if let Err(err) = tx.commit().await {
+        warn!(%session, error = %err, "session spend settle did not commit");
+        return;
+    }
+    meter(deps, &before, metered);
+}
+
+/// Rebases the session's spend reading after its keys were revoked (§8.4).
+///
+/// With no key left, the reading returns to zero and no turn holds it, so the
+/// next turn starts a new baseline. Otherwise the reading moves to the
+/// remaining keys' spend, zero when they have no figure yet: a key minted
+/// after the revocation starts from nothing.
+pub(crate) async fn rebase_session_spend(deps: &EngineDeps, session: &SessionId) {
+    let grants = match TaskId::new(session.to_string()) {
+        Ok(grants) => grants,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend rebase skipped");
+            return;
+        }
+    };
+    let (prior, keys) = match session_state(deps, session).await {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend rebase skipped");
+            return;
+        }
+    };
+    // Keys remain but no turn holds the reading: their spend has not been
+    // attributed to any turn, so the reading stays and the first turn takes it.
+    if !keys.is_empty() && prior.turn.is_none() {
+        return;
+    }
+    let rebased = if keys.is_empty() {
+        SpendReading {
+            usd: Decimal::ZERO,
+            turn: None,
+        }
+    } else {
+        SpendReading {
+            usd: read_session(deps, &grants, &keys)
+                .await
+                .map_or(Decimal::ZERO, |reading| reading.usd),
+            turn: prior.turn.clone(),
+        }
+    };
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(%session, error = %err, "session spend rebase skipped");
+            return;
+        }
+    };
+    if let Err(err) = claim_reading(&mut tx, session, prior.usd, &rebased).await {
+        warn!(%session, error = %err, "session spend rebase skipped");
+        return;
+    }
+    if let Err(err) = tx.commit().await {
+        warn!(%session, error = %err, "session spend rebase did not commit");
+    }
+}
+
+/// The session's spend reading and its unrevoked model keys, read in one
+/// transaction (§8.4).
+async fn session_state(
+    deps: &EngineDeps,
+    session: &SessionId,
+) -> Result<(SpendReading, Vec<String>), String> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let keys = session_model_keys(&mut tx, session).await?;
+    let prior = sessions::spend_reading(&mut tx, session)
+        .await
+        .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok((prior, keys))
+}
+
+/// The LiteLLM key ids of the session's unrevoked model grants (§8.4).
+///
+/// The session's keys are granted under the session's own id. A revoked key
+/// is deleted at the gateway, so only unrevoked keys can be read.
+async fn session_model_keys(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Vec<String>, String> {
+    let grants_task = TaskId::new(session.to_string()).map_err(|err| err.to_string())?;
+    let grants = daimyo_store::grants::list_unrevoked_for_task(conn, &grants_task)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(grants
+        .into_iter()
+        .filter(|grant| grant.kind == "model")
+        .filter_map(|grant| grant.external_ref)
+        .collect())
+}
+
+/// The session's cumulative model spend across its keys, when every key
+/// reports a figure (§8.4). A session without a key, or with a key that has no
+/// figure yet, has no reading: it moves nothing, and the next whole reading
+/// takes the spend.
+struct SessionReading {
+    /// The sum of the keys' spend in USD.
+    usd: Decimal,
+    /// Whether every key reports a positive spend, which makes the figure final.
+    settled: bool,
+}
+
+async fn read_session(deps: &EngineDeps, task: &TaskId, keys: &[String]) -> Option<SessionReading> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut usd = Decimal::ZERO;
+    let mut settled = true;
+    for reading in read_keys(deps, task, keys).await {
+        let KeySpend::Reported(amount) = reading else {
+            return None;
+        };
+        usd += usd_decimal(amount.max(0.0));
+        settled &= amount > 0.0;
+    }
+    Some(SessionReading { usd, settled })
+}
+
+/// Claims the session's reading: moves it from `from` to `reading`, or fails
+/// when another writer moved it first, so the spend is never counted twice (§8.4).
+async fn claim_reading(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    from: Decimal,
+    reading: &SpendReading,
+) -> Result<(), String> {
+    if sessions::set_spend_reading(conn, session, from, reading)
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "the spend reading of session {session} moved under the settle"
+        ))
+    }
+}
+
+/// Adds `delta` to a session turn's ledgered spend and settles it when `settle`
+/// (§8.4). Returns the row as it stood before, and the spend to meter (§15.4):
+/// a row that turns final meters its whole figure, a row already final meters
+/// the delta, and a row still provisional meters nothing until it settles.
+/// `None` when the turn has no row.
+async fn move_turn(
+    conn: &mut PgConnection,
+    task: &str,
+    delta: Decimal,
+    settle: bool,
+) -> Result<Option<(LedgerRow, Decimal)>, String> {
+    let Some(before) = daimyo_store::ledger::entry(conn, task)
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    daimyo_store::ledger::adjust(conn, task, delta, settle)
+        .await
+        .map_err(|err| err.to_string())?;
+    let metered = match (before.provisional, settle) {
+        (true, true) => before.usd + delta,
+        (true, false) => Decimal::ZERO,
+        (false, _) => delta,
+    };
+    Ok(Some((before, metered.max(Decimal::ZERO))))
+}
+
+/// Meters spend a session turn's row settled (§15.4).
+fn meter(deps: &EngineDeps, row: &LedgerRow, usd: Decimal) {
+    if usd <= Decimal::ZERO {
+        return;
+    }
+    deps.metrics.observe_spend(
+        row.org.as_str(),
+        row.project.as_str(),
+        &row.agent,
+        usd.to_f64().unwrap_or(0.0),
+    );
+}
+
 /// The LiteLLM key ids of the task's model grants, revoked or not (§9.1).
 async fn model_keys(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<String>, String> {
     let grants = daimyo_store::grants::list_for_task(conn, task)
@@ -577,7 +1021,7 @@ async fn model_keys(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<String
 }
 
 /// The gateway's reading of each key, in the order given (§8.4).
-async fn read_keys(deps: &Arc<EngineDeps>, task: &TaskId, keys: &[String]) -> Vec<KeySpend> {
+async fn read_keys(deps: &EngineDeps, task: &TaskId, keys: &[String]) -> Vec<KeySpend> {
     let mut readings = Vec::with_capacity(keys.len());
     for key in keys {
         readings.push(match deps.broker.models().spend(key).await {

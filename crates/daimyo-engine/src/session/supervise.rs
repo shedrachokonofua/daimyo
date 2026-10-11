@@ -1709,11 +1709,14 @@ impl Guard {
         };
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.state = SessionState::Closed;
-        release_pod(&self.deps, &session).await;
         if moved {
+            // The ended turns settle while the session's keys still read.
             for task in &ended {
                 crate::completion::settle_terminal(&self.deps, task).await;
             }
+        }
+        release_pod(&self.deps, &session).await;
+        if moved {
             super::transcript::archive(&self.deps, &session).await;
         }
         Ok(())
@@ -1860,6 +1863,9 @@ impl Guard {
         let Some(keep) = self.grants_set.clone() else {
             return;
         };
+        if let Ok(session) = self.session() {
+            crate::completion::settle_session_spend(&self.deps, &session, false).await;
+        }
         let revoked = match (self.grants_task(), self.deps.store.engine_conn().await) {
             (Ok(task), Ok(mut conn)) => self
                 .deps
@@ -1871,7 +1877,12 @@ impl Guard {
             (_, Err(err)) => Err(err.to_string()),
         };
         match revoked {
-            Ok(()) => self.revoke_superseded_at = None,
+            Ok(()) => {
+                self.revoke_superseded_at = None;
+                if let Ok(session) = self.session() {
+                    crate::completion::rebase_session_spend(&self.deps, &session).await;
+                }
+            }
             Err(err) => {
                 warn!(session = %self.row.id, error = %err, "revoking superseded session grants failed");
                 self.revoke_superseded_at = Some(Instant::now() + RENEW_RETRY);
@@ -2196,6 +2207,8 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
     {
         warn!(%session, error = %err, "finishing the session pod failed");
     }
+    // The session's last spend is read before its keys are revoked (§8.4).
+    crate::completion::settle_session_spend(deps, session, true).await;
     if let Ok(task) = TaskId::new(session.to_string())
         && let Ok(mut tx) = deps.store.engine_tx().await
     {
@@ -2204,6 +2217,7 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
         let _ = sessions::set_grants_expires_at(&mut tx, session, None).await;
         let _ = tx.commit().await;
     }
+    crate::completion::rebase_session_spend(deps, session).await;
 }
 
 /// Ends every open turn of a closing session, in the caller's transaction
@@ -2268,11 +2282,12 @@ pub(super) fn release_closed(deps: &Arc<EngineDeps>, session: SessionId, ended: 
 
 /// [`release_closed`]'s work, awaited.
 async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
-    release_pod(deps, session).await;
+    // The ended turns settle first: their spend is read from keys the pod release revokes.
     for task in ended {
         crate::completion::settle_flagged_calls(deps, task).await;
         crate::completion::settle_terminal(deps, task).await;
     }
+    release_pod(deps, session).await;
     super::transcript::archive(deps, session).await;
 }
 
@@ -2284,6 +2299,8 @@ async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) 
 /// it. A failed or timed-out save is logged and counted, and the pod still
 /// goes.
 async fn release_pod(deps: &EngineDeps, session: &SessionId) {
+    // The last spend is read before the keys are revoked below (§8.4).
+    crate::completion::settle_session_spend(deps, session, true).await;
     let taken = match deps.store.engine_tx().await {
         Ok(mut tx) => match sessions::take_pod_handle(&mut tx, session).await {
             Ok(handle) => tx.commit().await.ok().and(handle),

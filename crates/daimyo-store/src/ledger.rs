@@ -3,7 +3,8 @@
 //! One row per task records what the task spent. A budget's remainder for a month
 //! is its `monthlyUsd` minus [`month_total`] over that scope. A row is final
 //! once LiteLLM's figure is in; a provisional row is the sweeper's to settle
-//! and is replaced by the final figure, never the other way round.
+//! and is replaced by the final figure, never the other way round. A session
+//! turn's row is the exception: the session's readings move it ([`adjust`]).
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -148,6 +149,52 @@ pub async fn is_provisional(conn: &mut PgConnection, task_id: &str) -> Result<bo
     .fetch_optional(conn)
     .await?;
     Ok(provisional.unwrap_or(false))
+}
+
+/// The ledger row of one task, if it has one.
+pub async fn entry(conn: &mut PgConnection, task_id: &str) -> Result<Option<LedgerRow>> {
+    let row = sqlx::query_as::<_, (String, String, String, NaiveDate, Decimal, bool)>(
+        "SELECT org_id, project, agent, month, usd, provisional FROM ledger WHERE task_id = $1",
+    )
+    .bind(task_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((org, project, agent, month, usd, provisional)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(LedgerRow {
+        org: crate::store::parse_id("org", org)?,
+        project: crate::store::parse_id("project", project)?,
+        agent,
+        task_id: task_id.to_owned(),
+        month,
+        usd,
+        provisional,
+    }))
+}
+
+/// Adds `delta` to a task's spend and settles the row when `settle` (§8.4).
+///
+/// Only a session turn's figure moves this way. Each reading of the session's
+/// keys adds the spend since the previous reading, and a turn's late flush can
+/// land after its row settled, so unlike [`record`] this does not stop at a
+/// final row. The caller moves the session's reading in the same transaction,
+/// so the spend is counted once. Returns whether the row exists.
+pub async fn adjust(
+    conn: &mut PgConnection,
+    task_id: &str,
+    delta: Decimal,
+    settle: bool,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE ledger SET usd = usd + $2, provisional = provisional AND NOT $3 WHERE task_id = $1",
+    )
+    .bind(task_id)
+    .bind(delta)
+    .bind(settle)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// The first day of the month after `month`.

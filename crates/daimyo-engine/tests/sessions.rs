@@ -3785,3 +3785,229 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
     assert_eq!(latest.state, SessionState::Cold);
     assert_eq!(harness.row(&latest.id).await.forked_at_turn, Some(2));
 }
+
+/// A gateway whose keys all report the one spend the test sets. A deleted key
+/// reports nothing, as LiteLLM does once a key is gone (§8.4).
+#[derive(Default)]
+struct Gateway {
+    spend: std::sync::Mutex<f64>,
+    created: std::sync::atomic::AtomicU32,
+    deleted: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Gateway {
+    fn set_spend(&self, usd: f64) {
+        *self.spend.lock().expect("lock") = usd;
+    }
+}
+
+#[async_trait]
+impl ModelKeys for Gateway {
+    async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
+        let n = self
+            .created
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        Ok((
+            format!("key-{n}"),
+            SecretString::new(format!("sk-test-{n}")),
+        ))
+    }
+    async fn delete(&self, key_id: &str) -> daimyo_broker::Result<()> {
+        self.deleted.lock().expect("lock").insert(key_id.to_owned());
+        Ok(())
+    }
+    async fn spend(&self, key_id: &str) -> daimyo_broker::Result<Option<f64>> {
+        if self.deleted.lock().expect("lock").contains(key_id) {
+            return Ok(None);
+        }
+        Ok(Some(*self.spend.lock().expect("lock")))
+    }
+}
+
+/// The harness's engine, with `gateway` as its model gateway.
+async fn gateway_deps(harness: &Harness, gateway: Arc<Gateway>) -> Arc<EngineDeps> {
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    let broker = Arc::new(Broker::new(
+        gateway,
+        issuer,
+        BrokerConfig::new(
+            Url::parse("http://litellm.test").unwrap(),
+            Url::parse("http://daimyo.test").unwrap(),
+            Url::parse("http://git.test").unwrap(),
+        ),
+        Arc::new(StaticSecrets::new()),
+    ));
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("gateway-{}", ulid::Ulid::generate());
+    Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: harness.deps.backend.clone(),
+        broker,
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+    })
+}
+
+/// The ledger row of one task, if it has one.
+async fn ledger_row(harness: &Harness, task: &TaskId) -> Option<daimyo_store::ledger::LedgerRow> {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::ledger::entry(&mut conn, task.as_str())
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    row
+}
+
+/// Waits until the session's `n`th turn (oldest first) has a ledger row, and
+/// returns it.
+async fn ledgered_turn(
+    harness: &Harness,
+    id: &SessionId,
+    n: usize,
+) -> daimyo_store::ledger::LedgerRow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(turn) = turn_ids(harness, id).await.get(n)
+            && let Some(row) = ledger_row(harness, turn).await
+        {
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn {n} was never ledgered"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The session's last spend reading (§8.4).
+async fn spend_reading(harness: &Harness, id: &SessionId) -> daimyo_store::sessions::SpendReading {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let reading = daimyo_store::sessions::spend_reading(&mut conn, id)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    reading
+}
+
+/// Creates a session on a gateway that reports `1.5` USD, and sends its second
+/// turn once the gateway reports `4.0`. Returns the session, the engine and
+/// its shutdown, with both turns ledgered.
+async fn two_metered_turns(
+    harness: &Harness,
+    gateway: &Arc<Gateway>,
+) -> (
+    daimyo_engine::session::SessionView,
+    tokio::task::JoinHandle<()>,
+    CancellationToken,
+    Arc<EngineDeps>,
+) {
+    let deps = gateway_deps(harness, gateway.clone()).await;
+    let sessions = Sessions::new(deps.clone());
+    let principal = harness.principal();
+    gateway.set_spend(1.5);
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    ledgered_turn(harness, &created.id, 0).await;
+    gateway.set_spend(4.0);
+    sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                idempotency_key: "2".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .expect("queued");
+    ledgered_turn(harness, &created.id, 1).await;
+    (created, engine, shutdown, deps)
+}
+
+#[tokio::test]
+async fn each_session_turn_is_ledgered_with_the_spend_since_the_previous_reading() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let gateway = Arc::new(Gateway::default());
+    let (created, engine, shutdown, _deps) = two_metered_turns(&harness, &gateway).await;
+
+    let turns = turn_ids(&harness, &created.id).await;
+    let first = ledger_row(&harness, &turns[0]).await.expect("first turn");
+    let second = ledger_row(&harness, &turns[1]).await.expect("second turn");
+    assert_eq!(first.usd, rust_decimal::Decimal::new(15, 1));
+    assert_eq!(second.usd, rust_decimal::Decimal::new(25, 1));
+    // The first turn was superseded by the second's reading, so it is final.
+    assert!(!first.provisional && !second.provisional);
+    let reading = spend_reading(&harness, &created.id).await;
+    assert_eq!(reading.usd, rust_decimal::Decimal::new(40, 1));
+    assert_eq!(reading.turn.as_deref(), Some(turns[1].as_str()));
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn closing_a_session_settles_the_spend_since_its_last_reading() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let gateway = Arc::new(Gateway::default());
+    let (created, engine, shutdown, deps) = two_metered_turns(&harness, &gateway).await;
+
+    // A late flush lands after the second turn's reading. The close reads the
+    // session's keys before revoking them, so the flush is the last turn's.
+    gateway.set_spend(4.25);
+    Sessions::new(deps)
+        .close(&harness.principal(), &created.id)
+        .await
+        .expect("closed");
+    let turns = turn_ids(&harness, &created.id).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let last = ledger_row(&harness, &turns[1]).await.expect("second turn");
+        if last.usd == rust_decimal::Decimal::new(275, 2) {
+            assert!(!last.provisional, "a closed session settles its last turn");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the close never settled the late flush"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let first = ledger_row(&harness, &turns[0]).await.expect("first turn");
+    assert_eq!(first.usd, rust_decimal::Decimal::new(15, 1));
+    // Revoking the keys rebases the reading onto the keys that remain: none, so
+    // the reading returns to zero with no turn holding it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let reading = spend_reading(&harness, &created.id).await;
+        if reading.turn.is_none() {
+            assert_eq!(reading.usd, rust_decimal::Decimal::ZERO);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reading was never rebased"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
