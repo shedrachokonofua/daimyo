@@ -42,14 +42,27 @@ async def execute(payload):
             raise RuntimeError("DAIMYO_API_URL is not set")
         url = (f"{base}/v1/orgs/{payload['org']}/projects/{payload['project']}"
                f"/workflow-runs/{suffix}")
-        request = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                         headers={"content-type": "application/json"}, method="POST")
-        try:
-            with urllib.request.urlopen(request) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as error:
-            message = f"script call failed: {error.code} {error.read().decode()}"
-            raise (RunEnded(message) if error.code == 409 else RuntimeError(message)) from error
+        retry = payload["retry"]
+        began = wall_time()
+        attempt = 0
+        while True:
+            request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                             headers={"content-type": "application/json"}, method="POST")
+            spent = wall_time() - began >= retry["budgetMs"] / 1000
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                message = f"script call failed: {error.code} {error.read().decode()}"
+                transient = error.code == 429 or error.code >= 500
+                if not transient or spent:
+                    raise (RunEnded(message) if error.code == 409 else RuntimeError(message)) from error
+            except OSError as error:
+                # A connect error: the engine is unreachable, so the report is retried (K-D2-2).
+                if spent:
+                    raise RuntimeError(f"script call failed: {error}") from error
+            time.sleep(min(retry["capMs"], retry["baseMs"] * 2 ** attempt) / 1000)
+            attempt += 1
 
     async def durable(site, call):
         outcome = await asyncio.to_thread(post, "script-calls", {

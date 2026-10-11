@@ -153,7 +153,7 @@ export async function runPythonScript(
   const child = Bun.spawn(["python3", `${import.meta.dir}/workflow_script.py`], {
     stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
-  child.stdin.write(JSON.stringify({ ...input, ...scope, apiUrl: apiUrl() }));
+  child.stdin.write(JSON.stringify({ ...input, ...scope, apiUrl: apiUrl(), retry: retryPolicy }));
   child.stdin.end();
   let stderr = "";
   const forwardStderr = async () => {
@@ -318,6 +318,14 @@ export async function durableCall(
   return outcome.output;
 }
 
+/**
+ * How the runner retries a script-call report or poll that fails transiently:
+ * a connect error, a 5xx or a 429. A retried call is safe, since the engine
+ * answers a repeated call from its record. Waits are capped and stop once the
+ * budget is spent (K-D2-2).
+ */
+export const retryPolicy = { baseMs: 500, capMs: 15_000, budgetMs: 5 * 60_000 };
+
 /** `POST /v1/orgs/{org}/projects/{project}/workflow-runs/{suffix}` through the sidecar. */
 async function postCall(
   scope: { org: string; project: string },
@@ -326,15 +334,30 @@ async function postCall(
 ): Promise<CallOutcome> {
   const base = apiUrl();
   if (!base) throw new Error("DAIMYO_API_URL is not set");
-  const response = await fetch(
-    `${base}/v1/orgs/${scope.org}/projects/${scope.project}/workflow-runs/${suffix}`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    },
-  );
-  if (!response.ok) {
+  const url = `${base}/v1/orgs/${scope.org}/projects/${scope.project}/workflow-runs/${suffix}`;
+  const began = wallNow();
+  for (let attempt = 0; ; attempt += 1) {
+    const spent = wallNow() - began >= retryPolicy.budgetMs;
+    let response: Response | undefined;
+    let failure: unknown;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    if (response?.ok) return (await response.json()) as CallOutcome;
+    const transient = response === undefined || response.status >= 500 || response.status === 429;
+    if (transient && !spent) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, Math.min(retryPolicy.capMs, retryPolicy.baseMs * 2 ** attempt));
+      await promise;
+      continue;
+    }
+    if (response === undefined) throw failure;
     const problem = (await response.json().catch(() => ({}))) as ProblemBody;
     // The engine answers 409 once the run is terminal: it was canceled under
     // this runner, which then ends canceled rather than failed (§11.5).
@@ -343,7 +366,6 @@ async function postCall(
     }
     throw rejection(response.status, problem);
   }
-  return (await response.json()) as CallOutcome;
 }
 
 /** The problem a rejected call answers with (RFC 9457, §16). */

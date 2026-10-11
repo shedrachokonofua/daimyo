@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { runPythonScript } from "../src/workflow-runner.ts";
+import { retryPolicy, runPythonScript } from "../src/workflow-runner.ts";
 import { TaskCanceled } from "../src/events.ts";
 
 const scope = { org: "qa", project: "qa" };
@@ -199,6 +199,28 @@ return {"before": before, "after": after, "later": time.time(), "random": random
       await expect(runAt(`http://127.0.0.1:${server.port}`, 'await sleep("1s")', "2026-10-11T00:00:00Z"))
         .rejects.toBeInstanceOf(TaskCanceled);
     } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("Python transient failures", () => {
+  test("a script call answered 503 twice is retried until it succeeds", async () => {
+    // The engine is restarting: its first two answers are 503s (K-D2-2).
+    let seen = 0;
+    const server = Bun.serve({ port: 0, fetch() {
+      seen += 1;
+      if (seen <= 2) return new Response("unavailable", { status: 503 });
+      return Response.json({ stepPath: "./1", done: true, output: { ok: true } });
+    } });
+    const saved = { ...retryPolicy };
+    Object.assign(retryPolicy, { baseMs: 1, capMs: 2 });
+    try {
+      expect(await runAt(`http://127.0.0.1:${server.port}`, 'return await agent("echo/say", {}, {"key": "k"})', "2026-10-11T00:00:00Z"))
+        .toEqual({ ok: true });
+      expect(seen).toBe(3);
+    } finally {
+      Object.assign(retryPolicy, saved);
       server.stop(true);
     }
   });

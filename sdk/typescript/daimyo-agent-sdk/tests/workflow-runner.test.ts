@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { TaskCanceled } from "../src/events.ts";
-import { durableCall, runScript, scriptOutput } from "../src/workflow-runner.ts";
+import { durableCall, retryPolicy, runScript, scriptOutput } from "../src/workflow-runner.ts";
 
 type Seen = { method: string; path: string; body: unknown };
 
@@ -267,6 +267,36 @@ describe("script clock", () => {
       }).catch((error: unknown) => error);
       expect(failure).toBeInstanceOf(TaskCanceled);
     } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
+});
+
+describe("transient failures", () => {
+  test("a script call answered 503 twice is retried until it succeeds", async () => {
+    // The engine is restarting: its first two answers are 503s (K-D2-2). A retried call is the same call.
+    let seen = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        seen += 1;
+        if (seen <= 2) return new Response("unavailable", { status: 503 });
+        return Response.json({ stepPath: "./1", done: true, output: { ok: true } });
+      },
+    });
+    const saved = { ...retryPolicy };
+    Object.assign(retryPolicy, { baseMs: 1, capMs: 2 });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const output = await durableCall(SCOPE, "01JRUN", { phase: ".", index: 1 }, {
+        kind: "sleep",
+        duration: "1s",
+      });
+      expect(output).toEqual({ ok: true });
+      expect(seen).toBe(3);
+    } finally {
+      Object.assign(retryPolicy, saved);
       delete process.env.DAIMYO_API_URL;
       server.stop(true);
     }
