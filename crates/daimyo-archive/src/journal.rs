@@ -185,6 +185,17 @@ impl Manifest {
             updated: now_rfc3339(),
         }
     }
+
+    /// Whether any state archive of the journal carries a turn tag (§8.7).
+    ///
+    /// A journal without tags never recorded where a turn's state begins, so
+    /// a fork below its latest turn has no cut to make: the state it would
+    /// restore is the parent's latest.
+    pub fn has_turn_tags(&self) -> bool {
+        self.chains.iter().any(|chain| {
+            chain.base.turn.is_some() || chain.increments.iter().any(|inc| inc.turn.is_some())
+        })
+    }
 }
 
 /// The journal prefix of one task (§8.7), beside its archive prefix (§15.1).
@@ -287,6 +298,24 @@ mod tests {
             "no increment is at or before turn 0"
         );
         assert_eq!(forked.last_sequence, 0);
+    }
+
+    #[test]
+    fn only_a_journal_with_a_tagged_state_has_turn_boundaries() {
+        assert!(manifest().has_turn_tags());
+        let mut untagged = manifest();
+        for chain in &mut untagged.chains {
+            chain.base.turn = None;
+            for increment in &mut chain.increments {
+                increment.turn = None;
+            }
+        }
+        assert!(!untagged.has_turn_tags());
+        let no_chain = Manifest {
+            chains: Vec::new(),
+            ..untagged
+        };
+        assert!(!no_chain.has_turn_tags(), "no state at all has no boundary");
     }
 
     #[test]

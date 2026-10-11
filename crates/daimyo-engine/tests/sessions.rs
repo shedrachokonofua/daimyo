@@ -3382,3 +3382,86 @@ async fn org_tool_policies_refresh_idle_sessions_and_active_turns() {
     shutdown.cancel();
     engine.await.expect("stops");
 }
+
+/// A journal without turn tags has no turn boundaries: a fork below the
+/// parent's latest turn is refused, rather than restoring the parent's later
+/// turns as the fork's state (§8.7). A fork at the latest turn cuts nothing
+/// and goes ahead.
+#[tokio::test]
+async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    send(&sessions, &harness, &created.id, 2).await;
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    // A journal written before turn tags: its state chain carries no turn.
+    let parent_prefix =
+        daimyo_archive::journal::session_prefix("marrow", "marrow", created.id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let manifest = json!({
+        "version": 1,
+        "lastSequence": 4,
+        "segments": [],
+        "chains": [{
+            "generation": 1,
+            "base": {"key": format!("{parent_prefix}state/base-1.tar.zst"), "bytes": 1, "sha256": "00"},
+            "increments": [{"key": format!("{parent_prefix}state/inc-1-1.tar.zst"), "bytes": 1, "sha256": "01"}]
+        }],
+        "updated": "2026-10-10T00:00:00Z"
+    });
+    daimyo_archive::journal::write_object(
+        &stores,
+        "daimyo-dev",
+        &format!("{parent_prefix}manifest.json"),
+        bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+    )
+    .await
+    .expect("the manifest is written");
+
+    let refused = sessions
+        .fork(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::fork::ForkSession {
+                at_turn: Some(1),
+                idempotency_key: "fork-untagged-1".into(),
+            },
+        )
+        .await
+        .expect_err("a fork below the latest turn is refused");
+    assert_eq!(refused.kind, ProblemKind::Conflict, "{refused:?}");
+    assert_eq!(
+        refused.detail.as_deref(),
+        Some("the session's journal has no turn boundaries; this agent cannot be forked at a turn")
+    );
+
+    let latest = sessions
+        .fork(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::fork::ForkSession {
+                at_turn: Some(2),
+                idempotency_key: "fork-untagged-2".into(),
+            },
+        )
+        .await
+        .expect("a fork at the latest turn cuts nothing and is allowed");
+    assert_eq!(latest.state, SessionState::Cold);
+    assert_eq!(harness.row(&latest.id).await.forked_at_turn, Some(2));
+}

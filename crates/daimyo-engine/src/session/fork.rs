@@ -30,6 +30,11 @@ use super::{
 };
 use crate::deps::EngineDeps;
 
+/// The `conflict` a fork below the parent's latest turn gets from a journal
+/// without turn tags (§8.7).
+const NO_TURN_BOUNDARIES: &str =
+    "the session's journal has no turn boundaries; this agent cannot be forked at a turn";
+
 /// The body of `POST /v1/sessions/{id}:fork` (§8.7).
 pub struct ForkSession {
     /// The parent turn the fork's context ends at; the parent's last queued
@@ -114,12 +119,32 @@ impl Sessions {
         }
 
         // The journal up to the fork point, written before the row so a fork
-        // that commits always has its manifest.
+        // that commits always has its manifest (§8.7). A fork below the
+        // latest turn cuts the parent's state at its turn, which only the
+        // journal's turn tags allow: without them the fork is refused.
         let forked_id = SessionId::generate();
         let parent_prefix = journal::session_prefix(&parent.project, &parent.agent, id.as_str());
         let fork_prefix =
             journal::session_prefix(&parent.project, &parent.agent, forked_id.as_str());
-        let _forked = fork_manifest(deps, &parent, &parent_prefix, &fork_prefix, at_turn).await;
+        let below_latest = at_turn < count;
+        let parent_manifest = match parent_journal(deps, &parent, &parent_prefix).await {
+            Ok(journal) => journal,
+            // A fork at the latest turn cuts nothing, so an unreadable journal
+            // costs only the manifest.
+            Err(_) if !below_latest => None,
+            Err(problem) => return Err(problem),
+        };
+        if below_latest
+            && !parent_manifest
+                .as_ref()
+                .is_some_and(|(_, manifest)| manifest.has_turn_tags())
+        {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(NO_TURN_BOUNDARIES));
+        }
+        if let Some((bucket, manifest)) = &parent_manifest {
+            write_fork_manifest(deps, bucket, manifest, &fork_prefix, at_turn, below_latest)
+                .await?;
+        }
 
         let checkpoint = checkpoint_at(deps, &turns, at_turn).await;
         let lifetime = Duration::from_secs(parent.max_lifetime_s.max(0) as u64);
@@ -207,32 +232,62 @@ impl Sessions {
     }
 }
 
-/// The parent's journal manifest filtered to `at_turn`, written under the
-/// fork's prefix; `None` when the parent has no journal (nothing to filter).
-async fn fork_manifest(
+/// The parent's journal manifest and the bucket it lives in; `None` when the
+/// parent has no journal (no archive, no org bucket, or no manifest yet). A
+/// manifest that cannot be read or parsed is `unavailable`: a fork must not
+/// mistake an unreadable journal for an absent one (§8.7).
+async fn parent_journal(
     deps: &Arc<EngineDeps>,
     parent: &sessions::SessionRow,
     parent_prefix: &str,
+) -> Result<Option<(String, Manifest)>, Problem> {
+    let Some(archive) = deps.archive.as_ref() else {
+        return Ok(None);
+    };
+    let Some(bucket) = parent_bucket(deps, parent).await else {
+        return Ok(None);
+    };
+    let key = format!("{parent_prefix}{MANIFEST_KEY}");
+    let Some(bytes) = journal::read_object(archive.stores(), &bucket, &key)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    let manifest = serde_json::from_slice(&bytes).map_err(|err| {
+        unavailable(format!(
+            "the parent's journal manifest did not parse: {err}"
+        ))
+    })?;
+    Ok(Some((bucket, manifest)))
+}
+
+/// Writes the fork's manifest: the parent's journal filtered to `at_turn`,
+/// under the fork's prefix (§8.7). A failed write fails a fork below the
+/// latest turn, where the parent's saved snapshot would otherwise restore
+/// later turns; at the latest turn the snapshot is the right state, so the
+/// write is logged and the fork goes on without it.
+async fn write_fork_manifest(
+    deps: &Arc<EngineDeps>,
+    bucket: &str,
+    parent: &Manifest,
     fork_prefix: &str,
     at_turn: u32,
-) -> Option<Manifest> {
-    let archive = deps.archive.as_ref()?;
-    let bucket = parent_bucket(deps, parent).await?;
-    let manifest = crate::journal::read_manifest(deps, &bucket, parent_prefix).await?;
-    let forked = manifest.forked(at_turn);
-    let body = serde_json::to_vec(&forked).expect("a manifest serializes");
-    if let Err(error) = daimyo_archive::journal::write_object(
-        archive.stores(),
-        &bucket,
-        &format!("{fork_prefix}{MANIFEST_KEY}"),
-        body.into(),
-    )
-    .await
-    {
-        tracing::warn!(%error, fork = %fork_prefix, "writing the fork's journal manifest failed");
-        return None;
+    below_latest: bool,
+) -> Result<(), Problem> {
+    let Some(archive) = deps.archive.as_ref() else {
+        return Ok(());
+    };
+    let body = serde_json::to_vec(&parent.forked(at_turn)).expect("a manifest serializes");
+    let key = format!("{fork_prefix}{MANIFEST_KEY}");
+    match journal::write_object(archive.stores(), bucket, &key, body.into()).await {
+        Ok(()) => Ok(()),
+        Err(error) if below_latest => Err(unavailable(error)),
+        Err(error) => {
+            tracing::warn!(%error, fork = %fork_prefix, "writing the fork's journal manifest failed");
+            Ok(())
+        }
     }
-    Some(forked)
 }
 
 /// The org bucket of a session's org row.
