@@ -284,7 +284,27 @@ impl Supervisor {
         // A durable task journals from its first launch: the journal is the
         // recovery point a later resume restores (§8.7).
         let grants = self.with_journal_sink(grants, 1, None).await;
-        let spec = self.launch_spec(grants, files, None);
+        // The memory mounts are resolved here for the same reason as the file
+        // inputs: a store may have gained documents since the task was
+        // admitted, and a relaunch fetches the versions current now (§11c.3).
+        let caller = row_act(&self.row)?.and_then(|actor| actor.chain().pop());
+        let memory = match crate::memory::resolve_mounts(
+            &self.deps,
+            &self.context.org,
+            &self.context.project,
+            &self.compiled.memory,
+            caller.as_deref(),
+        )
+        .await
+        {
+            Ok(memory) => memory,
+            Err(err) => {
+                return self
+                    .fail_start(format!("resolving the memory mounts failed: {err}"))
+                    .await;
+            }
+        };
+        let spec = self.launch_spec(grants, files, None, memory);
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
@@ -1235,7 +1255,12 @@ impl Supervisor {
                 }
             }
         };
-        let spec = self.launch_spec(grants, files, restore);
+        let spec = self.launch_spec(
+            grants,
+            files,
+            restore,
+            crate::memory::ResolvedMounts::default(),
+        );
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
@@ -1461,7 +1486,14 @@ impl Supervisor {
     /// transaction here, so a later failure cannot hide a live key.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
         let context = self.context.clone();
-        let grants = self.compiled.grants.clone();
+        // A memory mount is granted as an `s3` prefix, merged into the agent's
+        // own `s3` grant so the sidecar plans one S3 route (§9.1, §11c.3).
+        let caller = row_act(&self.row)?.and_then(|actor| actor.chain().pop());
+        let grants = crate::memory::with_memory_grants(
+            self.compiled.grants.clone(),
+            &self.compiled.memory,
+            caller.as_deref(),
+        );
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
@@ -1656,15 +1688,21 @@ impl Supervisor {
         grants: GrantsFile,
         files: Option<String>,
         journal_restore: Option<JournalRestore>,
+        memory: crate::memory::ResolvedMounts,
     ) -> LaunchSpec {
         // The sidecar journals through a read-only workspace mount; a pod
         // with a journal sink always gets it (§8.7).
         let journalled = grants.journal.is_some();
+        let env = agent_env(&self.context, &grants, &memory.pod, &self.trace);
+        let grants = match memory.sync {
+            Some(sync) => grants.with_memory(sync),
+            None => grants,
+        };
         LaunchSpec {
             task: self.context.clone(),
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
-            env: agent_env(&self.context, &grants, &self.trace),
+            env,
             grants,
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.deadline,
@@ -1673,6 +1711,7 @@ impl Supervisor {
             restore: None,
             journal_restore,
             files,
+            memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
         }
     }
@@ -1741,6 +1780,7 @@ where
 fn agent_env(
     context: &TaskContext,
     grants: &GrantsFile,
+    memory: &[daimyo_types::memory::PodMount],
     trace: &crate::TraceContext,
 ) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
@@ -1763,7 +1803,7 @@ fn agent_env(
     vars.insert(env::TRACEPARENT.to_owned(), trace.traceparent());
     // The task's local MCP endpoints (§9.1, §13.3): absent when it has no
     // `mcp` grants.
-    let names: Vec<&str> = grants
+    let mut names: Vec<&str> = grants
         .grants
         .iter()
         .filter_map(|grant| match grant {
@@ -1771,8 +1811,16 @@ fn agent_env(
             _ => None,
         })
         .collect();
+    // A task with memory mounts also gets the sidecar's own MCP endpoint,
+    // which serves `memory_search` over them (§11c.3).
+    if !memory.is_empty() {
+        names.push("daimyo");
+    }
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
+    }
+    if let Some(mounts) = daimyo_types::memory::pod_mounts_json(memory) {
+        vars.insert(env::MEMORY.to_owned(), mounts);
     }
     // One local reverse-proxy URL per `http` grant (§9.1, §13.3).
     vars.extend(env::http_grant_vars(&grants.grants));
@@ -1869,6 +1917,7 @@ mod tests {
         let env = super::agent_env(
             &context,
             &grants,
+            &[],
             &crate::TraceContext::for_task(&context.id),
         );
         assert_eq!(

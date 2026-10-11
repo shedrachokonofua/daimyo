@@ -33,6 +33,10 @@ pub struct GrantsFile {
     /// when neither the org nor the agent's harness sets any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_policies: Option<ToolPolicies>,
+    /// The memory stores the sidecar syncs (§11c.3); absent for a task or
+    /// session that attaches none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::memory::MemorySync>,
 }
 
 impl GrantsFile {
@@ -43,7 +47,14 @@ impl GrantsFile {
             grants,
             journal: None,
             tool_policies: None,
+            memory: None,
         }
+    }
+
+    /// Sets the memory stores the sidecar syncs (§11c.3).
+    pub fn with_memory(mut self, memory: crate::memory::MemorySync) -> Self {
+        self.memory = Some(memory);
+        self
     }
 
     /// Sets the journal sink (§8.7).

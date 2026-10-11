@@ -715,10 +715,20 @@ pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principa
     let Ok(compiled): Result<CompiledRevision, _> = serde_json::from_value(row.compiled) else {
         return AuthzContext::default();
     };
-    AuthzContext {
+    let mut context = AuthzContext {
         calls: compiled.calls,
         sandboxes: compiled.sandboxes,
+        ..AuthzContext::default()
+    };
+    // The stores the revision mounts are the task's memory grant: it reads
+    // every mount and writes only the ones attached `access: write` (§11c.3).
+    for mount in &compiled.memory {
+        context.memory.push(mount.store.clone());
+        if mount.access.is_write() {
+            context.memory_write.push(mount.store.clone());
+        }
     }
+    context
 }
 
 trait DecisionExt {

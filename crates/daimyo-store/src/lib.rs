@@ -17,6 +17,7 @@ pub mod grades;
 pub mod grants;
 pub mod idempotency;
 pub mod ledger;
+pub mod memory;
 pub mod mirror;
 pub mod orgs;
 pub mod outbox;

@@ -681,6 +681,7 @@ async fn seed_agent(
         }),
         config_contents: json!({"prompt": "be useful"}),
         content_hash: format!("hash-{AGENT}"),
+        memory: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::agents::upsert(conn, org.as_str(), project.as_str(), AGENT, &json!({}), 1)

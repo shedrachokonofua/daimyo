@@ -91,6 +91,9 @@ pub enum Error {
         /// Why it was rejected.
         source: std::io::Error,
     },
+    /// A `memory-sync` invocation was not valid.
+    #[error("invalid memory-sync invocation: {0}")]
+    MemoryRequest(String),
     /// `daimyo-sidecar conformance` started without one of its canary tokens.
     #[error("conformance mode needs a non-empty {name}")]
     MissingCanary {

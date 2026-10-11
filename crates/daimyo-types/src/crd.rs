@@ -1226,6 +1226,9 @@ pub struct AgentSpec {
     /// Durability of the agent's tasks (§8.7); absent means `onLost: fail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability: Option<DurabilitySpec>,
+    /// Memory stores attached to the agent's tasks and sessions (§11c.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::memory::MemoryMount>,
 }
 
 /// The contract version an `Agent` without `contract` runs (§13).

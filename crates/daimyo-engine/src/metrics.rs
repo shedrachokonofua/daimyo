@@ -26,7 +26,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 17] = [
+const INSTRUMENTS: [(&str, &str, &str); 22] = [
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -96,6 +96,31 @@ const INSTRUMENTS: [(&str, &str, &str); 17] = [
         "Schedule slots dropped by the missed-slot rule.",
         "counter",
     ),
+    (
+        "daimyo_memory_versions_total",
+        "Memory versions recorded by org and outcome.",
+        "counter",
+    ),
+    (
+        "daimyo_memory_sync_total",
+        "Memory mount syncs a pod's sidecar was asked for, by outcome.",
+        "counter",
+    ),
+    (
+        "daimyo_memory_index_total",
+        "Memory documents the search indexer handled, by outcome.",
+        "counter",
+    ),
+    (
+        "daimyo_memory_dreams_total",
+        "Memory consolidation runs by org and state.",
+        "counter",
+    ),
+    (
+        "daimyo_memory_search_duration_seconds",
+        "Hybrid memory search duration in seconds.",
+        "histogram",
+    ),
 ];
 /// One terminal task's metric labels and values (§15.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +153,11 @@ pub struct Metrics {
     workflow_steps_total: IntCounterVec,
     schedule_fires_total: IntCounterVec,
     schedule_slots_skipped_total: IntCounterVec,
+    memory_versions_total: IntCounterVec,
+    memory_sync_total: IntCounterVec,
+    memory_index_total: IntCounterVec,
+    memory_dreams_total: IntCounterVec,
+    memory_search_duration_seconds: HistogramVec,
     active_tasks: IntGaugeVec,
     active_sandboxes: IntGaugeVec,
     active_sessions: IntGaugeVec,
@@ -198,6 +228,46 @@ impl Metrics {
             prometheus::Opts::new(
                 "daimyo_schedule_slots_skipped_total",
                 "Schedule slots dropped by the missed-slot rule.",
+            ),
+            &["org"],
+        )
+        .expect("metric names are valid");
+        let memory_versions_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_memory_versions_total",
+                "Memory versions recorded by org and outcome.",
+            ),
+            &["org", "outcome"],
+        )
+        .expect("metric names are valid");
+        let memory_sync_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_memory_sync_total",
+                "Memory mount syncs a pod's sidecar was asked for, by outcome.",
+            ),
+            &["org", "outcome"],
+        )
+        .expect("metric names are valid");
+        let memory_index_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_memory_index_total",
+                "Memory documents the search indexer handled, by outcome.",
+            ),
+            &["org", "outcome"],
+        )
+        .expect("metric names are valid");
+        let memory_dreams_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_memory_dreams_total",
+                "Memory consolidation runs by org and state.",
+            ),
+            &["org", "state"],
+        )
+        .expect("metric names are valid");
+        let memory_search_duration_seconds = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "daimyo_memory_search_duration_seconds",
+                "Hybrid memory search duration in seconds.",
             ),
             &["org"],
         )
@@ -282,6 +352,10 @@ impl Metrics {
             schedule_fires_total.clone(),
             schedule_slots_skipped_total.clone(),
             outcome_grades_total.clone(),
+            memory_versions_total.clone(),
+            memory_sync_total.clone(),
+            memory_index_total.clone(),
+            memory_dreams_total.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -299,7 +373,11 @@ impl Metrics {
                 .register(Box::new(collector))
                 .expect("metric names are unique");
         }
-        for collector in [task_duration_seconds.clone(), outbox_lag_seconds.clone()] {
+        for collector in [
+            task_duration_seconds.clone(),
+            outbox_lag_seconds.clone(),
+            memory_search_duration_seconds.clone(),
+        ] {
             registry
                 .register(Box::new(collector))
                 .expect("metric names are unique");
@@ -314,6 +392,11 @@ impl Metrics {
             workflow_steps_total,
             schedule_fires_total,
             schedule_slots_skipped_total,
+            memory_versions_total,
+            memory_sync_total,
+            memory_index_total,
+            memory_dreams_total,
+            memory_search_duration_seconds,
             active_tasks,
             active_sandboxes,
             active_sessions,
@@ -401,6 +484,41 @@ impl Metrics {
         self.schedule_slots_skipped_total
             .with_label_values(&[org])
             .inc_by(skipped);
+    }
+
+    /// Records one memory version recorded, by outcome (§11c.3).
+    pub fn observe_memory_version(&self, org: &str, outcome: &str) {
+        self.memory_versions_total
+            .with_label_values(&[org, outcome])
+            .inc();
+    }
+
+    /// Records one memory mount sync the engine asked a sidecar for (§11c.3).
+    pub fn observe_memory_sync(&self, org: &str, outcome: &str) {
+        self.memory_sync_total
+            .with_label_values(&[org, outcome])
+            .inc();
+    }
+
+    /// Records one document the search indexer handled (§11c.3).
+    pub fn observe_memory_index(&self, org: &str, outcome: &str) {
+        self.memory_index_total
+            .with_label_values(&[org, outcome])
+            .inc();
+    }
+
+    /// Records a memory consolidation run reaching `state` (§11c.3).
+    pub fn observe_memory_dream(&self, org: &str, state: &str) {
+        self.memory_dreams_total
+            .with_label_values(&[org, state])
+            .inc();
+    }
+
+    /// Records how long a hybrid memory search took (§11c.3).
+    pub fn observe_memory_search(&self, org: &str, seconds: f64) {
+        self.memory_search_duration_seconds
+            .with_label_values(&[org])
+            .observe(seconds);
     }
 
     /// Sets the active-task gauge for `org`.
@@ -524,6 +642,11 @@ mod tests {
         metrics.observe_outbox_lag("o", 0.5);
         metrics.observe_schedule_fire("o", "agent", "fired");
         metrics.observe_schedule_slots_skipped("o", 2);
+        metrics.observe_memory_version("o", "written");
+        metrics.observe_memory_sync("o", "synced");
+        metrics.observe_memory_index("o", "indexed");
+        metrics.observe_memory_dream("o", "candidate");
+        metrics.observe_memory_search("o", 0.01);
         let body = metrics.render();
         for name in [
             "daimyo_tasks_total",
@@ -541,6 +664,11 @@ mod tests {
             "daimyo_outbox_failing_rows",
             "daimyo_schedule_fires_total",
             "daimyo_schedule_slots_skipped_total",
+            "daimyo_memory_versions_total",
+            "daimyo_memory_sync_total",
+            "daimyo_memory_index_total",
+            "daimyo_memory_dreams_total",
+            "daimyo_memory_search_duration_seconds",
         ] {
             assert!(body.contains(name), "metrics expose {name}");
         }

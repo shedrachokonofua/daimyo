@@ -1,0 +1,1182 @@
+//! Queries over the memory tables (§11c.3).
+//!
+//! A store's current content lives in `memory_documents`, one row per
+//! document, whose `current_version` allocates the next version number under
+//! the row lock: two writers that race on one document get two versions rather
+//! than one, which is what makes two mounts of one store safe.
+//! `memory_versions` is the immutable history — a deletion records a tombstone
+//! version — and the bodies live in the org bucket under
+//! `memory/.versions/<store>/<sha256>`.
+//!
+//! A document's identity includes its namespace: empty for a `shared` mount,
+//! `users/<caller sub>` for a `perUser` one, so one store keeps several
+//! people's memories apart.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::postgres::PgConnection;
+
+use crate::error::Result;
+/// Maps the columns every dream query selects into a [`DreamRow`].
+///
+/// `sqlx::query!` types each row privately, so the four dream queries share
+/// this instead of a trait or a hand-written row struct.
+macro_rules! dream_row {
+    ($row:expr) => {{
+        let row = $row;
+        DreamRow {
+            id: row.id,
+            org_id: row.org_id,
+            store: row.store,
+            project: row.project,
+            namespace: row.namespace,
+            state: row.state,
+            agent: row.agent,
+            task_id: row.task_id,
+            approval_id: row.approval_id,
+            since: row.since,
+            instructions: row.instructions,
+            candidate: row.candidate,
+            applied: row.applied,
+            error: row.error,
+            created_by: row.created_by,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }};
+}
+
+/// One memory store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreRow {
+    /// The store's name, unique inside the org.
+    pub name: String,
+    /// The project the store belongs to.
+    pub project: String,
+    /// What the store is for.
+    pub description: Option<String>,
+    /// Whether changed documents are embedded and made searchable.
+    pub search: bool,
+    /// The principal that created the store.
+    pub created_by: String,
+    /// When the store was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A store to create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewStore {
+    /// The store's name.
+    pub name: String,
+    /// The project the store belongs to.
+    pub project: String,
+    /// What the store is for.
+    pub description: Option<String>,
+    /// Whether the store is searchable.
+    pub search: bool,
+    /// The principal creating the store.
+    pub created_by: String,
+}
+
+/// Creates a store. Returns whether it was created: a name the org already
+/// has is left untouched, so the caller can answer `conflict` instead of
+/// taking another project's store over.
+pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStore) -> Result<bool> {
+    let inserted = sqlx::query_scalar!(
+        r#"
+        INSERT INTO memory_stores (org_id, name, project, description, search, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (org_id, name) DO NOTHING
+        RETURNING name
+        "#,
+        org_id,
+        store.name,
+        store.project,
+        store.description,
+        store.search,
+        store.created_by,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(inserted.is_some())
+}
+
+/// Creates a store on first use, keeping one that already exists (§11c.3).
+///
+/// A mount names a store and nothing else, so the first task that attaches it
+/// decides its project; later agents attach the same store whatever they say
+/// about it.
+pub async fn ensure_store(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+    project: &str,
+    created_by: &str,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO memory_stores (org_id, name, project, created_by)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (org_id, name) DO NOTHING
+        "#,
+        org_id,
+        name,
+        project,
+        created_by,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one store.
+pub async fn get_store(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+) -> Result<Option<StoreRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT name, project, description, search, created_by, created_at
+        FROM memory_stores
+        WHERE org_id = $1 AND name = $2
+        "#,
+        org_id,
+        name,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| StoreRow {
+        name: row.name,
+        project: row.project,
+        description: row.description,
+        search: row.search,
+        created_by: row.created_by,
+        created_at: row.created_at,
+    }))
+}
+
+/// Lists stores, optionally of one project, after `cursor`, at most `limit`.
+pub async fn list_stores(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: Option<&str>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<StoreRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT name, project, description, search, created_by, created_at
+        FROM memory_stores
+        WHERE org_id = $1
+          AND ($2::text IS NULL OR project = $2)
+          AND ($3::text IS NULL OR name > $3)
+        ORDER BY name
+        LIMIT $4
+        "#,
+        org_id,
+        project,
+        cursor,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StoreRow {
+            name: row.name,
+            project: row.project,
+            description: row.description,
+            search: row.search,
+            created_by: row.created_by,
+            created_at: row.created_at,
+        })
+        .collect())
+}
+
+/// Deletes a store and every row of its documents, versions, chunks and
+/// dreams. Returns whether the store existed. The version bodies go with the
+/// objects the caller deletes.
+pub async fn delete_store(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<bool> {
+    sqlx::query!(
+        "DELETE FROM memory_chunks WHERE org_id = $1 AND store = $2",
+        org_id,
+        name,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM memory_versions WHERE org_id = $1 AND store = $2",
+        org_id,
+        name,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM memory_documents WHERE org_id = $1 AND store = $2",
+        org_id,
+        name,
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM memory_dreams WHERE org_id = $1 AND store = $2",
+        org_id,
+        name,
+    )
+    .execute(&mut *conn)
+    .await?;
+    let removed = sqlx::query_scalar!(
+        "DELETE FROM memory_stores WHERE org_id = $1 AND name = $2 RETURNING name",
+        org_id,
+        name,
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(removed.is_some())
+}
+
+/// How many live documents a store holds, across every namespace (§17).
+pub async fn count_documents(conn: &mut PgConnection, org_id: &str, store: &str) -> Result<i64> {
+    let count = sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*)::bigint AS "count!"
+        FROM memory_documents
+        WHERE org_id = $1 AND store = $2 AND NOT deleted
+        "#,
+        org_id,
+        store,
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// One document's current state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentRow {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The namespace it lives in.
+    pub namespace: String,
+    /// The newest version's number.
+    pub current_version: i64,
+    /// The newest version's content hash; `None` on a tombstone.
+    pub sha256: Option<String>,
+    /// The newest version's size in bytes.
+    pub size_bytes: i64,
+    /// Whether the document is deleted.
+    pub deleted: bool,
+    /// The version the search index covers.
+    pub indexed_version: i64,
+    /// When the newest version was written.
+    pub updated_at: DateTime<Utc>,
+    /// When the document first appeared.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Reads one document, deleted or not.
+pub async fn get_document(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path: &str,
+) -> Result<Option<DocumentRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT path, namespace, current_version, sha256, size_bytes, deleted,
+               indexed_version, updated_at, created_at
+        FROM memory_documents
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4
+        "#,
+        org_id,
+        store,
+        namespace,
+        path,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| DocumentRow {
+        path: row.path,
+        namespace: row.namespace,
+        current_version: row.current_version,
+        sha256: row.sha256,
+        size_bytes: row.size_bytes,
+        deleted: row.deleted,
+        indexed_version: row.indexed_version,
+        updated_at: row.updated_at,
+        created_at: row.created_at,
+    }))
+}
+
+/// Lists a namespace's live documents whose path starts with `path_prefix`,
+/// after `cursor`, at most `limit`, by path.
+///
+/// A listing by `depth` folds the deeper paths into their directories, which
+/// the engine does over these rows: a store holds at most 10 000 documents
+/// (§17), so a namespace's paths are cheap to page through.
+pub async fn list_documents(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path_prefix: &str,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<DocumentRow>> {
+    let prefix = format!("{path_prefix}%");
+    let rows = sqlx::query!(
+        r#"
+        SELECT path, namespace, current_version, sha256, size_bytes, deleted,
+               indexed_version, updated_at, created_at
+        FROM memory_documents
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
+          AND NOT deleted
+          AND ($5::text IS NULL OR path > $5)
+        ORDER BY path
+        LIMIT $6
+        "#,
+        org_id,
+        store,
+        namespace,
+        prefix,
+        cursor,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DocumentRow {
+            path: row.path,
+            namespace: row.namespace,
+            current_version: row.current_version,
+            sha256: row.sha256,
+            size_bytes: row.size_bytes,
+            deleted: row.deleted,
+            indexed_version: row.indexed_version,
+            updated_at: row.updated_at,
+            created_at: row.created_at,
+        })
+        .collect())
+}
+
+/// One live document a mount fetches: its path, hash and size (§11c.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestEntry {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The current version's content hash.
+    pub sha256: String,
+    /// The current version's size in bytes.
+    pub size_bytes: i64,
+}
+
+/// A namespace's live documents, by path (§11c.3 mount fetch and baseline).
+pub async fn manifest(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+) -> Result<Vec<ManifestEntry>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT path, sha256, size_bytes
+        FROM memory_documents
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND NOT deleted
+        ORDER BY path
+        "#,
+        org_id,
+        store,
+        namespace,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(ManifestEntry {
+                path: row.path,
+                sha256: row.sha256?,
+                size_bytes: row.size_bytes,
+            })
+        })
+        .collect())
+}
+
+/// One immutable version of a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionRow {
+    /// The document's path.
+    pub path: String,
+    /// The namespace it lives in.
+    pub namespace: String,
+    /// The version number, counting from 1.
+    pub version: i64,
+    /// The body's hash; `None` on a deletion tombstone.
+    pub sha256: Option<String>,
+    /// The body's size in bytes.
+    pub size_bytes: i64,
+    /// Whether this version deletes the document.
+    pub deleted: bool,
+    /// The task that wrote it, when a task did.
+    pub task_id: Option<String>,
+    /// The session turn that wrote it, when a session did.
+    pub session_id: Option<String>,
+    /// The principal that wrote it.
+    pub author: String,
+    /// When it was written.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A version to record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewVersion {
+    /// The document's path.
+    pub path: String,
+    /// The namespace it lives in.
+    pub namespace: String,
+    /// The body's hash; `None` records a deletion.
+    pub sha256: Option<String>,
+    /// The body's size in bytes.
+    pub size_bytes: i64,
+    /// Whether this version deletes the document.
+    pub deleted: bool,
+    /// The task writing it.
+    pub task_id: Option<String>,
+    /// The session turn writing it.
+    pub session_id: Option<String>,
+    /// The principal writing it.
+    pub author: String,
+}
+
+/// Records a new version of a document and makes it the document's current
+/// one, in a single statement (§11c.3).
+///
+/// The version number comes from the document row's counter, so concurrent
+/// writers each get their own: the loser of the race waits on the row lock and
+/// then counts from the winner's committed version.
+pub async fn put_version(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    version: &NewVersion,
+) -> Result<VersionRow> {
+    let row = sqlx::query!(
+        r#"
+        WITH document AS (
+            INSERT INTO memory_documents
+                (org_id, store, namespace, path, current_version, sha256, size_bytes, deleted)
+            VALUES ($1, $2, $3, $4, 1, $5, $6, $7)
+            ON CONFLICT (org_id, store, namespace, path) DO UPDATE
+            SET current_version = memory_documents.current_version + 1,
+                sha256 = EXCLUDED.sha256,
+                size_bytes = EXCLUDED.size_bytes,
+                deleted = EXCLUDED.deleted,
+                updated_at = now()
+            RETURNING current_version
+        )
+        INSERT INTO memory_versions
+            (org_id, store, namespace, path, version, sha256, size_bytes, deleted,
+             task_id, session_id, author)
+        SELECT $1, $2, $3, $4, document.current_version, $5, $6, $7, $8, $9, $10
+        FROM document
+        RETURNING version, sha256, size_bytes, deleted, task_id, session_id, author, created_at
+        "#,
+        org_id,
+        store,
+        version.namespace,
+        version.path,
+        version.sha256,
+        version.size_bytes,
+        version.deleted,
+        version.task_id,
+        version.session_id,
+        version.author,
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(VersionRow {
+        path: version.path.clone(),
+        namespace: version.namespace.clone(),
+        version: row.version,
+        sha256: row.sha256,
+        size_bytes: row.size_bytes,
+        deleted: row.deleted,
+        task_id: row.task_id,
+        session_id: row.session_id,
+        author: row.author,
+        created_at: row.created_at,
+    })
+}
+
+/// Reads one version.
+pub async fn get_version(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path: &str,
+    version: i64,
+) -> Result<Option<VersionRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT version, sha256, size_bytes, deleted, task_id, session_id, author, created_at
+        FROM memory_versions
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4 AND version = $5
+        "#,
+        org_id,
+        store,
+        namespace,
+        path,
+        version,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| VersionRow {
+        path: path.to_owned(),
+        namespace: namespace.to_owned(),
+        version: row.version,
+        sha256: row.sha256,
+        size_bytes: row.size_bytes,
+        deleted: row.deleted,
+        task_id: row.task_id,
+        session_id: row.session_id,
+        author: row.author,
+        created_at: row.created_at,
+    }))
+}
+
+/// Where a version listing pages from: the row after the last one returned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionCursor {
+    /// The last row's write time.
+    pub created_at: DateTime<Utc>,
+    /// The last row's document path.
+    pub path: String,
+    /// The last row's version number.
+    pub version: i64,
+    /// The last row's namespace.
+    pub namespace: String,
+}
+
+/// Lists versions, newest first: one document when `path` is given, otherwise
+/// every document under `path_prefix`, at most `limit` after `cursor`.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_versions(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path: Option<&str>,
+    path_prefix: &str,
+    cursor: Option<VersionCursor>,
+    limit: i64,
+) -> Result<Vec<VersionRow>> {
+    let prefix = format!("{path_prefix}%");
+    let (cursor_at, cursor_path, cursor_version) = match &cursor {
+        Some(cursor) => (
+            Some(cursor.created_at),
+            Some(cursor.path.as_str()),
+            Some(cursor.version),
+        ),
+        None => (None, None, None),
+    };
+    let rows = sqlx::query!(
+        r#"
+        SELECT path, namespace, version, sha256, size_bytes, deleted,
+               task_id, session_id, author, created_at
+        FROM memory_versions
+        WHERE org_id = $1 AND store = $2 AND namespace = $3
+          AND ($4::text IS NULL OR path = $4)
+          AND path LIKE $5
+          AND ($6::timestamptz IS NULL
+               OR (created_at, path, version) < ($6, $7::text, $8::bigint))
+        ORDER BY created_at DESC, path DESC, version DESC
+        LIMIT $9
+        "#,
+        org_id,
+        store,
+        namespace,
+        path,
+        prefix,
+        cursor_at,
+        cursor_path,
+        cursor_version,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| VersionRow {
+            path: row.path,
+            namespace: row.namespace,
+            version: row.version,
+            sha256: row.sha256,
+            size_bytes: row.size_bytes,
+            deleted: row.deleted,
+            task_id: row.task_id,
+            session_id: row.session_id,
+            author: row.author,
+            created_at: row.created_at,
+        })
+        .collect())
+}
+
+/// One chunk to index: its text and, when the embedder answered, its vector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chunk {
+    /// The chunk's text.
+    pub content: String,
+    /// The chunk's embedding; empty when the embedder was unavailable, which
+    /// leaves the chunk searchable by full text alone.
+    pub embedding: Vec<f32>,
+}
+
+/// Replaces a document's chunks with the ones given (§11c.3 search).
+pub async fn replace_chunks(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path: &str,
+    version: i64,
+    chunks: Vec<Chunk>,
+) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM memory_chunks WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4",
+        org_id,
+        store,
+        namespace,
+        path,
+    )
+    .execute(&mut *conn)
+    .await?;
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        sqlx::query!(
+            r#"
+            INSERT INTO memory_chunks
+                (org_id, store, namespace, path, chunk, version, content, embedding)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+            org_id,
+            store,
+            namespace,
+            path,
+            index as i32,
+            version,
+            chunk.content,
+            &chunk.embedding,
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Removes a document's chunks. Returns how many went.
+pub async fn delete_chunks(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path: &str,
+) -> Result<u64> {
+    let removed = sqlx::query!(
+        "DELETE FROM memory_chunks WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4",
+        org_id,
+        store,
+        namespace,
+        path,
+    )
+    .execute(conn)
+    .await?;
+    Ok(removed.rows_affected())
+}
+
+/// A document whose search index lags its content, in a searchable store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unindexed {
+    /// The org the document belongs to.
+    pub org_id: String,
+    /// Its store.
+    pub store: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// Its path.
+    pub path: String,
+    /// The version the index must catch up to.
+    pub current_version: i64,
+    /// Whether the document is deleted, so its chunks go.
+    pub deleted: bool,
+}
+
+/// Documents the indexer owes, across every org, oldest change first.
+///
+/// The engine role bypasses row-level security, so this filters nothing by
+/// org: one loop indexes every searchable store (§6.5).
+pub async fn list_unindexed(conn: &mut PgConnection, limit: i64) -> Result<Vec<Unindexed>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT d.org_id AS "org_id!", d.store AS "store!", d.namespace AS "namespace!",
+               d.path AS "path!", d.current_version AS "current_version!", d.deleted AS "deleted!"
+        FROM memory_documents d
+        JOIN memory_stores s ON s.org_id = d.org_id AND s.name = d.store
+        WHERE s.search
+          AND (d.indexed_version < d.current_version OR (d.deleted AND d.indexed_version > 0))
+        ORDER BY d.updated_at
+        LIMIT $1
+        "#,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Unindexed {
+            org_id: row.org_id,
+            store: row.store,
+            namespace: row.namespace,
+            path: row.path,
+            current_version: row.current_version,
+            deleted: row.deleted,
+        })
+        .collect())
+}
+
+/// Records the version a document's chunks now cover.
+pub async fn set_indexed(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path: &str,
+    version: i64,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE memory_documents
+        SET indexed_version = $5
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4
+        "#,
+        org_id,
+        store,
+        namespace,
+        path,
+        version,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// One full-text hit: a chunk ranked by `ts_rank_cd`, with a snippet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LexicalHit {
+    /// The document's path.
+    pub path: String,
+    /// The chunk's index inside the document.
+    pub chunk: i32,
+    /// The document version the chunk covers.
+    pub version: i64,
+    /// The full-text rank.
+    pub rank: f64,
+    /// The highlighted snippet.
+    pub snippet: String,
+}
+
+/// The full-text pass of a hybrid search (§11c.3).
+pub async fn search_lexical(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path_prefix: &str,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<LexicalHit>> {
+    let prefix = format!("{path_prefix}%");
+    let rows = sqlx::query!(
+        r#"
+        SELECT path, chunk, version,
+               ts_rank_cd(tsv, websearch_to_tsquery('english', $5))::float8 AS "rank!",
+               ts_headline('english', content, websearch_to_tsquery('english', $5),
+                           'MaxFragments=2,MinWords=8,MaxWords=30') AS "snippet!"
+        FROM memory_chunks
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
+          AND tsv @@ websearch_to_tsquery('english', $5)
+        ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', $5)) DESC, path, chunk
+        LIMIT $6
+        "#,
+        org_id,
+        store,
+        namespace,
+        prefix,
+        query,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| LexicalHit {
+            path: row.path,
+            chunk: row.chunk,
+            version: row.version,
+            rank: row.rank,
+            snippet: row.snippet,
+        })
+        .collect())
+}
+
+/// One vector hit: a chunk ranked by cosine similarity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorHit {
+    /// The document's path.
+    pub path: String,
+    /// The chunk's index inside the document.
+    pub chunk: i32,
+    /// The document version the chunk covers.
+    pub version: i64,
+    /// The cosine similarity.
+    pub score: f64,
+    /// The start of the chunk, as a snippet of last resort.
+    pub snippet: String,
+}
+
+/// The vector pass of a hybrid search (§11c.3).
+///
+/// There is no ANN index — the platform's PostgreSQL ships no pgvector — so
+/// the cosine is computed over the store's chunks and the best `limit` come
+/// back. A chunk whose embedding is empty (the embedder was unavailable when
+/// it was indexed) or of another dimension is left out.
+pub async fn search_vector(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    namespace: &str,
+    path_prefix: &str,
+    limit: i64,
+    embedding: Vec<f32>,
+) -> Result<Vec<VectorHit>> {
+    let prefix = format!("{path_prefix}%");
+    let rows = sqlx::query!(
+        r#"
+        SELECT path, chunk, version,
+               (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
+                FROM unnest(embedding, $6::real[]) AS terms(x, y))::float8 AS "score!",
+               left(content, 240) AS "snippet!"
+        FROM memory_chunks
+        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
+          AND cardinality(embedding) = cardinality($6::real[])
+          AND cardinality(embedding) > 0
+        ORDER BY (SELECT COALESCE(SUM(x * y) / NULLIF(SQRT(SUM(x * x)) * SQRT(SUM(y * y)), 0), 0)
+                  FROM unnest(embedding, $6::real[]) AS terms(x, y)) DESC,
+                 path, chunk
+        LIMIT $5
+        "#,
+        org_id,
+        store,
+        namespace,
+        prefix,
+        limit,
+        &embedding,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| VectorHit {
+            path: row.path,
+            chunk: row.chunk,
+            version: row.version,
+            score: row.score,
+            snippet: row.snippet,
+        })
+        .collect())
+}
+
+/// One dream: a consolidation run of a store (§11c.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DreamRow {
+    /// The dream's id.
+    pub id: String,
+    /// The org it runs in.
+    pub org_id: String,
+    /// The store it consolidates.
+    pub store: String,
+    /// The project the store belongs to.
+    pub project: String,
+    /// The namespace it consolidates.
+    pub namespace: String,
+    /// `pending`, `running`, `candidate`, `applied`, `denied`, `failed` or
+    /// `canceled`.
+    pub state: String,
+    /// The dreamer agent that ran it.
+    pub agent: Option<String>,
+    /// The dreamer task, once started.
+    pub task_id: Option<String>,
+    /// The approval that gates the candidate set.
+    pub approval_id: Option<String>,
+    /// The start of the transcript window.
+    pub since: Option<DateTime<Utc>>,
+    /// What the requester asked the dreamer to look for.
+    pub instructions: Option<String>,
+    /// The candidate version set: `[{path, action, sizeBytes?, note?}]`.
+    pub candidate: Value,
+    /// How many documents applying it wrote.
+    pub applied: i64,
+    /// Why it failed.
+    pub error: Option<String>,
+    /// The principal that started it.
+    pub created_by: String,
+    /// When it was started.
+    pub created_at: DateTime<Utc>,
+    /// When it last changed.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A dream to record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewDream {
+    /// The dream's id.
+    pub id: String,
+    /// The org it runs in.
+    pub org_id: String,
+    /// The store it consolidates.
+    pub store: String,
+    /// The project the store belongs to.
+    pub project: String,
+    /// The namespace it consolidates.
+    pub namespace: String,
+    /// The start of the transcript window.
+    pub since: Option<DateTime<Utc>>,
+    /// What the dreamer should look for.
+    pub instructions: Option<String>,
+    /// The principal starting it.
+    pub created_by: String,
+}
+
+/// Records a new dream.
+pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO memory_dreams
+            (id, org_id, store, project, namespace, since, instructions, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        "#,
+        dream.id,
+        dream.org_id,
+        dream.store,
+        dream.project,
+        dream.namespace,
+        dream.since,
+        dream.instructions,
+        dream.created_by,
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads one dream of one org.
+pub async fn get_dream(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+) -> Result<Option<DreamRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
+               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+        FROM memory_dreams
+        WHERE org_id = $1 AND id = $2
+        "#,
+        org_id,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| dream_row!(row)))
+}
+
+/// Reads one dream in any org, for the loops that settle a dreamer task.
+pub async fn get_dream_by_id(conn: &mut PgConnection, id: &str) -> Result<Option<DreamRow>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
+               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+        FROM memory_dreams
+        WHERE id = $1
+        "#,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| dream_row!(row)))
+}
+
+/// Lists a store's dreams, newest first, after `cursor`.
+pub async fn list_dreams(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<DreamRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
+               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+        FROM memory_dreams
+        WHERE org_id = $1 AND store = $2 AND ($3::text IS NULL OR id < $3)
+        ORDER BY id DESC
+        LIMIT $4
+        "#,
+        org_id,
+        store,
+        cursor,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| dream_row!(row)).collect())
+}
+
+/// Moves a dream to a new state, recording the dreamer agent and task or why
+/// it failed.
+pub async fn set_dream_state(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+    state: &str,
+    agent: Option<&str>,
+    task_id: Option<&str>,
+    error: Option<&str>,
+) -> Result<bool> {
+    let updated = sqlx::query_scalar!(
+        r#"
+        UPDATE memory_dreams
+        SET state = $3,
+            agent = COALESCE($4, agent),
+            task_id = COALESCE($5, task_id),
+            error = $6,
+            updated_at = now()
+        WHERE org_id = $1 AND id = $2
+        RETURNING id
+        "#,
+        org_id,
+        id,
+        state,
+        agent,
+        task_id,
+        error,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(updated.is_some())
+}
+
+/// Records the candidate set a dreamer returned, and the approval that gates
+/// it when one was opened.
+pub async fn set_dream_candidate(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+    candidate: &Value,
+    approval_id: Option<&str>,
+    state: &str,
+) -> Result<bool> {
+    let updated = sqlx::query_scalar!(
+        r#"
+        UPDATE memory_dreams
+        SET candidate = $3,
+            approval_id = COALESCE($4, approval_id),
+            state = $5,
+            updated_at = now()
+        WHERE org_id = $1 AND id = $2
+        RETURNING id
+        "#,
+        org_id,
+        id,
+        candidate,
+        approval_id,
+        state,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(updated.is_some())
+}
+
+/// Records that a candidate set was applied, and how many documents it wrote.
+pub async fn set_dream_applied(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+    state: &str,
+    applied: i64,
+) -> Result<bool> {
+    let updated = sqlx::query_scalar!(
+        r#"
+        UPDATE memory_dreams
+        SET state = $3, applied = $4, updated_at = now()
+        WHERE org_id = $1 AND id = $2
+        RETURNING id
+        "#,
+        org_id,
+        id,
+        state,
+        applied,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(updated.is_some())
+}
+
+/// The dreams a task is the dreamer for: `(org, dream id)`.
+pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Vec<DreamTask>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT org_id, id FROM memory_dreams WHERE task_id = $1
+        "#,
+        task_id,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DreamTask {
+            org_id: row.org_id,
+            id: row.id,
+        })
+        .collect())
+}
+
+/// A dream and the org it runs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DreamTask {
+    /// The org.
+    pub org_id: String,
+    /// The dream's id.
+    pub id: String,
+}
+
+/// The dreams whose dreamer task has not reported, oldest first.
+pub async fn list_running_dreams(conn: &mut PgConnection, limit: i64) -> Result<Vec<DreamRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
+               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+        FROM memory_dreams
+        WHERE state = 'running'
+        ORDER BY created_at
+        LIMIT $1
+        "#,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| dream_row!(row)).collect())
+}

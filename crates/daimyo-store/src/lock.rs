@@ -57,6 +57,8 @@ pub enum LockKey {
     Schedules,
     /// The tool-approval sweep (§9.4).
     ToolApprovals,
+    /// The memory loops: the search indexer and the dream reconciler (§11c.3).
+    Memory,
 }
 
 impl LockKey {
@@ -71,6 +73,7 @@ impl LockKey {
             LockKey::SandboxReaper => 6,
             LockKey::Schedules => 7,
             LockKey::ToolApprovals => 8,
+            LockKey::Memory => 9,
         }
     }
 }

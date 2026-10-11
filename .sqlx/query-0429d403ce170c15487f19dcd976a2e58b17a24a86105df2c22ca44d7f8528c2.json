@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM memory_documents WHERE org_id = $1 AND store = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0429d403ce170c15487f19dcd976a2e58b17a24a86105df2c22ca44d7f8528c2"
+}

@@ -15,15 +15,21 @@ use crate::resource::Resource;
 
 /// Per-request facts the baseline policies read but no entity carries.
 ///
-/// `calls` and `sandboxes` come from the revision a `Task` principal pins
-/// (§7.4 rule 2): `calls` holds `agent.operation` strings, `sandboxes` holds
-/// sandbox class names. Both are empty for user and service principals.
+/// `calls`, `sandboxes` and the memory sets come from the revision a `Task`
+/// principal pins (§7.4 rule 2): `calls` holds `agent.operation` strings,
+/// `sandboxes` holds sandbox class names, and `memory` / `memory_write` hold
+/// the names of the stores mounted read and write (§11c.3). Every field is
+/// empty for user and service principals.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthzContext {
     /// Operations the task's revision allows it to invoke, as `agent.operation`.
     pub calls: Vec<String>,
     /// Sandbox classes the task's revision allows it to create.
     pub sandboxes: Vec<String>,
+    /// Memory stores mounted in the task's revision, which it may read.
+    pub memory: Vec<String>,
+    /// The mounted stores the task may write; a `read` mount is absent.
+    pub memory_write: Vec<String>,
 }
 
 /// One authorization request: who wants to do what to which resource.
@@ -66,6 +72,8 @@ fn context_json(context: &AuthzContext) -> Value {
     json!({
         "calls": context.calls,
         "sandboxes": context.sandboxes,
+        "memory": context.memory,
+        "memory_write": context.memory_write,
     })
 }
 
@@ -356,6 +364,35 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 &[("Org", org.as_str())],
             ),
         ],
+        Resource::MemoryStore {
+            org,
+            project,
+            name,
+            namespace,
+        } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            named_entity(
+                "MemoryStore",
+                name,
+                org.as_str(),
+                &[
+                    ("project", str_expr(project.as_str())),
+                    ("namespace", str_expr(namespace)),
+                    (
+                        "owner",
+                        str_expr(namespace.strip_prefix("users/").unwrap_or("")),
+                    ),
+                ],
+                &[("Org", org.as_str()), ("Project", project.as_str())],
+            ),
+        ],
         Resource::Session {
             org,
             project,
@@ -410,6 +447,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::Artifact { id, .. } => uid("Artifact", id),
         Resource::Dataset { name, .. } => uid("Dataset", name),
         Resource::File { key, .. } => uid("File", key),
+        Resource::MemoryStore { name, .. } => uid("MemoryStore", name),
         Resource::Session { session, .. } => uid("Session", session.as_str()),
     }
 }

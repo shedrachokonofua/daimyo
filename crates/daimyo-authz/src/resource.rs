@@ -135,6 +135,18 @@ pub enum Resource {
         /// The §11c.1 prefix the key lives under.
         prefix: String,
     },
+    /// A memory store (§11c.3).
+    MemoryStore {
+        /// The owning organization.
+        org: OrgName,
+        /// The project the store belongs to.
+        project: ProjectName,
+        /// The store's name.
+        name: String,
+        /// The namespace the request addresses: empty for a shared store,
+        /// `users/<caller sub>` for a per-user one.
+        namespace: String,
+    },
     /// A conversation session owned by a principal (§11a.5).
     Session {
         /// The owning organization.
@@ -198,6 +210,7 @@ impl fmt::Display for Resource {
             Self::Artifact { org, id, task } => write!(f, "orgs/{org}/tasks/{task}/artifacts/{id}"),
             Self::Dataset { org, name } => write!(f, "orgs/{org}/datasets/{name}"),
             Self::File { org, key, .. } => write!(f, "orgs/{org}/files/{key}"),
+            Self::MemoryStore { org, name, .. } => write!(f, "orgs/{org}/memory-stores/{name}"),
             Self::Session {
                 org,
                 project,

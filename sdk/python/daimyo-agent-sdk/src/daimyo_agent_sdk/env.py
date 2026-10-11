@@ -1,4 +1,4 @@
-"""Environment variables every agent container receives (spec §13.3).
+"""Environment variables every agent container receives (spec §13.3, §11c.3).
 
 No variable holds a secret. Accessors read the process environment at call
 time so tests can set them per case.
@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
+from typing import Any, Literal
 
 #: The task ID.
 TASK_ID = "DAIMYO_TASK_ID"
@@ -27,6 +29,56 @@ TRACEPARENT = "TRACEPARENT"
 #: "http://127.0.0.1:15006/<grant>/mcp"}]`` for the task's ``mcp`` grants;
 #: absent when the task has none (spec §13.3).
 MCP_SERVERS = "DAIMYO_MCP_SERVERS"
+#: The task's mounted memory stores, JSON ``[{"store", "path", "access",
+#: "scope", "description"?}]``, one entry per store the agent attaches;
+#: absent when it attaches none (spec §11c.3).
+MEMORY = "DAIMYO_MEMORY"
+
+
+@dataclass
+class MemoryMount:
+    """One memory store mounted in the pod (spec §11c.3).
+
+    ``path`` is the directory the store is mounted at, ``/memory/<store>``,
+    holding the store's documents as ordinary files. Daimyo versions what the
+    agent leaves there and, when ``access`` is ``write``, the sidecar writes
+    the changes back at the end of the task or turn, so a later task or
+    session of the same agent reads them. ``scope`` says whose documents
+    those are: ``shared`` is the whole store, ``perUser`` the caller's own
+    directory under it.
+    """
+
+    store: str
+    path: str
+    access: Literal["read", "write"]
+    scope: Literal["shared", "perUser"]
+    description: str | None = None
+
+    @classmethod
+    def parse(cls, entry: Any) -> MemoryMount | None:
+        """One ``DAIMYO_MEMORY`` entry, or ``None`` when it is not a mount."""
+        if not isinstance(entry, dict):
+            return None
+        store = entry.get("store")
+        path = entry.get("path")
+        access = entry.get("access")
+        scope = entry.get("scope")
+        description = entry.get("description")
+        if (
+            not isinstance(store, str)
+            or not isinstance(path, str)
+            or access not in ("read", "write")
+            or scope not in ("shared", "perUser")
+            or not (description is None or isinstance(description, str))
+        ):
+            return None
+        return cls(
+            store=store,
+            path=path,
+            access=access,
+            scope=scope,
+            description=description,
+        )
 
 
 def task_id() -> str | None:
@@ -97,3 +149,29 @@ def mcp_servers() -> list[dict[str, str]] | None:
     ):
         raise ValueError(f"{MCP_SERVERS} must be a JSON list of {{\"name\", \"url\"}} objects")
     return parsed
+
+
+def memory() -> list[MemoryMount] | None:
+    """The task's mounted memory stores from ``DAIMYO_MEMORY`` (spec §11c.3).
+
+    Returns ``None`` when the variable is absent and when it holds anything
+    other than a JSON list of mounts: unlike :func:`mcp_servers`, a value this
+    SDK cannot read is dropped rather than raised, so memory never fails the
+    task it was mounted for.
+    """
+    raw = os.environ.get(MEMORY)
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    mounts: list[MemoryMount] = []
+    for entry in parsed:
+        mount = MemoryMount.parse(entry)
+        if mount is None:
+            return None
+        mounts.append(mount)
+    return mounts

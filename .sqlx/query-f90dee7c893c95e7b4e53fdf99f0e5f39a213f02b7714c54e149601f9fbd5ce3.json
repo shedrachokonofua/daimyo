@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO memory_stores (org_id, name, project, created_by)\n        VALUES ($1, $2, $3, $4)\n        ON CONFLICT (org_id, name) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f90dee7c893c95e7b4e53fdf99f0e5f39a213f02b7714c54e149601f9fbd5ce3"
+}

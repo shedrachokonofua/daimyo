@@ -384,6 +384,7 @@ mod tests {
             grants,
             tool_policies: Some(policies),
             journal: None,
+            memory: None,
         }
     }
 

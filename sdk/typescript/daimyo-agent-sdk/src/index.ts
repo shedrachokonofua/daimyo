@@ -31,6 +31,7 @@ export {
   CONFIG,
   GIT_BASE_URL,
   MCP_SERVERS,
+  MEMORY,
   MODEL_BASE_URL,
   TASK_ID,
   TRACEPARENT,
@@ -40,12 +41,13 @@ export {
   gitBaseUrl,
   httpGrantUrl,
   mcpServers,
+  memory,
   modelBaseUrl,
   taskId,
   traceparent,
   workspace,
 } from "./env.ts";
-export type { McpServer } from "./env.ts";
+export type { McpServer, MemoryAccess, MemoryMount, MemoryScope } from "./env.ts";
 export {
   Artifact,
   Blocked,

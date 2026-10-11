@@ -15,6 +15,7 @@ use daimyo_types::crd::{
     WORKSPACE_MAX_BYTES,
 };
 use daimyo_types::ids::OperationName;
+use daimyo_types::memory::MemoryMount;
 use daimyo_types::tool_policy::ToolPolicyEntry;
 
 use crate::harness::{self, HarnessImages};
@@ -56,6 +57,12 @@ pub mod reason {
     /// A tool permission policy entry is malformed: an `auto` policy with no
     /// `when` rule, or an empty tool name (§9.4).
     pub const TOOL_POLICY_INVALID: &str = "ToolPolicyInvalid";
+    /// A `memory` store name is not a valid store name (§11c.3).
+    pub const MEMORY_STORE_INVALID: &str = "MemoryStoreInvalid";
+    /// One agent attaches the same memory store twice (§11c.3).
+    pub const DUPLICATE_MEMORY_STORE: &str = "DuplicateMemoryStore";
+    /// An agent attaches more memory stores than §17 allows.
+    pub const MEMORY_LIMIT: &str = "MemoryLimit";
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
     /// its `defaultTtl` exceeds its `maxTtl`.
     pub const LIMIT_EXCEEDED: &str = "LimitExceeded";
@@ -103,6 +110,12 @@ pub enum ConditionReason {
     DurabilityInvalid,
     /// A tool policy entry is malformed (§9.4).
     ToolPolicyInvalid,
+    /// A `memory` store name is not a valid store name (§11c.3).
+    MemoryStoreInvalid,
+    /// One agent attaches the same memory store twice (§11c.3).
+    DuplicateMemoryStore,
+    /// An agent attaches more memory stores than §17 allows.
+    MemoryLimit,
 }
 
 impl ConditionReason {
@@ -126,6 +139,9 @@ impl ConditionReason {
             Self::SecretOutsideOrg => reason::SECRET_OUTSIDE_ORG,
             Self::DurabilityInvalid => reason::DURABILITY_INVALID,
             Self::ToolPolicyInvalid => reason::TOOL_POLICY_INVALID,
+            Self::MemoryStoreInvalid => reason::MEMORY_STORE_INVALID,
+            Self::DuplicateMemoryStore => reason::DUPLICATE_MEMORY_STORE,
+            Self::MemoryLimit => reason::MEMORY_LIMIT,
         }
     }
 }
@@ -338,6 +354,9 @@ pub struct CompiledRevision {
     /// for a harness agent with every group off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_policies: Option<Vec<ToolPolicyEntry>>,
+    /// Memory stores attached to the agent's tasks and sessions (§11c.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<MemoryMount>,
     /// SHA-256 hex of the canonical JSON of the fields above.
     pub content_hash: String,
 }
@@ -450,6 +469,33 @@ pub async fn compile_revision(
         ));
     }
 
+    // A memory mount names a store the org bucket must be able to hold: one
+    // path segment under `memory/`, attached once, at most §17 of them (§11c.3).
+    if agent.memory.len() > daimyo_types::memory::MAX_MOUNTS {
+        conditions.push(not_ready(
+            ConditionReason::MemoryLimit,
+            format!(
+                "an agent attaches at most {} memory stores",
+                daimyo_types::memory::MAX_MOUNTS
+            ),
+        ));
+    }
+    let mut attached = BTreeSet::new();
+    for mount in &agent.memory {
+        if let Err(error) = daimyo_types::memory::validate_store(&mount.store) {
+            conditions.push(not_ready(
+                ConditionReason::MemoryStoreInvalid,
+                format!("memory store {:?}: {error}", mount.store),
+            ));
+        }
+        if !attached.insert(mount.store.clone()) {
+            conditions.push(not_ready(
+                ConditionReason::DuplicateMemoryStore,
+                format!("memory store {} is attached more than once", mount.store),
+            ));
+        }
+    }
+
     let mut operations = Vec::with_capacity(served.len());
     for operation in &served {
         match compile_operation(operation, schemas).await {
@@ -488,6 +534,7 @@ pub async fn compile_revision(
         sandboxes: agent.sandboxes.clone(),
         calls: agent.calls.clone(),
         durability: agent.durability,
+        memory: agent.memory.clone(),
         config: agent.config.clone(),
         config_contents,
         // One entry per enabled harness group (§9.4); image agents and a
@@ -817,6 +864,7 @@ mod tests {
             endpoints: BTreeMap::new(),
             sessions: None,
             durability: None,
+            memory: Vec::new(),
         }
     }
 

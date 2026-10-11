@@ -424,3 +424,59 @@ permit (
   action == Action::"schedule::run",
   resource is Workflow
 );
+
+// Memory stores (§11c.3): a user or service of the org reads, writes and
+// deletes memories and dreams a store. Rule 1 confines them to their own org,
+// and a `MemoryStore` is a child of its `Project`, so an org or project
+// `Policy` narrows these permits to one project. A task may read the stores
+// its revision mounts and write only the ones mounted `access: write`: the
+// mount is the grant, exactly as `calls` and `sandboxes` are for rule 2.
+@id("baseline-memory-user")
+permit (
+  principal is User,
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  resource is MemoryStore
+);
+
+@id("baseline-memory-service")
+permit (
+  principal is Service,
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  resource is MemoryStore
+);
+
+@id("baseline-memory-task-read")
+permit (
+  principal is Task,
+  action == Action::"memory::read",
+  resource is MemoryStore
+)
+when { context.memory.contains(resource.name) };
+
+@id("baseline-memory-task-write")
+permit (
+  principal is Task,
+  action == Action::"memory::write",
+  resource is MemoryStore
+)
+when { context.memory_write.contains(resource.name) };
+
+// A per-user namespace is that user's alone: the shared namespace (the empty
+// string) is everyone's, `users/<sub>` only the principal whose sub it names.
+// A task is not covered — the engine resolves its namespace from the caller it
+// acts for (§7.3), so a task never addresses one it was not mounted with.
+@id("baseline-memory-namespace")
+forbid (
+  principal is User,
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  resource is MemoryStore
+)
+unless { resource.owner == "" || resource.owner == principal.sub };
+
+@id("baseline-memory-namespace-service")
+forbid (
+  principal is Service,
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  resource is MemoryStore
+)
+unless { resource.owner == "" || resource.owner == principal.sub };

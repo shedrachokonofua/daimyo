@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT d.org_id AS \"org_id!\", d.store AS \"store!\", d.namespace AS \"namespace!\",\n               d.path AS \"path!\", d.current_version AS \"current_version!\", d.deleted AS \"deleted!\"\n        FROM memory_documents d\n        JOIN memory_stores s ON s.org_id = d.org_id AND s.name = d.store\n        WHERE s.search\n          AND (d.indexed_version < d.current_version OR (d.deleted AND d.indexed_version > 0))\n        ORDER BY d.updated_at\n        LIMIT $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "store!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "store"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "namespace!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "namespace"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "path!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "current_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "current_version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "deleted!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "deleted"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e745bc15eb41166a8299f93ed32488be939c5444a89bae89957e6a0f48597c53"
+}

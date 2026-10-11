@@ -130,7 +130,19 @@ pub(crate) async fn render(
         "tools": serde_json::to_value(&harness.tools).expect("harness tools serialize"),
         "operations": rendered_operations,
     });
-    if let Some(prompt) = system_prompt {
+    // A harness CLI reads no Daimyo contract, so its prompt names the mounts:
+    // which directories are memory, what each is for, and which are read-only
+    // (§11c.3).
+    let prompt = match (
+        system_prompt,
+        daimyo_types::memory::prompt_note(&agent.memory),
+    ) {
+        (Some(prompt), Some(note)) => Some(format!("{prompt}{note}")),
+        (Some(prompt), None) => Some(prompt),
+        (None, Some(note)) => Some(note.trim_start().to_owned()),
+        (None, None) => None,
+    };
+    if let Some(prompt) = prompt {
         document["systemPrompt"] = Value::String(prompt);
     }
     if !skills.is_empty() {

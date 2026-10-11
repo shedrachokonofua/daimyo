@@ -466,6 +466,7 @@ fn agent_spec() -> AgentSpec {
         endpoints: Default::default(),
         sessions: None,
         durability: None,
+        memory: Vec::new(),
     }
 }
 

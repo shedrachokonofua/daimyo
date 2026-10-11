@@ -12,9 +12,11 @@ import pytest
 from daimyo_agent_sdk import (
     Agent,
     Blocked,
+    MemoryMount,
     Text,
     http_grant_url,
     mcp_servers,
+    memory,
     model_base_url,
     task_id,
 )
@@ -393,6 +395,86 @@ def test_mcp_servers_invalid_json_raises(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("DAIMYO_MCP_SERVERS", '[{"name": "web"}]')
     with pytest.raises(ValueError, match="DAIMYO_MCP_SERVERS"):
         mcp_servers()
+
+
+MEMORY_JSON = [
+    {
+        "store": "notes",
+        "path": "/memory/notes",
+        "access": "write",
+        "scope": "shared",
+        "description": "What the agent has learned about marrow.",
+    },
+    {"store": "policy", "path": "/memory/policy", "access": "read", "scope": "perUser"},
+]
+MEMORY_MOUNTS = [
+    MemoryMount(
+        store="notes",
+        path="/memory/notes",
+        access="write",
+        scope="shared",
+        description="What the agent has learned about marrow.",
+    ),
+    MemoryMount(store="policy", path="/memory/policy", access="read", scope="perUser"),
+]
+
+
+def test_memory_mounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAIMYO_MEMORY", json.dumps(MEMORY_JSON))
+    assert memory() == MEMORY_MOUNTS
+    monkeypatch.setenv("DAIMYO_MEMORY", "[]")
+    assert memory() == []
+
+
+def test_memory_read_per_user_mount_keeps_its_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAIMYO_MEMORY", json.dumps([MEMORY_JSON[1]]))
+    mounts = memory()
+    assert mounts is not None
+    (mount,) = mounts
+    assert mount.store == "policy"
+    assert mount.path == "/memory/policy"
+    assert mount.access == "read"
+    assert mount.scope == "perUser"
+    assert mount.description is None
+
+
+def test_memory_absent_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DAIMYO_MEMORY", raising=False)
+    assert memory() is None
+
+
+def test_memory_invalid_json_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw in (
+        "not json",
+        '{"store": "notes"}',
+        '[{"store": "notes"}]',
+        '[{"store": "notes", "path": "/memory/notes", "access": "append",'
+        ' "scope": "shared"}]',
+        '[{"store": "notes", "path": "/memory/notes", "access": "write",'
+        ' "scope": "everyone"}]',
+        '[{"store": "notes", "path": "/memory/notes", "access": "write",'
+        ' "scope": "shared", "description": 7}]',
+    ):
+        monkeypatch.setenv("DAIMYO_MEMORY", raw)
+        assert memory() is None
+
+
+def test_context_memory_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = TaskContext(
+        TaskScope.model_validate(TASK),
+        {},
+        job=False,
+        events=asyncio.Queue(),
+        cancel=asyncio.Event(),
+        task_id="t",
+    )
+    monkeypatch.setenv("DAIMYO_MEMORY", json.dumps(MEMORY_JSON))
+    assert ctx.memory == MEMORY_MOUNTS
+    monkeypatch.delenv("DAIMYO_MEMORY")
+    assert ctx.memory is None
+
 
 async def test_job_mode_hides_model_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMYO_MODEL_BASE_URL", "http://127.0.0.1:15001/v1")

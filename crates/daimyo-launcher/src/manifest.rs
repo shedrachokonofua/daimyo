@@ -12,9 +12,11 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use sha2::{Digest, Sha256};
 
 use daimyo_types::contract::env;
 use daimyo_types::grants::GrantsFile;
+use daimyo_types::memory::MEMORY_ROOT;
 
 use crate::spec::{JournalRestore, KataConfig, LaunchSpec};
 
@@ -79,6 +81,18 @@ const RESTORE_CONTAINER: &str = "restore-workspace";
 const RESTORE_JOURNAL_CONTAINER: &str = "restore-journal";
 /// Name of the init container that fetches a task's file inputs (§11c.2).
 pub const INPUTS_CONTAINER: &str = "fetch-inputs";
+/// Name of the init container that fetches the mounted memory stores (§11c.3).
+pub const MEMORY_CONTAINER: &str = "fetch-memory";
+/// Prefix of a memory store's volume name (§11c.3).
+const MEMORY_VOLUME_PREFIX: &str = "mem-";
+/// Longest store-name part of a memory volume name: with the prefix, the
+/// separator and the four checksum digits the whole stays inside the 63
+/// characters a DNS-1123 label allows.
+const MEMORY_VOLUME_STORE_CHARS: usize = 51;
+/// Size cap of one memory store's emptyDir: what a mount may fetch at most,
+/// [`daimyo_types::memory::MAX_MOUNT_BYTES`] (256 MiB, §17) — the engine
+/// refuses a larger fetch, so the volume can never overflow.
+const MEMORY_VOLUME_SIZE: &str = "256Mi";
 
 /// Grace added to the task deadline for `activeDeadlineSeconds` (§8.3).
 const DEADLINE_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(300);
@@ -171,6 +185,7 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
                 .collect(),
         )
     };
+    let memory = memory_volumes(spec);
     let mut init = Vec::new();
     if spec.restore.is_some() {
         init.push(restore(cfg, &sidecar_image, spec));
@@ -178,15 +193,19 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     if let Some(journal) = &spec.journal_restore {
         init.push(restore_journal(cfg, &sidecar_image, journal));
     }
+    if spec.memory_fetch.is_some() {
+        init.push(fetch_memory(cfg, &sidecar_image, spec, &memory));
+    }
     if spec.files.is_some() {
         init.push(fetch_inputs(cfg, &sidecar_image, spec));
     }
-    init.push(sidecar(cfg, &sidecar_image, spec));
+    init.push(sidecar(cfg, &sidecar_image, spec, &memory));
     let mut volumes = vec![
         grants_volume(spec),
         config_volume(spec),
         workspace_volume(spec),
     ];
+    volumes.extend(memory.iter().map(memory_volume));
     if spec.workspace_readonly_in_sidecar
         || spec.restore.is_some()
         || spec.journal_restore.is_some()
@@ -205,7 +224,7 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
             image_pull_secrets: pull_secrets,
             security_context: Some(pod_security_context()),
             init_containers: Some(init),
-            containers: vec![agent(spec, cfg)],
+            containers: vec![agent(spec, cfg, &memory)],
             volumes: Some(volumes),
             ..PodSpec::default()
         }),
@@ -230,7 +249,7 @@ fn pod_security_context() -> PodSecurityContext {
     }
 }
 
-fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
+fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVolume]) -> Container {
     let mut mounts = vec![VolumeMount {
         name: GRANTS_VOLUME.to_owned(),
         mount_path: GRANTS_MOUNT.to_owned(),
@@ -248,6 +267,17 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
             name: SPOOL_VOLUME.to_owned(),
             mount_path: SPOOL_MOUNT.to_owned(),
             read_only: Some(false),
+            ..VolumeMount::default()
+        });
+    }
+    for volume in memory.iter().filter(|volume| volume.write) {
+        mounts.push(VolumeMount {
+            name: volume.name.clone(),
+            mount_path: volume.dir.clone(),
+            // The sidecar only reads a writable mount, to diff it against the
+            // fetch baseline and sync it back; a read-access store never
+            // syncs, so the sidecar does not mount it at all (§11c.3).
+            read_only: Some(true),
             ..VolumeMount::default()
         });
     }
@@ -333,6 +363,50 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
     }
 }
 
+/// Init container that fetches the mounted memory stores' documents before
+/// the agent starts (§11c.3).
+///
+/// It shares the sidecar image and writes into the stores' emptyDirs. The
+/// list is the JSON the engine presigned at launch: one `{"url", "path"}`
+/// per document, its path relative to `/memory`, so the container needs no
+/// credential of its own and cannot reach outside the URLs it was handed.
+/// Every store mounts read/write here, including a read-access one: the
+/// access guards what the agent may change, not what is fetched.
+fn fetch_memory(
+    cfg: &KataConfig,
+    image: &str,
+    spec: &LaunchSpec,
+    memory: &[MemoryVolume],
+) -> Container {
+    let list = spec.memory_fetch.clone().unwrap_or_default();
+    Container {
+        name: MEMORY_CONTAINER.to_owned(),
+        image: Some(image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(sidecar_argv(&[
+            "inputs",
+            "--list",
+            list.as_str(),
+            "--dir",
+            MEMORY_ROOT,
+        ])),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(
+            memory
+                .iter()
+                .map(|volume| VolumeMount {
+                    name: volume.name.clone(),
+                    mount_path: volume.dir.clone(),
+                    read_only: Some(false),
+                    ..VolumeMount::default()
+                })
+                .collect(),
+        ),
+        resources: Some(small_resources()),
+        ..Container::default()
+    }
+}
+
 /// Init container that replays a journal chain before the agent starts (§8.7).
 ///
 /// It shares the sidecar image and writes into the workspace emptyDir; the
@@ -413,7 +487,7 @@ fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
     }
 }
 
-fn agent(spec: &LaunchSpec, cfg: &KataConfig) -> Container {
+fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Container {
     let env = spec
         .env
         .iter()
@@ -424,6 +498,28 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig) -> Container {
             value_from: None,
         })
         .collect();
+    let mut mounts = vec![
+        VolumeMount {
+            name: CONFIG_VOLUME.to_owned(),
+            mount_path: CONFIG_MOUNT.to_owned(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        },
+        VolumeMount {
+            name: WORKSPACE_VOLUME.to_owned(),
+            mount_path: WORKSPACE_MOUNT.to_owned(),
+            ..VolumeMount::default()
+        },
+    ];
+    for volume in memory {
+        mounts.push(VolumeMount {
+            name: volume.name.clone(),
+            mount_path: volume.dir.clone(),
+            // A read-access store stays read-only for the agent (§11c.3).
+            read_only: Some(!volume.write),
+            ..VolumeMount::default()
+        });
+    }
     Container {
         name: AGENT_CONTAINER.to_owned(),
         image: Some(spec.image.clone()),
@@ -432,19 +528,7 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig) -> Container {
         ports: Some(vec![container_port(cfg.agent_port)]),
         readiness_probe: Some(http_probe("/readyz", cfg.agent_port)),
         security_context: Some(restricted_security_context()),
-        volume_mounts: Some(vec![
-            VolumeMount {
-                name: CONFIG_VOLUME.to_owned(),
-                mount_path: CONFIG_MOUNT.to_owned(),
-                read_only: Some(true),
-                ..VolumeMount::default()
-            },
-            VolumeMount {
-                name: WORKSPACE_VOLUME.to_owned(),
-                mount_path: WORKSPACE_MOUNT.to_owned(),
-                ..VolumeMount::default()
-            },
-        ]),
+        volume_mounts: Some(mounts),
         resources: Some(ResourceRequirements {
             requests: Some(quantities(&spec.resources.cpu, &spec.resources.memory)),
             limits: Some(quantities(&spec.resources.cpu, &spec.resources.memory)),
@@ -589,6 +673,67 @@ fn spool_volume() -> Volume {
     Volume {
         name: SPOOL_VOLUME.to_owned(),
         empty_dir: Some(EmptyDirVolumeSource::default()),
+        ..Volume::default()
+    }
+}
+
+/// One mounted memory store as the pod's containers see it (§11c.3).
+struct MemoryVolume {
+    /// The volume's derived DNS-1123 name.
+    name: String,
+    /// Where the store is mounted, `/memory/<store>`.
+    dir: String,
+    /// Whether the agent container writes the mount.
+    write: bool,
+}
+
+/// The memory volumes of a launch, one per mount in the grants file
+/// (§11c.3): `spec.grants.memory.mounts` is the single source of truth for
+/// which stores the pod carries and how the agent may use them.
+fn memory_volumes(spec: &LaunchSpec) -> Vec<MemoryVolume> {
+    let Some(memory) = spec.grants.memory.as_ref() else {
+        return Vec::new();
+    };
+    memory
+        .mounts
+        .iter()
+        .map(|mount| MemoryVolume {
+            name: memory_volume_name(&mount.store),
+            dir: mount.dir.clone(),
+            write: mount.access.is_write(),
+        })
+        .collect()
+}
+
+/// The volume name of one mounted store (§11c.3).
+///
+/// Kubernetes volume names are DNS-1123 labels of at most 63 characters, but
+/// a store name may already be 63 characters long, so the name is derived:
+/// `mem-`, the store truncated to 51 characters, a `-` and the first four
+/// hex digits of the store name's sha256. Store names are validated
+/// `[a-z0-9-]` starting and ending alphanumeric
+/// ([`daimyo_types::memory::validate_store`]), so the result is always a
+/// valid label ending in a hex digit; it depends on the store name alone, so
+/// a relaunch names the volume the same, and the checksum keeps two stores
+/// that share the kept prefix apart.
+pub(crate) fn memory_volume_name(store: &str) -> String {
+    let digest = Sha256::digest(store.as_bytes());
+    let head: String = store.chars().take(MEMORY_VOLUME_STORE_CHARS).collect();
+    format!(
+        "{MEMORY_VOLUME_PREFIX}{head}-{:02x}{:02x}",
+        digest[0], digest[1]
+    )
+}
+
+/// The emptyDir holding one fetched memory store (§11c.3), capped at
+/// [`MEMORY_VOLUME_SIZE`].
+fn memory_volume(volume: &MemoryVolume) -> Volume {
+    Volume {
+        name: volume.name.clone(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity(MEMORY_VOLUME_SIZE.to_owned())),
+            ..EmptyDirVolumeSource::default()
+        }),
         ..Volume::default()
     }
 }

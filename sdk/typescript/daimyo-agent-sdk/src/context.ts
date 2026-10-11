@@ -1,7 +1,7 @@
 /** The per-task context an operation handler receives (spec §13.2, §13.4). */
 
-import { mcpServers, modelBaseUrl } from "./env.ts";
-import type { McpServer } from "./env.ts";
+import { mcpServers, memory, modelBaseUrl } from "./env.ts";
+import type { McpServer, MemoryMount } from "./env.ts";
 import type { AgentEvent, Trigger } from "./events.ts";
 /** The agent's last `checkpoint` event state (spec §11a.4). */
 export type SessionCheckpoint = {
@@ -206,6 +206,18 @@ export class TaskContext {
   /** The task's MCP servers, or `undefined` when the task has none (spec §13.3). */
   get mcpServers(): McpServer[] | undefined {
     return mcpServers();
+  }
+
+  /**
+   * The task's mounted memory stores, or `undefined` when it has none (§11c.3).
+   *
+   * A mount is a directory under `/memory` — `/memory/<store>` — holding the
+   * store's markdown documents. Their contents are versioned by Daimyo, and a
+   * `write` mount is written back at the end of the task or turn, so what the
+   * agent leaves there is what its later tasks and sessions read.
+   */
+  get memory(): MemoryMount[] | undefined {
+    return memory();
   }
 
   /**

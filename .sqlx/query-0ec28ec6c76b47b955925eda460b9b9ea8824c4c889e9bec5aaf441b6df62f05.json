@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM memory_chunks WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0ec28ec6c76b47b955925eda460b9b9ea8824c4c889e9bec5aaf441b6df62f05"
+}

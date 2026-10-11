@@ -674,6 +674,7 @@ impl SandboxService {
         Ok(AuthzContext {
             calls: permits.calls,
             sandboxes: permits.sandboxes,
+            ..AuthzContext::default()
         })
     }
 

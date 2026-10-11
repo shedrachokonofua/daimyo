@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT path, chunk, version,\n               ts_rank_cd(tsv, websearch_to_tsquery('english', $5))::float8 AS \"rank!\",\n               ts_headline('english', content, websearch_to_tsquery('english', $5),\n                           'MaxFragments=2,MinWords=8,MaxWords=30') AS \"snippet!\"\n        FROM memory_chunks\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND tsv @@ websearch_to_tsquery('english', $5)\n        ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', $5)) DESC, path, chunk\n        LIMIT $6\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_chunks",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "chunk",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "memory_chunks",
+            "name": "chunk"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "memory_chunks",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rank!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "snippet!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "8ccca8c5cd9e98aeb1dee36208c7ed9ac5fd00e96251121a577f71978d4c416b"
+}

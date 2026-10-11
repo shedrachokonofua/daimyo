@@ -226,3 +226,72 @@ impl KeyInfoResponse {
         info.spend.or(info.total_spend)
     }
 }
+
+/// Embeds text at a model gateway (§11c.3).
+///
+/// Memory search indexes documents and queries through the gateway's
+/// embedding alias. The broker already holds the gateway's admin credential,
+/// so the indexer reaches it through this port and never sees a key.
+#[async_trait]
+pub trait Embedder: Send + Sync {
+    /// Returns one vector per input text, in the input's order.
+    async fn embed(&self, model: &str, input: &[String]) -> Result<Vec<Vec<f32>>>;
+}
+
+/// Body of `POST /embeddings`.
+#[derive(Serialize)]
+struct EmbeddingsBody<'a> {
+    model: &'a str,
+    input: &'a [String],
+}
+
+/// The fields of an `/embeddings` response the indexer keeps.
+#[derive(Deserialize)]
+struct EmbeddingsResponse {
+    #[serde(default)]
+    data: Vec<EmbeddingItem>,
+}
+
+/// One embedding of an `/embeddings` response.
+#[derive(Deserialize)]
+struct EmbeddingItem {
+    /// The input's position, which a gateway may answer out of order.
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    embedding: Vec<f32>,
+}
+
+#[async_trait]
+impl Embedder for LiteLlm {
+    async fn embed(&self, model: &str, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = self.endpoint("embeddings")?;
+        let body = EmbeddingsBody { model, input };
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(self.admin_key.expose())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("embeddings returned {status}")));
+        }
+        let answered: EmbeddingsResponse = response
+            .json()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let mut items: Vec<(usize, Vec<f32>)> = answered
+            .data
+            .into_iter()
+            .map(|item| (item.index, item.embedding))
+            .collect();
+        items.sort_by_key(|(index, _)| *index);
+        Ok(items.into_iter().map(|(_, vector)| vector).collect())
+    }
+}

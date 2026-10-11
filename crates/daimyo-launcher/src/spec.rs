@@ -46,6 +46,12 @@ pub struct LaunchSpec {
     /// lands at, as JSON `[{"url", "path"}]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<String>,
+    /// Memory store documents fetched into `/memory` before the agent starts
+    /// (§11c.3): each entry is a presigned GET and the path it lands at,
+    /// relative to `/memory`, as JSON `[{"url", "path"}]`. A different field
+    /// from `files`, so a session's typed mount list can grow later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fetch: Option<String>,
     /// Mount `/workspace` read-only into the sidecar so it can snapshot it.
     ///
     /// Session pods set this; one-shot tasks leave the sidecar off the workspace.
@@ -86,6 +92,10 @@ impl std::fmt::Debug for LaunchSpec {
                 &self.journal_restore.as_ref().map(|_| "<urls>"),
             )
             .field("files", &self.files.as_ref().map(|_| "<files>"))
+            .field(
+                "memory_fetch",
+                &self.memory_fetch.as_ref().map(|_| "<memory_fetch>"),
+            )
             .field(
                 "workspace_readonly_in_sidecar",
                 &self.workspace_readonly_in_sidecar,

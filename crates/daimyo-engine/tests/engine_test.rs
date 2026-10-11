@@ -832,6 +832,7 @@ async fn seed_operation(
         }),
         config_contents: json!({"prompt": "be useful"}),
         content_hash: format!("hash-{agent}"),
+        memory: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::agents::upsert(conn, org.as_str(), project.as_str(), agent, &json!({}), 1)
@@ -2802,6 +2803,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
         }),
         config_contents: json!({"prompt": "be useful"}),
         content_hash: "hash-mcp-2".to_owned(),
+        memory: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::revisions::insert(&mut tx, ORG, AGENT, "r-2", "hash-mcp-2", &compiled)

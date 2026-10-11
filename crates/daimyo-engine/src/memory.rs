@@ -1,0 +1,2058 @@
+//! Memory stores: the store resource, its documents and versions, search, and
+//! the mount and sync of §11c.3.
+//!
+//! A store is a named directory of text documents in the org bucket. Its
+//! current content is `memory_documents`, its history `memory_versions`, and
+//! every version body is one content-addressed object under
+//! `memory/.versions/<store>/<sha256>` that only the engine writes.
+//!
+//! Two writers reach a store, and both go through [`put_version`]:
+//!
+//! * an API edit, restore or deletion ([`write_memory`], [`restore_memory`],
+//!   [`delete_memory`]), which writes the body itself;
+//! * a pod's sidecar, which uploads what changed in its mount to the store's
+//!   live prefix through its own `s3` grant and reports it here ([`sync`]).
+//!   The engine reads the uploaded object back and hashes it, so the recorded
+//!   version is what the bucket holds, not what the report claimed.
+//!
+//! A mount is fetched from version bodies rather than live keys: they are
+//! immutable, so a pod always starts on exactly the version the database
+//! names, whatever a previous pod left in the live prefix.
+//!
+//! [`put_version`]: daimyo_store::memory::put_version
+
+// `Problem` is the shared request error type, as in admission and the session
+// module: boxing it would churn every signature for no runtime gain.
+#![allow(clippy::result_large_err)]
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_config::CompiledRevision;
+use daimyo_launcher::Handle;
+use daimyo_store::memory as rows;
+use daimyo_types::crd::{GrantSpec, S3Grant};
+use daimyo_types::ids::{OrgName, ProjectName};
+use daimyo_types::memory::{
+    self, BaselineDoc, MemoryMount, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary,
+};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::path::Path as ObjectPath;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::deps::EngineDeps;
+
+/// How long a presigned mount fetch stays valid.
+const PRESIGN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How many documents a folded listing scans at most before it folds. A store
+/// holds at most [`memory::MAX_STORE_DOCS`] (§17), so this bounds the scan of
+/// a full store, not of a page.
+const FOLD_SCAN: i64 = 1_000;
+
+/// How many scan pages a folded listing reads at most.
+const FOLD_PAGES: usize = 10;
+
+/// A store to create (§11c.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateStore {
+    /// The store's name.
+    pub name: String,
+    /// The project the store belongs to.
+    pub project: ProjectName,
+    /// What the store is for.
+    pub description: Option<String>,
+    /// Whether changed documents are indexed for search.
+    pub search: bool,
+}
+
+/// One memory store as the API shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreView {
+    /// The store's name.
+    pub name: String,
+    /// The org it belongs to.
+    pub org: OrgName,
+    /// The project it belongs to.
+    pub project: ProjectName,
+    /// What the store is for.
+    pub description: Option<String>,
+    /// Whether the store is searchable.
+    pub search: bool,
+    /// How many live documents it holds.
+    pub documents: i64,
+    /// The principal that created it.
+    pub created_by: String,
+    /// When it was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One document, or one directory of a folded listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryView {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The namespace it lives in.
+    pub namespace: String,
+    /// Whether this entry is a directory a `depth` listing folded.
+    pub dir: bool,
+    /// The newest version's number; `0` on a folded directory.
+    pub version: i64,
+    /// The newest version's content hash; `None` on a tombstone or directory.
+    pub sha256: Option<String>,
+    /// The size in bytes: the document's, or a directory's total.
+    pub size_bytes: i64,
+    /// Whether the document is deleted.
+    pub deleted: bool,
+    /// The principal that wrote the newest version.
+    pub author: Option<String>,
+    /// The task that wrote it, when a task did.
+    pub task_id: Option<String>,
+    /// The session turn that wrote it, when a session did.
+    pub session_id: Option<String>,
+    /// When the newest version was written.
+    pub updated_at: DateTime<Utc>,
+    /// When the document first appeared.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One document's body with the version it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryBody {
+    /// The version the body belongs to.
+    pub view: MemoryView,
+    /// The body itself.
+    pub content: Vec<u8>,
+}
+
+/// How to list a store's documents (§11c.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListMemories {
+    /// Only paths under this prefix.
+    pub path_prefix: Option<String>,
+    /// Fold deeper paths into their directory at this many segments.
+    pub depth: Option<u32>,
+    /// The per-user namespace to address, as the caller's `sub`.
+    pub user: Option<String>,
+    /// The page cursor: the last path returned.
+    pub cursor: Option<String>,
+    /// How many entries to return.
+    pub limit: i64,
+}
+
+/// How to list a store's versions (§11c.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListVersions {
+    /// Only this document's versions.
+    pub path: Option<String>,
+    /// Only paths under this prefix.
+    pub path_prefix: Option<String>,
+    /// The per-user namespace to address, as the caller's `sub`.
+    pub user: Option<String>,
+    /// The page cursor.
+    pub cursor: Option<String>,
+    /// How many versions to return.
+    pub limit: i64,
+}
+
+/// A search request (§11c.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// The text to search for.
+    pub query: String,
+    /// How many hits to return, at most 50.
+    pub limit: i64,
+    /// Only paths under this prefix.
+    pub path_prefix: Option<String>,
+    /// The per-user namespace to address, as the caller's `sub`.
+    pub user: Option<String>,
+}
+
+/// Which pass of a hybrid search found a hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matched {
+    /// Full text only.
+    Text,
+    /// The embedding only.
+    Vector,
+    /// Both passes.
+    Both,
+}
+
+/// One search hit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    /// The document's path.
+    pub path: String,
+    /// The fused score: reciprocal rank fusion over both passes.
+    pub score: f64,
+    /// A snippet of the matching chunk.
+    pub snippet: String,
+    /// The document version the hit came from.
+    pub version: i64,
+    /// Which pass found it.
+    pub matched: Matched,
+}
+
+/// The reciprocal rank fusion constant: a rank's weight is `1 / (K + rank)`.
+const RRF_K: f64 = 60.0;
+
+/// Creates a store (§11c.3).
+pub async fn create_store(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    request: CreateStore,
+    request_id: Option<&str>,
+) -> Result<StoreView, Problem> {
+    let name = memory::validate_store(&request.name).map_err(|err| invalid(err.to_string()))?;
+    authorize_store(
+        deps,
+        principal,
+        org,
+        &name,
+        request.project.as_str(),
+        "",
+        Action::MemoryWrite,
+        &AuthzContext::default(),
+        request_id,
+    )
+    .await?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let created = rows::insert_store(
+        &mut tx,
+        org.as_str(),
+        &rows::NewStore {
+            name: name.clone(),
+            project: request.project.as_str().to_owned(),
+            description: request.description.clone(),
+            search: request.search,
+            created_by: principal.sub(),
+        },
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
+    if !created {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!("memory store {name} already exists")));
+    }
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "memory::write",
+        &audit_resource(&name, "", None),
+        request_id,
+        json!({"op": "create-store", "project": request.project.as_str(), "search": request.search}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    view_store(deps, org, &name).await
+}
+
+/// Lists the stores of an org the caller may read (§11c.3).
+///
+/// A store the caller's project rules refuse is left out of the page rather
+/// than answered with a denial, the way a task listing leaves out unreadable
+/// sessions (§11a.5).
+pub async fn list_stores(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    project: Option<&str>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<StoreView>, Option<String>), Problem> {
+    let limit = limit.clamp(1, 100);
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let found = rows::list_stores(&mut tx, org.as_str(), project, cursor, limit + 1)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    let mut page = Vec::new();
+    for row in found {
+        let decision = authorize_store(
+            deps,
+            principal,
+            org,
+            &row.name,
+            &row.project,
+            "",
+            Action::MemoryRead,
+            &AuthzContext::default(),
+            None,
+        )
+        .await;
+        if decision.is_err() {
+            continue;
+        }
+        let documents = count_documents(deps, org, &row.name).await?;
+        page.push(StoreView {
+            name: row.name,
+            org: org.clone(),
+            project: parse_project(&row.project)?,
+            description: row.description,
+            search: row.search,
+            documents,
+            created_by: row.created_by,
+            created_at: row.created_at,
+        });
+    }
+    let next = if page.len() as i64 > limit {
+        page.truncate(limit as usize);
+        page.last().map(|store| store.name.clone())
+    } else {
+        None
+    };
+    Ok((page, next))
+}
+
+/// Reads one store (§11c.3).
+pub async fn get_store(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+) -> Result<StoreView, Problem> {
+    let org = principal.org().clone();
+    let row = load_store(deps, &org, store).await?;
+    let namespace = "";
+    authorize(
+        deps,
+        principal,
+        &row,
+        namespace,
+        Action::MemoryRead,
+        &AuthzContext::default(),
+        None,
+    )
+    .await?;
+    Ok(StoreView {
+        name: row.name,
+        org,
+        project: parse_project(&row.project)?,
+        description: row.description,
+        search: row.search,
+        documents: count_documents(deps, &principal.org().clone(), store).await?,
+        created_by: row.created_by,
+        created_at: row.created_at,
+    })
+}
+
+/// Deletes a store, every document and version in it, and its objects (§11c.3).
+pub async fn delete_store(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    request_id: Option<&str>,
+) -> Result<(), Problem> {
+    let org = principal.org().clone();
+    let name = memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let row = load_store(deps, &org, &name).await?;
+    authorize(
+        deps,
+        principal,
+        &row,
+        "",
+        Action::MemoryDelete,
+        &AuthzContext::default(),
+        request_id,
+    )
+    .await?;
+    let (bucket, objects) = object_store(deps, &org).await?;
+    delete_prefix(&objects, &memory::version_prefix(&name)).await;
+    delete_prefix(&objects, &format!("memory/{name}/")).await;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    rows::delete_store(&mut tx, org.as_str(), &name)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    audit(
+        &mut tx,
+        principal,
+        &org,
+        "memory::delete",
+        &audit_resource(&name, "", None),
+        request_id,
+        json!({"op": "delete-store", "bucket": bucket}),
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    Ok(())
+}
+
+/// Lists a store's documents, folded to `depth` when it is given (§11c.3).
+pub async fn list_memories(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    query: &ListMemories,
+) -> Result<(Vec<MemoryView>, Option<String>), Problem> {
+    let org = principal.org().clone();
+    let row = authorize_request(
+        deps,
+        principal,
+        &org,
+        store,
+        query.user.as_deref(),
+        Action::MemoryRead,
+        None,
+    )
+    .await?;
+    let namespace = requested_namespace(query.user.as_deref())?;
+    let prefix = match &query.path_prefix {
+        Some(prefix) => memory::validate_prefix(prefix).map_err(|err| invalid(err.to_string()))?,
+        None => String::new(),
+    };
+    let limit = query.limit.clamp(1, 500);
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let entries = match query.depth {
+        None => {
+            let found = rows::list_documents(
+                &mut tx,
+                org.as_str(),
+                &row.name,
+                &namespace,
+                &prefix,
+                query.cursor.as_deref(),
+                limit + 1,
+            )
+            .await
+            .map_err(|err| *unavailable(err))?;
+            found
+                .into_iter()
+                .map(|document| view_of_document(&document))
+                .collect::<Vec<_>>()
+        }
+        Some(depth) => {
+            let scanned = scan_documents(&mut tx, &org, &row.name, &namespace, &prefix).await?;
+            drop(tx);
+            let folded = fold(scanned, depth.max(1));
+            page_folded(folded, query.cursor.as_deref(), limit)
+        }
+    };
+    if entries.len() as i64 > limit {
+        let mut entries = entries;
+        entries.truncate(limit as usize);
+        let cursor = entries.last().map(|entry| entry.path.clone());
+        return Ok((entries, cursor));
+    }
+    Ok((entries, None))
+}
+
+/// Reads one document, at its current version or at `version` (§11c.3).
+pub async fn read_memory(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    version: Option<i64>,
+    user: Option<&str>,
+) -> Result<MemoryBody, Problem> {
+    let org = principal.org().clone();
+    let row =
+        authorize_request(deps, principal, &org, store, user, Action::MemoryRead, None).await?;
+    let namespace = requested_namespace(user)?;
+    let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let found = match version {
+        Some(version) => {
+            rows::get_version(&mut tx, org.as_str(), &row.name, &namespace, &path, version)
+                .await
+                .map_err(|err| *unavailable(err))?
+        }
+        None => {
+            let document = rows::get_document(&mut tx, org.as_str(), &row.name, &namespace, &path)
+                .await
+                .map_err(|err| *unavailable(err))?
+                .ok_or_else(|| not_found(&path))?;
+            rows::get_version(
+                &mut tx,
+                org.as_str(),
+                &row.name,
+                &namespace,
+                &path,
+                document.current_version,
+            )
+            .await
+            .map_err(|err| *unavailable(err))?
+        }
+    };
+    drop(tx);
+    let version = found.ok_or_else(|| not_found(&path))?;
+    if version.deleted {
+        return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
+            "memory {path} is deleted at version {}",
+            version.version
+        )));
+    }
+    let sha = version.sha256.clone().ok_or_else(|| not_found(&path))?;
+    let content = read_body(deps, &org, &row.name, &sha).await?;
+    Ok(MemoryBody {
+        view: view_of_version(&version),
+        content: content.to_vec(),
+    })
+}
+
+/// Writes a document as a new version (§11c.3).
+///
+/// Writing the content that is already current records nothing and returns the
+/// current version: a mount syncs on a timer, and a timer must not fill the
+/// history with copies.
+pub async fn write_memory(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    content: &[u8],
+    user: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
+    let org = principal.org().clone();
+    let row = authorize_request(
+        deps,
+        principal,
+        &org,
+        store,
+        user,
+        Action::MemoryWrite,
+        request_id,
+    )
+    .await?;
+    let namespace = requested_namespace(user)?;
+    let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
+    if content.len() > memory::MAX_DOC_BYTES {
+        return Err(Problem::new(ProblemKind::QuotaExceeded)
+            .with_detail(format!(
+                "a memory document is at most {} bytes",
+                memory::MAX_DOC_BYTES
+            ))
+            .with_extra("limit", json!({"bytes": memory::MAX_DOC_BYTES})));
+    }
+    let sha = sha256_hex(content);
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let current = rows::get_document(&mut tx, org.as_str(), &row.name, &namespace, &path)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    if let Some(current) = &current
+        && !current.deleted
+        && current.sha256.as_deref() == Some(sha.as_str())
+    {
+        drop(tx);
+        return Ok(view_of_document(current));
+    }
+    if current.is_none() {
+        let documents = rows::count_documents(&mut tx, org.as_str(), &row.name)
+            .await
+            .map_err(|err| *unavailable(err))?;
+        if documents >= memory::MAX_STORE_DOCS {
+            return Err(Problem::new(ProblemKind::QuotaExceeded)
+                .with_detail(format!(
+                    "memory store {} holds {} documents",
+                    row.name,
+                    memory::MAX_STORE_DOCS
+                ))
+                .with_extra("limit", json!({"documents": memory::MAX_STORE_DOCS})));
+        }
+    }
+    drop(tx);
+    write_body(
+        deps,
+        &org,
+        &row.name,
+        &sha,
+        &Bytes::copy_from_slice(content),
+    )
+    .await?;
+    let (task_id, session_id) = task_and_session(principal);
+    record_version(
+        deps,
+        principal,
+        &org,
+        &row.name,
+        rows::NewVersion {
+            path: path.clone(),
+            namespace: namespace.clone(),
+            sha256: Some(sha.clone()),
+            size_bytes: content.len() as i64,
+            deleted: false,
+            task_id,
+            session_id,
+            author: principal.sub(),
+        },
+        request_id,
+        json!({"op": "put", "sha256": sha}),
+    )
+    .await
+}
+
+/// Deletes a document, recording a tombstone version (§11c.3).
+pub async fn delete_memory(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    user: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
+    let org = principal.org().clone();
+    let row = authorize_request(
+        deps,
+        principal,
+        &org,
+        store,
+        user,
+        Action::MemoryDelete,
+        request_id,
+    )
+    .await?;
+    let namespace = requested_namespace(user)?;
+    let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
+    let (task_id, session_id) = task_and_session(principal);
+    record_version(
+        deps,
+        principal,
+        &org,
+        &row.name,
+        rows::NewVersion {
+            path: path.clone(),
+            namespace: namespace.clone(),
+            sha256: None,
+            size_bytes: 0,
+            deleted: true,
+            task_id,
+            session_id,
+            author: principal.sub(),
+        },
+        request_id,
+        json!({"op": "delete"}),
+    )
+    .await
+}
+
+/// Lists a store's version history, newest first (§11c.3).
+pub async fn list_versions(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    query: &ListVersions,
+) -> Result<(Vec<MemoryView>, Option<String>), Problem> {
+    let org = principal.org().clone();
+    let row = authorize_request(
+        deps,
+        principal,
+        &org,
+        store,
+        query.user.as_deref(),
+        Action::MemoryRead,
+        None,
+    )
+    .await?;
+    let namespace = requested_namespace(query.user.as_deref())?;
+    let path = match &query.path {
+        Some(path) => Some(memory::validate_path(path).map_err(|err| invalid(err.to_string()))?),
+        None => None,
+    };
+    let prefix = match &query.path_prefix {
+        Some(prefix) => memory::validate_prefix(prefix).map_err(|err| invalid(err.to_string()))?,
+        None => String::new(),
+    };
+    let limit = query.limit.clamp(1, 500);
+    let cursor = decode_version_cursor(query.cursor.as_deref())?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let found = rows::list_versions(
+        &mut tx,
+        org.as_str(),
+        &row.name,
+        &namespace,
+        path.as_deref(),
+        &prefix,
+        cursor,
+        limit + 1,
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    let mut page: Vec<MemoryView> = found.into_iter().map(|row| view_of_version(&row)).collect();
+    let next = if page.len() as i64 > limit {
+        page.truncate(limit as usize);
+        page.last().map(encode_version_cursor)
+    } else {
+        None
+    };
+    Ok((page, next))
+}
+
+/// Restores one version as a new current version (§11c.3).
+///
+/// The body is already in the bucket under its hash, so a restore records a
+/// version and writes no object.
+pub async fn restore_memory(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+    version: i64,
+    user: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<MemoryView, Problem> {
+    let org = principal.org().clone();
+    let row = authorize_request(
+        deps,
+        principal,
+        &org,
+        store,
+        user,
+        Action::MemoryWrite,
+        request_id,
+    )
+    .await?;
+    let namespace = requested_namespace(user)?;
+    let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let restored = rows::get_version(&mut tx, org.as_str(), &row.name, &namespace, &path, version)
+        .await
+        .map_err(|err| *unavailable(err))?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("memory {path} has no version {version}"))
+        })?;
+    drop(tx);
+    let (task_id, session_id) = task_and_session(principal);
+    record_version(
+        deps,
+        principal,
+        &org,
+        &row.name,
+        rows::NewVersion {
+            path: path.clone(),
+            namespace: namespace.clone(),
+            sha256: restored.sha256.clone(),
+            size_bytes: restored.size_bytes,
+            deleted: restored.deleted,
+            task_id,
+            session_id,
+            author: principal.sub(),
+        },
+        request_id,
+        json!({"op": "restore", "from": version}),
+    )
+    .await
+}
+
+/// Searches a store (§11c.3).
+///
+/// Hybrid: PostgreSQL full text and the cosine of the stored embeddings, each
+/// ranked and fused by reciprocal rank fusion. A store whose embedder was
+/// unavailable when it was indexed, or whose embedding call fails now, is
+/// searched by text alone rather than not at all.
+pub async fn search(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    query: &SearchQuery,
+) -> Result<Vec<SearchHit>, Problem> {
+    let org = principal.org().clone();
+    let row = authorize_request(
+        deps,
+        principal,
+        &org,
+        store,
+        query.user.as_deref(),
+        Action::MemoryRead,
+        None,
+    )
+    .await?;
+    if !row.search {
+        return Err(invalid(format!(
+            "memory store {} has no search index; create it with search enabled",
+            row.name
+        )));
+    }
+    let text = query.query.trim();
+    if text.is_empty() {
+        return Err(invalid("a search needs a query".to_owned()));
+    }
+    let namespace = requested_namespace(query.user.as_deref())?;
+    let prefix = match &query.path_prefix {
+        Some(prefix) => memory::validate_prefix(prefix).map_err(|err| invalid(err.to_string()))?,
+        None => String::new(),
+    };
+    let limit = query.limit.clamp(1, 50);
+    // Each pass returns twice the asked-for hits, so fusion has room to
+    // reorder without losing a document that only one pass found.
+    let per_pass = limit.saturating_mul(2).max(10);
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let lexical = rows::search_lexical(
+        &mut tx,
+        org.as_str(),
+        &row.name,
+        &namespace,
+        &prefix,
+        text,
+        per_pass,
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
+    let embedding = embed(deps, &[text.to_owned()])
+        .await
+        .into_iter()
+        .next()
+        .filter(|vector| !vector.is_empty());
+    let vector = match &embedding {
+        Some(vector) => rows::search_vector(
+            &mut tx,
+            org.as_str(),
+            &row.name,
+            &namespace,
+            &prefix,
+            per_pass,
+            vector.clone(),
+        )
+        .await
+        .map_err(|err| *unavailable(err))?,
+        None => Vec::new(),
+    };
+    drop(tx);
+    let hits = fuse(
+        lexical
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.version, hit.snippet.as_str())),
+        vector
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.version, hit.snippet.as_str())),
+    );
+    Ok(hits.into_iter().take(limit as usize).collect())
+}
+
+/// Fuses two ranked passes by reciprocal rank fusion (§11c.3).
+///
+/// A document both passes found outranks one either found alone at the same
+/// ranks, and the snippet of the full-text pass wins because it is the one
+/// that highlights the matched terms.
+fn fuse<'a>(
+    lexical: impl Iterator<Item = (&'a str, i64, &'a str)>,
+    vector: impl Iterator<Item = (&'a str, i64, &'a str)>,
+) -> Vec<SearchHit> {
+    #[derive(Default)]
+    struct Fused {
+        score: f64,
+        version: i64,
+        snippet: String,
+        text: bool,
+        vector: bool,
+    }
+    let mut fused: Vec<(String, Fused)> = Vec::new();
+    let mut entry = |path: &str, rank: usize, version: i64, snippet: &str, text: bool| {
+        let score = 1.0 / (RRF_K + rank as f64 + 1.0);
+        match fused.iter_mut().find(|(key, _)| key == path) {
+            Some((_, entry)) => {
+                entry.score += score;
+                entry.version = entry.version.max(version);
+                entry.text |= text;
+                entry.vector |= !text;
+                if text && entry.snippet.is_empty() {
+                    entry.snippet = snippet.to_owned();
+                }
+            }
+            None => fused.push((
+                path.to_owned(),
+                Fused {
+                    score,
+                    version,
+                    snippet: snippet.to_owned(),
+                    text,
+                    vector: !text,
+                },
+            )),
+        }
+    };
+    for (rank, (path, version, snippet)) in lexical.enumerate() {
+        entry(path, rank, version, snippet, true);
+    }
+    for (rank, (path, version, snippet)) in vector.enumerate() {
+        entry(path, rank, version, snippet, false);
+    }
+    fused.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then(a.0.cmp(&b.0)));
+    fused
+        .into_iter()
+        .map(|(path, hit)| SearchHit {
+            path,
+            score: hit.score,
+            snippet: hit.snippet,
+            version: hit.version,
+            matched: match (hit.text, hit.vector) {
+                (true, true) => Matched::Both,
+                (true, false) => Matched::Text,
+                (false, true) => Matched::Vector,
+                (false, false) => Matched::Text,
+            },
+        })
+        .collect()
+}
+
+/// Embeds `texts` through the model gateway (§11c.3).
+///
+/// An empty list is what a search falls back to when the gateway has no
+/// embedding model or refuses the call: full text still ranks, and the indexer
+/// records the chunk without a vector rather than dropping it.
+async fn embed(deps: &EngineDeps, texts: &[String]) -> Vec<Vec<f32>> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    match deps
+        .broker
+        .embed(&deps.cfg.memory_embedding_model, texts)
+        .await
+    {
+        Ok(vectors) if vectors.len() == texts.len() => vectors,
+        Ok(vectors) => {
+            tracing::warn!(
+                asked = texts.len(),
+                got = vectors.len(),
+                "the embedding gateway answered a different number of vectors"
+            );
+            Vec::new()
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, model = %deps.cfg.memory_embedding_model, "embedding failed; memory search stays lexical");
+            Vec::new()
+        }
+    }
+}
+
+/// What a launch needs to mount a revision's stores (§11c.3).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedMounts {
+    /// The presigned GETs of every mounted document, as the JSON list the
+    /// `fetch-memory` init container takes: `[{"url","path"}]` with paths
+    /// relative to `/memory`.
+    pub fetch: Option<String>,
+    /// The sidecar's sync configuration, written into the grants file.
+    pub sync: Option<memory::MemorySync>,
+    /// The mounts as the agent sees them, for `DAIMYO_MEMORY`.
+    pub pod: Vec<PodMount>,
+}
+
+/// Resolves an agent's memory mounts for one launch (§11c.3).
+///
+/// A store is created on first use with the agent's project. Each mount's
+/// documents are read from the database and presigned from their version
+/// bodies, so a pod starts on exactly the versions recorded, and the sidecar
+/// gets those same hashes as its baseline: the first sync reports only what
+/// the agent actually changed.
+///
+/// `caller` is the principal the task acts for — the outermost link of its
+/// token's `act` chain (§7.3) — which is what a `perUser` store's directory is
+/// named after. A mount that fetches more than `[launcher] memoryMaxMountBytes`
+/// fails the launch rather than filling the node's disk.
+pub async fn resolve_mounts(
+    deps: &EngineDeps,
+    org: &OrgName,
+    project: &ProjectName,
+    mounts: &[MemoryMount],
+    caller: Option<&str>,
+) -> Result<ResolvedMounts, String> {
+    if mounts.is_empty() {
+        return Ok(ResolvedMounts::default());
+    }
+    let bucket = org_bucket(deps, org)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    let archive = deps
+        .archive
+        .as_ref()
+        .ok_or_else(|| "no object storage".to_owned())?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    for mount in mounts {
+        rows::ensure_store(
+            &mut tx,
+            org.as_str(),
+            &mount.store,
+            project.as_str(),
+            "daimyo:engine",
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    let mut fetch: Vec<serde_json::Value> = Vec::new();
+    let mut sync_mounts = Vec::new();
+    let mut pod = Vec::new();
+    let mut total: i64 = 0;
+    for mount in mounts {
+        let Some(namespace) = memory::namespace_of(mount.scope, caller) else {
+            tracing::warn!(
+                store = %mount.store,
+                "a perUser memory mount has no caller, so it is not mounted"
+            );
+            continue;
+        };
+        let Some(prefix) = memory::live_prefix(&mount.store, mount.scope, caller) else {
+            continue;
+        };
+        let manifest = rows::manifest(&mut tx, org.as_str(), &mount.store, &namespace)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut baseline = Vec::with_capacity(manifest.len());
+        for entry in &manifest {
+            total = total.saturating_add(entry.size_bytes);
+            if total > deps.cfg.memory_max_mount_bytes {
+                return Err(format!(
+                    "the memory mounts of this task exceed {} bytes",
+                    deps.cfg.memory_max_mount_bytes
+                ));
+            }
+            let url = sign(
+                deps,
+                org,
+                &memory::version_key(&mount.store, &entry.sha256),
+                "GET",
+            )
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+            fetch.push(json!({
+                "url": url.as_str(),
+                "path": format!("{}/{}", mount.store, entry.path),
+            }));
+            baseline.push(BaselineDoc {
+                path: entry.path.clone(),
+                sha256: entry.sha256.clone(),
+                size_bytes: entry.size_bytes,
+            });
+        }
+        sync_mounts.push(SyncMount {
+            store: mount.store.clone(),
+            dir: memory::mount_dir(&mount.store),
+            access: mount.access,
+            prefix,
+            baseline,
+        });
+        pod.push(PodMount::new(mount));
+    }
+    drop(tx);
+    let _ = archive;
+    Ok(ResolvedMounts {
+        fetch: (!fetch.is_empty())
+            .then(|| serde_json::to_string(&fetch).expect("the fetch list serializes")),
+        sync: (!sync_mounts.is_empty()).then(|| memory::MemorySync {
+            bucket,
+            interval_secs: deps.cfg.memory_sync_interval.as_secs().max(1),
+            mounts: sync_mounts,
+        }),
+        pod,
+    })
+}
+
+/// Extends a revision's grants with the prefixes its memory mounts need (§9.1).
+///
+/// The prefixes go into the agent's own `s3` grant when it declared one, and
+/// into a `daimyo-memory` grant otherwise: the sidecar plans one S3 route per
+/// grant and dispatches on the first match, so two `s3` grants would shadow
+/// each other. A `read` mount is granted read, a `write` mount write, and the
+/// version prefix is never granted — version bodies are the engine's alone.
+pub fn with_memory_grants(
+    grants: Vec<GrantSpec>,
+    mounts: &[MemoryMount],
+    caller: Option<&str>,
+) -> Vec<GrantSpec> {
+    let prefixes = memory::s3_prefixes(mounts, caller);
+    if prefixes.is_empty() {
+        return grants;
+    }
+    let mut grants = grants;
+    if let Some(declared) = grants.iter_mut().find(|grant| grant.s3.is_some()) {
+        let s3 = declared.s3.get_or_insert_with(|| S3Grant {
+            prefixes: Vec::new(),
+        });
+        for prefix in prefixes {
+            if !s3.prefixes.iter().any(|existing| {
+                existing.prefix == prefix.prefix && existing.access == prefix.access
+            }) {
+                s3.prefixes.push(prefix);
+            }
+        }
+        return grants;
+    }
+    grants.push(GrantSpec {
+        name: "daimyo-memory".to_owned(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: Some(S3Grant { prefixes }),
+    });
+    grants
+}
+
+/// Records what a pod's sidecar synced back (§11c.3).
+///
+/// The caller is the task itself, presenting its task token through the
+/// sidecar's API proxy. The mount the task was launched with decides the
+/// namespace and whether writes are allowed at all: a task that syncs a store
+/// it does not mount write is refused by Cedar, and a report naming a document
+/// over [`memory::MAX_DOC_BYTES`] or one the bucket does not hold is counted
+/// `refused` rather than recorded.
+pub async fn sync(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    request: SyncRequest,
+) -> Result<SyncSummary, Problem> {
+    let org = principal.org().clone();
+    let name = memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let mount = task_mount(deps, principal, &name)
+        .await?
+        .ok_or_else(|| denied("this task does not mount that memory store"))?;
+    if !mount.access.is_write() {
+        return Err(denied("that memory store is mounted read-only"));
+    }
+    let caller = caller_sub(principal);
+    let namespace = memory::namespace_of(mount.scope, caller.as_deref())
+        .ok_or_else(|| denied("a per-user memory mount needs a caller"))?;
+    let row = load_store(deps, &org, &name).await?;
+    let context = task_context(deps, principal).await;
+    authorize(
+        deps,
+        principal,
+        &row,
+        &namespace,
+        Action::MemoryWrite,
+        &context,
+        None,
+    )
+    .await?;
+    if request.changes.len() > memory::MAX_SYNC_CHANGES {
+        return Err(invalid(format!(
+            "a sync reports at most {} changes",
+            memory::MAX_SYNC_CHANGES
+        )));
+    }
+    let (task_id, session_id) = task_and_session(principal);
+    let mut summary = SyncSummary::default();
+    let mut recorded: Vec<String> = Vec::new();
+    for change in &request.changes {
+        match sync_change(
+            deps,
+            &org,
+            &name,
+            &namespace,
+            change,
+            principal,
+            task_id.clone(),
+            session_id.clone(),
+        )
+        .await
+        {
+            Ok(Synced::Version(view)) => {
+                summary.versions += 1;
+                if recorded.len() < 32 {
+                    recorded.push(format!("{}@{}", view.path, view.version));
+                }
+            }
+            Ok(Synced::Unchanged) => summary.unchanged += 1,
+            Ok(Synced::Refused) => summary.refused += 1,
+            Err(err) => {
+                tracing::warn!(error = ?err, store = %name, path = %change.path, "a synced document was not recorded");
+                summary.refused += 1;
+            }
+        }
+    }
+    if summary.versions > 0 {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        audit(
+            &mut tx,
+            principal,
+            &org,
+            "memory::write",
+            &audit_resource(&name, &namespace, None),
+            None,
+            json!({
+                "op": "sync",
+                "versions": summary.versions,
+                "unchanged": summary.unchanged,
+                "refused": summary.refused,
+                "documents": recorded,
+            }),
+        )
+        .await?;
+        tx.commit().await.map_err(|err| *unavailable(err))?;
+    }
+    Ok(summary)
+}
+
+/// How one reported document ended.
+enum Synced {
+    /// A version was recorded.
+    Version(MemoryView),
+    /// The document had not changed.
+    Unchanged,
+    /// The document was refused and nothing was recorded.
+    Refused,
+}
+
+/// Records one reported change, reading the uploaded object back.
+#[allow(clippy::too_many_arguments)]
+async fn sync_change(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    change: &SyncChange,
+    principal: &Principal,
+    task_id: Option<String>,
+    session_id: Option<String>,
+) -> Result<Synced, Problem> {
+    let path = match memory::validate_path(&change.path) {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!(path = %change.path, error = %err, "a sync reported an unusable path");
+            return Ok(Synced::Refused);
+        }
+    };
+    if change.deleted {
+        let version = record_version(
+            deps,
+            principal,
+            org,
+            store,
+            rows::NewVersion {
+                path,
+                namespace: namespace.to_owned(),
+                sha256: None,
+                size_bytes: 0,
+                deleted: true,
+                task_id,
+                session_id,
+                author: principal.sub(),
+            },
+            None,
+            json!({"op": "sync-delete"}),
+        )
+        .await?;
+        return Ok(Synced::Version(version));
+    }
+    // The report's hash is a hint; the object is the truth. Reading it back
+    // also bounds what one sync can record, since a body over the document cap
+    // is refused rather than versioned.
+    let key = memory::live_key(store, namespace, &path);
+    let (bucket, objects) = object_store(deps, org).await?;
+    let body = match objects.get(&ObjectPath::from(key.as_str())).await {
+        Ok(result) => result.bytes().await.map_err(|err| *unavailable(err))?,
+        Err(err) => {
+            tracing::warn!(%key, error = %err, "a synced document is not in the bucket");
+            return Ok(Synced::Refused);
+        }
+    };
+    if body.len() > memory::MAX_DOC_BYTES {
+        tracing::warn!(%key, bytes = body.len(), "a synced document is over the cap; it is not versioned");
+        return Ok(Synced::Refused);
+    }
+    let sha = sha256_hex(&body);
+    if let Some(reported) = &change.sha256
+        && reported != &sha
+    {
+        tracing::warn!(%key, reported = %reported, actual = %sha, "a sync reported a hash the object does not have");
+    }
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let current = rows::get_document(&mut tx, org.as_str(), store, namespace, &path)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    if let Some(current) = &current
+        && !current.deleted
+        && current.sha256.as_deref() == Some(sha.as_str())
+    {
+        return Ok(Synced::Unchanged);
+    }
+    if current.is_none() {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        let documents = rows::count_documents(&mut tx, org.as_str(), store)
+            .await
+            .map_err(|err| *unavailable(err))?;
+        drop(tx);
+        if documents >= memory::MAX_STORE_DOCS {
+            return Ok(Synced::Refused);
+        }
+    }
+    write_body(deps, org, store, &sha, &body).await?;
+    let _ = bucket;
+    let version = record_version(
+        deps,
+        principal,
+        org,
+        store,
+        rows::NewVersion {
+            path,
+            namespace: namespace.to_owned(),
+            sha256: Some(sha),
+            size_bytes: body.len() as i64,
+            deleted: false,
+            task_id,
+            session_id,
+            author: principal.sub(),
+        },
+        None,
+        json!({"op": "sync"}),
+    )
+    .await?;
+    Ok(Synced::Version(version))
+}
+
+/// Asks a running pod's sidecar to sync its memory mounts now (§11c.3).
+///
+/// The engine calls this before it revokes a terminal task's grants and before
+/// a session snapshots, so a mount's last changes are recorded even though the
+/// sidecar also syncs on a timer and on its own shutdown. A sync that fails is
+/// logged and counted, never returned: it must not change how a task ends.
+pub async fn sync_mount(deps: &EngineDeps, org: &OrgName, handle: &Handle) -> Option<u64> {
+    let args = vec!["memory-sync".to_owned()];
+    match deps
+        .backend
+        .exec_in_sidecar(handle, &args, deps.cfg.memory_sync_timeout)
+        .await
+    {
+        Ok(output) => match sync_result(&output.stdout) {
+            Some(versions) => {
+                deps.metrics.observe_memory_sync(org.as_str(), "synced");
+                Some(versions)
+            }
+            None => {
+                tracing::warn!(
+                    stdout = %String::from_utf8_lossy(&output.stdout),
+                    "the memory sync exited 0 but printed no result"
+                );
+                deps.metrics.observe_memory_sync(org.as_str(), "failed");
+                None
+            }
+        },
+        Err(err) => {
+            tracing::warn!(error = %err, org = %org, "the memory sync exec failed");
+            deps.metrics.observe_memory_sync(org.as_str(), "failed");
+            None
+        }
+    }
+}
+
+/// The version count of a `memory-sync` result line.
+fn sync_result(stdout: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines().find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        value.get("versions")?.as_u64()
+    })
+}
+
+/// The mount of `store` in the revision `principal` pins.
+async fn task_mount(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+) -> Result<Option<MemoryMount>, Problem> {
+    let compiled = task_revision(deps, principal).await?;
+    Ok(compiled.and_then(|compiled| {
+        compiled
+            .memory
+            .into_iter()
+            .find(|mount| mount.store == store)
+    }))
+}
+
+/// The compiled revision a `Task` principal pins, when it is a task.
+async fn task_revision(
+    deps: &EngineDeps,
+    principal: &Principal,
+) -> Result<Option<CompiledRevision>, Problem> {
+    let Principal::Task {
+        org,
+        agent,
+        revision,
+        ..
+    } = principal
+    else {
+        return Ok(None);
+    };
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let row =
+        daimyo_store::revisions::get(&mut tx, org.as_str(), agent.as_str(), revision.as_str())
+            .await
+            .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    serde_json::from_value(row.compiled)
+        .map(Some)
+        .map_err(|err| invalid(format!("the pinned revision is unreadable: {err}")))
+}
+
+/// The Cedar context of `principal`: the stores its revision mounts (§7.4).
+async fn task_context(deps: &EngineDeps, principal: &Principal) -> AuthzContext {
+    let Ok(Some(compiled)) = task_revision(deps, principal).await else {
+        return AuthzContext::default();
+    };
+    let mut context = AuthzContext {
+        calls: compiled.calls,
+        sandboxes: compiled.sandboxes,
+        ..AuthzContext::default()
+    };
+    for mount in &compiled.memory {
+        context.memory.push(mount.store.clone());
+        if mount.access.is_write() {
+            context.memory_write.push(mount.store.clone());
+        }
+    }
+    context
+}
+
+/// Authorizes one action on a store, reading the store's project first.
+async fn authorize_request(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    store: &str,
+    user: Option<&str>,
+    action: Action,
+    request_id: Option<&str>,
+) -> Result<rows::StoreRow, Problem> {
+    let name = memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let row = load_store(deps, org, &name).await?;
+    let namespace = requested_namespace(user)?;
+    let context = match principal {
+        Principal::Task { .. } => task_context(deps, principal).await,
+        _ => AuthzContext::default(),
+    };
+    authorize(
+        deps, principal, &row, &namespace, action, &context, request_id,
+    )
+    .await?;
+    Ok(row)
+}
+
+/// Evaluates and audits one memory decision (§7.4, §15.2).
+async fn authorize(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &rows::StoreRow,
+    namespace: &str,
+    action: Action,
+    context: &AuthzContext,
+    request_id: Option<&str>,
+) -> Result<(), Problem> {
+    let org = principal.org().clone();
+    authorize_store(
+        deps,
+        principal,
+        &org,
+        &store.name,
+        &store.project,
+        namespace,
+        action,
+        context,
+        request_id,
+    )
+    .await
+}
+
+/// Evaluates and audits one memory decision against a store by name.
+#[allow(clippy::too_many_arguments)]
+async fn authorize_store(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    name: &str,
+    project: &str,
+    namespace: &str,
+    action: Action,
+    context: &AuthzContext,
+    request_id: Option<&str>,
+) -> Result<(), Problem> {
+    let authorizer = deps.authz.authorizer(org).await?;
+    let decision = authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource: Resource::MemoryStore {
+                    org: org.clone(),
+                    project: parse_project(project)?,
+                    name: name.to_owned(),
+                    namespace: namespace.to_owned(),
+                },
+                context: context.clone(),
+            },
+            request_id,
+        )
+        .await
+        .map_err(|err| *unavailable(err))?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(denied(&format!(
+            "{action} on memory store {name} is not permitted"
+        )))
+    }
+}
+
+/// Reads one store row or answers `not-found`.
+async fn load_store(
+    deps: &EngineDeps,
+    org: &OrgName,
+    name: &str,
+) -> Result<rows::StoreRow, Problem> {
+    let name = memory::validate_store(name).map_err(|err| invalid(err.to_string()))?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let row = rows::get_store(&mut tx, org.as_str(), &name)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    row.ok_or_else(|| {
+        Problem::new(ProblemKind::NotFound)
+            .with_detail(format!("memory store {name} does not exist"))
+    })
+}
+
+/// One store as the API shows it, with its document count.
+async fn view_store(deps: &EngineDeps, org: &OrgName, name: &str) -> Result<StoreView, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let row = rows::get_store(&mut tx, org.as_str(), name)
+        .await
+        .map_err(|err| *unavailable(err))?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("memory store {name} does not exist"))
+        })?;
+    let documents = rows::count_documents(&mut tx, org.as_str(), name)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    Ok(StoreView {
+        name: row.name,
+        org: org.clone(),
+        project: parse_project(&row.project)?,
+        description: row.description,
+        search: row.search,
+        documents,
+        created_by: row.created_by,
+        created_at: row.created_at,
+    })
+}
+
+/// How many live documents a store holds.
+async fn count_documents(deps: &EngineDeps, org: &OrgName, name: &str) -> Result<i64, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let count = rows::count_documents(&mut tx, org.as_str(), name)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    drop(tx);
+    Ok(count)
+}
+
+/// Records one version and its audit row in one transaction.
+async fn record_version(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    store: &str,
+    version: rows::NewVersion,
+    request_id: Option<&str>,
+    detail: serde_json::Value,
+) -> Result<MemoryView, Problem> {
+    let path = version.path.clone();
+    let namespace = version.namespace.clone();
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let recorded = rows::put_version(&mut tx, org.as_str(), store, &version)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let action = if version.deleted {
+        "memory::delete"
+    } else {
+        "memory::write"
+    };
+    audit(
+        &mut tx,
+        principal,
+        org,
+        action,
+        &audit_resource(store, &namespace, Some(&path)),
+        request_id,
+        detail,
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    deps.metrics.observe_memory_version(
+        org.as_str(),
+        if version.deleted {
+            "deleted"
+        } else {
+            "written"
+        },
+    );
+    Ok(view_of_version(&recorded))
+}
+
+/// Writes one version body, unless the bucket already has that content.
+async fn write_body(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    sha256: &str,
+    body: &Bytes,
+) -> Result<(), Problem> {
+    let (_, objects) = object_store(deps, org).await?;
+    let key = ObjectPath::from(memory::version_key(store, sha256));
+    if objects.head(&key).await.is_ok() {
+        return Ok(());
+    }
+    objects
+        .put(&key, body.clone().into())
+        .await
+        .map_err(|err| *unavailable(err))?;
+    Ok(())
+}
+
+/// Reads one version body.
+async fn read_body(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &str,
+    sha256: &str,
+) -> Result<Bytes, Problem> {
+    let (_, objects) = object_store(deps, org).await?;
+    let key = memory::version_key(store, sha256);
+    let result = objects
+        .get(&ObjectPath::from(key.as_str()))
+        .await
+        .map_err(|_| {
+            Problem::new(ProblemKind::Unavailable)
+                .with_detail("the version body is not in the org bucket")
+        })?;
+    result.bytes().await.map_err(|err| *unavailable(err))
+}
+
+/// Deletes every object under a prefix, best effort.
+async fn delete_prefix(objects: &Arc<object_store::aws::AmazonS3>, prefix: &str) {
+    use futures::StreamExt;
+    let mut listed = objects.list(Some(&ObjectPath::from(prefix)));
+    while let Some(item) = listed.next().await {
+        let Ok(meta) = item else { continue };
+        if objects.delete(&meta.location).await.is_err() {
+            tracing::warn!(key = %meta.location, "a memory object was not deleted");
+        }
+    }
+}
+
+/// The org's object store and bucket.
+async fn object_store(
+    deps: &EngineDeps,
+    org: &OrgName,
+) -> Result<(String, Arc<object_store::aws::AmazonS3>), Problem> {
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    let store = archive
+        .stores()
+        .for_bucket(&bucket)
+        .map_err(|err| *unavailable(err))?;
+    Ok((bucket, store))
+}
+
+/// The org's bucket from its mirrored spec.
+async fn org_bucket(deps: &EngineDeps, org: &OrgName) -> Result<String, Problem> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let row = daimyo_store::orgs::get(&mut tx, org.as_str())
+        .await
+        .map_err(|err| *unavailable(err))?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("organization {org} not found"))
+        })?;
+    drop(tx);
+    row.spec
+        .get("storage")
+        .and_then(|storage| storage.get("bucket"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::Unavailable)
+                .with_detail(format!("organization {org} has no storage bucket"))
+        })
+}
+
+/// Signs a URL for one key of the org bucket.
+async fn sign(deps: &EngineDeps, org: &OrgName, key: &str, method: &str) -> Result<Url, Problem> {
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    daimyo_archive::SessionWorkspace::new(archive.stores().clone())
+        .presign_key(&bucket, key, PRESIGN_TTL, method.parse().expect("method"))
+        .await
+        .map_err(|err| *unavailable(err))
+}
+
+/// Appends one memory audit row inside the caller's transaction.
+async fn audit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &Principal,
+    org: &OrgName,
+    action: &str,
+    resource: &str,
+    request_id: Option<&str>,
+    detail: serde_json::Value,
+) -> Result<(), Problem> {
+    crate::audit::append_in(
+        tx.as_mut(),
+        &crate::audit::AuditRecord {
+            org: org.clone(),
+            principal: principal.sub(),
+            act: daimyo_authz::act_chain(principal),
+            action: action.to_owned(),
+            resource: resource.to_owned(),
+            decision: crate::audit::Decision::Allow,
+            policy_ids: Vec::new(),
+            request_id: request_id.map(str::to_owned),
+            detail,
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| *unavailable(err))
+}
+
+/// The audit resource of a store or one of its documents.
+fn audit_resource(store: &str, namespace: &str, path: Option<&str>) -> String {
+    match (namespace.is_empty(), path) {
+        (_, None) if namespace.is_empty() => format!("memory-stores/{store}"),
+        (_, None) => format!("memory-stores/{store}/{namespace}"),
+        (true, Some(path)) => format!("memory-stores/{store}/{path}"),
+        (false, Some(path)) => format!("memory-stores/{store}/{namespace}/{path}"),
+    }
+}
+
+/// The namespace a request addresses, and the one Cedar sees (§11c.3).
+///
+/// A caller names a per-user namespace by the `sub` of the person whose
+/// memories it wants; the baseline `forbid` keeps it out of anyone else's, so
+/// the namespace is checked by policy rather than by this function.
+fn requested_namespace(user: Option<&str>) -> Result<String, Problem> {
+    match user {
+        None => Ok(String::new()),
+        Some(sub) => {
+            if sub.is_empty() || sub.len() > 256 || sub.contains('/') || sub.contains('%') {
+                return Err(invalid(format!("{sub:?} is not a principal sub")));
+            }
+            Ok(format!("users/{sub}"))
+        }
+    }
+}
+
+/// The principal a task acts for: the outermost link of its `act` chain, or
+/// itself when it carries none (§7.3).
+fn caller_sub(principal: &Principal) -> Option<String> {
+    match principal {
+        Principal::Task { act, .. } => act
+            .as_ref()
+            .and_then(|actor| actor.chain().pop())
+            .or_else(|| Some(principal.sub())),
+        _ => Some(principal.sub()),
+    }
+}
+
+/// The task and session a write is attributed to.
+fn task_and_session(principal: &Principal) -> (Option<String>, Option<String>) {
+    match principal {
+        Principal::Task { task, .. } => (Some(task.to_string()), None),
+        _ => (None, None),
+    }
+}
+
+/// The sha256 of a body, as the hex string the keys and rows carry.
+pub(crate) fn sha256_hex(body: &[u8]) -> String {
+    hex::encode(Sha256::digest(body))
+}
+
+/// Scans a namespace's documents for a folded listing.
+async fn scan_documents(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &OrgName,
+    store: &str,
+    namespace: &str,
+    prefix: &str,
+) -> Result<Vec<MemoryView>, Problem> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..FOLD_PAGES {
+        let found = rows::list_documents(
+            tx.as_mut(),
+            org.as_str(),
+            store,
+            namespace,
+            prefix,
+            cursor.as_deref(),
+            FOLD_SCAN,
+        )
+        .await
+        .map_err(|err| *unavailable(err))?;
+        let last = found.last().map(|row| row.path.clone());
+        out.extend(found.into_iter().map(|row| view_of_document(&row)));
+        match last {
+            Some(last) if out.len() % FOLD_SCAN as usize == 0 => cursor = Some(last),
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Folds documents into the directories `depth` segments deep (§11c.3).
+///
+/// A folded entry is the directory's path with a trailing `/`, carries the
+/// total size of the documents under it and the newest of their write times,
+/// and has no hash: it is not a document.
+fn fold(entries: Vec<MemoryView>, depth: u32) -> Vec<MemoryView> {
+    let mut folded: Vec<MemoryView> = Vec::new();
+    for entry in entries {
+        let segments: Vec<&str> = entry.path.split('/').collect();
+        if segments.len() as u32 <= depth {
+            folded.push(entry);
+            continue;
+        }
+        let path = format!("{}/", segments[..depth as usize].join("/"));
+        match folded.iter_mut().find(|dir| dir.path == path) {
+            Some(dir) => {
+                dir.size_bytes = dir.size_bytes.saturating_add(entry.size_bytes);
+                dir.updated_at = dir.updated_at.max(entry.updated_at);
+                dir.created_at = dir.created_at.min(entry.created_at);
+                dir.version = dir.version.max(entry.version);
+            }
+            None => folded.push(MemoryView {
+                path,
+                namespace: entry.namespace.clone(),
+                dir: true,
+                version: entry.version,
+                sha256: None,
+                size_bytes: entry.size_bytes,
+                deleted: false,
+                author: None,
+                task_id: None,
+                session_id: None,
+                updated_at: entry.updated_at,
+                created_at: entry.created_at,
+            }),
+        }
+    }
+    folded.sort_by(|a, b| a.path.cmp(&b.path));
+    folded
+}
+
+/// Pages a folded listing by path.
+fn page_folded(mut folded: Vec<MemoryView>, cursor: Option<&str>, limit: i64) -> Vec<MemoryView> {
+    if let Some(cursor) = cursor {
+        folded.retain(|entry| entry.path.as_str() > cursor);
+    }
+    folded.truncate(limit as usize + 1);
+    folded
+}
+
+/// One document row as the API shows it.
+fn view_of_document(row: &rows::DocumentRow) -> MemoryView {
+    MemoryView {
+        path: row.path.clone(),
+        namespace: row.namespace.clone(),
+        dir: false,
+        version: row.current_version,
+        sha256: row.sha256.clone(),
+        size_bytes: row.size_bytes,
+        deleted: row.deleted,
+        author: None,
+        task_id: None,
+        session_id: None,
+        updated_at: row.updated_at,
+        created_at: row.created_at,
+    }
+}
+
+/// One version row as the API shows it.
+fn view_of_version(row: &rows::VersionRow) -> MemoryView {
+    MemoryView {
+        path: row.path.clone(),
+        namespace: row.namespace.clone(),
+        dir: false,
+        version: row.version,
+        sha256: row.sha256.clone(),
+        size_bytes: row.size_bytes,
+        deleted: row.deleted,
+        author: Some(row.author.clone()),
+        task_id: row.task_id.clone(),
+        session_id: row.session_id.clone(),
+        updated_at: row.created_at,
+        created_at: row.created_at,
+    }
+}
+
+/// Encodes a version listing's cursor: the last row's time, path and version.
+fn encode_version_cursor(row: &MemoryView) -> String {
+    format!(
+        "{}|{}|{}",
+        row.updated_at.timestamp_micros(),
+        row.path,
+        row.version
+    )
+}
+
+/// Decodes a version listing's cursor.
+fn decode_version_cursor(cursor: Option<&str>) -> Result<Option<rows::VersionCursor>, Problem> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    let mut parts = cursor.splitn(3, '|');
+    let (micros, path, version) = (
+        parts.next().and_then(|value| value.parse::<i64>().ok()),
+        parts.next(),
+        parts.next().and_then(|value| value.parse::<i64>().ok()),
+    );
+    match (micros, path, version) {
+        (Some(micros), Some(path), Some(version)) => {
+            let created_at = DateTime::from_timestamp_micros(micros)
+                .ok_or_else(|| invalid(format!("cursor {cursor:?} does not name a time")))?;
+            Ok(Some(rows::VersionCursor {
+                created_at,
+                path: path.to_owned(),
+                version,
+                namespace: String::new(),
+            }))
+        }
+        _ => Err(invalid(format!(
+            "cursor {cursor:?} is not a version cursor"
+        ))),
+    }
+}
+
+/// Parses a stored project name.
+fn parse_project(project: &str) -> Result<ProjectName, Problem> {
+    ProjectName::new(project.to_owned())
+        .map_err(|err| *unavailable(format!("the store's project is unreadable: {err}")))
+}
+
+/// Storage is not configured.
+fn no_storage() -> Problem {
+    Problem::new(ProblemKind::Unavailable).with_detail("memory storage is not configured")
+}
+
+/// An invalid store name, path, version or body.
+fn invalid(detail: String) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+}
+
+/// A refused action.
+fn denied(detail: &str) -> Problem {
+    Problem::new(ProblemKind::PolicyDenied).with_detail(detail.to_owned())
+}
+
+/// A missing document or version.
+fn not_found(path: &str) -> Problem {
+    Problem::new(ProblemKind::NotFound).with_detail(format!("memory {path:?} does not exist"))
+}
+
+/// A store or storage failure, logged and answered as unavailable.
+fn unavailable(err: impl std::fmt::Display) -> Box<Problem> {
+    tracing::warn!(error = %err, "memory request failed");
+    Box::new(
+        Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed"),
+    )
+}
+
+/// The memory mounts of a revision, for the supervisor and the sessions.
+pub fn mounts_of(compiled: &CompiledRevision) -> &[MemoryMount] {
+    &compiled.memory
+}
+
+/// The `DAIMYO_MEMORY` value of a launch, when it has mounts.
+pub fn pod_mounts_json(mounts: &[PodMount]) -> Option<String> {
+    memory::pod_mounts_json(mounts)
+}
+
+/// The scope of a mount, for the launch wiring that names it in logs.
+pub fn scope_of(mount: &MemoryMount) -> &'static str {
+    match mount.scope {
+        memory::MemoryScope::Shared => "shared",
+        memory::MemoryScope::PerUser => "perUser",
+    }
+}

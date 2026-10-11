@@ -289,6 +289,11 @@ pub mod env {
     /// `DAIMYO_MCP_SERVERS`: JSON list of the task's local MCP endpoints (§13.3).
     pub const MCP_SERVERS: &str = "DAIMYO_MCP_SERVERS";
 
+    /// `DAIMYO_MEMORY`: the JSON list of mounted memory stores (§11c.3), each
+    /// `{"store", "path", "access", "scope", "description?"}`. Absent when the
+    /// agent attaches none.
+    pub const MEMORY: &str = "DAIMYO_MEMORY";
+
     /// The `DAIMYO_MCP_SERVERS` value for the task's `mcp` grants (§13.3):
     /// `[{"name": "<grant>", "url": "http://127.0.0.1:15006/<grant>/mcp"}]`,
     /// one entry per grant in spec order. Empty yields `None` so the

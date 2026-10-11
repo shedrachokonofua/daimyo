@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use daimyo_types::contract::ports;
+use daimyo_types::grants::GrantsFile;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -23,10 +25,13 @@ use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::config::{Listener, SidecarConfig, decision_addr, ensure_loopback, readiness_addr};
+use crate::config::{
+    LOOPBACK, Listener, SidecarConfig, decision_addr, ensure_loopback, readiness_addr,
+};
 use crate::error::Error;
 use crate::grants::GrantsWatch;
 use crate::journal::{self, JournalHandle};
+use crate::memory;
 use crate::proxy::{self, Clients, ProxyBody};
 
 /// How long a draining connection may outlive SIGTERM before the process exits.
@@ -65,6 +70,12 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     if let Some(handle) = journal.clone() {
         let journal_shutdown = shutdown.clone();
         local.spawn_local(journal::run(handle, journal_shutdown));
+    }
+    // The memory sync loop (§11c.3): it writes every `write` mount's changes
+    // back through the S3 proxy on its interval, even while the agent is idle.
+    if let Some(handle) = memory::open(config.grants.memory.clone()) {
+        let memory_shutdown = shutdown.clone();
+        local.spawn_local(memory::run(handle, memory_shutdown));
     }
     let readiness_flag = Arc::clone(&ready);
     let drain = drain_rx.clone();
@@ -112,7 +123,24 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
     }
     // Binding runs alongside the local set: a bind that blocks or fails must
     // not freeze the readiness listener that is already serving.
-    let planned: Vec<Listener> = config.listeners();
+    let mut planned: Vec<Listener> = config.listeners();
+    // The built-in `daimyo` MCP endpoint (§11c.3) answers on the `mcp` port
+    // whenever the pod mounts at least one memory store, even when the task
+    // holds no `mcp` grant of its own; its listener serves just that endpoint.
+    if config
+        .grants
+        .memory
+        .as_ref()
+        .is_some_and(|memory| !memory.mounts.is_empty())
+        && !planned
+            .iter()
+            .any(|listener| listener.bind.port() == ports::MCP)
+    {
+        planned.push(Listener {
+            bind: SocketAddr::new(LOOPBACK, ports::MCP),
+            routes: Vec::new(),
+        });
+    }
     let bind_all = async {
         let mut bound = Vec::with_capacity(planned.len());
         for listener in &planned {
@@ -328,24 +356,31 @@ async fn proxy_request(
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let span = proxy::trace(&mut request, grants.task().as_str(), proxy::task_root());
-    let listener = refreshed(&listener, &grants);
+    let current = grants.current();
+    let listener = refreshed(&listener, &grants, &current);
     let state = policy.current(&grants);
-    Ok(proxy::dispatch(&listener, &client, state, journal, request)
-        .instrument(span)
-        .await)
+    Ok(proxy::dispatch(
+        &listener,
+        current.memory.as_ref(),
+        &client,
+        state,
+        journal,
+        request,
+    )
+    .instrument(span)
+    .await)
 }
 
-/// A listener whose routes match the grants currently on disk.
+/// A listener whose routes match the `current` grants from disk.
 ///
 /// Falls back to the listener built at startup when the reloaded file cannot
 /// be turned into routes, so a bad rewrite does not open or drop the port.
 /// Fixed in-memory grants never change, so their listener is kept as built.
-fn refreshed(listener: &Listener, grants: &GrantsWatch) -> Listener {
+fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) -> Listener {
     let Some(path) = grants.path() else {
         return listener.clone();
     };
-    let current = grants.current();
-    match SidecarConfig::from_grants_at(path.to_path_buf(), current) {
+    match SidecarConfig::from_grants_at(path.to_path_buf(), current.clone()) {
         Ok(config) => config
             .listeners()
             .into_iter()

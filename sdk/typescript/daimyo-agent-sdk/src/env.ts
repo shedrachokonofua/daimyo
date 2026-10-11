@@ -1,4 +1,4 @@
-/** Environment variables every agent container receives (spec §13.3). */
+/** Environment variables every agent container receives (spec §13.3, §11c.3). */
 
 export const TASK_ID = "DAIMYO_TASK_ID";
 export const MODEL_BASE_URL = "DAIMYO_MODEL_BASE_URL";
@@ -9,9 +9,30 @@ export const CONFIG = "DAIMYO_CONFIG";
 export const TRACEPARENT = "TRACEPARENT";
 /** The task's local MCP endpoints (spec §13.3). */
 export const MCP_SERVERS = "DAIMYO_MCP_SERVERS";
+/** The task's mounted memory stores (spec §11c.3). */
+export const MEMORY = "DAIMYO_MEMORY";
 
 /** One entry of `DAIMYO_MCP_SERVERS`: `{"name", "url"}`. */
 export type McpServer = { name: string; url: string };
+/** What an agent may do with a mounted store (spec §11c.3). */
+export type MemoryAccess = "read" | "write";
+/** Whether a mounted store is one directory or one per caller (spec §11c.3). */
+export type MemoryScope = "shared" | "perUser";
+
+/**
+ * One entry of `DAIMYO_MEMORY`: a memory store mounted in the pod (§11c.3).
+ *
+ * `path` is the directory the store is mounted at, `/memory/<store>`. Its
+ * contents are versioned, and written back at the end of the task or turn
+ * when `access` is `write`.
+ */
+export type MemoryMount = {
+  store: string;
+  path: string;
+  access: MemoryAccess;
+  scope: MemoryScope;
+  description?: string;
+};
 /** The current task's ID, or `undefined` outside a task. */
 export function taskId(): string | undefined {
   return process.env[TASK_ID];
@@ -98,4 +119,41 @@ export function journalEnabled(): boolean {
 /** The sidecar's journal endpoint on the readiness port (§8.7). */
 export function journalUrl(): string {
   return "http://127.0.0.1:15000/journal/events";
+}
+
+/**
+ * The task's mounted memory stores from `DAIMYO_MEMORY` (spec §11c.3).
+ *
+ * Returns `undefined` when the variable is absent, and when it holds anything
+ * other than a JSON list of mounts: unlike {@link mcpServers}, a value this
+ * SDK cannot read is dropped rather than thrown, so memory never fails the
+ * task it was mounted for.
+ */
+export function memory(): MemoryMount[] | undefined {
+  const raw = process.env[MEMORY];
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.some((entry) => {
+      const mount = entry as Record<string, unknown> | null;
+      return (
+        typeof mount !== "object" ||
+        mount === null ||
+        typeof mount["store"] !== "string" ||
+        typeof mount["path"] !== "string" ||
+        (mount["access"] !== "read" && mount["access"] !== "write") ||
+        (mount["scope"] !== "shared" && mount["scope"] !== "perUser") ||
+        (mount["description"] !== undefined && typeof mount["description"] !== "string")
+      );
+    })
+  ) {
+    return undefined;
+  }
+  return parsed as MemoryMount[];
 }

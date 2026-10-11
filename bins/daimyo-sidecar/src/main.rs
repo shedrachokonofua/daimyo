@@ -19,6 +19,7 @@ pub mod grants;
 pub mod inputs;
 pub mod journal;
 pub mod mcp;
+pub mod memory;
 pub mod policy;
 pub mod proxy;
 pub mod s3;
@@ -50,6 +51,9 @@ mod test_support;
 #[cfg(test)]
 #[path = "journal_tests.rs"]
 mod journal_tests;
+#[cfg(test)]
+#[path = "memory_tests.rs"]
+mod memory_tests;
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod snapshot_tests;
@@ -133,9 +137,11 @@ fn install_crypto_provider() {
 /// Dispatches a subcommand, or serves the proxy until SIGTERM.
 ///
 /// `snapshot` and `restore` are one-shot: the engine runs `snapshot` through
-/// `pods/exec`, and `restore` is the session init container. `conformance`
-/// serves the conformance kit's fake upstreams behind in-memory grants
-/// (§13.7). With no subcommand the process is the native sidecar.
+/// `pods/exec`, and `restore` is the session init container. `memory-sync` is
+/// one-shot too: the engine runs it at task and turn end and before a session
+/// snapshot (§11c.3). `conformance` serves the conformance kit's fake
+/// upstreams behind in-memory grants (§13.7). With no subcommand the process
+/// is the native sidecar.
 async fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -143,6 +149,7 @@ async fn run() -> Result<(), Error> {
         Some("restore") => snapshot::restore_command(&args[1..]).await,
         Some("restore-journal") => journal::restore_journal_command(&args[1..]).await,
         Some("inputs") => inputs::inputs_command(&args[1..]).await,
+        Some("memory-sync") => memory::sync_command(&args[1..]).await,
         Some("conformance") => serve(conformance::from_env().await?).await,
         _ => serve(SidecarConfig::load(grants_arg(&args).as_deref())?).await,
     }

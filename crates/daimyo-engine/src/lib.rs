@@ -18,6 +18,7 @@ mod events;
 pub mod files;
 pub(crate) mod journal;
 mod machine;
+pub mod memory;
 mod metrics;
 mod outcome;
 pub mod session;

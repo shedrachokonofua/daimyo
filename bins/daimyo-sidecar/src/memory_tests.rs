@@ -1,0 +1,823 @@
+//! Memory sync and the built-in MCP endpoint (§11c.3).
+//!
+//! The fake org-bucket and API upstreams run in-process on ephemeral ports;
+//! the sidecar under test binds its fixed ports — the sync uploads through
+//! its own S3 proxy on 15007 and reports through its API proxy on 15003, so
+//! the granted prefix and the injected task token are exercised too. Every
+//! test here holds [`SERVER`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, State};
+use bytes::Bytes;
+use daimyo_types::contract::ports;
+use daimyo_types::crd::{S3Access, S3Prefix};
+use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
+use daimyo_types::memory::{BaselineDoc, MAX_DOC_BYTES, MemoryAccess, MemorySync, SyncMount};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use crate::bin_tests::ServerHandle;
+use crate::config::SidecarConfig;
+use crate::memory::{self, SyncResult, Syncer};
+use crate::test_support::SERVER;
+
+/// The org bucket the fake S3 upstream serves.
+const BUCKET: &str = "daimyo-test";
+/// The store every fake mount syncs.
+const STORE: &str = "notes";
+/// That store's live prefix.
+const PREFIX: &str = "memory/notes/";
+/// The task whose grants the rig serves.
+const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+/// The body the fake `:search` answers with.
+const SEARCH_BODY: &str =
+    r#"{"items":[{"path":"a.md","score":1.5,"snippet":"hello","version":2,"matched":"text"}]}"#;
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "daimyo-memory-{}-{}-{}",
+            label,
+            std::process::id(),
+            ulid::Ulid::generate()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One request a fake upstream saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Seen {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Bytes,
+}
+
+/// The recorded requests of one fake upstream.
+#[derive(Default)]
+struct Requests(parking_lot::Mutex<Vec<Seen>>);
+
+impl Requests {
+    fn push(&self, seen: Seen) {
+        self.0.lock().push(seen);
+    }
+
+    fn all(&self) -> Vec<Seen> {
+        self.0.lock().clone()
+    }
+
+    fn ending_with(&self, suffix: &str) -> Vec<Seen> {
+        self.all()
+            .into_iter()
+            .filter(|seen| seen.path.ends_with(suffix))
+            .collect()
+    }
+}
+
+/// The fake org-bucket endpoint behind the sidecar's S3 proxy.
+#[derive(Default)]
+struct S3Upstream {
+    requests: Requests,
+}
+
+/// The fake Daimyo API behind the sidecar's API proxy: answers `:sync` and
+/// `:search`, and fails `:sync` reports while told to.
+#[derive(Default)]
+struct ApiUpstream {
+    requests: Requests,
+    fail_syncs: AtomicBool,
+}
+
+/// Records one request as the fake upstreams see it.
+fn see(method: &http::Method, headers: &http::HeaderMap, path: &str, body: &Bytes) -> Seen {
+    Seen {
+        method: method.to_string(),
+        path: format!("/{path}"),
+        authorization: headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        body: body.clone(),
+    }
+}
+
+/// One object request through the S3 proxy: record it, answer like a bucket.
+async fn s3_object(
+    State(upstream): State<Arc<S3Upstream>>,
+    method: http::Method,
+    headers: http::HeaderMap,
+    AxumPath(path): AxumPath<String>,
+    body: Bytes,
+) -> axum::response::Response {
+    upstream.requests.push(see(&method, &headers, &path, &body));
+    let status = if method == http::Method::DELETE {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    axum::response::Response::builder()
+        .status(status)
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+/// One API request through the API proxy: record it, answer the verbs.
+async fn api_route(
+    State(upstream): State<Arc<ApiUpstream>>,
+    method: http::Method,
+    headers: http::HeaderMap,
+    AxumPath(path): AxumPath<String>,
+    body: Bytes,
+) -> axum::response::Response {
+    upstream.requests.push(see(&method, &headers, &path, &body));
+    let full = format!("/{path}");
+    if full.ends_with(":sync") {
+        if upstream.fail_syncs.load(Ordering::Acquire) {
+            return json_reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "failing on purpose"}),
+            );
+        }
+        let versions = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value.get("changes").and_then(Value::as_array).map(Vec::len))
+            .unwrap_or(0);
+        return json_reply(
+            StatusCode::OK,
+            json!({"versions": versions, "unchanged": 0, "refused": 0}),
+        );
+    }
+    if full.ends_with(":search") {
+        return axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(SEARCH_BODY))
+            .unwrap();
+    }
+    json_reply(StatusCode::NOT_FOUND, json!({"error": "unexpected route"}))
+}
+
+/// One JSON answer of a fake upstream.
+fn json_reply(status: StatusCode, body: Value) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
+}
+
+/// Serves a fake upstream on an ephemeral port and returns its base URL.
+async fn spawn(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.ok();
+    });
+    base
+}
+
+/// The fake org-bucket endpoint.
+async fn spawn_s3(upstream: Arc<S3Upstream>) -> String {
+    spawn(
+        axum::Router::new()
+            .route("/{*path}", axum::routing::any(s3_object))
+            .with_state(upstream),
+    )
+    .await
+}
+
+/// The fake Daimyo API endpoint.
+async fn spawn_api(upstream: Arc<ApiUpstream>) -> String {
+    spawn(
+        axum::Router::new()
+            .route("/{*path}", axum::routing::any(api_route))
+            .with_state(upstream),
+    )
+    .await
+}
+
+/// A running sidecar between two fake upstreams, plus a memory mount dir.
+struct Rig {
+    s3: Arc<S3Upstream>,
+    api: Arc<ApiUpstream>,
+    s3_base: String,
+    api_base: String,
+    mount: TempDir,
+    spool: TempDir,
+    shutdown: CancellationToken,
+    handle: Option<ServerHandle>,
+    _server: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Rig {
+    /// A `MemorySync` with one `write` mount over this rig's dir.
+    fn memory(&self, access: MemoryAccess, baseline: Vec<BaselineDoc>) -> MemorySync {
+        MemorySync {
+            bucket: BUCKET.into(),
+            interval_secs: 60,
+            mounts: vec![SyncMount {
+                store: STORE.into(),
+                dir: self.mount.path().display().to_string(),
+                access,
+                prefix: PREFIX.into(),
+                baseline,
+            }],
+        }
+    }
+
+    /// A grants file for this rig's upstreams, with `memory` when given.
+    fn grants(&self, memory: Option<MemorySync>) -> GrantsFile {
+        grants(&self.s3_base, &self.api_base, memory)
+    }
+
+    /// Writes `grants` into the rig's spool and returns the file's path.
+    fn grants_file(&self, grants: &GrantsFile) -> PathBuf {
+        let path = self.spool.path().join("grants.json");
+        std::fs::write(&path, serde_json::to_vec(grants).unwrap()).unwrap();
+        path
+    }
+}
+
+/// Starts a rig. With `memory`, the sidecar's own grants carry that section,
+/// so it also spawns the sync loop and serves the built-in endpoint on 15006;
+/// without it the sidecar is only the two proxies the sync talks through.
+async fn rig(memory: Option<MemorySync>) -> Rig {
+    let s3 = Arc::new(S3Upstream::default());
+    let api = Arc::new(ApiUpstream::default());
+    let s3_base = spawn_s3(Arc::clone(&s3)).await;
+    let api_base = spawn_api(Arc::clone(&api)).await;
+    let mount = TempDir::new("mount");
+    let spool = TempDir::new("spool");
+    let grants = grants(&s3_base, &api_base, memory);
+    let (shutdown, handle, server) = start_sidecar(grants).await;
+    Rig {
+        s3,
+        api,
+        s3_base,
+        api_base,
+        mount,
+        spool,
+        shutdown,
+        handle: Some(handle),
+        _server: server,
+    }
+}
+
+/// A grants file for the upstreams at `s3_base` and `api_base`: the API and
+/// S3 proxies every memory sync talks through, with `memory` when given.
+fn grants(s3_base: &str, api_base: &str, memory: Option<MemorySync>) -> GrantsFile {
+    let grants = GrantsFile::new(
+        TASK.parse().unwrap(),
+        vec![
+            IssuedGrant::DaimyoApi {
+                name: "api".into(),
+                upstream: api_base.parse().unwrap(),
+                token: SecretString::new("task-token"),
+            },
+            IssuedGrant::S3 {
+                name: "org".into(),
+                endpoint: s3_base.parse().unwrap(),
+                bucket: BUCKET.into(),
+                region: "us-east-1".into(),
+                prefixes: vec![S3Prefix {
+                    prefix: PREFIX.into(),
+                    access: S3Access::Write,
+                }],
+                access_key_id: "test-key".into(),
+                secret_access_key: SecretString::new("test-secret"),
+            },
+        ],
+    );
+    match memory {
+        Some(memory) => grants.with_memory(memory),
+        None => grants,
+    }
+}
+
+/// Starts a sidecar serving `grants` and waits for readiness.
+///
+/// Returns the server lock with the handle: the sidecar binds fixed ports,
+/// so the test must hold the lock for the server's whole life.
+async fn start_sidecar(
+    grants: GrantsFile,
+) -> (
+    CancellationToken,
+    ServerHandle,
+    tokio::sync::MutexGuard<'static, ()>,
+) {
+    let server = SERVER.lock().await;
+    let config = SidecarConfig::from_grants(grants).unwrap();
+    let shutdown = CancellationToken::new();
+    // `spawn_server` runs the sidecar on its own current-thread runtime. It
+    // must not run on a multi-thread test worker whose thread the axum
+    // upstreams share: parking that thread starves them (see `mcp_tests`).
+    let handle = tokio::task::spawn_blocking({
+        let shutdown = shutdown.clone();
+        move || crate::bin_tests::spawn_server(config, shutdown)
+    })
+    .await
+    .unwrap();
+    let ready = format!("http://127.0.0.1:{}/readyz", ports::READINESS);
+    for _ in 0..100 {
+        if let Ok(response) = client().get(ready.parse().unwrap()).await
+            && response.status() == StatusCode::OK
+        {
+            return (shutdown, handle, server);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("sidecar never became ready");
+}
+
+/// The test client.
+fn client() -> Client<HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+}
+
+/// The baseline document of `body` at `path`.
+fn baseline_doc(path: &str, body: &str) -> BaselineDoc {
+    BaselineDoc {
+        path: path.into(),
+        sha256: sha256_of(body.as_bytes()),
+        size_bytes: body.len() as i64,
+    }
+}
+
+/// The lowercase hex sha256 of `bytes`.
+fn sha256_of(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn a_changed_file_is_uploaded_and_reported() {
+    let rig = rig(None).await;
+    std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
+    let mut syncer = Syncer::new(rig.memory(MemoryAccess::Write, vec![]));
+
+    let result = syncer.sync_once().await;
+    assert_eq!(
+        result,
+        SyncResult {
+            mounts: 1,
+            uploaded: 1,
+            deleted: 0,
+            versions: 1,
+            unchanged: 0,
+            refused: 0,
+        }
+    );
+
+    let seen = rig.s3.requests.all();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "PUT");
+    assert_eq!(seen[0].path, format!("/{BUCKET}/{PREFIX}a.md"));
+    assert_eq!(&seen[0].body[..], b"# hello");
+    // The S3 proxy re-signed the sync's own upload with the grant credential.
+    assert!(
+        seen[0]
+            .authorization
+            .as_deref()
+            .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")),
+        "{seen:?}"
+    );
+
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].path, "/v1/memory-stores/notes:sync");
+    assert_eq!(syncs[0].authorization.as_deref(), Some("Bearer task-token"));
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert_eq!(report["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(report["changes"][0]["path"], "a.md");
+    assert_eq!(report["changes"][0]["sha256"], sha256_of(b"# hello"));
+    assert_eq!(report["changes"][0]["sizeBytes"], 7);
+    assert!(
+        report["changes"][0].get("deleted").is_none(),
+        "a live change omits deleted"
+    );
+
+    // The successful report moved the baseline: the next sync is a no-op.
+    let second = syncer.sync_once().await;
+    assert_eq!(
+        second,
+        SyncResult {
+            mounts: 1,
+            ..SyncResult::default()
+        }
+    );
+    assert_eq!(rig.s3.requests.all().len(), 1);
+    assert_eq!(rig.api.requests.ending_with(":sync").len(), 1);
+}
+
+#[tokio::test]
+async fn an_unchanged_file_is_not_uploaded_or_reported() {
+    let rig = rig(None).await;
+    std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
+    let mut syncer =
+        Syncer::new(rig.memory(MemoryAccess::Write, vec![baseline_doc("a.md", "# hello")]));
+
+    let result = syncer.sync_once().await;
+    assert_eq!(
+        result,
+        SyncResult {
+            mounts: 1,
+            ..SyncResult::default()
+        }
+    );
+    assert!(rig.s3.requests.all().is_empty());
+    assert!(rig.api.requests.all().is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_baseline_file_is_deleted_and_reported() {
+    let rig = rig(None).await;
+    let mut syncer = Syncer::new(rig.memory(
+        MemoryAccess::Write,
+        vec![
+            baseline_doc("gone.md", "bye"),
+            baseline_doc("kept.md", "stay"),
+        ],
+    ));
+    std::fs::write(rig.mount.path().join("kept.md"), "stay").unwrap();
+
+    let result = syncer.sync_once().await;
+    assert_eq!(
+        result,
+        SyncResult {
+            mounts: 1,
+            uploaded: 0,
+            deleted: 1,
+            versions: 1,
+            unchanged: 0,
+            refused: 0,
+        }
+    );
+
+    let seen = rig.s3.requests.all();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "DELETE");
+    assert_eq!(seen[0].path, format!("/{BUCKET}/{PREFIX}gone.md"));
+
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1);
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert_eq!(report["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(report["changes"][0]["path"], "gone.md");
+    assert_eq!(report["changes"][0]["deleted"], true);
+    assert!(report["changes"][0].get("sha256").is_none());
+}
+
+#[tokio::test]
+async fn a_read_only_mount_is_never_synced() {
+    let rig = rig(None).await;
+    std::fs::write(rig.mount.path().join("a.md"), "changed").unwrap();
+    let mut syncer =
+        Syncer::new(rig.memory(MemoryAccess::Read, vec![baseline_doc("gone.md", "bye")]));
+
+    let result = syncer.sync_once().await;
+    assert_eq!(result, SyncResult::default());
+    assert!(rig.s3.requests.all().is_empty());
+    assert!(rig.api.requests.all().is_empty());
+    assert!(memory::open(Some(rig.memory(MemoryAccess::Read, vec![]))).is_none());
+}
+
+#[tokio::test]
+async fn an_oversized_file_is_refused_and_not_uploaded() {
+    let rig = rig(None).await;
+    std::fs::write(
+        rig.mount.path().join("big.md"),
+        vec![b'a'; MAX_DOC_BYTES + 1],
+    )
+    .unwrap();
+    std::fs::write(rig.mount.path().join("small.md"), "ok").unwrap();
+    // The oversized file stands in for a live document: refusing it must
+    // neither upload it nor delete what the store already holds.
+    let mut syncer =
+        Syncer::new(rig.memory(MemoryAccess::Write, vec![baseline_doc("big.md", "old")]));
+
+    let result = syncer.sync_once().await;
+    assert_eq!(
+        result,
+        SyncResult {
+            mounts: 1,
+            uploaded: 1,
+            deleted: 0,
+            versions: 1,
+            unchanged: 0,
+            refused: 1,
+        }
+    );
+
+    let seen = rig.s3.requests.all();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "PUT");
+    assert_eq!(seen[0].path, format!("/{BUCKET}/{PREFIX}small.md"));
+
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1);
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert_eq!(report["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(report["changes"][0]["path"], "small.md");
+}
+
+#[tokio::test]
+async fn a_failing_report_keeps_the_baseline_for_the_next_sync() {
+    let rig = rig(None).await;
+    std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
+    let mut syncer = Syncer::new(rig.memory(MemoryAccess::Write, vec![]));
+
+    rig.api.fail_syncs.store(true, Ordering::Release);
+    let first = syncer.sync_once().await;
+    assert_eq!(first.uploaded, 1);
+    assert_eq!(first.versions, 0);
+
+    rig.api.fail_syncs.store(false, Ordering::Release);
+    let second = syncer.sync_once().await;
+    assert_eq!(
+        second,
+        SyncResult {
+            mounts: 1,
+            uploaded: 1,
+            deleted: 0,
+            versions: 1,
+            unchanged: 0,
+            refused: 0,
+        }
+    );
+    // The failed report left the baseline alone, so the retry re-uploaded
+    // the body and reported it again.
+    assert_eq!(rig.s3.requests.all().len(), 2);
+    assert_eq!(rig.api.requests.ending_with(":sync").len(), 2);
+}
+
+#[tokio::test]
+async fn the_memory_sync_result_line_is_one_json_object() {
+    let result = SyncResult {
+        mounts: 1,
+        uploaded: 2,
+        deleted: 3,
+        versions: 4,
+        unchanged: 5,
+        refused: 6,
+    };
+    let line = serde_json::to_string(&result).unwrap();
+    assert_eq!(
+        line,
+        r#"{"mounts":1,"uploaded":2,"deleted":3,"versions":4,"unchanged":5,"refused":6}"#
+    );
+    let parsed: Value = serde_json::from_str(&line).unwrap();
+    let keys: Vec<&str> = parsed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "mounts",
+            "uploaded",
+            "deleted",
+            "versions",
+            "unchanged",
+            "refused"
+        ]
+    );
+    assert_eq!(
+        serde_json::from_value::<SyncResult>(parsed).unwrap(),
+        result
+    );
+}
+
+#[tokio::test]
+async fn the_memory_sync_subcommand_syncs_once_through_the_proxies() {
+    let rig = rig(None).await;
+    std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
+    let file = rig.grants_file(&rig.grants(Some(rig.memory(MemoryAccess::Write, vec![]))));
+
+    memory::sync_command(&["--grants".into(), file.display().to_string()])
+        .await
+        .unwrap();
+
+    let seen = rig.s3.requests.all();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "PUT");
+    assert_eq!(seen[0].path, format!("/{BUCKET}/{PREFIX}a.md"));
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].path, "/v1/memory-stores/notes:sync");
+
+    // An unknown argument is refused.
+    let error = memory::sync_command(&["--nonsense".into()])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, crate::error::Error::MemoryRequest(_)));
+}
+
+#[tokio::test]
+async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
+    // The sidecar's own grants carry the memory section, and no `mcp` grant:
+    // port 15006 must still answer the built-in endpoint (§11c.3).
+    let rig = rig(Some(MemorySync {
+        bucket: BUCKET.into(),
+        interval_secs: 3600,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: "/memory/notes".into(),
+            access: MemoryAccess::Write,
+            prefix: PREFIX.into(),
+            baseline: vec![],
+        }],
+    }))
+    .await;
+
+    let (status, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["id"], 1);
+    assert_eq!(body["result"]["serverInfo"]["name"], "daimyo");
+    assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+
+    // The initialized notification is answered 202 with an empty body.
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!(
+            "http://127.0.0.1:{}{}",
+            ports::MCP,
+            memory::MCP_PATH
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        )))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.is_empty());
+
+    let (status, headers, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "memory_search",
+            "arguments": { "query": "hello", "limit": 5 },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(http::header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    assert_eq!(body["result"]["isError"], false);
+    assert_eq!(body["result"]["content"][0]["type"], "text");
+    assert_eq!(body["result"]["content"][0]["text"], SEARCH_BODY);
+
+    // The call went to the mounted store's `:search` through the API proxy,
+    // with the task token the proxy injected.
+    let searches = rig.api.requests.ending_with(":search");
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].path, "/v1/memory-stores/notes:search");
+    assert_eq!(
+        searches[0].authorization.as_deref(),
+        Some("Bearer task-token")
+    );
+    let sent: Value = serde_json::from_slice(&searches[0].body).unwrap();
+    assert_eq!(sent, json!({ "query": "hello", "limit": 5 }));
+
+    // The sync loop the grants also spawned stays out of the object store:
+    // the mount dir does not even exist on this host.
+    assert!(rig.s3.requests.all().is_empty());
+}
+
+#[tokio::test]
+async fn tools_list_advertises_exactly_memory_search() {
+    let rig = rig(Some(MemorySync {
+        bucket: BUCKET.into(),
+        interval_secs: 3600,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: "/memory/notes".into(),
+            access: MemoryAccess::Read,
+            prefix: PREFIX.into(),
+            baseline: vec![],
+        }],
+    }))
+    .await;
+
+    let (status, _, body) =
+        post_mcp(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = body["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "memory_search");
+    let schema = &tools[0]["inputSchema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], json!(["query"]));
+    let mut properties: Vec<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    properties.sort();
+    assert_eq!(properties, ["limit", "query", "store"]);
+    assert_eq!(schema["properties"]["query"]["type"], "string");
+    assert_eq!(schema["properties"]["store"]["type"], "string");
+    assert_eq!(schema["properties"]["limit"]["type"], "integer");
+    drop(rig);
+
+    // Without memory mounts the built-in server answers an empty list rather
+    // than failing, on the 15006 port an ordinary `mcp` grant binds.
+    let grants = GrantsFile::new(
+        TASK.parse().unwrap(),
+        vec![IssuedGrant::Mcp {
+            name: "web".into(),
+            upstream: "http://127.0.0.1:9/mcp".parse().unwrap(),
+            credential: None,
+            tools: None,
+        }],
+    );
+    let (shutdown, handle, _server) = start_sidecar(grants).await;
+    let (_, _, body) = post_mcp(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert_eq!(body["result"]["tools"], json!([]));
+    // With no mount there is nothing to search: a JSON-RPC error, not a crash.
+    let (_, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "memory_search", "arguments": { "query": "hello" } },
+    }))
+    .await;
+    assert_eq!(body["error"]["code"], -32602);
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// POSTs one JSON-RPC message to the built-in endpoint on port 15006.
+async fn post_mcp(message: &Value) -> (StatusCode, http::HeaderMap, Value) {
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!(
+            "http://127.0.0.1:{}{}",
+            ports::MCP,
+            memory::MCP_PATH
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(message).unwrap())))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, headers, body)
+}

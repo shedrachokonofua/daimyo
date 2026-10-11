@@ -1541,6 +1541,7 @@ impl Guard {
             restore,
             journal_restore,
             files,
+            memory_fetch: None,
             workspace_readonly_in_sidecar: true,
         })
     }

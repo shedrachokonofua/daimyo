@@ -576,6 +576,7 @@ fn agent_spec() -> AgentSpec {
         endpoints: BTreeMap::new(),
         sessions: None,
         durability: None,
+        memory: Vec::new(),
     }
 }
 

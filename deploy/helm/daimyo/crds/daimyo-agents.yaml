@@ -349,6 +349,36 @@ spec:
                   and `harness` is set (condition `HarnessAndImage`, §6.3).
                 nullable: true
                 type: string
+              memory:
+                description: Memory stores attached to the agent's tasks and sessions (§11c.3).
+                items:
+                  description: One store an agent attaches (§11c.3, `Agent.spec.memory`).
+                  properties:
+                    access:
+                      default: write
+                      description: Whether the agent may write the mount.
+                      enum:
+                      - read
+                      - write
+                      type: string
+                    description:
+                      description: What the store is for; named in harness agents' system prompts.
+                      nullable: true
+                      type: string
+                    scope:
+                      default: shared
+                      description: Whether the store is shared or kept per caller.
+                      enum:
+                      - shared
+                      - perUser
+                      type: string
+                    store:
+                      description: The store's name, unique inside the org.
+                      type: string
+                  required:
+                  - store
+                  type: object
+                type: array
               operations:
                 default: []
                 description: Operations the agent serves; a harness agent without any serves `ask`.

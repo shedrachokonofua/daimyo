@@ -8,6 +8,7 @@ use daimyo_types::contract::{TaskContext, TaskMessage, env, ports};
 use daimyo_types::crd::Resources;
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::memory::{self, BaselineDoc, MemoryAccess, MemorySync, SyncMount};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use url::Url;
 use crate::manifest::{
     self, AGENT_CONTAINER, LABEL_AGENT, LABEL_ORG, LABEL_PROJECT, LABEL_TASK, SIDECAR_CONTAINER,
 };
-use crate::{Backend, FakeBackend, KataConfig, LaunchSpec};
+use crate::{Backend, FakeBackend, KataConfig, LaunchSpec, SIDECAR_BIN};
 
 pub(crate) const TASK: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
 const GRANTS_TOKEN: &str = "sk-live-do-not-log";
@@ -77,6 +78,7 @@ fn spec() -> LaunchSpec {
         restore: None,
         journal_restore: None,
         files: None,
+        memory_fetch: None,
         workspace_readonly_in_sidecar: false,
     }
 }
@@ -477,4 +479,256 @@ fn a_pod_without_file_inputs_has_no_fetch_container() {
     let init = pod.spec.unwrap().init_containers.unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec![SIDECAR_CONTAINER]);
+}
+
+/// A task pod with two memory stores attached (§11c.3): `notes`, which the
+/// agent writes, and `refs`, which it only reads. A saved workspace is
+/// restored and a file input is fetched too, so the whole init order is
+/// pinned: restore-workspace → fetch-memory → fetch-inputs → sidecar.
+fn memory_spec() -> LaunchSpec {
+    let mut spec = spec();
+    spec.restore = Some(
+        Url::parse("https://s3.example/sessions/workspace-3.tar.zst?X-Amz-Signature=abc").unwrap(),
+    );
+    spec.files = Some(
+        json!([{
+            "path": "n.txt",
+            "url": "https://s3.example/users/ada/n.txt?X-Amz-Signature=abc",
+        }])
+        .to_string(),
+    );
+    spec.memory_fetch = Some(
+        json!([
+            {
+                "path": "notes/plan.md",
+                "url": "https://s3.example/memory/notes/plan.md?X-Amz-Signature=abc",
+            },
+            {
+                "path": "refs/api.md",
+                "url": "https://s3.example/memory/refs/api.md?X-Amz-Signature=def",
+            },
+        ])
+        .to_string(),
+    );
+    spec.grants = spec.grants.with_memory(MemorySync {
+        bucket: "daimyo-seven30".to_owned(),
+        interval_secs: 60,
+        mounts: vec![
+            SyncMount {
+                store: "notes".to_owned(),
+                dir: memory::mount_dir("notes"),
+                access: MemoryAccess::Write,
+                prefix: "memory/notes/".to_owned(),
+                baseline: vec![BaselineDoc {
+                    path: "plan.md".to_owned(),
+                    sha256: "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
+                        .to_owned(),
+                    size_bytes: 41,
+                }],
+            },
+            SyncMount {
+                store: "refs".to_owned(),
+                dir: memory::mount_dir("refs"),
+                access: MemoryAccess::Read,
+                prefix: "memory/refs/".to_owned(),
+                baseline: vec![],
+            },
+        ],
+    });
+    spec
+}
+
+/// The fixture stores' volume names: sha256("notes") starts `ab5a…`,
+/// sha256("refs") starts `e812…`.
+const NOTES_VOLUME: &str = "mem-notes-ab5a";
+const REFS_VOLUME: &str = "mem-refs-e812";
+
+#[test]
+fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
+    let spec = memory_spec();
+    let mut built = manifest::task_objects(&spec, &config()).pod;
+    let seconds = (spec.deadline + chrono::TimeDelta::seconds(300)
+        - "2026-10-06T20:15:00Z".parse::<DateTime<Utc>>().unwrap())
+    .num_seconds();
+    built.spec.as_mut().unwrap().active_deadline_seconds = Some(seconds);
+    let pod = serde_json::to_value(&built).unwrap();
+    let rendered = built.spec.as_ref().unwrap();
+
+    // One capped emptyDir per mounted store (§17: 256 MiB each).
+    let volumes = rendered.volumes.as_ref().unwrap();
+    for name in [NOTES_VOLUME, REFS_VOLUME] {
+        let volume = volumes
+            .iter()
+            .find(|volume| volume.name == name)
+            .unwrap_or_else(|| panic!("the {name} volume"));
+        assert_eq!(
+            volume
+                .empty_dir
+                .as_ref()
+                .unwrap()
+                .size_limit
+                .as_ref()
+                .unwrap()
+                .0,
+            "256Mi"
+        );
+    }
+
+    // The fetch runs between the restore and the file inputs.
+    let init = rendered.init_containers.as_ref().unwrap();
+    let names: Vec<&str> = init
+        .iter()
+        .map(|container| container.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "restore-workspace",
+            manifest::MEMORY_CONTAINER,
+            manifest::INPUTS_CONTAINER,
+            SIDECAR_CONTAINER,
+        ]
+    );
+
+    // It runs the sidecar's inputs fetcher against /memory with the engine's
+    // presigned list riding in the argv: no credential of its own.
+    let fetch = init
+        .iter()
+        .find(|container| container.name == manifest::MEMORY_CONTAINER)
+        .expect("the fetch-memory container");
+    let command = fetch.command.as_ref().expect("it runs the sidecar");
+    let expected: [String; 6] = [
+        SIDECAR_BIN,
+        "inputs",
+        "--list",
+        spec.memory_fetch.as_deref().expect("the fetch list"),
+        "--dir",
+        memory::MEMORY_ROOT,
+    ]
+    .map(str::to_owned);
+    assert_eq!(command, &expected);
+    // The fetch container writes every store, including the read-access one.
+    let mounts = fetch.volume_mounts.as_ref().expect("it mounts the stores");
+    assert_eq!(
+        mounts
+            .iter()
+            .map(|mount| (
+                mount.name.as_str(),
+                mount.mount_path.as_str(),
+                mount.read_only
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (NOTES_VOLUME, "/memory/notes", Some(false)),
+            (REFS_VOLUME, "/memory/refs", Some(false)),
+        ]
+    );
+
+    // The sidecar mounts only the writable store, read-only: it diffs that
+    // mount against the baseline and syncs it back (§11c.3).
+    let sidecar = init
+        .iter()
+        .find(|container| container.name == SIDECAR_CONTAINER)
+        .expect("the native sidecar");
+    let memory_mounts = sidecar
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|mount| mount.name.starts_with("mem-"))
+        .map(|mount| {
+            (
+                mount.name.as_str(),
+                mount.mount_path.as_str(),
+                mount.read_only,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        memory_mounts,
+        vec![(NOTES_VOLUME, "/memory/notes", Some(true))]
+    );
+
+    // The agent writes the write store and only reads the read store.
+    let agent = &rendered.containers[0];
+    assert_eq!(agent.name, AGENT_CONTAINER);
+    let memory_mounts = agent
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|mount| mount.name.starts_with("mem-"))
+        .map(|mount| {
+            (
+                mount.name.as_str(),
+                mount.mount_path.as_str(),
+                mount.read_only,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        memory_mounts,
+        vec![
+            (NOTES_VOLUME, "/memory/notes", Some(false)),
+            (REFS_VOLUME, "/memory/refs", Some(true)),
+        ]
+    );
+
+    insta::assert_yaml_snapshot!("memory-pod", pod);
+}
+
+/// The stores stay mounted without a fetch list: an empty store has nothing
+/// to presign, but the agent may still write documents the sidecar syncs up,
+/// so only the init container is gated on `memory_fetch` (§11c.3).
+#[test]
+fn a_pod_without_a_fetch_list_still_mounts_the_stores() {
+    let mut spec = memory_spec();
+    spec.memory_fetch = None;
+    let pod = manifest::task_objects(&spec, &config()).pod;
+    let rendered = pod.spec.as_ref().unwrap();
+    let names: Vec<&str> = rendered
+        .init_containers
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|container| container.name.as_str())
+        .collect();
+    assert!(
+        !names.contains(&manifest::MEMORY_CONTAINER),
+        "no fetch without a list: {names:?}"
+    );
+    let volumes = rendered.volumes.as_ref().unwrap();
+    assert!(volumes.iter().any(|volume| volume.name == NOTES_VOLUME));
+    assert!(volumes.iter().any(|volume| volume.name == REFS_VOLUME));
+}
+
+/// Volume names are DNS-1123 labels even for the longest store names, and
+/// two stores sharing the kept prefix stay distinct (§11c.3).
+#[test]
+fn memory_volume_names_are_valid_distinct_labels() {
+    fn assert_label(name: &str) {
+        assert!(name.len() <= 63, "{name} is {} bytes", name.len());
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+            "{name}"
+        );
+        let edge = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        assert!(
+            edge(name.as_bytes()[0]) && edge(name.as_bytes()[name.len() - 1]),
+            "{name}"
+        );
+    }
+
+    let longest = manifest::memory_volume_name(&"s".repeat(memory::MAX_STORE_BYTES));
+    assert_label(&longest);
+    assert_eq!(longest.len(), 60, "{longest}");
+
+    let prefix = "m".repeat(51);
+    let one = manifest::memory_volume_name(&format!("{prefix}-one"));
+    let two = manifest::memory_volume_name(&format!("{prefix}-two"));
+    assert_label(&one);
+    assert_label(&two);
+    assert_ne!(one, two, "stores sharing a prefix stay distinct");
+    assert_eq!(&one[..56], &two[..56], "the shared prefix is kept");
 }

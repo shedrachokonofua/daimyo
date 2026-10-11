@@ -1,0 +1,797 @@
+//! Memory-store sync and the built-in MCP endpoint (§11c.3).
+//!
+//! A task or session that attaches memory stores carries a `memory` section
+//! in its grants file ([`MemorySync`]): one entry per mounted store with its
+//! directory, the S3 prefix its live documents sit under, and the baseline
+//! the mount was fetched with. This module writes the agent's changes back:
+//!
+//! - [`run`] syncs every `intervalSecs` while the pod lives and once more
+//!   after SIGTERM, exactly like the journal loop (§8.7).
+//! - `daimyo-sidecar memory-sync` ([`sync_command`]) syncs once and prints
+//!   one JSON result line on stdout; the engine execs it at task and turn end
+//!   and before a session snapshot.
+//!
+//! A sync walks every `write` mount, sha256s each regular file, `PUT`s
+//! changed and new bodies and `DELETE`s the live keys of removed documents —
+//! all through the sidecar's own S3 proxy on port [`ports::S3`], so the
+//! granted prefix is enforced on the sync path too and no credential beyond
+//! the `s3` grant is involved — then reports the changes as a [`SyncRequest`]
+//! to `POST /v1/memory-stores/<store>:sync` through the API proxy on port
+//! [`ports::API`], which adds the task token. Reports are split at
+//! [`MAX_SYNC_CHANGES`]; a successful report replaces the in-memory
+//! baseline, so the next tick reports only new changes. Failures are per
+//! mount and never fatal: a failed upload or report leaves the baseline
+//! alone and the next sync retries it.
+//!
+//! The module also answers `POST` [`MCP_PATH`] on the `mcp` proxy port: a
+//! stateless Streamable-HTTP MCP server named `daimyo` that exposes exactly
+//! one tool, `memory_search`, and proxies it to the API's `:search` route.
+//! The engine names that URL in `DAIMYO_MCP_SERVERS` for a task with memory
+//! mounts.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use daimyo_types::contract::ports;
+use daimyo_types::memory::{
+    BaselineDoc, MAX_DOC_BYTES, MAX_SYNC_CHANGES, MemorySync, SyncChange, SyncMount, SyncRequest,
+    SyncSummary, validate_path, validate_store,
+};
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::SidecarConfig;
+use crate::error::Error;
+use crate::proxy::{ProxyBody, record};
+
+/// The sync interval used when the grants file names none (§11c.3).
+pub const DEFAULT_INTERVAL_SECS: u64 = 60;
+
+/// The path of the built-in MCP endpoint on the `mcp` proxy port (§11c.3).
+///
+/// The engine advertises exactly this URL, as the server named `daimyo`, in
+/// `DAIMYO_MCP_SERVERS` for a task with memory mounts.
+pub const MCP_PATH: &str = "/daimyo/mcp";
+
+/// The server name the built-in endpoint reports on `initialize`.
+const SERVER_NAME: &str = "daimyo";
+
+/// The MCP protocol version answered when the client names none.
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// The one tool the built-in endpoint serves (§11c.3).
+const SEARCH_TOOL: &str = "memory_search";
+
+/// The content type a synced document body carries.
+const DOC_CONTENT_TYPE: &str = "text/markdown; charset=utf-8";
+
+/// JSON-RPC: the body was not parseable JSON.
+const PARSE_ERROR: i64 = -32700;
+/// JSON-RPC: the message was not a request the server can act on.
+const INVALID_REQUEST: i64 = -32600;
+/// JSON-RPC: the method or tool is not served here.
+const METHOD_NOT_FOUND: i64 = -32601;
+/// JSON-RPC: the arguments were rejected.
+const INVALID_PARAMS: i64 = -32602;
+
+/// What one memory sync did, as the result line the engine parses (§11c.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncResult {
+    /// The `write` mounts the sync walked.
+    pub mounts: u64,
+    /// Document bodies uploaded to the org bucket.
+    pub uploaded: u64,
+    /// Live keys deleted from the org bucket.
+    pub deleted: u64,
+    /// New versions the engine recorded.
+    pub versions: u64,
+    /// Reported documents whose content had not changed.
+    pub unchanged: u64,
+    /// Documents refused: over [`MAX_DOC_BYTES`] or unreadable locally, plus
+    /// the ones the engine refused.
+    pub refused: u64,
+}
+
+/// The pod's memory sync: its mounted stores and their live baselines (§11c.3).
+pub struct Syncer {
+    config: MemorySync,
+    /// Per store, the documents the last successful report covered; starts
+    /// as the fetched mounts' baseline.
+    baselines: HashMap<String, HashMap<String, BaselineDoc>>,
+}
+
+/// One [`Syncer`], shared like the journal handle.
+pub type MemoryHandle = Arc<Mutex<Syncer>>;
+
+/// Opens the pod's memory sync when the grants file carries at least one
+/// `write` mount (§11c.3); a pod with none has nothing to sync back.
+pub fn open(memory: Option<MemorySync>) -> Option<MemoryHandle> {
+    let memory = memory?;
+    if !memory.mounts.iter().any(|mount| mount.access.is_write()) {
+        return None;
+    }
+    Some(Arc::new(Mutex::new(Syncer::new(memory))))
+}
+
+impl Syncer {
+    /// A syncer for `config`, holding every `write` mount's fetched baseline.
+    pub fn new(config: MemorySync) -> Self {
+        let mut baselines = HashMap::new();
+        for mount in &config.mounts {
+            if !mount.access.is_write() {
+                continue;
+            }
+            baselines.insert(
+                mount.store.clone(),
+                mount
+                    .baseline
+                    .iter()
+                    .map(|doc| (doc.path.clone(), doc.clone()))
+                    .collect(),
+            );
+        }
+        Self { config, baselines }
+    }
+
+    /// The sync interval: `intervalSecs`, or [`DEFAULT_INTERVAL_SECS`] when
+    /// the grants file names none, never below one second (§11c.3).
+    fn interval(&self) -> Duration {
+        let seconds = match self.config.interval_secs {
+            0 => DEFAULT_INTERVAL_SECS,
+            seconds => seconds,
+        };
+        Duration::from_secs(seconds)
+    }
+
+    /// Syncs every `write` mount once (§11c.3).
+    ///
+    /// Failures are per mount and never fatal: a mount whose upload or
+    /// report failed keeps its baseline, is counted as far as it got, and is
+    /// retried by the next sync.
+    pub async fn sync_once(&mut self) -> SyncResult {
+        let mut result = SyncResult::default();
+        let mounts: Vec<SyncMount> = self
+            .config
+            .mounts
+            .iter()
+            .filter(|mount| mount.access.is_write())
+            .cloned()
+            .collect();
+        for mount in mounts {
+            result.mounts += 1;
+            if let Err(error) = self.sync_mount(&mount, &mut result).await {
+                tracing::warn!(store = %mount.store, error = %error, "a memory sync failed; the next one retries");
+            }
+        }
+        result
+    }
+
+    /// Syncs one `write` mount and folds its counts into `result` (§11c.3).
+    ///
+    /// On success the walked state becomes the mount's baseline; any failure
+    /// leaves the baseline alone, so the next sync retries the whole mount.
+    /// Uploads the engine never saw a report for are idempotent: the engine
+    /// hashes the live body itself and counts an unchanged document.
+    async fn sync_mount(
+        &mut self,
+        mount: &SyncMount,
+        result: &mut SyncResult,
+    ) -> Result<(), String> {
+        let dir = Path::new(&mount.dir);
+        if !dir.is_dir() {
+            // Without the directory every baseline document would look
+            // removed and empty the live store: a missing mount is a pod
+            // fault, never an edit.
+            return Err(format!("{} is not a directory", mount.dir));
+        }
+        let scan = scan_mount(dir)?;
+        result.refused += scan.refused.len() as u64;
+        let empty = HashMap::new();
+        let baseline = self.baselines.get(&mount.store).unwrap_or(&empty);
+        let mut changes: Vec<SyncChange> = Vec::new();
+        for (path, state) in &scan.files {
+            let unchanged = baseline.get(path).is_some_and(|doc| {
+                doc.sha256 == state.sha256 && doc.size_bytes == state.size_bytes
+            });
+            if !unchanged {
+                changes.push(SyncChange {
+                    path: path.clone(),
+                    sha256: Some(state.sha256.clone()),
+                    size_bytes: state.size_bytes,
+                    deleted: false,
+                });
+            }
+        }
+        for path in baseline.keys() {
+            // A refused file is still there: skipping it must not delete its
+            // live document.
+            if !scan.files.contains_key(path) && !scan.refused.contains(path) {
+                changes.push(SyncChange {
+                    path: path.clone(),
+                    sha256: None,
+                    size_bytes: 0,
+                    deleted: true,
+                });
+            }
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        for change in &changes {
+            let key = format!("{}{}", mount.prefix, change.path);
+            let url = object_url(&self.config.bucket, &key)?;
+            if change.deleted {
+                delete_object(url).await?;
+                result.deleted += 1;
+            } else {
+                let bytes = std::fs::read(dir.join(&change.path))
+                    .map_err(|error| format!("reading {}: {error}", change.path))?;
+                put_object(url, bytes).await?;
+                result.uploaded += 1;
+            }
+        }
+        for chunk in changes.chunks(MAX_SYNC_CHANGES) {
+            let summary = report(&mount.store, chunk).await?;
+            result.versions += summary.versions;
+            result.unchanged += summary.unchanged;
+            result.refused += summary.refused;
+        }
+        let mut next: HashMap<String, BaselineDoc> = scan
+            .files
+            .iter()
+            .map(|(path, state)| {
+                (
+                    path.clone(),
+                    BaselineDoc {
+                        path: path.clone(),
+                        sha256: state.sha256.clone(),
+                        size_bytes: state.size_bytes,
+                    },
+                )
+            })
+            .collect();
+        for path in &scan.refused {
+            // A refused document keeps its last known live state, so the
+            // next sync neither re-uploads nor deletes it.
+            if let Some(doc) = baseline.get(path) {
+                next.insert(path.clone(), doc.clone());
+            }
+        }
+        self.baselines.insert(mount.store.clone(), next);
+        Ok(())
+    }
+}
+
+/// Syncs the memory stores every `intervalSecs` and once more on shutdown (§11c.3).
+pub async fn run(syncer: MemoryHandle, shutdown: CancellationToken) {
+    let interval = syncer.lock().await.interval();
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires at once: edits the agent made before the sidecar
+    // came up are written back without waiting an interval.
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tick.tick() => {
+                let result = syncer.lock().await.sync_once().await;
+                tracing::debug!(
+                    mounts = result.mounts,
+                    uploaded = result.uploaded,
+                    deleted = result.deleted,
+                    versions = result.versions,
+                    "a memory sync tick finished"
+                );
+            }
+        }
+    }
+    let result = syncer.lock().await.sync_once().await;
+    tracing::info!(
+        uploaded = result.uploaded,
+        deleted = result.deleted,
+        versions = result.versions,
+        refused = result.refused,
+        "the final memory sync finished"
+    );
+}
+
+/// Runs `memory-sync [--grants <path>]`: one sync, one result line (§11c.3).
+///
+/// The engine execs this through `Backend::exec_in_sidecar` at task and turn
+/// end and before a session snapshot, and parses the single JSON line on
+/// stdout; logs go to stderr and the exit code is 0 unless the grants could
+/// not be loaded. A pod without memory mounts prints an all-zero line.
+pub async fn sync_command(args: &[String]) -> Result<(), Error> {
+    let config = SidecarConfig::load(parse_grants_arg(args)?.as_deref())?;
+    let result = match config.grants.memory {
+        Some(memory) => Syncer::new(memory).sync_once().await,
+        None => SyncResult::default(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(|error| Error::Io {
+            context: "encoding the memory sync result".to_owned(),
+            source: std::io::Error::other(error),
+        })?
+    );
+    Ok(())
+}
+
+/// `--grants <path>`, else the default grants path; anything else is refused.
+fn parse_grants_arg(args: &[String]) -> Result<Option<PathBuf>, Error> {
+    let mut path = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--grants" => match rest.next() {
+                Some(value) => path = Some(PathBuf::from(value)),
+                None => {
+                    return Err(Error::MemoryRequest("--grants requires a path".to_owned()));
+                }
+            },
+            other => {
+                return Err(Error::MemoryRequest(format!(
+                    "unknown memory-sync argument {other}"
+                )));
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// One hashed document a mount walk found.
+struct DocState {
+    /// Lowercase hex sha256 of the body.
+    sha256: String,
+    /// The body's size, in bytes.
+    size_bytes: i64,
+}
+
+/// What one walk of a mount directory found (§11c.3).
+#[derive(Default)]
+struct Scan {
+    /// The hashable documents, keyed by their store-relative path.
+    files: BTreeMap<String, DocState>,
+    /// Paths of regular files that exist but were refused: a name that is no
+    /// valid document path, a body over [`MAX_DOC_BYTES`], or an unreadable
+    /// file. They are kept so a refused file never counts as deleted.
+    refused: BTreeSet<String>,
+}
+
+/// Walks `dir` and hashes every regular file in it (§11c.3).
+///
+/// Symlinks and directories are skipped — a memory document is a regular
+/// file only — and a file that is too large, unreadable or not a valid
+/// document path is counted as refused and logged.
+fn scan_mount(dir: &Path) -> Result<Scan, String> {
+    let mut scan = Scan::default();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in std::fs::read_dir(&current).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            // DirEntry metadata does not follow symlinks: a link is never a
+            // document, and a link to a directory is never walked.
+            let meta = entry.metadata().map_err(|error| error.to_string())?;
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(dir)
+                .map_err(|error| error.to_string())?
+                .to_string_lossy()
+                .to_string();
+            if validate_path(&relative).is_err() {
+                tracing::warn!(path = %relative, "a memory mount file is not a valid document path; refusing it");
+                scan.refused.insert(relative);
+                continue;
+            }
+            if meta.len() > MAX_DOC_BYTES as u64 {
+                tracing::warn!(path = %relative, bytes = meta.len(), "a memory document exceeds the {MAX_DOC_BYTES} byte cap; refusing it");
+                scan.refused.insert(relative);
+                continue;
+            }
+            match hash_file(&path) {
+                Ok(sha256) => {
+                    scan.files.insert(
+                        relative,
+                        DocState {
+                            sha256,
+                            size_bytes: meta.len() as i64,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(path = %relative, error = %error, "a memory document could not be read; refusing it");
+                    scan.refused.insert(relative);
+                }
+            }
+        }
+    }
+    Ok(scan)
+}
+
+/// The lowercase hex sha256 of one file's bytes.
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The URL of one live key on the sidecar's own S3 proxy (§11c.3).
+fn object_url(bucket: &str, key: &str) -> Result<url::Url, String> {
+    let port = ports::S3;
+    url::Url::parse(&format!("http://127.0.0.1:{port}/{bucket}/{key}"))
+        .map_err(|error| error.to_string())
+}
+
+/// `PUT`s one document body to its live key through the S3 proxy.
+async fn put_object(url: url::Url, bytes: Vec<u8>) -> Result<(), String> {
+    let response = http_client()
+        .put(url.clone())
+        .header(header::CONTENT_TYPE, DOC_CONTENT_TYPE)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|error| format!("uploading {url}: {error}"))?;
+    let status = response.status();
+    let _ = response.bytes().await;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("uploading {url} answered {status}"))
+    }
+}
+
+/// `DELETE`s one live key through the S3 proxy.
+async fn delete_object(url: url::Url) -> Result<(), String> {
+    let response = http_client()
+        .delete(url.clone())
+        .send()
+        .await
+        .map_err(|error| format!("deleting {url}: {error}"))?;
+    let status = response.status();
+    let _ = response.bytes().await;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("deleting {url} answered {status}"))
+    }
+}
+
+/// `POST`s one split of a mount's sync report through the API proxy, which
+/// adds the task token, and reads the [`SyncSummary`] answer (§11c.3).
+async fn report(store: &str, changes: &[SyncChange]) -> Result<SyncSummary, String> {
+    let port = ports::API;
+    let url = format!("http://127.0.0.1:{port}/v1/memory-stores/{store}:sync");
+    let body = SyncRequest {
+        changes: changes.to_vec(),
+    };
+    let response = http_client()
+        .post(url.as_str())
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("reporting the sync of '{store}': {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!(
+            "the sync report for '{store}' answered {status}: {text}"
+        ));
+    }
+    response
+        .json::<SyncSummary>()
+        .await
+        .map_err(|error| format!("the sync report for '{store}' answered no summary: {error}"))
+}
+
+/// The HTTP client the sync and the built-in endpoint share; loopback only.
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> =
+        std::sync::LazyLock::new(reqwest::Client::new);
+    &CLIENT
+}
+
+/// Answers one `POST /daimyo/mcp` request: the built-in, stateless
+/// Streamable-HTTP MCP server of a pod with memory mounts (§11c.3).
+///
+/// Every answer is `application/json` (no SSE) and there is no session to
+/// keep; notifications are answered 202 with an empty body.
+pub async fn serve_mcp(
+    memory: Option<&MemorySync>,
+    request: Request<Incoming>,
+) -> Response<ProxyBody> {
+    let started = Instant::now();
+    let body = match request.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => {
+            return json_response(
+                StatusCode::OK,
+                error_reply(
+                    Value::Null,
+                    PARSE_ERROR,
+                    format!("the request body was unreadable: {error}"),
+                ),
+                started,
+            );
+        }
+    };
+    let message: Value = match serde_json::from_slice(&body) {
+        Ok(message) => message,
+        Err(error) => {
+            return json_response(
+                StatusCode::OK,
+                error_reply(Value::Null, PARSE_ERROR, error.to_string()),
+                started,
+            );
+        }
+    };
+    match answer(memory, &message).await {
+        None => {
+            record(&Method::POST, MCP_PATH, StatusCode::ACCEPTED, 0, started);
+            Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .body(ProxyBody::empty())
+                .expect("static response is valid")
+        }
+        Some(reply) => json_response(StatusCode::OK, reply, started),
+    }
+}
+
+/// Decides one JSON-RPC message; `None` is a notification, answered 202.
+async fn answer(memory: Option<&MemorySync>, message: &Value) -> Option<Value> {
+    if !message.is_object() {
+        return Some(error_reply(
+            Value::Null,
+            INVALID_REQUEST,
+            "the built-in server answers single JSON-RPC requests only",
+        ));
+    }
+    let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+        // Without an id the message is a notification —
+        // `notifications/initialized` and its kind — which Streamable-HTTP
+        // answers 202 with an empty body.
+        return None;
+    };
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    match message.get("method").and_then(Value::as_str) {
+        Some("initialize") => Some(ok_reply(id, initialize(&params))),
+        Some("ping") => Some(ok_reply(id, json!({}))),
+        Some("tools/list") => Some(ok_reply(id, json!({ "tools": tools(memory) }))),
+        Some("tools/call") => Some(tool_call(memory, id, &params).await),
+        Some(other) => Some(error_reply(
+            id,
+            METHOD_NOT_FOUND,
+            format!("'{other}' is not a method the built-in server answers"),
+        )),
+        None => Some(error_reply(
+            id,
+            INVALID_REQUEST,
+            "the message names no method",
+        )),
+    }
+}
+
+/// The `initialize` answer: the built-in server's name and capabilities.
+fn initialize(params: &Value) -> Value {
+    let version = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(PROTOCOL_VERSION);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// The `tools/list` answer: `memory_search` when the pod mounts at least one
+/// store, an empty list otherwise (§11c.3).
+fn tools(memory: Option<&MemorySync>) -> Vec<Value> {
+    if stores(memory).is_empty() {
+        return Vec::new();
+    }
+    vec![json!({
+        "name": SEARCH_TOOL,
+        "description": "Searches a memory store mounted in this pod (§11c.3). With no 'store' and several mounts, searches each and merges the hits by score.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "What to search for." },
+                "store": { "type": "string", "description": "The mounted store to search; defaults to the single mount." },
+                "limit": { "type": "integer", "description": "Most hits to return." },
+            },
+            "required": ["query"],
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": true, "idempotentHint": true },
+    })]
+}
+
+/// The stores the pod mounts, in grants-file order.
+fn stores(memory: Option<&MemorySync>) -> Vec<&str> {
+    memory
+        .map(|memory| {
+            memory
+                .mounts
+                .iter()
+                .map(|mount| mount.store.as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Answers one `tools/call` of `memory_search` (§11c.3).
+///
+/// The store is the `store` argument, else the single mounted store, else —
+/// with several mounts and no argument — every mount merged by score. A tool
+/// failure is an `isError` result, as MCP wants it; only a malformed call is
+/// a JSON-RPC error.
+async fn tool_call(memory: Option<&MemorySync>, id: Value, params: &Value) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    if name != SEARCH_TOOL {
+        return error_reply(
+            id,
+            METHOD_NOT_FOUND,
+            format!("'{name}' is not a tool the built-in server serves"),
+        );
+    }
+    let arguments = params.get("arguments");
+    let Some(query) = arguments
+        .and_then(|arguments| arguments.get("query"))
+        .and_then(Value::as_str)
+    else {
+        return error_reply(
+            id,
+            INVALID_PARAMS,
+            format!("'{SEARCH_TOOL}' needs a string 'query' argument"),
+        );
+    };
+    let limit = match arguments.and_then(|arguments| arguments.get("limit")) {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_u64() => Some(value.clone()),
+        Some(_) => {
+            return error_reply(
+                id,
+                INVALID_PARAMS,
+                format!("'{SEARCH_TOOL}' wants an integer 'limit' argument"),
+            );
+        }
+    };
+    let mounted = stores(memory);
+    let targets: Vec<String> = match arguments
+        .and_then(|arguments| arguments.get("store"))
+        .and_then(Value::as_str)
+    {
+        Some(store) => match validate_store(store) {
+            Ok(store) => vec![store],
+            Err(error) => return error_reply(id, INVALID_PARAMS, error.to_string()),
+        },
+        None if mounted.is_empty() => {
+            return error_reply(id, INVALID_PARAMS, "this pod mounts no memory store");
+        }
+        None if mounted.len() == 1 => vec![mounted[0].to_owned()],
+        None => mounted.iter().map(|store| (*store).to_owned()).collect(),
+    };
+    match search(&targets, query, limit.as_ref()).await {
+        Ok(body) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": body }], "isError": false }),
+        ),
+        Err(error) => ok_reply(
+            id,
+            json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+        ),
+    }
+}
+
+/// `POST`s `{query, limit?}` to every target store's `:search` through the
+/// API proxy (§11c.3).
+///
+/// One store returns the API's body as it answered; several stores have
+/// their hit lists merged by descending score. Stores that fail are logged
+/// and skipped; the call fails only when no store answered.
+async fn search(stores: &[String], query: &str, limit: Option<&Value>) -> Result<String, String> {
+    let mut hits: Vec<Value> = Vec::new();
+    let mut answered = 0usize;
+    let mut last_error = None;
+    for store in stores {
+        let mut body = json!({ "query": query });
+        if let Some(limit) = limit {
+            body["limit"] = limit.clone();
+        }
+        let port = ports::API;
+        let url = format!("http://127.0.0.1:{port}/v1/memory-stores/{store}:search");
+        match search_one(&url, &body).await {
+            Ok(text) if stores.len() == 1 => return Ok(text),
+            Ok(text) => {
+                answered += 1;
+                if let Ok(value) = serde_json::from_str::<Value>(&text)
+                    && let Some(items) = value.get("items").and_then(Value::as_array)
+                {
+                    hits.extend(items.iter().cloned());
+                }
+            }
+            Err(error) => {
+                tracing::warn!(store = %store, error = %error, "a built-in memory search failed");
+                last_error = Some(error);
+            }
+        }
+    }
+    if answered == 0 {
+        return Err(last_error.unwrap_or_else(|| "no memory store answered the search".to_owned()));
+    }
+    hits.sort_by(|a, b| {
+        let left = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        let right = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        right
+            .partial_cmp(&left)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    serde_json::to_string(&json!({ "items": hits })).map_err(|error| error.to_string())
+}
+
+/// One `:search` call: the answer body when it succeeded, else why it failed.
+async fn search_one(url: &str, body: &Value) -> Result<String, String> {
+    let response = http_client()
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    if status.is_success() {
+        Ok(text)
+    } else {
+        Err(format!("the search answered {status}: {text}"))
+    }
+}
+
+/// One JSON-RPC success reply.
+fn ok_reply(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// One JSON-RPC error reply, the shape `mcp::error_object` uses (§9.1).
+fn error_reply(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() },
+    })
+}
+
+/// One `application/json` answer of the built-in endpoint, recorded like any
+/// other proxied request (§15.4).
+fn json_response(status: StatusCode, body: Value, started: Instant) -> Response<ProxyBody> {
+    let bytes = serde_json::to_vec(&body).expect("built-in MCP replies serialize");
+    record(&Method::POST, MCP_PATH, status, bytes.len() as u64, started);
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(ProxyBody::once(Bytes::from(bytes)))
+        .expect("static response is valid")
+}

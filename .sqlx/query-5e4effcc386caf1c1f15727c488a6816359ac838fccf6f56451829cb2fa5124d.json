@@ -1,0 +1,129 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT path, namespace, current_version, sha256, size_bytes, deleted,\n               indexed_version, updated_at, created_at\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND NOT deleted\n          AND ($5::text IS NULL OR path > $5)\n        ORDER BY path\n        LIMIT $6\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "path"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "namespace",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "namespace"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "current_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "current_version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "deleted",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "deleted"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "indexed_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "indexed_version"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5e4effcc386caf1c1f15727c488a6816359ac838fccf6f56451829cb2fa5124d"
+}

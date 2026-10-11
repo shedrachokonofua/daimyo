@@ -55,6 +55,24 @@ pub struct EngineConfig {
     /// running pod (the kubelet's Secret sync) before the set it replaced
     /// is revoked (X5).
     pub grant_handoff: Duration,
+    /// How often a pod syncs its memory mounts while it lives (§11c.3).
+    pub memory_sync_interval: Duration,
+    /// The longest a memory sync exec may run in the sidecar before it is
+    /// abandoned; the next tick or the terminal sync retries (§11c.3).
+    pub memory_sync_timeout: Duration,
+    /// The largest total of documents one mount fetches into `/memory` (§17).
+    pub memory_max_mount_bytes: i64,
+    /// The LiteLLM model alias memory documents are embedded with (§11c.3).
+    pub memory_embedding_model: String,
+    /// How often the memory indexer looks for documents to index.
+    pub memory_index_interval: Duration,
+    /// How many documents one indexer pass embeds.
+    pub memory_index_batch: i64,
+    /// The built-in dreamer that consolidates a store, as
+    /// `<project>/<agent>.<operation>` (§11c.3).
+    pub memory_dreamer: String,
+    /// How many archived transcripts one dream reads at most (§11c.3).
+    pub memory_dream_transcripts: i64,
 }
 
 impl Default for EngineConfig {
@@ -73,6 +91,14 @@ impl Default for EngineConfig {
             sidecar_image: String::new(),
             snapshot_timeout: Duration::from_secs(120),
             grant_handoff: Duration::from_secs(3 * 60),
+            memory_sync_interval: Duration::from_secs(60),
+            memory_sync_timeout: Duration::from_secs(120),
+            memory_max_mount_bytes: daimyo_types::memory::MAX_MOUNT_BYTES,
+            memory_embedding_model: "text-embedding-3-small".to_owned(),
+            memory_index_interval: Duration::from_secs(30),
+            memory_index_batch: 32,
+            memory_dreamer: "dreamer/dreamer.dream".to_owned(),
+            memory_dream_transcripts: 100,
         }
     }
 }

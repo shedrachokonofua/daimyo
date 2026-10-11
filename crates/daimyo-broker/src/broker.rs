@@ -19,7 +19,7 @@ use sqlx::postgres::PgConnection;
 use url::Url;
 
 use crate::error::{BrokerError, Result};
-use crate::model::{ModelKeyRequest, ModelKeys};
+use crate::model::{Embedder, ModelKeyRequest, ModelKeys};
 use crate::secrets::SecretStore;
 
 /// How long a credential outlives the task deadline (§7.2, §9.1).
@@ -116,6 +116,7 @@ pub struct Broker {
     secrets: Arc<dyn SecretStore>,
     issuer: Arc<TaskTokenIssuer>,
     cfg: BrokerConfig,
+    embedder: Option<Arc<dyn Embedder>>,
 }
 
 impl Broker {
@@ -132,6 +133,27 @@ impl Broker {
             secrets,
             issuer,
             cfg,
+            embedder: None,
+        }
+    }
+
+    /// Sets the gateway memory search embeds through (§11c.3).
+    ///
+    /// A broker without one answers [`Broker::embed`] with an error, and the
+    /// memory indexer then stores chunks without vectors: a store stays
+    /// searchable by full text rather than not searchable at all.
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+
+    /// Embeds `input` with `model` at the gateway (§11c.3).
+    pub async fn embed(&self, model: &str, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        match &self.embedder {
+            Some(embedder) => embedder.embed(model, input).await,
+            None => Err(BrokerError::Model(
+                "no embedding gateway is configured".to_owned(),
+            )),
         }
     }
 

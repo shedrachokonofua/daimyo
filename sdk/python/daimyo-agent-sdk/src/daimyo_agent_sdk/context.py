@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from daimyo_agent_sdk.env import mcp_servers, model_base_url
+from daimyo_agent_sdk.env import MemoryMount, mcp_servers, memory, model_base_url
 from daimyo_agent_sdk.events import AgentEvent, Blocked, Done, Trigger
 
 
@@ -117,6 +117,18 @@ class TaskContext:
     def mcp_servers(self) -> list[dict[str, str]] | None:
         """The task's MCP servers from ``DAIMYO_MCP_SERVERS`` (spec §13.3)."""
         return mcp_servers()
+
+    @property
+    def memory(self) -> list[MemoryMount] | None:
+        """The task's mounted memory stores from ``DAIMYO_MEMORY`` (§11c.3).
+
+        A mount is a directory under ``/memory`` — ``/memory/<store>`` — whose
+        contents Daimyo versions and, when its access is ``write``, writes
+        back at the end of the task or turn: what the agent leaves there is
+        what its later tasks and sessions read. ``None`` when the agent
+        attaches no store.
+        """
+        return memory()
 
     async def emit(self, event: AgentEvent | dict[str, Any]) -> None:
         """Publish one vocabulary event (spec §13.4).

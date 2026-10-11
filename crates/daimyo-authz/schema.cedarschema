@@ -89,6 +89,13 @@ entity Session in [Org, Agent] = {
   "owner": String,
   "call": String,
 };
+entity MemoryStore in [Org, Project] = {
+  "name": String,
+  "org": String,
+  "project": String,
+  "namespace": String,
+  "owner": String,
+};
 
 action
   "agent::invoke",
@@ -111,6 +118,10 @@ action
   "file::read",
   "file::write",
   "file::delete",
+  "memory::read",
+  "memory::write",
+  "memory::delete",
+  "memory::dream",
   "session::create",
   "session::use",
   "session::read",
@@ -122,9 +133,11 @@ action
   "schedule::run"
 appliesTo {
   principal: [User, Service, Task],
-  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, File, Session],
+  resource: [Org, Project, Agent, Operation, Task, Workflow, WorkflowRun, Approval, Sandbox, SandboxClass, Artifact, Dataset, File, Session, MemoryStore],
   context: {
     "calls": Set<String>,
     "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
   }
 };

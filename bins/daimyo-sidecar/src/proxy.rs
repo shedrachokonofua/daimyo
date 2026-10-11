@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use daimyo_types::contract::ports;
+use daimyo_types::memory::MemorySync;
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -160,15 +162,25 @@ pub fn tls_config(extra_ca: Option<&Path>) -> Result<rustls::ClientConfig, Error
 
 /// Forwards `request` through the first route of `listener` whose rule accepts it.
 ///
-/// A request no rule accepts, or that a rule rejects, gets a bare 403; the body
-/// carries no grant material (§9.2).
+/// On the `mcp` port, `POST /daimyo/mcp` is answered by the built-in memory
+/// MCP server before any grant route (§11c.3), whether or not the task holds
+/// an `mcp` grant. A request no rule accepts, or that a rule rejects, gets a
+/// bare 403; the body carries no grant material (§9.2).
 pub async fn dispatch(
     listener: &Listener,
+    memory: Option<&MemorySync>,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    // The built-in `daimyo` endpoint precedes every grant route (§11c.3).
+    if listener.bind.port() == ports::MCP
+        && *request.method() == http::Method::POST
+        && request.uri().path() == crate::memory::MCP_PATH
+    {
+        return crate::memory::serve_mcp(memory, request).await;
+    }
     let path = request
         .uri()
         .path_and_query()

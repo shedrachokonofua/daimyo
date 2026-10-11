@@ -48,6 +48,17 @@ pub enum Action {
     FileWrite,
     /// `file::delete` — delete an org file (section 11c.2).
     FileDelete,
+    /// `memory::read` — list and read a store's memories, versions and
+    /// search results (section 11c.3).
+    MemoryRead,
+    /// `memory::write` — write, edit or restore a memory, and sync a mount
+    /// back (section 11c.3).
+    MemoryWrite,
+    /// `memory::delete` — delete a memory (section 11c.3).
+    MemoryDelete,
+    /// `memory::dream` — consolidate a store with the dreamer agent
+    /// (section 11c.3).
+    MemoryDream,
     /// `session::create` — create a session against a turn operation.
     SessionCreate,
     /// `session::use` — send messages to a session.
@@ -93,6 +104,10 @@ impl Action {
             Self::FileRead => "file::read",
             Self::FileWrite => "file::write",
             Self::FileDelete => "file::delete",
+            Self::MemoryRead => "memory::read",
+            Self::MemoryWrite => "memory::write",
+            Self::MemoryDelete => "memory::delete",
+            Self::MemoryDream => "memory::dream",
             Self::SessionCreate => "session::create",
             Self::SessionUse => "session::use",
             Self::SessionRead => "session::read",
