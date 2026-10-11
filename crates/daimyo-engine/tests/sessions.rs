@@ -3121,6 +3121,60 @@ async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
     );
 }
 
+/// A session with the default seven-day lifetime: the turn's grader inherits
+/// the session's expiry, which is past the 8 h task maximum, so the grader's
+/// deadline must be clamped to that maximum for the turn to grade and succeed
+/// (§6.4, §8.3).
+#[tokio::test]
+async fn a_turn_outcome_grades_in_a_session_with_the_default_lifetime() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(7 * 86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with_authz(&harness, backend.clone(), false, permitting()).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &CreateSession {
+                message: Some(json!({"mode": "echo", "text": "the final report"})),
+                outcome: Some(graded_outcome(3)),
+                ..harness.create(None)
+            },
+        )
+        .await
+        .expect("created");
+    let (session_engine, shutdown) = start(deps.clone());
+    let task_shutdown = CancellationToken::new();
+    let task_token = task_shutdown.clone();
+    let task_deps = deps.clone();
+    let task_engine =
+        tokio::spawn(async move { daimyo_engine::Engine::new(task_deps).run(task_token).await });
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(60), |turn| {
+        turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    task_shutdown.cancel();
+    session_engine.await.expect("session engine stops");
+    task_engine.await.expect("task engine stops");
+    let turn = turns.last().expect("a turn");
+    assert_eq!(
+        turn.state,
+        TaskState::Succeeded,
+        "{:?}",
+        turn.failure_message
+    );
+    let task: TaskId = turn.id.parse().expect("task id");
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let grades = daimyo_store::grades::list(&mut conn, &task)
+        .await
+        .expect("grades");
+    conn.close().await.expect("close");
+    assert_eq!(grades.len(), 1, "one grade");
+    assert!(grades[0].passed, "the grade passes");
+}
+
 /// Serves every grader launch from a stubborn agent: its stream never ends
 /// and it ignores `tasks/cancel`, so a running grader lasts until its cancel
 /// grace runs out. Every other launch goes to `inner`.

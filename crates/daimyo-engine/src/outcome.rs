@@ -201,7 +201,7 @@ async fn run_grader(
     heart: &Heart,
 ) -> Result<Grading, String> {
     let artifacts = stored_artifacts(deps, task).await;
-    let build = || grader_request(row, resolved, result, &artifacts);
+    let build = || grader_request(row, resolved, result, &artifacts, remaining(deps, row));
     let grader = match attached_grader(deps, row, &build()?).await? {
         Some(grader) => grader,
         None => match admit_child(deps, row, heart, build).await {
@@ -245,6 +245,7 @@ fn grader_request(
     resolved: &ResolvedOutcome,
     result: &Value,
     artifacts: &[String],
+    deadline: Duration,
 ) -> Result<CreateTask, String> {
     Ok(CreateTask {
         org: parse(&row.org_id)?,
@@ -255,7 +256,7 @@ fn grader_request(
         endpoint: Some("stable".to_owned()),
         idempotency_key: format!("outcome:{}:{}", row.id, resolved.iteration + 1),
         trigger: TriggerInfo::new(TriggerKind::Api, task_sub(row)),
-        deadline: Some(remaining(row)),
+        deadline: Some(deadline),
         request_id: None,
         files: Vec::new(),
         outcome: None,
@@ -315,12 +316,16 @@ async fn attached_grader(
 }
 
 /// How long a child task gets: what remains of the caller's deadline, at
-/// least a minute so a grade started at the deadline still runs.
-fn remaining(row: &TaskRow) -> Duration {
+/// least a minute so a grade started at the deadline still runs, and never
+/// past the task deadline maximum (§8.3). A session turn's deadline is its
+/// session's expiry, which is longer than any task may run; admission would
+/// refuse a child asked for that long.
+fn remaining(deps: &EngineDeps, row: &TaskRow) -> Duration {
     (row.deadline - Utc::now())
         .to_std()
         .unwrap_or(Duration::ZERO)
         .max(Duration::from_secs(60))
+        .min(deps.cfg.deadline_max)
 }
 
 /// The caller's task principal, so the child authorizes as its call (§7.3).
@@ -472,7 +477,7 @@ async fn start_follow_up(
             endpoint: Some("stable".to_owned()),
             idempotency_key: format!("outcome-retry:{}:{}", row.id, carried.iteration),
             trigger: TriggerInfo::new(TriggerKind::Api, task_sub(row)),
-            deadline: Some(remaining(row)),
+            deadline: Some(remaining(deps, row)),
             request_id: None,
             files: serde_json::from_value(row.files.clone()).unwrap_or_default(),
             outcome: Some(carried.clone()),
