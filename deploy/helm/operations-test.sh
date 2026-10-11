@@ -126,6 +126,10 @@ fi
 cnpg_secrets="$(render --set cnpg.enabled=true | docs_of_kind Secret)"
 basic="$(printf '%s\n' "$cnpg_secrets" | grep -c 'type: kubernetes.io/basic-auth' || true)"
 [ "$basic" = "2" ] || fail "cnpg enabled: $basic basic-auth Secrets, want 2 (postgresApi, postgresEngine)"
+# Identical role Secret names would render one Secret twice: refuse them.
+if render --set cnpg.enabled=true --set secrets.postgresEngine=daimyo-postgres-api >/dev/null 2>&1; then
+  fail "cnpg enabled: identical postgresApi/postgresEngine Secret names render"
+fi
 api_user="$(printf '%s' daimyo_api | base64)"
 engine_user="$(printf '%s' daimyo_engine | base64)"
 printf '%s\n' "$cnpg_secrets" | grep -Fq "  username: $api_user" \
@@ -152,7 +156,8 @@ printf '%s\n' "$cluster" | grep -Fq 'name: daimyo-postgres-api' \
 if render --set cnpg.enabled=true --show-only templates/cnpg.yaml | grep -q 'storageClass:'; then
   fail "cnpg default: a storageClass is set although cnpg.storageClass is null"
 fi
-e2e_cnpg="$(render -f "$values_e2e" --set cnpg.enabled=true --show-only templates/cnpg.yaml)"
+e2e_cnpg="$(render -f "$values_e2e" --set cnpg.enabled=true --set secrets.postgresApi=x-api \
+  --set secrets.postgresEngine=x-engine --show-only templates/cnpg.yaml)"
 printf '%s\n' "$e2e_cnpg" | grep -Fqx '    storageClass: ceph-rbd' \
   || fail "values-e2e.yaml: CNPG Cluster does not name storageClass ceph-rbd"
 

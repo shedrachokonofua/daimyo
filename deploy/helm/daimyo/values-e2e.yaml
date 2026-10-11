@@ -114,8 +114,10 @@ orgs:
 
 cnpg:
   enabled: false
-  # aether enforces a storage class on CNPG PGDATA (Kyverno); the CNPG
-  # verification installs on aether must name it. Inert while cnpg is off.
+  # aether enforces a storage class on CNPG PGDATA (Kyverno). Turning CNPG on
+  # here also needs `secrets.postgresApi` / `postgresEngine` overridden to two
+  # distinct Secret names (the values above share one, which is for dev-postgres).
+  # Inert while cnpg is off.
   storageClass: ceph-rbd
 
 devPostgres:
