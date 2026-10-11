@@ -4411,9 +4411,8 @@ fn dev_archive() -> Arc<daimyo_archive::TaskArchive> {
     ))
 }
 
-/// Uploads `bytes` to `key` and registers the row the caller owns, so the
-/// Cedar owner rule lets them read it (§11c.2).
-async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
+/// Uploads `bytes` to `key` and registers a row owned by `owner`.
+async fn upload_as(harness: &Harness, key: &str, owner: &str, bytes: &'static [u8]) {
     dev_store()
         .put(
             &object_store::path::Path::from(key),
@@ -4427,7 +4426,7 @@ async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
         ORG,
         &daimyo_store::files::NewFile {
             key: key.to_owned(),
-            owner: "user:shdrch".to_owned(),
+            owner: owner.to_owned(),
             project: None,
             content_type: Some("text/plain".to_owned()),
             expires_at: None,
@@ -4437,6 +4436,12 @@ async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
     .expect("row inserted");
     assert!(inserted, "the key is new");
     tx.commit().await.expect("committed");
+}
+
+/// Uploads `bytes` to `key` and registers the row the caller owns, so the
+/// Cedar owner rule lets them read it (§11c.2).
+async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {
+    upload_as(harness, key, "shdrch", bytes).await;
 }
 
 /// A task started with file inputs carries them, presigned, into its launch
@@ -5445,4 +5450,32 @@ async fn an_empty_prefix_lists_the_files_the_caller_may_read() {
     }
     assert!(seen.contains(&own), "the caller's own file is listed");
     assert!(!seen.contains(&foreign), "another person's file is not");
+}
+
+/// A download is authorized by the key it names, as an upload is (N-D1). The
+/// caller reads its own `users/<person>/` object. Another person's object, and
+/// an engine-owned key the caller owns a row for, are policy denials: the row's
+/// owner does not decide.
+#[tokio::test]
+async fn a_presigned_download_is_authorized_by_the_key_it_names() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let principal = harness.principal();
+    let u = ulid::Ulid::generate();
+    let own = format!("users/shdrch/{u}-own.txt");
+    let foreign = format!("users/someone-else/{u}.txt");
+    let agent_home = format!("agents/marrow/home/{u}.txt");
+    upload_as(&harness, &own, "shdrch", b"own").await;
+    upload_as(&harness, &foreign, "someone-else", b"foreign").await;
+    upload_as(&harness, &agent_home, "shdrch", b"home").await;
+    daimyo_engine::files::presign_download(&deps, &principal, &harness.org, &own)
+        .await
+        .expect("the caller reads its own prefix");
+    for key in [&foreign, &agent_home] {
+        let problem = daimyo_engine::files::presign_download(&deps, &principal, &harness.org, key)
+            .await
+            .expect_err("the caller may not read this key");
+        assert_eq!(problem.kind, ProblemKind::PolicyDenied, "{key}");
+    }
 }

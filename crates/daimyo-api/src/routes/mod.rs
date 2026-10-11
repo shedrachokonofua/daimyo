@@ -24,6 +24,7 @@ pub mod workflows;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{MethodRouter, get, post};
 use daimyo_types::problem::{Problem, ProblemKind};
 use tower_http::catch_panic::CatchPanicLayer;
@@ -232,10 +233,19 @@ fn authenticated_routes() -> Routes {
         .route("/a2a/{org}/{project}/{agent}", post(a2a_facade::jsonrpc))
 }
 
+/// The largest body `/mcp` accepts, enforced by the route and by the MCP
+/// transport's own read. An inline `files_upload` carries at most 10 MiB
+/// decoded (§17), which base64 encodes to about 13.4 MiB, plus the JSON-RPC
+/// envelope; the axum default of 2 MiB and rmcp's 4 MiB would refuse it.
+pub(crate) const MCP_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
 /// MCP serves its own bearer check (no org in its path) so Open WebUI's
 /// OAuth modes work: unauthenticated calls get the RFC 9728 challenge.
 fn mcp_routes() -> Routes {
-    Routes::new().route("/mcp", post(mcp::mcp))
+    Routes::new().route(
+        "/mcp",
+        post(mcp::mcp).layer(DefaultBodyLimit::max(MCP_BODY_LIMIT)),
+    )
 }
 
 /// The routes outside the authentication layer.

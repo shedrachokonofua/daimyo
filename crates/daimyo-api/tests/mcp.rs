@@ -298,7 +298,9 @@ impl Fixture {
             store: store.share(),
             backend: Arc::new(FakeBackend::new()),
             broker,
-            archive: None,
+            archive: Some(Arc::new(daimyo_archive::TaskArchive::new(
+                daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+            ))),
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz),
@@ -900,5 +902,67 @@ async fn agent_views_list_each_operation_with_its_schemas() {
         agents["items"][0]["operations"], expected,
         "agents_list lists them: {agents}"
     );
+    client.cancel().await.expect("the client closes");
+}
+
+/// `/mcp` takes a body up to 16 MiB (N-D14). An inline `files_upload` of 9 MiB
+/// is stored under the caller's person prefix, 11 MiB decoded returns the
+/// engine's invalid-input problem, and a body past 16 MiB is refused as too large.
+#[tokio::test]
+async fn an_inline_upload_up_to_the_cap_fits_the_mcp_body_limit() {
+    use base64::Engine as _;
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    let encode = |len: usize| base64::engine::general_purpose::STANDARD.encode(vec![7u8; len]);
+    let stored = call_tool(
+        &client,
+        "files_upload",
+        json!({"org": ORG, "body": encode(9 * 1024 * 1024)}),
+    )
+    .await;
+    assert_eq!(stored["stored"], json!(true), "{stored}");
+    assert!(
+        stored["key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("users/alice/")),
+        "the default key is under the caller's person prefix: {stored}"
+    );
+
+    let over_cap = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("files_upload".to_owned()).with_arguments(
+                serde_json::from_value(json!({"org": ORG, "body": encode(11 * 1024 * 1024)}))
+                    .expect("arguments are an object"),
+            ),
+        )
+        .await
+        .expect("the tool answers");
+    assert_eq!(over_cap.is_error, Some(true), "{over_cap:?}");
+    let problem = over_cap.structured_content.expect("the engine returns a problem");
+    assert_eq!(problem["status"], json!(400));
+    assert_eq!(
+        problem["type"],
+        json!("https://daimyo.home.shdr.ch/errors/invalid-input")
+    );
+    assert_eq!(
+        problem["detail"],
+        json!("an inline body is at most 10485760 bytes; use the presigned upload")
+    );
+
+    let oversized = raw_mcp(
+        &fixture.mcp(),
+        None,
+        &token,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "files_list",
+                "arguments": {"org": ORG, "prefix": "x".repeat(17 * 1024 * 1024)},
+            },
+        }),
+    )
+    .await;
+    assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
     client.cancel().await.expect("the client closes");
 }

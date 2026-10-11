@@ -146,6 +146,7 @@ fn mcp_config(state: &ApiState) -> StreamableHttpServerConfig {
     StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
+        .with_max_request_body_bytes(super::MCP_BODY_LIMIT)
         .with_allowed_hosts(state.mcp_allowed_hosts().iter().cloned())
 }
 
