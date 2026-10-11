@@ -1007,6 +1007,10 @@ async fn reconcile(
                                     .await
                                     .map_err(into_problem)?
                             {
+                                crate::approvals::audit_terminal_approval(
+                                    conn, &approval, "expired",
+                                )
+                                .await?;
                                 emit_approval_state(
                                     conn,
                                     run,
@@ -1111,6 +1115,11 @@ async fn step_timed_out(
             .await
             .map_err(into_problem)?
     {
+        let approval = approvals::get(conn, approval_id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| into_problem("expired approval disappeared"))?;
+        crate::approvals::audit_terminal_approval(conn, &approval, "expired").await?;
         emit_approval_state(conn, run, approval_id, &row.step_path, "expired", None).await?;
         error = graph::EXPIRED_ERROR;
     }
@@ -1792,6 +1801,7 @@ async fn cancel_children(
             .await
             .map_err(into_problem)?
         {
+            crate::approvals::audit_terminal_approval(conn, &approval, "canceled").await?;
             emit_approval_state(
                 conn,
                 run,

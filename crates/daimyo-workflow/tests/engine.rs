@@ -1106,6 +1106,185 @@ async fn approval_resolve_audit_records_decision_note_and_resolver() {
 }
 
 #[tokio::test]
+async fn workflow_approval_expiry_and_owner_cancel_are_audited_once() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "audit-review",
+            spec(json!([{
+                "id": "review",
+                "approval": {
+                    "title": "'review'",
+                    "assignees": ["user:shdrch"],
+                    "form": {"type": "object"},
+                    "decisions": ["accept"]
+                }
+            }])),
+        )
+        .await;
+    for (cause, action) in [
+        ("expired", "approval::expire"),
+        ("canceled", "approval::cancel"),
+    ] {
+        let run = world.start("audit-review", json!({})).await;
+        daimyo_workflow::advance_until_idle(&world.deps, &run)
+            .await
+            .expect("open approval");
+        let approval = step_row(&world.store, &run, "steps.review")
+            .await
+            .approval_id
+            .expect("approval");
+        if cause == "expired" {
+            let mut conn = world.store.engine_conn().await.expect("conn");
+            sqlx::query(
+                "UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = $1",
+            )
+            .bind(&approval)
+            .execute(&mut *conn)
+            .await
+            .expect("elapse approval deadline");
+        } else {
+            world
+                .admission()
+                .cancel(&user(), &run)
+                .await
+                .expect("cancel owner");
+        }
+        for _ in 0..2 {
+            daimyo_workflow::advance_until_idle(&world.deps, &run)
+                .await
+                .expect("reconcile");
+        }
+        let mut conn = world.store.engine_conn().await.expect("conn");
+        let rows: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT action, detail FROM audit WHERE detail->>'approvalId' = $1 AND action IN ('approval::expire', 'approval::cancel')",
+        )
+        .bind(&approval)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("audit rows");
+        assert_eq!(rows.len(), 1, "one audit per terminal transition");
+        assert_eq!(rows[0].0, action);
+        assert_eq!(rows[0].1["cause"], cause);
+        assert_eq!(rows[0].1["workflowRunId"], run);
+        if cause == "expired" {
+            assert!(rows[0].1["expiresAt"].is_string());
+        }
+        let row = daimyo_store::approvals::get(&mut conn, &approval)
+            .await
+            .expect("get approval")
+            .expect("approval");
+        assert_eq!(row.state.to_string(), cause);
+    }
+}
+
+#[tokio::test]
+async fn tool_approval_sweep_expiry_and_owner_cancel_are_audited_once() {
+    let world = World::new(&[]).await;
+    let mut owners = Vec::new();
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    for (cause, state, deadline) in [
+        (
+            "expired",
+            TaskState::Running,
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        ),
+        (
+            "canceled",
+            TaskState::Succeeded,
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        ),
+    ] {
+        let task = TaskId::generate();
+        let approval = ulid::Ulid::generate().to_string();
+        daimyo_store::tasks::insert(
+            &mut tx,
+            &daimyo_store::tasks::NewTask {
+                id: task.clone(),
+                org: ORG.parse().unwrap(),
+                project: PROJECT.parse().unwrap(),
+                agent: "siege".parse().unwrap(),
+                operation: "review".parse().unwrap(),
+                revision: "r-1".parse().unwrap(),
+                state,
+                input: json!({}),
+                trigger: json!({"kind": "api", "by": "user:shdrch"}),
+                principal: "user:shdrch".to_owned(),
+                act: None,
+                deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+                session_id: None,
+                files: json!([]),
+                outcome: None,
+            },
+        )
+        .await
+        .expect("task");
+        daimyo_store::approvals::insert_tool(
+            &mut tx,
+            &daimyo_store::approvals::NewToolApproval {
+                id: approval.clone(),
+                org: ORG.to_owned(),
+                project: PROJECT.to_owned(),
+                task_id: task.to_string(),
+                session_id: None,
+                server: None,
+                tool: "read".to_owned(),
+                arguments: json!({}),
+                title: "Review read".to_owned(),
+                assignees: vec!["user:shdrch".to_owned()],
+                decisions: vec!["allow_once".to_owned(), "deny".to_owned()],
+                expires_at: deadline,
+            },
+        )
+        .await
+        .expect("tool approval");
+        owners.push((approval, task, cause));
+    }
+    tx.commit().await.expect("commit");
+    let swept = world
+        .approvals()
+        .sweep_tool_approvals()
+        .await
+        .expect("sweep");
+    assert_eq!(swept.expired, 1);
+    assert_eq!(swept.canceled, 1);
+    let swept = world
+        .approvals()
+        .sweep_tool_approvals()
+        .await
+        .expect("repeat sweep");
+    assert_eq!(swept.expired, 0);
+    assert_eq!(swept.canceled, 0);
+    let mut conn = world.store.engine_conn().await.expect("conn");
+    for (approval, task, cause) in owners {
+        let rows: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT action, detail FROM audit WHERE detail->>'approvalId' = $1 AND action IN ('approval::expire', 'approval::cancel')",
+        )
+        .bind(&approval)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("audit rows");
+        assert_eq!(rows.len(), 1, "one audit per terminal transition");
+        assert_eq!(
+            rows[0].0,
+            if cause == "expired" {
+                "approval::expire"
+            } else {
+                "approval::cancel"
+            }
+        );
+        assert_eq!(rows[0].1["cause"], cause);
+        assert_eq!(rows[0].1["taskId"], task.to_string());
+        assert!(rows[0].1["expiresAt"].is_string());
+        let row = daimyo_store::approvals::get(&mut conn, &approval)
+            .await
+            .expect("get approval")
+            .expect("approval");
+        assert_eq!(row.state.to_string(), cause);
+    }
+}
+
+#[tokio::test]
 async fn approval_resolve_checks_authz_validation_and_expiry() {
     let world = World::new(&[]).await;
     world
@@ -1762,6 +1941,18 @@ async fn an_approval_timeout_is_a_timer_that_expires_it_and_runs_on_failure() {
         approval.state,
         daimyo_store::approvals::ApprovalState::Expired
     );
+    let mut conn = world.store.engine_conn().await.expect("conn");
+    let details: Vec<Value> = sqlx::query_scalar(
+        "SELECT detail FROM audit WHERE action = 'approval::expire' AND detail->>'approvalId' = $1",
+    )
+    .bind(&approval.id)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("expiry audits");
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["cause"], "expired");
+    assert_eq!(details[0]["workflowRunId"], id);
+    drop(conn);
     assert_eq!(
         step_state(&world.store, &id, "steps.review.onFailure.fallback").await,
         Some(WorkflowStepState::Succeeded)

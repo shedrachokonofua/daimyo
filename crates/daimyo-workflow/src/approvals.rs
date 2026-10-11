@@ -791,7 +791,9 @@ pub(crate) async fn audit_terminal_approval(
             "expiresAt": approval.expires_at,
         }),
     };
-    audit::append_in(conn, &record).await.map_err(into_problem)?;
+    audit::append_in(conn, &record)
+        .await
+        .map_err(into_problem)?;
     Ok(())
 }
 
