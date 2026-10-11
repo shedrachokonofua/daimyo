@@ -523,6 +523,9 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     nativeMaxTurns: false,
     prepare() {
       mkdirSync(sessionDir, { recursive: true });
+      // Image input is declared: the granted model accepts images (LiteLLM `supports_vision`), and
+      // Claude Code and Codex send an MCP screenshot's image to it. Without this line omp replaces the image
+      // with "[image omitted: the active model does not support image input]" (R3-01).
       const models = [
         "providers:",
         "  daimyo:",
@@ -532,6 +535,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "    models:",
         `      - id: ${JSON.stringify(ctx.config.model)}`,
         `        name: ${JSON.stringify(ctx.config.model)}`,
+        "        input: [text, image]",
         "",
       ];
       writeFileSync(join(agentDir, "models.yml"), models.join("\n"));

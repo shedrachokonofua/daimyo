@@ -84,3 +84,78 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     expect(JSON.stringify((fake as FakeOpenAI).calls()[0]?.body["messages"])).toContain("You research topics and write cited reports.");
   }, 60_000);
 });
+
+/** A 1x1 JPEG: the image block a screenshot tool sends (R3-01). */
+const SCREENSHOT_JPEG =
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF" +
+  "BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC" +
+  "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDiqKKK8A/Wz//Z";
+
+describe.skipIf(omp === null)("omp harness with an MCP screenshot tool", () => {
+  test("the screenshot's image reaches the model beside its structured metadata", async () => {
+    // A Streamable HTTP MCP server answering the way Deskplane does: an image block, its text, and structuredContent.
+    const mcp = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const message = (await req.json()) as { id?: number; method?: string };
+        if (message.id === undefined) return new Response(null, { status: 202 });
+        const result =
+          message.method === "tools/list"
+            ? { tools: [{ name: "screenshot", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] }
+            : message.method === "tools/call"
+              ? {
+                  content: [
+                    { type: "image", data: SCREENSHOT_JPEG, mimeType: "image/jpeg" },
+                    { type: "text", text: "Screenshot of session s1: 1x1, image/jpeg. Watch: http://deskplane.example/watch/s1" },
+                  ],
+                  structuredContent: { session_name: "s1", mime_type: "image/jpeg", width: 1, height: 1 },
+                  isError: false,
+                }
+              : { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } };
+        return Response.json({ jsonrpc: "2.0", id: message.id, result });
+      },
+    });
+    try {
+      let called = false;
+      fake = startFakeOpenAI(({ body }) => {
+        const tools = Array.isArray(body["tools"]) ? (body["tools"] as Array<Record<string, unknown>>) : [];
+        const name = tools
+          .map((tool) => {
+            const fn = tool["function"];
+            return typeof fn === "object" && fn !== null ? String((fn as Record<string, unknown>)["name"]) : String(tool["name"]);
+          })
+          .find((tool) => tool.includes("screenshot"));
+        if (name !== undefined && !called) {
+          called = true;
+          return { kind: "tool", name, args: {} };
+        }
+        return { kind: "text", text: "done" };
+      });
+      workspace = mkdtempSync(join(tmpdir(), "daimyo-harness-omp-"));
+      const agent = createHarnessAgent({
+        config: parseHarnessConfig({
+          harness: {
+            kind: "omp",
+            model: "moira/flash",
+            tools: { bash: false, files: false, web: false },
+            maxTurns: 4,
+            operations: [{ name: "ask", inputSchema: { type: "object" }, outputSchema: { type: "object" }, structured: false }],
+          },
+        }),
+        workspace,
+        modelBaseUrl: fake.url,
+        mcpServers: [{ name: "desk", url: `http://127.0.0.1:${mcp.port}/mcp` }],
+        env: { PATH: process.env["PATH"], HOME: workspace },
+      });
+      const outcome = await runTask(agent, "ask", { prompt: "Take a screenshot with the desk tool, then reply done." });
+      expect(outcome.state).toBe("completed");
+      const answered = fake.calls().slice(1);
+      expect(answered.some((call) => JSON.stringify(call.body).includes(`data:image/jpeg;base64,${SCREENSHOT_JPEG}`))).toBe(true);
+      expect(JSON.stringify(answered)).not.toContain("does not support image input");
+    } finally {
+      mcp.stop(true);
+    }
+  }, 60_000);
+});
