@@ -674,7 +674,7 @@ async fn a_store_is_created_read_and_deleted() {
             &format!("/v1/orgs/{ORG}/memory-stores"),
             Some(&token),
             Some(json!({
-                "name": "notes",
+                "name": "scratch",
                 "project": PROJECT,
                 "description": "team notes",
                 "search": false,
@@ -683,7 +683,7 @@ async fn a_store_is_created_read_and_deleted() {
         .await;
     assert_eq!(created.status(), StatusCode::OK);
     let body = json_body(created).await;
-    assert_eq!(body["name"], json!("notes"), "{body}");
+    assert_eq!(body["name"], json!("scratch"), "{body}");
     assert_eq!(body["org"], json!(ORG), "{body}");
     assert_eq!(body["project"], json!(PROJECT), "{body}");
     assert_eq!(body["search"], json!(false), "{body}");
@@ -695,13 +695,13 @@ async fn a_store_is_created_read_and_deleted() {
             "POST",
             &format!("/v1/orgs/{ORG}/memory-stores"),
             Some(&token),
-            Some(json!({ "name": "notes", "project": PROJECT })),
+            Some(json!({ "name": "scratch", "project": PROJECT })),
         ))
         .await;
     assert_problem(again, StatusCode::CONFLICT, "conflict").await;
 
     let fetched = fixture
-        .call(request("GET", &store_url("notes"), Some(&token), None))
+        .call(request("GET", &store_url("scratch"), Some(&token), None))
         .await;
     assert_eq!(fetched.status(), StatusCode::OK);
     let body = json_body(fetched).await;
@@ -719,14 +719,14 @@ async fn a_store_is_created_read_and_deleted() {
     assert_eq!(listed.status(), StatusCode::OK);
     let body = json_body(listed).await;
     assert_eq!(body["items"].as_array().expect("items").len(), 1, "{body}");
-    assert_eq!(body["items"][0]["name"], json!("notes"), "{body}");
+    assert_eq!(body["items"][0]["name"], json!("scratch"), "{body}");
 
     let deleted = fixture
-        .call(request("DELETE", &store_url("notes"), Some(&token), None))
+        .call(request("DELETE", &store_url("scratch"), Some(&token), None))
         .await;
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     let gone = fixture
-        .call(request("GET", &store_url("notes"), Some(&token), None))
+        .call(request("GET", &store_url("scratch"), Some(&token), None))
         .await;
     assert_problem(gone, StatusCode::NOT_FOUND, "not-found").await;
 }
@@ -1294,6 +1294,7 @@ async fn an_approved_candidate_set_is_written_as_new_versions() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "runbook.md", "v1 text").await;
     let candidate = json!([{
         "path": "runbook.md",
         "action": "write",
@@ -1348,7 +1349,7 @@ async fn an_approved_candidate_set_is_written_as_new_versions() {
             None,
         ))
         .await;
-    assert_eq!(raw_body(first).await, b"v2 text".to_vec());
+    assert_eq!(raw_body(first).await, b"v1 text".to_vec());
 }
 
 /// Two approvals of one candidate set at once apply it once: one answers 200,
