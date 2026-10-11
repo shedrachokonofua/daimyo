@@ -8,6 +8,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use daimyo_identity::AuthError;
 use daimyo_types::ids::OrgName;
+use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde_json::Value;
 
@@ -19,11 +20,13 @@ use crate::state::ApiState;
 /// reachable without a token simply does not extract it.
 pub const PRINCIPAL: &str = "daimyo.principal";
 
-/// Authenticates the bearer token of `request`.
+/// Authenticates the bearer token of `request` (§7.1, §14.3).
 ///
-/// The org is resolved from the path when the route is org-scoped, and from
-/// the task row when the route addresses a task by id alone; a task token carries
-/// its own org, which wins so that the engine's authorization sees the
+/// The org is the task token's own org when it carries one, else the path's,
+/// else the `org` query parameter's, else the org of the resource row the
+/// route addresses. A request that names no org (`/v1/approvals`,
+/// `/v1/memory-stores/{store}`, …) takes the one org that trusts the token's
+/// issuer and accepts its claims, so the engine's authorization sees the
 /// principal's real org and denies cross-org access.
 pub async fn authenticate(
     axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
@@ -35,43 +38,91 @@ pub async fn authenticate(
         Err(problem) => return crate::problem_response(problem),
     };
 
-    let org = match org_source(&state, &request, &token) {
-        OrgSource::Known(org) => org,
+    let principal = match org_source(&state, &request, &token) {
+        OrgSource::Known(org) => authenticate_in(&state, &org, &token).await,
         OrgSource::FromResource(id) => match state.task_org(&id).await {
-            Ok(org) => org,
-            Err(problem) => return crate::problem_response(problem),
+            Ok(org) => authenticate_in(&state, &org, &token).await,
+            Err(problem) => Err(problem),
         },
-        // A user token names no org, and a cross-org list (`/v1/tasks`,
-        // `/v1/approvals`, `/v1/sessions`) has none in its path: the caller
-        // must say which org to list, which is a request defect, not a
-        // failed authentication.
-        OrgSource::Unknown => {
-            return crate::problem_response(
-                Problem::new(ProblemKind::InvalidInput)
-                    .with_detail(
-                        "this request names no organization: pass ?org=<org> to list within one organization",
-                    )
-                    .with_extra("reason", serde_json::json!("org-required")),
-            );
+        OrgSource::Unknown => principal_from_issuer(&state, &token).await,
+    };
+    match principal {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal);
+            next.run(request).await
         }
-    };
+        Err(problem) => crate::problem_response(problem),
+    }
+}
 
-    let issuers = match state.issuers(&org).await {
-        Ok(issuers) => issuers,
-        Err(problem) => return crate::problem_response(problem),
-    };
-
-    let principal = match state
+/// Authenticates `token` for `org` against the org's trusted issuers.
+async fn authenticate_in(
+    state: &ApiState,
+    org: &OrgName,
+    token: &str,
+) -> Result<Principal, Problem> {
+    let issuers = state.issuers(org).await?;
+    state
         .authenticator()
-        .authenticate(&org, &issuers, &token)
+        .authenticate(org, &issuers, token)
         .await
-    {
-        Ok(principal) => principal,
-        Err(err) => return crate::problem_response(auth_problem(err)),
-    };
+        .map_err(auth_problem)
+}
 
-    request.extensions_mut().insert(principal);
-    next.run(request).await
+/// The principal of a token that names no org (§14.3): the one org that trusts
+/// the token's issuer and accepts its claims.
+///
+/// No such org is a failed authentication (401). Several orgs accepting the
+/// token is a request defect, not a failed identity check: the caller must say
+/// which org to act in (422 `org-required`).
+async fn principal_from_issuer(state: &ApiState, token: &str) -> Result<Principal, Problem> {
+    let issuer = unverified_claims(token)
+        .and_then(|claims| claims.get("iss").and_then(Value::as_str).map(str::to_owned))
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::Unauthenticated)
+                .with_detail("the bearer token names no issuer")
+        })?;
+    let orgs = orgs_trusting(state, &issuer).await;
+    if orgs.is_empty() {
+        return Err(Problem::new(ProblemKind::Unauthenticated)
+            .with_detail("no organization trusts the token's issuer"));
+    }
+    let mut accepted = Vec::new();
+    for org in &orgs {
+        if let Ok(principal) = authenticate_in(state, org, token).await {
+            accepted.push(principal);
+        }
+    }
+    match accepted.len() {
+        1 => Ok(accepted.remove(0)),
+        0 => Err(Problem::new(ProblemKind::Unauthenticated)
+            .with_detail("the token does not verify for any organization that trusts its issuer")),
+        _ => Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("several organizations accept this token: pass ?org=<org> to choose one")
+            .with_extra("reason", serde_json::json!("org-required"))),
+    }
+}
+
+/// The orgs whose spec lists `issuer` among its trusted issuers.
+pub(crate) async fn orgs_trusting(state: &ApiState, issuer: &str) -> Vec<OrgName> {
+    let Ok(mut tx) = state.store().engine_tx().await else {
+        return Vec::new();
+    };
+    let rows = daimyo_store::orgs::list(&mut tx).await.unwrap_or_default();
+    drop(tx);
+    let issuer = issuer.trim_end_matches('/');
+    rows.into_iter()
+        .filter(|row| {
+            serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec.clone()).is_ok_and(
+                |spec| {
+                    spec.issuers
+                        .iter()
+                        .any(|trusted| trusted.issuer.as_str().trim_end_matches('/') == issuer)
+                },
+            )
+        })
+        .filter_map(|row| OrgName::new(row.org_id).ok())
+        .collect()
 }
 
 /// The `org` query parameter of a list request, when it names a valid org.

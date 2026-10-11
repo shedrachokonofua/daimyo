@@ -18,7 +18,7 @@ use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
 use crate::routes::audit::{AuditBreakDoc, AuditVerifyDoc};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
-use crate::routes::schedules::{ScheduleDoc, SchedulePage, ScheduleRunDoc, ScheduleTarget};
+use crate::routes::schedules::{ScheduleDoc, ScheduleRunDoc, ScheduleTarget};
 use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
 use crate::state::ApiState;
 
@@ -132,7 +132,7 @@ use crate::state::ApiState;
         Page<AttestationDoc>,
         AuditVerifyDoc,
         ScheduleDoc,
-        SchedulePage,
+        Page<ScheduleDoc>,
         ScheduleRunDoc,
         ScheduleTarget,
         AuditBreakDoc,

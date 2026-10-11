@@ -254,23 +254,36 @@ pub async fn list_files(
         .map_err(|err| *unavailable(err))?;
     drop(tx);
     let mut page = Vec::new();
+    let mut withheld = 0;
     for row in rows {
         let key = files::validate_key(&row.key).map_err(|err| invalid(err.to_string()))?;
-        if authorize(
-            deps,
-            principal,
-            org,
-            &key,
-            FileAttrs {
-                owner: &row.owner,
-                project: row.project.as_deref(),
-            },
-            Action::FileRead,
-            None,
-        )
+        let allowed = async {
+            let authorizer = deps.authz.authorizer(principal.org()).await?;
+            Ok::<_, Problem>(
+                authorizer
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: Action::FileRead,
+                        resource: Resource::File {
+                            org: org.clone(),
+                            key: key.as_str().to_owned(),
+                            owner: row.owner.clone(),
+                            project: row.project.as_deref().unwrap_or("").to_owned(),
+                            prefix: files::PREFIXES
+                                .iter()
+                                .find(|prefix| key.as_str().starts_with(*prefix))
+                                .unwrap_or(&"")
+                                .to_string(),
+                        },
+                        context: daimyo_authz::AuthzContext::default(),
+                    })
+                    .allowed,
+            )
+        }
         .await
-        .is_err()
-        {
+        .unwrap_or(false);
+        if !allowed {
+            withheld += 1;
             continue;
         }
         page.push(FileEntry {
@@ -289,6 +302,19 @@ pub async fn list_files(
     } else {
         None
     };
+    daimyo_authz::audit_list(
+        &deps.store,
+        principal,
+        &daimyo_authz::ListDecision {
+            action: Action::FileRead,
+            collection: &format!("orgs/{org}/files"),
+            shown: page.len(),
+            withheld,
+        },
+        None,
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
     Ok((page, next))
 }
 

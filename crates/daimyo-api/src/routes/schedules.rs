@@ -6,19 +6,19 @@
 //! the handler strips it, the same way `/v1/tasks/{id}:cancel` does.
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, ListDecision, Resource, audit_list};
 use daimyo_store::schedules::{self, KIND_AGENT, KIND_WORKFLOW, ScheduleRow};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde::{Deserialize, Serialize};
 
-use crate::extract::Path;
+use crate::dto::Page;
+use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
 
 /// Path parameters of the schedule routes.
@@ -60,11 +60,20 @@ pub struct ScheduleDoc {
     pub last_run_id: Option<String>,
 }
 
-/// A page of schedules.
-#[derive(Clone, Debug, PartialEq, Serialize, utoipa::ToSchema)]
-pub struct SchedulePage {
-    /// The schedules.
-    pub items: Vec<ScheduleDoc>,
+/// Query parameters of the schedule list.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ScheduleListQuery {
+    /// Opaque cursor from the previous page.
+    pub cursor: Option<String>,
+    /// Page size.
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+/// The default page size.
+fn default_limit() -> i64 {
+    100
 }
 
 /// Which schedule a pause, resume or run-now addresses.
@@ -85,15 +94,17 @@ pub struct ScheduleRunDoc {
     pub run_id: String,
 }
 
-/// `GET /v1/orgs/{org}/schedules`.
+/// `GET /v1/orgs/{org}/schedules` — the schedules the caller may read (§12.6).
 #[utoipa::path(
     get,
     path = "/v1/orgs/{org}/schedules",
     tag = "schedules",
-    params(("org" = String, Path, description = "Organization name")),
+    params(("org" = String, Path, description = "Organization name"), ScheduleListQuery),
     responses(
-        (status = 200, description = "The org's schedules.", body = SchedulePage),
+        (status = 200, description = "One page of schedules.", body = Page<ScheduleDoc>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The cursor is not one a page returned.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -101,48 +112,134 @@ pub async fn list_schedules(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
     Path(path): Path<SchedulePath>,
+    Query(query): Query<ScheduleListQuery>,
 ) -> Response {
-    let mut tx = match state.store().engine_tx().await {
-        Ok(tx) => tx,
-        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
-    };
-    let rows = match schedules::list_by_org(&mut tx, path.org.as_str()).await {
-        Ok(rows) => rows,
-        Err(err) => return crate::problem_response(crate::state::unavailable(err.to_string())),
-    };
-    let authorizer = match state.engine.authz.authorizer(&path.org).await {
-        Ok(authorizer) => authorizer,
+    let cursor = match crate::dto::decode_cursor(query.cursor) {
+        Ok(cursor) => cursor,
         Err(problem) => return crate::problem_response(problem),
     };
+    match schedules_page(
+        &state,
+        &principal,
+        &path.org,
+        cursor.as_deref(),
+        query.limit,
+    )
+    .await
+    {
+        Ok((items, next)) => Json(Page {
+            items,
+            next_cursor: crate::dto::encode_cursor(next),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The separator between the parts of a schedule's keyset position. Names are
+/// DNS labels, which cannot hold it.
+const KEY_SEPARATOR: char = '\u{1f}';
+
+/// One page of the org's schedules the caller may read, and the cursor of the
+/// next page (§12.6).
+///
+/// The page is filled in key order, skipping schedules the caller may not
+/// read, so it holds up to `limit` readable schedules. The list is one
+/// admission decision and is audited once, whatever the page holds (§7.4).
+pub(crate) async fn schedules_page(
+    state: &ApiState,
+    principal: &Principal,
+    org: &OrgName,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<ScheduleDoc>, Option<String>), Problem> {
+    let limit = limit.clamp(1, 100);
+    let mut after = cursor.map(decode_position).transpose()?;
+    let authorizer = state.engine.authz.authorizer(org).await?;
+    let mut tx = state
+        .store()
+        .engine_tx()
+        .await
+        .map_err(crate::state::unavailable_store)?;
     let mut items = Vec::new();
-    for row in rows {
-        let resource = match resource(&path.org, &row) {
-            Some(resource) => resource,
-            None => continue,
-        };
-        let decision = match authorizer
-            .authorize(
-                state.store(),
-                &AuthzRequest {
-                    principal: principal.clone(),
-                    action: Action::ScheduleRead,
-                    resource,
-                    context: AuthzContext::default(),
-                },
-                None,
-            )
-            .await
-        {
-            Ok(decision) => decision,
-            Err(err) => {
-                return crate::problem_response(crate::state::unavailable(err.to_string()));
+    let mut withheld = 0;
+    let mut more = false;
+    loop {
+        let batch = schedules::list_page(
+            &mut tx,
+            org.as_str(),
+            after
+                .as_ref()
+                .map(|(kind, owner, name)| (kind.as_str(), owner.as_str(), name.as_str())),
+            limit,
+        )
+        .await
+        .map_err(crate::state::unavailable_store)?;
+        let full = batch.len() as i64 == limit;
+        for row in batch {
+            after = Some((row.kind.clone(), row.owner.clone(), row.name.clone()));
+            let readable = match resource(org, &row) {
+                Some(resource) => {
+                    authorizer
+                        .evaluate(&AuthzRequest {
+                            principal: principal.clone(),
+                            action: Action::ScheduleRead,
+                            resource,
+                            context: AuthzContext::default(),
+                        })
+                        .allowed
+                }
+                None => false,
+            };
+            if !readable {
+                withheld += 1;
+                continue;
             }
-        };
-        if decision.allowed {
             items.push(ScheduleDoc::from(row));
+            if items.len() as i64 == limit {
+                more = true;
+                break;
+            }
+        }
+        if more || !full {
+            break;
         }
     }
-    Json(SchedulePage { items }).into_response()
+    drop(tx);
+    audit_list(
+        state.store(),
+        principal,
+        &ListDecision {
+            action: Action::ScheduleRead,
+            collection: &format!("orgs/{org}/schedules"),
+            shown: items.len(),
+            withheld,
+        },
+        None,
+    )
+    .await
+    .map_err(crate::state::unavailable_store)?;
+    let next = if more {
+        after.map(|(kind, owner, name)| encode_position(&kind, &owner, &name))
+    } else {
+        None
+    };
+    Ok((items, next))
+}
+
+/// The keyset position of a cursor: `kind`, `owner` and `name`.
+fn decode_position(position: &str) -> Result<(String, String, String), Problem> {
+    let parts: Vec<&str> = position.split(KEY_SEPARATOR).collect();
+    match parts.as_slice() {
+        [kind, owner, name] => Ok(((*kind).to_owned(), (*owner).to_owned(), (*name).to_owned())),
+        _ => Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("cursor is not one a previous page returned")),
+    }
+}
+
+/// The cursor position of a schedule's keyset position.
+fn encode_position(kind: &str, owner: &str, name: &str) -> String {
+    format!("{kind}{KEY_SEPARATOR}{owner}{KEY_SEPARATOR}{name}")
 }
 
 /// `POST /v1/orgs/{org}/schedules/{name}:pause`, `:resume` or `:run-now`.
@@ -282,7 +379,13 @@ pub async fn schedule_action(
         ("name" = String, Path, description = "Schedule name"),
     ),
     request_body = ScheduleTarget,
-    responses((status = 200, description = "The schedule after the change.", body = ScheduleDoc)),
+    responses(
+        (status = 200, description = "The schedule after the change.", body = ScheduleDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such schedule.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The body is invalid.", body = crate::dto::ProblemDoc),
+    ),
     security(("bearer" = [])),
 )]
 pub async fn resume_schedule(
@@ -304,7 +407,13 @@ pub async fn resume_schedule(
         ("name" = String, Path, description = "Schedule name"),
     ),
     request_body = ScheduleTarget,
-    responses((status = 200, description = "The run that was started.", body = ScheduleRunDoc)),
+    responses(
+        (status = 200, description = "The run that was started.", body = ScheduleRunDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such schedule.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The body is invalid.", body = crate::dto::ProblemDoc),
+    ),
     security(("bearer" = [])),
 )]
 pub async fn run_schedule_now(

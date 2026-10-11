@@ -209,8 +209,21 @@ pub async fn get(
     }))
 }
 
-/// Lists an org's schedules, owners then names.
-pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<ScheduleRow>> {
+/// One page of an org's schedules after the keyset position `after`, in key
+/// order `(kind, owner, name)` (§12.6).
+///
+/// Keyset paging, as the other lists page: a schedule created or removed
+/// between two pages cannot shift the rows the client has not seen yet.
+pub async fn list_page(
+    conn: &mut PgConnection,
+    org_id: &str,
+    after: Option<(&str, &str, &str)>,
+    limit: i64,
+) -> Result<Vec<ScheduleRow>> {
+    let (kind, owner, name) = match after {
+        Some((kind, owner, name)) => (Some(kind), Some(owner), Some(name)),
+        None => (None, None, None),
+    };
     let rows = sqlx::query!(
         r#"
         SELECT org_id, kind, owner, project, name, cron, timezone, input,
@@ -218,9 +231,15 @@ pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<Sc
                last_slot, last_run_id, updated_at
         FROM schedules
         WHERE org_id = $1
+          AND ($2::text IS NULL OR (kind, owner, name) > ($2::text, $3::text, $4::text))
         ORDER BY kind, owner, name
+        LIMIT $5
         "#,
-        org_id
+        org_id,
+        kind,
+        owner,
+        name,
+        limit
     )
     .fetch_all(conn)
     .await?;

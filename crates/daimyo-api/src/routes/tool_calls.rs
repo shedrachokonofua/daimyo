@@ -238,6 +238,7 @@ pub async fn poll_tool_approval(
         (status = 204, description = "The decision was recorded."),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "The token is not this task's.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The decision is neither allow nor deny.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),

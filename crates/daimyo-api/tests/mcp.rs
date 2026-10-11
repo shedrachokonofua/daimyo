@@ -839,3 +839,30 @@ async fn workflow_run_script_defaults_its_input_to_an_empty_object() {
     assert_eq!(run.get("input"), Some(&json!({})));
     client.cancel().await.expect("the client closes");
 }
+
+/// The list tools answer one page as `items` with a `nextCursor`, as REST does
+/// (H2-15): a client that pages one surface pages every surface the same way.
+#[tokio::test]
+async fn list_tools_answer_items_and_a_next_cursor() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    for (tool, arguments) in [
+        ("files_list", json!({"org": ORG, "prefix": "users/"})),
+        ("schedules_list", json!({"org": ORG})),
+        ("memory_list_stores", json!({"org": ORG})),
+    ] {
+        let page = call_tool(&client, tool, arguments).await;
+        assert!(page["items"].is_array(), "{tool} answers items: {page}");
+        assert!(
+            page.get("nextCursor").is_some(),
+            "{tool} answers nextCursor: {page}"
+        );
+    }
+    let agents = call_tool(&client, "agents_list", json!({"org": ORG})).await;
+    assert!(
+        agents["items"].is_array(),
+        "agents_list answers items: {agents}"
+    );
+    client.cancel().await.expect("the client closes");
+}

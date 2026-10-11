@@ -2691,3 +2691,268 @@ async fn a_config_map_rubric_without_a_cluster_is_unavailable() {
     .await;
     assert_problem(response, StatusCode::SERVICE_UNAVAILABLE, "unavailable").await;
 }
+
+/// Writes an org that trusts only `issuer`, so a token from that issuer names
+/// this org alone (§14.3).
+async fn seed_org_trusting(fixture: &Fixture, org: &str, issuer: &Url) {
+    let name = OrgName::new(org).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&name)
+        .await
+        .expect("an org transaction");
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        org,
+        &json!({
+            "issuers": [{
+                "issuer": issuer.as_str(),
+                "audiences": ["daimyo"],
+                "principal": { "claim": "preferred_username", "prefix": "user:" },
+                "groups": { "claim": "groups" },
+            }],
+            "namespaces": { "config": format!("org-{org}"), "tasks": format!("{org}-tasks") },
+            "quotas": { "concurrentTasks": 10 },
+            "storage": { "bucket": "daimyo-dev" },
+            "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
+        }),
+        1,
+    )
+    .await
+    .expect("the org is written");
+    tx.commit().await.expect("the org transaction commits");
+}
+
+/// Writes `names` as agent schedules of the seeded agent (§12.6).
+async fn seed_schedules(fixture: &Fixture, names: &[&str]) {
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    let entries: Vec<daimyo_store::schedules::NewSchedule> = names
+        .iter()
+        .map(|name| daimyo_store::schedules::NewSchedule {
+            name: (*name).to_owned(),
+            cron: "0 0 1 1 *".to_owned(),
+            timezone: "UTC".to_owned(),
+            input: None,
+            operation: Some(OPERATION.to_owned()),
+            endpoint: None,
+            overlap: "skip".to_owned(),
+            jitter_secs: 0,
+            next_fire_at: chrono::Utc::now() + chrono::Duration::days(365),
+        })
+        .collect();
+    daimyo_store::schedules::replace_owner(&mut tx, ORG, "agent", AGENT, PROJECT, &entries)
+        .await
+        .expect("the schedules are written");
+    tx.commit().await.expect("the schedules commit");
+}
+
+/// Extractor rejections on the M7/M8 routes are problems, one per status
+/// (H2-08): a mistyped field is 422, malformed JSON 400, no content type 415.
+#[tokio::test]
+async fn m7_m8_extractor_rejections_are_problems() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let files = format!("/v1/orgs/{ORG}/files");
+    let post = |uri: &str, content_type: Option<&str>, body: &str| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        builder.body(Body::from(body.to_owned())).unwrap()
+    };
+    let cases = [
+        (
+            "a field of the wrong type",
+            post(&files, Some("application/json"), r#"{"contentType": 5}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "malformed JSON",
+            post(&files, Some("application/json"), "not json"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "no content type",
+            post(&files, None, "{}"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "a schedule action with a mistyped body",
+            post(
+                &format!("/v1/orgs/{ORG}/schedules/h2-a:pause"),
+                Some("application/json"),
+                r#"{"kind": 5, "owner": "echo"}"#,
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "a schedule action with malformed JSON",
+            post(
+                &format!("/v1/orgs/{ORG}/schedules/h2-a:resume"),
+                Some("application/json"),
+                "{",
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (name, request, status) in cases {
+        eprintln!("case: {name}");
+        let response = fixture.call(request).await;
+        assert_problem(response, status, "invalid-input").await;
+    }
+}
+
+/// A request that names no org takes the one org its issuer trusts (H2-10,
+/// H2-12). An issuer no org trusts is unauthenticated; an issuer two orgs
+/// trust leaves the choice to the caller.
+#[tokio::test]
+async fn a_request_naming_no_org_takes_the_org_its_issuer_trusts() {
+    let fixture = Fixture::new().await;
+    let solo = TestIssuer::spawn().await;
+    seed_org_trusting(&fixture, "solo", solo.url()).await;
+    let token = solo.token("solo-user", &[]);
+
+    // The spec's approvals form (§14.1), with no org: the request resolves to
+    // the org, and the org's own policy answers. The baseline grants users no
+    // `approval::read`, so the answer is a policy denial, not an org-required one.
+    let approvals = fixture
+        .call(request(
+            "GET",
+            "/v1/approvals?assignee=me&state=open",
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(approvals, StatusCode::FORBIDDEN, "policy-denied").await;
+
+    // A list the baseline permits names no org and answers from the solo org.
+    let tasks = fixture
+        .call(request("GET", "/v1/tasks", Some(&token), None))
+        .await;
+    assert_eq!(tasks.status(), StatusCode::OK);
+    assert!(json_body(tasks).await["items"].is_array());
+
+    // A memory store named without an org resolves the org the same way.
+    let store = fixture
+        .call(request("GET", "/v1/memory-stores/nope", Some(&token), None))
+        .await;
+    assert_problem(store, StatusCode::NOT_FOUND, "not-found").await;
+
+    // A token whose issuer no org trusts is unauthenticated.
+    let stranger = TestIssuer::spawn().await.token("stranger", &[]);
+    let response = fixture
+        .call(request(
+            "GET",
+            "/v1/approvals?assignee=me&state=open",
+            Some(&stranger),
+            None,
+        ))
+        .await;
+    assert_problem(response, StatusCode::UNAUTHORIZED, "unauthenticated").await;
+
+    // The fixture issuer is trusted by two orgs: the caller must name one.
+    let shared = fixture.token("alice");
+    let response = fixture
+        .call(request(
+            "GET",
+            "/v1/approvals?assignee=me&state=open",
+            Some(&shared),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let problem = json_body(response).await;
+    assert_eq!(problem["reason"], json!("org-required"), "{problem}");
+}
+
+/// The schedule list pages on an opaque cursor, and every allowed list writes
+/// exactly one audit row, an empty page included (H2-14, N-B2).
+#[tokio::test]
+async fn lists_page_on_an_opaque_cursor_and_each_list_is_audited() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    seed_schedules(&fixture, &["h2-a", "h2-b", "h2-c"]).await;
+    let path = format!("/v1/orgs/{ORG}/schedules");
+
+    let mut names = Vec::new();
+    let mut pages = 0;
+    let mut cursor: Option<String> = None;
+    loop {
+        let uri = match &cursor {
+            Some(cursor) => format!("{path}?limit=2&cursor={cursor}"),
+            None => format!("{path}?limit=2"),
+        };
+        let response = fixture.call(request("GET", &uri, Some(&token), None)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let page = json_body(response).await;
+        names.extend(
+            page["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|schedule| schedule["name"].as_str().expect("a name").to_owned()),
+        );
+        pages += 1;
+        assert!(pages <= 5, "the pages end: {page}");
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(names, ["h2-a", "h2-b", "h2-c"]);
+    assert_eq!(pages, 2, "two schedules a page, then the last one");
+
+    let garbage = fixture
+        .call(request(
+            "GET",
+            &format!("{path}?cursor=garbage"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(garbage, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+
+    // An allowed read matching nothing is still one audited list.
+    let empty = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(json_body(empty).await["items"], json!([]));
+
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT action, decision, resource FROM audit WHERE resource LIKE 'orgs/%' ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("audit rows");
+    let _ = conn.commit().await;
+    let schedules = format!("orgs/{ORG}/schedules");
+    let stores = format!("orgs/{ORG}/memory-stores");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "schedule::read".to_owned(),
+                "allow".to_owned(),
+                schedules.clone()
+            ),
+            ("schedule::read".to_owned(), "allow".to_owned(), schedules),
+            ("memory::read".to_owned(), "allow".to_owned(), stores),
+        ],
+        "one row per allowed list request, no per-item rows"
+    );
+}

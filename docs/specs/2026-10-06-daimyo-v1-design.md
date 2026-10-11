@@ -948,11 +948,13 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | `GET` | `/v1/sessions/{id}/events` (SSE across all turns; `id` = session-wide sequence). The stream is the session's append-only event log: its `daimyo.session.v1` events, a `pending` `daimyo.task.state.v1` per queued turn (`data.turn` = turn number), and each turn's task events in turn order, each turn's in its own sequence. Events keep their stored ids, so replays and the published events deduplicate |
 | `POST` | `/v1/sessions/{id}:close`, `/v1/sessions/{id}:upgrade`, `/v1/sessions/{id}:fork` (body `{atTurn?}`, §8.7) |
 
-An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`.
+An OpenAPI 3.1 document is generated from the Rust types and served at `/v1/openapi.json`; every operation documents its 4xx problem responses.
+
+A request that names no org (no `/v1/orgs/{org}` segment, no `?org=`, no task or resource id that names one) takes the one org that trusts the token's issuer and accepts its claims, as `/mcp` does (§14.3). No such org is `401`; several are `422` with reason `org-required`, and the caller names one with `?org=`. `GET /v1/approvals?assignee=me&state=open` and the memory-store routes work this way.
 
 ### 14.2 A2A
 
-Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated from its `stable` revision (one A2A skill per operation). `message/send` and `message/stream` create a task (the message data part must carry `operation` and `input`); `tasks/get`, `tasks/cancel`, and `tasks/resubscribe` map to the task. The A2A task ID is the task ID. For agents with sessions enabled, a message carrying a `contextId` is a turn of the session with that id (a new `contextId` creates the session), so any A2A client gets sessions without extensions.
+Each agent is reachable at `/a2a/{org}/{project}/{agent}` with a card generated from its `stable` revision (one A2A skill per operation). `message/send` and `message/stream` create a task (the message data part must carry `operation` and `input`); `tasks/get`, `tasks/cancel`, and `tasks/resubscribe` map to the task. The A2A task ID is the task ID. For agents with sessions enabled, a message carrying a `contextId` is a turn of the session with that id (a new `contextId` creates the session), so any A2A client gets sessions without extensions. The task's `contextId` is always the session id, so the session is addressable at `GET /v1/sessions/{id}`; a client-chosen `contextId` (a UUID, from a client that mints its own) maps to the session it created on later messages, per principal and agent, and a message may send either id.
 
 ### 14.3 MCP
 
@@ -976,7 +978,7 @@ When a session closes (§11a.2) the engine writes `sessions/<project>/<agent>/<y
 
 ### 15.2 Audit
 
-Every mutation and admission decision appends an `audit` row: timestamp, org, principal, `act` chain, action, resource, decision, policy IDs, request ID, and `prev_hash`/`hash`, forming a hash chain per org. `hash` is SHA-256 over the previous hash's hex followed by the canonical record: the row without `id`, `prev_hash` and `hash`, rendered as JSON with no whitespace and object keys sorted recursively by UTF-16 code unit (RFC 8785 style), so neither map insertion order nor jsonb's key order changes it. `chain_version` records the hashing scheme: 2 is canonical JSON; rows written as version 1 (insertion-ordered JSON, which could not be verified once read back) are rehashed once by the schema owner on migration.
+Every mutation and admission decision appends an `audit` row: timestamp, org, principal, `act` chain, action, resource, decision, policy IDs, request ID, and `prev_hash`/`hash`, forming a hash chain per org. A collection read (a list) is one admission decision: it appends one row whatever its page holds, with the collection as its resource (`orgs/<org>/schedules`) and the counts of rows shown and withheld in `detail`; the rows it filters are judged without writing rows of their own. `hash` is SHA-256 over the previous hash's hex followed by the canonical record: the row without `id`, `prev_hash` and `hash`, rendered as JSON with no whitespace and object keys sorted recursively by UTF-16 code unit (RFC 8785 style), so neither map insertion order nor jsonb's key order changes it. `chain_version` records the hashing scheme: 2 is canonical JSON; rows written as version 1 (insertion-ordered JSON, which could not be verified once read back) are rehashed once by the schema owner on migration.
 
 The table is append-only: the application roles hold only `SELECT` and `INSERT` on `audit`, and a trigger refuses `UPDATE`, `DELETE` and `TRUNCATE` from any role; only the table owner can disable it. The hash is unkeyed (no per-org HMAC): append-only grants and the trigger stop the application from rewriting history, and the daily export to the org bucket is the external copy against which an owner-level rewrite is detected.
 

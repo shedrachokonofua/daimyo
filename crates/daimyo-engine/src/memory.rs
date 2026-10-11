@@ -285,20 +285,30 @@ pub async fn list_stores(
         .map_err(|err| *unavailable(err))?;
     drop(tx);
     let mut page = Vec::new();
+    let mut withheld = 0;
     for row in found {
-        let decision = authorize_store(
-            deps,
-            principal,
-            org,
-            &row.name,
-            &row.project,
-            "",
-            Action::MemoryRead,
-            &AuthzContext::default(),
-            None,
-        )
-        .await;
-        if decision.is_err() {
+        let allowed = async {
+            let authorizer = deps.authz.authorizer(org).await?;
+            Ok::<_, Problem>(
+                authorizer
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: Action::MemoryRead,
+                        resource: Resource::MemoryStore {
+                            org: org.clone(),
+                            project: parse_project(&row.project)?,
+                            name: row.name.clone(),
+                            namespace: String::new(),
+                        },
+                        context: AuthzContext::default(),
+                    })
+                    .allowed,
+            )
+        }
+        .await
+        .unwrap_or(false);
+        if !allowed {
+            withheld += 1;
             continue;
         }
         let documents = count_documents(deps, org, &row.name).await?;
@@ -319,6 +329,19 @@ pub async fn list_stores(
     } else {
         None
     };
+    daimyo_authz::audit_list(
+        &deps.store,
+        principal,
+        &daimyo_authz::ListDecision {
+            action: Action::MemoryRead,
+            collection: &format!("orgs/{org}/memory-stores"),
+            shown: page.len(),
+            withheld,
+        },
+        None,
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
     Ok((page, next))
 }
 

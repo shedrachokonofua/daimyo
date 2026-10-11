@@ -193,12 +193,17 @@ impl Authorizer {
         Ok(decision)
     }
 
-    /// Evaluates one request against the baseline and the org's policies.
+    /// Evaluates one request against the baseline and the org's policies,
+    /// without writing an audit row.
+    ///
+    /// Only a list's row filter calls this: the list is one admission decision,
+    /// audited once by [`audit_list`], and each row it withholds is judged here.
+    /// Every other caller goes through [`Authorizer::authorize`].
     ///
     /// A request that cannot be expressed against the schema — an action that
     /// does not apply to the resource's type — is denied with no determining
     /// policy, since no policy could permit it.
-    fn evaluate(&self, req: &AuthzRequest) -> Decision {
+    pub fn evaluate(&self, req: &AuthzRequest) -> Decision {
         let compiled = match entities::compile(&self.schema, req) {
             Ok(compiled) => compiled,
             Err(_) => {
@@ -273,6 +278,52 @@ pub fn policy_conflicts(
         }
     }
     Ok(conflicts)
+}
+
+/// One collection read: a list request and what it returned (§7.4).
+#[derive(Clone, Copy, Debug)]
+pub struct ListDecision<'a> {
+    /// The read the list performs, e.g. `schedule::read`.
+    pub action: Action,
+    /// The collection the request addressed, e.g. `orgs/qa/schedules`.
+    pub collection: &'a str,
+    /// Rows the list returned.
+    pub shown: usize,
+    /// Rows the list withheld by policy.
+    pub withheld: usize,
+}
+
+/// Appends the audit row of one collection read (§7.4).
+///
+/// A list is one admission decision, so it gets one row whatever its page
+/// holds: an allowed read that matches nothing is audited too. Its rows are
+/// filtered with [`Authorizer::evaluate`], which writes nothing, so a list of
+/// a hundred items writes one row, not a hundred.
+///
+/// # Errors
+///
+/// Returns the [`StoreError`] when the row cannot be written; the caller must
+/// then fail the list rather than answer it unaudited.
+pub async fn audit_list(
+    store: &Store,
+    principal: &Principal,
+    list: &ListDecision<'_>,
+    request_id: Option<&str>,
+) -> Result<(), StoreError> {
+    store
+        .append_audit(&AuditRecord {
+            org: principal.org().clone(),
+            principal: principal.sub(),
+            act: act_chain(principal),
+            action: list.action.cedar_id().to_owned(),
+            resource: list.collection.to_owned(),
+            decision: audit::Decision::Allow,
+            policy_ids: Vec::new(),
+            request_id: request_id.map(str::to_owned),
+            detail: json!({ "shown": list.shown, "withheld": list.withheld }),
+        })
+        .await
+        .map(|_row| ())
 }
 
 /// The `act` chain recorded for `principal`, on its audit records and on the

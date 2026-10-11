@@ -12,7 +12,7 @@ use daimyo_types::session::SessionState;
 use serde_json::json;
 
 use crate::dto::{Page, TaskView as TaskDoc};
-use crate::extract::{Json, Path, Query};
+use crate::extract::{Bytes, Json, Path, Query};
 use crate::state::{ApiState, not_found};
 use daimyo_engine::session::{CreateSession, ListSessions, SendMessage, SessionView};
 
@@ -416,7 +416,7 @@ pub async fn session_action(
     principal: axum::Extension<daimyo_types::principal::Principal>,
     Path(session): Path<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> Response {
     if session.ends_with(":fork") {
         return fork_session(state, principal, Path(session), headers, body).await;
@@ -642,7 +642,7 @@ pub async fn fork_session(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(session): Path<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> Response {
     let Some(session) = action_target(&session, ":fork") else {
         return crate::problem_response(not_found("session", session));
@@ -650,10 +650,10 @@ pub async fn fork_session(
     let Some(key) = idempotency_key(&headers) else {
         return crate::problem_response(missing_key());
     };
-    let request: ForkSessionRequest = if body.is_empty() {
+    let request: ForkSessionRequest = if body.0.is_empty() {
         ForkSessionRequest { at_turn: None }
     } else {
-        match serde_json::from_slice(&body) {
+        match serde_json::from_slice(&body.0) {
             Ok(request) => request,
             Err(error) => {
                 return crate::problem_response(

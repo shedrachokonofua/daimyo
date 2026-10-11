@@ -460,4 +460,53 @@ mod tests {
             "path parameters missing from their path template: {misplaced:?}"
         );
     }
+
+    /// Every operation documents at least one 4xx response whose body is a
+    /// problem (§16): a client that reads only the document knows which
+    /// failures to expect, and no operation answers a bare status.
+    #[test]
+    fn every_operation_documents_a_problem_response() {
+        const METHODS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
+        let document = serde_json::to_value(super::openapi::document()).expect("document");
+        let mut undocumented = Vec::new();
+        // Self-describing probes take no input and answer no problem: the
+        // document describes itself, and the probes answer a status body.
+        const WITHOUT_PROBLEMS: &[&str] = &["/v1/openapi.json", "/healthz", "/readyz"];
+        // Takes no client input: its only failure is a server fault (a 5xx).
+        const SERVER_FAULTS_ONLY: &[&str] = &["/.well-known/oauth-protected-resource"];
+        for (path, item) in document["paths"].as_object().expect("paths") {
+            if WITHOUT_PROBLEMS.contains(&path.as_str()) {
+                continue;
+            }
+            for (method, operation) in item.as_object().expect("path item") {
+                if !METHODS.contains(&method.as_str()) {
+                    continue;
+                }
+                let documented = operation["responses"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(status, response)| {
+                        let class = if SERVER_FAULTS_ONLY.contains(&path.as_str()) {
+                            '5'
+                        } else {
+                            '4'
+                        };
+                        status.starts_with(class)
+                            && response["content"].as_object().is_some_and(|content| {
+                                content.values().any(|media| {
+                                    media["schema"]["$ref"] == "#/components/schemas/ProblemDoc"
+                                })
+                            })
+                    });
+                if !documented {
+                    undocumented.push(format!("{method} {path}"));
+                }
+            }
+        }
+        assert!(
+            undocumented.is_empty(),
+            "operations without a documented problem response: {undocumented:?}"
+        );
+    }
 }

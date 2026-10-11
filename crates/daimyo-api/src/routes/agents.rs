@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, ListDecision, Resource, audit_list};
 use daimyo_store::agents;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
@@ -58,6 +58,7 @@ pub async fn list_agents(
     };
 
     let mut items = Vec::with_capacity(rows.len());
+    let mut withheld = 0;
     for row in rows {
         let Ok(project) = ProjectName::new(row.project.clone()) else {
             continue;
@@ -65,27 +66,18 @@ pub async fn list_agents(
         let Ok(name) = AgentName::new(row.name.clone()) else {
             continue;
         };
-        let decision = match authorizer
-            .authorize(
-                state.store(),
-                &AuthzRequest {
-                    principal: principal.clone(),
-                    action: Action::AgentRead,
-                    resource: Resource::Agent {
-                        org: path.org.clone(),
-                        project,
-                        agent: name.clone(),
-                    },
-                    context: AuthzContext::default(),
-                },
-                None,
-            )
-            .await
-        {
-            Ok(decision) => decision,
-            Err(err) => return crate::problem_response(crate::state::unavailable_store(err)),
-        };
+        let decision = authorizer.evaluate(&AuthzRequest {
+            principal: principal.clone(),
+            action: Action::AgentRead,
+            resource: Resource::Agent {
+                org: path.org.clone(),
+                project,
+                agent: name.clone(),
+            },
+            context: AuthzContext::default(),
+        });
         if !decision.allowed {
+            withheld += 1;
             continue;
         }
         let revisions = match agent_revisions(state.store(), &path.org, &row.name).await {
@@ -107,6 +99,21 @@ pub async fn list_agents(
             revisions: redact_conditions(revisions),
             endpoints,
         });
+    }
+    if let Err(problem) = audit_list(
+        state.store(),
+        &principal,
+        &ListDecision {
+            action: Action::AgentRead,
+            collection: &format!("orgs/{}/agents", path.org),
+            shown: items.len(),
+            withheld,
+        },
+        None,
+    )
+    .await
+    {
+        return crate::problem_response(crate::state::unavailable_store(problem));
     }
     Json(Page::last(items)).into_response()
 }

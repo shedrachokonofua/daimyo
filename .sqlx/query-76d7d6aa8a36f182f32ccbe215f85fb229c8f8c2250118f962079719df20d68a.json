@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT org_id, kind, owner, project, name, cron, timezone, input,\n               operation, endpoint, overlap, jitter_secs, paused, next_fire_at,\n               last_slot, last_run_id, updated_at\n        FROM schedules\n        WHERE org_id = $1\n        ORDER BY kind, owner, name\n        ",
+  "query": "\n        SELECT org_id, kind, owner, project, name, cron, timezone, input,\n               operation, endpoint, overlap, jitter_secs, paused, next_fire_at,\n               last_slot, last_run_id, updated_at\n        FROM schedules\n        WHERE org_id = $1\n          AND ($2::text IS NULL OR (kind, owner, name) > ($2::text, $3::text, $4::text))\n        ORDER BY kind, owner, name\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -193,7 +193,11 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -216,5 +220,5 @@
       false
     ]
   },
-  "hash": "00e103aefd978a92beeb6a5b8e54efa5e57ebbd750baac925f780de7d89e8158"
+  "hash": "76d7d6aa8a36f182f32ccbe215f85fb229c8f8c2250118f962079719df20d68a"
 }

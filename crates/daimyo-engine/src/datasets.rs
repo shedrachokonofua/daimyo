@@ -159,6 +159,7 @@ pub async fn list_datasets(
     drop(tx);
     let listed = archive.list_datasets(&bucket).await.map_err(unavailable)?;
     let mut page: Vec<DatasetEntry> = Vec::new();
+    let mut withheld = 0;
     for meta in listed
         .into_iter()
         .filter(|meta| cursor.is_none_or(|cursor| meta.name.as_str() > cursor))
@@ -166,28 +167,23 @@ pub async fn list_datasets(
         if page.len() > limit {
             break;
         }
-        let decision = authorizer
-            .authorize(
-                &deps.store,
-                &AuthzRequest {
-                    principal: principal.clone(),
-                    action: Action::DatasetRead,
-                    resource: Resource::Dataset {
-                        org: org.clone(),
-                        name: meta.name.clone(),
-                    },
-                    context: daimyo_authz::AuthzContext::default(),
-                },
-                None,
-            )
-            .await
-            .map_err(unavailable)?;
+        let decision = authorizer.evaluate(&AuthzRequest {
+            principal: principal.clone(),
+            action: Action::DatasetRead,
+            resource: Resource::Dataset {
+                org: org.clone(),
+                name: meta.name.clone(),
+            },
+            context: daimyo_authz::AuthzContext::default(),
+        });
         if decision.allowed {
             page.push(DatasetEntry {
                 name: meta.name,
                 size: meta.size,
                 updated: meta.updated,
             });
+        } else {
+            withheld += 1;
         }
     }
     let next = if page.len() > limit {
@@ -196,6 +192,19 @@ pub async fn list_datasets(
     } else {
         None
     };
+    daimyo_authz::audit_list(
+        &deps.store,
+        principal,
+        &daimyo_authz::ListDecision {
+            action: Action::DatasetRead,
+            collection: &format!("orgs/{org}/datasets"),
+            shown: page.len(),
+            withheld,
+        },
+        None,
+    )
+    .await
+    .map_err(unavailable)?;
     Ok((page, next))
 }
 

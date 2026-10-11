@@ -373,6 +373,9 @@ pub async fn create_store(
     params(OrgStoresPath, StoreListQuery),
     responses(
         (status = 200, description = "One page of stores.", body = Page<StoreDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The cursor is not one a page returned.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -416,6 +419,8 @@ pub async fn list_stores(
     ),
     responses(
         (status = 200, description = "The store.", body = StoreDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),

@@ -494,6 +494,17 @@ impl Admission {
         principal: &Principal,
         query: &ListTasks,
     ) -> Result<Page<TaskView>, Problem> {
+        fn stored<T>(what: &str, value: &str) -> Result<T, Problem>
+        where
+            T: std::str::FromStr,
+            T::Err: std::fmt::Display,
+        {
+            value.parse().map_err(|err| {
+                Problem::new(ProblemKind::Unavailable)
+                    .with_detail(format!("stored {what} {value:?} is invalid: {err}"))
+            })
+        }
+
         let org = query.org.clone().unwrap_or_else(|| principal.org().clone());
         let mut ctx_conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
         let caller = caller_context(&mut ctx_conn, principal).await;
@@ -518,6 +529,7 @@ impl Admission {
         let mut readable: HashMap<String, bool> = HashMap::new();
         let mut cursor = query.cursor.clone();
         let mut next_cursor = None;
+        let mut _withheld = 0;
         'pages: loop {
             let filter = tasks::TaskFilter {
                 org: Some(&org),
@@ -533,25 +545,43 @@ impl Admission {
                     let allowed = match readable.get(session) {
                         Some(allowed) => *allowed,
                         None => {
-                            let allowed = match crate::session::authorize_turn(
-                                &self.deps,
-                                &mut tx,
-                                principal,
-                                Action::SessionRead,
-                                session,
-                                &caller,
-                            )
-                            .await
-                            {
-                                Ok(()) => true,
-                                Err(problem) if problem.kind == ProblemKind::PolicyDenied => false,
-                                Err(problem) => return Err(problem),
-                            };
+                            let id = stored::<daimyo_types::ids::SessionId>("session", session)?;
+                            let session_row = daimyo_store::sessions::get(&mut tx, &id)
+                                .await
+                                .map_err(unavailable)?
+                                .ok_or_else(|| {
+                                    Problem::new(ProblemKind::NotFound)
+                                        .with_detail(format!("session {id} not found"))
+                                })?;
+                            let session_id = stored("session", &session_row.id)?;
+                            let session_org = stored("org", &session_row.org_id)?;
+                            let project = stored("project", &session_row.project)?;
+                            let agent = stored::<AgentName>("agent", &session_row.agent)?;
+                            let operation =
+                                stored::<OperationName>("operation", &session_row.turn_operation)?;
+                            let _: RevisionId = stored("revision", &session_row.revision)?;
+                            let authorizer = self.deps.authz.authorizer(principal.org()).await?;
+                            let allowed = authorizer
+                                .evaluate(&AuthzRequest {
+                                    principal: principal.clone(),
+                                    action: Action::SessionRead,
+                                    resource: Resource::Session {
+                                        org: session_org,
+                                        project,
+                                        agent: agent.clone(),
+                                        session: session_id,
+                                        owner: session_row.owner,
+                                        call: format!("{agent}.{operation}"),
+                                    },
+                                    context: caller.clone(),
+                                })
+                                .allowed;
                             readable.insert(session.clone(), allowed);
                             allowed
                         }
                     };
                     if !allowed {
+                        _withheld += 1;
                         continue;
                     }
                 }

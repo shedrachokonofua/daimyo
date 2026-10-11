@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -15,7 +14,7 @@ use daimyo_types::ids::OrgName;
 use serde::{Deserialize, Serialize};
 
 use crate::dto::Page;
-use crate::extract::{Path, Query};
+use crate::extract::{Json, Path, Query};
 
 /// Path parameters of the file list route.
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -146,6 +145,9 @@ pub async fn create_upload(
     params(("org" = String, Path, description = "Organization"), FileListQuery),
     responses(
         (status = 200, description = "One page of files.", body = Page<FileDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The cursor is not one a page returned.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -233,7 +235,13 @@ pub async fn get_file(
     tag = "files",
     params(FilePath),
     request_body = CompleteDoc,
-    responses((status = 204, description = "The size is recorded.")),
+    responses(
+        (status = 204, description = "The size is recorded."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such file.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The size is invalid.", body = crate::dto::ProblemDoc),
+    ),
     security(("bearer" = [])),
 )]
 pub async fn complete_file(
@@ -271,7 +279,12 @@ pub async fn complete_file(
     path = "/v1/orgs/{org}/files/{key}",
     tag = "files",
     params(FilePath),
-    responses((status = 204, description = "The file is gone.")),
+    responses(
+        (status = 204, description = "The file is gone."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such file.", body = crate::dto::ProblemDoc),
+    ),
     security(("bearer" = [])),
 )]
 pub async fn delete_file(

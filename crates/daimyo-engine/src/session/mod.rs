@@ -544,6 +544,7 @@ impl Sessions {
         let mut items = Vec::with_capacity(limit);
         let mut cursor = query.cursor.clone();
         let mut next_cursor = None;
+        let mut _withheld = 0;
         'pages: loop {
             let rows = sessions::list(
                 &mut tx,
@@ -558,13 +559,26 @@ impl Sessions {
             .await
             .map_err(unavailable)?;
             for row in &rows {
-                match authorize_session(&self.deps, principal, Action::SessionRead, row, &caller)
-                    .await
-                {
-                    Ok(view) => items.push(view),
-                    Err(problem) if problem.kind == ProblemKind::PolicyDenied => continue,
-                    Err(problem) => return Err(problem),
+                let view = SessionView::from_row(row)?;
+                let authorizer = self.deps.authz.authorizer(principal.org()).await?;
+                let decision = authorizer.evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::SessionRead,
+                    resource: Resource::Session {
+                        org: view.org.clone(),
+                        project: view.project.clone(),
+                        agent: view.agent.clone(),
+                        session: view.id.clone(),
+                        owner: view.owner.clone(),
+                        call: format!("{}.{}", view.agent, view.operation),
+                    },
+                    context: caller.clone(),
+                });
+                if !decision.allowed {
+                    _withheld += 1;
+                    continue;
                 }
+                items.push(view);
                 if items.len() == limit {
                     next_cursor = Some(row.id.clone());
                     break 'pages;

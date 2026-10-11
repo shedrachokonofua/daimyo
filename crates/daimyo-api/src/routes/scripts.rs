@@ -15,7 +15,7 @@ use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::extract::Json;
+use crate::extract::{Json, Path};
 use crate::routes::workflows::{idempotency_key, workflow_doc};
 use crate::state::ApiState;
 
@@ -78,7 +78,7 @@ pub struct SaveScriptRequest {
 pub async fn run_script(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    axum::extract::Path(path): axum::extract::Path<ScriptPath>,
+    Path(path): Path<ScriptPath>,
     headers: HeaderMap,
     Json(body): Json<RunScriptRequest>,
 ) -> Response {
@@ -128,7 +128,7 @@ pub async fn run_script(
 pub async fn save_script(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    axum::extract::Path(path): axum::extract::Path<ScriptPath>,
+    Path(path): Path<ScriptPath>,
     Json(body): Json<SaveScriptRequest>,
 ) -> Response {
     match state
@@ -185,7 +185,7 @@ pub(crate) fn empty_object() -> Value {
 pub async fn report_script_call(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    axum::extract::Path(_path): axum::extract::Path<ScriptPath>,
+    Path(_path): Path<ScriptPath>,
     Json(body): Json<ScriptCallRequest>,
 ) -> Response {
     let call = match parse_call(&body.call) {
@@ -222,7 +222,7 @@ pub async fn report_script_call(
 pub async fn poll_script_call(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    axum::extract::Path(path): axum::extract::Path<ScriptPollPath>,
+    Path(path): Path<ScriptPollPath>,
     Json(body): Json<ScriptPollRequest>,
 ) -> Response {
     match daimyo_workflow::poll_call(

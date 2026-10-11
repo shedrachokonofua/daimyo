@@ -39,6 +39,7 @@ use rmcp::transport::streamable_http_server::session::never::NeverSessionManager
 use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
+use crate::auth::orgs_trusting;
 use crate::state::ApiState;
 
 /// Tools the MCP server exposes (§14.3).
@@ -99,7 +100,7 @@ const TAIL_LIMIT: i64 = 200;
     request_body(content = crate::dto::JsonDoc, description = "An MCP JSON-RPC 2.0 message (Streamable HTTP)."),
     responses(
         (status = 200, description = "The MCP JSON-RPC 2.0 response.", body = crate::dto::JsonDoc),
-        (status = 401, description = "No valid bearer token; `WWW-Authenticate` names the RFC 9728 metadata."),
+        (status = 401, description = "No valid bearer token; `WWW-Authenticate` names the RFC 9728 metadata.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -279,28 +280,6 @@ async fn authenticate_for(state: &ApiState, org: &OrgName, token: &str) -> Optio
         .ok()
 }
 
-/// The orgs whose spec lists `issuer` among its trusted issuers.
-async fn orgs_trusting(state: &ApiState, issuer: &str) -> Vec<OrgName> {
-    let Ok(mut tx) = state.store().engine_tx().await else {
-        return Vec::new();
-    };
-    let rows = daimyo_store::orgs::list(&mut tx).await.unwrap_or_default();
-    drop(tx);
-    let issuer = issuer.trim_end_matches('/');
-    rows.into_iter()
-        .filter(|row| {
-            serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec.clone()).is_ok_and(
-                |spec| {
-                    spec.issuers
-                        .iter()
-                        .any(|trusted| trusted.issuer.as_str().trim_end_matches('/') == issuer)
-                },
-            )
-        })
-        .filter_map(|row| OrgName::new(row.org_id).ok())
-        .collect()
-}
-
 /// The token's `iss`, read without verifying the signature.
 fn unverified_issuer(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
@@ -354,7 +333,10 @@ fn unauthorized(state: &ApiState, detail: &str) -> Response {
     get,
     path = "/.well-known/oauth-protected-resource",
     tag = "mcp",
-    responses((status = 200, description = "The RFC 9728 protected resource metadata.", body = crate::dto::JsonDoc)),
+    responses(
+        (status = 200, description = "The RFC 9728 protected resource metadata.", body = crate::dto::JsonDoc),
+        (status = 503, description = "The org registry could not be read.", body = crate::dto::ProblemDoc),
+    ),
 )]
 pub async fn protected_resource(State(state): State<Arc<ApiState>>) -> Response {
     let base = state
@@ -707,10 +689,14 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "schedules_list" => (
-            "Lists the cron schedules of an org the caller may read.",
+            "Lists one page of the cron schedules of an org the caller may read; `nextCursor` pages on.",
             json!({
                 "type": "object",
-                "properties": { "org": { "type": "string" } },
+                "properties": {
+                    "org": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
                 "required": ["org"],
             }),
         ),
@@ -1224,76 +1210,27 @@ struct AgentsListArgs {
 struct SchedulesListArgs {
     /// The organization.
     org: OrgName,
+    /// Opaque cursor from the previous page.
+    cursor: Option<String>,
+    /// Page size, at most 100.
+    limit: Option<i64>,
 }
 
-/// `schedules_list {org}`: the org's schedules the caller may read (§12.6).
+/// `schedules_list {org, cursor?, limit?}`: one page of the org's schedules the
+/// caller may read, as REST's `GET /v1/orgs/{org}/schedules` (§12.6).
 async fn schedules_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SchedulesListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
-    let authorizer = state
-        .engine
-        .authz
-        .authorizer(&args.org)
-        .await
-        .map_err(|problem| {
-            Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
-        })?;
-    let mut tx = state.store().engine_tx().await.map_err(store_unavailable)?;
-    let rows = daimyo_store::schedules::list_by_org(&mut tx, args.org.as_str())
-        .await
-        .map_err(store_unavailable)?;
-    drop(tx);
-    let mut items = Vec::new();
-    for row in rows {
-        let resource = match row.kind.as_str() {
-            "agent" => Resource::Agent {
-                org: args.org.clone(),
-                project: match daimyo_types::ids::ProjectName::new(row.project.clone()) {
-                    Ok(project) => project,
-                    Err(_) => continue,
-                },
-                agent: match daimyo_types::ids::AgentName::new(row.owner.clone()) {
-                    Ok(agent) => agent,
-                    Err(_) => continue,
-                },
-            },
-            "workflow" => Resource::Workflow {
-                org: args.org.clone(),
-                project: match daimyo_types::ids::ProjectName::new(row.project.clone()) {
-                    Ok(project) => project,
-                    Err(_) => continue,
-                },
-                workflow: row.owner.clone(),
-            },
-            _ => continue,
-        };
-        let decision = authorizer
-            .authorize(
-                state.store(),
-                &AuthzRequest {
-                    principal: principal.clone(),
-                    action: Action::ScheduleRead,
-                    resource,
-                    context: AuthzContext::default(),
-                },
-                None,
-            )
-            .await
-            .map_err(store_unavailable)?;
-        if decision.allowed {
-            items.push(json!({
-                "kind": row.kind,
-                "owner": row.owner,
-                "name": row.name,
-                "cron": row.cron,
-                "timezone": row.timezone,
-                "paused": row.paused,
-                "nextFireAt": row.next_fire_at,
-            }));
-        }
-    }
-    Ok(json!({ "schedules": items }))
+    let cursor = crate::dto::decode_cursor(args.cursor)?;
+    let (items, next) = crate::routes::schedules::schedules_page(
+        state,
+        principal,
+        &args.org,
+        cursor.as_deref(),
+        args.limit.unwrap_or(100),
+    )
+    .await?;
+    Ok(json!({ "items": items, "nextCursor": crate::dto::encode_cursor(next) }))
 }
 
 async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
@@ -1318,6 +1255,7 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         .map_err(store_unavailable)?;
     drop(tx);
     let mut items = Vec::new();
+    let mut withheld = 0;
     for row in rows {
         let Ok(project) = ProjectName::new(row.project.clone()) else {
             continue;
@@ -1325,24 +1263,18 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         let Ok(name) = AgentName::new(row.name.clone()) else {
             continue;
         };
-        let decision = authorizer
-            .authorize(
-                state.store(),
-                &AuthzRequest {
-                    principal: principal.clone(),
-                    action: Action::AgentRead,
-                    resource: Resource::Agent {
-                        org: args.org.clone(),
-                        project: project.clone(),
-                        agent: name.clone(),
-                    },
-                    context: AuthzContext::default(),
-                },
-                None,
-            )
-            .await
-            .map_err(store_unavailable)?;
+        let decision = authorizer.evaluate(&AuthzRequest {
+            principal: principal.clone(),
+            action: Action::AgentRead,
+            resource: Resource::Agent {
+                org: args.org.clone(),
+                project: project.clone(),
+                agent: name.clone(),
+            },
+            context: AuthzContext::default(),
+        });
         if !decision.allowed {
+            withheld += 1;
             continue;
         }
         let revisions = crate::state::agent_revisions(state.store(), &args.org, &row.name).await?;
@@ -1355,7 +1287,20 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
             "endpoints": endpoints,
         }));
     }
-    Ok(json!({"agents": items}))
+    daimyo_authz::audit_list(
+        state.store(),
+        principal,
+        &daimyo_authz::ListDecision {
+            action: Action::AgentRead,
+            collection: &format!("orgs/{}/agents", args.org),
+            shown: items.len(),
+            withheld,
+        },
+        None,
+    )
+    .await
+    .map_err(store_unavailable)?;
+    Ok(json!({"items": items}))
 }
 
 /// Arguments of `agent_get` (advertised by [`tool_shape`]).
@@ -1996,7 +1941,7 @@ async fn approvals_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                 )
                 .await?;
             Ok(
-                json!({"approvals": page.items, "nextCursor": crate::dto::encode_cursor(page.next_cursor)}),
+                json!({"items": page.items, "nextCursor": crate::dto::encode_cursor(page.next_cursor)}),
             )
         }
         None => Err(unavailable_tool(
@@ -2574,7 +2519,7 @@ async fn files_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, P
             })
         })
         .collect();
-    Ok(json!({ "files": files, "nextCursor": next }))
+    Ok(json!({ "items": files, "nextCursor": next }))
 }
 
 /// `files_get {org, key}` — a presigned GET for one file.
@@ -2696,7 +2641,7 @@ async fn memory_list_stores(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<
     )
     .await?;
     let stores: Vec<Value> = stores.into_iter().map(store_doc).collect();
-    Ok(json!({ "stores": stores, "nextCursor": next }))
+    Ok(json!({ "items": stores, "nextCursor": next }))
 }
 /// `memory_list {store, pathPrefix?, depth?, user?, cursor?, limit?}` — one
 /// page of a store's documents (§11c.3).
@@ -2713,7 +2658,7 @@ async fn memory_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
     let (memories, next) =
         daimyo_engine::memory::list_memories(&state.engine, principal, &args.store, &query).await?;
     let memories: Vec<Value> = memories.into_iter().map(memory_doc).collect();
-    Ok(json!({ "memories": memories, "nextCursor": next }))
+    Ok(json!({ "items": memories, "nextCursor": next }))
 }
 /// `memory_read {store, path, version?, user?}` — one document's body as
 /// text (§11c.3).
@@ -2784,7 +2729,7 @@ async fn memory_versions(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
     let (versions, next) =
         daimyo_engine::memory::list_versions(&state.engine, principal, &args.store, &query).await?;
     let versions: Vec<Value> = versions.into_iter().map(memory_doc).collect();
-    Ok(json!({ "versions": versions, "nextCursor": next }))
+    Ok(json!({ "items": versions, "nextCursor": next }))
 }
 /// `memory_restore {store, path, version, user?}` — restores one version as
 /// the new current version (§11c.3).
@@ -2832,7 +2777,7 @@ async fn memory_search(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
             })
         })
         .collect();
-    Ok(json!({ "hits": hits }))
+    Ok(json!({ "items": hits }))
 }
 /// `memory_dream {store, since?, instructions?}` — dreams a store: runs the
 /// dreamer over its documents and transcripts and records a candidate
