@@ -817,3 +817,23 @@ fn echo_call(n: i64) -> ScriptCall {
         timeout: None,
     }
 }
+
+#[tokio::test]
+async fn a_runner_the_engine_cannot_start_fails_the_run() {
+    let world = World::new(&[]).await;
+    world.launcher.refuse("workflow-runner/job");
+    world
+        .mirror("audit", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    assert_eq!(world.drain(&run, 4).await, WorkflowRunState::Failed);
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let row = workflow_runs::get(&mut tx, &run)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        row.failure.as_deref(),
+        Some("input does not match the schema of job")
+    );
+}

@@ -69,12 +69,18 @@ impl Admission {
 
         // 1. Resolve the endpoint to a Ready revision. The agent must belong to
         // the request's project: Cedar evaluates that project, so a caller
-        // naming another one would otherwise borrow its policies.
+        // naming another one would otherwise borrow its policies. The built-in
+        // runner belongs to no project: it is mirrored for the caller's own org
+        // and resolves from any project (§11.5).
+        let platform = daimyo_config::is_platform_agent(req.agent.as_str());
+        if platform && principal.org() == &req.org {
+            self.ensure_runner(&req.org).await?;
+        }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let Some(agent_row) = agents::get(&mut tx, req.org.as_str(), req.agent.as_str())
             .await
             .map_err(unavailable)?
-            .filter(|row| row.project == req.project.as_str())
+            .filter(|row| platform || row.project == req.project.as_str())
         else {
             return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
                 "agent {} not found in project {}",
@@ -386,6 +392,26 @@ impl Admission {
         let view = load_view(&mut tx, &task).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Mirrors the built-in runner for `org` from the server's configured
+    /// image (§11.5). Without one, a script run cannot start: the refusal is a
+    /// `revision-not-ready` problem, which the run reports as its failure.
+    async fn ensure_runner(&self, org: &OrgName) -> Result<(), Problem> {
+        let Some(image) = self.deps.cfg.runner_image.as_deref() else {
+            return Err(Problem::new(ProblemKind::RevisionNotReady)
+                .with_detail("the workflow-runner image is not configured")
+                .with_extra("agent", json!(daimyo_config::RUNNER_AGENT)));
+        };
+        daimyo_config::ensure_runner(&self.deps.store, org, image)
+            .await
+            .map_err(|err| match err {
+                daimyo_config::ControllerError::RunnerNotReady(reason) => {
+                    Problem::new(ProblemKind::RevisionNotReady)
+                        .with_detail(format!("the workflow-runner image is not usable: {reason}"))
+                }
+                other => unavailable(other),
+            })
     }
 
     /// Cancels a task (§8.5).

@@ -556,7 +556,9 @@ async fn drive_script(
         .filter(|row| row.step_path == script::RUNNER_STEP)
         .max_by_key(|row| row.attempt);
     let Some(runner) = runner else {
-        script::start_runner(conn, deps, run, spec).await?;
+        if let Err(problem) = script::start_runner(conn, deps, run, spec).await {
+            return refuse_runner(conn, run, problem).await;
+        }
         return Ok(true);
     };
     if runner.state.is_terminal() {
@@ -575,13 +577,41 @@ async fn drive_script(
         // Durability). Restart it: the replay returns each finished call's
         // stored output and re-attaches to the calls still running, and the
         // run's deadline bounds the restarts.
-        script::restart_runner(conn, deps, run, spec, runner).await?;
+        if let Err(problem) = script::restart_runner(conn, deps, run, spec, runner).await {
+            return refuse_runner(conn, run, problem).await;
+        }
         return Ok(true);
     }
     script::finish_from_runner(conn, run, runner, state, value.as_ref()).await?;
     // The run ending cancels nothing of its own: child tasks belong to the
     // script's call steps, which finish_run stops.
     let _ = orphans;
+    Ok(false)
+}
+
+/// Ends a script run whose runner the engine cannot start (§11.5).
+///
+/// A refusal that retrying cannot change (task admission refused the runner,
+/// or no runner image is configured) fails the run with its reason. An
+/// unavailable store or service is returned instead, so the advance retries.
+async fn refuse_runner(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    problem: Problem,
+) -> Result<bool, Problem> {
+    if problem.kind == ProblemKind::Unavailable {
+        return Err(problem);
+    }
+    let error = problem.detail.unwrap_or(problem.title);
+    finish_run(
+        conn,
+        run,
+        WorkflowRunState::Failed,
+        Some(&error),
+        None,
+        &mut Vec::new(),
+    )
+    .await?;
     Ok(false)
 }
 

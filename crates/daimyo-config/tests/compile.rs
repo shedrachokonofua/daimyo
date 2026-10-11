@@ -1245,3 +1245,93 @@ async fn an_org_change_recompiles_its_agents() {
         "{org_patch}"
     );
 }
+
+#[tokio::test]
+async fn the_built_in_runner_is_ready_without_an_attestation() {
+    let store = fresh_store().await;
+    let image = format!("registry.example/daimyo-harness-workflow-runner@{DIGEST}");
+    daimyo_config::ensure_runner(&store, &org(), &image)
+        .await
+        .expect("the runner mirrors");
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        daimyo_config::RUNNER_AGENT,
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await
+    .expect("the stable runner resolves");
+    let row = daimyo_store::revisions::get(
+        &mut tx,
+        org().as_str(),
+        daimyo_config::RUNNER_AGENT,
+        resolved.as_str(),
+    )
+    .await
+    .unwrap()
+    .expect("revision stored");
+    assert!(
+        row.ready,
+        "the server owns the runner image: no attestation gate"
+    );
+    let compiled: daimyo_config::CompiledRevision = serde_json::from_value(row.compiled).unwrap();
+    assert_eq!(compiled.image, image);
+    assert!(compiled.harness.is_none());
+    assert!(compiled.grants.is_empty(), "the runner needs no grant");
+    let names: Vec<&str> = compiled
+        .operations
+        .iter()
+        .map(|operation| operation.name.as_str())
+        .collect();
+    assert_eq!(names, ["job"]);
+}
+
+#[tokio::test]
+async fn an_agent_may_not_take_the_built_in_runner_name() {
+    let store = fresh_store().await;
+    let image = format!("registry.example/echo@{DIGEST}");
+    let runner = AgentName::new(daimyo_config::RUNNER_AGENT).unwrap();
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &runner,
+        1,
+        &agent(&image, 1),
+        None,
+        &open_config(),
+    )
+    .await
+    .expect("reconcile");
+    assert_eq!(outcome, ReconcileOutcome::Reserved);
+    assert!(
+        conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status == "False"
+                && condition.reason == reason::RESERVED_AGENT_NAME
+        }),
+        "{conditions:?}"
+    );
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(
+        daimyo_store::agents::get(&mut tx, org().as_str(), daimyo_config::RUNNER_AGENT)
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is mirrored under the reserved name"
+    );
+}
+
+#[tokio::test]
+async fn a_runner_image_that_is_not_a_digest_is_refused() {
+    let store = fresh_store().await;
+    let error = daimyo_config::ensure_runner(&store, &org(), "registry.example/runner:latest")
+        .await
+        .expect_err("a tag is not a pinned image");
+    assert!(
+        matches!(&error, daimyo_config::ControllerError::RunnerNotReady(why) if why.contains("sha256")),
+        "{error:?}"
+    );
+}

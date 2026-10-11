@@ -28,6 +28,7 @@ use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
 use crate::compile::{self, KubeConfigMapSchemas, SchemaResolver, compile_revision};
 use crate::harness::HarnessImages;
+use crate::platform;
 use crate::watched::{Invalid, Watched};
 
 /// What [`reconcile_agent`] did with one agent.
@@ -48,6 +49,9 @@ pub enum ReconcileOutcome {
     /// The store already holds a newer generation of the agent than the one
     /// passed, so nothing was compiled and the stored spec was left alone.
     Superseded,
+    /// The name belongs to a built-in platform agent (§11.5), so the `Agent`
+    /// is not mirrored; its conditions say why.
+    Reserved,
 }
 
 impl ReconcileOutcome {
@@ -55,7 +59,7 @@ impl ReconcileOutcome {
     pub fn revision(&self) -> Option<&RevisionId> {
         match self {
             Self::Unchanged { revision } | Self::Compiled { revision, .. } => Some(revision),
-            Self::Superseded => None,
+            Self::Superseded | Self::Reserved => None,
         }
     }
 }
@@ -128,6 +132,9 @@ pub enum ControllerError {
         "invalid controller instance {0:?}: want 1-63 characters of [A-Za-z0-9-_.], alphanumeric at both ends"
     )]
     InvalidInstance(String),
+    /// The built-in runner cannot run from the configured image (§11.5).
+    #[error("the built-in workflow-runner is not ready: {0}")]
+    RunnerNotReady(String),
 }
 
 /// Mirrors one agent and compiles a revision when its content changed.
@@ -141,6 +148,42 @@ pub enum ControllerError {
 /// newer generation owns the result.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_agent(
+    store: &Store,
+    schemas: &dyn SchemaResolver,
+    org: &OrgName,
+    agent_name: &AgentName,
+    generation: i64,
+    agent: &AgentSpec,
+    bundle: Option<&ConfigBundleSpec>,
+    config: &ControllerConfig,
+) -> Result<(ReconcileOutcome, Vec<Condition>), ControllerError> {
+    if platform::is_platform_agent(agent_name.as_str()) {
+        let message = format!(
+            "{agent_name} is the name of a built-in platform agent (spec §11.5); choose another name"
+        );
+        return Ok((
+            ReconcileOutcome::Reserved,
+            vec![
+                Condition::new(
+                    "Compiled",
+                    "False",
+                    compile::ConditionReason::ReservedAgentName.as_str(),
+                    message.clone(),
+                ),
+                compile::not_ready(compile::ConditionReason::ReservedAgentName, message),
+            ],
+        ));
+    }
+    mirror_agent(
+        store, schemas, org, agent_name, generation, agent, bundle, config,
+    )
+    .await
+}
+
+/// Mirrors and compiles one agent: what [`reconcile_agent`] does for an
+/// `Agent` object, and what [`ensure_runner`] does for the built-in runner.
+#[allow(clippy::too_many_arguments)]
+async fn mirror_agent(
     store: &Store,
     schemas: &dyn SchemaResolver,
     org: &OrgName,
@@ -204,9 +247,10 @@ pub async fn reconcile_agent(
             // image digest and contract arrives. The stored document is the
             // full compiled revision, so a later attestation flips the row
             // ready without recompiling. A harness revision runs the
-            // server's own harness image (§6.3), which no org attests.
+            // server's own image (§6.3, §11.5), which no org attests.
             let digest = image_digest(&revision.image);
             let attested = revision.harness.is_some()
+                || platform::is_platform_agent(agent_name.as_str())
                 || match digest.as_deref() {
                     Some(digest) => {
                         daimyo_store::attestations::has_passing(
@@ -369,6 +413,55 @@ pub async fn reconcile_agent(
     Ok((outcome, conditions))
 }
 
+/// Mirrors the built-in runner onto `image` in `org` (§11.5).
+///
+/// The engine calls this before it admits a runner task, so the org's
+/// platform row always runs the server's configured image: a new image
+/// reaches every org on its next script run. The runner has no attestation
+/// gate, since the server owns its image. An image that does not compile
+/// (not pinned to a digest) is [`ControllerError::RunnerNotReady`].
+pub async fn ensure_runner(
+    store: &Store,
+    org: &OrgName,
+    image: &str,
+) -> Result<(), ControllerError> {
+    let name =
+        AgentName::new(platform::RUNNER_AGENT).expect("the runner name is a valid agent name");
+    // The row is rewritten at the generation it already has: no `Agent`
+    // object owns it, so nothing else moves that generation.
+    let mut tx = store.engine_tx().await?;
+    let generation = daimyo_store::agents::get(&mut tx, org.as_str(), name.as_str())
+        .await?
+        .map_or(1, |row| row.generation);
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    let (outcome, conditions) = mirror_agent(
+        store,
+        &compile::InMemorySchemas::new(),
+        org,
+        &name,
+        generation,
+        &platform::runner_spec(image),
+        None,
+        &ControllerConfig::default(),
+    )
+    .await?;
+    if outcome == ReconcileOutcome::Superseded {
+        return Err(ControllerError::RunnerNotReady(
+            "a newer built-in runner generation is stored".to_owned(),
+        ));
+    }
+    let failed: Vec<String> = conditions
+        .iter()
+        .filter(|condition| condition.r#type == "Ready" && condition.status == "False")
+        .map(|condition| condition.message.clone())
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(ControllerError::RunnerNotReady(failed.join("; ")))
+    }
+}
+
 /// The `sha256:<hex>` digest of an image reference, when it is pinned.
 ///
 /// Compiled revisions always carry a digest (§6.2), so `None` only means the
@@ -409,8 +502,9 @@ pub async fn recheck_attestations(
         let Some(digest) = image_digest(&compiled.image) else {
             continue;
         };
-        // Harness revisions are never gated (§6.3): the server pins its own image.
+        // Harness and runner images are the server's own: never gated (§6.3, §11.5).
         let attested = compiled.harness.is_some()
+            || platform::is_platform_agent(agent_name.as_str())
             || daimyo_store::attestations::has_passing(
                 &mut tx,
                 org.as_str(),

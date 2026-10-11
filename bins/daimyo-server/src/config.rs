@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use daimyo_config::{HarnessImages, RUNNER_AGENT};
 use daimyo_engine::EngineConfig;
 use daimyo_events::NatsAuth;
 use daimyo_identity::OpenBaoAuthMethod;
@@ -407,17 +408,50 @@ pub struct SandboxSection {
     pub image_pull_secrets: Option<Vec<String>>,
 }
 
-/// Built-in harness images (§6.3, M7 Y5).
+/// Built-in images (§6.3, M7 Y5; §11.5).
 ///
-/// `[harness.images]` maps each kind (`claude-code`, `codex`, `omp`) to its
-/// image pinned to a digest; a harness agent whose kind has no entry does
-/// not compile (`HarnessImageMissing`).
+/// `[harness.images]` maps each harness kind (`claude-code`, `codex`, `omp`)
+/// to its image pinned to a digest; a harness agent whose kind has no entry
+/// does not compile (`HarnessImageMissing`). The key `workflow-runner` pins
+/// the built-in runner that executes script workflows (§11.5).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HarnessSection {
-    /// Image per harness kind, `name@sha256:<hex>`.
-    #[serde(default)]
-    pub images: BTreeMap<HarnessKind, String>,
+    /// Image per key, `name@sha256:<hex>`: a harness kind or `workflow-runner`.
+    #[serde(default, deserialize_with = "deserialize_images")]
+    pub images: BTreeMap<String, String>,
+}
+
+impl HarnessSection {
+    /// The harness images by kind (§6.3).
+    pub fn harness_images(&self) -> HarnessImages {
+        HarnessKind::ALL
+            .into_iter()
+            .filter_map(|kind| Some((kind, self.images.get(kind.as_str())?.clone())))
+            .collect()
+    }
+
+    /// The built-in runner's image (§11.5), when configured.
+    pub fn runner_image(&self) -> Option<String> {
+        self.images.get(RUNNER_AGENT).cloned()
+    }
+}
+
+/// Accepts only a harness kind or the built-in runner as an image key.
+fn deserialize_images<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let images = BTreeMap::<String, String>::deserialize(deserializer)?;
+    for key in images.keys() {
+        let known = key == RUNNER_AGENT || HarnessKind::ALL.iter().any(|kind| kind.as_str() == key);
+        if !known {
+            return Err(serde::de::Error::custom(format!(
+                "unknown image key {key:?}: want a harness kind or {RUNNER_AGENT}"
+            )));
+        }
+    }
+    Ok(images)
 }
 
 /// Tool permission policies (§9.4).
@@ -707,7 +741,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            config.harness.images[&HarnessKind::ClaudeCode],
+            config.harness.harness_images()[&HarnessKind::ClaudeCode],
             format!(
                 "registry.example/daimyo-harness-claude-code@sha256:{}",
                 "a".repeat(64)
@@ -717,6 +751,27 @@ mod tests {
             dev("[harness.images]\ncursor = \"x\"\n").is_err(),
             "unknown kinds are rejected"
         );
+    }
+
+    #[test]
+    fn the_runner_image_is_a_harness_images_key() {
+        let digest = format!(
+            "registry.example/daimyo-harness-workflow-runner@sha256:{}",
+            "b".repeat(64)
+        );
+        let config = dev(&format!(
+            "[harness.images]\nworkflow-runner = \"{digest}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.harness.runner_image().as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(
+            config.harness.harness_images().is_empty(),
+            "the runner is no harness kind"
+        );
+        assert_eq!(dev("").unwrap().harness.runner_image(), None);
     }
 
     #[test]

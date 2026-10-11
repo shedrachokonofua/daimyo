@@ -98,6 +98,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
 
     let engine_cfg = EngineConfig {
         sidecar_image: config.launcher.sidecar_image.clone(),
+        runner_image: config.harness.runner_image(),
         snapshot_timeout: std::time::Duration::from_secs(
             config.launcher.snapshot_timeout_secs.max(1),
         ),
@@ -400,7 +401,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 let controller_store = store.share();
                 let controller_config = daimyo_config::ControllerConfig {
                     require_attestations: config.require_attestations,
-                    harness_images: config.harness.images.clone(),
+                    harness_images: config.harness.harness_images(),
                     instance: config.controller.instance.clone(),
                     ..daimyo_config::ControllerConfig::default()
                 };

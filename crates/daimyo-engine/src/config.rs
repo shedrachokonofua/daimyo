@@ -48,6 +48,9 @@ pub struct EngineConfig {
     pub quota_default_concurrent_tasks: u32,
     /// Image of the `daimyo-sidecar` injected into every task pod (§8.3).
     pub sidecar_image: String,
+    /// Image of the built-in `workflow-runner` (§11.5), pinned to a digest;
+    /// `None` when the server configures none, and script runs then fail.
+    pub runner_image: Option<String>,
     /// The longest a session workspace snapshot may run in the sidecar
     /// before it is abandoned and the pod torn down anyway (§11a.2).
     pub snapshot_timeout: Duration,
@@ -89,6 +92,7 @@ impl Default for EngineConfig {
             adoption_interval: Duration::from_secs(1),
             quota_default_concurrent_tasks: 10,
             sidecar_image: String::new(),
+            runner_image: None,
             snapshot_timeout: Duration::from_secs(120),
             grant_handoff: Duration::from_secs(3 * 60),
             memory_sync_interval: Duration::from_secs(60),

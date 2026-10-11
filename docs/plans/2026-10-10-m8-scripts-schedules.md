@@ -51,6 +51,8 @@ Cron schedules on `Agent` and `Workflow` (§12.6), fired by one loop per install
 **Owns:** `Workflow.spec.script`, `workflow-scripts:run`/`:save` routes, MCP `workflow_run_script`/`workflow_save`, `harness/workflow-runner/**`, TS SDK `workflow` module, workflow engine integration (runner task supervision and replay), `daimyoctl workflows run-script|save|watch` (TUI: phases → calls → task events; stop/restart a call).
 **Tests:** a 20-call two-phase script completes; killing the runner mid-run replays without duplicate tasks (assert task count by idempotency key); approval inside a script; sleep across a server restart; lint rejects nondeterminism; saved script reruns with new input.
 
+**Built-in runner (no CR):** `workflow-runner` is a platform agent, not an `Agent` object. Its image is `[harness.images].workflow-runner` (`deploy/helm/daimyo/values.yaml`), mirrored into each org by `daimyo_config::ensure_runner` (`crates/daimyo-config/src/platform.rs`) before a runner task is admitted, so a script runs in any project. An `Agent` may not take the name (`ReservedAgentName`). A runner the engine cannot start fails its run with the reason instead of retrying (`refuse_runner`). Tests: `crates/daimyo-config/tests/compile.rs` (ready without attestation, reserved name, non-digest image), `crates/daimyo-engine/tests/engine_test.rs` (any project; unconfigured image), `crates/daimyo-workflow/tests/script.rs` (refused runner fails the run).
+
 ## Gate (aether)
 
 §21 M8 acceptance via `scripts/e2e-aether.sh --m8`.

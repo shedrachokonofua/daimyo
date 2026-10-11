@@ -15,6 +15,7 @@ mod compile;
 mod controller;
 mod forms;
 mod harness;
+mod platform;
 mod resolve;
 mod schedules;
 mod watched;
@@ -25,12 +26,13 @@ pub use compile::{
 };
 pub use controller::{
     Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, DEPENDENCY_REASONS,
-    INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, apply_org, image_digest,
-    instance_selector, recheck_all_attestations, recheck_attestations, reconcile_agent,
-    remove_deleted, resync_deleted, waits_on_dependency, watcher_config,
+    INSTANCE_LABEL, Mirrored, ObjectKey, ReconcileOutcome, Settled, apply_org, ensure_runner,
+    image_digest, instance_selector, recheck_all_attestations, recheck_attestations,
+    reconcile_agent, remove_deleted, resync_deleted, waits_on_dependency, watcher_config,
 };
 pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages};
+pub use platform::{RUNNER_AGENT, is_platform_agent};
 pub use resolve::{ResolveError, resolve_endpoint};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

@@ -63,6 +63,8 @@ pub mod reason {
     pub const DUPLICATE_MEMORY_STORE: &str = "DuplicateMemoryStore";
     /// An agent attaches more memory stores than §17 allows.
     pub const MEMORY_LIMIT: &str = "MemoryLimit";
+    /// An `Agent` takes the name of a built-in platform agent (§11.5).
+    pub const RESERVED_AGENT_NAME: &str = "ReservedAgentName";
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
     /// its `defaultTtl` exceeds its `maxTtl`.
     pub const LIMIT_EXCEEDED: &str = "LimitExceeded";
@@ -116,6 +118,8 @@ pub enum ConditionReason {
     DuplicateMemoryStore,
     /// An agent attaches more memory stores than §17 allows.
     MemoryLimit,
+    /// An `Agent` takes the name of a built-in platform agent (§11.5).
+    ReservedAgentName,
 }
 
 impl ConditionReason {
@@ -142,6 +146,7 @@ impl ConditionReason {
             Self::MemoryStoreInvalid => reason::MEMORY_STORE_INVALID,
             Self::DuplicateMemoryStore => reason::DUPLICATE_MEMORY_STORE,
             Self::MemoryLimit => reason::MEMORY_LIMIT,
+            Self::ReservedAgentName => reason::RESERVED_AGENT_NAME,
         }
     }
 }

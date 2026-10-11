@@ -4205,3 +4205,79 @@ async fn a_presigned_download_reports_when_its_url_stops_working() {
         download.expires_at
     );
 }
+
+/// A `job` request as the workflow engine sends it for a script run (§11.5).
+fn runner_request(harness: &Harness, project: &str) -> CreateTask {
+    let mut req = harness.request(
+        "workflow-runner",
+        json!({
+            "workflowRunId": "01JRUN",
+            "language": "typescript",
+            "source": "await agent('siege/echo', {})",
+            "phases": null,
+            "concurrency": 16,
+            "input": {},
+            "seed": "01JRUN",
+            "startedAt": "2026-10-10T00:00:00Z"
+        }),
+    );
+    req.operation = OperationName::new("job").unwrap();
+    req.project = ProjectName::new(project).unwrap();
+    req
+}
+
+/// Engine dependencies whose server configures `runner_image` (§11.5).
+fn deps_with_runner_image(
+    harness: &Harness,
+    runner_image: Option<String>,
+) -> Arc<daimyo_engine::EngineDeps> {
+    let plain = harness.deps(Duration::from_secs(30));
+    Arc::new(daimyo_engine::EngineDeps {
+        store: plain.store.share(),
+        backend: plain.backend.clone(),
+        broker: plain.broker.clone(),
+        archive: None,
+        metrics: daimyo_engine::Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: plain.authz.clone(),
+        cfg: EngineConfig {
+            runner_image,
+            ..plain.cfg.clone()
+        },
+        sandbox: None,
+        workflow: None,
+    })
+}
+
+#[tokio::test]
+async fn a_script_runner_resolves_in_any_project_without_an_agent_object() {
+    let harness = Harness::new(None).await;
+    let image = format!(
+        "registry.example/daimyo-harness-workflow-runner@sha256:{}",
+        "c".repeat(64)
+    );
+    let admission = Admission::new(deps_with_runner_image(&harness, Some(image)));
+    for project in [PROJECT, "other"] {
+        let view = admission
+            .create_task(&harness.principal(), &runner_request(&harness, project))
+            .await
+            .expect("the runner is admitted");
+        assert_eq!(view.agent.as_str(), "workflow-runner");
+        assert_eq!(view.revision.as_str(), "r-1");
+    }
+}
+
+#[tokio::test]
+async fn a_script_runner_without_a_configured_image_is_refused() {
+    let harness = Harness::new(None).await;
+    let admission = Admission::new(deps_with_runner_image(&harness, None));
+    let problem = admission
+        .create_task(&harness.principal(), &runner_request(&harness, PROJECT))
+        .await
+        .expect_err("no image, no runner");
+    assert_eq!(problem.kind, ProblemKind::RevisionNotReady);
+    assert_eq!(
+        problem.detail.as_deref(),
+        Some("the workflow-runner image is not configured")
+    );
+}
