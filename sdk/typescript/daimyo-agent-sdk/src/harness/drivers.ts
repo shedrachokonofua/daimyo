@@ -104,6 +104,8 @@ export type Observation = {
   attempt?: { id: string; output: unknown };
   /** The CLI's schema check rejected {@link attempt}. */
   rejected: boolean;
+  /** The text of the last agent message a Codex run emitted: its answer if the run ends now. */
+  lastMessage?: string;
 };
 
 /** A fresh {@link Observation} for one CLI run. */
@@ -479,6 +481,8 @@ function codexDriver(ctx: DriverContext): HarnessDriver {
         const item = line["item"];
         const itemType = typeof item === "object" && item !== null ? (item as Record<string, unknown>)["type"] : undefined;
         if (typeof itemType === "string" && CODEX_TOOL_ITEMS[itemType] === true) into.turns += 1;
+        const text = typeof item === "object" && item !== null ? (item as Record<string, unknown>)["text"] : undefined;
+        if (itemType === "agent_message" && typeof text === "string") into.lastMessage = text;
       }
       const failure = codexError(line);
       if (failure === undefined) return;
@@ -557,6 +561,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         ctx.workspace,
       ];
       argv.push(...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]));
+      if (ctx.config.systemPrompt !== undefined) argv.push(`--append-system-prompt=${ctx.config.systemPrompt}`);
       // The permission extension decides every built-in call through the
       // sidecar's endpoint, so omp's own approval prompts never appear (§9.4).
       if (ctx.permissionUrl !== undefined && tools.length > 0) argv.push("--extension", permissionExtension);

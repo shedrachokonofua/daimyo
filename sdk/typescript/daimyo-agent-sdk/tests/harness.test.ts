@@ -722,6 +722,43 @@ describe("codex and omp runners", () => {
       { type: "reasoning", text: "omp error: 503 upstream busy" },
     ]);
   });
+  test("omp: the system prompt is appended with --append-system-prompt", async () => {
+    await run(agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp" }), { prompt: "hi" });
+    const [call] = recorded();
+    expect(call?.argv).toContain("--append-system-prompt=You research topics and write cited reports.");
+  });
+
+  test("codex: an answer past maxTurns that fails the output schema ends the task with that answer", async () => {
+    // The model wrote prose, then kept reading files past maxTurns: that answer
+    // fails the engine's output-schema check with `schema`, as a rejected Claude answer does.
+    const transcript = join(dir, "codex-over-limit.jsonl");
+    const lines = [
+      { type: "thread.started", thread_id: "t-1" },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "i0", type: "agent_message", text: "Let me read the schema file first." } },
+      { type: "item.completed", item: { id: "i1", type: "command_execution", command: "cat schema.json", status: "completed", aggregated_output: "{}", exit_code: 0 } },
+      { type: "turn.started" },
+    ];
+    writeFileSync(transcript, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+    const outcome = await run(agentFor(transcript, { kind: "codex", maxTurns: 2 }), { url: "https://x/1" }, { operation: "triage" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: "Let me read the schema file first." });
+  });
+
+  test("codex: a valid answer past maxTurns still fails the task with error_max_turns", async () => {
+    const transcript = join(dir, "codex-valid-over-limit.jsonl");
+    const lines = [
+      { type: "thread.started", thread_id: "t-2" },
+      { type: "turn.started" },
+      { type: "item.completed", item: { id: "i0", type: "agent_message", text: '{"severity":"low","evidence":"none"}' } },
+      { type: "item.completed", item: { id: "i1", type: "command_execution", command: "ls", status: "completed", aggregated_output: "", exit_code: 0 } },
+      { type: "turn.started" },
+    ];
+    writeFileSync(transcript, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+    const outcome = await run(agentFor(transcript, { kind: "codex", maxTurns: 2 }), { url: "https://x/1" }, { operation: "triage" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "codex: error_max_turns (maxTurns 2)" });
+  });
 });
 
 describe("prompts", () => {
@@ -748,6 +785,20 @@ describe("prompts", () => {
   test("the harness config is validated", () => {
     expect(() => parseHarnessConfig({ harness: { kind: "cursor" } })).toThrow("unknown kind");
     expect(() => parseHarnessConfig({})).toThrow("harness must be an object");
+  });
+  test("a retry's grader feedback is appended to every operation's prompt, templated or not", () => {
+    const verdict = { passed: false, criteria: [{ name: "case", passed: false, note: "reply is lowercase" }], iteration: 1 };
+    const note = `\n\nGrader feedback on your previous answer (it did not meet the rubric; revise it and answer again):\n${JSON.stringify(verdict)}`;
+    expect(renderPrompt(ask, { prompt: "hi", feedback: verdict })).toBe(`hi${note}`);
+    expect(renderPrompt(triage, { url: "u", feedback: verdict })).toBe(`Triage u${note}`);
+    expect(renderPrompt({ ...ask, name: "other" }, { a: 1, feedback: verdict })).toBe(`{"a":1}${note}`);
+  });
+
+  test("a retry's feedback reaches the CLI's prompt on the same pod", async () => {
+    const verdict = { passed: false, criteria: [], iteration: 1 };
+    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "hello", feedback: verdict });
+    const [call] = recorded();
+    expect(call?.stdin).toBe(`hello\n\nGrader feedback on your previous answer (it did not meet the rubric; revise it and answer again):\n${JSON.stringify(verdict)}`);
   });
 });
 

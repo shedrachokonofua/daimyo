@@ -25,13 +25,14 @@ afterEach(() => {
   if (workspace !== undefined) rmSync(workspace, { recursive: true, force: true });
 });
 
-function ompAgent(script: Script, maxTurns: number) {
+function ompAgent(script: Script, maxTurns: number, systemPrompt?: string) {
   fake = startFakeOpenAI(script);
   workspace = mkdtempSync(join(tmpdir(), "daimyo-harness-omp-"));
   return createHarnessAgent({
     config: parseHarnessConfig({
       harness: {
         kind: "omp",
+        systemPrompt,
         model: "moira/flash",
         tools: { bash: true, files: true, web: false },
         maxTurns,
@@ -74,5 +75,12 @@ describe.skipIf(omp === null)("omp harness with the real CLI", () => {
     expect(Date.now() - started).toBeLessThan(15_000);
     expect(outcome.state).toBe("failed");
     expect(outcome.terminal).toEqual({ message: `omp: model budget exceeded: ${budget}`, reason: "budget" });
+  }, 60_000);
+
+  test("the system prompt reaches the model in the chat request", async () => {
+    const agent = ompAgent(() => ({ kind: "text", text: "done" }), 3, "You research topics and write cited reports.");
+    const outcome = await runTask(agent, "ask", { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    expect(JSON.stringify((fake as FakeOpenAI).calls()[0]?.body["messages"])).toContain("You research topics and write cited reports.");
   }, 60_000);
 });

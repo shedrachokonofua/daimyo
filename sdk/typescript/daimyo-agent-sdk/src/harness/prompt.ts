@@ -13,6 +13,7 @@ import type { HarnessOperation } from "./config.ts";
  * - Otherwise `input.prompt` is the prompt; a non-`ask` operation without
  *   one gets its input as JSON.
  * - `input.files` (paths, or `{path}` objects) are listed after the prompt.
+ * - `input.feedback` (a grader's verdict on the previous answer, a retry after an outcome, §6.4) is appended after the files for every operation, templated or not.
  * - `history` (a cold-resumed session turn without a native session to
  *   resume) is replayed before the new message.
  * - A structured operation asks for a JSON object matching its output
@@ -27,6 +28,8 @@ export function renderPrompt(
   const record = typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
     : {};
+  // A retry after a failed outcome grade carries the verdict as `feedback` (§6.4).
+  const { feedback, ...base } = record;
   let prompt: string;
   if (operation.promptTemplate !== undefined) {
     const rendered: unknown = evaluate(operation.promptTemplate, { input });
@@ -37,7 +40,7 @@ export function renderPrompt(
   } else if (typeof record["prompt"] === "string") {
     prompt = record["prompt"];
   } else {
-    prompt = JSON.stringify(input);
+    prompt = JSON.stringify(feedback === undefined ? input : base);
   }
 
   const files = Array.isArray(record["files"]) ? record["files"] : [];
@@ -52,6 +55,9 @@ export function renderPrompt(
     .filter((path): path is string => path !== undefined);
   if (paths.length > 0) {
     prompt += `\n\nFiles for this request (paths relative to the working directory):\n${paths.map((p) => `- ${p}`).join("\n")}`;
+  }
+  if (feedback !== undefined) {
+    prompt += `\n\nGrader feedback on your previous answer (it did not meet the rubric; revise it and answer again):\n${JSON.stringify(feedback)}`;
   }
 
   if (operation.structured && opts.schemaInstructions === true) {

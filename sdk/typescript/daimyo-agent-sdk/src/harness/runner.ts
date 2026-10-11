@@ -39,6 +39,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import Ajv from "ajv";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
 import { journalEnabled, modelBaseUrl, workspace } from "../env.ts";
@@ -55,6 +56,8 @@ const KILL_GRACE_MS = 10_000;
 
 /** Failed model calls in a row after which a task fails. */
 export const DEFAULT_MAX_MODEL_ERRORS = 10;
+
+const answerCheck = new Ajv({ strict: false });
 
 /** The sidecar's tool-decision port (§9.4): `ports::DECISION`. */
 export const PERMISSION_PORT = 15008;
@@ -238,9 +241,14 @@ type Limits = { maxTurns?: number; maxModelErrors: number };
 type Halt = { kind: "failed"; reason: string; budget?: true } | { kind: "schema"; output: unknown };
 
 /** The limit `observation` breaks, if any; `upstream` is the latest failed model call the proxy saw. */
-function haltFor(driver: HarnessDriver, limits: Limits, observation: Observation, upstream?: UpstreamFailure): Halt | undefined {
+function haltFor(driver: HarnessDriver, limits: Limits, operation: HarnessOperation, observation: Observation, upstream?: UpstreamFailure): Halt | undefined {
   if (observation.rejected && observation.attempt !== undefined) return { kind: "schema", output: observation.attempt.output };
   if (!driver.nativeMaxTurns && limits.maxTurns !== undefined && observation.turns > limits.maxTurns) {
+    // A structured answer the CLI gave last that fails the output schema is the task's answer: the engine fails it with `schema`, as it does a rejected Claude Code answer (§6.3).
+    if (operation.structured && observation.lastMessage !== undefined) {
+      const answer = parseStructured(observation.lastMessage);
+      if (!answerCheck.compile(operation.outputSchema)(answer)) return { kind: "schema", output: answer };
+    }
     return { kind: "failed", reason: `error_max_turns (maxTurns ${limits.maxTurns})` };
   }
   if (observation.modelErrors >= limits.maxModelErrors) {
@@ -362,7 +370,7 @@ async function runCli(
     // its session to the next turn.
     if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
     lines.push(line);
-    const reason = haltFor(driver, limits, observation, upstream);
+    const reason = haltFor(driver, limits, operation, observation, upstream);
     if (reason !== undefined) stop(reason);
   });
   reader.once("close", () => lines.close());
