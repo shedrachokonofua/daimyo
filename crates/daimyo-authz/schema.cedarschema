@@ -29,6 +29,7 @@ entity Service in [Org] = {
   "name": String,
   "sub": String,
   "org": String,
+  "workflow"?: String,
 };
 
 entity Task in [Org] = {

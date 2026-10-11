@@ -117,9 +117,13 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
         }
         Principal::Service { org, id } => {
             let uid = uid("Service", id);
+            let mut attrs = vec![("sub", str_expr(id))];
+            if let Some(workflow) = schedule_workflow_name(id) {
+                attrs.push(("workflow", str_expr(workflow)));
+            }
             let entity = Entity::new(
                 uid.clone(),
-                named(id, org.as_str(), &[("sub", str_expr(id))]),
+                named(id, org.as_str(), &attrs),
                 parents_of(&[("Org", org.as_str())]),
             )
             .expect("service attributes are restricted expressions");
@@ -571,4 +575,22 @@ fn key_prefixes(key: &str) -> Vec<String> {
         acc.push('/');
     }
     out
+}
+
+/// Extracts the workflow name from a workflow schedule principal id:
+/// `schedule:<org>/workflow/<wf>/<name>` -> Some(<wf>).
+fn schedule_workflow_name(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("schedule:")?;
+    let mut parts = rest.split('/');
+    let _org = parts.next()?;
+    let kind = parts.next()?;
+    if kind != "workflow" {
+        return None;
+    }
+    let wf = parts.next()?;
+    let _sched_name = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(wf)
 }

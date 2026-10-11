@@ -701,3 +701,111 @@ fn session_use_read_close_are_owner_only() {
         );
     }
 }
+
+fn schedule_workflow_resource(workflow: &str) -> Resource {
+    Resource::Workflow {
+        org: org("seven30"),
+        project: project("marrow"),
+        workflow: workflow.to_owned(),
+    }
+}
+
+fn schedule_run_resource(owner: &str) -> Resource {
+    Resource::WorkflowRun {
+        org: org("seven30"),
+        workflow: "every-min".to_owned(),
+        id: "01J00000000000000000000001".to_owned(),
+        owner: owner.to_owned(),
+    }
+}
+
+#[test]
+fn a_workflow_schedule_starts_and_reads_only_its_own_workflow() {
+    let own = "schedule:seven30/workflow/every-min/tick";
+    let authz = authorizer(&[]);
+    for action in [Action::WorkflowStart, Action::WorkflowRead] {
+        let decision = authz.evaluate(&request(
+            service("seven30", own),
+            action,
+            schedule_workflow_resource("every-min"),
+        ));
+        assert!(
+            decision.allowed,
+            "a schedule may {action} its own workflow, got {decision:?}"
+        );
+        assert!(
+            decision
+                .policy_ids
+                .iter()
+                .any(|id| id == "baseline-workflow-schedule-start"),
+            "the schedule permit must determine the decision, got {:?}",
+            decision.policy_ids
+        );
+        let other = authz.evaluate(&request(
+            service("seven30", own),
+            action,
+            schedule_workflow_resource("nightly"),
+        ));
+        assert!(
+            !other.allowed,
+            "a schedule may not {action} another workflow, got {other:?}"
+        );
+    }
+    let agent_schedule = authz.evaluate(&request(
+        service("seven30", "schedule:seven30/agent/marrow/tick"),
+        Action::WorkflowStart,
+        schedule_workflow_resource("every-min"),
+    ));
+    assert!(
+        !agent_schedule.allowed,
+        "an agent schedule has no workflow to start, got {agent_schedule:?}"
+    );
+    let plain_service = authz.evaluate(&request(
+        service("seven30", "svc-ci"),
+        Action::WorkflowStart,
+        schedule_workflow_resource("every-min"),
+    ));
+    assert!(
+        !plain_service.allowed,
+        "a service without a schedule may not start a workflow by default, got {plain_service:?}"
+    );
+}
+
+#[test]
+fn a_workflow_schedule_reads_only_its_own_runs() {
+    let own = "schedule:seven30/workflow/every-min/tick";
+    let authz = authorizer(&[]);
+    let decision = authz.evaluate(&request(
+        service("seven30", own),
+        Action::WorkflowRead,
+        schedule_run_resource(own),
+    ));
+    assert!(
+        decision.allowed,
+        "a schedule may read its own runs, got {decision:?}"
+    );
+    assert!(
+        decision
+            .policy_ids
+            .iter()
+            .any(|id| id == "baseline-workflow-schedule-run-read"),
+        "the run permit must determine the decision, got {:?}",
+        decision.policy_ids
+    );
+    for owner in [
+        "schedule:seven30/workflow/every-min/nightly",
+        "schedule:seven30/workflow/nightly/tick",
+        "schedule:seven30/agent/marrow/tick",
+        "user:shdrch",
+    ] {
+        let stranger = authz.evaluate(&request(
+            service("seven30", own),
+            Action::WorkflowRead,
+            schedule_run_resource(owner),
+        ));
+        assert!(
+            !stranger.allowed,
+            "a schedule may not read runs owned by {owner}, got {stranger:?}"
+        );
+    }
+}

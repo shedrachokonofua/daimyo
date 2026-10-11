@@ -424,6 +424,26 @@ permit (
   action == Action::"schedule::run",
   resource is Workflow
 );
+// Scheduled workflows (P-D1): a schedule's service principal may start and
+// read exactly the workflow that owns the schedule, and read its own runs.
+@id("baseline-workflow-schedule-start")
+permit (
+  principal is Service,
+  action in [Action::"workflow::start", Action::"workflow::read"],
+  resource is Workflow
+)
+when {
+  principal has workflow && principal.workflow == resource.name
+};
+@id("baseline-workflow-schedule-run-read")
+permit (
+  principal is Service,
+  action == Action::"workflow::read",
+  resource is WorkflowRun
+)
+when {
+  resource.owner == principal.sub
+};
 
 // Memory stores (§11c.3): a user or service of the org reads, writes and
 // deletes memories and dreams a store. Rule 1 confines them to their own org,
