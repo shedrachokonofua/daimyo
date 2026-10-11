@@ -102,7 +102,7 @@ config:
     imagePullSecrets:
       - daimyo-e2e-registry
   # The archive path writes here: the in-namespace rustfs (deploy/e2e/e2e-s3.yaml,
-  # bucket daimyo-e2e). Credentials come from the `secrets.s3` Secret, never
+  # bucket per org, `daimyo-<org>`, named by each Org CR). Credentials come from the `secrets.s3` Secret, never
   # from values. Never real credentials.
   storage:
     endpoint: http://e2e-s3:9000

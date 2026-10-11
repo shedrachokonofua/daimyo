@@ -9,7 +9,8 @@
 # (`org_from_namespace`), so the namespaced
 # CRs must live in `org-E2E_ORG`; the task namespace is `<org>-tasks`
 # (`tasks_namespace`), created by the script with the sandbox-tier labels.
-#
+# Each org gets its own S3 bucket `daimyo-<org>` and secret prefix `orgs/<org>`,
+# both created by the e2e script before the Org is applied.
 # The agent declares one `model` grant (budget 1 USD on the fake model
 # `e2e-fake`, which the fake LiteLLM accepts) plus the implicit Daimyo API
 # grant. The model grant exercises the broker's `POST /key/generate` path;
@@ -29,8 +30,8 @@ spec:
   namespaces: {config: org-E2E_ORG, tasks: E2E_ORG-tasks}
   quotas: {concurrentTasks: 10}
   budget: {monthlyUsd: 500}
-  storage: {bucket: daimyo-e2e}
-  secrets: {openbaoPath: orgs/e2e}
+  storage: {bucket: daimyo-E2E_ORG}
+  secrets: {openbaoPath: orgs/E2E_ORG}
 ---
 apiVersion: daimyo.shdr.ch/v1alpha1
 kind: Project

@@ -2,8 +2,9 @@
 #
 # The server's `storage` config points at this Service and the archive path
 # (task.json on completion) is exercised instead of 403-warning against the
-# real `s3.home.shdr.ch`. One replica, emptyDir data (disposable). Bucket
-# `daimyo-e2e` is created by the `e2e-s3-init` Job after the server is up
+# real `s3.home.shdr.ch`. One replica, emptyDir data (disposable). The
+# `e2e-s3-init` Job creates the bucket `E2E_BUCKET` (one per org: the script
+# renders `daimyo-<org>`) after the server is up
 # (an initContainer would deadlock: it gates the server it needs to talk
 # to). Credentials are the dev-stack well-knowns (minioadmin), passed to the
 # server through the `daimyo-e2e-s3` Secret (`scripts/e2e-aether.sh` creates
@@ -124,9 +125,9 @@ spec:
               export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
               for _ in $(seq 1 60); do
                 aws --endpoint-url=http://e2e-s3:9000 \
-                  s3 mb s3://daimyo-e2e 2>/dev/null && break || sleep 2
+                  s3 mb s3://E2E_BUCKET 2>/dev/null && break || sleep 2
               done
-              aws --endpoint-url=http://e2e-s3:9000 s3 ls s3://daimyo-e2e
+              aws --endpoint-url=http://e2e-s3:9000 s3 ls s3://E2E_BUCKET
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {cpu: 250m, memory: 128Mi}

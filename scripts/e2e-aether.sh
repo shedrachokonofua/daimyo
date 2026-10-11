@@ -314,7 +314,9 @@ cp "$ROOT/deploy/e2e/test-issuer.yaml" "$WORK/test-issuer.yaml"
 mirror_configmap "$WORK/test-issuer.yaml" test-issuer-app "$ROOT/deploy/e2e/test-issuer"
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/fake-litellm.yaml" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/test-issuer.yaml" >/dev/null
-"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$ROOT/deploy/e2e/e2e-s3.yaml" >/dev/null
+# One bucket per org (`daimyo-<org>`, org-agent.yaml), created by the init Job.
+sed "s/E2E_BUCKET/daimyo-${ORG}/g" "$ROOT/deploy/e2e/e2e-s3.yaml" > "$WORK/e2e-s3.yaml"
+"${KUBECTL[@]}" -n "$SYS_NS" apply -f "$WORK/e2e-s3.yaml" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/fake-litellm --timeout=240s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/test-issuer --timeout=240s >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status deploy/e2e-s3 --timeout=240s >/dev/null
@@ -359,8 +361,19 @@ NATS_SVC="${RELEASE}-nats"
 API_SVC_NAME="${FULLNAME}-api"
 API_SVC="${API_SVC_NAME}.${SYS_NS}.svc"
 log "rendering chart (release $RELEASE, fullname $FULLNAME)"
+# The org's secret prefix `orgs/<org>` (org-agent.yaml) gets its own static
+# entry, so a grant that names another org's path has a real secret to be
+# refused against. Dev-only static store, rendered into the ConfigMap.
+cat > "$WORK/e2e-kv.yaml" <<KV
+config:
+  secrets:
+    values:
+      "orgs/${ORG}":
+        e2e-marker: "e2e-${ORG}"
+KV
 "${HELM[@]}" template "$RELEASE" "$ROOT/deploy/helm/daimyo" \
   -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
+  -f "$WORK/e2e-kv.yaml" \
   --namespace "$SYS_NS" \
   --set "orgs[0].name=${ORG}" \
   --set image.repository="${REGISTRY}/daimyo-server" \
