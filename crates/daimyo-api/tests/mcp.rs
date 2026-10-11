@@ -939,7 +939,9 @@ async fn an_inline_upload_up_to_the_cap_fits_the_mcp_body_limit() {
         .await
         .expect("the tool answers");
     assert_eq!(over_cap.is_error, Some(true), "{over_cap:?}");
-    let problem = over_cap.structured_content.expect("the engine returns a problem");
+    let problem = over_cap
+        .structured_content
+        .expect("the engine returns a problem");
     assert_eq!(problem["status"], json!(400));
     assert_eq!(
         problem["type"],
