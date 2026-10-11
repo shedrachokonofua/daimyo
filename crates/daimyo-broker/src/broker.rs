@@ -259,7 +259,7 @@ impl Broker {
     /// `None` when [`carries_policy_block`] is false, so an agent with
     /// nothing to enforce carries no block and its sidecar binds no decision
     /// port.
-    async fn tool_policies(
+    pub async fn tool_policies(
         &self,
         conn: &mut PgConnection,
         task: &TaskContext,
@@ -909,10 +909,8 @@ impl Recorder {
 }
 
 /// Whether a grants file needs the policy block (§9.4): an org or harness
-/// level sets an entry, or an `mcp` grant lists its tools. The block's gate
-/// is the only thing that enforces an `mcp` tool list's per-tool policies
-/// and its allowlist decision, so a listed tool needs it even when no level
-/// sets a policy.
+/// level sets an entry, or it carries an `mcp` grant. Even without a tool
+/// list, MCP calls need the gate to enforce and audit the default `ask`.
 fn carries_policy_block(
     org: &[ToolPolicyEntry],
     harness: &[ToolPolicyEntry],
@@ -922,7 +920,7 @@ fn carries_policy_block(
         || !harness.is_empty()
         || issued
             .iter()
-            .any(|grant| matches!(grant, IssuedGrant::Mcp { tools: Some(_), .. }))
+            .any(|grant| matches!(grant, IssuedGrant::Mcp { .. }))
 }
 
 #[cfg(test)]
@@ -958,8 +956,8 @@ mod tests {
     }
 
     #[test]
-    fn an_mcp_grant_without_a_tool_list_carries_no_block() {
-        assert!(!carries_policy_block(&[], &[], &[mcp(None)]));
+    fn an_mcp_grant_without_a_tool_list_carries_the_block() {
+        assert!(carries_policy_block(&[], &[], &[mcp(None)]));
     }
 
     #[test]

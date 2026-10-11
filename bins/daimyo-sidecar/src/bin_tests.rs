@@ -203,6 +203,55 @@ fn model_grants(upstream: &str) -> GrantsFile {
 }
 
 #[tokio::test]
+async fn readiness_implies_the_policy_decision_endpoint_answers() {
+    use daimyo_types::tool_policy::{ToolPolicies, ToolPolicy, ToolPolicyContext, ToolPolicyEntry};
+
+    let mut grants = GrantsFile::new("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(), Vec::new());
+    grants.tool_policies = Some(ToolPolicies {
+        org: Vec::new(),
+        harness: vec![ToolPolicyEntry {
+            name: "bash".into(),
+            policy: ToolPolicy::Deny,
+            when: None,
+        }],
+        approval_timeout_secs: 600,
+        context: ToolPolicyContext {
+            org: "qa".into(),
+            project: "e2e".into(),
+            agent: "researcher".into(),
+            task: grants.task.to_string(),
+            session: None,
+        },
+    });
+    // start returns at the first 200 from the readiness port.
+    let (shutdown, handle, _server) = start(grants).await;
+    let ready = client()
+        .get(
+            format!("http://127.0.0.1:{}/readyz", ports::DECISION)
+                .parse::<http::Uri>()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("http://127.0.0.1:{}/permission", ports::DECISION))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            b"{\"tool\":\"bash\",\"args\":{}}",
+        )))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(answer["decision"], "deny");
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
 async fn proxied_request_carries_the_grant_and_drops_the_client_header() {
     let upstream = Arc::new(Upstream::plain(b"pong"));
     let base = spawn_upstream(Arc::clone(&upstream)).await;

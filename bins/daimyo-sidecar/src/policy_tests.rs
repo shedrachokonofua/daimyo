@@ -46,6 +46,8 @@ const GRANT: &str = "deskplane";
 #[derive(Clone, Debug)]
 struct Approval {
     state: String,
+    tool: String,
+    policy: String,
     decision: Option<String>,
     note: Option<String>,
     expires_at: DateTime<Utc>,
@@ -57,6 +59,7 @@ struct Approval {
 struct Api {
     approvals: Mutex<HashMap<String, Approval>>,
     audits: Mutex<Vec<Value>>,
+    audit_status: Mutex<StatusCode>,
     counter: Mutex<u64>,
     /// How long an approval stays open before the API expires it.
     timeout: Duration,
@@ -71,6 +74,7 @@ impl Api {
         Arc::new(Self {
             approvals: Mutex::new(HashMap::new()),
             audits: Mutex::new(Vec::new()),
+            audit_status: Mutex::new(StatusCode::OK),
             counter: Mutex::new(0),
             timeout,
             polls: Mutex::new(0),
@@ -138,14 +142,23 @@ impl Api {
 
 /// `POST /v1/tasks/{task}/tool-approvals`.
 async fn park(State(api): State<Arc<Api>>, body: axum::Json<Value>) -> axum::Json<Value> {
+    let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
+    if api.approvals.lock().await.values().any(|approval| {
+        approval.tool == tool
+            && approval.state == "resolved"
+            && approval.decision.as_deref() == Some("allow_session")
+    }) {
+        return axum::Json(json!({ "allowed": true }));
+    }
     let mut counter = api.counter.lock().await;
     *counter += 1;
     let id = format!("01APPROVAL{counter:016}");
-    let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
     api.approvals.lock().await.insert(
         id.clone(),
         Approval {
             state: "open".into(),
+            tool: tool.to_owned(),
+            policy: body["policy"].as_str().unwrap().to_owned(),
             decision: None,
             note: None,
             expires_at: Utc::now() + chrono::Duration::from_std(api.timeout).unwrap(),
@@ -191,7 +204,7 @@ async fn poll(
 /// `POST /v1/tasks/{task}/tool-calls`.
 async fn audit(State(api): State<Arc<Api>>, body: axum::Json<Value>) -> StatusCode {
     api.audits.lock().await.push(body.0);
-    StatusCode::OK
+    *api.audit_status.lock().await
 }
 
 /// Starts the fake Daimyo API and returns its base URL.
@@ -516,7 +529,13 @@ async fn ask_parks_the_call_and_resumes_on_approve() {
         "{answer}"
     );
     assert_eq!(upstream.calls.lock().await.as_slice(), ["desktop_open"]);
-    let _ = approval;
+    let audits = api.audits().await;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(
+        audits[0]["policy"],
+        json!(format!("approval:{approval}=allow_once"))
+    );
+    assert_eq!(audits[0]["decision"], json!("allow"));
 }
 
 /// A transient approval-poll failure never decides a call: the API fails
@@ -596,7 +615,7 @@ async fn a_rejection_returns_the_note_to_the_agent() {
     let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
 
     let answer = tokio::spawn(async move { rpc(call(9, "desktop_open")).await });
-    api.wait_open().await;
+    let approval = api.wait_open().await;
     api.resolve("deny", Some("not while the deploy is running"))
         .await;
     let answer = answer.await.unwrap();
@@ -610,6 +629,13 @@ async fn a_rejection_returns_the_note_to_the_agent() {
         "the agent sees the approver's note: {message}"
     );
     assert!(upstream.calls.lock().await.is_empty());
+    let audits = api.audits().await;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(
+        audits[0]["policy"],
+        json!(format!("approval:{approval}=deny"))
+    );
+    assert_eq!(audits[0]["decision"], json!("deny"));
 }
 
 /// An approval nobody resolves expires into a denial, and the task keeps
@@ -632,16 +658,27 @@ async fn an_unresolved_approval_expires_into_a_denial() {
     let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
 
     let answer = rpc(call(4, "desktop_open")).await;
+    assert_eq!(answer["jsonrpc"], json!("2.0"));
+    assert_eq!(answer["id"], json!(4));
+    assert!(answer.get("error").is_none(), "{answer}");
+    assert_eq!(answer["result"]["isError"], json!(true));
+    assert_eq!(answer["result"]["content"][0]["type"], json!("text"));
     assert_eq!(
-        answer["error"]["code"],
-        json!(crate::mcp::TOOL_POLICY_DENIED)
+        answer["result"]["content"][0]["text"],
+        json!("approval expired: no decision before the approval timeout")
     );
-    assert!(
-        answer["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("timed out"),
-        "{answer}"
+    let audits = api.audits().await;
+    assert_eq!(audits.len(), 1);
+    let approval = api.approvals.lock().await.keys().next().unwrap().clone();
+    assert_eq!(
+        audits[0]["policy"],
+        json!(format!("approval:{approval}=expired"))
+    );
+    assert_eq!(audits[0]["decision"], json!("deny"));
+    assert_eq!(
+        listed(&rpc(list()).await).len(),
+        1,
+        "the sidecar still answers after expiry"
     );
     assert!(upstream.calls.lock().await.is_empty());
 }
@@ -721,4 +758,100 @@ async fn an_unlisted_tool_asks_and_an_allowed_call_is_audited() {
     // policy is consulted (§9.1).
     let answer = rpc(call(8, "desktop_screenshot")).await;
     assert_eq!(answer["error"]["code"], json!(crate::mcp::TOOL_DENIED));
+}
+
+#[tokio::test]
+async fn a_tools_less_mcp_grant_parks_with_the_default_policy() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let api_url = spawn_api(api.clone()).await;
+    let mcp_url = spawn_upstream(upstream.clone()).await;
+    let (policies, tools) = policies(Vec::new(), None);
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    let answer = tokio::spawn(async move { rpc(call(12, "desktop_open")).await });
+    let approval = api.wait_open().await;
+    assert!(upstream.calls.lock().await.is_empty());
+    assert_eq!(
+        api.approvals.lock().await[&approval].policy,
+        "default:mcp-ask"
+    );
+    api.resolve("allow_once", None).await;
+    assert_eq!(
+        answer.await.unwrap()["result"]["content"][0]["text"],
+        json!("done")
+    );
+    let audits = api.audits().await;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(
+        audits[0]["policy"],
+        json!(format!("approval:{approval}=allow_once"))
+    );
+}
+
+#[tokio::test]
+async fn a_session_allowed_call_is_audited_without_another_approval() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let api_url = spawn_api(api.clone()).await;
+    let mcp_url = spawn_upstream(upstream.clone()).await;
+    let (policies, tools) = policies(
+        Vec::new(),
+        Some(vec![entry("desktop_open", ToolPolicy::Ask)]),
+    );
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    let answer = tokio::spawn(async move { rpc(call(13, "desktop_open")).await });
+    let approval = api.wait_open().await;
+    api.resolve("allow_session", None).await;
+    assert_eq!(
+        answer.await.unwrap()["result"]["content"][0]["text"],
+        json!("done")
+    );
+    assert_eq!(
+        rpc(call(14, "desktop_open")).await["result"]["content"][0]["text"],
+        json!("done")
+    );
+    assert_eq!(api.approvals.lock().await.len(), 1);
+    assert_eq!(upstream.calls.lock().await.len(), 2);
+    let audits = api.audits().await;
+    assert_eq!(audits.len(), 2, "one audit post per decision");
+    assert_eq!(
+        audits[0]["policy"],
+        json!(format!("approval:{approval}=allow_session"))
+    );
+    assert_eq!(audits[1]["policy"], json!("session-allow"));
+    assert_eq!(audits[1]["decision"], json!("allow"));
+    *api.audit_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    let refused = rpc(call(15, "desktop_open")).await;
+    assert_eq!(
+        refused["error"]["code"],
+        json!(crate::mcp::TOOL_POLICY_UNAVAILABLE)
+    );
+    assert_eq!(
+        upstream.calls.lock().await.len(),
+        2,
+        "an unaudited session allow never forwards"
+    );
+}
+
+#[tokio::test]
+async fn an_unaudited_person_allow_is_refused() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let api_url = spawn_api(api.clone()).await;
+    let mcp_url = spawn_upstream(upstream.clone()).await;
+    let (policies, tools) = policies(
+        Vec::new(),
+        Some(vec![entry("desktop_open", ToolPolicy::Ask)]),
+    );
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    let answer = tokio::spawn(async move { rpc(call(16, "desktop_open")).await });
+    api.wait_open().await;
+    *api.audit_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    api.resolve("allow_once", None).await;
+    let refused = answer.await.unwrap();
+    assert_eq!(
+        refused["error"]["code"],
+        json!(crate::mcp::TOOL_POLICY_UNAVAILABLE)
+    );
+    assert!(upstream.calls.lock().await.is_empty());
 }

@@ -140,8 +140,10 @@ const PARK_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) enum Parked {
     /// The call may proceed.
     Allow,
-    /// A person (or the timeout) denied the call; the note goes to the agent.
+    /// A person denied the call; the note goes to the agent.
     Deny(String),
+    /// The approval expired; MCP answers with a tool result, not an RPC error.
+    Expired(String),
     /// The approval could not be parked or polled: the call fails closed.
     Unavailable(String),
 }
@@ -247,6 +249,14 @@ pub async fn decide_request(
                 Parked::Deny(note) => {
                     errors.push(policy_error(id, name, &decision.policy, Some(&note)))
                 }
+                Parked::Expired(reason) => errors.push(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": reason }],
+                    },
+                })),
                 Parked::Unavailable(reason) => errors.push(policy_unavailable(id, name, &reason)),
             },
         }
@@ -284,24 +294,69 @@ pub(crate) async fn park(
         .await
     {
         // A prior `allow_session` resolution covers the call.
-        Ok(None) => return Parked::Allow,
+        Ok(None) => {
+            return if audit(
+                policy,
+                server,
+                tool,
+                "session-allow",
+                daimyo_types::tool_policy::ToolDecision::Allow,
+            )
+            .await
+            {
+                Parked::Allow
+            } else {
+                Parked::Unavailable("the decision could not be audited".to_owned())
+            };
+        }
         Ok(Some(id)) => id,
         Err(err) => return Parked::Unavailable(err.to_string()),
     };
     tracing::info!(server = server.unwrap_or("<builtin>"), tool, approval = %approval, "parked a tool call on an approval");
-    match api.poll(&approval, deadline).await {
-        Ok(poll) if poll.allows() => Parked::Allow,
-        Ok(poll) => Parked::Deny(poll.note.clone().unwrap_or_else(|| {
-            match poll.state.as_str() {
-                "canceled" => "the approval was canceled",
-                "resolved" => "a person denied the call",
-                // `expired`, or the local deadline passing on an open row.
-                _ => "the approval timed out before anyone resolved it",
-            }
-            .to_owned()
-        })),
-        Err(err) => Parked::Unavailable(err.to_string()),
+    let poll = match api.poll(&approval, deadline).await {
+        Ok(poll) => poll,
+        Err(err) => return Parked::Unavailable(err.to_string()),
+    };
+    let allows = poll.allows();
+    let expired = poll.state == "expired" || poll.is_open();
+    let source = if expired {
+        "expired"
+    } else if allows {
+        poll.decision
+            .as_deref()
+            .expect("an allowed approval has a decision")
+    } else if poll.state == "canceled" {
+        "canceled"
+    } else {
+        "deny"
+    };
+    let label = format!("approval:{approval}={source}");
+    let decision = if allows {
+        daimyo_types::tool_policy::ToolDecision::Allow
+    } else {
+        daimyo_types::tool_policy::ToolDecision::Deny
+    };
+    let audited = audit(policy, server, tool, &label, decision).await;
+    if allows {
+        return if audited {
+            Parked::Allow
+        } else {
+            Parked::Unavailable("the decision could not be audited".to_owned())
+        };
     }
+    if expired {
+        return Parked::Expired(
+            "approval expired: no decision before the approval timeout".to_owned(),
+        );
+    }
+    Parked::Deny(poll.note.unwrap_or_else(|| {
+        if poll.state == "canceled" {
+            "the approval was canceled"
+        } else {
+            "a person denied the call"
+        }
+        .to_owned()
+    }))
 }
 
 /// Audits one rule decision (§9.4), returning whether the record landed: an

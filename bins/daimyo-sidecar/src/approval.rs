@@ -2,7 +2,7 @@
 //!
 //! An `ask` decision parks the call on an approval through the task's own
 //! Daimyo API grant (`POST /v1/tasks/{id}/tool-approvals`), polls it until it
-//! resolves or expires, and every rule decision (`allow`, `deny`, `ask`) is
+//! resolves or expires. Rule, person, session-scope and expiry decisions are
 //! audited through `POST /v1/tasks/{id}/tool-calls`. The credential
 //! never leaves the sidecar: the client sends the API grant's task token
 //! itself, and the routes accept only the task's own token.
@@ -170,8 +170,7 @@ impl ApprovalApi {
         }
     }
 
-    /// Audits one rule decision (§9.4): every `allow` and `deny` a policy
-    /// produced is an audit record naming the policy.
+    /// Audits one decision (§9.4), naming its policy or approval source.
     pub async fn audit(
         &self,
         server: Option<&str>,

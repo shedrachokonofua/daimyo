@@ -119,7 +119,7 @@ async fn permission(
         }
         ToolDecision::Ask => match park(&policy, None, tool, &args, &decision.policy).await {
             Parked::Allow => json_response(StatusCode::OK, &json!({"decision": "allow"})),
-            Parked::Deny(note) => {
+            Parked::Deny(note) | Parked::Expired(note) => {
                 json_response(StatusCode::OK, &json!({"decision": "deny", "reason": note}))
             }
             Parked::Unavailable(reason) => json_response(
@@ -238,7 +238,9 @@ async fn decide_claude(
         }
         ToolDecision::Ask => match park(&policy, None, group, input, &decision.policy).await {
             Parked::Allow => allow(),
-            Parked::Deny(note) => deny(format!("{tool_name} was denied: {note}")),
+            Parked::Deny(note) | Parked::Expired(note) => {
+                deny(format!("{tool_name} was denied: {note}"))
+            }
             Parked::Unavailable(reason) => deny(format!(
                 "{tool_name} could not be parked for approval: {reason}"
             )),
