@@ -108,7 +108,8 @@ pub struct TaskRow {
     pub lease_owner: Option<String>,
     /// When the current lease expires.
     pub lease_expires_at: Option<DateTime<Utc>>,
-    /// Backend-specific handle, e.g. the pod name.
+    /// Backend-specific handle for standalone tasks. Session turns instead
+    /// store their supervisor's persisted delivery context in this field.
     pub backend_handle: Option<Value>,
     /// Session the task belongs to (v2, D18).
     pub session_id: Option<String>,

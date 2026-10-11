@@ -115,6 +115,10 @@ pub struct ResolvedOutcome {
     /// task on a follow-up, absent on the task the API returned (§6.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<TaskId>,
+    /// Agent events the turn had recorded before its latest attempt began: a
+    /// reattach to that attempt's stream skips them (§8.5). Zero before any retry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub progress_before: u64,
 }
 
 impl ResolvedOutcome {
@@ -122,6 +126,10 @@ impl ResolvedOutcome {
     pub fn iterations_left(&self) -> bool {
         self.iteration + 1 < self.max_iterations
     }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// One criterion of a grade (§6.4).
@@ -231,6 +239,7 @@ mod tests {
             max_iterations: 2,
             iteration: 0,
             caller: None,
+            progress_before: 0,
         };
         assert!(outcome.iterations_left());
         let spent = ResolvedOutcome {

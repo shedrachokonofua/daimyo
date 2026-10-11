@@ -878,7 +878,10 @@ fn finish_tasks(deps: Arc<EngineDeps>) -> daimyo_broker::FinishTasks {
                 return;
             };
             let _ = tx.commit().await;
-            if let Some(handle) = row.backend_handle.clone() {
+            // Session turn handles are delivery context, not backend pods.
+            if row.session_id.is_none()
+                && let Some(handle) = row.backend_handle.clone()
+            {
                 let handle = daimyo_launcher::Handle(handle);
                 if let Err(err) = deps.backend.finish(&handle).await {
                     tracing::warn!(%task, error = %err, "sweep finish failed");

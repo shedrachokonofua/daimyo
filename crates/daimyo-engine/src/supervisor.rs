@@ -175,6 +175,9 @@ impl Supervisor {
             .await
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("task {task} not found"))?;
+        if row.session_id.is_some() {
+            return Err(format!("task {task} is owned by its session supervisor"));
+        }
         if row.lease_owner.as_deref() != Some(deps.cfg.replica_id.as_str()) {
             return Err(format!(
                 "task {task} is leased to {:?}, not this replica",

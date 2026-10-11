@@ -143,7 +143,19 @@ impl A2aClient {
     ///
     /// The message carries a single data part: the [`TaskMessage`].
     pub async fn message_stream(&self, msg: &TaskMessage) -> Result<A2aStream, A2aError> {
-        let message = Message::user_data(self.request_id(), msg)?;
+        self.message_stream_as(&self.request_id(), msg).await
+    }
+
+    /// Opens `message/stream` for one task under a caller-chosen `messageId`.
+    ///
+    /// A resend of a message the agent may already have taken carries the id
+    /// of its first delivery, so the agent can recognise the repeat (§8.5).
+    pub async fn message_stream_as(
+        &self,
+        message_id: &str,
+        msg: &TaskMessage,
+    ) -> Result<A2aStream, A2aError> {
+        let message = Message::user_data(message_id, msg)?;
         self.stream(
             METHOD_MESSAGE_STREAM,
             &MessageSendParams {

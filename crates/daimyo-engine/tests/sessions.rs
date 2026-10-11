@@ -792,7 +792,7 @@ async fn an_interrupt_cancels_the_running_turn() {
 }
 
 #[tokio::test]
-async fn a_turn_running_when_its_replica_dies_ends_lost_on_adoption() {
+async fn a_turn_running_when_its_replica_dies_finishes_on_adoption() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = Arc::new(FakeBackend::new());
     let first = deps_with(&harness, backend.clone(), false).await;
@@ -800,15 +800,34 @@ async fn a_turn_running_when_its_replica_dies_ends_lost_on_adoption() {
     let created = sessions
         .create(
             &harness.principal(),
-            &harness.create(Some(json!({"sleepMs": 30_000, "n": 1}))),
+            &harness.create(Some(json!({"sleepMs": 3_000, "n": 1}))),
         )
         .await
         .expect("created");
     let (engine, _shutdown) = start(first);
-    until_turn(&harness, &created.id, |turn| {
+    let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 1) && turn.state == TaskState::Running
     })
     .await;
+    let task = turns
+        .iter()
+        .find(|turn| numbered(turn, 1))
+        .unwrap()
+        .task_id()
+        .unwrap();
+    // The agent's event is relayed before the replica dies, so the adopter's
+    // replay has one event to skip.
+    for _ in 0..100 {
+        if relayed(&harness, &task).await >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        relayed(&harness, &task).await,
+        1,
+        "the agent's event was relayed"
+    );
     // The replica dies mid-turn: no shutdown, no lease release. Its lease
     // then runs out.
     engine.abort();
@@ -821,13 +840,10 @@ async fn a_turn_running_when_its_replica_dies_ends_lost_on_adoption() {
         .unwrap();
     conn.close().await.unwrap();
 
-    // Another replica adopts the session; the pod is still there.
+    // Another replica adopts the session. The pod is still there, so the turn
+    // is reattached to the agent's stream and finishes instead of being lost.
     let second = deps_with(&harness, backend, false).await;
     let (engine, shutdown) = start(second);
-    until_turn(&harness, &created.id, |turn| {
-        numbered(turn, 1) && turn.state.is_terminal()
-    })
-    .await;
     send(&sessions, &harness, &created.id, 2).await;
     let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()
@@ -837,9 +853,211 @@ async fn a_turn_running_when_its_replica_dies_ends_lost_on_adoption() {
     engine.await.expect("stops");
     let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
-    assert_eq!(first.state, TaskState::Lost, "{first:?}");
-    assert_eq!(first.failure_reason, Some(FailureReason::Lost), "{first:?}");
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert_eq!(first.failure_reason, None, "{first:?}");
+    assert!(
+        first.backend_handle.is_none(),
+        "settlement clears delivery context without deleting the session pod"
+    );
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(first.a2a_task_id.as_deref(), Some("task-1"));
+    assert_eq!(
+        second.a2a_task_id.as_deref(),
+        Some("task-2"),
+        "adoption must not start another agent task"
+    );
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT (event->>'time')::timestamptz FROM task_events WHERE task_id = $1 AND event->'data'->>'state' = 'running'")
+        .bind(&second.id).fetch_one(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    assert!(
+        started >= first.ended_at.unwrap(),
+        "queued turn starts only after the adopted turn ends"
+    );
+    assert_eq!(
+        relayed(&harness, &task).await,
+        1,
+        "the replayed event was skipped, not appended again"
+    );
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+}
+
+#[tokio::test]
+async fn an_unacknowledged_turn_resends_the_original_message_id() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let first = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(first.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 0}))))
+        .await
+        .unwrap();
+    let (engine, _) = start(first);
+    harness.until(&created.id, SessionState::Cold).await;
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"sleepMs": 3000, "n": 1}),
+                interrupt: false,
+                idempotency_key: "resumed-unacknowledged".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running
+    })
+    .await;
+    let original = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let url = backend
+        .locate(&Handle(harness.row(&created.id).await.pod_handle.unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    let task = original.task_id().unwrap();
+    let original_agent_task = original.a2a_task_id.clone().unwrap();
+    engine.abort();
+    let _ = engine.await;
+    // Model death between accepting the message and persisting its ack. The
+    // echo agent does not deduplicate: stable ids enable a real agent to do so.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE tasks SET a2a_task_id = NULL, state = 'starting' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let (engine, shutdown) = start(deps_with(&harness, backend, true).await);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    let adopted = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(adopted.state, TaskState::Succeeded);
+    let client = daimyo_a2a::A2aClient::new(reqwest::Client::new(), url);
+    let before = client.get(&original_agent_task).await.unwrap();
+    let after = client
+        .get(adopted.a2a_task_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        before.history.as_ref().unwrap()[0].message_id,
+        task.as_str()
+    );
+    assert_eq!(
+        after.history.as_ref().unwrap()[0].message_id,
+        before.history.as_ref().unwrap()[0].message_id
+    );
+    assert_eq!(
+        before.history.as_ref().unwrap()[0].parts,
+        after.history.as_ref().unwrap()[0].parts,
+        "resends preserve the entire original message"
+    );
+    let message = before.history.as_ref().unwrap()[0]
+        .parts
+        .iter()
+        .find_map(daimyo_a2a::Part::data_value)
+        .unwrap();
+    assert_eq!(message["task"]["session"]["resumed"], true);
+    assert!(
+        message["task"]["session"]["history"]
+            .as_array()
+            .is_some_and(|history| !history.is_empty()),
+        "cold resend retains history"
+    );
+}
+
+#[tokio::test]
+async fn a_live_pods_reattach_error_does_not_lose_the_turn_or_block_its_deadline() {
+    adopted_protocol_failure_settles(true).await;
+}
+
+#[tokio::test]
+async fn a_live_pods_reattach_error_does_not_block_an_interrupt() {
+    adopted_protocol_failure_settles(false).await;
+}
+
+async fn adopted_protocol_failure_settles(deadline: bool) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 30000, "n": 1}))),
+        )
+        .await
+        .unwrap();
+    let (engine, _) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    let task = turns.first().unwrap().task_id().unwrap();
+    engine.abort();
+    let _ = engine.await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE tasks SET a2a_task_id = 'missing-agent-task' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps_with(&harness, backend, false).await);
+    // Wait for the failed reattach's retry deferral rather than merely waiting
+    // for a running row that existed before the adopter started.
+    until_row(&harness, &created.id, |row| {
+        row.lease_expires_at.is_some_and(|at| {
+            at > chrono::Utc::now() && at < chrono::Utc::now() + chrono::Duration::seconds(2)
+        })
+    })
+    .await;
+    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        turns.first().unwrap().state,
+        TaskState::Running,
+        "a protocol failure is not pod loss"
+    );
+    if deadline {
+        sqlx::query("UPDATE tasks SET state = 'starting', deadline = now() - interval '1 second' WHERE id = $1").bind(task.as_str()).execute(&mut conn).await.unwrap();
+    } else {
+        sqlx::query("UPDATE tasks SET cancel_requested = true WHERE id = $1")
+            .bind(task.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(
+        turns.first().unwrap().state,
+        if deadline {
+            TaskState::TimedOut
+        } else {
+            TaskState::Canceled
+        }
+    );
 }
 
 #[tokio::test]
@@ -952,6 +1170,7 @@ struct RecordingBackend {
     inner: FakeBackend,
     specs: std::sync::Mutex<Vec<LaunchSpec>>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+    ids: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 impl RecordingBackend {
@@ -960,6 +1179,7 @@ impl RecordingBackend {
             inner: FakeBackend::new(),
             specs: std::sync::Mutex::new(Vec::new()),
             seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ids: Default::default(),
         })
     }
 
@@ -976,8 +1196,11 @@ impl RecordingBackend {
 impl Backend for RecordingBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.specs.lock().expect("lock").push(spec.clone());
-        let (agent, seen) =
-            agent::ScriptedAgent::spawn_recording(std::sync::Arc::clone(&self.seen)).await;
+        let (agent, seen) = agent::ScriptedAgent::spawn_recording_ids(
+            std::sync::Arc::clone(&self.seen),
+            std::sync::Arc::clone(&self.ids),
+        )
+        .await;
         let _ = seen;
         let (handle, _url) = self.inner.start(spec).await?;
         Ok((handle, agent.url().clone()))
@@ -1757,6 +1980,20 @@ fn numbered(turn: &daimyo_store::tasks::TaskRow, n: i64) -> bool {
     turn.input.get("n").and_then(Value::as_i64) == Some(n)
 }
 
+/// The agent events relayed onto a turn's task so far.
+async fn relayed(harness: &Harness, task: &TaskId) -> i64 {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let count = daimyo_store::task_events::count_of_type(
+        &mut conn,
+        task,
+        daimyo_types::events::TASK_EVENT_V1,
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    count
+}
+
 #[tokio::test]
 async fn going_cold_runs_the_sidecar_binary_by_its_absolute_path() {
     let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
@@ -2008,10 +2245,12 @@ async fn a_supervisor_that_fails_mid_turn_lets_the_next_poll_run_the_queued_turn
     engine.await.expect("stops");
     let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
     let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    // The first turn's only delivery went to a dead address, so the pod never
+    // acknowledged it: the adopter sends it again, and it finishes.
     assert_eq!(
         first.state,
-        TaskState::Lost,
-        "the orphaned turn ends: {first:?}"
+        TaskState::Succeeded,
+        "the unacknowledged turn is sent again and finishes: {first:?}"
     );
     assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
     assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
@@ -2790,6 +3029,7 @@ fn graded_outcome(max_iterations: u32) -> daimyo_types::outcome::ResolvedOutcome
         max_iterations,
         iteration: 0,
         caller: None,
+        progress_before: 0,
     }
 }
 
@@ -2865,6 +3105,19 @@ async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
     assert!(
         messages[1].input.get("feedback").is_some(),
         "the retry carries the grade's feedback"
+    );
+    let ids: Vec<_> = backend
+        .ids
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|(id, _)| id == task.as_str())
+        .map(|(_, message_id)| message_id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![task.to_string(), format!("{task}:1")],
+        "outcome attempts have distinct, stable delivery ids"
     );
 }
 

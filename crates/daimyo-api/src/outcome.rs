@@ -151,6 +151,7 @@ impl PendingOutcome {
             max_iterations: self.max_iterations,
             iteration: 0,
             caller: None,
+            progress_before: 0,
         }
     }
 

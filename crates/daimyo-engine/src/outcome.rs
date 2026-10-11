@@ -555,8 +555,21 @@ pub(crate) async fn store_feedback(
     input["feedback"] = feedback.clone();
     let mut resolved = resolved_of(&row).ok_or_else(|| "task has no outcome".to_owned())?;
     resolved.iteration += 1;
+    // The agent events recorded so far belong to the attempts before this one:
+    // a reattach to this attempt's stream skips them (§8.5). The attempt's
+    // agent task is over, so its id is cleared: a turn lost before the next
+    // acknowledgement is sent again, not resubscribed to the finished task.
+    let stored = daimyo_store::task_events::count_of_type(
+        &mut tx,
+        task,
+        daimyo_types::events::TASK_EVENT_V1,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    resolved.progress_before = u64::try_from(stored).map_err(|err| err.to_string())?;
     sqlx::query(
-        "UPDATE tasks SET input = $2, outcome = $3, updated_at = now() \
+        "UPDATE tasks SET input = $2, outcome = $3, a2a_task_id = NULL, \
+         backend_handle = CASE WHEN session_id IS NOT NULL THEN NULL ELSE backend_handle END, updated_at = now() \
          WHERE id = $1 AND state = 'running'",
     )
     .bind(task.as_str())

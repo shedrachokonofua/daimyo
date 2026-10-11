@@ -540,6 +540,11 @@ async fn compiled_revision(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Comp
 /// and no sidecar to ask. Failures are logged and metered inside
 /// [`crate::memory::sync_mount`] and never block the revocation.
 async fn sync_memory(deps: &Arc<EngineDeps>, row: &TaskRow, compiled: Option<&CompiledRevision>) {
+    // Session supervisors sync their shared pod; the turn handle stores only
+    // delivery context, never a backend instance.
+    if row.session_id.is_some() {
+        return;
+    }
     let Some(compiled) = compiled else {
         return;
     };
@@ -585,10 +590,12 @@ async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
         return;
     };
     let Ok(task) = row.task_id() else { return };
-    let handle = daimyo_launcher::Handle(handle_value);
-    if let Err(err) = deps.backend.finish(&handle).await {
-        warn!(task_id = %task, error = %err, "backend finish failed");
-        return;
+    if row.session_id.is_none() {
+        let handle = daimyo_launcher::Handle(handle_value);
+        if let Err(err) = deps.backend.finish(&handle).await {
+            warn!(task_id = %task, error = %err, "backend finish failed");
+            return;
+        }
     }
     let Ok(mut tx) = deps.store.engine_tx().await else {
         warn!(task_id = %task, "backend handle could not be cleared");

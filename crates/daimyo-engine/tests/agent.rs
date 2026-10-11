@@ -70,6 +70,13 @@ impl ScriptedAgent {
     pub async fn spawn_recording(
         seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>,
     ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>) {
+        Self::spawn_recording_ids(seen, Default::default()).await
+    }
+
+    pub async fn spawn_recording_ids(
+        seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>,
+        ids: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -77,7 +84,7 @@ impl ScriptedAgent {
         let base: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
         let out = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
-            axum::serve(listener, router_with(seen)).await.ok();
+            axum::serve(listener, router_with(seen, ids)).await.ok();
         });
         (Self { base }, out)
     }
@@ -88,18 +95,21 @@ impl ScriptedAgent {
     }
 }
 
-fn router_with(seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>) -> Router {
-    let seen = seen;
+fn router_with(
+    seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>,
+    ids: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) -> Router {
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
         .route(
             "/",
-            post(move |headers: HeaderMap, body: String| rpc_recorded(seen, headers, body)),
+            post(move |headers: HeaderMap, body: String| rpc_recorded(seen, ids, headers, body)),
         )
 }
 
 async fn rpc_recorded(
     seen: std::sync::Arc<std::sync::Mutex<Vec<TaskMessage>>>,
+    ids: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -115,6 +125,9 @@ async fn rpc_recorded(
             .cloned()
         && let Ok(message) = serde_json::from_value::<TaskMessage>(Value::Object(data))
     {
+        ids.lock()
+            .expect("lock")
+            .push((message.task.id.to_string(), params.message.message_id));
         seen.lock().expect("lock").push(message);
     }
     rpc(headers, body).await

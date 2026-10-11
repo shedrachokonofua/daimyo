@@ -42,6 +42,24 @@ use crate::machine::{TaskInput, next_state};
 use crate::session::{GRANT_RENEW_LEAD, GRANT_WINDOW, HISTORY_CAP_BYTES, PRESIGN_TTL};
 use daimyo_store::tasks::TaskPatch;
 
+/// How a turn reaches the pod its supervisor drives (§8.5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// A queued turn: admitted, then sent.
+    Fresh,
+    /// A turn a dead supervisor left in flight on the live pod.
+    Adopt,
+}
+
+/// Session turns keep delivery context in their otherwise-unused task handle.
+/// The launch marker and pod handle commit together; the message is saved
+/// before network delivery so an ambiguous resend keeps its original context.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionDelivery {
+    resumed: bool,
+    message: Option<TaskMessage>,
+}
+
 /// Whether a turn ended or keeps running on its pod (§6.4).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnFlow {
@@ -265,6 +283,11 @@ struct Guard {
     /// The `files` of the turn whose inputs the live pod fetched, so a later
     /// turn carrying different inputs restarts it instead of losing them.
     inputs_loaded: Option<Value>,
+    /// Turns a dead supervisor left in flight on the pod this supervisor
+    /// found, oldest first: they finish here before any queued turn (§8.5).
+    adopt: Vec<tasks::TaskRow>,
+    /// Replayed agent events a reattach skips, those already stored (§8.5).
+    replay_skip: u64,
 }
 
 impl Guard {
@@ -296,6 +319,8 @@ impl Guard {
             renew_after: None,
             policy_refresh_after: None,
             inputs_loaded: None,
+            adopt: Vec::new(),
+            replay_skip: 0,
         })
     }
 
@@ -326,7 +351,9 @@ impl Guard {
             }
             self.maintain_grants().await;
             let session = self.session()?;
-            let turn = {
+            // A turn the dead supervisor left in flight runs before any queued
+            // turn, so the next one never races it (§8.5).
+            let next = if self.adopt.is_empty() {
                 let mut tx = self
                     .deps
                     .store
@@ -337,14 +364,16 @@ impl Guard {
                     .await
                     .map_err(|e| e.to_string())?;
                 tx.commit().await.map_err(|e| e.to_string())?;
-                turn
+                turn.map(|turn| (turn, Delivery::Fresh))
+            } else {
+                Some((self.adopt.remove(0), Delivery::Adopt))
             };
-            match turn {
-                Some(turn) => {
+            match next {
+                Some((turn, delivery)) => {
                     // A turn carrying inputs the live pod never fetched
                     // restarts it: the copies happen before the agent starts,
                     // so an input is never silently dropped (§11c.2).
-                    if self.inputs_stale(&turn) {
+                    if delivery == Delivery::Fresh && self.inputs_stale(&turn) {
                         self.snapshot().await?;
                         self.tear_down().await;
                         self.row.pod_handle = None;
@@ -354,7 +383,7 @@ impl Guard {
                         };
                         url = relaunched;
                     }
-                    self.drive_turn(&url, turn, shutdown).await?
+                    self.drive_turn(&url, turn, delivery, shutdown).await?
                 }
                 None if self.idle() => {
                     self.go_cold().await?;
@@ -373,9 +402,9 @@ impl Guard {
         if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
             match self.deps.backend.locate(&handle).await {
                 Ok(Some(url)) => {
-                    // A supervisor that failed mid-turn left that turn
-                    // in flight; nothing will finish it, so it is lost.
-                    self.end_inflight(Some(&url)).await?;
+                    // A pod that outlived the supervisor which drove its turns
+                    // still holds them: they finish here instead (§8.5).
+                    self.adopt = self.in_flight_turns().await?;
                     return Ok(Some(url));
                 }
                 Ok(None) => {
@@ -487,6 +516,22 @@ impl Guard {
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(turn) = sessions::next_pending_turn(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let context = serde_json::to_value(SessionDelivery {
+                resumed,
+                message: None,
+            })
+            .map_err(|e| e.to_string())?;
+            sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
+                .bind(&turn.id)
+                .bind(context)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = Some(handle.0);
         self.row.grants_expires_at = Some(grants_expire);
@@ -499,44 +544,71 @@ impl Guard {
         Ok(Some(url))
     }
 
-    /// Runs one pending turn against the session pod and settles it.
+    /// Runs one turn against the session pod and settles it.
+    ///
+    /// A queued turn is admitted and sent. A turn a dead supervisor left in
+    /// flight on this pod is adopted instead (§8.5): a cancel it was under way
+    /// is finished, an acknowledged turn is reattached to the agent's stream,
+    /// and a turn the pod never acknowledged is sent again.
     async fn drive_turn(
         &mut self,
         url: &url::Url,
         mut turn: tasks::TaskRow,
+        delivery: Delivery,
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
         let task = turn.task_id().map_err(|e| e.to_string())?;
         let events = turn_events(&turn)?;
-        self.transition_turn(
-            &task,
-            &mut turn,
-            &events,
-            TaskInput::Admit,
-            TaskPatch::default(),
-        )
-        .await?;
-        self.transition_turn(
-            &task,
-            &mut turn,
-            &events,
-            TaskInput::Launched,
-            TaskPatch::default(),
-        )
-        .await?;
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
+        if delivery == Delivery::Adopt && turn.state == TaskState::Canceling {
+            return self.finish_cancel(&client, &task, &mut turn, &events).await;
+        }
+        // A live pod may refuse resubscription forever; cancellation and the
+        // deadline must still settle its turn before any network reattach.
+        if delivery == Delivery::Adopt {
+            let canceled = self.turn_canceled(&task).await?;
+            let deadline = Utc::now() >= turn.deadline;
+            if canceled || deadline {
+                return self
+                    .cancel_turn(&client, &task, &mut turn, &events, !canceled && deadline)
+                    .await;
+            }
+        }
+        if delivery == Delivery::Fresh {
+            self.transition_turn(
+                &task,
+                &mut turn,
+                &events,
+                TaskInput::Admit,
+                TaskPatch::default(),
+            )
+            .await?;
+        }
+        if turn.state == TaskState::Admitted {
+            self.transition_turn(
+                &task,
+                &mut turn,
+                &events,
+                TaskInput::Launched,
+                TaskPatch::default(),
+            )
+            .await?;
+        }
 
         let mut resumed = std::mem::take(&mut self.resumed);
+        let mut reattach = delivery == Delivery::Adopt;
         // An outcome retry (§6.4) keeps the turn running on the same pod:
         // the feedback is now the turn's input, and the next message
         // carries it.
         loop {
-            let message = self.turn_message(&turn, resumed).await?;
-            let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
-            let stream = client
-                .message_stream(&message)
-                .await
-                .map_err(|err| err.to_string())?;
-            resumed = false;
+            let turn_resumed = std::mem::take(&mut resumed);
+            let adopted = std::mem::take(&mut reattach);
+            let stream = match turn.a2a_task_id.clone() {
+                Some(a2a_task_id) if adopted => {
+                    self.reattach(&client, &mut turn, &a2a_task_id).await?
+                }
+                _ => self.send(&client, &turn, turn_resumed).await?,
+            };
             let flow = self
                 .consume(&client, stream, &task, &mut turn, &events, shutdown)
                 .await?;
@@ -571,6 +643,137 @@ impl Guard {
         Ok(())
     }
 
+    /// Sends the turn's message to the pod under the turn's delivery id (§8.5).
+    async fn send(
+        &mut self,
+        client: &A2aClient,
+        turn: &tasks::TaskRow,
+        resumed: bool,
+    ) -> Result<A2aStream, String> {
+        // A new stream replays nothing, so no replayed event is left to skip.
+        self.replay_skip = 0;
+        let saved = turn
+            .backend_handle
+            .clone()
+            .map(serde_json::from_value::<SessionDelivery>)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let resumed = resumed || saved.as_ref().is_some_and(|saved| saved.resumed);
+        let message = match saved.and_then(|saved| saved.message) {
+            Some(message) => message,
+            None => self.turn_message(turn, resumed).await?,
+        };
+        let context = serde_json::to_value(SessionDelivery {
+            resumed,
+            message: Some(message.clone()),
+        })
+        .map_err(|e| e.to_string())?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
+            .bind(&turn.id)
+            .bind(context)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        client
+            .message_stream_as(&delivery_id(turn)?, &message)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Reattaches to the stream of a turn the dead supervisor sent and the
+    /// agent acknowledged (§8.5). The resubscribe replays the agent task's
+    /// events from the start: the ones this attempt already stored are skipped
+    /// rather than appended again, and the stream runs on to the agent's own
+    /// verdict. Protocol or transport errors leave the turn in flight; only
+    /// a confirmed-gone pod loses it.
+    async fn reattach(
+        &mut self,
+        client: &A2aClient,
+        turn: &mut tasks::TaskRow,
+        a2a_task_id: &str,
+    ) -> Result<A2aStream, String> {
+        let task = turn.task_id().map_err(|e| e.to_string())?;
+        // A protocol or transport failure is not proof that the pod is gone.
+        // Leave the turn in flight for the next lease holder to retry.
+        let mut stream = client
+            .resubscribe(a2a_task_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let opening = match stream.next().await {
+            Some(Ok(StreamItem::Started { task_id })) if task_id == a2a_task_id => {
+                StreamItem::Started { task_id }
+            }
+            Some(Ok(_)) => {
+                return Err("the replay does not open with the turn's agent task".to_owned());
+            }
+            Some(Err(err)) => return Err(err.to_string()),
+            None => return Err("the resubscribe ended before its opening".to_owned()),
+        };
+        let stored = self.stored_progress(&task).await?;
+        let baseline =
+            crate::outcome::resolved_of(turn).map_or(0, |outcome| outcome.progress_before);
+        self.replay_skip = stored.saturating_sub(baseline);
+        let reattached: A2aStream =
+            Box::pin(futures::stream::iter(vec![Ok(opening)]).chain(stream));
+        Ok(reattached)
+    }
+
+    /// The agent events of `task` the store holds (§8.5).
+    async fn stored_progress(&self, task: &TaskId) -> Result<u64, String> {
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let stored = daimyo_store::task_events::count_of_type(
+            &mut tx,
+            task,
+            daimyo_types::events::TASK_EVENT_V1,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        u64::try_from(stored).map_err(|e| e.to_string())
+    }
+
+    /// Finishes a cancel the dead supervisor left under way (§11a.3): the agent
+    /// task is asked to stop, and the turn ends `canceled`, or `timed_out` when
+    /// the cancel came from its deadline. The stream is not reattached: a
+    /// canceling turn takes no agent verdict, only the end of its cancel.
+    async fn finish_cancel(
+        &self,
+        client: &A2aClient,
+        task: &TaskId,
+        turn: &mut tasks::TaskRow,
+        events: &TaskEvents,
+    ) -> Result<(), String> {
+        if let Some(a2a_task_id) = &turn.a2a_task_id {
+            let _ = client.cancel(a2a_task_id).await;
+        }
+        let deadline = turn.failure_reason == Some(FailureReason::Timeout);
+        self.transition_turn(
+            task,
+            turn,
+            events,
+            TaskInput::CancelDone { deadline },
+            TaskPatch {
+                ended: true,
+                ..TaskPatch::default()
+            },
+        )
+        .await?;
+        crate::completion::settle_terminal(&self.deps, task).await;
+        Ok(())
+    }
+
     /// Relays the turn's stream until it ends, is interrupted, or the deadline hits.
     async fn consume(
         &mut self,
@@ -602,7 +805,7 @@ impl Guard {
                     }
                 }
                 item = stream.next() => {
-                    let Some(item) = item else { return Ok(TurnFlow::Ended) };
+                    let Some(item) = item else { return Err("the agent stream ended before its verdict".to_owned()) };
                     let item = match item {
                         Ok(item) => item,
                         Err(daimyo_a2a::A2aError::Malformed(err)) => {
@@ -614,6 +817,7 @@ impl Guard {
                     match item {
                         StreamItem::Started { task_id: a2a_task_id } => {
                             self.note_a2a_task(task, &a2a_task_id).await?;
+                            turn.a2a_task_id = Some(a2a_task_id);
                             // An outcome retry (§6.4) opens a second stream on
                             // a turn that is already running: only the first
                             // acknowledgement moves it.
@@ -623,6 +827,10 @@ impl Guard {
                             }
                         }
                         StreamItem::Event(event) => {
+                            if self.replay_skip > 0 {
+                                self.replay_skip -= 1;
+                                continue;
+                            }
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {
                                 self.note_checkpoint(label, state).await?;
                             }
@@ -787,25 +995,34 @@ impl Guard {
         if let Some(task) = &turn.a2a_task_id {
             let _ = client.cancel(task).await;
         }
+        let ends = next_state(turn.state, TaskInput::Cancel { deadline })
+            .map_err(|e| e.to_string())?
+            .0
+            .is_terminal();
         self.transition_turn(
             task,
             turn,
             events,
             TaskInput::Cancel { deadline },
-            TaskPatch::default(),
-        )
-        .await?;
-        self.transition_turn(
-            task,
-            turn,
-            events,
-            TaskInput::CancelDone { deadline },
             TaskPatch {
-                ended: true,
+                ended: ends,
                 ..TaskPatch::default()
             },
         )
         .await?;
+        if !turn.state.is_terminal() {
+            self.transition_turn(
+                task,
+                turn,
+                events,
+                TaskInput::CancelDone { deadline },
+                TaskPatch {
+                    ended: true,
+                    ..TaskPatch::default()
+                },
+            )
+            .await?;
+        }
         crate::completion::settle_terminal(&self.deps, task).await;
         Ok(())
     }
@@ -1253,11 +1470,12 @@ impl Guard {
         self.revoke_superseded_at = None;
     }
 
-    /// Ends the turns a vanished pod left running and clears the handle (X3).
+    /// Ends the turns a vanished pod left in flight and clears the handle (X3).
     /// `true` when no turn is queued behind them: the session has nothing to
     /// relaunch a pod for (D-K2-4).
     async fn lose_inflight(&mut self) -> Result<bool, String> {
-        self.end_inflight(None).await?;
+        let turns = self.in_flight_turns().await?;
+        self.lose_turns(&turns).await?;
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1301,11 +1519,8 @@ impl Guard {
         Ok(())
     }
 
-    /// Ends the session's in-flight turns `lost` (X3): the supervisor that
-    /// drove them is gone and nothing else finishes them. With the pod still
-    /// `live`, each agent task is also asked to stop, so the next turn does
-    /// not run beside it.
-    async fn end_inflight(&self, live: Option<&url::Url>) -> Result<(), String> {
+    /// The session's turns a supervisor left in flight, oldest first (§11a.2).
+    async fn in_flight_turns(&self) -> Result<Vec<tasks::TaskRow>, String> {
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1316,23 +1531,36 @@ impl Guard {
         let turns = sessions::turns(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(turns
+            .into_iter()
+            .filter(|turn| {
+                matches!(
+                    turn.state,
+                    TaskState::Admitted
+                        | TaskState::Starting
+                        | TaskState::Running
+                        | TaskState::Canceling
+                )
+            })
+            .collect())
+    }
+
+    /// Ends the given in-flight turns `lost` (§8.5) after the backend confirmed
+    /// their pod is gone. The lost turns' end
+    /// restarts the idle timer, as every turn's end does: the session was in
+    /// use until then, not since the turn was queued (§11a.2).
+    async fn lose_turns(&self, turns: &[tasks::TaskRow]) -> Result<(), String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
         let mut lost = Vec::new();
         for turn in turns {
-            if !matches!(
-                turn.state,
-                TaskState::Admitted
-                    | TaskState::Starting
-                    | TaskState::Running
-                    | TaskState::Canceling
-            ) {
-                continue;
-            }
-            // A turn mid outcome loop is not lost: its supervisor is waiting
-            // on the grader and will send the next attempt (§6.4).
-            if crate::outcome::resolved_of(&turn).is_some_and(|outcome| outcome.iteration > 0) {
-                continue;
-            }
-            let (Ok(task), Ok(events)) = (turn.task_id(), turn_events(&turn)) else {
+            let (Ok(task), Ok(events)) = (turn.task_id(), turn_events(turn)) else {
                 continue;
             };
             let ended = tasks::transition(
@@ -1350,29 +1578,17 @@ impl Guard {
             )
             .await;
             if ended.is_ok() {
-                lost.push((task, turn.a2a_task_id));
+                lost.push(task);
             }
         }
-        // The lost turns' end restarts the idle timer, as every turn's end
-        // does: the session was in use until now, not since the turn was
-        // queued (§11a.2).
         if !lost.is_empty() {
             sessions::touch(&mut tx, &session)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
-        for (task, a2a_task) in &lost {
-            if let (Some(url), Some(a2a_task)) = (live, a2a_task) {
-                let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
-                let _ = client.cancel(a2a_task).await;
-            }
+        for task in &lost {
             crate::completion::settle_terminal(&self.deps, task).await;
-        }
-        // Turns lost beside a live pod still get their last writes out
-        // (§11c.3); beside a gone one there is no sidecar left to ask.
-        if live.is_some() {
-            self.sync_memory().await;
         }
         Ok(())
     }
@@ -2223,6 +2439,20 @@ fn turn_events(row: &tasks::TaskRow) -> Result<TaskEvents, String> {
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())?,
         &row.task_id().map_err(|e| e.to_string())?,
     ))
+}
+
+/// The message id a turn's messages are sent under: its task id, and with an
+/// outcome retry the attempt's number after it. A resend of an attempt carries
+/// the same id, so an agent that already took the message can recognise it
+/// (§8.5).
+fn delivery_id(turn: &tasks::TaskRow) -> Result<String, String> {
+    let task = turn.task_id().map_err(|e| e.to_string())?;
+    Ok(
+        match crate::outcome::resolved_of(turn).map_or(0, |outcome| outcome.iteration) {
+            0 => task.to_string(),
+            attempt => format!("{task}:{attempt}"),
+        },
+    )
 }
 
 /// Loads the revision the session pins.

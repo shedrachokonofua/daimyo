@@ -171,6 +171,7 @@ fn outcome(max_iterations: u32) -> ResolvedOutcome {
         max_iterations,
         iteration: 0,
         caller: None,
+        progress_before: 0,
     }
 }
 
