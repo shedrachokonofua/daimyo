@@ -66,6 +66,12 @@ pub enum SuperviseOutcome {
     /// The outcome loop kept the task running for another attempt in the same
     /// pod (§6.4). The supervisor sends the next message instead of ending.
     RetryOutcome,
+    /// The instance of a durable task is gone and its resume budget allows
+    /// another launch (§8.7).
+    ///
+    /// Internal to [`Supervisor::run`]: the loop relaunches the task from its
+    /// journal. Never escapes a single supervision.
+    Resume,
 }
 
 impl SuperviseOutcome {
@@ -73,7 +79,11 @@ impl SuperviseOutcome {
     pub fn terminal_state(&self) -> Option<TaskState> {
         match self {
             Self::Terminal(state) => Some(*state),
-            Self::LostLease | Self::Shutdown | Self::RetryReattach | Self::RetryOutcome => None,
+            Self::LostLease
+            | Self::Shutdown
+            | Self::RetryReattach
+            | Self::RetryOutcome
+            | Self::Resume => None,
         }
     }
 }
@@ -191,7 +201,7 @@ impl Supervisor {
 
     /// Drives the task from whatever active state the row is in.
     async fn run(&mut self, shutdown: &CancellationToken) -> SuperviseOutcome {
-        let outcome = match self.row.state {
+        let mut outcome = match self.row.state {
             TaskState::Admitted => self.start(shutdown).await,
             // A task that was waiting for cluster capacity holds no instance
             // yet: its launch resumes instead of a reattach.
@@ -201,6 +211,12 @@ impl Supervisor {
             }
             other => Ok(SuperviseOutcome::Terminal(other)),
         };
+        // A lost durable instance relaunches from this loop, not inside the
+        // stream that noticed the loss, so each resume runs at the same stack
+        // depth however large the resume budget is (§8.7).
+        while matches!(outcome, Ok(SuperviseOutcome::Resume)) {
+            outcome = self.resume(shutdown).await;
+        }
         match outcome {
             Ok(outcome) => outcome,
             Err(StepError::Superseded(state)) => SuperviseOutcome::Terminal(state),
@@ -489,11 +505,11 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
-            return self.lost_or_resume(shutdown).await;
+            return self.lost_or_resume().await;
         };
         let url = match self.deps.backend.locate(&handle).await {
             Ok(Some(url)) => url,
-            Ok(None) => return self.lost_or_resume(shutdown).await,
+            Ok(None) => return self.lost_or_resume().await,
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
@@ -513,7 +529,7 @@ impl Supervisor {
             Ok(stream) => stream,
             Err(err) => {
                 warn!(error = %err, "reattach failed; the instance is treated as gone");
-                return self.lost_or_resume(shutdown).await;
+                return self.lost_or_resume().await;
             }
         };
         // The resubscribe's opening item is the replayed A2A task, already
@@ -609,9 +625,9 @@ impl Supervisor {
                             }
                         }
                         Some(Err(err)) => {
-                            return self.stream_severed(err, shutdown).await;
+                            return self.stream_severed(err).await;
                         }
-                        None => return self.lost_or_resume(shutdown).await,
+                        None => return self.lost_or_resume().await,
                     }
                 }
             }
@@ -632,20 +648,19 @@ impl Supervisor {
     async fn stream_severed(
         &mut self,
         err: daimyo_a2a::A2aError,
-        shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let relayed = self.relayed;
         if self.reattached > 0 {
             warn!(error = %err, relayed, "stream failed; the instance is treated as gone");
-            return self.lost_or_resume(shutdown).await;
+            return self.lost_or_resume().await;
         }
         if self.row.a2a_task_id.is_none() {
             warn!(error = %err, relayed, "stream failed before the A2A task id was recorded; the instance is treated as gone");
-            return self.lost_or_resume(shutdown).await;
+            return self.lost_or_resume().await;
         }
         let alive = match self.row.backend_handle.clone().map(Handle) {
             Some(handle) => self.deps.backend.locate(&handle).await,
-            None => return self.lost_or_resume(shutdown).await,
+            None => return self.lost_or_resume().await,
         };
         match alive {
             Ok(Some(_)) => {
@@ -655,7 +670,7 @@ impl Supervisor {
             }
             Ok(None) => {
                 warn!(error = %err, relayed, "stream failed and the instance is gone");
-                self.lost_or_resume(shutdown).await
+                self.lost_or_resume().await
             }
             Err(locate_err) => Err(StepError::Failed(locate_err.to_string())),
         }
@@ -1105,15 +1120,13 @@ impl Supervisor {
     }
 
     /// The instance is gone: resume a durable task with budget left, else end
-    /// it `lost` (§8.5, §8.7).
+    /// it `lost` (§8.5, §8.7). A durable task with budget left answers
+    /// [`SuperviseOutcome::Resume`] for `run` to relaunch.
     ///
     /// Only a confirmed-gone instance resumes — a live one whose stream broke
     /// reattaches or ends `lost` exactly as before, so an agent is never
     /// executed twice.
-    async fn lost_or_resume(
-        &mut self,
-        shutdown: &CancellationToken,
-    ) -> Result<SuperviseOutcome, StepError> {
+    async fn lost_or_resume(&mut self) -> Result<SuperviseOutcome, StepError> {
         if self.row.state == TaskState::Running
             && self
                 .compiled
@@ -1123,9 +1136,7 @@ impl Supervisor {
             && self.row.resumes_used < self.resume_budget()
             && self.instance_gone().await
         {
-            // Boxed: resume() ends in consume_stream(), which is where a
-            // severed stream starts this path — an async cycle.
-            return Box::pin(self.resume(shutdown)).await;
+            return Ok(SuperviseOutcome::Resume);
         }
         self.lost().await
     }
