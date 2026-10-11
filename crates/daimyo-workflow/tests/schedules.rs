@@ -10,7 +10,7 @@ use daimyo_store::schedules::{self, KIND_AGENT, NewSchedule};
 use daimyo_store::{Store, tasks};
 use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
-use daimyo_types::problem::Problem;
+use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo};
 use daimyo_workflow::{CreateTaskRequest, ScheduleDeps, TaskLauncher, TaskRef, WorkflowAdmission};
 
@@ -100,6 +100,40 @@ impl TaskLauncher for RecordingLauncher {
     }
 }
 
+/// Refuses every start the way an org at its concurrent-task quota does (§8.2).
+struct QuotaLauncher;
+
+#[async_trait::async_trait]
+impl TaskLauncher for QuotaLauncher {
+    async fn start_task(
+        &self,
+        _principal: &Principal,
+        _req: CreateTaskRequest,
+    ) -> Result<TaskRef, Problem> {
+        Err(Problem::new(ProblemKind::QuotaExceeded)
+            .with_detail("2 org tasks are active, the limit is 2"))
+    }
+
+    async fn task_state(
+        &self,
+        _task: &daimyo_types::ids::TaskId,
+    ) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: TaskState::Succeeded,
+            value: None,
+            failure_message: None,
+        })
+    }
+
+    async fn cancel_task(
+        &self,
+        _principal: &Principal,
+        _task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), Problem> {
+        Ok(())
+    }
+}
+
 /// Authorizes nothing: these tests start agent schedules, not workflows.
 struct DenyAuthz;
 
@@ -121,6 +155,7 @@ impl daimyo_workflow::AuthzSource for DenyAuthz {
 struct CountingMetrics {
     results: std::sync::Mutex<Vec<String>>,
     missed: std::sync::Mutex<Vec<u64>>,
+    paused: std::sync::Mutex<Vec<u64>>,
 }
 
 impl CountingMetrics {
@@ -131,6 +166,10 @@ impl CountingMetrics {
     fn missed(&self) -> u64 {
         self.missed.lock().expect("lock").iter().sum()
     }
+
+    fn paused(&self) -> u64 {
+        self.paused.lock().expect("lock").iter().sum()
+    }
 }
 
 impl daimyo_workflow::ScheduleMetrics for CountingMetrics {
@@ -140,6 +179,52 @@ impl daimyo_workflow::ScheduleMetrics for CountingMetrics {
 
     fn observe_missed(&self, _org: &str, _kind: &str, count: u64) {
         self.missed.lock().expect("lock").push(count);
+    }
+
+    fn observe_paused(&self, _org: &str, _kind: &str, count: u64) {
+        self.paused.lock().expect("lock").push(count);
+    }
+}
+
+/// Runs one round at `now` against the counting metrics.
+async fn round(
+    store: &Store,
+    launcher: &Arc<RecordingLauncher>,
+    metrics: &Arc<CountingMetrics>,
+    now: &str,
+) -> usize {
+    daimyo_workflow::fire_due(
+        &deps_measured(store, launcher.clone(), Some(metrics.clone())),
+        at(now),
+    )
+    .await
+    .expect("round")
+}
+
+/// Pauses or resumes the hourly schedule the way the route does.
+async fn set_pause(store: &Store, paused: bool, next: DateTime<Utc>) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    schedules::set_paused(&mut tx, ORG, KIND_AGENT, "echo", "hourly", paused, next)
+        .await
+        .expect("set paused");
+    tx.commit().await.expect("commit");
+}
+
+/// Builds the loop's services over a launcher that refuses every start at the
+/// org's concurrent-task quota.
+fn quota_deps(store: &Store, metrics: Arc<CountingMetrics>) -> ScheduleDeps {
+    ScheduleDeps {
+        store: store.share(),
+        tasks: Arc::new(QuotaLauncher),
+        metrics: Some(metrics as Arc<dyn daimyo_workflow::ScheduleMetrics>),
+        workflows: WorkflowAdmission::new(
+            Arc::new(daimyo_workflow::WorkflowDeps {
+                store: store.share(),
+                tasks: RecordingLauncher::new(),
+                replica_id: "test".to_owned(),
+            }),
+            Arc::new(DenyAuthz),
+        ),
     }
 }
 fn at(text: &str) -> DateTime<Utc> {
@@ -532,4 +617,95 @@ async fn a_resumed_schedule_fires_the_next_future_slot_only() {
     assert_eq!(fired, 1);
     assert_eq!(launcher.starts().len(), 1);
     assert!(launcher.starts()[0].ends_with("20260101T060000Z"));
+}
+
+#[tokio::test]
+async fn slots_that_pass_while_paused_count_as_skipped_paused_not_missed() {
+    let fresh = fresh_store().await;
+    seed(
+        &fresh.store,
+        "hourly",
+        "0 * * * *",
+        false,
+        at("2026-01-01T01:00:00Z"),
+    )
+    .await;
+    let launcher = RecordingLauncher::new();
+    let metrics = Arc::new(CountingMetrics::default());
+    assert_eq!(
+        round(&fresh.store, &launcher, &metrics, "2026-01-01T01:00:30Z").await,
+        1
+    );
+    // Paused the way the route does: next_fire_at stays at the next slot.
+    set_pause(&fresh.store, true, at("2026-01-01T02:00:00Z")).await;
+    assert_eq!(
+        round(&fresh.store, &launcher, &metrics, "2026-01-01T02:00:30Z").await,
+        0
+    );
+    assert_eq!(metrics.paused(), 1, "the 02:00 slot is skipped_paused");
+    // A later round in the same slot does not count it again.
+    assert_eq!(
+        round(&fresh.store, &launcher, &metrics, "2026-01-01T02:00:40Z").await,
+        0
+    );
+    assert_eq!(metrics.paused(), 1);
+    // 03:00 passes while still paused; the resume lands after it.
+    assert_eq!(
+        round(&fresh.store, &launcher, &metrics, "2026-01-01T03:00:30Z").await,
+        0
+    );
+    assert_eq!(metrics.paused(), 2);
+    let cron = daimyo_cron::Schedule::parse("0 * * * *", "UTC").expect("cron");
+    let next = cron.next_after(at("2026-01-01T03:00:55Z"));
+    assert_eq!(next, at("2026-01-01T04:00:00Z"));
+    set_pause(&fresh.store, false, next).await;
+    // Resuming must not report the paused 03:00 slot as missed.
+    assert_eq!(
+        round(&fresh.store, &launcher, &metrics, "2026-01-01T04:00:30Z").await,
+        1
+    );
+    assert_eq!(metrics.missed(), 0, "no slot was missed");
+    assert_eq!(metrics.paused(), 2);
+    assert_eq!(
+        metrics.results(),
+        vec!["fired".to_owned(), "fired".to_owned()]
+    );
+    assert!(launcher.starts()[1].ends_with("20260101T040000Z"));
+}
+
+#[tokio::test]
+async fn a_quota_refused_fire_counts_as_skipped_quota_and_consumes_its_slot() {
+    let fresh = fresh_store().await;
+    seed(
+        &fresh.store,
+        "hourly",
+        "0 * * * *",
+        false,
+        at("2026-01-01T01:00:00Z"),
+    )
+    .await;
+    let metrics = Arc::new(CountingMetrics::default());
+    let fired = daimyo_workflow::fire_due(
+        &quota_deps(&fresh.store, metrics.clone()),
+        at("2026-01-01T01:00:30Z"),
+    )
+    .await
+    .expect("round");
+    assert_eq!(fired, 0);
+    assert_eq!(metrics.results(), vec!["skipped_quota".to_owned()]);
+    // The slot is consumed, so the next round does not retry it (§8.2).
+    let again = daimyo_workflow::fire_due(
+        &quota_deps(&fresh.store, metrics.clone()),
+        at("2026-01-01T01:00:45Z"),
+    )
+    .await
+    .expect("round");
+    assert_eq!(again, 0);
+    assert_eq!(metrics.results().len(), 1);
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    let row = schedules::get(&mut tx, ORG, KIND_AGENT, "echo", "hourly")
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.last_slot.as_deref(), Some("20260101T010000Z"));
 }

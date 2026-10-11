@@ -270,7 +270,8 @@ pub async fn list_page(
 /// Claims up to `limit` schedules due at or before `now`.
 ///
 /// `FOR UPDATE SKIP LOCKED` so two loops never fire one schedule. Paused
-/// schedules are not due.
+/// schedules are claimed too: the loop consumes their due slots as
+/// `skipped_paused` (§12.6), so a pause never leaves a slot unaccounted for.
 pub async fn claim_due(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
@@ -282,7 +283,7 @@ pub async fn claim_due(
                operation, endpoint, overlap, jitter_secs, paused, next_fire_at,
                last_slot, last_run_id, updated_at
         FROM schedules
-        WHERE next_fire_at <= $1 AND NOT paused
+        WHERE next_fire_at <= $1
         ORDER BY next_fire_at
         LIMIT $2
         FOR UPDATE SKIP LOCKED

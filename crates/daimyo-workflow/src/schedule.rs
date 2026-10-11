@@ -17,6 +17,7 @@ use daimyo_store::schedules::{self, KIND_WORKFLOW, ScheduleRow};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -34,8 +35,11 @@ const RETRY: Duration = Duration::from_secs(5);
 pub enum Skip {
     /// The previous fire is still running and overlap is `skip`.
     Overlap,
-    /// The schedule was paused after the claim, before the fire.
+    /// The schedule was paused when the slot came due: the slot is consumed
+    /// unfired and counted as `skipped_paused` (§12.6).
     Paused,
+    /// The org's concurrent-task quota refused the run (§8.2).
+    Quota,
     /// The declaration or its input could not be evaluated, or the run was
     /// refused.
     Error,
@@ -51,15 +55,26 @@ pub enum Fire {
     /// already taken. A later round decides it.
     Pending,
 }
-/// One schedule's round: its newest slot's outcome, and how many older slots
-/// the missed-slot rule dropped alongside it (§12.6).
+/// One schedule's round: its newest slot's outcome, how many older slots
+/// the missed-slot rule dropped alongside it, and how many slots a pause
+/// consumed (§12.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
     /// What the newest due slot did.
     pub fire: Fire,
     /// Older slots between it and the last taken one, which never fire.
     pub missed: u64,
+    /// Slots consumed while paused, the newest included; each counts once
+    /// as `skipped_paused`.
+    pub paused: u64,
 }
+
+/// The outcome of a round with nothing to record.
+const PENDING: Outcome = Outcome {
+    fire: Fire::Pending,
+    missed: 0,
+    paused: 0,
+};
 /// Services the schedule loop fires through.
 pub struct ScheduleDeps {
     /// Engine pool: the loop spans orgs and filters org_id itself.
@@ -73,12 +88,15 @@ pub struct ScheduleDeps {
 }
 /// Counts schedule fires (section 12.6).
 pub trait ScheduleMetrics: Send + Sync {
-    /// Records one slot outcome: `fired`, `skipped_overlap`,
-    /// `skipped_paused` or `skipped_error`.
+    /// Records one slot outcome: `fired`, `skipped_overlap`, `skipped_paused`,
+    /// `skipped_quota` or `skipped_error`.
     fn observe(&self, org: &str, kind: &str, result: &str);
     /// Records `count` slots the missed-slot rule dropped; each counts once
     /// as a `skipped_missed` fire and once in the slots-skipped total.
     fn observe_missed(&self, org: &str, kind: &str, count: u64);
+    /// Records `count` slots a pause consumed; each counts once as
+    /// `skipped_paused`.
+    fn observe_paused(&self, org: &str, kind: &str, count: u64);
 }
 /// Runs the schedule loop until `shutdown`.
 ///
@@ -151,11 +169,16 @@ pub async fn fire_due(deps: &ScheduleDeps, now: DateTime<Utc>) -> Result<usize, 
         if outcome.missed > 0 {
             observe_missed(deps, &schedule, outcome.missed);
         }
+        if outcome.paused > 0 {
+            observe_paused(deps, &schedule, outcome.paused);
+        }
         match outcome.fire {
             Fire::Fired => {
                 fired += 1;
                 observe(deps, &schedule, "fired");
             }
+            // Counted slot by slot with `paused` above.
+            Fire::Skipped(Skip::Paused) => {}
             Fire::Skipped(reason) => {
                 info!(
                     schedule = %schedule.name, owner = %schedule.owner, ?reason,
@@ -180,11 +203,20 @@ fn observe_missed(deps: &ScheduleDeps, schedule: &ScheduleRow, missed: u64) {
         metrics.observe_missed(&schedule.org_id, &schedule.kind, missed);
     }
 }
+
+/// Records the slots a pause consumed for one schedule.
+fn observe_paused(deps: &ScheduleDeps, schedule: &ScheduleRow, paused: u64) {
+    if let Some(metrics) = &deps.metrics {
+        metrics.observe_paused(&schedule.org_id, &schedule.kind, paused);
+    }
+}
+
 /// The metric result of a skipped fire.
 fn skip_result(skip: Skip) -> &'static str {
     match skip {
         Skip::Overlap => "skipped_overlap",
         Skip::Paused => "skipped_paused",
+        Skip::Quota => "skipped_quota",
         Skip::Error => "skipped_error",
     }
 }
@@ -204,23 +236,17 @@ async fn fire_one(
     let Some(due) = cron.due_slot(now, last) else {
         // The newest slot was already taken by an earlier or concurrent
         // round; that round owns the outcome.
-        return Ok(Outcome {
-            fire: Fire::Pending,
-            missed: 0,
-        });
+        return Ok(PENDING);
     };
     let delay = jitter_delay(
         &identity(schedule),
         due.slot,
         u64::try_from(schedule.jitter_secs).unwrap_or(0),
     );
-    if due.slot + delay > now {
-        // The slot is due but its jitter has not elapsed; the next round
-        // takes it.
-        return Ok(Outcome {
-            fire: Fire::Pending,
-            missed: 0,
-        });
+    // A slot whose jitter has not elapsed waits for a later round. A paused
+    // schedule's slots are consumed at once below, so they do not wait.
+    if !schedule.paused && due.slot + delay > now {
+        return Ok(PENDING);
     }
     let missed = match last {
         Some(_) => due.skipped,
@@ -244,24 +270,43 @@ async fn fire_one(
     .await
     .map_err(|err| err.to_string())?;
     match paused {
-        // Paused between the claim and the fire: consume nothing. The resume
-        // recomputes `next_fire_at`, so the slots that pass while paused
-        // never fire (§12.6).
-        Some(true) => {
-            return Ok(Outcome {
-                fire: Fire::Skipped(Skip::Paused),
-                missed: 0,
-            });
-        }
         // The owner was re-applied without this schedule; there is nothing to
         // fire.
-        None => {
-            return Ok(Outcome {
-                fire: Fire::Pending,
-                missed: 0,
+        None => return Ok(PENDING),
+        // Paused: the slots that passed are consumed unfired, newest included,
+        // and counted as `skipped_paused`. The resume recomputes
+        // `next_fire_at`, so they never fire later and never count as missed
+        // (§12.6).
+        Some(true) => {
+            let recorded = schedules::record_fire(
+                &mut tx,
+                &schedule.org_id,
+                &schedule.kind,
+                &schedule.owner,
+                &schedule.name,
+                &slot,
+                None,
+                cron.next_after(due.slot),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            tx.commit().await.map_err(|err| err.to_string())?;
+            return Ok(if recorded {
+                Outcome {
+                    fire: Fire::Skipped(Skip::Paused),
+                    missed: 0,
+                    paused: missed + 1,
+                }
+            } else {
+                PENDING
             });
         }
         Some(false) => {}
+    }
+    // Resumed, or never paused, before the jitter elapsed: a later round
+    // decides the slot.
+    if due.slot + delay > now {
+        return Ok(PENDING);
     }
     let org = OrgName::new(schedule.org_id.clone()).map_err(|err| err.to_string())?;
     let principal = schedule_principal(&org, &schedule.kind, &schedule.owner, &schedule.name)?;
@@ -283,26 +328,35 @@ async fn fire_one(
     .map_err(|err| err.to_string())?;
     tx.commit().await.map_err(|err| err.to_string())?;
     if !recorded {
-        return Ok(Outcome {
-            fire: Fire::Pending,
-            missed: 0,
-        });
+        return Ok(PENDING);
     }
     if overlapping {
         return Ok(Outcome {
             fire: Fire::Skipped(Skip::Overlap),
             missed,
+            paused: 0,
         });
     }
     let run_id = match start_run(deps, schedule, due.slot, &slot).await {
         Ok(run_id) => run_id,
-        Err(err) => {
+        // A quota refusal consumes the slot like any refused start; the
+        // rejected task carries the quota message (§8.2).
+        Err(StartError::Quota(message)) => {
+            warn!(schedule = %schedule.name, error = %message, "schedule run refused by quota");
+            return Ok(Outcome {
+                fire: Fire::Skipped(Skip::Quota),
+                missed,
+                paused: 0,
+            });
+        }
+        Err(StartError::Other(err)) => {
             // The slot is recorded and advances, so one bad slot cannot
             // stall the schedule (§12.6).
             warn!(schedule = %schedule.name, error = %err, "schedule run failed to start");
             return Ok(Outcome {
                 fire: Fire::Skipped(Skip::Error),
                 missed,
+                paused: 0,
             });
         }
     };
@@ -326,14 +380,30 @@ async fn fire_one(
     Ok(Outcome {
         fire: Fire::Fired,
         missed,
+        paused: 0,
     })
 }
+
+/// Why a fire's run did not start.
+enum StartError {
+    /// The org's concurrent-task quota refused the run (§8.2).
+    Quota(String),
+    /// Any other refusal, or a declaration that cannot start a run.
+    Other(String),
+}
+
+impl From<String> for StartError {
+    fn from(err: String) -> Self {
+        Self::Other(err)
+    }
+}
+
 async fn start_run(
     deps: &ScheduleDeps,
     schedule: &ScheduleRow,
     slot: DateTime<Utc>,
     slot_text: &str,
-) -> Result<String, String> {
+) -> Result<String, StartError> {
     let org = OrgName::new(schedule.org_id.clone()).map_err(|err| err.to_string())?;
     let project = ProjectName::new(schedule.project.clone()).map_err(|err| err.to_string())?;
     let principal = schedule_principal(&org, &schedule.kind, &schedule.owner, &schedule.name)?;
@@ -358,7 +428,7 @@ async fn start_run(
                 },
             )
             .await
-            .map_err(|err| err.detail.clone().unwrap_or_else(|| err.title.clone()))?;
+            .map_err(start_problem)?;
         Ok(view.id)
     } else {
         let operation = schedule
@@ -381,8 +451,18 @@ async fn start_run(
                 },
             )
             .await
-            .map_err(|err| err.detail.clone().unwrap_or_else(|| err.title.clone()))?;
+            .map_err(start_problem)?;
         Ok(task.id.to_string())
+    }
+}
+
+/// Classifies a refused start: a quota refusal is its own skip result (§12.6).
+fn start_problem(err: Problem) -> StartError {
+    let message = err.detail.clone().unwrap_or_else(|| err.title.clone());
+    if matches!(err.kind, ProblemKind::QuotaExceeded) {
+        StartError::Quota(message)
+    } else {
+        StartError::Other(message)
     }
 }
 /// The service principal a schedule's runs belong to (§12.6).

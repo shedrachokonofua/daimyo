@@ -846,23 +846,27 @@ pub async fn bump_resumes(conn: &mut PgConnection, task: &TaskId) -> Result<i32>
     Ok(used)
 }
 
-/// Stamps the failure reason and end time of a task inserted already terminal.
+/// Stamps the failure reason, message and end time of a task inserted already
+/// terminal.
 ///
 /// Quota and budget rejections are terminal from birth (§8.2), so they never
-/// pass through [`transition`], which requires a prior state.
+/// pass through [`transition`], which requires a prior state. The message
+/// says which limit refused the task, so the task explains its own rejection.
 pub async fn mark_rejected(
     conn: &mut PgConnection,
     task: &TaskId,
     reason: FailureReason,
+    message: &str,
 ) -> Result<()> {
     sqlx::query!(
         r#"
         UPDATE tasks
-        SET failure_reason = $2, ended_at = now(), updated_at = now()
+        SET failure_reason = $2, failure_message = $3, ended_at = now(), updated_at = now()
         WHERE id = $1 AND ended_at IS NULL
         "#,
         task.as_str(),
-        reason.to_string()
+        reason.to_string(),
+        message
     )
     .execute(conn)
     .await?;

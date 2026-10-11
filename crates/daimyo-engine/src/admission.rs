@@ -253,7 +253,8 @@ impl Admission {
                 .await
                 .map_err(unavailable)?;
             let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
-            record_rejection(&mut tx, &task, &events, FailureReason::Limits).await?;
+            let message = format!("{active} {scope} tasks are active, the limit is {limit}");
+            record_rejection(&mut tx, &task, &events, FailureReason::Limits, &message).await?;
             audit_admission(
                 &mut tx,
                 AdmissionAudit {
@@ -276,9 +277,7 @@ impl Admission {
                 hook.on_task_terminal(task.as_str()).await;
             }
             return Err(Problem::new(ProblemKind::QuotaExceeded)
-                .with_detail(format!(
-                    "{active} {scope} tasks are active, the limit is {limit}"
-                ))
+                .with_detail(message)
                 .with_extra("limit", json!(limit))
                 .with_extra("scope", json!(scope))
                 .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
@@ -305,7 +304,8 @@ impl Admission {
                 .await
                 .map_err(unavailable)?;
             let events = TaskEvents::new(&req.org, &req.project, &req.agent, &task);
-            record_rejection(&mut tx, &task, &events, FailureReason::Budget).await?;
+            let message = format!("the {scope} budget remainder is {remaining_usd} USD");
+            record_rejection(&mut tx, &task, &events, FailureReason::Budget, &message).await?;
             audit_admission(
                 &mut tx,
                 AdmissionAudit {
@@ -328,9 +328,7 @@ impl Admission {
                 hook.on_task_terminal(task.as_str()).await;
             }
             return Err(Problem::new(ProblemKind::BudgetExceeded)
-                .with_detail(format!(
-                    "the {scope} budget remainder is {remaining_usd} USD"
-                ))
+                .with_detail(message)
                 .with_extra("scope", json!(scope))
                 .with_extra("remainingUsd", json!(remaining_usd)));
         }
@@ -944,25 +942,24 @@ async fn insert_task(
     Ok(())
 }
 
-/// Writes the `rejected` event and stamps the failure reason onto a task that
-/// was inserted already terminal, where `tasks::transition` cannot start.
+/// Writes the `rejected` event and stamps the failure reason and message onto
+/// a task that was inserted already terminal, where `tasks::transition` cannot
+/// start.
 async fn record_rejection(
     conn: &mut PgConnection,
     task: &TaskId,
     events: &TaskEvents,
     reason: FailureReason,
+    message: &str,
 ) -> Result<(), Problem> {
-    tasks::mark_rejected(conn, task, reason)
+    tasks::mark_rejected(conn, task, reason, message)
         .await
         .map_err(unavailable)?;
-    daimyo_store::task_events::append_progress(
-        conn,
-        task,
-        events.state(TaskState::Rejected, Some(reason)),
-        &events.state_subject(),
-    )
-    .await
-    .map_err(unavailable)?;
+    let mut event = events.state(TaskState::Rejected, Some(reason));
+    event.data["message"] = json!(message);
+    daimyo_store::task_events::append_progress(conn, task, event, &events.state_subject())
+        .await
+        .map_err(unavailable)?;
     Ok(())
 }
 

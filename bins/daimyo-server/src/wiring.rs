@@ -1079,6 +1079,11 @@ impl daimyo_workflow::ScheduleMetrics for ScheduleMetrics {
             .observe_schedule_fires(org, kind, "skipped_missed", count);
         self.0.observe_schedule_slots_skipped(org, count);
     }
+
+    fn observe_paused(&self, org: &str, kind: &str, count: u64) {
+        self.0
+            .observe_schedule_fires(org, kind, "skipped_paused", count);
+    }
 }
 
 #[cfg(test)]
