@@ -98,9 +98,17 @@ export async function runScript(
 ): Promise<unknown> {
   if (input.language === "python") return await runPythonScript(scope, input);
   const clock = new ScriptClock(input.startedAt);
+  const hostDate = Date;
   const hostNow = Date.now;
   const hostRandom = Math.random;
   Date.now = () => clock.current;
+  // A no-argument `new Date()` reads the script clock; every other form, `Date.prototype`
+  // and the statics are the host's, forwarded by the proxy (§11.5).
+  globalThis.Date = new Proxy(hostDate, {
+    construct(target, args, newTarget) {
+      return Reflect.construct(target, args.length === 0 ? [clock.current] : args, newTarget);
+    },
+  });
   Math.random = seededRandom(input.seed);
   try {
     const globals = globalsFor(scope, input, clock);
@@ -111,6 +119,7 @@ export async function runScript(
     ) as (...args: unknown[]) => Promise<unknown>;
     return await compiled(...names.map((name) => globals[name as keyof ScriptGlobals]));
   } finally {
+    globalThis.Date = hostDate;
     Date.now = hostNow;
     Math.random = hostRandom;
   }

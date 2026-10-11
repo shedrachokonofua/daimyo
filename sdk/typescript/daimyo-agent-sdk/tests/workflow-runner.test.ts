@@ -207,6 +207,46 @@ describe("script clock", () => {
     }
   });
 
+  test("new Date() with no arguments reads the script clock; other forms and Date's statics are the host's", async () => {
+    const engine = serveRecordingEngine();
+    process.env.DAIMYO_API_URL = engine.baseUrl;
+    const hostDate = Date;
+    try {
+      const script = [
+        "const viaCtor = new Date().getTime();",
+        "await agent('echo/say', { text: 'stamp' }, { key: 'clock' });",
+        "return {",
+        "  viaCtor,",
+        "  after: new Date().toISOString(),",
+        "  fixed: new Date(2020, 0, 1).getTime(),",
+        "  parsed: new Date('2021-02-03T00:00:00Z').getTime(),",
+        "  utc: Date.UTC(2000, 0, 1),",
+        "  isDate: new Date() instanceof Date,",
+        "  protoOk: Object.getPrototypeOf(new Date(0)) === Date.prototype,",
+        "};",
+      ].join("\n");
+      const input = {
+        workflowRunId: "01JRUN", language: "typescript" as const, source: script,
+        concurrency: 2, input: {}, seed: "01JRUN", startedAt: START,
+      };
+      expect(await runScript(SCOPE, input)).toEqual({
+        viaCtor: Date.parse(START),
+        after: new Date(Date.parse(START) + 2000).toISOString(),
+        fixed: new Date(2020, 0, 1).getTime(),
+        parsed: Date.parse("2021-02-03T00:00:00Z"),
+        utc: 946_684_800_000,
+        isDate: true,
+        protoOk: true,
+      });
+      // The host's Date is back in place once the script has run.
+      expect(globalThis.Date).toBe(hostDate);
+      expect(Math.abs(new Date().getTime() - Date.now())).toBeLessThan(5000);
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      engine.close();
+    }
+  });
+
   test("a sleep is paced by the host clock, not the seeded script clock", async () => {
     // The run started ten seconds before this runner. A wait paced on the
     // script clock would run that lag over again (D-Q3). Real timers on

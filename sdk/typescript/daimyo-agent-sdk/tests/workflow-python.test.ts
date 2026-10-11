@@ -86,13 +86,18 @@ async def fan():
     return result
 return await phase("fan", fan)`, ["fan", "nested"])).toEqual([0, 1, 2]);
       expect(maximum).toBe(2);
-      expect(seen.map(({ site }) => site)).toEqual([
+      // The first two calls run at once, so their arrival order is arbitrary: compare them as a set.
+      const siteOf = (entry: { site: unknown }) => entry.site as { phase: string; index: number };
+      expect(seen.slice(0, 2).map(siteOf).sort((a, b) => a.index - b.index)).toEqual([
         { phase: "fan", index: 0 }, { phase: "fan", index: 1 },
-        { phase: "fan", index: 2 }, { phase: "fan.nested", index: 0 },
-        { phase: "fan", index: 3 },
       ]);
-      expect(seen[0]!.call).toEqual({ kind: "agent", agent: "echo", operation: "say", input: 0, endpoint: "stable", timeout: "1m" });
-      expect(seen[3]!.call).toEqual({ kind: "sleep", duration: "5s" });
+      // The third call starts only once one of the first two has finished, so its place is fixed.
+      expect(seen.slice(2).map(({ site }) => site)).toEqual([
+        { phase: "fan", index: 2 }, { phase: "fan.nested", index: 0 }, { phase: "fan", index: 3 },
+      ]);
+      expect(seen.find((entry) => siteOf(entry).phase === "fan" && siteOf(entry).index === 0)!.call)
+        .toEqual({ kind: "agent", agent: "echo", operation: "say", input: 0, endpoint: "stable", timeout: "1m" });
+      expect(seen.find((entry) => siteOf(entry).phase === "fan.nested")!.call).toEqual({ kind: "sleep", duration: "5s" });
     } finally {
       if (previous === undefined) delete process.env.DAIMYO_API_URL;
       else process.env.DAIMYO_API_URL = previous;
@@ -121,6 +126,26 @@ function runAt(url: string, source: string, startedAt: string) {
     if (previous === undefined) delete process.env.DAIMYO_API_URL;
     else process.env.DAIMYO_API_URL = previous;
   });
+}
+
+/** A stub engine that records each call's completion, so a repeated call is answered from the record (§11.5). */
+function recordingEngine(start: string): { url: string; close(): void } {
+  const recorded = new Map<string, Record<string, unknown>>();
+  let ticks = 0;
+  const server = Bun.serve({ port: 0, async fetch(req) {
+    const body = (await req.json()) as { site: { phase: string; index: number; key?: string } };
+    const id = JSON.stringify(body.site);
+    if (!recorded.has(id)) {
+      ticks += 1;
+      recorded.set(id, {
+        stepPath: `${body.site.phase}/${body.site.key ?? body.site.index}`,
+        done: true, output: {},
+        completedAt: new Date(Date.parse(start) + ticks * 2000).toISOString(),
+      });
+    }
+    return Response.json(recorded.get(id));
+  } });
+  return { url: `http://127.0.0.1:${server.port}`, close: () => server.stop(true) };
 }
 
 describe("Python script clock", () => {
@@ -160,6 +185,38 @@ return {"before": before, "after": after, "later": time.time(), "random": random
       expect(await runAt(`http://127.0.0.1:${server.port}`, source, START)).toEqual(first);
     } finally {
       server.stop(true);
+    }
+  });
+
+  test("datetime reads the script clock, and a restart reads the same values", async () => {
+    // Started in 2000, so the host clock plays no part in what the script reads.
+    const then = "2000-01-01T00:00:00Z";
+    const engine = recordingEngine(then);
+    const source = `import datetime
+now = datetime.datetime.now()
+utc = datetime.datetime.utcnow()
+today = datetime.date.today()
+await agent("echo/say", {"text": "stamp"}, {"key": "clock"})
+from datetime import datetime as Clock
+return {
+    "now": now.timestamp(),
+    "utc": utc.isoformat(),
+    "today": today == now.date(),
+    "later": Clock.now().timestamp(),
+    "utcLater": Clock.utcnow().isoformat(),
+    "wall": datetime.datetime.today().timestamp(),
+}`;
+    try {
+      const first = await runAt(engine.url, source, then);
+      const seconds = Date.parse(then) / 1000;
+      expect(first).toEqual({
+        now: seconds, utc: "2000-01-01T00:00:00", today: true,
+        later: seconds + 2, utcLater: "2000-01-01T00:00:02", wall: seconds + 2,
+      });
+      // A restart replays the recorded call, so the same values come back.
+      expect(await runAt(engine.url, source, then)).toEqual(first);
+    } finally {
+      engine.close();
     }
   });
 

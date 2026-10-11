@@ -7,6 +7,7 @@ import random
 import sys
 import textwrap
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +20,35 @@ wall_time = time.time
 
 def parse_time(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def seeded_datetime(now):
+    """The datetime module whose now, utcnow and today read the script clock (§11.5)."""
+    host = datetime
+
+    class SeededDate(host.date):
+        @classmethod
+        def today(cls):
+            return cls.fromtimestamp(now())
+
+    class SeededDatetime(host.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now(), tz)
+
+        @classmethod
+        def utcnow(cls):
+            return cls.fromtimestamp(now(), host.timezone.utc).replace(tzinfo=None)
+
+        @classmethod
+        def today(cls):
+            return cls.fromtimestamp(now())
+
+    module = types.ModuleType("datetime")
+    module.__dict__.update(host.__dict__)
+    module.date = SeededDate
+    module.datetime = SeededDatetime
+    return module
 
 
 class RunEnded(RuntimeError):
@@ -140,8 +170,12 @@ async def execute(payload):
 
     random.seed(payload["seed"])
     time.time = lambda: clock["now"]
+    # The script's datetime reads the seeded clock too, in sys.modules and its globals (§11.5).
+    seeded = seeded_datetime(lambda: clock["now"])
+    sys.modules["datetime"] = seeded
     namespace = {"input": payload["input"], "agent": agent, "parallel": parallel,
-                 "approval": approval, "sleep": sleep, "phase": phase, "log": log, "fail": fail}
+                 "approval": approval, "sleep": sleep, "phase": phase, "log": log, "fail": fail,
+                 "datetime": seeded}
     source = "async def __daimyo_main__():\n" + textwrap.indent(payload["source"], "    ") + "\n    pass\n"
     exec(compile(source, "<workflow>", "exec"), namespace)
     return await namespace["__daimyo_main__"]()
