@@ -423,7 +423,31 @@ impl Guard {
         let resumed = restore.is_some() || journal_restore.is_some();
         let (inputs, presigned) = self.next_turn_inputs().await?;
         let set = self.with_journal_sink(set, &journal_manifest).await;
-        let spec = self.launch_spec(set.file, restore, journal_restore, presigned)?;
+        // The memory mounts are resolved here for the same reason as they are
+        // for a task: a store may have gained documents since the session was
+        // opened, and a relaunch fetches the versions current now (§11c.3).
+        // The caller is the session's owner, who heads the pod token's chain
+        // and names its `perUser` memory directories.
+        let caller = daimyo_types::principal::Actor::new(self.row.owner.clone(), None)
+            .chain()
+            .pop();
+        let memory = match crate::memory::resolve_mounts(
+            &self.deps,
+            &self.org()?,
+            &self.project()?,
+            &self.compiled.memory,
+            caller.as_deref(),
+        )
+        .await
+        {
+            Ok(memory) => memory,
+            Err(err) => {
+                self.fail_start(&format!("resolving the memory mounts failed: {err}"))
+                    .await?;
+                return Ok(None);
+            }
+        };
+        let spec = self.launch_spec(set.file, restore, journal_restore, presigned, memory)?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
@@ -519,6 +543,9 @@ impl Guard {
                 .ok_or_else(|| format!("turn {task} disappeared"))?;
             tx.commit().await.map_err(|e| e.to_string())?;
         }
+        // The turn's last memory writes reach the store before the next turn
+        // starts (§11c.3). Best effort and metered.
+        self.sync_memory().await;
         let mut tx = self
             .deps
             .store
@@ -1168,6 +1195,23 @@ impl Guard {
         Ok(())
     }
 
+    /// Syncs the pod's memory mounts now (§11c.3), best effort and metered:
+    /// a turn's last writes must reach the store before the next one runs.
+    /// A session whose revision declares no mounts, or that has no pod, is a
+    /// no-op: its sidecar holds no sync configuration to run.
+    async fn sync_memory(&self) {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return;
+        };
+        if self.compiled.memory.is_empty() {
+            return;
+        }
+        let Ok(org) = self.org() else {
+            return;
+        };
+        crate::memory::sync_mount(&self.deps, &org, &handle).await;
+    }
+
     /// Finishes the pod and revokes the grants minted for this hot period.
     async fn tear_down(&mut self) {
         let Ok(session) = self.session() else {
@@ -1257,6 +1301,11 @@ impl Guard {
                 let _ = client.cancel(a2a_task).await;
             }
             crate::completion::settle_terminal(&self.deps, task).await;
+        }
+        // Turns lost beside a live pod still get their last writes out
+        // (§11c.3); beside a gone one there is no sidecar left to ask.
+        if live.is_some() {
+            self.sync_memory().await;
         }
         Ok(())
     }
@@ -1376,20 +1425,23 @@ impl Guard {
         let operation = self.operation()?;
         // The session pod acts for the session's owner, so the task token's
         // chain names them: the file read rule (§11c.2) walks it to the
-        // caller the session was opened by.
+        // caller the session was opened by. The same head names the session's
+        // `perUser` memory directories (§11c.3).
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
+        let caller = act.chain().pop();
+        // Memory mounts are granted as `s3` prefixes exactly as for a task
+        // (§9.1, §11c.3).
+        let grants = crate::memory::with_memory_grants(
+            self.compiled.grants.clone(),
+            &self.compiled.memory,
+            caller.as_deref(),
+        );
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
         let set = self
             .deps
             .broker
-            .mint_set(
-                &self.deps.store,
-                &context,
-                &self.compiled.grants,
-                &operation,
-                Some(act),
-            )
+            .mint_set(&self.deps.store, &context, &grants, &operation, Some(act))
             .await
             .map_err(|e| e.to_string())?;
         Ok((set, expires))
@@ -1526,13 +1578,19 @@ impl Guard {
         restore: Option<url::Url>,
         journal_restore: Option<daimyo_launcher::JournalRestore>,
         files: Option<String>,
+        memory: crate::memory::ResolvedMounts,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
         let context = self.grant_context(self.row.expires_at)?;
+        let env = agent_env(&self.session()?, &grants, &memory.pod);
+        let grants = match memory.sync {
+            Some(sync) => grants.with_memory(sync),
+            None => grants,
+        };
         Ok(daimyo_launcher::LaunchSpec {
             task: context,
             image: self.compiled.image.clone(),
             resources: self.compiled.resources.clone(),
-            env: agent_env(&self.session()?, &grants),
+            env,
             grants,
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.expires_at,
@@ -1541,7 +1599,7 @@ impl Guard {
             restore,
             journal_restore,
             files,
-            memory_fetch: None,
+            memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: true,
         })
     }
@@ -1698,6 +1756,7 @@ fn renewal_due(
 fn agent_env(
     session: &SessionId,
     grants: &daimyo_types::grants::GrantsFile,
+    memory: &[daimyo_types::memory::PodMount],
 ) -> std::collections::BTreeMap<String, String> {
     let mut vars = std::collections::BTreeMap::new();
     vars.insert(env::TASK_ID.to_owned(), session.to_string());
@@ -1717,7 +1776,7 @@ fn agent_env(
     vars.insert(env::CONFIG.to_owned(), "/run/config/bundle.json".to_owned());
     // The session's local MCP endpoints (§9.1, §13.3): absent when it has no
     // `mcp` grants.
-    let names: Vec<&str> = grants
+    let mut names: Vec<&str> = grants
         .grants
         .iter()
         .filter_map(|grant| match grant {
@@ -1725,8 +1784,16 @@ fn agent_env(
             _ => None,
         })
         .collect();
+    // A session pod with memory mounts also gets the sidecar's own MCP
+    // endpoint, which serves `memory_search` over them (§11c.3).
+    if !memory.is_empty() {
+        names.push("daimyo");
+    }
     if let Some(servers) = env::mcp_servers_json(&names) {
         vars.insert(env::MCP_SERVERS.to_owned(), servers);
+    }
+    if let Some(mounts) = daimyo_types::memory::pod_mounts_json(memory) {
+        vars.insert(env::MEMORY.to_owned(), mounts);
     }
     // One local reverse-proxy URL per `http` grant (§9.1, §13.3).
     vars.extend(env::http_grant_vars(&grants.grants));
@@ -1888,9 +1955,36 @@ async fn release_pod(deps: &EngineDeps, session: &SessionId) {
     tear_down_pod(deps, session, Some(handle.0)).await;
 }
 
+/// Syncs a session pod's memory mounts before its workspace is packed
+/// (§11c.3). A session whose revision declares no mounts is a no-op: its
+/// sidecar holds no sync configuration. Failures are logged and metered
+/// inside [`crate::memory::sync_mount`] and never block the snapshot.
+async fn sync_pod_memory(deps: &EngineDeps, row: &sessions::SessionRow, handle: &Handle) {
+    let compiled = match deps.store.engine_tx().await {
+        Ok(mut tx) => load_compiled(&mut tx, row).await,
+        Err(err) => {
+            warn!(session = %row.id, error = %err, "memory sync skipped: no transaction");
+            return;
+        }
+    };
+    let Ok(compiled) = compiled else {
+        return;
+    };
+    // A session pod mounts memory exactly when its revision declares mounts.
+    if compiled.memory.is_empty() {
+        return;
+    }
+    let Ok(org) = row.org_id.parse::<OrgName>() else {
+        warn!(session = %row.id, "memory sync skipped: bad org id");
+        return;
+    };
+    crate::memory::sync_mount(deps, &org, handle).await;
+}
+
 /// Packs the session's `/workspace` through its pod's sidecar into the org
 /// bucket and records the object (§11a.2). Returns the new key and
 /// sequence; `None` when the session has no pod or the replica no archive.
+/// The pod's memory mounts are synced before the packing starts (§11c.3).
 async fn save_workspace(
     deps: &EngineDeps,
     row: &sessions::SessionRow,
@@ -1899,6 +1993,7 @@ async fn save_workspace(
     let Some(archive) = &deps.archive else {
         return Ok(None);
     };
+    sync_pod_memory(deps, row, handle).await;
     let session = row.session_id().map_err(|e| e.to_string())?;
     let seq = row.snapshot_seq + 1;
     let key = daimyo_archive::session_workspace_key(

@@ -9,6 +9,7 @@ pub mod audit;
 pub mod datasets;
 pub mod files;
 pub mod mcp;
+pub mod memory;
 pub mod meta;
 pub mod metrics;
 pub mod openapi;
@@ -151,6 +152,42 @@ fn authenticated_routes() -> Routes {
             get(files::get_file)
                 .delete(files::delete_file)
                 .post(files::complete_file),
+        )
+        .route(
+            "/v1/orgs/{org}/memory-stores",
+            post(memory::create_store).get(memory::list_stores),
+        )
+        // `:sync`, `:search` and `:dream` are suffixes of the `{store}`
+        // segment and arrive inside it; the POST handler strips them (same as
+        // `/v1/tasks/{id}:cancel`).
+        .route(
+            "/v1/memory-stores/{store}",
+            get(memory::get_store)
+                .delete(memory::delete_store)
+                .post(memory::store_action),
+        )
+        .route(
+            "/v1/memory-stores/{store}/memories",
+            get(memory::list_memories),
+        )
+        // A memory document's path is multi-segment (`notes/plan.md`), so the
+        // document routes capture the rest of the path (`{*path}` keeps a
+        // leading slash the handler strips).
+        .route(
+            "/v1/memory-stores/{store}/memories/{*path}",
+            get(memory::read_memory)
+                .put(memory::write_memory)
+                .delete(memory::delete_memory),
+        )
+        .route(
+            "/v1/memory-stores/{store}/versions",
+            get(memory::list_versions),
+        )
+        // Restore is `POST .../restore` with the document in its body: a
+        // `:verb` cannot follow a `{*path}` segment in the router.
+        .route(
+            "/v1/memory-stores/{store}/restore",
+            post(memory::restore_memory),
         )
         .route(
             "/v1/orgs/{org}/attestations",

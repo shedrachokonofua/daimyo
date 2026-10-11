@@ -2,8 +2,9 @@
 //!
 //! [`settle_terminal`] runs after the terminal transition commits: it reads
 //! the final spend for the task's model keys from LiteLLM, records the `ledger`
-//! row (provisional when LiteLLM reports no spend yet), revokes the grants,
-//! finishes the backend instance, clears `tasks.backend_handle`, and writes the
+//! row (provisional when LiteLLM reports no spend yet), syncs the task's memory
+//! mounts and runs the dream hook (§11c.3), revokes the grants, finishes the
+//! backend instance, clears `tasks.backend_handle`, and writes the
 //! [`TaskArchive`] record. Every step is idempotent, and the broker sweeper
 //! retries whatever did not complete: ledger reconciliation for provisional
 //! rows, revocation for unrevoked grants, and finish for terminal tasks that
@@ -13,15 +14,18 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, TaskRecord, Timings};
+use daimyo_config::CompiledRevision;
 use daimyo_store::ledger::LedgerRow;
 use daimyo_store::tasks::{self, TaskRow};
+use daimyo_types::contract::TaskContext;
 use daimyo_types::ids::TaskId;
 use rust_decimal::Decimal;
 use tracing::warn;
 
 use crate::deps::EngineDeps;
 
-/// Settles a terminal task: ledger, revocation, finish, archive (§8.4).
+/// Settles a terminal task: ledger, memory sync, dream hook, revocation,
+/// finish, archive (§8.4, §11c.3).
 ///
 /// Failures are logged, never returned: the terminal transition already
 /// committed, and the sweeper retries each step independently.
@@ -34,6 +38,14 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
         return;
     }
     let spend = record_spend(deps, &row).await;
+    let compiled = compiled_revision(deps, &row).await;
+    // The task's last memory writes reach the store before anything is
+    // revoked (§11c.3), and the dream hook fires at that same point, after
+    // the sync. Neither may change how the task ends.
+    sync_memory(deps, &row, compiled.as_ref()).await;
+    if let Some(context) = terminal_context(&row, compiled.as_ref()) {
+        crate::memory_dream::on_terminal(deps, &context, row.state).await;
+    }
     revoke(deps, task).await;
     finish_backend(deps, &row).await;
     cleanup_task_sandboxes(deps, task).await;
@@ -69,6 +81,10 @@ pub(crate) async fn release_superseded(deps: &Arc<EngineDeps>, row: &TaskRow) {
     let Ok(task) = row.task_id() else {
         return;
     };
+    // The instance this supervisor may have started since the task ended
+    // still gets its last memory writes out before its grants go (§11c.3).
+    let compiled = compiled_revision(deps, row).await;
+    sync_memory(deps, row, compiled.as_ref()).await;
     revoke(deps, &task).await;
     finish_backend(deps, row).await;
     cleanup_task_sandboxes(deps, &task).await;
@@ -378,6 +394,60 @@ async fn revoke(deps: &Arc<EngineDeps>, task: &TaskId) {
     if let Err(err) = tx.commit().await {
         warn!(task_id = %task, error = %err, "grant revocation did not commit");
     }
+}
+
+/// The compiled revision the task pins, when it can still be read.
+async fn compiled_revision(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<CompiledRevision> {
+    let mut tx = deps.store.engine_tx().await.ok()?;
+    let stored = daimyo_store::revisions::get(&mut tx, &row.org_id, &row.agent, &row.revision)
+        .await
+        .ok()??;
+    let _ = tx.commit().await;
+    serde_json::from_value(stored.compiled).ok()
+}
+/// Syncs the task's memory mounts before its grants are revoked (§11c.3).
+///
+/// The pod's last writes must reach the store before the grants that let it
+/// write are gone, so every terminal path runs this once before [`revoke`].
+/// A task whose pod mounts no memory (`grants.memory` is set at launch
+/// exactly when the compiled revision declares mounts and they resolve) or
+/// that never recorded a backend handle is a no-op: there is nothing to sync
+/// and no sidecar to ask. Failures are logged and metered inside
+/// [`crate::memory::sync_mount`] and never block the revocation.
+async fn sync_memory(deps: &Arc<EngineDeps>, row: &TaskRow, compiled: Option<&CompiledRevision>) {
+    let Some(compiled) = compiled else {
+        return;
+    };
+    if compiled.memory.is_empty() {
+        return;
+    }
+    let Some(handle) = row.backend_handle.clone() else {
+        return;
+    };
+    let Ok(org) = row.org() else {
+        warn!(task_id = %row.id, "memory sync skipped: the org is unreadable");
+        return;
+    };
+    crate::memory::sync_mount(deps, &org, &daimyo_launcher::Handle(handle)).await;
+}
+/// The task context the dream hook sees (§11c.3).
+///
+/// It is the context the supervisor launched the task with, without its
+/// session or resume. A revision row that cannot be read leaves the config
+/// version at 0 rather than skipping the hook, which fires once per task.
+fn terminal_context(row: &TaskRow, compiled: Option<&CompiledRevision>) -> Option<TaskContext> {
+    Some(TaskContext {
+        id: row.task_id().ok()?,
+        org: row.org().ok()?,
+        project: row.project.parse().ok()?,
+        agent: row.agent.parse().ok()?,
+        revision: row.revision.parse().ok()?,
+        config_version: compiled.map_or(0, CompiledRevision::config_version),
+        deadline: row.deadline,
+        trigger: serde_json::from_value(row.trigger.clone()).ok()?,
+        session: None,
+        resume: None,
+    })
 }
 
 /// Finishes the backend instance and clears `tasks.backend_handle`.

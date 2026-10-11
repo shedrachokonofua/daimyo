@@ -102,6 +102,17 @@ impl Client {
         Ok(())
     }
 
+    /// `PUT {path}` with a raw text body, decoding the JSON response.
+    pub async fn put_text<T: DeserializeOwned>(&self, path: &str, body: Vec<u8>) -> Result<T> {
+        let request = self
+            .http
+            .put(self.url(path))
+            .header("content-type", "text/plain")
+            .body(body);
+        let response = self.request(request).await?;
+        decode(response).await
+    }
+
     /// `GET {path}` returning the raw bytes (files, archives).
     pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let response = self.request(self.http.get(self.url(path))).await?;

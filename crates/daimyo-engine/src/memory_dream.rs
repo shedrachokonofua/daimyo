@@ -1,0 +1,880 @@
+//! Dreams: the built-in dreamer's consolidation of a memory store (§11c.3).
+//!
+//! A dream is started against one store ([`start`]): it records a
+//! `memory_dreams` row, builds the dream's input — the store's documents plus
+//! the archived transcripts of the tasks and sessions of the agents that mount
+//! it — and starts one task of the dreamer harness agent the config names
+//! (`[memory] dreamerAgent`, `<project>/<agent>.<operation>`).
+//!
+//! When that task reaches a terminal state, the engine's completion path calls
+//! [`on_terminal`], which records the dreamer's candidate version set with
+//! state `candidate`. The candidate set is only a proposal: nothing touches
+//! the store until [`approve`] writes the entries as new memory versions
+//! (state `applied`), or [`deny`] refuses them (state `denied`).
+//!
+//! A dream consolidates the store's shared namespace (`""`); per-user
+//! namespaces are outside what one dream names, so a candidate set carries no
+//! namespace and applies to the shared one (§11c.3).
+#![allow(clippy::result_large_err)]
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
+use daimyo_store::agents as agent_rows;
+use daimyo_store::memory as rows;
+use daimyo_store::tasks;
+use daimyo_types::contract::TaskContext;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use futures::StreamExt;
+use object_store::ObjectStore;
+use object_store::path::Path as ObjectPath;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tracing::warn;
+
+use crate::admission::Admission;
+use crate::deps::EngineDeps;
+use crate::memory::{delete_memory, write_memory};
+use crate::memory_index::{org_objects, read_object_in, version_body};
+use crate::view::CreateTask;
+
+/// How much of one archived transcript the dream reads, in bytes. The rest of
+/// a longer transcript is dropped and the entry says so: a dream needs the
+/// shape of the work, not every event (§11c.3).
+const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
+
+/// One dream as the API shows it (§11c.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamView {
+    /// The dream's id.
+    pub id: String,
+    /// The store it consolidates.
+    pub store: String,
+    /// `pending`, `running`, `candidate`, `applied`, `denied`, `failed` or
+    /// `canceled`.
+    pub state: String,
+    /// When it was started.
+    pub created_at: DateTime<Utc>,
+    /// The dreamer task, once started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+}
+
+/// Starts a dream of `store`: the dreamer task whose candidate set is applied
+/// only through [`approve`] (§11c.3).
+///
+/// `since` opens the transcript window that far back; `instructions` is what
+/// the requester asks the dreamer to look for. The caller must be permitted
+/// `memory::dream` on the store, which this audits like every other memory
+/// decision. The dreamer task runs as the caller, so admission authorizes and
+/// accounts it like any other task.
+///
+/// # Errors
+///
+/// Returns `not-found` for an unknown store, `policy-denied` when the caller
+/// may not dream, `invalid-input` for a malformed `[memory] dreamerAgent` or
+/// store name, and `unavailable` when the bucket or database cannot be read.
+/// A dream whose input could not be built or whose task could not be started
+/// is recorded `failed`, and the cause is returned.
+pub async fn start(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    since: Option<ChronoDuration>,
+    instructions: Option<&str>,
+) -> Result<DreamView, Problem> {
+    let org = principal.org().clone();
+    let name =
+        daimyo_types::memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
+    let row = load_store(deps, &org, &name).await?;
+    authorize_dream(deps, principal, &org, &row, "").await?;
+    let (project, agent, operation) = parse_dreamer(&deps.cfg.memory_dreamer)?;
+    let agent_name = agent.as_str().to_owned();
+    let id = ulid::Ulid::generate().to_string();
+    let created_at = Utc::now();
+    let since_at = since.map(|window| created_at - window);
+    {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        rows::insert_dream(
+            &mut tx,
+            &rows::NewDream {
+                id: id.clone(),
+                org_id: org.as_str().to_owned(),
+                store: name.clone(),
+                project: row.project.clone(),
+                namespace: String::new(),
+                since: since_at,
+                instructions: instructions.map(str::to_owned),
+                created_by: principal.sub(),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+    }
+    let input = match dream_input(deps, &org, &row, since_at, instructions).await {
+        Ok(input) => input,
+        Err(problem) => return Err(fail(deps, &org, &id, problem).await),
+    };
+    let task = Admission::new(engine_arc(deps))
+        .create_task(
+            principal,
+            &CreateTask {
+                org: org.clone(),
+                project,
+                agent,
+                operation,
+                input,
+                endpoint: None,
+                idempotency_key: format!("dream/{id}"),
+                trigger: TriggerInfo::new(TriggerKind::Api, principal.sub()),
+                deadline: None,
+                request_id: None,
+                files: Vec::new(),
+                outcome: None,
+            },
+        )
+        .await;
+    let task = match task {
+        Ok(task) => task,
+        Err(problem) => return Err(fail(deps, &org, &id, problem).await),
+    };
+    set_state(
+        deps,
+        &org,
+        &id,
+        "running",
+        Some(&agent_name),
+        Some(task.id.as_str()),
+        None,
+    )
+    .await?;
+    deps.metrics.observe_memory_dream(org.as_str(), "running");
+    Ok(DreamView {
+        id,
+        store: name,
+        state: "running".to_owned(),
+        created_at,
+        task: Some(task.id),
+    })
+}
+
+/// Records a dreamer task's result when the task reaches a terminal state.
+///
+/// The engine's completion path calls this for every terminal task (§11.3).
+/// A task no dream started returns immediately, and a repeated call does
+/// nothing: only a dream still in `running` is recorded. Failures are logged,
+/// never returned: the terminal transition already committed.
+pub(crate) async fn on_terminal(deps: &EngineDeps, context: &TaskContext, state: TaskState) {
+    if !state.is_terminal() {
+        return;
+    }
+    let dreams = {
+        let mut tx = match deps.store.engine_tx().await {
+            Ok(tx) => tx,
+            Err(err) => {
+                warn!(error = %err, "the memory dreams of a task could not be read");
+                return;
+            }
+        };
+        match rows::dreams_of_task(&mut tx, context.id.as_str()).await {
+            Ok(dreams) => dreams,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    task = %context.id,
+                    "the memory dreams of a task could not be read"
+                );
+                return;
+            }
+        }
+    };
+    for dream in dreams {
+        if let Err(err) = record_result(deps, &dream.org_id, &dream.id, context, state).await {
+            let error = problem_text(&err);
+            warn!(dream = %dream.id, error, "a dream's result was not recorded");
+        }
+    }
+}
+
+/// Applies a dream's candidate set as new memory versions — the approval path
+/// (§11c.3). Nothing but this call turns a candidate into versions.
+///
+/// Each entry becomes one ordinary write or delete under the approver's
+/// principal, so it is authorized and audited like any memory change. The
+/// first entry that fails stops the apply: the dream is recorded `failed`
+/// with the count of versions that landed, and the failure is returned.
+///
+/// # Errors
+///
+/// `not-found` for an unknown dream, `conflict` when it is not in
+/// `candidate`, `policy-denied` when the caller may not dream, and whatever
+/// the writes return.
+pub async fn approve(
+    deps: &EngineDeps,
+    principal: &Principal,
+    id: &str,
+) -> Result<DreamView, Problem> {
+    let org = principal.org().clone();
+    let mut dream = load_dream(deps, &org, id).await?;
+    if dream.state != "candidate" {
+        return Err(conflict(id, &dream.state));
+    }
+    let store = load_store(deps, &org, &dream.store).await?;
+    authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
+    let entries = candidates_of(&dream.candidate).map_err(invalid)?;
+    let mut applied = 0i64;
+    for entry in &entries {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let done = match entry.get("action").and_then(Value::as_str) {
+            Some("write") => {
+                let content = entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                write_memory(
+                    deps,
+                    principal,
+                    &dream.store,
+                    path,
+                    content.as_bytes(),
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ())
+            }
+            _ => delete_memory(deps, principal, &dream.store, path, None, None)
+                .await
+                .map(|_| ()),
+        };
+        match done {
+            Ok(()) => applied += 1,
+            Err(problem) => {
+                let error = format!(
+                    "applying candidate {path} failed: {}",
+                    problem_text(&problem)
+                );
+                if let Err(err) = set_applied(deps, &org, id, "failed", applied).await {
+                    let error = problem_text(&err);
+                    warn!(
+                        dream = id,
+                        error, "a dream's apply failure was not recorded"
+                    );
+                }
+                if let Err(err) =
+                    set_state(deps, &org, id, "failed", None, None, Some(&error)).await
+                {
+                    let error = problem_text(&err);
+                    warn!(
+                        dream = id,
+                        error, "a dream's apply failure was not recorded"
+                    );
+                }
+                deps.metrics.observe_memory_dream(org.as_str(), "failed");
+                return Err(problem);
+            }
+        }
+    }
+    set_applied(deps, &org, id, "applied", applied).await?;
+    deps.metrics.observe_memory_dream(org.as_str(), "applied");
+    dream.state = "applied".to_owned();
+    dream.applied = applied;
+    Ok(view_of(&dream))
+}
+
+/// Denies a dream's candidate set: it is never applied (§11c.3).
+///
+/// # Errors
+///
+/// `not-found` for an unknown dream, `conflict` when it is not in
+/// `candidate`, `policy-denied` when the caller may not dream.
+pub async fn deny(
+    deps: &EngineDeps,
+    principal: &Principal,
+    id: &str,
+) -> Result<DreamView, Problem> {
+    let org = principal.org().clone();
+    let mut dream = load_dream(deps, &org, id).await?;
+    if dream.state != "candidate" {
+        return Err(conflict(id, &dream.state));
+    }
+    let store = load_store(deps, &org, &dream.store).await?;
+    authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
+    set_state(deps, &org, id, "denied", None, None, None).await?;
+    deps.metrics.observe_memory_dream(org.as_str(), "denied");
+    dream.state = "denied".to_owned();
+    Ok(view_of(&dream))
+}
+
+/// Records one dream's outcome from its dreamer task's terminal state.
+async fn record_result(
+    deps: &EngineDeps,
+    org: &str,
+    id: &str,
+    context: &TaskContext,
+    state: TaskState,
+) -> Result<(), Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let dream = rows::get_dream(&mut tx, org, id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("memory dream {id} not found"))
+        })?;
+    if dream.state != "running" {
+        // Already recorded: the hook is safe to call repeatedly.
+        return Ok(());
+    }
+    match state {
+        TaskState::Succeeded => {
+            let task = tasks::get(&mut tx, &context.id)
+                .await
+                .map_err(unavailable)?;
+            let result = task.and_then(|task| task.result);
+            match result
+                .as_ref()
+                .map(candidates_of)
+                .unwrap_or_else(|| Err("the dreamer returned no result".to_owned()))
+            {
+                Ok(candidates) => {
+                    rows::set_dream_candidate(
+                        &mut tx,
+                        org,
+                        id,
+                        &Value::Array(candidates),
+                        None,
+                        "candidate",
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    deps.metrics.observe_memory_dream(org, "candidate");
+                    Ok(())
+                }
+                Err(error) => {
+                    rows::set_dream_state(&mut tx, org, id, "failed", None, None, Some(&error))
+                        .await
+                        .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    deps.metrics.observe_memory_dream(org, "failed");
+                    Ok(())
+                }
+            }
+        }
+        TaskState::Canceled => {
+            rows::set_dream_state(&mut tx, org, id, "canceled", None, None, None)
+                .await
+                .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
+            deps.metrics.observe_memory_dream(org, "canceled");
+            Ok(())
+        }
+        TaskState::NeedsReview => {
+            let task = tasks::get(&mut tx, &context.id)
+                .await
+                .map_err(unavailable)?;
+            let blocked = task.and_then(|task| task.blocked);
+            let error = match blocked {
+                Some(payload) => format!("the dreamer reported itself blocked: {payload}"),
+                None => "the dreamer reported itself blocked".to_owned(),
+            };
+            rows::set_dream_state(&mut tx, org, id, "failed", None, None, Some(&error))
+                .await
+                .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
+            deps.metrics.observe_memory_dream(org, "failed");
+            Ok(())
+        }
+        _ => {
+            let task = tasks::get(&mut tx, &context.id)
+                .await
+                .map_err(unavailable)?;
+            let reason = task
+                .and_then(|task| task.failure_reason)
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default();
+            let error = format!("the dreamer task ended {state:?}{reason}");
+            rows::set_dream_state(&mut tx, org, id, "failed", None, None, Some(&error))
+                .await
+                .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
+            deps.metrics.observe_memory_dream(org, "failed");
+            Ok(())
+        }
+    }
+}
+
+/// Moves a dream to `state`, naming its dreamer task or why it failed.
+async fn set_state(
+    deps: &EngineDeps,
+    org: &OrgName,
+    id: &str,
+    state: &str,
+    agent: Option<&str>,
+    task: Option<&str>,
+    error: Option<&str>,
+) -> Result<(), Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    rows::set_dream_state(&mut tx, org.as_str(), id, state, agent, task, error)
+        .await
+        .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(())
+}
+
+/// Records how many documents an apply wrote and the state it landed in.
+async fn set_applied(
+    deps: &EngineDeps,
+    org: &OrgName,
+    id: &str,
+    state: &str,
+    applied: i64,
+) -> Result<(), Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    rows::set_dream_applied(&mut tx, org.as_str(), id, state, applied)
+        .await
+        .map_err(unavailable)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(())
+}
+
+/// Records a dream as `failed` and returns the cause to the caller.
+async fn fail(deps: &EngineDeps, org: &OrgName, id: &str, cause: Problem) -> Problem {
+    let error = problem_text(&cause);
+    match set_state(deps, org, id, "failed", None, None, Some(&error)).await {
+        Ok(()) => deps.metrics.observe_memory_dream(org.as_str(), "failed"),
+        Err(err) => {
+            let error = problem_text(&err);
+            warn!(dream = id, error, "a dream's failure was not recorded");
+        }
+    }
+    cause
+}
+
+/// The dreamer the config names, `<project>/<agent>.<operation>`.
+fn parse_dreamer(spec: &str) -> Result<(ProjectName, AgentName, OperationName), Problem> {
+    let (project, rest) = spec
+        .split_once('/')
+        .ok_or_else(|| invalid(format!("{spec:?} is not <project>/<agent>.<operation>")))?;
+    let (agent, operation) = rest
+        .split_once('.')
+        .ok_or_else(|| invalid(format!("{spec:?} is not <project>/<agent>.<operation>")))?;
+    Ok((
+        ProjectName::new(project).map_err(|err| invalid(err.to_string()))?,
+        AgentName::new(agent).map_err(|err| invalid(err.to_string()))?,
+        OperationName::new(operation).map_err(|err| invalid(err.to_string()))?,
+    ))
+}
+
+/// The dreamer's input (§11c.3): the store's documents and the archived
+/// transcripts of the tasks and sessions of the agents that mount it.
+///
+/// The documents are capped at `memory_max_mount_bytes` and the transcripts at
+/// `memory_dream_transcripts`; when either cap bites, the input says so in
+/// `truncated`. `since` and `instructions` ride along for the dreamer's
+/// guidance.
+async fn dream_input(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &rows::StoreRow,
+    since: Option<DateTime<Utc>>,
+    instructions: Option<&str>,
+) -> Result<Value, Problem> {
+    let (documents, documents_cut) = documents_of(deps, org, store).await?;
+    let (transcripts, transcripts_cut) = transcripts_of(deps, org, store, since).await?;
+    let mut input = Map::new();
+    input.insert("store".to_owned(), json!(store.name));
+    input.insert("project".to_owned(), json!(store.project));
+    if let Some(since) = since {
+        input.insert("since".to_owned(), json!(since.to_rfc3339()));
+    }
+    if let Some(instructions) = instructions {
+        input.insert("instructions".to_owned(), json!(instructions));
+    }
+    if documents_cut || transcripts_cut {
+        input.insert("truncated".to_owned(), json!(true));
+    }
+    input.insert("documents".to_owned(), Value::Array(documents));
+    input.insert("transcripts".to_owned(), Value::Array(transcripts));
+    Ok(Value::Object(input))
+}
+
+/// The store's live documents as the dreamer reads them: path and body,
+/// capped at the mount total, and whether the cap cut one off.
+async fn documents_of(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &rows::StoreRow,
+) -> Result<(Vec<Value>, bool), Problem> {
+    let manifest = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        rows::manifest(&mut tx, org.as_str(), &store.name, "")
+            .await
+            .map_err(unavailable)?
+    };
+    let mut entries = Vec::with_capacity(manifest.len());
+    let mut total = 0i64;
+    let mut truncated = false;
+    for entry in manifest {
+        if total + entry.size_bytes > deps.cfg.memory_max_mount_bytes {
+            truncated = true;
+            break;
+        }
+        let body = version_body(deps, org, &store.name, &entry.sha256).await?;
+        total += entry.size_bytes;
+        entries.push(json!({"path": entry.path, "content": String::from_utf8_lossy(&body)}));
+    }
+    Ok((entries, truncated))
+}
+
+/// The archived transcripts the dream reads: the tasks and sessions of the
+/// agents that mount the store, newest first, at most
+/// `memory_dream_transcripts` of them (§11c.3).
+async fn transcripts_of(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &rows::StoreRow,
+    since: Option<DateTime<Utc>>,
+) -> Result<(Vec<Value>, bool), Problem> {
+    let agents = mounting_agents(deps, org, store).await?;
+    if agents.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let (_, objects) = org_objects(deps, org).await?;
+    // (key, when the archive wrote it, kind, the task or session id).
+    let mut found: Vec<(String, DateTime<Utc>, &'static str, String)> = Vec::new();
+    for agent in agents {
+        for (kind, prefix, suffix) in [
+            (
+                "task",
+                format!("tasks/{}/{agent}/", store.project),
+                "/events.jsonl",
+            ),
+            (
+                "session",
+                format!("sessions/{}/{agent}/", store.project),
+                "/transcript.jsonl",
+            ),
+        ] {
+            let mut listed = objects.list(Some(&ObjectPath::from(prefix)));
+            while let Some(item) = listed.next().await {
+                let Ok(meta) = item else { continue };
+                let key = meta.location.to_string();
+                if !key.ends_with(suffix) {
+                    continue;
+                }
+                if let Some(since) = since
+                    && meta.last_modified < since
+                {
+                    continue;
+                }
+                let id = key.rsplit('/').nth(1).unwrap_or_default().to_owned();
+                found.push((key, meta.last_modified, kind, id));
+            }
+        }
+    }
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    let limit = deps.cfg.memory_dream_transcripts.max(0) as usize;
+    let truncated = found.len() > limit;
+    found.truncate(limit);
+    let mut entries = Vec::with_capacity(found.len());
+    for (key, modified, kind, id) in found {
+        let Some(body) = read_object_in(deps, org, &key).await? else {
+            warn!(key = %key, "an archived transcript disappeared before it was read");
+            continue;
+        };
+        let text = String::from_utf8_lossy(&body);
+        let (text, cut) = truncate_text(&text, MAX_TRANSCRIPT_BYTES);
+        let mut entry = Map::new();
+        entry.insert("kind".to_owned(), json!(kind));
+        entry.insert("id".to_owned(), json!(id));
+        entry.insert("at".to_owned(), json!(modified.to_rfc3339()));
+        entry.insert("text".to_owned(), json!(text));
+        if cut {
+            entry.insert("truncated".to_owned(), json!(true));
+        }
+        entries.push(Value::Object(entry));
+    }
+    Ok((entries, truncated))
+}
+
+/// The agents of the store's project whose spec mounts the store (§11c.3).
+async fn mounting_agents(
+    deps: &EngineDeps,
+    org: &OrgName,
+    store: &rows::StoreRow,
+) -> Result<Vec<String>, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let agents = agent_rows::list(&mut tx, org.as_str())
+        .await
+        .map_err(unavailable)?;
+    Ok(agents
+        .into_iter()
+        .filter(|agent| agent.project == store.project)
+        .filter(|agent| mounts_store(&agent.spec, &store.name))
+        .map(|agent| agent.name)
+        .collect())
+}
+
+/// Whether a mirrored `Agent` spec mounts `store` (§11c.3).
+fn mounts_store(spec: &Value, store: &str) -> bool {
+    spec.get("memory")
+        .and_then(Value::as_array)
+        .is_some_and(|mounts| {
+            mounts
+                .iter()
+                .any(|mount| mount.get("store").and_then(Value::as_str) == Some(store))
+        })
+}
+
+/// The candidate version set of a dreamer result, normalized (§11c.3).
+///
+/// The dreamer answers `{candidates: [{path, action, content?, note?}]}`.
+/// Every entry is checked here — the path, the action, and a write's body —
+/// so a recorded candidate is complete and [`approve`] only writes it out.
+fn candidates_of(result: &Value) -> Result<Vec<Value>, String> {
+    let entries = result
+        .get("candidates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the dreamer result has no candidates".to_owned())?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a candidate has no path".to_owned())?;
+        let path = daimyo_types::memory::validate_path(path).map_err(|err| err.to_string())?;
+        let action = entry
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("candidate {path} has no action"))?;
+        let mut normalized = Map::new();
+        normalized.insert("path".to_owned(), json!(path));
+        match action {
+            "write" => {
+                let content = entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("candidate {path} has no content"))?;
+                if content.len() > daimyo_types::memory::MAX_DOC_BYTES {
+                    return Err(format!(
+                        "candidate {path} is {} bytes, over the limit of {}",
+                        content.len(),
+                        daimyo_types::memory::MAX_DOC_BYTES
+                    ));
+                }
+                normalized.insert("action".to_owned(), json!("write"));
+                normalized.insert("sizeBytes".to_owned(), json!(content.len()));
+                normalized.insert("content".to_owned(), json!(content));
+            }
+            "delete" => {
+                normalized.insert("action".to_owned(), json!("delete"));
+            }
+            other => return Err(format!("candidate {path} has unknown action {other:?}")),
+        }
+        if let Some(note) = entry.get("note").and_then(Value::as_str) {
+            normalized.insert("note".to_owned(), json!(note));
+        }
+        out.push(Value::Object(normalized));
+    }
+    Ok(out)
+}
+
+/// A text capped at `max` bytes on a character boundary, and whether it cut.
+fn truncate_text(text: &str, max: usize) -> (&str, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+/// An `Arc` of `deps` for the admission port, which tasks are created
+/// through. Every service the deps hold is shared handles, so this shares
+/// them rather than building new ones.
+fn engine_arc(deps: &EngineDeps) -> std::sync::Arc<EngineDeps> {
+    std::sync::Arc::new(EngineDeps {
+        store: deps.store.clone(),
+        backend: deps.backend.clone(),
+        broker: deps.broker.clone(),
+        archive: deps.archive.clone(),
+        metrics: deps.metrics.clone(),
+        a2a_http: deps.a2a_http.clone(),
+        authz: deps.authz.clone(),
+        cfg: deps.cfg.clone(),
+        sandbox: deps.sandbox.clone(),
+        workflow: deps.workflow.clone(),
+    })
+}
+
+/// Reads one dream of the caller's org or answers `not-found`.
+async fn load_dream(deps: &EngineDeps, org: &OrgName, id: &str) -> Result<rows::DreamRow, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    rows::get_dream(&mut tx, org.as_str(), id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("memory dream {id} not found"))
+        })
+}
+
+/// Reads one store row or answers `not-found`.
+async fn load_store(
+    deps: &EngineDeps,
+    org: &OrgName,
+    name: &str,
+) -> Result<rows::StoreRow, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    rows::get_store(&mut tx, org.as_str(), name)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("memory store {name} not found"))
+        })
+}
+
+/// Authorizes `memory::dream` on the store's shared namespace, evaluating
+/// and auditing the decision the way every memory request is (§7.4, §15.2).
+async fn authorize_dream(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    store: &rows::StoreRow,
+    namespace: &str,
+) -> Result<(), Problem> {
+    let authorizer = deps.authz.authorizer(org).await?;
+    let decision = authorizer
+        .authorize(
+            &deps.store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action: Action::MemoryDream,
+                resource: Resource::MemoryStore {
+                    org: org.clone(),
+                    project: ProjectName::new(store.project.clone())
+                        .map_err(|err| invalid(err.to_string()))?,
+                    name: store.name.clone(),
+                    namespace: namespace.to_owned(),
+                },
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(unavailable)?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(denied(format!(
+            "memory::dream on memory store {} is not permitted",
+            store.name
+        )))
+    }
+}
+
+/// The API view of one dream row.
+fn view_of(dream: &rows::DreamRow) -> DreamView {
+    DreamView {
+        id: dream.id.clone(),
+        store: dream.store.clone(),
+        state: dream.state.clone(),
+        created_at: dream.created_at,
+        task: dream
+            .task_id
+            .as_deref()
+            .and_then(|task| TaskId::new(task).ok()),
+    }
+}
+
+/// The `invalid-input` problem.
+fn invalid(detail: String) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+}
+
+/// The `policy-denied` problem.
+fn denied(detail: String) -> Problem {
+    Problem::new(ProblemKind::PolicyDenied).with_detail(detail)
+}
+
+/// The `conflict` problem: a dream that is not in the state an act needs.
+fn conflict(id: &str, state: &str) -> Problem {
+    Problem::new(ProblemKind::Conflict)
+        .with_detail(format!("memory dream {id} is {state}, not candidate"))
+}
+
+/// The `unavailable` problem for a storage or database error.
+fn unavailable(err: impl std::fmt::Display) -> Problem {
+    Problem::new(ProblemKind::Unavailable).with_detail(err.to_string())
+}
+
+/// The message of a problem: its detail, or its title when it carries none.
+fn problem_text(problem: &Problem) -> String {
+    problem
+        .detail
+        .clone()
+        .unwrap_or_else(|| problem.title.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_candidate_set_is_normalized() {
+        let result = json!({"candidates": [
+            {"path": "notes/today.md", "action": "write", "content": "kept", "note": "merged"},
+            {"path": "notes/stale.md", "action": "delete"},
+        ]});
+        let candidates = candidates_of(&result).expect("valid candidates");
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["action"], json!("write"));
+        assert_eq!(candidates[0]["sizeBytes"], json!(4));
+        assert_eq!(candidates[0]["content"], json!("kept"));
+        assert_eq!(candidates[0]["note"], json!("merged"));
+        assert_eq!(candidates[1]["action"], json!("delete"));
+        assert!(candidates[1].get("content").is_none());
+    }
+
+    #[test]
+    fn a_candidate_without_a_body_is_refused() {
+        let result = json!({"candidates": [{"path": "a.md", "action": "write"}]});
+        let error = candidates_of(&result).expect_err("no content");
+        assert!(error.contains("no content"), "{error}");
+    }
+
+    #[test]
+    fn a_candidate_with_an_unknown_action_is_refused() {
+        let result = json!({"candidates": [{"path": "a.md", "action": "merge"}]});
+        let error = candidates_of(&result).expect_err("unknown action");
+        assert!(error.contains("unknown action"), "{error}");
+    }
+
+    #[test]
+    fn a_result_without_candidates_is_refused() {
+        let error = candidates_of(&json!({"text": "all done"})).expect_err("no candidates");
+        assert!(error.contains("no candidates"), "{error}");
+    }
+
+    #[test]
+    fn a_transcript_is_capped_on_a_character_boundary() {
+        let text = "é".repeat(10);
+        let (cut, truncated) = truncate_text(&text, 5);
+        assert!(truncated);
+        assert!(cut.len() <= 5);
+        assert!(text.starts_with(cut));
+        let (whole, truncated) = truncate_text("short", 5);
+        assert!(!truncated);
+        assert_eq!(whole, "short");
+    }
+}

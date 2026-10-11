@@ -19,6 +19,8 @@ pub mod files;
 pub(crate) mod journal;
 mod machine;
 pub mod memory;
+pub mod memory_dream;
+pub mod memory_index;
 mod metrics;
 mod outcome;
 pub mod session;
@@ -38,6 +40,7 @@ pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, wr
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};
 pub use engine::Engine;
 pub use machine::{Illegal, TaskInput, next_state};
+pub use memory_dream::DreamView;
 pub use metrics::{Metrics, TerminalObservation};
 pub use outcome::grades_of;
 pub use trace::TraceContext;

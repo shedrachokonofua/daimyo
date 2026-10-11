@@ -69,6 +69,15 @@ pub const TOOL_NAMES: &[&str] = &[
     "files_upload",
     "files_list",
     "files_get",
+    "memory_list_stores",
+    "memory_list",
+    "memory_read",
+    "memory_write",
+    "memory_delete",
+    "memory_versions",
+    "memory_restore",
+    "memory_search",
+    "memory_dream",
 ];
 
 /// Longest `task_events_tail`/`session_events_tail` long-poll when no new event arrives (§14.3).
@@ -591,6 +600,33 @@ fn handler_for(name: &str) -> Handler {
         "files_get" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(files_get(ctx)) as _)
         }
+        "memory_list_stores" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(memory_list_stores(ctx)) as _
+        }),
+        "memory_list" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_list(ctx)) as _)
+        }
+        "memory_read" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_read(ctx)) as _)
+        }
+        "memory_write" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_write(ctx)) as _)
+        }
+        "memory_delete" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_delete(ctx)) as _)
+        }
+        "memory_versions" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_versions(ctx)) as _)
+        }
+        "memory_restore" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_restore(ctx)) as _)
+        }
+        "memory_search" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_search(ctx)) as _)
+        }
+        "memory_dream" => {
+            Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_dream(ctx)) as _)
+        }
         "sandbox_delete" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_delete(ctx)) as _)
         }
@@ -981,6 +1017,165 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "contents": { "type": "string" },
                 },
                 "required": ["sandboxId", "path", "contents"],
+            }),
+        ),
+        "memory_list_stores" => (
+            "Lists the memory stores of an org the caller may read (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
+                "required": ["org"],
+            }),
+        ),
+        "memory_list" => (
+            "Lists one page of a memory store's documents, folded to depth when given (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "pathPrefix": {
+                        "type": "string",
+                        "description": "only paths under this prefix",
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "description": "fold deeper paths into their directory at this many segments",
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
+                "required": ["store"],
+            }),
+        ),
+        "memory_read" => (
+            "Reads one memory document's body as text, at its current version or at version (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "path": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                },
+                "required": ["store", "path"],
+            }),
+        ),
+        "memory_write" => (
+            "Writes one memory document as a new version (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "path": { "type": "string" },
+                    "content": { "type": "string", "description": "the document's text" },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                },
+                "required": ["store", "path", "content"],
+            }),
+        ),
+        "memory_delete" => (
+            "Deletes one memory document, recording a tombstone version (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "path": { "type": "string" },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                },
+                "required": ["store", "path"],
+            }),
+        ),
+        "memory_versions" => (
+            "Lists one page of a memory store's versions (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "path": { "type": "string", "description": "only this document's versions" },
+                    "pathPrefix": {
+                        "type": "string",
+                        "description": "only versions of paths under this prefix",
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
+                "required": ["store"],
+            }),
+        ),
+        "memory_restore" => (
+            "Restores one version as the new current version (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "path": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                },
+                "required": ["store", "path", "version"],
+            }),
+        ),
+        "memory_search" => (
+            "Hybrid-searches a memory store the caller may read (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "pathPrefix": {
+                        "type": "string",
+                        "description": "only paths under this prefix",
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "the per-user namespace to address, as the caller's sub",
+                    },
+                },
+                "required": ["store", "query"],
+            }),
+        ),
+        "memory_dream" => (
+            "Dreams a memory store: consolidates its documents and recent transcripts into a candidate version set (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "since": {
+                        "type": "string",
+                        "description": "how far back to read transcripts: one unit like 7d, 24h, 30m",
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "what the dream should focus on",
+                    },
+                },
+                "required": ["store"],
             }),
         ),
         _ => (
@@ -2107,6 +2302,15 @@ mod tests {
             "sandbox_read_file" => SandboxReadFileArgs,
             "sandbox_write_file" => SandboxWriteFileArgs,
             "sandbox_delete" => SandboxDeleteArgs,
+            "memory_list_stores" => MemoryListStoresArgs,
+            "memory_list" => MemoryListArgs,
+            "memory_read" => MemoryReadArgs,
+            "memory_write" => MemoryWriteArgs,
+            "memory_delete" => MemoryDeleteArgs,
+            "memory_versions" => MemoryVersionsArgs,
+            "memory_restore" => MemoryRestoreArgs,
+            "memory_search" => MemorySearchArgs,
+            "memory_dream" => MemoryDreamArgs,
         )
     }
 
@@ -2351,4 +2555,333 @@ async fn files_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
         daimyo_engine::files::presign_download(&state.engine, principal, &args.org, &args.key)
             .await?;
     Ok(json!({ "key": args.key, "url": download.url.to_string() }))
+}
+
+/// Arguments of `memory_list_stores` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryListStoresArgs {
+    org: OrgName,
+    project: Option<String>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+/// Arguments of `memory_list` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryListArgs {
+    store: String,
+    path_prefix: Option<String>,
+    depth: Option<u32>,
+    user: Option<String>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+/// Arguments of `memory_read` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryReadArgs {
+    store: String,
+    path: String,
+    version: Option<i64>,
+    user: Option<String>,
+}
+/// Arguments of `memory_write` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryWriteArgs {
+    store: String,
+    path: String,
+    content: String,
+    user: Option<String>,
+}
+/// Arguments of `memory_delete` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryDeleteArgs {
+    store: String,
+    path: String,
+    user: Option<String>,
+}
+/// Arguments of `memory_versions` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryVersionsArgs {
+    store: String,
+    path: Option<String>,
+    path_prefix: Option<String>,
+    user: Option<String>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+/// Arguments of `memory_restore` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryRestoreArgs {
+    store: String,
+    path: String,
+    version: i64,
+    user: Option<String>,
+}
+/// Arguments of `memory_search` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemorySearchArgs {
+    store: String,
+    query: String,
+    limit: Option<i64>,
+    path_prefix: Option<String>,
+    user: Option<String>,
+}
+/// Arguments of `memory_dream` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryDreamArgs {
+    store: String,
+    since: Option<String>,
+    instructions: Option<String>,
+}
+/// `memory_list_stores {org, project?, cursor?, limit?}` — the stores the
+/// caller may read (§11c.3).
+async fn memory_list_stores(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryListStoresArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let (stores, next) = daimyo_engine::memory::list_stores(
+        &state.engine,
+        principal,
+        &args.org,
+        args.project.as_deref(),
+        args.cursor.as_deref(),
+        args.limit.unwrap_or(100).clamp(1, 100),
+    )
+    .await?;
+    let stores: Vec<Value> = stores.into_iter().map(store_doc).collect();
+    Ok(json!({ "stores": stores, "nextCursor": next }))
+}
+/// `memory_list {store, pathPrefix?, depth?, user?, cursor?, limit?}` — one
+/// page of a store's documents (§11c.3).
+async fn memory_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryListArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let query = daimyo_engine::memory::ListMemories {
+        path_prefix: args.path_prefix,
+        depth: args.depth,
+        user: args.user,
+        cursor: args.cursor,
+        limit: args.limit.unwrap_or(100).clamp(1, 500),
+    };
+    let (memories, next) =
+        daimyo_engine::memory::list_memories(&state.engine, principal, &args.store, &query).await?;
+    let memories: Vec<Value> = memories.into_iter().map(memory_doc).collect();
+    Ok(json!({ "memories": memories, "nextCursor": next }))
+}
+/// `memory_read {store, path, version?, user?}` — one document's body as
+/// text (§11c.3).
+async fn memory_read(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryReadArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let body = daimyo_engine::memory::read_memory(
+        &state.engine,
+        principal,
+        &args.store,
+        &args.path,
+        args.version,
+        args.user.as_deref(),
+    )
+    .await?;
+    let contents = String::from_utf8(body.content).map_err(|_| {
+        Problem::new(ProblemKind::Unavailable).with_detail("the memory document is not UTF-8 text")
+    })?;
+    let mut doc = memory_doc(body.view);
+    doc["contents"] = json!(contents);
+    Ok(doc)
+}
+/// `memory_write {store, path, content, user?}` — writes one document as a
+/// new version (§11c.3).
+async fn memory_write(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryWriteArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = daimyo_engine::memory::write_memory(
+        &state.engine,
+        principal,
+        &args.store,
+        &args.path,
+        args.content.as_bytes(),
+        args.user.as_deref(),
+        None,
+    )
+    .await?;
+    Ok(memory_doc(view))
+}
+/// `memory_delete {store, path, user?}` — deletes a document, recording a
+/// tombstone version (§11c.3).
+async fn memory_delete(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryDeleteArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = daimyo_engine::memory::delete_memory(
+        &state.engine,
+        principal,
+        &args.store,
+        &args.path,
+        args.user.as_deref(),
+        None,
+    )
+    .await?;
+    Ok(memory_doc(view))
+}
+/// `memory_versions {store, path?, pathPrefix?, user?, cursor?, limit?}` —
+/// one page of a store's versions (§11c.3).
+async fn memory_versions(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryVersionsArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let query = daimyo_engine::memory::ListVersions {
+        path: args.path,
+        path_prefix: args.path_prefix,
+        user: args.user,
+        cursor: args.cursor,
+        limit: args.limit.unwrap_or(100).clamp(1, 500),
+    };
+    let (versions, next) =
+        daimyo_engine::memory::list_versions(&state.engine, principal, &args.store, &query).await?;
+    let versions: Vec<Value> = versions.into_iter().map(memory_doc).collect();
+    Ok(json!({ "versions": versions, "nextCursor": next }))
+}
+/// `memory_restore {store, path, version, user?}` — restores one version as
+/// the new current version (§11c.3).
+async fn memory_restore(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryRestoreArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let view = daimyo_engine::memory::restore_memory(
+        &state.engine,
+        principal,
+        &args.store,
+        &args.path,
+        args.version,
+        args.user.as_deref(),
+        None,
+    )
+    .await?;
+    Ok(memory_doc(view))
+}
+/// `memory_search {store, query, limit?, pathPrefix?, user?}` — searches a
+/// store the caller may read (§11c.3).
+async fn memory_search(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemorySearchArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let query = daimyo_engine::memory::SearchQuery {
+        query: args.query,
+        limit: args.limit.unwrap_or(10).clamp(1, 50),
+        path_prefix: args.path_prefix,
+        user: args.user,
+    };
+    let hits = daimyo_engine::memory::search(&state.engine, principal, &args.store, &query).await?;
+    let hits: Vec<Value> = hits
+        .into_iter()
+        .map(|hit| {
+            let matched = match hit.matched {
+                daimyo_engine::memory::Matched::Text => "text",
+                daimyo_engine::memory::Matched::Vector => "vector",
+                daimyo_engine::memory::Matched::Both => "both",
+            };
+            json!({
+                "path": hit.path,
+                "score": hit.score,
+                "snippet": hit.snippet,
+                "version": hit.version,
+                "matched": matched,
+            })
+        })
+        .collect();
+    Ok(json!({ "hits": hits }))
+}
+/// `memory_dream {store, since?, instructions?}` — dreams a store: runs the
+/// dreamer over its documents and transcripts and records a candidate
+/// version set (§11c.3).
+async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryDreamArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let since = args.since.as_deref().map(parse_duration).transpose()?;
+    let dream = daimyo_engine::memory_dream::start(
+        &state.engine,
+        principal,
+        &args.store,
+        since,
+        args.instructions.as_deref(),
+    )
+    .await?;
+    Ok(json!({
+        "id": dream.id,
+        "store": dream.store,
+        "state": dream.state,
+        "createdAt": dream.created_at,
+        "task": dream.task.map(|task| task.to_string()),
+    }))
+}
+/// One memory entry as the tools show it (§11c.3).
+fn memory_doc(view: daimyo_engine::memory::MemoryView) -> Value {
+    json!({
+        "path": view.path,
+        "namespace": view.namespace,
+        "dir": view.dir,
+        "version": view.version,
+        "sha256": view.sha256,
+        "sizeBytes": view.size_bytes,
+        "deleted": view.deleted,
+        "author": view.author,
+        "taskId": view.task_id,
+        "sessionId": view.session_id,
+        "updatedAt": view.updated_at,
+        "createdAt": view.created_at,
+    })
+}
+/// One memory store as the tools show it (§11c.3).
+fn store_doc(view: daimyo_engine::memory::StoreView) -> Value {
+    json!({
+        "name": view.name,
+        "org": view.org.as_str(),
+        "project": view.project.as_str(),
+        "description": view.description,
+        "search": view.search,
+        "documents": view.documents,
+        "createdBy": view.created_by,
+        "createdAt": view.created_at,
+    })
+}
+/// Parses a dream's `since` window: one unit like `7d`, `24h`, `30m`, at
+/// most a year back.
+fn parse_duration(text: &str) -> Result<chrono::Duration, Problem> {
+    let invalid = || {
+        Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+            "since must be a duration like 7d, 24h or 30m: {text:?}"
+        ))
+    };
+    let unit = text.chars().last().ok_or_else(invalid)?;
+    let number: i64 = text[..text.len() - unit.len_utf8()]
+        .parse()
+        .map_err(|_| invalid())?;
+    if number < 1 {
+        return Err(invalid());
+    }
+    let scale = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        'w' => 604_800,
+        _ => return Err(invalid()),
+    };
+    let seconds = number
+        .checked_mul(scale)
+        .filter(|seconds| *seconds <= 366 * 86_400)
+        .ok_or_else(invalid)?;
+    Ok(chrono::Duration::seconds(seconds))
 }

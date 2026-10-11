@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, ApprovalsAction, AuditAction, FilesAction, SandboxAction, SchedulesAction,
-    SessionsAction, TasksAction, WorkflowsAction,
+    AgentsAction, ApprovalsAction, AuditAction, FilesAction, MemoryAction, SandboxAction,
+    SchedulesAction, SessionsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1740,6 +1740,228 @@ pub async fn files(
                 .delete(&format!("/v1/orgs/{org}/files/{}", url_encode(&key)))
                 .await?;
             print_json(&json!({ "deleted": key }), format);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One memory document as the API returns it (§11c.3).
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDoc {
+    /// The document's path inside the store.
+    pub path: String,
+    /// The namespace it lives in.
+    pub namespace: String,
+    /// Whether this entry is a directory a `depth` listing folded.
+    pub dir: bool,
+    /// The newest version's number; `0` on a folded directory.
+    pub version: i64,
+    /// The newest version's content hash.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// The size in bytes: the document's, or a directory's total.
+    pub size_bytes: i64,
+    /// Whether the document is deleted.
+    pub deleted: bool,
+    /// The principal that wrote the newest version.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// The task that wrote it, when a task did.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// The session turn that wrote it, when a session did.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// When the newest version was written.
+    pub updated_at: String,
+    /// When the document first appeared.
+    pub created_at: String,
+}
+
+/// A dream as the API returns it (§11c.3).
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamDoc {
+    /// The dream's id.
+    pub id: String,
+    /// The store it dreams over.
+    pub store: String,
+    /// The dream's state: pending, running, candidate, applied, denied or
+    /// failed.
+    pub state: String,
+    /// When the dream was started.
+    pub created_at: String,
+    /// The dreamer task, once one exists.
+    #[serde(default)]
+    pub task: Option<String>,
+}
+
+/// `daimyoctl memory` — list, read, write, restore and dream store memory
+/// (§11c.3).
+///
+/// Documents are raw text; every write records a version and `restore`
+/// records an old body as the new current version. A dream's candidate set
+/// waits on an approval in the shared approvals table (§11c.3).
+pub async fn memory(
+    client: &Client,
+    action: MemoryAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        MemoryAction::Ls {
+            org: action_org,
+            store,
+            path,
+            depth,
+            limit,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let mut query = format!("org={org}&limit={limit}");
+            if let Some(path) = &path {
+                query.push_str(&format!("&path_prefix={}", url_encode(path)));
+            }
+            if let Some(depth) = depth {
+                query.push_str(&format!("&depth={depth}"));
+            }
+            let page: Page<MemoryDoc> = client
+                .get(&format!("/v1/memory-stores/{store}/memories?{query}"))
+                .await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("PATH", |row: &MemoryDoc| row.path.clone()),
+                    ("VERSION", |row: &MemoryDoc| row.version.to_string()),
+                    ("SIZE", |row: &MemoryDoc| row.size_bytes.to_string()),
+                    ("DELETED", |row: &MemoryDoc| row.deleted.to_string()),
+                    ("UPDATED", |row: &MemoryDoc| row.updated_at.clone()),
+                ],
+                format,
+            );
+        }
+        MemoryAction::Cat {
+            org: action_org,
+            store,
+            path,
+            version,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let mut query = format!("org={org}");
+            if let Some(version) = version {
+                query.push_str(&format!("&version={version}"));
+            }
+            let body = client
+                .get_bytes(&format!(
+                    "/v1/memory-stores/{store}/memories/{}?{query}",
+                    url_encode(&path)
+                ))
+                .await?;
+            use std::io::Write;
+            std::io::stdout()
+                .write_all(&body)
+                .context("writing stdout")?;
+        }
+        MemoryAction::Edit {
+            org: action_org,
+            store,
+            path,
+            from,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let body = match &from {
+                Some(file) if file != "-" => {
+                    std::fs::read(file).with_context(|| format!("reading {file}"))?
+                }
+                _ => {
+                    use std::io::Read;
+                    let mut body = Vec::new();
+                    std::io::stdin()
+                        .read_to_end(&mut body)
+                        .context("reading stdin")?;
+                    body
+                }
+            };
+            let doc: MemoryDoc = client
+                .put_text(
+                    &format!(
+                        "/v1/memory-stores/{store}/memories/{}?org={org}",
+                        url_encode(&path)
+                    ),
+                    body,
+                )
+                .await?;
+            print_json(&doc, format);
+        }
+        MemoryAction::Log {
+            org: action_org,
+            store,
+            path,
+            limit,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let mut query = format!("org={org}&limit={limit}");
+            if let Some(path) = &path {
+                query.push_str(&format!("&path={}", url_encode(path)));
+            }
+            let page: Page<MemoryDoc> = client
+                .get(&format!("/v1/memory-stores/{store}/versions?{query}"))
+                .await?;
+            print(
+                &Page::from_items(page.items),
+                &[
+                    ("PATH", |row: &MemoryDoc| row.path.clone()),
+                    ("VERSION", |row: &MemoryDoc| row.version.to_string()),
+                    ("SIZE", |row: &MemoryDoc| row.size_bytes.to_string()),
+                    ("DELETED", |row: &MemoryDoc| row.deleted.to_string()),
+                    ("AUTHOR", |row: &MemoryDoc| {
+                        row.author.clone().unwrap_or_else(|| "-".to_owned())
+                    }),
+                    ("UPDATED", |row: &MemoryDoc| row.updated_at.clone()),
+                ],
+                format,
+            );
+        }
+        MemoryAction::Restore {
+            org: action_org,
+            store,
+            path,
+            version,
+        } => {
+            let org = crate::resolve_org(action_org, org)?;
+            let doc: MemoryDoc = client
+                .post(
+                    &format!("/v1/memory-stores/{store}/restore?org={org}"),
+                    Some(&json!({ "path": path, "version": version })),
+                )
+                .await?;
+            print_json(&doc, format);
+        }
+        MemoryAction::Dream {
+            org: action_org,
+            store,
+            since,
+            apply,
+        } => {
+            if apply {
+                bail!(
+                    "memory dream --apply is not supported: the dream API records no approval \
+                     intent, so a dream's candidate set waits on an approval in the shared \
+                     approvals table (resolve it with `daimyoctl approvals resolve`)"
+                );
+            }
+            let org = crate::resolve_org(action_org, org)?;
+            let mut body = json!({});
+            if let Some(since) = &since {
+                body["since"] = json!(since);
+            }
+            let dream: DreamDoc = client
+                .post(
+                    &format!("/v1/memory-stores/{store}:dream?org={org}"),
+                    Some(&body),
+                )
+                .await?;
+            print_json(&dream, format);
         }
     }
     Ok(ExitCode::SUCCESS)

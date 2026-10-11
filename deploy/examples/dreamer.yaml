@@ -1,0 +1,116 @@
+# The built-in dreamer that consolidates a memory store (spec §11c.3 Dreams).
+#
+#   kubectl --context <host> apply -n org-dreamer -f deploy/examples/dreamer.yaml
+#
+# `[memory] dreamerAgent` names it (`dreamer/dreamer.dream` is the default),
+# and `daimyoctl memory dream <store>` / `POST /v1/memory-stores/{store}:dream`
+# start one `dream` task per dream. The task's input is the store's documents
+# plus the archived transcripts of the tasks and sessions of the agents that
+# mount it (windowed by `since`, guided by `instructions` when the dream was
+# started with them). Its result is a *candidate* version set: nothing touches
+# the store until the candidate set is approved and applied (§11c.3). The
+# agent therefore gets no `memory` mount of its own — it proposes, it never
+# edits.
+#
+#   curl -sS -X POST .../v1/memory-stores/notes:dream \
+#     -d '{"since": "168h", "instructions": "keep the project notes"}'
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: dreamer
+  namespace: org-dreamer
+  labels:
+    daimyo.shdr.ch/instance: daimyo
+spec:
+  project: dreamer
+  description: Consolidates a memory store into a candidate version set, applied only on approval.
+  harness:
+    kind: claude-code
+    model: moira/strong
+    systemPrompt: |
+      You consolidate a Daimyo memory store. The task input names the store
+      and carries its documents (path and content) and the archived
+      transcripts of the work that produced them, with the requester's
+      `instructions` when there are any.
+
+      Look for merged duplicates, entries a newer one replaces, and insights
+      worth keeping. Propose the consolidated store as a candidate version
+      set: one entry per document you would write or delete. Your candidate
+      is only a proposal — it is reviewed before anything changes.
+
+      Answer with exactly one JSON object: {"candidates": [{"path":
+      "<document path>", "action": "write" | "delete", "content": "<new
+      body, writes only>", "note": "<why>"}]}. Write the full new body of
+      every document you touch, and leave every other document alone.
+    tools: {bash: false, files: true, web: false}
+    maxTurns: 200
+  resources: {cpu: "1", memory: 2Gi, workspace: 2Gi}
+  operations:
+    - name: dream
+      deadline: 2h
+      inputSchema:
+        type: object
+        required: [store, project, documents, transcripts]
+        properties:
+          store:
+            type: string
+          project:
+            type: string
+          since:
+            type: string
+          instructions:
+            type: string
+          truncated:
+            type: boolean
+          documents:
+            type: array
+            items:
+              type: object
+              required: [path, content]
+              properties:
+                path:
+                  type: string
+                content:
+                  type: string
+          transcripts:
+            type: array
+            items:
+              type: object
+              required: [kind, id, text]
+              properties:
+                kind:
+                  type: string
+                id:
+                  type: string
+                project:
+                  type: string
+                agent:
+                  type: string
+                at:
+                  type: string
+                truncated:
+                  type: boolean
+                text:
+                  type: string
+      outputSchema:
+        type: object
+        required: [candidates]
+        properties:
+          candidates:
+            type: array
+            items:
+              type: object
+              required: [path, action]
+              properties:
+                path:
+                  type: string
+                action:
+                  type: string
+                  enum: [write, delete]
+                content:
+                  type: string
+                note:
+                  type: string
+  grants:
+    - name: models
+      model: {models: [moira/strong], budgetUsd: 5}

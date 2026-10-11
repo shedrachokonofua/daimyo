@@ -1,0 +1,1249 @@
+//! Memory store route tests (§11c.3).
+//!
+//! The fixture serves the same in-process OIDC issuer, store and engine the
+//! API tests use, so the memory routes exercise the engine's store, version
+//! and Cedar paths end to end. A task token's pinned revision carries the
+//! memory mounts, so a read-only mount refuses writes exactly as the engine's
+//! policy promises.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::{Router, routing::get};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use daimyo_api::{ApiState, BaselineAuthz, router};
+use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
+use daimyo_engine::{EngineConfig, EngineDeps};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
+use daimyo_identity::{LocalSigner, Signer, TaskClaims, TaskTokenIssuer};
+use daimyo_launcher::FakeBackend;
+use daimyo_store::Store;
+use daimyo_types::crd::{AgentSpec, ConfigRef, OperationSpec, Resources, SchemaRef};
+use daimyo_types::grants::SecretString;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::memory::{MemoryAccess, MemoryMount, MemoryScope};
+use daimyo_types::principal::Actor;
+use daimyo_types::task::{TriggerInfo, TriggerKind};
+use http_body_util::BodyExt;
+use p256::ecdsa::SigningKey;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use url::Url;
+
+/// The org the fixtures use.
+const ORG: &str = "seven30";
+/// A second org, so the fixture's signer covers a cross-org world.
+const OTHER: &str = "other";
+/// The project the agents belong to.
+const PROJECT: &str = "marrow";
+/// The agent with a read-only memory mount.
+const AGENT: &str = "echo";
+/// The operation the fixture's agents run.
+const OPERATION: &str = "say";
+/// The project of the built-in dreamer agent (`[memory] dreamerAgent`).
+const DREAMER_PROJECT: &str = "dreamer";
+/// The built-in dreamer agent itself.
+const DREAMER: &str = "dreamer";
+/// The operation the dreamer runs.
+const DREAM_OPERATION: &str = "dream";
+/// The public base URL the API believes it serves.
+const BASE_URL: &str = "http://127.0.0.1:8080";
+
+/// The admin URL of the dev PostgreSQL.
+fn database_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://daimyo:daimyo@localhost:5432/daimyo".to_owned())
+}
+
+/// The NATS URL of the dev cluster.
+fn nats_url() -> String {
+    std::env::var("DAIMYO_TEST_NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_owned())
+}
+
+/// The API pool's URL of the test database.
+fn api_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_api:daimyo@")
+}
+
+/// The engine pool's URL of the test database.
+fn engine_url(database: &str) -> String {
+    database.replace("daimyo:daimyo@", "daimyo_engine:daimyo@")
+}
+
+/// A launcher that refuses every task: these tests never drive workflows.
+struct RefusingLauncher;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::TaskLauncher for RefusingLauncher {
+    async fn start_task(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+    async fn task_state(
+        &self,
+        _run: &TaskId,
+    ) -> Result<(daimyo_types::task::TaskState, Option<Value>), daimyo_types::problem::Problem>
+    {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+    async fn cancel_task(
+        &self,
+        _principal: &daimyo_types::principal::Principal,
+        _task: &TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            daimyo_types::problem::ProblemKind::Unavailable,
+        ))
+    }
+}
+
+/// Workflow dependencies over `store` with the refusing launcher.
+fn workflow_deps(store: &Store) -> Arc<daimyo_workflow::WorkflowDeps> {
+    Arc::new(daimyo_workflow::WorkflowDeps {
+        store: store.share(),
+        tasks: Arc::new(RefusingLauncher),
+        replica_id: "memory-test".to_owned(),
+    })
+}
+
+/// An in-process OIDC issuer that signs ES256 user tokens.
+struct TestIssuer {
+    /// The issuer's base URL.
+    base: Url,
+    /// The signing key.
+    key: SigningKey,
+}
+
+/// The state the test issuer's handlers share.
+struct IssuerState {
+    /// The signing key the JWKS is derived from.
+    key: SigningKey,
+    /// The issuer URL the discovery document publishes.
+    issuer: Url,
+}
+
+/// Serves the discovery document.
+async fn discovery(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let issuer = state.issuer.as_str().trim_end_matches('/');
+    axum::Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks.json") }))
+}
+
+/// Serves the JWKS.
+async fn jwks(
+    axum::extract::State(state): axum::extract::State<Arc<IssuerState>>,
+) -> axum::Json<Value> {
+    let point = state.key.verifying_key().to_sec1_point(false);
+    axum::Json(json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "test",
+            "alg": "ES256",
+            "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+            "y": URL_SAFE_NO_PAD.encode(point.y().unwrap()),
+        }]
+    }))
+}
+
+impl TestIssuer {
+    /// Spawns the issuer on a loopback port.
+    async fn spawn() -> Self {
+        use p256::elliptic_curve::Generate;
+        let key = p256::ecdsa::SigningKey::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the issuer binds");
+        let base = Url::parse(&format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let state = Arc::new(IssuerState {
+            key: key.clone(),
+            issuer: base.clone(),
+        });
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks.json", get(jwks))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("the issuer serves");
+        });
+        Self { base, key }
+    }
+
+    /// The issuer URL.
+    fn url(&self) -> &Url {
+        &self.base
+    }
+
+    /// Mints a token for `user` with `groups`.
+    fn token(&self, user: &str, groups: &[&str]) -> String {
+        let header = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"alg": "ES256", "typ": "JWT", "kid": "test"})).unwrap(),
+        );
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": self.base.as_str(),
+                "aud": "daimyo",
+                "sub": format!("user:{user}"),
+                "preferred_username": user,
+                "exp": chrono::Utc::now().timestamp() + 600,
+                "groups": groups,
+            }))
+            .unwrap(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&self.key, signing_input.as_bytes());
+        format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        )
+    }
+}
+
+/// The fixture's default signer: a local key for each test org.
+fn default_signer() -> Arc<dyn Signer> {
+    Arc::new(LocalSigner::generate([
+        OrgName::new(ORG).unwrap(),
+        OrgName::new(OTHER).unwrap(),
+    ]))
+}
+
+/// A test fixture: a router, a store and a token minter.
+struct Fixture {
+    /// The axum router under test.
+    app: Router,
+    /// The store the fixture migrated.
+    store: Store,
+    /// The test issuer the fixture's user tokens come from.
+    issuer: TestIssuer,
+    /// The task-token issuer the fixture's task tokens come from.
+    task_issuer: Arc<TaskTokenIssuer>,
+}
+
+impl Fixture {
+    /// Builds a fixture over a fresh database, authorizing with the baseline.
+    async fn new() -> Self {
+        Self::build(Arc::new(BaselineAuthz)).await
+    }
+
+    /// Builds a fixture over a fresh database whose engine authorizes with
+    /// `authz`.
+    async fn with_authz(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
+        Self::build(authz).await
+    }
+
+    /// Builds a fixture over a fresh database.
+    async fn build(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
+        let admin = database_url();
+        let database = daimyo_store::create_test_database(&admin)
+            .await
+            .expect("a test database is created");
+        Store::migrate(&database).await.expect("migrations apply");
+        let store = Store::connect(&api_url(&database), &engine_url(&database))
+            .await
+            .expect("the store connects");
+        let issuer = TestIssuer::spawn().await;
+        let signer = default_signer();
+        let task_issuer = Arc::new(TaskTokenIssuer::new(
+            Url::parse(BASE_URL).unwrap(),
+            signer.clone(),
+        ));
+        seed(&store, issuer.url()).await;
+        let nats = NatsRouter::connect(&NatsConfig {
+            default: NatsConn {
+                url: nats_url(),
+                auth: daimyo_events::NatsAuth::None,
+            },
+            orgs: Default::default(),
+        })
+        .await
+        .expect("nats connects");
+        let broker = Arc::new(Broker::new(
+            Arc::new(LiteLlm::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                SecretString::new("sk-dev-placeholder-not-used"),
+            )),
+            task_issuer.clone(),
+            BrokerConfig::new(
+                Url::parse("http://127.0.0.1:4000").unwrap(),
+                Url::parse(BASE_URL).unwrap(),
+                Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+            ),
+            Arc::new(StaticSecrets::new()),
+        ));
+        let deps = Arc::new(EngineDeps {
+            store: store.share(),
+            backend: Arc::new(FakeBackend::new()),
+            broker,
+            archive: Some(Arc::new(daimyo_archive::TaskArchive::new(
+                daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+            ))),
+            metrics: daimyo_engine::Metrics::new(),
+            a2a_http: reqwest::Client::new(),
+            authz,
+            cfg: EngineConfig::default(),
+            sandbox: None,
+            workflow: None,
+        });
+        let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+            .expect("a client that is never used for pod work");
+        let sandbox = Arc::new(daimyo_sandbox::SandboxService::with_policies(
+            kube,
+            store.share(),
+            daimyo_sandbox::SandboxConfig::default(),
+            Arc::new(sandbox_policies()),
+        ));
+        let state = ApiState::new(
+            deps,
+            signer,
+            nats,
+            Url::parse(BASE_URL).unwrap(),
+            sandbox,
+            daimyo_api::WorkflowSetup {
+                deps: workflow_deps(&store),
+                authz: Arc::new(BaselineAuthz),
+                secrets: Arc::new(StaticSecrets::new()),
+            },
+        )
+        .await
+        .expect("the api state builds");
+        Self {
+            app: router(state),
+            store,
+            issuer,
+            task_issuer,
+        }
+    }
+
+    /// Sends `request` and returns the response.
+    async fn call(&self, request: Request<Body>) -> axum::response::Response {
+        self.app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers")
+    }
+
+    /// A user token for `user`.
+    fn token(&self, user: &str) -> String {
+        self.issuer.token(user, &[])
+    }
+
+    /// A task token running `operation` for `agent` in `project`.
+    async fn task_token(&self, project: &str, agent: &str, operation: &str) -> String {
+        self.task_issuer
+            .issue(TaskClaims {
+                org: OrgName::new(ORG).unwrap(),
+                project: ProjectName::new(project).unwrap(),
+                agent: AgentName::new(agent).unwrap(),
+                task: TaskId::generate(),
+                revision: RevisionId::from_number(1).unwrap(),
+                operation: OperationName::new(operation).unwrap(),
+                trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+                aud: "daimyo".to_owned(),
+                exp: chrono::Utc::now() + chrono::Duration::minutes(10),
+                act: Some(Actor::new("user:alice", None)),
+            })
+            .await
+            .expect("a task token is issued")
+    }
+}
+
+/// Permits every sandbox action for the fixture org, standing in for the org
+/// `Policy` resources the baseline denies sandboxes without (§7.4).
+fn sandbox_policies() -> daimyo_sandbox::StaticPolicies {
+    daimyo_sandbox::StaticPolicies::empty()
+        .with(
+            ORG,
+            "test-sandbox-create",
+            r#"permit (principal, action == Action::"sandbox::create", resource is SandboxClass);"#,
+        )
+        .with(
+            ORG,
+            "test-sandbox-use",
+            r#"permit (principal, action in [Action::"sandbox::use", Action::"sandbox::delete"], resource is Sandbox);"#,
+        )
+}
+
+/// Writes the orgs, the project, the agents and their ready revisions.
+async fn seed(store: &Store, issuer: &Url) {
+    for org in [ORG, OTHER] {
+        let name = OrgName::new(org).unwrap();
+        let mut tx = store.org_tx(&name).await.expect("an org transaction");
+        daimyo_store::orgs::upsert(
+            &mut tx,
+            org,
+            &json!({
+                "issuers": [{
+                    "issuer": issuer.as_str(),
+                    "audiences": ["daimyo"],
+                    "principal": { "claim": "preferred_username", "prefix": "user:" },
+                    "groups": { "claim": "groups" },
+                }],
+                "namespaces": { "config": format!("org-{org}"), "tasks": format!("{org}-tasks") },
+                "quotas": { "concurrentTasks": 10 },
+                "storage": { "bucket": "daimyo-dev" },
+                "secrets": { "openbaoPath": format!("kv/daimyo/{org}") },
+            }),
+            1,
+        )
+        .await
+        .expect("the org is written");
+        tx.commit().await.expect("the org transaction commits");
+    }
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = store.org_tx(&org).await.expect("an agent transaction");
+    daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
+        .await
+        .expect("the project is written");
+    daimyo_store::projects::upsert(&mut tx, ORG, DREAMER_PROJECT, &json!({}), 1)
+        .await
+        .expect("the dreamer project is written");
+    // Three agents: a read-only mount, a writable mount, and the built-in
+    // dreamer the `[memory] dreamerAgent` config names.
+    seed_agent(&mut tx, PROJECT, AGENT, OPERATION, &[read_mount("notes")]).await;
+    seed_agent(
+        &mut tx,
+        PROJECT,
+        "scribe",
+        OPERATION,
+        &[write_mount("notes")],
+    )
+    .await;
+    seed_agent(
+        &mut tx,
+        DREAMER_PROJECT,
+        DREAMER,
+        DREAM_OPERATION,
+        &[write_mount("notes")],
+    )
+    .await;
+    tx.commit().await.expect("the agent transaction commits");
+}
+
+/// Seeds one agent with a ready revision whose compiled form carries `mounts`.
+async fn seed_agent(
+    tx: &mut sqlx::PgConnection,
+    project: &str,
+    agent: &str,
+    operation: &str,
+    mounts: &[MemoryMount],
+) {
+    daimyo_store::agents::upsert(
+        &mut *tx,
+        ORG,
+        project,
+        agent,
+        &serde_json::to_value(agent_spec(project, operation, mounts)).unwrap(),
+        1,
+    )
+    .await
+    .expect("the agent is written");
+    daimyo_store::revisions::insert(
+        &mut *tx,
+        ORG,
+        agent,
+        "r-1",
+        "hash",
+        &compiled_revision(operation, mounts),
+    )
+    .await
+    .expect("the revision is written");
+    daimyo_store::revisions::set_ready(&mut *tx, ORG, agent, "r-1", true, &json!([]))
+        .await
+        .expect("the revision is ready");
+    daimyo_store::endpoints::upsert(&mut *tx, ORG, agent, "stable", "r-1", None, None)
+        .await
+        .expect("the endpoint is written");
+}
+
+/// A read-only shared mount of `store`.
+fn read_mount(store: &str) -> MemoryMount {
+    MemoryMount {
+        store: store.to_owned(),
+        scope: MemoryScope::Shared,
+        access: MemoryAccess::Read,
+        description: Some("notes to read".to_owned()),
+    }
+}
+
+/// A writable shared mount of `store`.
+fn write_mount(store: &str) -> MemoryMount {
+    MemoryMount {
+        store: store.to_owned(),
+        scope: MemoryScope::Shared,
+        access: MemoryAccess::Write,
+        description: Some("notes to write".to_owned()),
+    }
+}
+
+/// The compiled revision the fixture stores, with `mounts` attached.
+fn compiled_revision(operation: &str, mounts: &[MemoryMount]) -> Value {
+    json!({
+        "image": "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f",
+        "contract": "v1",
+        "operations": [{
+            "name": operation,
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+            },
+            "outputSchema": { "type": "object" },
+        }],
+        "resources": { "cpu": "1", "memory": "2Gi", "workspace": "4Gi" },
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "config": { "bundle": "marrow", "version": 1 },
+        "configContents": {},
+        "contentHash": "hash",
+        "memory": serde_json::to_value(mounts).unwrap(),
+    })
+}
+
+/// The agent spec the fixture seeds.
+fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSpec {
+    AgentSpec {
+        project: ProjectName::new(project).unwrap(),
+        description: Some("An echo agent.".to_owned()),
+        contract: "v1".to_owned(),
+        image: Some("registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned()),
+        harness: None,
+        resources: Resources {
+            cpu: "1".to_owned(),
+            memory: "2Gi".to_owned(),
+            workspace: "4Gi".to_owned(),
+        },
+        operations: vec![OperationSpec {
+            name: OperationName::new(operation).unwrap(),
+            input_schema: Some(SchemaRef::Inline(
+                json!({
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                })
+                .into(),
+            )),
+            output_schema: Some(SchemaRef::Inline(json!({ "type": "object" }).into())),
+            deadline: None,
+            prompt_template: None,
+        }],
+        config: Some(ConfigRef {
+            bundle: "marrow".to_owned(),
+            version: 1,
+        }),
+        grants: Vec::new(),
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        triggers: Vec::new(),
+        schedules: Vec::new(),
+        endpoints: BTreeMap::new(),
+        sessions: None,
+        durability: None,
+        memory: mounts.to_vec(),
+    }
+}
+
+/// Builds a request with the given method, path, token and JSON body.
+fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = body.map(|body| Body::from(serde_json::to_vec(&body).unwrap()));
+    builder.body(body.unwrap_or_else(Body::empty)).unwrap()
+}
+
+/// Builds a request whose body is raw document text.
+fn raw_request(method: &str, path: &str, token: &str, body: Vec<u8>) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// Reads a response as JSON.
+async fn json_body(response: axum::response::Response) -> Value {
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("the body is collected")
+        .to_bytes();
+    serde_json::from_slice(&bytes).expect("the body is JSON")
+}
+
+/// Reads a response body as bytes.
+async fn raw_body(response: axum::response::Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .expect("the body is collected")
+        .to_bytes()
+        .to_vec()
+}
+
+/// Asserts `response` is the RFC 9457 problem of `status` and `slug`.
+async fn assert_problem(response: axum::response::Response, status: StatusCode, slug: &str) {
+    assert_eq!(response.status(), status);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/problem+json")
+    );
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some(format!("https://daimyo.home.shdr.ch/errors/{slug}").as_str()),
+        "{body}"
+    );
+    assert_eq!(
+        body.get("status").and_then(Value::as_u64),
+        Some(u64::from(status.as_u16()))
+    );
+}
+
+/// The store route of `store`, with the org a user token must name.
+fn store_url(store: &str) -> String {
+    format!("/v1/memory-stores/{store}?org={ORG}")
+}
+
+/// The document route of `path` in `store`.
+fn memory_url(store: &str, path: &str) -> String {
+    format!("/v1/memory-stores/{store}/memories/{path}?org={ORG}")
+}
+
+/// Creates the store `name` in the fixture's project.
+async fn create_store(fixture: &Fixture, token: &str, name: &str) -> Value {
+    let created = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(token),
+            Some(json!({ "name": name, "project": PROJECT })),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    json_body(created).await
+}
+
+/// Writes `text` at `path`, returning the document of the new version.
+async fn write_doc(fixture: &Fixture, token: &str, store: &str, path: &str, text: &str) -> Value {
+    let written = fixture
+        .call(raw_request(
+            "PUT",
+            &memory_url(store, path),
+            token,
+            text.as_bytes().to_vec(),
+        ))
+        .await;
+    assert_eq!(written.status(), StatusCode::OK);
+    json_body(written).await
+}
+
+#[tokio::test]
+async fn a_store_is_created_read_and_deleted() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let created = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            Some(json!({
+                "name": "notes",
+                "project": PROJECT,
+                "description": "team notes",
+                "search": false,
+            })),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let body = json_body(created).await;
+    assert_eq!(body["name"], json!("notes"), "{body}");
+    assert_eq!(body["org"], json!(ORG), "{body}");
+    assert_eq!(body["project"], json!(PROJECT), "{body}");
+    assert_eq!(body["search"], json!(false), "{body}");
+    assert_eq!(body["documents"], json!(0), "{body}");
+
+    // A name the org already has is a conflict, not a takeover.
+    let again = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            Some(json!({ "name": "notes", "project": PROJECT })),
+        ))
+        .await;
+    assert_problem(again, StatusCode::CONFLICT, "conflict").await;
+
+    let fetched = fixture
+        .call(request("GET", &store_url("notes"), Some(&token), None))
+        .await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    let body = json_body(fetched).await;
+    assert_eq!(body["createdBy"], json!("user:alice"), "{body}");
+    assert_eq!(body["documents"], json!(0), "{body}");
+
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = json_body(listed).await;
+    assert_eq!(body["items"].as_array().expect("items").len(), 1, "{body}");
+    assert_eq!(body["items"][0]["name"], json!("notes"), "{body}");
+
+    let deleted = fixture
+        .call(request("DELETE", &store_url("notes"), Some(&token), None))
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let gone = fixture
+        .call(request("GET", &store_url("notes"), Some(&token), None))
+        .await;
+    assert_problem(gone, StatusCode::NOT_FOUND, "not-found").await;
+}
+
+#[tokio::test]
+async fn a_document_is_written_read_and_versioned() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+
+    let first = write_doc(&fixture, &token, "notes", "todo.md", "first").await;
+    assert_eq!(first["path"], json!("todo.md"), "{first}");
+    assert_eq!(first["version"], json!(1), "{first}");
+
+    let read = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(raw_body(read).await, b"first".to_vec());
+
+    // A second write is version 2, and version 1 still reads back.
+    let second = write_doc(&fixture, &token, "notes", "todo.md", "second").await;
+    assert_eq!(second["version"], json!(2), "{second}");
+
+    let old = fixture
+        .call(request(
+            "GET",
+            &format!("{}&version=1", memory_url("notes", "todo.md")),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(old.status(), StatusCode::OK);
+    assert_eq!(raw_body(old).await, b"first".to_vec());
+
+    let versions = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/versions?org={ORG}&path=todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(versions.status(), StatusCode::OK);
+    let body = json_body(versions).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["version"], json!(2), "{body}");
+    assert_eq!(items[1]["version"], json!(1), "{body}");
+    assert_eq!(body["nextCursor"], Value::Null, "{body}");
+}
+
+#[tokio::test]
+async fn restore_records_a_new_version_of_the_old_content() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "todo.md", "first").await;
+    write_doc(&fixture, &token, "notes", "todo.md", "second").await;
+
+    let restored = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes/restore?org={ORG}"),
+            Some(&token),
+            Some(json!({ "path": "todo.md", "version": 1 })),
+        ))
+        .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    let body = json_body(restored).await;
+    assert_eq!(
+        body["version"],
+        json!(3),
+        "a restore records a new version: {body}"
+    );
+
+    let read = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(raw_body(read).await, b"first".to_vec());
+
+    // The history keeps every version: nothing was rewritten.
+    let versions = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/versions?org={ORG}&path=todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(versions).await;
+    assert_eq!(body["items"].as_array().expect("items").len(), 3, "{body}");
+}
+
+#[tokio::test]
+async fn a_deleted_document_reads_as_gone() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "todo.md", "first").await;
+
+    let deleted = fixture
+        .call(request(
+            "DELETE",
+            &memory_url("notes", "todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let gone = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(gone, StatusCode::NOT_FOUND, "not-found").await;
+
+    // The deletion is itself a version of the document's history.
+    let versions = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/versions?org={ORG}&path=todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(versions).await;
+    assert_eq!(body["items"].as_array().expect("items").len(), 2, "{body}");
+    assert_eq!(body["items"][0]["deleted"], json!(true), "{body}");
+}
+
+#[tokio::test]
+async fn memories_list_filters_and_pages() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "notes/alpha.md", "alpha").await;
+    write_doc(&fixture, &token, "notes", "notes/beta.md", "beta").await;
+    write_doc(&fixture, &token, "notes", "todo.md", "todo").await;
+
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = json_body(listed).await;
+    assert_eq!(body["items"].as_array().expect("items").len(), 3, "{body}");
+
+    let prefix = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&path_prefix=notes"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(prefix).await;
+    assert_eq!(body["items"].as_array().expect("items").len(), 2, "{body}");
+
+    // A page of one carries the cursor of the next.
+    let page = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&limit=1"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(page).await;
+    assert_eq!(body["items"].as_array().expect("items").len(), 1, "{body}");
+    let cursor = body["nextCursor"].as_str().expect("nextCursor").to_owned();
+    let next = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&limit=1&cursor={cursor}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(next).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["path"], json!("notes/beta.md"), "{body}");
+
+    // `depth` folds the deeper documents into their directory.
+    let folded = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&depth=1"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(folded).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["path"], json!("notes/"), "{body}");
+    assert_eq!(items[0]["dir"], json!(true), "{body}");
+    assert_eq!(items[1]["path"], json!("todo.md"), "{body}");
+}
+
+/// Narrows memory to one project, the way an org `Policy` does (§7.4).
+struct MemoryProjectBoundary;
+
+#[async_trait::async_trait]
+impl daimyo_engine::AuthzSource for MemoryProjectBoundary {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<daimyo_authz::Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [(
+            "test-memory-project".to_owned(),
+            r#"@id("test-memory-project")
+forbid (
+  principal,
+  action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
+  resource is MemoryStore
+)
+unless { resource.project == "marrow" };"#
+                .to_owned(),
+        )];
+        Ok(Arc::new(
+            daimyo_authz::Authorizer::new(&policies).expect("the policy parses"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_cross_project_store_is_policy_denied() {
+    let fixture = Fixture::with_authz(Arc::new(MemoryProjectBoundary)).await;
+    let token = fixture.token("alice");
+    // The store of the caller's own project works ...
+    create_store(&fixture, &token, "notes").await;
+    // ... while a store of another project, whatever its name, is denied.
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    daimyo_store::memory::insert_store(
+        &mut tx,
+        ORG,
+        &daimyo_store::memory::NewStore {
+            name: "board".to_owned(),
+            project: "harbor".to_owned(),
+            description: Some("another project's board".to_owned()),
+            search: false,
+            created_by: "user:bob".to_owned(),
+        },
+    )
+    .await
+    .expect("the store row is written");
+    tx.commit().await.expect("the store commits");
+
+    let denied = fixture
+        .call(request("GET", &store_url("board"), Some(&token), None))
+        .await;
+    assert_problem(denied, StatusCode::FORBIDDEN, "policy-denied").await;
+    let denied = fixture
+        .call(raw_request(
+            "PUT",
+            &memory_url("board", "todo.md"),
+            &token,
+            b"nope".to_vec(),
+        ))
+        .await;
+    assert_problem(denied, StatusCode::FORBIDDEN, "policy-denied").await;
+    let allowed = fixture
+        .call(request("GET", &store_url("notes"), Some(&token), None))
+        .await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_read_only_mount_refuses_writes() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    // The echo agent mounts `notes` read-only: neither its direct write ...
+    let task = fixture.task_token(PROJECT, AGENT, OPERATION).await;
+    let denied = fixture
+        .call(raw_request(
+            "PUT",
+            &memory_url("notes", "todo.md"),
+            &task,
+            b"nope".to_vec(),
+        ))
+        .await;
+    assert_problem(denied, StatusCode::FORBIDDEN, "policy-denied").await;
+    // ... nor its sync report is accepted.
+    let denied = fixture
+        .call(request(
+            "POST",
+            "/v1/memory-stores/notes:sync",
+            Some(&task),
+            Some(json!({ "changes": [{ "path": "todo.md", "deleted": true }] })),
+        ))
+        .await;
+    assert_problem(denied, StatusCode::FORBIDDEN, "policy-denied").await;
+    // The store's user writer is unaffected.
+    let written = write_doc(&fixture, &token, "notes", "todo.md", "fine").await;
+    assert_eq!(written["version"], json!(1), "{written}");
+}
+
+#[tokio::test]
+async fn a_sync_records_what_changed() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "todo.md", "first").await;
+
+    // The scribe agent mounts `notes` writable and reports what its pod
+    // deleted; a reported document whose object never reached the bucket is
+    // refused rather than versioned.
+    let task = fixture.task_token(PROJECT, "scribe", OPERATION).await;
+    let report = fixture
+        .call(request(
+            "POST",
+            "/v1/memory-stores/notes:sync",
+            Some(&task),
+            Some(json!({
+                "changes": [
+                    { "path": "todo.md", "deleted": true },
+                    { "path": "missing.md", "sha256": "00", "sizeBytes": 3 },
+                ],
+            })),
+        ))
+        .await;
+    assert_eq!(report.status(), StatusCode::OK);
+    let body = json_body(report).await;
+    assert_eq!(body["versions"], json!(1), "{body}");
+    assert_eq!(body["unchanged"], json!(0), "{body}");
+    assert_eq!(body["refused"], json!(1), "{body}");
+
+    // The deletion recorded is version 2 of the document ...
+    let versions = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/versions?org={ORG}&path=todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(versions).await;
+    assert_eq!(body["items"][0]["version"], json!(2), "{body}");
+    assert_eq!(body["items"][0]["deleted"], json!(true), "{body}");
+    // ... and the document reads as deleted.
+    let gone = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "todo.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(gone, StatusCode::NOT_FOUND, "not-found").await;
+}
+
+#[tokio::test]
+async fn a_search_ranks_a_note() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let created = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            Some(json!({ "name": "knowledge", "project": PROJECT, "search": true })),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    write_doc(
+        &fixture,
+        &token,
+        "knowledge",
+        "runbook.md",
+        "the deployment runbook for the blue green cutover",
+    )
+    .await;
+
+    // The indexer chunks and embeds on its own loop; seeding the chunk stands
+    // in for one round of it, and the search degrades to full text when the
+    // embedder is unreachable.
+    let mut tx = fixture
+        .store
+        .engine_tx()
+        .await
+        .expect("an engine transaction");
+    daimyo_store::memory::replace_chunks(
+        &mut tx,
+        ORG,
+        "knowledge",
+        "",
+        "runbook.md",
+        1,
+        vec![daimyo_store::memory::Chunk {
+            content: "the deployment runbook for the blue green cutover".to_owned(),
+            embedding: Vec::new(),
+        }],
+    )
+    .await
+    .expect("the chunk is written");
+    tx.commit().await.expect("the chunks commit");
+
+    let found = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/knowledge:search?org={ORG}"),
+            Some(&token),
+            Some(json!({ "query": "deployment runbook", "limit": 5 })),
+        ))
+        .await;
+    assert_eq!(found.status(), StatusCode::OK);
+    let body = json_body(found).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["path"], json!("runbook.md"), "{body}");
+    assert_eq!(items[0]["matched"], json!("text"), "{body}");
+    assert_eq!(items[0]["version"], json!(1), "{body}");
+}
+
+#[tokio::test]
+async fn a_dream_starts_a_dream() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(json!({
+                "since": "7d",
+                "instructions": "consolidate the deployment notes",
+            })),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let body = json_body(started).await;
+    assert!(body["id"].is_string(), "{body}");
+
+    // A `since` that is no duration is invalid input, before any dream is
+    // recorded.
+    let bad = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(json!({ "since": "yesterday" })),
+        ))
+        .await;
+    assert_problem(bad, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+}
+
+#[tokio::test]
+async fn a_memory_request_without_a_token_is_unauthenticated() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", &store_url("notes"), None, None))
+        .await;
+    assert_problem(response, StatusCode::UNAUTHORIZED, "unauthenticated").await;
+}
+
+#[tokio::test]
+async fn a_user_request_names_its_org() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    // A user token names no org of its own, so a store-level request without
+    // `?org=` is a request defect, not an authentication failure.
+    let response = fixture
+        .call(request(
+            "GET",
+            "/v1/memory-stores/notes",
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+}
+
+#[tokio::test]
+async fn the_openapi_document_lists_the_memory_paths() {
+    let fixture = Fixture::new().await;
+    let openapi = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    let doc = json_body(openapi).await;
+    for path in [
+        "/v1/orgs/{org}/memory-stores",
+        "/v1/memory-stores/{store}",
+        "/v1/memory-stores/{store}:sync",
+        "/v1/memory-stores/{store}:search",
+        "/v1/memory-stores/{store}:dream",
+        "/v1/memory-stores/{store}/memories",
+        "/v1/memory-stores/{store}/memories/{path}",
+        "/v1/memory-stores/{store}/versions",
+        "/v1/memory-stores/{store}/restore",
+    ] {
+        assert!(doc["paths"].get(path).is_some(), "openapi lists {path}");
+    }
+}

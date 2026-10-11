@@ -157,6 +157,12 @@ pub enum Command {
         #[command(subcommand)]
         action: FilesAction,
     },
+    /// Read, write, restore or dream store memory (section 11c.3).
+    Memory {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// Verify the org audit hash chain (section 15.2).
     Audit {
         /// The subcommand.
@@ -625,5 +631,98 @@ pub enum FilesAction {
         org: Option<String>,
         /// The object key.
         key: String,
+    },
+}
+
+/// What `daimyoctl memory` does (section 11c.3).
+///
+/// A memory store is a named, versioned directory of text documents; every
+/// write records a version and `restore` records an old body as the new
+/// current version.
+#[derive(Debug, Subcommand)]
+pub enum MemoryAction {
+    /// List a store's documents, folded to `--depth` when given.
+    Ls {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The store name.
+        store: String,
+        /// Only paths under this prefix.
+        #[arg(long)]
+        path: Option<String>,
+        /// Fold deeper paths into their directory at this many segments.
+        #[arg(long)]
+        depth: Option<u32>,
+        /// How many rows to return.
+        #[arg(long, default_value = "100")]
+        limit: i64,
+    },
+    /// Read one document to stdout.
+    Cat {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The store name.
+        store: String,
+        /// The document path.
+        path: String,
+        /// Read this version instead of the current one.
+        #[arg(long)]
+        version: Option<i64>,
+    },
+    /// Write one document as a new version.
+    Edit {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The store name.
+        store: String,
+        /// The document path.
+        path: String,
+        /// The local file to write; `-` (or omitted) reads stdin.
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// List a store's versions.
+    Log {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The store name.
+        store: String,
+        /// Only this document's versions.
+        #[arg(long)]
+        path: Option<String>,
+        /// How many rows to return.
+        #[arg(long, default_value = "100")]
+        limit: i64,
+    },
+    /// Restore one version as the new current version.
+    Restore {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The store name.
+        store: String,
+        /// The document path.
+        path: String,
+        /// The version to restore.
+        version: i64,
+    },
+    /// Dream a store: run the dreamer over it and record a candidate set.
+    Dream {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The store name.
+        store: String,
+        /// How far back to read transcripts, e.g. `7d`.
+        #[arg(long)]
+        since: Option<String>,
+        /// Record the requester's own approval of the candidate set (§11c.3).
+        /// The dream API records no approval intent yet, so this errors.
+        #[arg(long)]
+        apply: bool,
     },
 }

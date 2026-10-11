@@ -70,15 +70,21 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         signer.clone(),
     ));
     let backend = backend(&config).await?;
-    let broker = Arc::new(Broker::new(
-        Arc::new(LiteLlm::new(
-            config.litellm.upstream.clone(),
-            daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
-        )),
-        issuer.clone(),
-        broker_config(&config)?,
-        secrets.clone(),
+    let llm = Arc::new(LiteLlm::new(
+        config.litellm.upstream.clone(),
+        daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
     ));
+    // The same gateway embeds memory documents (§11c.3): `LiteLlm` is the
+    // broker's `Embedder`, so the indexer never sees a key.
+    let broker = Arc::new(
+        Broker::new(
+            llm.clone(),
+            issuer.clone(),
+            broker_config(&config)?,
+            secrets.clone(),
+        )
+        .with_embedder(llm),
+    );
 
     let storage = daimyo_archive::StorageConfig {
         endpoint: config.storage.endpoint.clone(),
@@ -95,6 +101,12 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         snapshot_timeout: std::time::Duration::from_secs(
             config.launcher.snapshot_timeout_secs.max(1),
         ),
+        memory_embedding_model: config.memory.embedding_model.clone(),
+        memory_index_interval: std::time::Duration::from_secs(
+            config.memory.index_interval_secs.max(1),
+        ),
+        memory_dreamer: config.memory.dreamer_agent.clone(),
+        memory_max_mount_bytes: config.memory.max_mount_bytes,
         ..EngineConfig::default()
     };
     // The sandbox service the API routes call (§10): placement from
@@ -295,6 +307,16 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             });
             async move {
                 daimyo_workflow::run_schedules(schedules, shutdown).await;
+                Ok(())
+            }
+        });
+        // The memory search indexer (§11c.3) under `LockKey::Memory`: one
+        // replica embeds the documents whose index lags their version.
+        let index_deps = deps.clone();
+        spawn_supervised(&mut tasks, "memory indexer", &shutdown, move |shutdown| {
+            let index_deps = index_deps.clone();
+            async move {
+                daimyo_engine::memory_index::run(index_deps, shutdown).await;
                 Ok(())
             }
         });

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use daimyo_engine::EngineConfig;
 use daimyo_events::NatsAuth;
 use daimyo_identity::OpenBaoAuthMethod;
 use daimyo_types::crd::HarnessKind;
@@ -67,6 +68,9 @@ pub struct Config {
     /// Tool permission policies (§9.4).
     #[serde(default)]
     pub tool_policies: ToolPoliciesSection,
+    /// Memory store indexing and dreams (§11c.3).
+    #[serde(default)]
+    pub memory: MemorySection,
 }
 /// PostgreSQL connection URLs.
 #[derive(Clone, Debug, Deserialize)]
@@ -439,6 +443,60 @@ impl Default for ToolPoliciesSection {
 /// The default tool-approval timeout (§9.4).
 fn default_tool_approval_timeout_secs() -> u32 {
     daimyo_types::tool_policy::DEFAULT_APPROVAL_TIMEOUT_SECS
+}
+
+/// Memory store indexing and dreams (§11c.3).
+///
+/// `[memory]` names the embedding alias the indexer uses, how often it runs,
+/// the built-in dreamer agent and the mount size cap. Every field defaults
+/// to the engine's [`EngineConfig`] value, so the section may be omitted.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MemorySection {
+    /// The LiteLLM model alias memory documents are embedded with (§11c.3).
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    /// How often the memory indexer looks for documents to index, in seconds.
+    #[serde(default = "default_index_interval_secs")]
+    pub index_interval_secs: u64,
+    /// The built-in dreamer that consolidates a store, as
+    /// `<project>/<agent>.<operation>` (§11c.3).
+    #[serde(default = "default_dreamer_agent")]
+    pub dreamer_agent: String,
+    /// The largest total of documents one mount fetches into `/memory` (§17).
+    #[serde(default = "default_max_mount_bytes")]
+    pub max_mount_bytes: i64,
+}
+
+impl Default for MemorySection {
+    fn default() -> Self {
+        Self {
+            embedding_model: default_embedding_model(),
+            index_interval_secs: default_index_interval_secs(),
+            dreamer_agent: default_dreamer_agent(),
+            max_mount_bytes: default_max_mount_bytes(),
+        }
+    }
+}
+
+/// The engine's default embedding alias (§11c.3).
+fn default_embedding_model() -> String {
+    EngineConfig::default().memory_embedding_model
+}
+
+/// The engine's default indexer interval, in seconds.
+fn default_index_interval_secs() -> u64 {
+    EngineConfig::default().memory_index_interval.as_secs()
+}
+
+/// The engine's default dreamer, `<project>/<agent>.<operation>`.
+fn default_dreamer_agent() -> String {
+    EngineConfig::default().memory_dreamer
+}
+
+/// The engine's default mount size cap.
+fn default_max_mount_bytes() -> i64 {
+    EngineConfig::default().memory_max_mount_bytes
 }
 
 /// Which launcher the config selects.
