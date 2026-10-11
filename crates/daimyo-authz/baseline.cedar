@@ -195,14 +195,17 @@ when {
   || resource.prefixes.contains(principal.task_prefix)
 };
 
-// Rule 3: approval::resolve requires the principal to match an assignee,
-// either by user id or by one of the user's groups.
+// Rule 3: assigned approvals require a matching user id or group.
+// Unassigned approvals are decided by org policies.
 @id("baseline-approval-assignee")
 forbid (
   principal,
   action == Action::"approval::resolve",
   resource is Approval
 )
+when {
+  !resource.assignees.isEmpty()
+}
 unless {
   (principal is User && resource.assignees.contains(principal.name))
   || (principal is User && principal.groups.containsAny(resource.assignees))

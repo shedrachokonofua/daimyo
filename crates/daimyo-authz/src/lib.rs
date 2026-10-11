@@ -154,6 +154,24 @@ impl Authorizer {
         req: &AuthzRequest,
         request_id: Option<&str>,
     ) -> Result<Decision, StoreError> {
+        self.authorize_with_detail(store, req, request_id, json!({}))
+            .await
+    }
+
+    /// Authorizes and audits a request with caller-supplied context.
+    ///
+    /// Like [`Self::authorize`], the audit commits even if the caller rolls back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the audit cannot be written; no decision is released.
+    pub async fn authorize_with_detail(
+        &self,
+        store: &Store,
+        req: &AuthzRequest,
+        request_id: Option<&str>,
+        detail: Value,
+    ) -> Result<Decision, StoreError> {
         let decision = self.evaluate(req);
         store
             .append_audit(&AuditRecord {
@@ -169,7 +187,7 @@ impl Authorizer {
                 },
                 policy_ids: decision.policy_ids.clone(),
                 request_id: request_id.map(str::to_owned),
-                detail: json!({}),
+                detail,
             })
             .await?;
         Ok(decision)

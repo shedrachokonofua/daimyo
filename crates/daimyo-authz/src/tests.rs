@@ -398,6 +398,45 @@ fn approval_resolve_requires_an_assignee_match() {
 }
 
 #[test]
+fn unassigned_approval_resolve_is_allowed_by_an_org_permit() {
+    let authz = authorizer(&[(
+        "org-resolve",
+        r#"permit(principal is User, action == Action::"approval::resolve", resource is Approval);"#,
+    )]);
+    let decision = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::ApprovalResolve,
+        Resource::Approval {
+            org: org("seven30"),
+            workflow_run: None,
+            id: "approval-1".to_owned(),
+            assignees: vec![],
+        },
+    ));
+    assert!(decision.allowed, "an org permit applies, got {decision:?}");
+    assert!(decision.policy_ids.iter().any(|id| id == "org-resolve#0"));
+}
+
+#[test]
+fn unassigned_approval_resolve_without_an_org_permit_is_denied() {
+    let decision = authorizer(&[]).evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::ApprovalResolve,
+        Resource::Approval {
+            org: org("seven30"),
+            workflow_run: None,
+            id: "approval-1".to_owned(),
+            assignees: vec![],
+        },
+    ));
+    assert!(!decision.allowed, "no org permit applies, got {decision:?}");
+    assert!(
+        decision.policy_ids.is_empty(),
+        "unassigned approvals must default deny, got {decision:?}"
+    );
+}
+
+#[test]
 fn task_principal_writes_artifacts_only_for_itself() {
     let authz = authorizer(&[(
         "org-artifact-write",
