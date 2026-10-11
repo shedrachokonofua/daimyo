@@ -471,6 +471,10 @@ log "migrations done; starting the server"
 log "applying NetworkPolicies in $TASKS_NS"
 sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WORK/netpol.yaml"
 "${KUBECTL[@]}" -n "$TASKS_NS" apply -f "$WORK/netpol.yaml" >/dev/null
+if [ "$REAL_LITELLM" -eq 1 ]; then
+  # Real models dial the production gateway's namespace (see the file).
+  "${KUBECTL[@]}" -n "$TASKS_NS" apply -f "$ROOT/deploy/e2e/networkpolicy-litellm.yaml" >/dev/null
+fi
 
 # --- 7. org/project/agent ------------------------------------------------------
 ISSUER_URL="http://test-issuer.${SYS_NS}.svc:8080"

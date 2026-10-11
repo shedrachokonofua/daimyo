@@ -42,3 +42,17 @@ spec:
           - {name: fake_wipe, policy: deny}
   endpoints:
     stable: {revision: latest}
+---
+# The CLI user lists and reads tool approvals (`approvals_list` needs
+# `approval::read`, which the baseline does not grant); resolution is by
+# assignee, which the user that started the task already matches.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Policy
+metadata:
+  name: e2e-approval-read
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  text: permit (principal is User, action == Action::"approval::read", resource is Approval);
