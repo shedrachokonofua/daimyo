@@ -524,6 +524,7 @@ pub async fn ensure_dreamer(
         &platform::dreamer_spec(model, budget_usd),
         None,
         &config,
+        Origin::Platform,
     )
     .await?;
     platform_ready(outcome, &conditions)
