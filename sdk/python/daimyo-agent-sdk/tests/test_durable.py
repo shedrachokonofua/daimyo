@@ -1,0 +1,263 @@
+"""Durable-task tests (spec §8.7): the journal posts and the resume scope.
+
+The SDK posts each emitted event to the sidecar's journal when the pod
+journals (``DAIMYO_JOURNAL=1``), and a task relaunched from its journal
+arrives with a ``resume`` scope its context exposes as ``resumed`` and
+``interrupted``.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from daimyo_agent_sdk import Agent, Text
+from daimyo_agent_sdk.context import InterruptedToolCall, TaskResumeScope, TaskScope
+
+TASK = {
+    "id": "01J9Z8ABCDEFGHJKMNPQRSTVW",
+    "org": "seven30",
+    "project": "marrow",
+    "agent": "echo",
+    "revision": "r-1",
+    "configVersion": 7,
+    "deadline": "2026-10-06T21:15:00Z",
+    "trigger": {"kind": "api", "by": "user:shdrch"},
+}
+RESUME = {
+    "lastEvent": 42,
+    "journal": "tasks/marrow/echo/2026/10/01J/journal/",
+    "interrupted": {
+        "id": "t1",
+        "name": "shell",
+        "args": {"command": "deploy"},
+        "server": "tools",
+        "output": "partial",
+    },
+}
+EMITTED = {"type": "text", "text": "hello journal"}
+
+
+def stream_request(input_data: Any, *, task: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One ``message/stream`` body for the ``say`` operation."""
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "message/stream",
+        "params": {
+            "message": {
+                "kind": "message",
+                "role": "user",
+                "messageId": "msg-1",
+                "parts": [
+                    {
+                        "kind": "data",
+                        "data": {"operation": "say", "input": input_data, "task": task or TASK},
+                    }
+                ],
+            }
+        },
+    }
+
+
+async def collect(response: httpx.Response) -> list[dict[str, Any]]:
+    frames: list[dict[str, Any]] = []
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            frames.append(json.loads(line.removeprefix("data:").strip()))
+    return frames
+
+
+def final_data(frames: list[dict[str, Any]]) -> Any:
+    """The terminal status update's data part."""
+    final = frames[-1]["result"]
+    assert final["final"] is True
+    return final["status"]["message"]["parts"][0]["data"]
+
+
+def build_agent(record: dict[str, Any]) -> Agent:
+    """An agent whose ``say`` records its context and emits one event."""
+    agent = Agent("echo", description="Echoes its input.")
+
+    @agent.operation(
+        "say",
+        input_schema={"type": "object"},
+        output_schema={"type": "object", "required": ["echo"], "properties": {"echo": {}}},
+    )
+    async def say(ctx, payload):  # noqa: ANN001
+        record["resumed"] = ctx.resumed
+        record["interrupted"] = ctx.interrupted
+        await ctx.emit(Text(text="hello journal"))
+        return {"echo": payload}
+
+    return agent
+
+
+async def run(agent: Agent, task: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Drive one ``message/stream`` against ``agent`` and return its frames."""
+    app = agent.asgi()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        async with http.stream("POST", "/", json=stream_request({"text": "hi"}, task=task)) as response:
+            return await collect(response)
+
+
+class _JournalHandler(BaseHTTPRequestHandler):
+    """The sidecar's journal endpoint (§8.7): records what it receives."""
+
+    received: list[dict[str, Any]] = []
+
+    def do_POST(self) -> None:  # noqa: N802 — the stdlib's name
+        length = int(self.headers.get("content-length", "0"))
+        type(self).received.extend(json.loads(self.rfile.read(length)))
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *args: Any) -> None:
+        """Silence the stdlib request log."""
+
+
+@pytest.fixture
+def journal() -> Iterator[list[dict[str, Any]]]:
+    """The sidecar's fixed loopback journal port (§8.7), recording its posts."""
+    _JournalHandler.received = []
+    server = ThreadingHTTPServer(("127.0.0.1", 15000), _JournalHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _JournalHandler.received
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+async def test_emitted_events_are_posted_with_the_session_turn(
+    journal: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    agent = build_agent({})
+    task = {**TASK, "session": {"id": "01JA0EXK2CHVARG90P8QW3S7D5", "turn": 7, "resumed": False}}
+    frames = await run(agent, task)
+    assert final_data(frames) == {"result": {"echo": {"text": "hi"}}}
+    await agent.journal_drained()
+    assert journal == [{"turn": 7, "event": EMITTED}]
+
+
+async def test_a_one_shot_task_journals_a_null_turn(
+    journal: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    agent = build_agent({})
+    await run(agent)
+    await agent.journal_drained()
+    assert journal == [{"turn": None, "event": EMITTED}]
+
+
+async def test_nothing_is_posted_without_the_journal_env(
+    journal: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DAIMYO_JOURNAL", raising=False)
+    agent = build_agent({})
+    await run(agent)
+    await agent.journal_drained()
+    assert journal == []
+
+
+async def test_a_failed_post_does_not_fail_the_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    stop = threading.Event()
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 15000))
+        listener.listen(8)
+        listener.settimeout(0.2)
+
+        def drop() -> None:
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                connection.close()
+
+        thread = threading.Thread(target=drop, daemon=True)
+        thread.start()
+        try:
+            agent = build_agent({})
+            frames = await run(agent)
+            assert final_data(frames) == {"result": {"echo": {"text": "hi"}}}
+            await agent.journal_drained()
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+
+
+def test_task_resume_parsing_exposes_the_resume_scope() -> None:
+    scope = TaskScope.model_validate({**TASK, "resume": RESUME})
+    assert scope.resume is not None
+    assert scope.resume.last_event == 42
+    assert scope.resume.journal == "tasks/marrow/echo/2026/10/01J/journal/"
+    interrupted = scope.resume.interrupted
+    assert isinstance(interrupted, InterruptedToolCall)
+    assert interrupted.id == "t1"
+    assert interrupted.name == "shell"
+    assert interrupted.args == {"command": "deploy"}
+    assert interrupted.server == "tools"
+    assert interrupted.output == "partial"
+    assert TaskResumeScope.model_validate({"lastEvent": 1, "journal": "j/"}).interrupted is None
+
+
+async def test_ctx_resumed_and_ctx_interrupted() -> None:
+    record: dict[str, Any] = {}
+    agent = build_agent(record)
+    await run(agent, {**TASK, "resume": RESUME})
+    assert record["resumed"] is True
+    interrupted = record["interrupted"]
+    assert isinstance(interrupted, InterruptedToolCall)
+    assert interrupted.name == "shell"
+    assert interrupted.args == {"command": "deploy"}
+    record.clear()
+    await run(agent)
+    assert record["resumed"] is False
+    assert record["interrupted"] is None
+
+
+def test_a_malformed_resume_object_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        TaskResumeScope.model_validate({"lastEvent": "x", "journal": "j/"})
+    with pytest.raises(ValidationError):
+        TaskResumeScope.model_validate({"lastEvent": 1})
+    with pytest.raises(ValidationError):
+        TaskResumeScope.model_validate({"lastEvent": 1, "journal": "j/", "interrupted": {"id": 2}})
+
+
+async def test_a_malformed_resume_object_is_rejected_on_the_wire() -> None:
+    agent = build_agent({})
+    app = agent.asgi()
+    bad = {**TASK, "resume": {"lastEvent": "x", "journal": "j/"}}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent") as http:
+        response = await http.post("/", json=stream_request({"text": "hi"}, task=bad))
+    body = response.json()
+    assert body["error"]["code"] == -32602
+    assert "task is not a valid task context" in body["error"]["message"]
+
+
+async def test_a_resumed_durable_task_runs_the_resume_hook_with_no_checkpoint() -> None:
+    seen: list[tuple[Any, list[Any]]] = []
+    agent = build_agent({})
+
+    @agent.on_resume
+    async def resume(checkpoint, history):  # noqa: ANN001
+        seen.append((checkpoint, history))
+
+    await run(agent, {**TASK, "resume": RESUME})
+    assert seen == [(None, [])]
+    await run(agent)
+    assert len(seen) == 1, "the hook must not run on a first launch"

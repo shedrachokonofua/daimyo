@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import jsonschema
 from pydantic import ValidationError
 from starlette.applications import Starlette
@@ -30,6 +31,7 @@ from daimyo_agent_sdk.context import (
     SessionHistoryEntry,
     terminal_data,
 )
+from daimyo_agent_sdk.env import journal_enabled, journal_url
 from daimyo_agent_sdk.events import Blocked
 
 Handler = Callable[[TaskContext, Any], Awaitable[Any]]
@@ -74,6 +76,7 @@ class _Task:
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     done: asyncio.Event = field(default_factory=asyncio.Event)
     worker: asyncio.Task[None] | None = None
+    turn: int | None = None  # the session turn, for the journal (§8.7)
 
     def snapshot(self) -> dict[str, Any]:
         return a2a.task_object(
@@ -115,12 +118,15 @@ class Agent:
         self._tasks: dict[str, _Task] = {}
         self._lock = asyncio.Lock()
         self._on_resume: ResumeHook | None = None
+        self._journal_posts: set[asyncio.Task[None]] = set()
 
     def on_resume(self, hook: ResumeHook) -> ResumeHook:
         """Register the ``on_resume(checkpoint, history)`` hook (spec §11a.4).
 
         The hook runs before the operation handler when the incoming
-        message carries a session with ``resumed`` true. Without a hook,
+        message carries a session with ``resumed`` true, or when a durable
+        task is relaunched from its journal (spec §8.7) — then with no
+        checkpoint and an empty history. Without a hook,
         ``history`` stays available to the handler on ``ctx.session``.
         """
         self._on_resume = hook
@@ -271,6 +277,7 @@ class Agent:
             user_message=user_message,
             history=[user_message],
             status=a2a.task_status(a2a.STATE_SUBMITTED),
+            turn=scope.session.turn if scope.session is not None else None,
         )
         async with self._lock:
             self._tasks[task_id] = task
@@ -355,8 +362,14 @@ class Agent:
         async def drive() -> None:
             try:
                 session = scope.session
-                if session is not None and session.resumed and self._on_resume is not None:
-                    await self._on_resume(session.checkpoint, session.history)
+                if self._on_resume is not None:
+                    if session is not None and session.resumed:
+                        await self._on_resume(session.checkpoint, session.history)
+                    elif scope.resume is not None:
+                        # A durable task relaunched from its journal (§8.7):
+                        # no session checkpoint, and the transcript is the
+                        # restored workspace.
+                        await self._on_resume(None, [])
                 result = await operation.handler(ctx, payload)
             except Blocked as blocked:
                 outcome["blocked"] = blocked
@@ -446,6 +459,39 @@ class Agent:
         )
         task.history.append(status_message)
         await self._set_status(task, a2a.STATE_WORKING, status_message, final=False)
+        self._journal(task, event)
+
+    def _journal(self, task: _Task, event: dict[str, Any]) -> None:
+        """Post one event to the sidecar's journal (§8.7), fire-and-forget.
+
+        The sidecar assigns the sequence and streams the event to the org
+        bucket; a pod that does not journal (``DAIMYO_JOURNAL`` unset) posts
+        nothing. A failed post is dropped: the journal is a recovery point,
+        not a delivery guarantee — the A2A stream above is what the engine
+        relays.
+        """
+        if not journal_enabled():
+            return
+        post = asyncio.create_task(self._post_journal(task, event))
+        self._journal_posts.add(post)
+        post.add_done_callback(self._journal_posts.discard)
+
+    async def journal_drained(self) -> None:
+        """Resolve once every journal post so far has landed (§8.7); a test seam."""
+        while self._journal_posts:
+            await asyncio.gather(*self._journal_posts, return_exceptions=True)
+
+    async def _post_journal(self, task: _Task, event: dict[str, Any]) -> None:
+        body = json.dumps([{"turn": task.turn, "event": event}])
+        try:
+            async with httpx.AsyncClient() as client:
+                await client.post(
+                    journal_url(),
+                    content=body,
+                    headers={"content-type": "application/json"},
+                )
+        except Exception:  # noqa: BLE001 — a failed post is dropped (§8.7)
+            pass
 
     async def _close(self, task: _Task, outcome: dict[str, Any]) -> None:
         if "canceled" in outcome or (task.cancel.is_set() and "result" not in outcome and "blocked" not in outcome):

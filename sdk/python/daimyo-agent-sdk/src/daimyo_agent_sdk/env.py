@@ -29,6 +29,8 @@ TRACEPARENT = "TRACEPARENT"
 #: "http://127.0.0.1:15006/<grant>/mcp"}]`` for the task's ``mcp`` grants;
 #: absent when the task has none (spec §13.3).
 MCP_SERVERS = "DAIMYO_MCP_SERVERS"
+#: ``1`` when the pod journals its progress to the sidecar (spec §8.7).
+JOURNAL = "DAIMYO_JOURNAL"
 #: The task's mounted memory stores, JSON ``[{"store", "path", "access",
 #: "scope", "description"?}]``, one entry per store the agent attaches;
 #: absent when it attaches none (spec §11c.3).
@@ -175,3 +177,13 @@ def memory() -> list[MemoryMount] | None:
             return None
         mounts.append(mount)
     return mounts
+
+
+def journal_enabled() -> bool:
+    """Whether this pod journals (§8.7): the engine sets ``DAIMYO_JOURNAL=1``."""
+    return os.environ.get(JOURNAL) == "1"
+
+
+def journal_url() -> str:
+    """The sidecar's journal endpoint on the readiness port (§8.7)."""
+    return "http://127.0.0.1:15000/journal/events"

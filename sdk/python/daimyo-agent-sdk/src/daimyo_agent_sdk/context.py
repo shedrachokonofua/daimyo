@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from daimyo_agent_sdk.env import MemoryMount, mcp_servers, memory, model_base_url
 from daimyo_agent_sdk.events import AgentEvent, Blocked, Done, Trigger
@@ -49,11 +49,38 @@ class SessionScope(BaseModel):
     history: list[SessionHistoryEntry] = Field(default_factory=list)
 
 
+class InterruptedToolCall(BaseModel):
+    """The tool call a crash interrupted, as the resumed agent receives it (§8.7)."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: StrictStr
+    name: StrictStr
+    args: Any = None
+    server: str | None = None
+    output: Any = None
+
+
+class TaskResumeScope(BaseModel):
+    """The ``resume`` object of a relaunched durable task (§8.7).
+
+    Event sequence numbers continue without gaps or repeats: the resumed
+    agent's first event is ``last_event + 1``.
+    """
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    last_event: StrictInt = Field(alias="lastEvent")
+    interrupted: InterruptedToolCall | None = None
+    journal: StrictStr
+
+
 class TaskScope(BaseModel):
     """The ``task`` object of the message data part (spec §13.2).
 
     ``session`` is present only for turns of a session-enabled agent
-    (spec §11a.4); one-shot tasks never carry it.
+    (spec §11a.4); one-shot tasks never carry it. ``resume`` is present
+    only on the relaunch of a durable task (spec §8.7).
     """
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
@@ -67,6 +94,7 @@ class TaskScope(BaseModel):
     deadline: str
     trigger: Trigger
     session: SessionScope | None = None
+    resume: TaskResumeScope | None = None
 
 
 class TaskContext:
@@ -74,7 +102,9 @@ class TaskContext:
 
     ``task_id`` is the A2A task id. ``session`` is the session scope when
     this invocation is a session turn, or ``None`` for one-shot tasks
-    (spec §11a.4). ``emit`` publishes one vocabulary event
+    (spec §11a.4). ``resumed`` is true and ``interrupted`` names the tool
+    call a crash interrupted, when the task is relaunched from its journal
+    (spec §8.7). ``emit`` publishes one vocabulary event
     as an A2A status update. On ``tasks/cancel`` ``cancelled`` becomes true
     and the SDK cancels the handler's asyncio task, so the handler sees
     :class:`asyncio.CancelledError` at its current await; it has a short
@@ -95,6 +125,7 @@ class TaskContext:
     ) -> None:
         self.task = task
         self.session = task.session
+        self.resume = task.resume
         self.config = config
         self.task_id = task_id
         self._job = job
@@ -105,6 +136,16 @@ class TaskContext:
     def cancelled(self) -> bool:
         """Whether ``tasks/cancel`` has been received for this task."""
         return self._cancel.is_set()
+
+    @property
+    def resumed(self) -> bool:
+        """Whether this task is a durable task relaunched from its journal (§8.7)."""
+        return self.resume is not None
+
+    @property
+    def interrupted(self) -> InterruptedToolCall | None:
+        """The tool call a crash interrupted, or ``None`` (§8.7)."""
+        return self.resume.interrupted if self.resume is not None else None
 
     @property
     def model_base_url(self) -> str | None:
