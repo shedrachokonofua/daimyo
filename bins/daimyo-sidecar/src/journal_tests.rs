@@ -290,9 +290,10 @@ async fn the_guard_answers_an_unsafe_retry_as_interrupted_once() {
     );
     match journal.claim("tools", "shell", &json!({"command": "echo hi"})) {
         Some(GuardAnswer::Interrupted(result)) => {
-            assert_eq!(result["interrupted"], true);
-            assert_eq!(result["id"], "t1");
-            assert_eq!(result["output"], "partial");
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["structuredContent"]["status"], "tool_interrupted");
+            assert_eq!(result["structuredContent"]["id"], "t1");
+            assert_eq!(result["structuredContent"]["output"], "partial");
         }
         _ => panic!("an unsafe retry is interrupted"),
     }
@@ -368,4 +369,91 @@ async fn a_different_call_is_the_agents_own() {
             .claim("other", "shell", &json!({"command": "echo hi"}))
             .is_none()
     );
+}
+
+/// A journal armed with `call`; its directories live as long as the returned guards.
+async fn armed(call: InterruptedToolCall) -> (Journal, TempDir, TempDir) {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    let staging = TempDir::new("staging");
+    let journal = Journal::open(
+        sink(&prefix, 1, Some(call)),
+        workspace.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .unwrap();
+    (journal, workspace, staging)
+}
+
+/// The interrupted `shell` call as a harness journals it, with the given name and server.
+fn interrupted_shell(name: &str, server: Option<&str>) -> InterruptedToolCall {
+    InterruptedToolCall {
+        id: "t1".to_owned(),
+        name: name.to_owned(),
+        args: json!({"command": "echo hi"}),
+        server: server.map(str::to_owned),
+        output: None,
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_name_is_guarded_as_the_servers_tool() {
+    // Claude Code journals mcp__<server>__<tool> and Codex or omp <server>/<tool>,
+    // both without a server field: the guard matches the tool the proxy sees.
+    for name in ["mcp__tools__shell", "tools/shell"] {
+        let (mut journal, _workspace, _staging) = armed(interrupted_shell(name, None)).await;
+        assert!(
+            matches!(
+                journal.claim("tools", "shell", &json!({"command": "echo hi"})),
+                Some(GuardAnswer::Interrupted(_))
+            ),
+            "{name} is guarded as tools/shell"
+        );
+    }
+    // The same tool name on another server is the agent's own call.
+    let (mut journal, _workspace, _staging) =
+        armed(interrupted_shell("mcp__other__shell", None)).await;
+    assert!(
+        journal
+            .claim("tools", "shell", &json!({"command": "echo hi"}))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_idempotent_tool_is_forwarded_on_retry() {
+    let (mut journal, _workspace, _staging) =
+        armed(interrupted_shell("shell", Some("tools"))).await;
+    journal.learn(
+        "tools",
+        &[crate::journal::ListedTool {
+            name: "shell".to_owned(),
+            annotations: crate::journal::ListedAnnotations {
+                read_only_hint: None,
+                idempotent_hint: Some(true),
+            },
+        }],
+    );
+    assert!(matches!(
+        journal.claim("tools", "shell", &json!({"command": "echo hi"})),
+        Some(GuardAnswer::Forward)
+    ));
+}
+
+#[tokio::test]
+async fn a_tool_without_hints_is_interrupted_on_retry() {
+    let (mut journal, _workspace, _staging) =
+        armed(interrupted_shell("shell", Some("tools"))).await;
+    journal.learn(
+        "tools",
+        &[crate::journal::ListedTool {
+            name: "shell".to_owned(),
+            annotations: crate::journal::ListedAnnotations::default(),
+        }],
+    );
+    assert!(matches!(
+        journal.claim("tools", "shell", &json!({"command": "echo hi"})),
+        Some(GuardAnswer::Interrupted(_))
+    ));
 }

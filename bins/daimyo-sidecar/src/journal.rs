@@ -162,7 +162,7 @@ impl Journal {
             }
         };
         let guard = match sink.resume_guard.clone() {
-            Some(call) => Guard::Interrupt(call),
+            Some(call) => Guard::Interrupt(normalized(call)),
             None => Guard::Idle,
         };
         Ok(Self {
@@ -393,7 +393,7 @@ impl Journal {
             Guard::Idle => return None,
             Guard::Forward(call) | Guard::Interrupt(call) => call.clone(),
         };
-        if call.server.as_deref() != Some(server) || call.name != name || call.args != *args {
+        if !matches_call(&call, server, name, args) {
             return None;
         }
         let answer = match &self.guard {
@@ -403,6 +403,14 @@ impl Journal {
         };
         self.guard = Guard::Idle;
         Some(answer)
+    }
+
+    /// Whether the guard is armed for this call, without claiming it (§8.7).
+    pub fn armed_for(&self, server: &str, name: &str, args: &Value) -> bool {
+        match &self.guard {
+            Guard::Idle => false,
+            Guard::Forward(call) | Guard::Interrupt(call) => matches_call(call, server, name, args),
+        }
     }
 }
 
@@ -414,14 +422,56 @@ pub enum GuardAnswer {
     Interrupted(Value),
 }
 
+/// Whether an armed call is this `tools/call`: the same server, name and arguments (§8.7).
+fn matches_call(call: &InterruptedToolCall, server: &str, name: &str, args: &Value) -> bool {
+    call.server.as_deref() == Some(server) && call.name == name && call.args == *args
+}
+
+/// Splits the name a harness gives an MCP tool into its server and tool (§8.7).
+///
+/// Claude Code names one `mcp__<server>__<tool>`; Codex and omp name one
+/// `<server>/<tool>`. Any other name is not an MCP tool.
+fn split_mcp_name(name: &str) -> Option<(&str, &str)> {
+    let split = match name.strip_prefix("mcp__") {
+        Some(rest) => rest.split_once("__"),
+        None => name.split_once('/'),
+    };
+    split.filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
+/// The interrupted call with its MCP name normalized to the server's own tool
+/// name, so it matches the `tools/call` the proxy sees (§8.7).
+fn normalized(mut call: InterruptedToolCall) -> InterruptedToolCall {
+    if let Some((server, tool)) = split_mcp_name(&call.name)
+        && call.server.as_deref().is_none_or(|known| known == server)
+    {
+        call.server = Some(server.to_owned());
+        call.name = tool.to_owned();
+    }
+    call
+}
+
 /// The `tool_interrupted` result the agent receives for an unsafe retry (§8.7).
+///
+/// A valid MCP tool result: a tool error, since the call did not run, whose
+/// structured content names the call and any output already journaled.
 fn interrupted_result(call: &InterruptedToolCall) -> Value {
     json!({
-        "interrupted": true,
-        "id": call.id,
-        "name": call.name,
-        "args": call.args,
-        "output": call.output,
+        "content": [{
+            "type": "text",
+            "text": format!(
+                "tool_interrupted: the {} call was in flight when its instance was lost and was not repeated. Its effect may already exist; verify it before retrying.",
+                call.name
+            ),
+        }],
+        "isError": true,
+        "structuredContent": {
+            "status": "tool_interrupted",
+            "id": call.id,
+            "name": call.name,
+            "args": call.args,
+            "output": call.output,
+        },
     })
 }
 
@@ -548,6 +598,11 @@ pub async fn replay(
         Some(GuardAnswer::Forward) => ReplayVerdict::Forward,
         Some(GuardAnswer::Interrupted(result)) => ReplayVerdict::Interrupt(result),
     }
+}
+
+/// Whether the replay guard is armed for this `tools/call`, without claiming it (§8.7).
+pub async fn armed(journal: &JournalHandle, server: &str, name: &str, args: &Value) -> bool {
+    journal.lock().await.armed_for(server, name, args)
 }
 
 /// A JSON response.

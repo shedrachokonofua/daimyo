@@ -1138,12 +1138,16 @@ pub enum GuardDecision {
     Interrupt(Bytes),
 }
 
-/// The replay guard's verdict on one `tools/call` (§8.7).
+/// The replay guard's verdict on one request (§8.7).
 ///
-/// A request that is not JSON, a batch, or a call of a different tool passes
-/// through. A single call matching the guard's server, name and arguments is
-/// claimed once: forwarded when the tool's `tools/list` annotations say
+/// A request that is not JSON, or carries no `tools/call`, passes through. A
+/// single call matching the guard's server, name and arguments is claimed
+/// once: forwarded when the tool's `tools/list` annotations say
 /// `readOnlyHint` or `idempotentHint`, otherwise answered `tool_interrupted`.
+/// A batch carrying that call takes the call's verdict for the whole batch:
+/// unsafe, nothing in it runs — the interrupted call is answered with the
+/// `tool_interrupted` result and its other calls with a JSON-RPC error, so the
+/// agent resends them one by one.
 pub async fn replay_guard(
     journal: &crate::journal::JournalHandle,
     server: &str,
@@ -1152,28 +1156,88 @@ pub async fn replay_guard(
     let Ok(entry) = serde_json::from_slice::<Value>(body) else {
         return GuardDecision::Pass;
     };
-    if entry.get("method").and_then(Value::as_str) != Some(METHOD_TOOLS_CALL) {
-        return GuardDecision::Pass;
+    if let Value::Array(items) = &entry {
+        return batch_guard(journal, server, items).await;
     }
-    let params = entry.get("params").cloned().unwrap_or(Value::Null);
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
+    let Some((name, args)) = tool_call(&entry) else {
         return GuardDecision::Pass;
     };
+    match crate::journal::replay(journal, server, &name, &args).await {
+        crate::journal::ReplayVerdict::Pass => GuardDecision::Pass,
+        crate::journal::ReplayVerdict::Forward => GuardDecision::Forward,
+        crate::journal::ReplayVerdict::Interrupt(result) => {
+            GuardDecision::Interrupt(answer(&entry, result))
+        }
+    }
+}
+
+/// The guard's verdict on a batch that carries the armed call (§8.7).
+async fn batch_guard(
+    journal: &crate::journal::JournalHandle,
+    server: &str,
+    items: &[Value],
+) -> GuardDecision {
+    let mut armed = None;
+    for (position, item) in items.iter().enumerate() {
+        if let Some((name, args)) = tool_call(item)
+            && crate::journal::armed(journal, server, &name, &args).await
+        {
+            armed = Some((position, name, args));
+            break;
+        }
+    }
+    let Some((position, name, args)) = armed else {
+        return GuardDecision::Pass;
+    };
+    match crate::journal::replay(journal, server, &name, &args).await {
+        crate::journal::ReplayVerdict::Pass => GuardDecision::Pass,
+        crate::journal::ReplayVerdict::Forward => GuardDecision::Forward,
+        crate::journal::ReplayVerdict::Interrupt(result) => {
+            let answers: Vec<Value> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let id = item.get("id")?.clone();
+                    Some(if index == position {
+                        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result.clone()})
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32600,
+                                "message": "not run: the batch carried a tool call the resumed task must not repeat; send the calls one by one",
+                            },
+                        })
+                    })
+                })
+                .collect();
+            GuardDecision::Interrupt(Bytes::from(
+                serde_json::to_vec(&answers).expect("the answers serialize"),
+            ))
+        }
+    }
+}
+
+/// The name and arguments of a `tools/call` request, when the entry is one.
+fn tool_call(entry: &Value) -> Option<(String, Value)> {
+    if entry.get("method").and_then(Value::as_str) != Some(METHOD_TOOLS_CALL) {
+        return None;
+    }
+    let params = entry.get("params")?;
+    let name = params.get("name")?.as_str()?;
     let args = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    match crate::journal::replay(journal, server, name, &args).await {
-        crate::journal::ReplayVerdict::Pass => GuardDecision::Pass,
-        crate::journal::ReplayVerdict::Forward => GuardDecision::Forward,
-        crate::journal::ReplayVerdict::Interrupt(result) => {
-            let id = entry.get("id").cloned().unwrap_or(Value::Null);
-            let answer = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
-            GuardDecision::Interrupt(Bytes::from(
-                serde_json::to_vec(&answer).expect("the answer serializes"),
-            ))
-        }
-    }
+    Some((name.to_owned(), args))
+}
+
+/// The JSON-RPC answer carrying `result` to the request `entry`.
+fn answer(entry: &Value, result: Value) -> Bytes {
+    let id = entry.get("id").cloned().unwrap_or(Value::Null);
+    let answer = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+    Bytes::from(serde_json::to_vec(&answer).expect("the answer serializes"))
 }
 
 /// Records the tool annotations of one forwarded `tools/list` answer (§8.7).

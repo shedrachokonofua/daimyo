@@ -1173,13 +1173,15 @@ async fn an_interrupted_call_is_answered_without_reaching_the_server() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["id"], 7);
     let result = &json["result"];
+    assert_eq!(result["isError"], true, "the call did not run");
+    let structured = &result["structuredContent"];
     assert_eq!(
-        result["interrupted"], true,
+        structured["status"], "tool_interrupted",
         "the answer names the interruption"
     );
-    assert_eq!(result["name"], "desktop_delete");
+    assert_eq!(structured["name"], "desktop_delete");
     assert_eq!(
-        result["output"], "partial output",
+        structured["output"], "partial output",
         "the journaled output rides along"
     );
     assert_eq!(
@@ -1198,6 +1200,102 @@ async fn an_interrupted_call_is_answered_without_reaching_the_server() {
         "the second call is forwarded"
     );
 
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// Arms the guard with `call` on a fresh sidecar and retries `desktop_delete` once;
+/// returns the answer and how many requests the upstream saw.
+async fn retried_under_guard(
+    call: daimyo_types::contract::InterruptedToolCall,
+) -> (serde_json::Value, usize) {
+    let _workspace = GuardWorkspace::new();
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, None);
+    grants.journal = Some(guard_sink(call));
+    let (shutdown, handle, _server) = start(grants).await;
+    let (status, json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    shutdown.cancel();
+    handle.join().unwrap();
+    (json, upstream.request_count().await)
+}
+
+/// The interrupted `desktop_delete` as a harness journals it, with no server field.
+fn unattributed(name: &str) -> daimyo_types::contract::InterruptedToolCall {
+    daimyo_types::contract::InterruptedToolCall {
+        id: "t1".into(),
+        name: name.into(),
+        args: serde_json::json!({"target": "x"}),
+        server: None,
+        output: None,
+    }
+}
+
+#[tokio::test]
+async fn a_claude_mcp_name_is_guarded_as_its_server_tool() {
+    let (json, requests) = retried_under_guard(unattributed("mcp__web__desktop_delete")).await;
+    assert_eq!(
+        json["result"]["structuredContent"]["status"], "tool_interrupted",
+        "mcp__<server>__<tool> is the server's tool, so the retry is answered"
+    );
+    assert_eq!(requests, 0, "the interrupted call never reaches the server");
+}
+
+#[tokio::test]
+async fn a_codex_mcp_name_is_guarded_as_its_server_tool() {
+    let (json, requests) = retried_under_guard(unattributed("web/desktop_delete")).await;
+    assert_eq!(
+        json["result"]["structuredContent"]["status"], "tool_interrupted",
+        "<server>/<tool> is the server's tool, so the retry is answered"
+    );
+    assert_eq!(requests, 0, "the interrupted call never reaches the server");
+}
+
+#[tokio::test]
+async fn a_batch_carrying_the_interrupted_call_runs_nothing() {
+    let _workspace = GuardWorkspace::new();
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, None);
+    grants.journal = Some(guard_sink(interrupted(
+        "desktop_delete",
+        serde_json::json!({"target": "x"}),
+    )));
+    let (shutdown, handle, _server) = start(grants).await;
+    // The batch carries the interrupted call and one other: neither runs.
+    let (status, json, _) = rpc(serde_json::json!([
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "desktop_delete", "arguments": {"target": "x"}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+         "params": {"name": "desktop_delete", "arguments": {"target": "y"}}},
+    ]))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json[0]["id"], 7);
+    assert_eq!(
+        json[0]["result"]["structuredContent"]["status"], "tool_interrupted",
+        "the interrupted call is answered"
+    );
+    assert_eq!(json[1]["id"], 8);
+    assert_eq!(
+        json[1]["error"]["code"], -32600,
+        "the other call is refused, not run"
+    );
+    assert_eq!(
+        upstream.request_count().await,
+        0,
+        "no call of the batch reaches the server"
+    );
+    // The guard stands down: the agent's resent call is its own and is forwarded.
+    let (status, _json, _) = call_desktop_delete(9).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        1,
+        "the resent call is forwarded"
+    );
     shutdown.cancel();
     handle.join().unwrap();
 }
