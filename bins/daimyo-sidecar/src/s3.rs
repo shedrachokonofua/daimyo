@@ -396,11 +396,7 @@ fn signed_request(
     headers: &HeaderMap,
     body: Incoming,
 ) -> Result<Request<Incoming>, ()> {
-    let canonical_uri = if target.key.is_empty() {
-        format!("/{}", s3.bucket)
-    } else {
-        format!("/{}/{}", s3.bucket, target.key)
-    };
+    let canonical_uri = canonical_path(&s3.bucket, &target.key);
     let amz_date = now_amz();
     let date = &amz_date[..8];
     // The body streams through untouched, so the signature carries the
@@ -551,6 +547,17 @@ pub(crate) fn canonical_query(query: &str) -> String {
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// The path of one bucket or object request as SigV4 signs it: every segment
+/// URI-encoded once, the `/` separators kept (§9.1). A `sub` in a per-user
+/// memory key carries a `:`, which the signature must spell `%3A`.
+fn canonical_path(bucket: &str, key: &str) -> String {
+    if key.is_empty() {
+        return format!("/{}", uri_encode(bucket));
+    }
+    let key = key.split('/').map(uri_encode).collect::<Vec<_>>().join("/");
+    format!("/{}/{key}", uri_encode(bucket))
 }
 
 /// SigV4 URI encoding: unreserved characters stay, everything else is `%HH`.
@@ -1021,5 +1028,18 @@ mod tests {
         );
         assert_eq!(first, second);
         assert_ne!(first, hex::encode(Sha256::digest(b"request")));
+    }
+
+    #[test]
+    fn a_key_is_signed_with_each_segment_uri_encoded() {
+        assert_eq!(
+            canonical_path("daimyo-test", "memory/notes/users/user:ada/a.md"),
+            "/daimyo-test/memory/notes/users/user%3Aada/a.md"
+        );
+        assert_eq!(canonical_path("daimyo-test", ""), "/daimyo-test");
+        assert_eq!(
+            canonical_path("daimyo-test", "a/b-c_d.e~f"),
+            "/daimyo-test/a/b-c_d.e~f"
+        );
     }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{OriginalUri, Path as AxumPath, State};
 use bytes::Bytes;
 use daimyo_types::contract::ports;
 use daimyo_types::crd::{S3Access, S3Prefix};
@@ -130,10 +130,15 @@ async fn s3_object(
     State(upstream): State<Arc<S3Upstream>>,
     method: http::Method,
     headers: http::HeaderMap,
-    AxumPath(path): AxumPath<String>,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> axum::response::Response {
-    upstream.requests.push(see(&method, &headers, &path, &body));
+    upstream.requests.push(see(
+        &method,
+        &headers,
+        uri.path().trim_start_matches('/'),
+        &body,
+    ));
     let status = if method == http::Method::DELETE {
         StatusCode::NO_CONTENT
     } else {
@@ -439,6 +444,40 @@ async fn a_changed_file_is_uploaded_and_reported() {
     );
     assert_eq!(rig.s3.requests.all().len(), 1);
     assert_eq!(rig.api.requests.ending_with(":sync").len(), 1);
+}
+
+#[tokio::test]
+async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
+    // A per-user namespace is `users/<sub>` and a sub carries a `:`. The key
+    // is signed and sent with the `:` spelled `%3A`, which is what the bucket
+    // computes its signature over; unencoded, the upload is refused and the
+    // document is never recorded (§11c.3).
+    let rig = rig(None).await;
+    std::fs::write(rig.mount.path().join("profile.md"), "# ada").unwrap();
+    let mut syncer = Syncer::new(MemorySync {
+        bucket: BUCKET.into(),
+        interval_secs: 60,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: rig.mount.path().display().to_string(),
+            access: MemoryAccess::Write,
+            prefix: "memory/notes/users/user:ada/".into(),
+            baseline: Vec::new(),
+        }],
+    });
+
+    let result = syncer.sync_once().await;
+    assert_eq!(result.uploaded, 1, "{result:?}");
+    assert_eq!(result.versions, 1, "{result:?}");
+    let seen = rig.s3.requests.all();
+    assert_eq!(
+        seen[0].path,
+        format!("/{BUCKET}/memory/notes/users/user%3Aada/profile.md")
+    );
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1);
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert_eq!(report["changes"][0]["path"], "profile.md");
 }
 
 #[tokio::test]
