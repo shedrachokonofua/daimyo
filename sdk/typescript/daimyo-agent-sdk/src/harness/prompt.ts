@@ -43,6 +43,10 @@ export function renderPrompt(
     prompt = JSON.stringify(feedback === undefined ? input : base);
   }
 
+  if (opts.notice !== undefined) {
+    prompt = `${opts.notice}\n\n${prompt}`;
+  }
+
   const files = Array.isArray(record["files"]) ? record["files"] : [];
   const paths = files
     .map((file) => {
@@ -64,9 +68,6 @@ export function renderPrompt(
     prompt +=
       "\n\nWhen you are done, reply with only a JSON object (no prose, no code fence) matching this JSON Schema:\n" +
       JSON.stringify(operation.outputSchema);
-  }
-  if (opts.notice !== undefined) {
-    prompt += '\n\n' + opts.notice;
   }
 
   const history = opts.history ?? [];

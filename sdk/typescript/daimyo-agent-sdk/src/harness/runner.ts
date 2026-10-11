@@ -156,6 +156,8 @@ class SessionMap {
   private readonly ids: Record<string, string>;
   /** The latest CLI run of each session, settled once that CLI has exited. */
   private readonly runs = new Map<string, Promise<void>>();
+  /** Tool calls in flight with no result when a session turn was interrupted. */
+  private readonly interruptedCalls = new Map<string, Array<{ name: string; args: unknown }>>();
 
   constructor(private readonly path: string) {
     try {
@@ -179,6 +181,25 @@ class SessionMap {
     if (this.ids[session] === native) return;
     this.ids[session] = native;
     writeFileSync(this.path, JSON.stringify(this.ids, null, 2));
+  }
+
+  /** Consumes and returns any tool calls interrupted on the session's previous turn. */
+  takeInterrupted(session: string): Array<{ name: string; args: unknown }> {
+    const calls = this.interruptedCalls.get(session);
+    if (calls !== undefined) {
+      this.interruptedCalls.delete(session);
+      return calls;
+    }
+    return [];
+  }
+
+  /** Records tool calls left in flight when a session turn was interrupted. */
+  setInterrupted(session: string, calls: Array<{ name: string; args: unknown }>): void {
+    if (calls.length > 0) {
+      this.interruptedCalls.set(session, calls);
+    } else {
+      this.interruptedCalls.delete(session);
+    }
   }
 
   /**
@@ -331,10 +352,17 @@ async function runCli(
     session !== undefined ? session.id : journalling ? `task:${ctx.task.id}` : undefined;
   const resume = resumeKey === undefined ? undefined : sessions.get(resumeKey);
   const interrupted = ctx.resume?.interrupted ?? [];
+  const sessionInterrupted = session !== undefined ? sessions.takeInterrupted(session.id) : [];
+  const notice =
+    interrupted.length > 0
+      ? interruptedNotice(interrupted)
+      : sessionInterrupted.length > 0
+        ? sessionInterruptedNotice(sessionInterrupted)
+        : undefined;
   const prompt = renderPrompt(operation, input, {
     history: session?.resumed === true && resume === undefined ? session.history : undefined,
     schemaInstructions: driver.schemaInPrompt,
-    notice: interrupted.length === 0 ? undefined : interruptedNotice(interrupted),
+    notice,
   });
   const invocation = driver.invocation({
     prompt,
@@ -380,6 +408,8 @@ async function runCli(
     // A spent budget does not recover: fail now instead of letting the CLI retry.
     if (failure.budget) stop({ kind: "failed", reason: `model budget exceeded: ${failure.message}`, budget: true });
   });
+  const openCalls = new Map<string, { name: string; args: unknown }>();
+  let codexStartedCommand: string | undefined;
   const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
   reader.on("line", (raw) => {
     // Past a halt the CLI's output is no longer part of the task.
@@ -392,7 +422,21 @@ async function runCli(
     } catch {
       return;
     }
-    driver.observe(line as Record<string, unknown>, observation);
+    const rec = line as Record<string, unknown>;
+    driver.observe(rec, observation);
+    if (driver.kind === "codex") {
+      if (rec["type"] === "item.started") {
+        const item = rec["item"];
+        if (typeof item === "object" && item !== null) {
+          const itemRec = item as Record<string, unknown>;
+          if (itemRec["type"] === "command_execution") {
+            codexStartedCommand = typeof itemRec["command"] === "string" ? itemRec["command"] : "";
+          }
+        }
+      } else if (rec["type"] === "item.completed") {
+        codexStartedCommand = undefined;
+      }
+    }
     // Stored at once: a turn interrupted before the CLI exits still hands
     // its session to the next turn.
     if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
@@ -406,13 +450,40 @@ async function runCli(
 
   let text = "";
   for await (const output of driver.adapt(lines)) {
-    if (output.frame === "event") await ctx.emit(output.event);
-    else text = typeof output.result === "string" ? output.result : JSON.stringify(output.result);
+    if (output.frame === "event") {
+      const ev = output.event;
+      const evType = ev["type"];
+      if (evType === "tool_call") {
+        const id = typeof ev["id"] === "string" ? ev["id"] : "";
+        const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
+        const args = ev["args"] ?? {};
+        openCalls.set(id, { name, args });
+      } else if (evType === "tool_result") {
+        const id = typeof ev["id"] === "string" ? ev["id"] : "";
+        openCalls.delete(id);
+      }
+      await ctx.emit(output.event);
+    } else {
+      text = typeof output.result === "string" ? output.result : JSON.stringify(output.result);
+    }
   }
   const exit = await exited;
   unwatch();
 
-  if (ctx.cancelled) return { text };
+  if (ctx.cancelled) {
+    if (session !== undefined) {
+      const calls = Array.from(openCalls.values());
+      if (driver.kind === "codex" && calls.length === 0) {
+        if (codexStartedCommand !== undefined) {
+          calls.push({ name: "exec", args: { command: codexStartedCommand } });
+        } else if (observation.turns > 0) {
+          calls.push({ name: "command", args: "cut off" });
+        }
+      }
+      sessions.setInterrupted(session.id, calls);
+    }
+    return { text };
+  }
   if (halt?.kind === "schema") return halt.output;
   if (halt?.kind === "failed") {
     await ctx.emit({ type: "reasoning", text: `${driver.kind} error: ${halt.reason}` });
@@ -459,4 +530,35 @@ export function interruptedNotice(
     `Do not blindly re-run ${single ? "it" : "them"}: verify ${single ? "its effect" : "each one's effect"} first`,
     "(read the target, check the side effect), then continue the task from where it stopped.",
   ].join("\n");
+}
+
+/**
+ * The prompt notice prepended on the first turn after an interrupt (§11a.3).
+ *
+ * Names each tool call that was in flight with no result when the interrupt
+ * landed, warning the model that effects are unknown and that it did not finish.
+ */
+export function sessionInterruptedNotice(
+  interrupted: readonly { name: string; args: unknown }[],
+): string {
+  const single = interrupted.length === 1;
+  const summary = interrupted
+    .map((c) => {
+      let argSummary: string;
+      if (typeof c.args === "object" && c.args !== null && !Array.isArray(c.args)) {
+        const entries = Object.entries(c.args as Record<string, unknown>);
+        argSummary = entries.length === 1 && typeof entries[0]![1] === "string"
+          ? JSON.stringify(entries[0]![1])
+          : JSON.stringify(c.args);
+      } else {
+        argSummary = JSON.stringify(c.args);
+      }
+      return `${c.name}(${argSummary})`;
+    })
+    .join(", ");
+  return (
+    `Your previous turn was interrupted while ${single ? "this tool call was" : "these tool calls were"} ` +
+    `running; ${single ? "it" : "they"} did not complete and ${single ? "its effects are" : "their effects are"} ` +
+    `unknown: ${summary}.`
+  );
 }

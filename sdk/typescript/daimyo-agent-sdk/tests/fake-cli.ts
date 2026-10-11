@@ -45,10 +45,13 @@ const hold = Number(process.env["FAKE_CLI_HOLD_MS"] ?? "0");
 if (transcript) {
   const text = readFileSync(transcript, "utf-8");
   if (hold > 0 && stdin.includes("[hold]")) {
-    const end = text.indexOf("\n") + 1;
-    process.stdout.write(text.slice(0, end));
+    const holdLines = Number(process.env["FAKE_CLI_HOLD_LINES"] ?? "1");
+    const lines = text.split("\n");
+    const firstPart = lines.slice(0, holdLines).join("\n") + "\n";
+    const rest = lines.slice(holdLines).join("\n");
+    process.stdout.write(firstPart);
     await Bun.sleep(hold);
-    process.stdout.write(text.slice(end));
+    process.stdout.write(rest);
   } else {
     process.stdout.write(text);
   }

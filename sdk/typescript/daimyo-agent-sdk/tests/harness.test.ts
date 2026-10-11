@@ -133,6 +133,7 @@ function agentFor(
     exit?: number;
     sleepMs?: number;
     holdMs?: number;
+    holdLines?: number;
     termMs?: number;
     mcp?: boolean;
     maxModelErrors?: number;
@@ -157,6 +158,7 @@ function agentFor(
       FAKE_CLI_EXIT: String(opts.exit ?? 0),
       FAKE_CLI_SLEEP_MS: String(opts.sleepMs ?? 0),
       FAKE_CLI_HOLD_MS: String(opts.holdMs ?? 0),
+      FAKE_CLI_HOLD_LINES: String(opts.holdLines ?? 1),
       FAKE_CLI_TERM_MS: String(opts.termMs ?? 0),
       FAKE_CLI_MODEL_CALL: opts.modelCall === true ? "1" : undefined,
     },
@@ -544,6 +546,134 @@ describe("claude-code runner", () => {
     expect(exits).toHaveLength(1);
     expect(second?.at ?? 0).toBeGreaterThanOrEqual(exits[0]?.exitedAt ?? Infinity);
   });
+
+  test("claude-code: an interrupted turn with an open tool call prepends the notice to the next turn's prompt, cleared on turn 3", async () => {
+    // Transcript: session init, assistant calls Bash sleep 120, then [cut].
+    // Turn 1 gets interrupted while Bash is in flight.
+    const transcript1 = join(dir, "claude-cut.jsonl");
+    writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sess-cut" }),
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            id: "msg-1",
+            role: "assistant",
+            content: [{ type: "tool_use", id: "tu-sleep", name: "Bash", input: { command: "sleep 120" } }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    const transcriptNormal = join(dir, "claude-normal.jsonl");
+    writeFileSync(
+      transcriptNormal,
+      [
+        JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sess-cut" }),
+        JSON.stringify({ type: "result", subtype: "success", result: "all done" }),
+      ].join("\n") + "\n",
+    );
+
+    const agent = agentFor(transcript1, { holdMs: 30_000, holdLines: 2, termMs: 100 });
+    const session = { id: "01JA0CLAUDE_CUT0000000000", turn: 1, resumed: false };
+    const turn1 = await start(agent, { prompt: "Run sleep 120. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    // Let runner process the lines
+    await Bun.sleep(300);
+
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: turn1.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+
+    // Switch transcript for subsequent turns so they complete immediately
+    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
+    process.env["FAKE_CLI_HOLD_MS"] = "0";
+
+    // Turn 2: the prompt should contain the notice naming Bash(sleep 120)
+    const turn2 = await start(agent, { prompt: "How did it go?" }, { session: { ...session, turn: 2 } });
+    expect((await turn1.finish()).state).toBe("canceled");
+    expect((await turn2.finish()).state).toBe("completed");
+
+    // Turn 3: notice is cleared
+    const turn3 = await start(agent, { prompt: "What next?" }, { session: { ...session, turn: 3 } });
+    expect((await turn3.finish()).state).toBe("completed");
+
+    const runs = recorded();
+    expect(runs).toHaveLength(3);
+    const run2 = runs[1];
+    expect(run2?.stdin).toContain("Your previous turn was interrupted while this tool call was running");
+    expect(run2?.stdin).toContain("Bash(\"sleep 120\")");
+    expect(run2?.stdin).toContain("How did it go?");
+    expect(run2?.stdin.indexOf("Your previous turn was interrupted")).toBe(0);
+
+    const run3 = runs[2];
+    expect(run3?.stdin).toBe("What next?");
+    expect(run3?.stdin).not.toContain("interrupted");
+  });
+
+  test("claude-code: a turn interrupted with no open call gets no notice on the next turn", async () => {
+    // Transcript: session init, assistant speaks text (no tool call), holds.
+    const transcript = join(dir, "claude-notool.jsonl");
+    writeFileSync(
+      transcript,
+      [
+        JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sess-notool" }),
+        JSON.stringify({
+          type: "assistant",
+          message: { id: "msg-1", role: "assistant", content: [{ type: "text", text: "Thinking..." }] },
+        }),
+      ].join("\n") + "\n",
+    );
+    const transcriptNormal = join(dir, "claude-sess-notool-fin.jsonl");
+    writeFileSync(
+      transcriptNormal,
+      [
+        JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sess-notool" }),
+        JSON.stringify({ type: "result", subtype: "success", result: "ok" }),
+      ].join("\n") + "\n",
+    );
+
+    const agent = agentFor(transcript, { holdMs: 30_000, termMs: 100 });
+    const session = { id: "01JA0CLAUDE_NOTOOL00000000", turn: 1, resumed: false };
+    const turn1 = await start(agent, { prompt: "Think. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    await Bun.sleep(300);
+
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: turn1.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+
+    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
+    process.env["FAKE_CLI_HOLD_MS"] = "0";
+
+    const turn2 = await start(agent, { prompt: "Continue" }, { session: { ...session, turn: 2 } });
+    expect((await turn1.finish()).state).toBe("canceled");
+    expect((await turn2.finish()).state).toBe("completed");
+
+    const runs = recorded();
+    expect(runs).toHaveLength(2);
+    const run2 = runs[1];
+    expect(run2?.stdin).toBe("Continue");
+    expect(run2?.stdin).not.toContain("interrupted");
+  });
 });
 
 describe("codex and omp runners", () => {
@@ -785,6 +915,233 @@ describe("codex and omp runners", () => {
     const outcome = await run(agentFor(transcript, { kind: "codex", maxTurns: 2 }), { url: "https://x/1" }, { operation: "triage" });
     expect(outcome.state).toBe("failed");
     expect(outcome.terminal).toEqual({ message: "codex: error_max_turns (maxTurns 2)" });
+  });
+
+  test("codex: an interrupted turn with an open tool call prepends the notice to the next turn, cleared on turn 3", async () => {
+    // Transcript: thread started, turn started, item.started for command_execution, holds.
+    const transcript1 = join(dir, "codex-cut.jsonl");
+    writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: "thread.started", thread_id: "codex-th-cut" }),
+        JSON.stringify({ type: "turn.started" }),
+        JSON.stringify({
+          type: "item.started",
+          item: { id: "it-sleep", type: "command_execution", command: "sleep 60", status: "in_progress" },
+        }),
+      ].join("\n") + "\n",
+    );
+    const transcriptNormal = join(dir, "codex-done.jsonl");
+    writeFileSync(
+      transcriptNormal,
+      [
+        JSON.stringify({ type: "thread.started", thread_id: "codex-th-cut" }),
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Finished." } }),
+      ].join("\n") + "\n",
+    );
+
+    const agent = agentFor(transcript1, { kind: "codex", holdMs: 30_000, holdLines: 3, termMs: 100 });
+    const session = { id: "01JA0CODEX_CUT00000000000", turn: 1, resumed: false };
+    const turn1 = await start(agent, { prompt: "Run sleep. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    await Bun.sleep(300);
+
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: turn1.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+
+    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
+    process.env["FAKE_CLI_HOLD_MS"] = "0";
+
+    const turn2 = await start(agent, { prompt: "Next step" }, { session: { ...session, turn: 2 } });
+    expect((await turn1.finish()).state).toBe("canceled");
+    expect((await turn2.finish()).state).toBe("completed");
+
+    const turn3 = await start(agent, { prompt: "Final step" }, { session: { ...session, turn: 3 } });
+    expect((await turn3.finish()).state).toBe("completed");
+
+    const runs = recorded();
+    expect(runs).toHaveLength(3);
+    const run2 = runs[1];
+    expect(run2?.stdin).toContain("Your previous turn was interrupted while this tool call was running");
+    expect(run2?.stdin).toContain("exec(\"sleep 60\")");
+    expect(run2?.stdin).toContain("Next step");
+
+    const run3 = runs[2];
+    expect(run3?.stdin).toBe("Final step");
+    expect(run3?.stdin).not.toContain("interrupted");
+  });
+
+  test("codex: an interrupted turn with no open tool call gets no notice", async () => {
+    const transcript1 = join(dir, "codex-no-call.jsonl");
+    writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: "thread.started", thread_id: "codex-th-nocall" }),
+      ].join("\n") + "\n",
+    );
+    const transcriptNormal = join(dir, "codex-done-nocall.jsonl");
+    writeFileSync(
+      transcriptNormal,
+      [
+        JSON.stringify({ type: "thread.started", thread_id: "codex-th-nocall" }),
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Finished." } }),
+      ].join("\n") + "\n",
+    );
+
+    const agent = agentFor(transcript1, { kind: "codex", holdMs: 30_000, termMs: 100 });
+    const session = { id: "01JA0CODEX_NOCALL00000000", turn: 1, resumed: false };
+    const turn1 = await start(agent, { prompt: "Wait. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    await Bun.sleep(300);
+
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: turn1.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+
+    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
+    process.env["FAKE_CLI_HOLD_MS"] = "0";
+
+    const turn2 = await start(agent, { prompt: "Next" }, { session: { ...session, turn: 2 } });
+    expect((await turn1.finish()).state).toBe("canceled");
+    expect((await turn2.finish()).state).toBe("completed");
+
+    const runs = recorded();
+    expect(runs).toHaveLength(2);
+    expect(runs[1]?.stdin).toBe("Next");
+  });
+
+  test("omp: an interrupted turn with an open tool call prepends the notice to the next turn, cleared on turn 3", async () => {
+    // Transcript: session id, tool_execution_start, holds before tool_execution_end.
+    const transcript1 = join(dir, "omp-cut.jsonl");
+    writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: "session", id: "omp-sess-cut" }),
+        JSON.stringify({
+          type: "tool_execution_start",
+          toolCallId: "call_omp_1",
+          toolName: "bash",
+          args: { command: "sleep 90" },
+        }),
+      ].join("\n") + "\n",
+    );
+    const transcriptNormal = join(dir, "omp-done.jsonl");
+    writeFileSync(
+      transcriptNormal,
+      [
+        JSON.stringify({ type: "session", id: "omp-sess-cut" }),
+        JSON.stringify({ type: "message_end", message: { role: "assistant", content: "Done." } }),
+        JSON.stringify({ type: "agent_settled" }),
+      ].join("\n") + "\n",
+    );
+
+    const agent = agentFor(transcript1, { kind: "omp", holdMs: 30_000, holdLines: 2, termMs: 100 });
+    const session = { id: "01JA0OMP_CUT000000000000", turn: 1, resumed: false };
+    const turn1 = await start(agent, { prompt: "Run sleep. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    await Bun.sleep(300);
+
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: turn1.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+
+    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
+    process.env["FAKE_CLI_HOLD_MS"] = "0";
+
+    const turn2 = await start(agent, { prompt: "Check status" }, { session: { ...session, turn: 2 } });
+    expect((await turn1.finish()).state).toBe("canceled");
+    expect((await turn2.finish()).state).toBe("completed");
+
+    const turn3 = await start(agent, { prompt: "Continue" }, { session: { ...session, turn: 3 } });
+    expect((await turn3.finish()).state).toBe("completed");
+
+    const runs = recorded();
+    expect(runs).toHaveLength(3);
+    const run2 = runs[1];
+    expect(run2?.stdin).toContain("Your previous turn was interrupted while this tool call was running");
+    expect(run2?.stdin).toContain("bash(\"sleep 90\")");
+    expect(run2?.stdin).toContain("Check status");
+
+    const run3 = runs[2];
+    expect(run3?.stdin).toBe("Continue");
+    expect(run3?.stdin).not.toContain("interrupted");
+  });
+
+  test("omp: an interrupted turn with no open tool call gets no notice", async () => {
+    const transcript1 = join(dir, "omp-nocall.jsonl");
+    writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: "session", id: "omp-sess-nocall" }),
+      ].join("\n") + "\n",
+    );
+    const transcriptNormal = join(dir, "omp-done-nocall.jsonl");
+    writeFileSync(
+      transcriptNormal,
+      [
+        JSON.stringify({ type: "session", id: "omp-sess-nocall" }),
+        JSON.stringify({ type: "message_end", message: { role: "assistant", content: "Done." } }),
+        JSON.stringify({ type: "agent_settled" }),
+      ].join("\n") + "\n",
+    );
+
+    const agent = agentFor(transcript1, { kind: "omp", holdMs: 30_000, termMs: 100 });
+    const session = { id: "01JA0OMP_NOCALL0000000000", turn: 1, resumed: false };
+    const turn1 = await start(agent, { prompt: "Ponder. [hold]" }, { session });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(record)) {
+      if (Date.now() > deadline) throw new Error("the CLI never started");
+      await Bun.sleep(20);
+    }
+    await Bun.sleep(300);
+
+    const cancel = await agent.fetch(
+      new Request("http://agent/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: turn1.taskId } }),
+      }),
+    );
+    expect(cancel.status).toBe(200);
+
+    process.env["FAKE_CLI_TRANSCRIPT"] = transcriptNormal;
+    process.env["FAKE_CLI_HOLD_MS"] = "0";
+
+    const turn2 = await start(agent, { prompt: "Next" }, { session: { ...session, turn: 2 } });
+    expect((await turn1.finish()).state).toBe("canceled");
+    expect((await turn2.finish()).state).toBe("completed");
+
+    const runs = recorded();
+    expect(runs).toHaveLength(2);
+    expect(runs[1]?.stdin).toBe("Next");
   });
 });
 
