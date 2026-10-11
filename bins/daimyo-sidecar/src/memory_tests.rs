@@ -598,21 +598,22 @@ async fn the_memory_sync_result_line_is_one_json_object() {
         r#"{"mounts":1,"uploaded":2,"deleted":3,"versions":4,"unchanged":5,"refused":6}"#
     );
     let parsed: Value = serde_json::from_str(&line).unwrap();
-    let keys: Vec<&str> = parsed
+    let mut keys: Vec<&str> = parsed
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
+    keys.sort_unstable();
     assert_eq!(
         keys,
         [
-            "mounts",
-            "uploaded",
             "deleted",
-            "versions",
+            "mounts",
+            "refused",
             "unchanged",
-            "refused"
+            "uploaded",
+            "versions"
         ]
     );
     assert_eq!(
