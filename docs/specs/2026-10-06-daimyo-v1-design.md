@@ -462,6 +462,8 @@ The engine relays each A2A event into `task_events` and the outbox. On the termi
 
 `start`, `crash`, `lost`, `timeout`, `budget`, `schema`, `agent_error`, `canceled`, `policy`, `limits`, `outcome` (§6.4: the grader rejected the result, or the grader task itself failed). The same enum appears in the API, events, metrics, and archive.
 
+Every failure carries a message (`failureMessage`, and `message` on the terminal state event): the cause's own, else the reason's default. A timeout names its deadline (`the deadline of 20s passed`); a schema failure names the first rule the result breaks and where (`the result does not match the output schema: "verdict" is a required property`); a cancel names its caller (`canceled by <principal>`) or, for a call, the parent it ends with (`parent task <id> ended <state>`), or reads `canceled` with no principal; a lost task names its pod (`the task's pod disappeared`). A message is cut to 512 characters (`FAILURE_MESSAGE_MAX_CHARS`), ending in `…`.
+
 ### 8.7 Durable tasks (M7)
 
 Adoption (§8.5) makes a task survive the loss of a server replica. Durability makes it survive the loss of its own VM: a task whose pod dies mid-turn resumes where it stopped instead of ending `lost`.

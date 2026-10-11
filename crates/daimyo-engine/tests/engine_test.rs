@@ -1293,6 +1293,10 @@ async fn schema_invalid_result_fails_with_reason_schema() {
 
     assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::Schema));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the result does not match the output schema: \"result\" is a required property")
+    );
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
@@ -1379,6 +1383,10 @@ async fn deadline_ends_the_task_in_timed_out() {
     let row = harness.terminal(&created.id).await;
     assert_eq!(row.state, TaskState::TimedOut);
     assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the deadline of 1s passed")
+    );
     // `finish` is the settle step after the revocation `terminal` waits on:
     // poll it while the engine is still running, or the shutdown abort lands
     // between revocation and finish.
@@ -1561,6 +1569,14 @@ async fn budget_overrun_is_rejected_with_402_and_a_rejected_row() {
     let _ = tx.commit().await;
     assert_eq!(rejected, 1);
     assert_eq!(reason, "budget");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let message: Option<String> =
+        sqlx::query_scalar("SELECT failure_message FROM tasks WHERE state = 'rejected'")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("message");
+    let _ = tx.commit().await;
+    assert_eq!(message, problem.detail, "the rejection names its budget");
     assert!(
         deps.metrics
             .render()
@@ -2251,6 +2267,10 @@ async fn a_vanished_backend_instance_ends_the_task_in_lost() {
 
     assert_eq!(row.state, TaskState::Lost);
     assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the task's pod disappeared")
+    );
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
@@ -2321,6 +2341,10 @@ async fn cancelling_a_running_task_ends_in_canceled() {
     let row = harness.terminal(&created.id).await;
     assert_eq!(row.state, TaskState::Canceled);
     assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert_eq!(
+        row.failure_message,
+        Some(format!("canceled by {}", harness.principal().sub()))
+    );
     // Same settle race as the deadline test: `finish` lands after the
     // revocation `terminal` waits on, so poll it before shutting down.
     poll_backend(&harness.backend, "finish", 1).await;
@@ -2403,6 +2427,10 @@ async fn cancelling_an_admitted_task_ends_it_in_canceled_without_launching() {
     let row = harness.row(&created.id).await;
     assert_eq!(row.state, TaskState::Canceled);
     assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    assert_eq!(
+        row.failure_message,
+        Some(format!("canceled by {}", harness.principal().sub()))
+    );
     assert_eq!(row.lease_owner, None);
 
     // No replica picks the task back up.
@@ -3991,6 +4019,14 @@ const CALLER: &str = "caller";
 /// Seeds [`CALLER`] and returns engine dependencies whose authorizer admits
 /// its calls (§7.4 rule 2).
 async fn seed_caller(harness: &Harness) -> Arc<daimyo_engine::EngineDeps> {
+    seed_caller_on(harness, harness.backend.clone() as Arc<dyn Backend>).await
+}
+
+/// Seeds the caller agent; the engine deps launch on `backend`.
+async fn seed_caller_on(
+    harness: &Harness,
+    backend: Arc<dyn Backend>,
+) -> Arc<daimyo_engine::EngineDeps> {
     let mut tx = harness.store.engine_tx().await.expect("tx");
     seed_agent(
         &mut tx,
@@ -4004,7 +4040,7 @@ async fn seed_caller(harness: &Harness) -> Arc<daimyo_engine::EngineDeps> {
     tx.commit().await.expect("seed caller");
     harness.deps_with_backend_and_authz(
         Duration::from_secs(30),
-        harness.backend.clone() as Arc<dyn Backend>,
+        backend,
         harness.permitting_task_invoke(),
     )
 }
@@ -4090,7 +4126,11 @@ async fn cancelling_a_task_cancels_its_calls_down_the_tree() {
     engine.await.expect("engine stops");
 
     assert_eq!(parent_row.state, TaskState::Canceled);
-    assert_eq!(parent_row.failure_message, None, "a caller's own cancel");
+    assert_eq!(
+        parent_row.failure_message,
+        Some(format!("canceled by {}", harness.principal().sub())),
+        "a caller's own cancel names its principal"
+    );
     assert_canceled_by_parent(&child_row, &parent.id, "canceled");
     assert_canceled_by_parent(&grandchild_row, &child.id, "canceled");
 }
@@ -4826,4 +4866,152 @@ async fn a_swept_file_audits_its_resource_and_operation() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "orgs/seven30/files/uploads/notes.txt");
     assert_eq!(rows[0].1, json!({"op": "expiry"}));
+}
+/// Regression (D-A3): cancelling a parent settles the calls it left admitted at
+/// once. No call launches, and none is granted a credential (§8.5).
+#[tokio::test]
+async fn cancelling_a_parent_settles_its_admitted_calls_without_launching() {
+    let harness = Harness::new(None).await;
+    let deps = seed_caller(&harness).await;
+    let admission = Admission::new(deps.clone());
+    let parent = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(CALLER, json!({"sleepMs": 60_000})),
+        )
+        .await
+        .expect("parent admitted");
+    let child = admission
+        .create_task(
+            &caller_principal(&harness, &parent.id),
+            &harness.request(AGENT, json!({})),
+        )
+        .await
+        .expect("child admitted");
+    assert_eq!(child.state, TaskState::Admitted);
+
+    // No engine runs: the call has no supervisor to launch it.
+    admission
+        .cancel(&harness.principal(), &parent.id, None)
+        .await
+        .expect("cancel");
+
+    let row = harness.row(&child.id).await;
+    assert_canceled_by_parent(&row, &parent.id, "canceled");
+    assert_eq!(row.lease_owner, None);
+    assert_eq!(harness.backend.count("start"), 0, "the call never launched");
+    assert!(
+        harness.keys.created().is_empty(),
+        "no grants were minted for the call"
+    );
+    let states: Vec<Value> = state_events(&harness, &child.id)
+        .await
+        .into_iter()
+        .map(|data| data["state"].clone())
+        .collect();
+    assert_eq!(states, vec![json!("admitted"), json!("canceled")]);
+}
+
+/// A backend whose launch of the `slow` agent's instance returns `delay` late,
+/// as a pod does while it waits for readiness (§8.3). Everything else is the
+/// recording backend.
+struct SlowLaunch {
+    inner: Arc<RecordingBackend>,
+    slow: &'static str,
+    delay: Duration,
+}
+
+#[async_trait]
+impl Backend for SlowLaunch {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let started = self.inner.start(spec).await;
+        if spec.task.agent.as_str() == self.slow {
+            tokio::time::sleep(self.delay).await;
+        }
+        started
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// Regression (D-A3): a call whose instance is still starting when its parent
+/// ends is canceled at once, not after the start returns. Its instance is
+/// finished once the launch returns, and the call never runs (§8.5).
+#[tokio::test]
+async fn a_call_still_starting_when_its_parent_ends_is_canceled_at_once() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(SlowLaunch {
+        inner: harness.backend.clone(),
+        slow: AGENT,
+        delay: Duration::from_secs(3),
+    });
+    let deps = seed_caller_on(&harness, backend as Arc<dyn Backend>).await;
+    let admission = Admission::new(deps.clone());
+    let parent = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(CALLER, json!({"sleepMs": 60_000})),
+        )
+        .await
+        .expect("parent admitted");
+    let child = admission
+        .create_task(
+            &caller_principal(&harness, &parent.id),
+            &harness.request(AGENT, json!({})),
+        )
+        .await
+        .expect("child admitted");
+
+    let (engine, shutdown) = start_engine(deps.clone());
+    harness.wait_for_state(&parent.id, TaskState::Running).await;
+    // The call's launch has begun and is waiting for its instance.
+    poll_count(|| harness.backend.count("start"), 2).await;
+
+    let ending = tokio::time::Instant::now();
+    admission
+        .cancel(&harness.principal(), &parent.id, None)
+        .await
+        .expect("cancel");
+    harness.wait_for_state(&child.id, TaskState::Canceled).await;
+    let settled = ending.elapsed();
+    assert!(
+        settled < Duration::from_secs(2),
+        "the call settled after {settled:?}, behind its launch"
+    );
+    let row = harness.row(&child.id).await;
+    assert_canceled_by_parent(&row, &parent.id, "canceled");
+
+    // The launch returns and its instance is finished; nothing else runs.
+    poll_count(|| harness.backend.count("finish"), 2).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    let states: Vec<Value> = state_events(&harness, &child.id)
+        .await
+        .into_iter()
+        .map(|data| data["state"].clone())
+        .collect();
+    assert_eq!(states, vec![json!("admitted"), json!("canceled")]);
 }

@@ -893,6 +893,11 @@ impl Guard {
                     TaskInput::Result { valid },
                     TaskPatch {
                         result: Some(result.clone()),
+                        failure_message: if valid {
+                            None
+                        } else {
+                            self.schema_failure(turn, result)
+                        },
                         ended: true,
                         ..TaskPatch::default()
                     },
@@ -1044,7 +1049,7 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        tasks::transition(
+        let transitioned = tasks::transition(
             &mut tx,
             task,
             turn.state,
@@ -1062,6 +1067,7 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
+        crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
         Ok(())
     }
@@ -1179,6 +1185,17 @@ impl Guard {
             return false;
         };
         jsonschema::validate(&operation.output_schema, result).is_ok()
+    }
+
+    /// The message of a turn result that breaks the output schema (§8.6).
+    fn schema_failure(&self, turn: &tasks::TaskRow, result: &Value) -> Option<String> {
+        let operation = turn.operation.parse::<OperationName>().ok()?;
+        let operation = self
+            .compiled
+            .operations
+            .iter()
+            .find(|op| op.name == operation)?;
+        crate::completion::schema_failure(&operation.output_schema, result)
     }
 
     /// The message the agent receives, with the session object (§11a.4).
@@ -1559,6 +1576,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         let mut lost = Vec::new();
+        let mut calls = Vec::new();
         for turn in turns {
             let (Ok(task), Ok(events)) = (turn.task_id(), turn_events(turn)) else {
                 continue;
@@ -1577,7 +1595,8 @@ impl Guard {
                 &events.state_subject(),
             )
             .await;
-            if ended.is_ok() {
+            if let Ok(transitioned) = ended {
+                calls.extend(transitioned.admitted_calls);
                 lost.push(task);
             }
         }
@@ -1587,6 +1606,7 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
+        crate::completion::settle_admitted_calls(&self.deps, &calls).await;
         for task in &lost {
             crate::completion::settle_terminal(&self.deps, task).await;
         }
@@ -2250,6 +2270,7 @@ pub(super) fn release_closed(deps: &Arc<EngineDeps>, session: SessionId, ended: 
 async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) {
     release_pod(deps, session).await;
     for task in ended {
+        crate::completion::settle_flagged_calls(deps, task).await;
         crate::completion::settle_terminal(deps, task).await;
     }
     super::transcript::archive(deps, session).await;

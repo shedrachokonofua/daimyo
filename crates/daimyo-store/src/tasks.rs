@@ -4,6 +4,8 @@
 //! `UPDATE` that also appends the task event and the outbox row in the caller's
 //! transaction (§8.1).
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
@@ -11,7 +13,7 @@ use sqlx::postgres::PgConnection;
 use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::task_sub;
-use daimyo_types::task::{FailureReason, TaskState};
+use daimyo_types::task::{FailureReason, TaskState, timeout_message};
 
 use crate::error::{Result, StoreError};
 use crate::store::{parse_enum, parse_id};
@@ -229,6 +231,9 @@ pub struct Transitioned {
     pub task: TaskRow,
     /// The sequence number assigned to `event`.
     pub sequence: i64,
+    /// Calls the transition's cascade flagged that have not launched (§8.5).
+    /// Each is still `admitted`; the caller settles it to `canceled`.
+    pub admitted_calls: Vec<TaskId>,
 }
 
 /// Filters for [`list`].
@@ -413,9 +418,31 @@ pub async fn transition(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let Some(row) = row else {
+    let Some(mut row) = row else {
         return Err(StoreError::StaleState);
     };
+
+    // A terminal failure always carries a message (§8.6): the caller's, or the
+    // reason's own when the caller gave none. The event carries the same text.
+    if to.is_terminal()
+        && let Some(reason) = reason
+        && row.failure_message.is_none()
+    {
+        let message = terminal_message(reason, row.deadline, row.created_at);
+        sqlx::query!(
+            r#"
+            UPDATE tasks SET failure_message = $2 WHERE id = $1
+            "#,
+            task.as_str(),
+            message
+        )
+        .execute(&mut *conn)
+        .await?;
+        row.failure_message = Some(message);
+    }
+    if let Some(message) = row.failure_message.as_deref().filter(|_| to.is_terminal()) {
+        event.data["message"] = Value::String(message.to_owned());
+    }
 
     // The event carries the sequence the database assigned, so SSE ids and the
     // outbox row agree (§12.5).
@@ -447,10 +474,15 @@ pub async fn transition(
 
     let sequence = row.sequence;
     let task = task_row!(row)?;
-    if let Some(ended) = ends_calls(to, reason) {
-        cancel_calls(&mut *conn, &task, ended).await?;
-    }
-    Ok(Transitioned { task, sequence })
+    let admitted_calls = match ends_calls(to, reason) {
+        Some(ended) => cancel_calls(&mut *conn, &task, ended).await?,
+        None => Vec::new(),
+    };
+    Ok(Transitioned {
+        task,
+        sequence,
+        admitted_calls,
+    })
 }
 
 /// The state a task moving to `to` ends its calls for, if the move ends them
@@ -469,6 +501,26 @@ fn ends_calls(to: TaskState, reason: Option<FailureReason>) -> Option<TaskState>
     }
 }
 
+/// The message a task that ran past its deadline carries (§8.5): the deadline
+/// it was admitted with, in whole seconds.
+pub fn deadline_message(deadline: DateTime<Utc>, created_at: DateTime<Utc>) -> String {
+    let millis = (deadline - created_at).num_milliseconds().max(0);
+    let secs = u64::try_from((millis + 500) / 1000).unwrap_or(0);
+    timeout_message(Duration::from_secs(secs))
+}
+
+/// The message a terminal failure records when its cause gave none (§8.6).
+fn terminal_message(
+    reason: FailureReason,
+    deadline: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+) -> String {
+    match reason {
+        FailureReason::Timeout => deadline_message(deadline, created_at),
+        other => other.default_message().to_owned(),
+    }
+}
+
 /// Asks every live task `parent` started through a call to cancel, because
 /// the parent ended `ended` (§7.3, §8.5).
 ///
@@ -479,12 +531,15 @@ fn ends_calls(to: TaskState, reason: Option<FailureReason>) -> Option<TaskState>
 /// their session's or run's lifecycle, so none of them is touched. Only the
 /// direct calls are flagged: each cancels its own calls when its cancel
 /// lands. A task already asked to cancel keeps the message it was asked with.
-/// Returns how many tasks were flagged.
+///
+/// Returns the flagged calls that are still `admitted`. They have no instance,
+/// so the caller settles each to `canceled` at once instead of letting it
+/// launch (§8.5).
 pub async fn cancel_calls(
     conn: &mut PgConnection,
     parent: &TaskRow,
     ended: TaskState,
-) -> Result<u64> {
+) -> Result<Vec<TaskId>> {
     let principal = task_sub(&parent.org_id, &parent.project, &parent.agent, &parent.id);
     let message = format!("parent task {} ended {ended}", parent.id);
     let active: Vec<String> = ACTIVE_STATES.iter().map(ToString::to_string).collect();
@@ -499,14 +554,49 @@ pub async fn cancel_calls(
           AND state = ANY($3::text[])
           AND session_id IS NULL
           AND trigger->>'kind' IN ('api', 'a2a', 'mcp')
+        RETURNING id, state
         "#,
         principal,
         message,
         &active
     )
-    .execute(conn)
+    .fetch_all(conn)
     .await?;
-    Ok(flagged.rows_affected())
+    let admitted = TaskState::Admitted.to_string();
+    flagged
+        .into_iter()
+        .filter(|row| row.state == admitted)
+        .map(|row| parse_id::<TaskId>("task", row.id))
+        .collect()
+}
+
+/// The calls of `parent` the cascade flagged that are still `admitted` (§8.5).
+/// A supervisor settles them when the parent ends; this finds the ones no
+/// supervisor reached.
+pub async fn flagged_admitted_calls(
+    conn: &mut PgConnection,
+    parent: &TaskRow,
+) -> Result<Vec<TaskId>> {
+    let principal = task_sub(&parent.org_id, &parent.project, &parent.agent, &parent.id);
+    let calls = sqlx::query!(
+        r#"
+        SELECT id
+        FROM tasks
+        WHERE principal = $1
+          AND state = 'admitted'
+          AND cancel_requested
+          AND ended_at IS NULL
+          AND session_id IS NULL
+          AND trigger->>'kind' IN ('api', 'a2a', 'mcp')
+        "#,
+        principal
+    )
+    .fetch_all(conn)
+    .await?;
+    calls
+        .into_iter()
+        .map(|row| parse_id::<TaskId>("task", row.id))
+        .collect()
 }
 
 /// Takes the lease on a task for `owner` until `expires_at`.
@@ -885,6 +975,28 @@ pub async fn request_cancel(conn: &mut PgConnection, task: &TaskId) -> Result<()
         WHERE id = $1
         "#,
         task.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records why the task is being canceled, when no earlier cancel recorded a
+/// reason (§8.5): an API caller's `canceled by <principal>`. A cascade's
+/// message, or an earlier caller's, is kept.
+pub async fn set_cancel_message(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    message: &str,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE tasks
+        SET cancel_message = COALESCE(cancel_message, $2), updated_at = now()
+        WHERE id = $1
+        "#,
+        task.as_str(),
+        message
     )
     .execute(conn)
     .await?;

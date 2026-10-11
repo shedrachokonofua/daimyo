@@ -158,6 +158,55 @@ impl FailureReason {
         FailureReason::Limits,
         FailureReason::Outcome,
     ];
+
+    /// The message a failure of this reason carries when its cause gave none
+    /// (§8.6). The store fills it in for every terminal failure.
+    pub fn default_message(self) -> &'static str {
+        match self {
+            FailureReason::Start => "the task could not be started",
+            FailureReason::Crash => "the agent's container crashed",
+            FailureReason::Lost => "the task's pod disappeared",
+            FailureReason::Timeout => "the task's deadline passed",
+            FailureReason::Budget => "the task's model budget is exhausted",
+            FailureReason::Schema => "the result does not match the output schema",
+            FailureReason::AgentError => "the agent reported a failure without a message",
+            FailureReason::Canceled => "the task was canceled",
+            FailureReason::Policy => "a policy denied the task",
+            FailureReason::Limits => "the task exceeded an output limit",
+            FailureReason::Outcome => "the outcome was not met",
+        }
+    }
+}
+
+/// The longest failure message kept on a task, in characters (§8.6).
+pub const FAILURE_MESSAGE_MAX_CHARS: usize = 512;
+
+/// Cuts `text` to [`FAILURE_MESSAGE_MAX_CHARS`] characters; a cut message ends in `…`.
+pub fn fit_failure_message(text: &str) -> String {
+    if text.chars().count() <= FAILURE_MESSAGE_MAX_CHARS {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(FAILURE_MESSAGE_MAX_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The message of a task that ran past its deadline of `deadline` (§8.5).
+pub fn timeout_message(deadline: std::time::Duration) -> String {
+    format!("the deadline of {} passed", human_duration(deadline))
+}
+
+/// A duration as whole hours, minutes or seconds, the way the API names
+/// deadlines (`20s`, `5m`, `2h`).
+pub fn human_duration(duration: std::time::Duration) -> String {
+    let secs = duration.as_secs();
+    if secs > 0 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs > 0 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 impl FromStr for FailureReason {
@@ -303,5 +352,44 @@ mod tests {
         assert_eq!(json, r#"{"kind":"api","by":"user:shdrch"}"#);
         let back: TriggerInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(back, info);
+    }
+
+    #[test]
+    fn every_failure_reason_has_a_specific_message() {
+        // Each reason says what happened, and no two reasons share a message.
+        let mut seen = std::collections::BTreeSet::new();
+        for reason in FailureReason::ALL {
+            let message = reason.default_message();
+            assert!(
+                message.split_whitespace().count() >= 4,
+                "{reason} says too little: {message:?}"
+            );
+            assert!(
+                seen.insert(message),
+                "{reason} repeats another reason's message"
+            );
+        }
+        assert_eq!(seen.len(), FailureReason::ALL.len());
+    }
+
+    #[test]
+    fn a_timeout_message_names_the_deadline() {
+        assert_eq!(
+            timeout_message(std::time::Duration::from_secs(20)),
+            "the deadline of 20s passed"
+        );
+        assert_eq!(
+            timeout_message(std::time::Duration::from_secs(3600)),
+            "the deadline of 1h passed"
+        );
+    }
+
+    #[test]
+    fn a_failure_message_longer_than_the_limit_is_cut() {
+        let long = "x".repeat(FAILURE_MESSAGE_MAX_CHARS + 40);
+        let cut = fit_failure_message(&long);
+        assert_eq!(cut.chars().count(), FAILURE_MESSAGE_MAX_CHARS);
+        assert!(cut.ends_with('…'));
+        assert_eq!(fit_failure_message("short"), "short");
     }
 }

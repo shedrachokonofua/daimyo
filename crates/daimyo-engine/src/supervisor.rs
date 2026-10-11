@@ -331,6 +331,11 @@ impl Supervisor {
                     .await;
             }
         };
+        // A cancel requested while the grants were minted ends the task before
+        // any instance starts (§8.5).
+        if self.cancel_requested().await? {
+            return self.cancel_unlaunched().await;
+        }
         let spec = self.launch_spec(grants, files, None, memory);
         let (handle, url) = match self.start_instance(&spec, shutdown).await? {
             Launch::Started(started) => started,
@@ -822,13 +827,14 @@ impl Supervisor {
                         Some(message),
                     )
                 } else if !self.result_valid(&result) {
+                    let message = self.schema_failure(&result);
                     (
                         TaskInput::Result { valid: false },
                         TaskPatch {
                             result: Some(result),
                             ..TaskPatch::default()
                         },
-                        None,
+                        message,
                     )
                 } else {
                     match self.grade(result, shutdown).await? {
@@ -1394,8 +1400,12 @@ impl Supervisor {
                     self.transition(TaskInput::Launched, TaskPatch::default())
                         .await?;
                 }
-                self.transition(TaskInput::StartFailed, TaskPatch::default())
-                    .await?
+                self.transition_noted(
+                    TaskInput::StartFailed,
+                    TaskPatch::default(),
+                    Some("the task's pod disappeared before the agent started".to_owned()),
+                )
+                .await?
             }
         }
         Ok(SuperviseOutcome::Terminal(self.row.state))
@@ -1448,6 +1458,13 @@ impl Supervisor {
                 None,
                 TaskInput::Cancel { deadline: false } | TaskInput::CancelDone { deadline: false },
             ) => self.cancel_message().await?,
+            (
+                None,
+                TaskInput::Cancel { deadline: true } | TaskInput::CancelDone { deadline: true },
+            ) => Some(tasks::deadline_message(
+                self.row.deadline,
+                self.row.created_at,
+            )),
             (message, _) => message,
         };
         // What the agent or the gateway said may name a key; the stored
@@ -1490,7 +1507,11 @@ impl Supervisor {
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
+        let admitted = transitioned.admitted_calls;
         self.row = transitioned.task;
+        // The calls the cascade flagged while still admitted end now, before any
+        // of them launches (§8.5).
+        crate::completion::settle_admitted_calls(&self.deps, &admitted).await;
         if to.is_terminal() {
             // The lease dies with the task: adoption must never read a terminal
             // row back as live work, and the supervisor's own renewal task
@@ -1743,6 +1764,17 @@ impl Supervisor {
             return false;
         };
         jsonschema::validate(&operation.output_schema, result).is_ok()
+    }
+
+    /// The message of a result that breaks the output schema (§8.6).
+    fn schema_failure(&self, result: &Value) -> Option<String> {
+        let operation = self.context_operation();
+        let operation = self
+            .compiled
+            .operations
+            .iter()
+            .find(|op| op.name == operation)?;
+        crate::completion::schema_failure(&operation.output_schema, result)
     }
 
     /// The launch spec for this task.

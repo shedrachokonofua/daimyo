@@ -22,7 +22,7 @@ use daimyo_types::crd::{OrgSpec, ProjectSpec};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::task::{FailureReason, TaskState, TriggerKind};
+use daimyo_types::task::{FailureReason, TaskState, TriggerKind, human_duration};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::{Value, json};
@@ -439,6 +439,10 @@ impl Admission {
         tasks::request_cancel(&mut tx, task)
             .await
             .map_err(unavailable)?;
+        // The caller's own cancel is the reason (§8.5); a cascade's message stays.
+        tasks::set_cancel_message(&mut tx, task, &format!("canceled by {}", principal.sub()))
+            .await
+            .map_err(unavailable)?;
         let ended = if matches!(row.state, TaskState::Pending | TaskState::Admitted) {
             cancel_unlaunched(&mut tx, task, &row, &view).await?
         } else {
@@ -461,9 +465,10 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
-        let Some(ended) = ended else {
+        let Some((ended, admitted)) = ended else {
             return Ok(view);
         };
+        crate::completion::settle_admitted_calls(&self.deps, &admitted).await;
         crate::completion::finish_task(&self.deps, &ended).await;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let view = load_view(&mut tx, task).await?;
@@ -632,27 +637,36 @@ fn scope_agent(agent: &Option<AgentName>) -> AgentName {
 
 /// Ends a task that never launched in `canceled` (§8.1) and drops its lease.
 ///
-/// `None` when a replica moved the task on concurrently: it is starting now,
-/// and its supervisor acts on the recorded cancel request instead.
+/// The message is the cancel's own (`canceled by <principal>`, or a cascade's),
+/// else the reason's default. `None` when a replica moved the task on
+/// concurrently: it is starting now, and its supervisor acts on the recorded
+/// cancel request instead. Otherwise returns the task and the calls the cascade
+/// flagged while still admitted, for the caller to settle.
 async fn cancel_unlaunched(
     conn: &mut PgConnection,
     task: &TaskId,
     row: &tasks::TaskRow,
     view: &TaskView,
-) -> Result<Option<tasks::TaskRow>, Problem> {
+) -> Result<Option<(tasks::TaskRow, Vec<TaskId>)>, Problem> {
     let (to, reason) = next_state(row.state, TaskInput::Cancel { deadline: false })
         .expect("a task that never launched cancels");
+    let message = tasks::cancel_message(conn, task)
+        .await
+        .map_err(unavailable)?
+        .unwrap_or_else(|| FailureReason::Canceled.default_message().to_owned());
     let events = TaskEvents::new(&view.org, &view.project, &view.agent, task);
     let patch = TaskPatch {
         failure_reason: reason,
+        failure_message: Some(message.clone()),
         ended: true,
         ..TaskPatch::default()
     };
-    let event = events.state(to, reason);
+    let mut event = events.state(to, reason);
+    event.data["message"] = json!(message);
     let subject = events.state_subject();
-    let ended =
+    let transitioned =
         match tasks::transition(conn, task, row.state, to, reason, patch, event, &subject).await {
-            Ok(transitioned) => transitioned.task,
+            Ok(transitioned) => transitioned,
             Err(StoreError::StaleState) => return Ok(None),
             Err(err) => return Err(unavailable(err)),
         };
@@ -661,7 +675,7 @@ async fn cancel_unlaunched(
             .await
             .map_err(unavailable)?;
     }
-    Ok(Some(ended))
+    Ok(Some((transitioned.task, transitioned.admitted_calls)))
 }
 
 /// Authorizes `action` on the task the row describes, against the row's org.
@@ -857,18 +871,6 @@ fn invalid_deadline(message: String) -> Problem {
             "errors",
             json!([{ "field": "deadline", "message": message }]),
         )
-}
-
-/// `d` in the largest whole unit of h, m or s, as deadlines are written.
-fn human_duration(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs > 0 && secs.is_multiple_of(3600) {
-        format!("{}h", secs / 3600)
-    } else if secs > 0 && secs.is_multiple_of(60) {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
-    }
 }
 
 /// The hash an idempotency key is bound to: everything that selects and shapes

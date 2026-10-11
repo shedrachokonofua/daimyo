@@ -22,7 +22,8 @@ use daimyo_config::CompiledRevision;
 use daimyo_store::ledger::{LedgerRow, ProvisionalRow};
 use daimyo_store::tasks::{self, TaskRow};
 use daimyo_types::contract::TaskContext;
-use daimyo_types::ids::TaskId;
+use daimyo_types::ids::{AgentName, ProjectName, TaskId};
+use daimyo_types::task::{FailureReason, TaskState, fit_failure_message};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use sqlx::postgres::PgConnection;
@@ -83,6 +84,125 @@ pub(crate) async fn finish_task(deps: &Arc<EngineDeps>, row: &TaskRow) {
     {
         hook.on_task_terminal(&row.id).await;
     }
+}
+
+/// Settles the admitted calls a transition's cascade flagged (§8.5).
+///
+/// A call still `admitted` has no instance: it ends `canceled` at once with the
+/// cascade's message, and nothing launches for it. A call that moved on is left
+/// to its supervisor, which reads the flag.
+pub(crate) async fn settle_admitted_calls(deps: &Arc<EngineDeps>, calls: &[TaskId]) {
+    for call in calls {
+        match settle_admitted_call(deps, call).await {
+            Ok(Some(row)) => finish_task(deps, &row).await,
+            Ok(None) => {}
+            Err(err) => {
+                warn!(%call, error = %err, "settling an admitted call failed; its supervisor will cancel it");
+            }
+        }
+    }
+}
+
+/// Moves one admitted call to `canceled`; `None` when it is no longer admitted.
+async fn settle_admitted_call(
+    deps: &Arc<EngineDeps>,
+    call: &TaskId,
+) -> Result<Option<TaskRow>, String> {
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let Some(row) = tasks::get(&mut tx, call)
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    if row.state != TaskState::Admitted {
+        return Ok(None);
+    }
+    let message = tasks::cancel_message(&mut tx, call)
+        .await
+        .map_err(|err| err.to_string())?
+        .unwrap_or_else(|| FailureReason::Canceled.default_message().to_owned());
+    let events = crate::events::TaskEvents::new(
+        &row.org().map_err(|err| err.to_string())?,
+        &ProjectName::new(row.project.clone()).map_err(|err| err.to_string())?,
+        &AgentName::new(row.agent.clone()).map_err(|err| err.to_string())?,
+        call,
+    );
+    let patch = tasks::TaskPatch {
+        failure_reason: Some(FailureReason::Canceled),
+        failure_message: Some(message.clone()),
+        ended: true,
+        ..tasks::TaskPatch::default()
+    };
+    let mut event = events.state(TaskState::Canceled, Some(FailureReason::Canceled));
+    event.data["message"] = serde_json::Value::String(message);
+    let subject = events.state_subject();
+    let transitioned = match tasks::transition(
+        &mut tx,
+        call,
+        TaskState::Admitted,
+        TaskState::Canceled,
+        Some(FailureReason::Canceled),
+        patch,
+        event,
+        &subject,
+    )
+    .await
+    {
+        Ok(transitioned) => transitioned,
+        // The row moved on since it was read: its supervisor reads the flag.
+        Err(daimyo_store::StoreError::StaleState) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    if let Some(owner) = &row.lease_owner {
+        tasks::release_lease(&mut tx, call, owner)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    tx.commit().await.map_err(|err| err.to_string())?;
+    Ok(Some(transitioned.task))
+}
+
+/// Settles the admitted calls a parent left flagged, once its own transition
+/// has committed (§8.5). Used where the parent's end is written without a
+/// settle of its calls.
+pub(crate) async fn settle_flagged_calls(deps: &Arc<EngineDeps>, parent: &TaskId) {
+    let Some(row) = load_row(deps, parent).await else {
+        return;
+    };
+    let calls = match deps.store.engine_tx().await {
+        Ok(mut tx) => {
+            let calls = tasks::flagged_admitted_calls(&mut tx, &row).await;
+            let _ = tx.commit().await;
+            calls
+        }
+        Err(err) => Err(err),
+    };
+    match calls {
+        Ok(calls) => settle_admitted_calls(deps, &calls).await,
+        Err(err) => warn!(%parent, error = %err, "reading the flagged calls failed"),
+    }
+}
+
+/// The message of a result that breaks an output schema (§8.6): the first rule
+/// it breaks and where, truncated to the failure-message limit. `None` when the
+/// result satisfies the schema.
+pub(crate) fn schema_failure(
+    schema: &serde_json::Value,
+    result: &serde_json::Value,
+) -> Option<String> {
+    let err = jsonschema::validate(schema, result).err()?;
+    let at = err.instance_path().to_string();
+    let message = if at.is_empty() {
+        format!("the result does not match the output schema: {err}")
+    } else {
+        format!("the result does not match the output schema: {err} at {at}")
+    };
+    Some(fit_failure_message(&message))
 }
 
 /// Releases what a supervisor holds after another writer ended its task.
