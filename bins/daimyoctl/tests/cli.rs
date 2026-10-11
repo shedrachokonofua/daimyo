@@ -27,6 +27,64 @@ fn parse(args: &[&str]) -> Cli {
     Cli::try_parse_from(argv).expect("the arguments parse")
 }
 
+#[tokio::test]
+async fn file_and_memory_lists_forward_opaque_cursors() {
+    use axum::extract::Query;
+    use daimyoctl::{FilesAction, MemoryAction};
+    use std::collections::HashMap;
+
+    async fn page(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+        assert_eq!(
+            query.get("cursor").map(String::as_str),
+            Some("opaque+/=&?% cursor")
+        );
+        assert_eq!(query.get("limit").map(String::as_str), Some("100"));
+        Json(json!({"items": [], "nextCursor": "next+/="}))
+    }
+
+    let cursor = "opaque+/=&?% cursor";
+    let app = Router::new()
+        .route("/v1/orgs/qa/files", get(page))
+        .route("/v1/memory-stores/notes/memories", get(page))
+        .route("/v1/memory-stores/notes/versions", get(page));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let client = Client::new(ClientConfig {
+        server: format!("http://{address}"),
+        token: None,
+    })
+    .unwrap();
+
+    for args in [
+        vec!["files", "ls", "--cursor", cursor],
+        vec!["memory", "ls", "notes", "--cursor", cursor],
+        vec!["memory", "log", "notes", "--cursor", cursor],
+    ] {
+        let result = match parse(&args).command {
+            Command::Files { action } => {
+                assert!(matches!(
+                    &action,
+                    FilesAction::Ls { limit: 100, cursor: Some(value), .. } if value == cursor
+                ));
+                daimyoctl::commands::files(&client, action, Some("qa"), Format::Json).await
+            }
+            Command::Memory { action } => {
+                assert!(matches!(
+                    &action,
+                    MemoryAction::Ls { limit: 100, cursor: Some(value), .. }
+                    | MemoryAction::Log { limit: 100, cursor: Some(value), .. } if value == cursor
+                ));
+                daimyoctl::commands::memory(&client, action, Some("qa"), Format::Json).await
+            }
+            _ => panic!("expected a file or memory list"),
+        };
+        assert_eq!(result.unwrap(), std::process::ExitCode::SUCCESS);
+    }
+}
+
 #[test]
 fn every_section_14_4_subcommand_parses() {
     // The subcommand `--org` overrides the (absent) global.

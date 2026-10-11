@@ -1454,10 +1454,7 @@ pub async fn audit(
     match action {
         AuditAction::Verify { org } => {
             let org = crate::resolve_org(org, global_org)?;
-            let doc: AuditVerifyDoc = client
-                .get(&format!("/v1/orgs/{org}/audit:verify"))
-                .await
-                .with_context(|| format!("the audit chain of {org} could not be verified"))?;
+            let doc: AuditVerifyDoc = client.get(&format!("/v1/orgs/{org}/audit:verify")).await?;
             if format == Format::Json {
                 print_json(&doc, format);
             } else if let Some(broken) = &doc.broken {
@@ -1627,16 +1624,19 @@ pub async fn files(
             org: action_org,
             prefix,
             limit,
+            cursor,
         } => {
             let org = crate::resolve_org(action_org, org)?;
-            let page: Page<FileDoc> = client
-                .get(&format!(
-                    "/v1/orgs/{org}/files?prefix={}&limit={limit}",
-                    url_encode(&prefix)
-                ))
-                .await?;
+            let mut query = format!(
+                "/v1/orgs/{org}/files?prefix={}&limit={limit}",
+                url_encode(&prefix)
+            );
+            if let Some(cursor) = cursor {
+                query.push_str(&format!("&cursor={}", url_encode(&cursor)));
+            }
+            let page: Page<FileDoc> = client.get(&query).await?;
             print(
-                &Page::from_items(page.items),
+                &page,
                 &[
                     ("KEY", |row: &FileDoc| row.key.clone()),
                     ("OWNER", |row: &FileDoc| row.owner.clone()),
@@ -1651,6 +1651,11 @@ pub async fn files(
                 ],
                 format,
             );
+            if format == Format::Table
+                && let Some(cursor) = &page.next_cursor
+            {
+                eprintln!("next cursor: {cursor}");
+            }
         }
         FilesAction::Put {
             org: action_org,
@@ -1825,6 +1830,7 @@ pub async fn memory(
             path,
             depth,
             limit,
+            cursor,
         } => {
             let org = crate::resolve_org(action_org, org)?;
             let mut query = format!("org={org}&limit={limit}");
@@ -1834,11 +1840,14 @@ pub async fn memory(
             if let Some(depth) = depth {
                 query.push_str(&format!("&depth={depth}"));
             }
+            if let Some(cursor) = cursor {
+                query.push_str(&format!("&cursor={}", url_encode(&cursor)));
+            }
             let page: Page<MemoryDoc> = client
                 .get(&format!("/v1/memory-stores/{store}/memories?{query}"))
                 .await?;
             print(
-                &Page::from_items(page.items),
+                &page,
                 &[
                     ("PATH", |row: &MemoryDoc| row.path.clone()),
                     ("VERSION", |row: &MemoryDoc| row.version.to_string()),
@@ -1848,6 +1857,11 @@ pub async fn memory(
                 ],
                 format,
             );
+            if format == Format::Table
+                && let Some(cursor) = &page.next_cursor
+            {
+                eprintln!("next cursor: {cursor}");
+            }
         }
         MemoryAction::Cat {
             org: action_org,
@@ -1907,17 +1921,21 @@ pub async fn memory(
             store,
             path,
             limit,
+            cursor,
         } => {
             let org = crate::resolve_org(action_org, org)?;
             let mut query = format!("org={org}&limit={limit}");
             if let Some(path) = &path {
                 query.push_str(&format!("&path={}", url_encode(path)));
             }
+            if let Some(cursor) = cursor {
+                query.push_str(&format!("&cursor={}", url_encode(&cursor)));
+            }
             let page: Page<MemoryDoc> = client
                 .get(&format!("/v1/memory-stores/{store}/versions?{query}"))
                 .await?;
             print(
-                &Page::from_items(page.items),
+                &page,
                 &[
                     ("PATH", |row: &MemoryDoc| row.path.clone()),
                     ("VERSION", |row: &MemoryDoc| row.version.to_string()),
@@ -1930,6 +1948,11 @@ pub async fn memory(
                 ],
                 format,
             );
+            if format == Format::Table
+                && let Some(cursor) = &page.next_cursor
+            {
+                eprintln!("next cursor: {cursor}");
+            }
         }
         MemoryAction::Restore {
             org: action_org,

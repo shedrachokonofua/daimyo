@@ -599,6 +599,9 @@ pub enum FilesAction {
         /// How many rows to return.
         #[arg(long, default_value = "100")]
         limit: i64,
+        /// Resume from this cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Upload a local file.
     Put {
@@ -661,6 +664,9 @@ pub enum MemoryAction {
         /// How many rows to return.
         #[arg(long, default_value = "100")]
         limit: i64,
+        /// Resume from this cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Read one document to stdout.
     Cat {
@@ -701,6 +707,9 @@ pub enum MemoryAction {
         /// How many rows to return.
         #[arg(long, default_value = "100")]
         limit: i64,
+        /// Resume from this cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Restore one version as the new current version.
     Restore {

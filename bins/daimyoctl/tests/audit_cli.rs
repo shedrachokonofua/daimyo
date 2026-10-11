@@ -4,6 +4,8 @@
 use std::net::SocketAddr;
 
 use axum::extract::Path;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use clap::Parser;
@@ -42,6 +44,20 @@ async fn mock_api() -> String {
     let app = Router::new().route(
         "/v1/orgs/{org}/audit:verify",
         get(|Path(org): Path<String>| async move {
+            if let Ok(status) = org.parse::<u16>() {
+                return (
+                    StatusCode::from_u16(status).unwrap(),
+                    [("content-type", "application/problem+json")],
+                    json!({
+                        "title": "policy-denied",
+                        "detail": "audit::verify is not permitted",
+                        "status": status,
+                        "type": "urn:daimyo:problem:policy-denied",
+                    })
+                    .to_string(),
+                )
+                    .into_response();
+            }
             if org == "tampered" {
                 Json(json!({
                     "ok": false,
@@ -51,6 +67,7 @@ async fn mock_api() -> String {
             } else {
                 Json(json!({"ok": true, "records": 5}))
             }
+            .into_response()
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -94,4 +111,30 @@ async fn audit_verify_exits_non_zero_on_a_broken_chain() {
     .await
     .expect("verify answers");
     assert_eq!(broken, std::process::ExitCode::FAILURE);
+}
+
+#[tokio::test]
+async fn audit_verify_preserves_problem_status_title_and_detail() {
+    let client = Client::new(ClientConfig {
+        server: mock_api().await,
+        token: Some("token".to_owned()),
+    })
+    .expect("client builds");
+
+    for status in [400, 403, 500] {
+        let error = daimyoctl::commands::audit(
+            &client,
+            AuditAction::Verify {
+                org: Some(status.to_string()),
+            },
+            None,
+            Format::Table,
+        )
+        .await
+        .expect_err("a problem response fails verification")
+        .to_string();
+        assert!(error.contains(&status.to_string()), "{error}");
+        assert!(error.contains("policy-denied"), "{error}");
+        assert!(error.contains("audit::verify is not permitted"), "{error}");
+    }
 }
