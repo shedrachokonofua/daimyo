@@ -1266,6 +1266,9 @@ async fn tool_approval_sweep_expiry_and_owner_cancel_are_audited_once() {
                 session_id: None,
                 files: json!([]),
                 outcome: None,
+                endpoint: None,
+                config_version: 0,
+                fingerprint: None,
             },
         )
         .await

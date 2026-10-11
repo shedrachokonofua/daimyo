@@ -1229,7 +1229,13 @@ mod tests {
             .find(|m| m["name"] == "openbao-token")
             .expect("the openbao-token mount")
             .clone();
-        let init = server["initContainers"][0]["volumeMounts"]
+        let render_config = server["initContainers"]
+            .as_sequence()
+            .expect("init containers")
+            .iter()
+            .find(|c| c["name"] == "render-config")
+            .expect("render-config init container");
+        let init = render_config["volumeMounts"]
             .as_sequence()
             .expect("init mounts");
         assert!(

@@ -1811,6 +1811,9 @@ async fn a_session_turns_writes_are_attributed_to_the_session_and_turn() {
             session_id: Some(session.as_str().to_owned()),
             files: json!([]),
             outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: None,
         },
     )
     .await
