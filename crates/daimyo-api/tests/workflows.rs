@@ -490,9 +490,17 @@ async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
             r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
         ),
     ] {
-        daimyo_store::policies::upsert(&mut tx, org.as_str(), name, None, text, 1)
-            .await
-            .expect("the policy is written");
+        daimyo_store::policies::upsert(
+            &mut tx,
+            org.as_str(),
+            name,
+            None,
+            text,
+            chrono::Utc::now(),
+            1,
+        )
+        .await
+        .expect("the policy is written");
     }
     tx.commit().await.expect("the org transaction commits");
 

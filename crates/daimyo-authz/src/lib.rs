@@ -28,11 +28,14 @@ use daimyo_store::audit::{self, AuditRecord};
 use daimyo_store::{Store, StoreError};
 use daimyo_types::principal::{Actor, Principal};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// The Cedar schema covering every §7.4 entity and action.
 const SCHEMA: &str = include_str!("../schema.cedarschema");
 /// The baseline policies implementing §7.4 rules 1–3 and the default permits.
 const BASELINE: &str = include_str!("../baseline.cedar");
+/// The holder [`PolicyConflict`] names for a baseline policy id.
+const BASELINE_HOLDER: &str = "baseline";
 
 /// The outcome of one authorization request.
 ///
@@ -58,7 +61,9 @@ pub struct Authorizer {
 }
 
 impl Authorizer {
-    /// Builds an authorizer from an org's policies.
+    /// Builds an authorizer from one policy set, strictly: a policy id
+    /// claimed twice anywhere in the set is an error. Org loads use
+    /// [`Authorizer::for_org`]; this validates one `Policy` CR on its own.
     ///
     /// Each pair is the `Policy` resource's name and its Cedar text. The text
     /// is parsed as a Cedar policy *set*: it may hold several `permit` /
@@ -78,29 +83,52 @@ impl Authorizer {
     /// Returns [`AuthzError`] when a policy fails to parse, collides with a
     /// baseline or another org policy id, or fails schema validation.
     pub fn new(org_policies: &[(String, String)]) -> Result<Self, AuthzError> {
+        Self::load(org_policies, Collisions::Reject)
+    }
+
+    /// Builds an org's authorizer from its `Policy` resources, in order.
+    ///
+    /// The pairs are the CRs' names and Cedar texts, ordered by creation time
+    /// then by name: the order the store and the controller both use. A CR
+    /// whose policy id is already claimed by a baseline policy or by an
+    /// earlier CR is left out and the rest of the org loads, so one colliding
+    /// CR cannot fail every request of its org. [`policy_conflicts`] names the
+    /// CRs left out. Parse and schema errors still fail the load.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthzError`] when a policy fails to parse, repeats an id
+    /// within itself, or fails schema validation.
+    pub fn for_org(org_policies: &[(String, String)]) -> Result<Self, AuthzError> {
+        Self::load(org_policies, Collisions::LeaveOut)
+    }
+
+    fn load(org_policies: &[(String, String)], collisions: Collisions) -> Result<Self, AuthzError> {
         let (schema, _) = Schema::from_cedarschema_str(SCHEMA).map_err(Box::new)?;
         let mut policies = PolicySet::default();
+        let mut claims = baseline_claims();
         for policy in baseline_policies() {
             policies
                 .add(policy)
                 .expect("baseline policies have unique ids and parse");
         }
-        for (id, text) in org_policies {
-            for policy in parse_org_policy(id, text)? {
+        for (name, text) in org_policies {
+            let statements = parse_org_policy(name, text)?;
+            if collisions == Collisions::LeaveOut && first_claim(&statements, &claims).is_some() {
+                continue;
+            }
+            for policy in statements {
                 let statement_id = policy.id().to_string();
                 policies
                     .add(policy)
                     .map_err(|source| AuthzError::PolicySet {
-                        id: statement_id,
+                        id: statement_id.clone(),
                         source: Box::new(source),
                     })?;
+                claims.insert(statement_id, name.clone());
             }
         }
-        let result = Validator::new(schema.clone())
-            .validate(&policies, cedar_policy::ValidationMode::Strict);
-        if let Some(error) = result.validation_errors().next() {
-            return Err(AuthzError::invalid(error));
-        }
+        validate(&schema, &policies)?;
         Ok(Self {
             schema,
             policies,
@@ -181,6 +209,54 @@ impl Authorizer {
     }
 }
 
+/// A `Policy` CR that [`Authorizer::for_org`] leaves out of its org's set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyConflict {
+    /// The CR left out.
+    pub name: String,
+    /// The policy id the CR claims that is already taken.
+    pub policy_id: String,
+    /// The CR holding the id, or `baseline` for a baseline policy.
+    pub holder: String,
+}
+
+/// Lists the CRs of an org that [`Authorizer::for_org`] leaves out.
+///
+/// Takes the same ordered pairs as [`Authorizer::for_org`]. A CR that fails to
+/// parse or does not validate on its own is not part of the set, so it claims
+/// no ids and is not listed here: its own validation reports it instead.
+///
+/// # Errors
+///
+/// Returns [`AuthzError::Schema`] when the embedded schema fails to parse.
+pub fn policy_conflicts(
+    org_policies: &[(String, String)],
+) -> Result<Vec<PolicyConflict>, AuthzError> {
+    let (schema, _) = Schema::from_cedarschema_str(SCHEMA).map_err(Box::new)?;
+    let mut claims = baseline_claims();
+    let mut conflicts = Vec::new();
+    for (name, text) in org_policies {
+        let Ok(statements) = parse_org_policy(name, text) else {
+            continue;
+        };
+        if let Some((policy_id, holder)) = first_claim(&statements, &claims) {
+            conflicts.push(PolicyConflict {
+                name: name.clone(),
+                policy_id,
+                holder,
+            });
+            continue;
+        }
+        if !valid_alone(&schema, &statements) {
+            continue;
+        }
+        for policy in &statements {
+            claims.insert(policy.id().to_string(), name.clone());
+        }
+    }
+    Ok(conflicts)
+}
+
 /// The `act` chain recorded for `principal`, on its audit records and on the
 /// tasks it creates.
 ///
@@ -247,6 +323,59 @@ fn baseline_policies() -> Vec<Policy> {
             policy.new_id(PolicyId::new(id))
         })
         .collect()
+}
+
+/// The ids the baseline policies hold, each claimed by [`BASELINE_HOLDER`].
+fn baseline_claims() -> HashMap<String, String> {
+    baseline_policies()
+        .iter()
+        .map(|policy| (policy.id().to_string(), BASELINE_HOLDER.to_owned()))
+        .collect()
+}
+
+/// The first policy id of `statements` already in `claims`, with its holder.
+fn first_claim(
+    statements: &[Policy],
+    claims: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    statements.iter().find_map(|policy| {
+        let id = policy.id().to_string();
+        let holder = claims.get(&id)?.clone();
+        Some((id, holder))
+    })
+}
+
+/// Validates `policies` against `schema` in strict mode.
+fn validate(schema: &Schema, policies: &PolicySet) -> Result<(), AuthzError> {
+    let result =
+        Validator::new(schema.clone()).validate(policies, cedar_policy::ValidationMode::Strict);
+    match result.validation_errors().next() {
+        Some(error) => Err(AuthzError::invalid(error)),
+        None => Ok(()),
+    }
+}
+
+/// Whether `statements` validate on their own, alongside the baseline.
+fn valid_alone(schema: &Schema, statements: &[Policy]) -> bool {
+    let mut set = PolicySet::default();
+    for policy in baseline_policies()
+        .into_iter()
+        .chain(statements.iter().cloned())
+    {
+        if set.add(policy).is_err() {
+            return false;
+        }
+    }
+    validate(schema, &set).is_ok()
+}
+
+/// What [`Authorizer::load`] does with a policy id that is already claimed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Collisions {
+    /// Any collision is an error.
+    Reject,
+    /// The CR holding the colliding statement is left out.
+    LeaveOut,
 }
 
 impl std::fmt::Debug for Authorizer {

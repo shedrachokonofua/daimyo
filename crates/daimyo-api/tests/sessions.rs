@@ -705,7 +705,7 @@ async fn add_policy(fixture: &Fixture, name: &str, text: &str) {
         .org_tx(&org)
         .await
         .expect("an org transaction");
-    daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, 1)
+    daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, chrono::Utc::now(), 1)
         .await
         .expect("the policy is written");
     tx.commit().await.expect("the policy commits");

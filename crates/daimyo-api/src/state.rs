@@ -521,7 +521,7 @@ impl AuthzSource for StoreAuthz {
             .map_err(unavailable_store)?;
         let policies: Vec<(String, String)> =
             rows.into_iter().map(|row| (row.name, row.text)).collect();
-        Authorizer::new(&policies)
+        Authorizer::for_org(&policies)
             .map(Arc::new)
             .map_err(|err| unavailable(format!("org policies failed to load: {err}")))
     }

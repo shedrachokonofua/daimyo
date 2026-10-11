@@ -1072,10 +1072,10 @@ fn apply_policy_owned(
     store: Store,
     client: kube::Client,
     policy: Policy,
-    _config: ControllerConfig,
+    config: ControllerConfig,
 ) -> WatchFut {
     Box::pin(async move {
-        apply_policy(&store, client, &policy).await?;
+        apply_policy(&store, client, &policy, &config.instance).await?;
         Ok(Settled::Done)
     })
 }
@@ -1135,6 +1135,10 @@ fn object_key<K: Resource>(object: &K) -> ObjectKey {
 pub trait Mirrored: Resource<DynamicType = ()> {
     /// The store's name for this kind's rows.
     const KIND: MirroredKind;
+    /// Whether an object's status can depend on the other objects of its kind
+    /// in its namespace (a policy id conflict, §7.4). A created, changed or
+    /// removed object then also reconciles its namespace's siblings.
+    const SIBLINGS_DEPEND: bool = false;
 }
 
 impl Mirrored for Org {
@@ -1157,6 +1161,8 @@ impl Mirrored for Workflow {
 }
 impl Mirrored for Policy {
     const KIND: MirroredKind = MirroredKind::Policy;
+    /// A policy id conflict depends on the org's other policies (§7.4).
+    const SIBLINGS_DEPEND: bool = true;
 }
 
 /// The `(org, name)` the store mirrors the object `key` under: a
@@ -1406,6 +1412,51 @@ where
     Ok(watcher::watcher(api, watcher_config(instance)?))
 }
 
+/// Records `key`'s namespace for a sibling refresh, when `K`'s objects depend
+/// on each other (see [`Mirrored::SIBLINGS_DEPEND`]).
+fn mark_siblings<K: Mirrored>(siblings: &mut HashSet<String>, key: &ObjectKey) {
+    if K::SIBLINGS_DEPEND
+        && let Some(namespace) = &key.0
+    {
+        siblings.insert(namespace.clone());
+    }
+}
+
+/// Lists this instance's `K` objects in each namespace of `pending`, the
+/// siblings a reconcile must refresh. A namespace that lists is taken out of
+/// `pending`; one that fails stays in. Returns the objects listed and the
+/// error that stopped the listing, if any.
+async fn list_siblings<K>(
+    client: &kube::Client,
+    instance: &str,
+    pending: &mut HashSet<String>,
+) -> (Vec<Watched<K>>, Result<(), ControllerError>)
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let params = match instance_selector(instance) {
+        Ok(selector) => ListParams::default().labels(&selector),
+        Err(err) => return (Vec::new(), Err(err)),
+    };
+    let mut objects = Vec::new();
+    for namespace in pending.clone() {
+        let api: Api<Watched<K>> = Api::namespaced_with(client.clone(), &namespace, &());
+        match api.list(&params).await {
+            Ok(list) => {
+                objects.extend(list.items);
+                pending.remove(&namespace);
+            }
+            Err(err) => return (objects, Err(err.into())),
+        }
+    }
+    (objects, Ok(()))
+}
+
 /// Watches one kind of this install's CRs and reconciles each admitted event.
 ///
 /// Reconciles that fail or settle [`Settled::Waiting`] are retried with
@@ -1436,25 +1487,33 @@ where
     let mut listing = false;
     // `(attempt, due)` of the pending resync, if any.
     let mut resync: Option<(u32, Instant)> = None;
+    // Namespaces whose siblings a reconcile must refresh (see `Mirrored`).
+    let mut siblings: HashSet<String> = HashSet::new();
     loop {
         let next = match (queue.next_due(), resync) {
             (Some(due), Some((_, resync_due))) => Some(due.min(resync_due)),
             (due, resync) => due.or(resync.map(|(_, due)| due)),
         };
-        let batch = tokio::select! {
+        let mut batch = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             () = sleep_until(next) => queue.take_due(Instant::now()),
             event = stream.next() => {
                 let Some(event) = event else { return Ok(()) };
                 match event {
                     Ok(Event::Apply(object) | Event::InitApply(object)) => {
-                        live.insert(object_key(&object));
-                        queue.observe(object).into_iter().collect()
+                        let key = object_key(&object);
+                        live.insert(key.clone());
+                        let changed = queue.observe(object);
+                        if changed.is_some() && !listing {
+                            mark_siblings::<K>(&mut siblings, &key);
+                        }
+                        changed.into_iter().collect()
                     }
                     Ok(Event::Delete(object)) => {
                         let key = object_key(&object);
                         live.remove(&key);
                         queue.delete(&object);
+                        mark_siblings::<K>(&mut siblings, &key);
                         if let Err(err) = remove_deleted::<K>(&store, &key).await {
                             tracing::warn!(
                                 kind = %K::kind(&()),
@@ -1493,6 +1552,14 @@ where
         {
             resync = match resync_deleted::<K>(&store, &live).await {
                 Ok(removed) => {
+                    if K::SIBLINGS_DEPEND {
+                        siblings.extend(
+                            removed
+                                .iter()
+                                .filter_map(|(org, _)| OrgName::new(org).ok())
+                                .map(|org| config_namespace(&org)),
+                        );
+                    }
                     for (org, name) in removed {
                         tracing::info!(
                             kind = %K::kind(&()),
@@ -1509,6 +1576,26 @@ where
                     Some((attempt, Instant::now() + retry_delay(attempt)))
                 }
             };
+        }
+        // A change can alter the status of its namespace's other objects (see
+        // `Mirrored::SIBLINGS_DEPEND`): refresh them, except those already queued.
+        if !siblings.is_empty() && !listing {
+            let (refreshed, outcome) =
+                list_siblings::<K>(&client, &config.instance, &mut siblings).await;
+            let queued: HashSet<ObjectKey> = batch.iter().map(object_key).collect();
+            batch.extend(
+                refreshed
+                    .into_iter()
+                    .filter(|object| !queued.contains(&object_key(object))),
+            );
+            if let Err(err) = outcome {
+                tracing::warn!(
+                    kind = %K::kind(&()),
+                    error = %err,
+                    "listing a policy's siblings failed; retrying"
+                );
+                resync.get_or_insert((1, Instant::now() + retry_delay(1)));
+            }
         }
         for object in batch {
             let result = match &object {
@@ -1976,20 +2063,24 @@ pub async fn apply_workflow(
     Ok(settled)
 }
 
-/// Mirrors one policy's Cedar text for `AuthzSource` (§6.1).
+/// Mirrors one policy's Cedar text for `AuthzSource` (§6.1, §7.4).
 ///
-/// Text that [`daimyo_authz::Authorizer::new`] rejects is not stored, and the
-/// status is `Ready=False` with reason `PolicyInvalid`. A previously mirrored
-/// generation stays in place until a valid one replaces it.
+/// Text that does not validate on its own is not stored, and the status is
+/// `Ready=False` with reason `PolicyInvalid`. A previously mirrored generation
+/// stays in place until a valid one replaces it. A valid CR whose policy id an
+/// earlier CR of its org holds is stored too, with status `Ready=False` and
+/// reason `PolicyIdConflict`: the org's authorizer leaves it out.
 pub async fn apply_policy(
     store: &Store,
     client: kube::Client,
     policy: &Policy,
+    instance: &str,
 ) -> Result<(), ControllerError> {
     let namespace = policy.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
     let name = policy.name_any();
     let generation = policy.metadata.generation.unwrap_or(1);
+    let api: Api<Policy> = Api::namespaced(client, &namespace);
     let status = if let Some(invalid) = crate::cel::validate_policy(&policy.spec) {
         status_from(&[invalid])
     } else {
@@ -2000,15 +2091,71 @@ pub async fn apply_policy(
             &name,
             policy.spec.project.as_deref(),
             &policy.spec.text,
+            creation_time(policy),
             generation,
         )
         .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        ready_status("policy mirrored")
+        let siblings = api
+            .list(&ListParams::default().labels(&instance_selector(instance)?))
+            .await?
+            .items;
+        match policy_id_conflict(&name, &siblings) {
+            Some(conflict) => status_from(&[conflict]),
+            None => ready_status("policy mirrored"),
+        }
     };
-    let api: Api<Policy> = Api::namespaced(client, &namespace);
     patch_status(&api, &name, policy.status.as_ref(), status).await?;
     Ok(())
+}
+
+/// When a CR was created: the order its org's policies load in.
+fn creation_time(policy: &Policy) -> chrono::DateTime<chrono::Utc> {
+    policy
+        .metadata
+        .creation_timestamp
+        .as_ref()
+        .and_then(|time| chrono::DateTime::from_timestamp(time.0.as_second(), 0))
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
+/// The `Ready=False` condition of `name` when an earlier CR of its org holds
+/// one of its policy ids. `siblings` are the org's Policy CRs, `name`'s
+/// included. They are ordered by creation time, then name, the order the
+/// org's authorizer loads them in.
+fn policy_id_conflict(name: &str, siblings: &[Policy]) -> Option<Condition> {
+    let mut ordered: Vec<&Policy> = siblings.iter().collect();
+    ordered.sort_by_key(|policy| (creation_time(policy), policy.name_any()));
+    let pairs: Vec<(String, String)> = ordered
+        .iter()
+        .map(|policy| (policy.name_any(), policy.spec.text.clone()))
+        .collect();
+    let conflicts = match daimyo_authz::policy_conflicts(&pairs) {
+        Ok(conflicts) => conflicts,
+        // The schema is embedded in the build, so this only fails on a broken build.
+        Err(err) => {
+            return Some(Condition::new(
+                "Ready",
+                "False",
+                "PolicyInvalid",
+                format!("policy text is invalid: {err}"),
+            ));
+        }
+    };
+    conflicts
+        .into_iter()
+        .find(|conflict| conflict.name == name)
+        .map(|conflict| {
+            Condition::new(
+                "Ready",
+                "False",
+                compile::reason::POLICY_ID_CONFLICT,
+                format!(
+                    "policy id `{}` is already claimed by `{}`; this policy is left out of the org's policy set",
+                    conflict.policy_id, conflict.holder
+                ),
+            )
+        })
 }
 
 fn ready_status(message: &str) -> Status {
@@ -2495,5 +2642,67 @@ mod tests {
         ] {
             assert!(request.contains(expected), "{expected} in {request}");
         }
+    }
+
+    /// A `Policy` CR created `secs` seconds after the epoch, with Cedar `text`.
+    fn policy_at(name: &str, secs: i64, text: &str) -> daimyo_types::crd::Policy {
+        let mut policy = daimyo_types::crd::Policy::new(
+            name,
+            daimyo_types::crd::PolicySpec {
+                project: None,
+                text: text.to_owned(),
+            },
+        );
+        policy.metadata.namespace = Some("org-seven30".to_owned());
+        policy.metadata.creation_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(secs).expect("a valid timestamp"),
+            ));
+        policy
+    }
+
+    #[test]
+    fn a_later_policy_with_a_taken_id_conflicts_and_names_the_earlier_one() {
+        let shared =
+            r#"@id("shared") permit(principal, action == Action::"task::read", resource);"#;
+        let first = policy_at("z-first", 100, shared);
+        let second = policy_at("a-second", 200, shared);
+        let condition = super::policy_id_conflict("a-second", &[first.clone(), second.clone()])
+            .expect("the later CR conflicts");
+        assert_eq!(condition.r#type, "Ready");
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason, "PolicyIdConflict");
+        assert!(
+            condition.message.contains("`z-first`") && condition.message.contains("`shared`"),
+            "{}",
+            condition.message
+        );
+        assert!(
+            super::policy_id_conflict("z-first", &[first, second]).is_none(),
+            "the earlier CR keeps the id"
+        );
+    }
+
+    #[test]
+    fn a_tied_creation_time_orders_by_name() {
+        let shared =
+            r#"@id("shared") permit(principal, action == Action::"task::read", resource);"#;
+        let a = policy_at("a-second", 100, shared);
+        let z = policy_at("z-first", 100, shared);
+        let condition = super::policy_id_conflict("z-first", &[a, z])
+            .expect("the name orders the tie, so z-first is later");
+        assert!(
+            condition.message.contains("`a-second`"),
+            "{}",
+            condition.message
+        );
+    }
+
+    #[test]
+    fn deleting_the_earlier_policy_clears_the_conflict() {
+        let shared =
+            r#"@id("shared") permit(principal, action == Action::"task::read", resource);"#;
+        let late = policy_at("a-second", 200, shared);
+        assert!(super::policy_id_conflict("a-second", &[late]).is_none());
     }
 }

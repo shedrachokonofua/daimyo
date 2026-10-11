@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO policies (org_id, name, project, text, created_at, generation, updated_at)\n        VALUES ($1, $2, $3, $4, $5, $6, now())\n        ON CONFLICT (org_id, name) DO UPDATE\n            SET project = EXCLUDED.project,\n                text = EXCLUDED.text,\n                created_at = EXCLUDED.created_at,\n                generation = EXCLUDED.generation,\n                updated_at = now()\n            WHERE policies.generation <= EXCLUDED.generation\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4cea466e6a26dcf306dffb41902a2757c3bc4ebaecad6738258c841ce23300c2"
+}

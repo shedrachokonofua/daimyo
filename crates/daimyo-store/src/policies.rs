@@ -26,23 +26,27 @@ pub struct PolicyRow {
 
 /// Inserts or updates the mirrored policy row.
 ///
-/// A stored row with a newer generation is left alone, so a stale writer
-/// cannot revert a newer text. Returns whether the row was written.
+/// `created_at` is the CR's creation time, which orders the org's policies
+/// (see [`list_by_org`]). A stored row with a newer generation is left alone,
+/// so a stale writer cannot revert a newer text. Returns whether the row was
+/// written.
 pub async fn upsert(
     conn: &mut PgConnection,
     org_id: &str,
     name: &str,
     project: Option<&str>,
     text: &str,
+    created_at: DateTime<Utc>,
     generation: i64,
 ) -> Result<bool> {
     let done = sqlx::query!(
         r#"
-        INSERT INTO policies (org_id, name, project, text, generation, updated_at)
-        VALUES ($1, $2, $3, $4, $5, now())
+        INSERT INTO policies (org_id, name, project, text, created_at, generation, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, now())
         ON CONFLICT (org_id, name) DO UPDATE
             SET project = EXCLUDED.project,
                 text = EXCLUDED.text,
+                created_at = EXCLUDED.created_at,
                 generation = EXCLUDED.generation,
                 updated_at = now()
             WHERE policies.generation <= EXCLUDED.generation
@@ -51,6 +55,7 @@ pub async fn upsert(
         name,
         project,
         text,
+        created_at,
         generation
     )
     .execute(conn)
@@ -80,16 +85,17 @@ pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Op
     }))
 }
 
-/// Lists every policy of an org, ordered by name.
+/// Lists every policy of an org in load order: by creation time, then name.
 ///
-/// The engine builds one [`Authorizer`] per org from these rows.
+/// The engine builds one [`Authorizer`] per org from these rows, in this
+/// order, so a later CR loses a colliding policy id to an earlier one.
 pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<PolicyRow>> {
     let rows = sqlx::query!(
         r#"
         SELECT name, project, text, generation, updated_at
         FROM policies
         WHERE org_id = $1
-        ORDER BY name
+        ORDER BY created_at, name
         "#,
         org_id
     )

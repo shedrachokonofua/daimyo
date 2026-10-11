@@ -57,6 +57,9 @@ pub mod reason {
     /// A tool permission policy entry is malformed: an `auto` policy with no
     /// `when` rule, or an empty tool name (§9.4).
     pub const TOOL_POLICY_INVALID: &str = "ToolPolicyInvalid";
+    /// A valid `Policy` CR's policy id is already held by an earlier CR of its
+    /// org, or by a baseline policy: the CR is left out of the org's set (§7.4).
+    pub const POLICY_ID_CONFLICT: &str = "PolicyIdConflict";
     /// A `memory` store name is not a valid store name (§11c.3).
     pub const MEMORY_STORE_INVALID: &str = "MemoryStoreInvalid";
     /// One agent attaches the same memory store twice (§11c.3).

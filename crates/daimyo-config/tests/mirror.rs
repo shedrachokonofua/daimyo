@@ -5,6 +5,7 @@
 //! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-config`.
 use std::collections::HashSet;
 
+use chrono::{DateTime, TimeZone, Utc};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::json;
@@ -40,12 +41,17 @@ fn key(namespace: Option<&str>, name: &str) -> ObjectKey {
     (namespace.map(str::to_owned), name.to_owned())
 }
 
-async fn put_policy(store: &Store, name: &str, text: &str) {
+/// Mirrors policy `name`, created at `created`, with Cedar `text`.
+async fn put_policy_created(store: &Store, name: &str, created: DateTime<Utc>, text: &str) {
     let mut tx = store.engine_tx().await.unwrap();
-    daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, 1)
+    daimyo_store::policies::upsert(&mut tx, ORG, name, None, text, created, 1)
         .await
         .unwrap();
     tx.commit().await.unwrap();
+}
+
+async fn put_policy(store: &Store, name: &str, text: &str) {
+    put_policy_created(store, name, Utc::now(), text).await;
 }
 
 async fn policy_names(store: &Store) -> Vec<String> {
@@ -105,7 +111,7 @@ async fn task_may_invoke(store: &Store) -> bool {
         .into_iter()
         .map(|row| (row.name, row.text))
         .collect();
-    let authorizer = Authorizer::new(&policies).expect("policies validate");
+    let authorizer = Authorizer::for_org(&policies).expect("the org's policies load");
     let org = OrgName::new(ORG).unwrap();
     let mut request = AuthzRequest {
         principal: Principal::Task {
@@ -154,6 +160,56 @@ async fn a_deleted_policy_no_longer_permits() {
     assert!(
         !task_may_invoke(&store).await,
         "the deleted permit no longer applies"
+    );
+}
+
+/// Two CRs claiming one `@id` (campaign 2, N-B1): the later CR is left out and
+/// the org keeps loading with the rest of its policies.
+#[tokio::test]
+async fn a_later_policy_with_a_taken_id_is_left_out_and_the_org_still_loads() {
+    let store = fresh_store().await;
+    put_policy(
+        &store,
+        "a-first",
+        r#"@id("shared") permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
+    )
+    .await;
+    put_policy(
+        &store,
+        "b-second",
+        r#"@id("shared") permit(principal is User, action == Action::"agent::read", resource);"#,
+    )
+    .await;
+    assert!(
+        task_may_invoke(&store).await,
+        "the earlier CR's permit still applies and the org loads"
+    );
+}
+
+/// Creation time orders a colliding id before name does: the CR created first
+/// keeps the id even though its name sorts after the other CR's.
+#[tokio::test]
+async fn creation_order_decides_a_taken_id_before_name_does() {
+    let store = fresh_store().await;
+    let early = Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap();
+    let late = Utc.with_ymd_and_hms(2026, 10, 2, 0, 0, 0).unwrap();
+    put_policy_created(
+        &store,
+        "z-first",
+        early,
+        r#"@id("shared") permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
+    )
+    .await;
+    put_policy_created(
+        &store,
+        "a-second",
+        late,
+        r#"@id("shared") permit(principal is User, action == Action::"agent::read", resource);"#,
+    )
+    .await;
+    assert!(
+        task_may_invoke(&store).await,
+        "the CR created first keeps the id"
     );
 }
 

@@ -120,13 +120,29 @@ async fn older_generation_mirror_upserts_do_not_overwrite_newer_rows() {
         .expect("row");
     assert_eq!((workflow.generation, workflow.spec), (5, newer.clone()));
 
-    policies::upsert(&mut conn, "seven30", "base", None, "new", 5)
-        .await
-        .expect("policy");
+    policies::upsert(
+        &mut conn,
+        "seven30",
+        "base",
+        None,
+        "new",
+        chrono::Utc::now(),
+        5,
+    )
+    .await
+    .expect("policy");
     assert!(
-        !policies::upsert(&mut conn, "seven30", "base", None, "old", 4)
-            .await
-            .expect("stale policy")
+        !policies::upsert(
+            &mut conn,
+            "seven30",
+            "base",
+            None,
+            "old",
+            chrono::Utc::now(),
+            4
+        )
+        .await
+        .expect("stale policy")
     );
     let policy = policies::get(&mut conn, "seven30", "base")
         .await

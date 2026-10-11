@@ -628,8 +628,8 @@ impl SandboxService {
         resource: Resource,
     ) -> Result<Decision> {
         let policies = self.policies.policies(principal.org()).await?;
-        let authorizer = Authorizer::new(&policies).map_err(|err| SandboxError::Invalid {
-            detail: format!("org policy failed to parse: {err}"),
+        let authorizer = Authorizer::for_org(&policies).map_err(|err| SandboxError::Invalid {
+            detail: format!("org policies failed to load: {err}"),
         })?;
         let decision = authorizer
             .authorize(

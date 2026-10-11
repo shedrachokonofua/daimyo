@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT name, project, text, generation, updated_at\n        FROM policies\n        WHERE org_id = $1\n        ORDER BY name\n        ",
+  "query": "\n        SELECT name, project, text, generation, updated_at\n        FROM policies\n        WHERE org_id = $1\n        ORDER BY created_at, name\n        ",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "129f55e4990b91660d4ce5c980606619b72b93705927e73573ba7605be194c95"
+  "hash": "ff58ae7a4d49f044ba103fb2f6df7b34a75fd62fc2118cad8c9e195ae8064fdd"
 }

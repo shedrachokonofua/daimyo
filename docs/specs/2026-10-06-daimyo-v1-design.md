@@ -369,6 +369,8 @@ Built-in baseline policies (always on):
 
 Org and project `Policy` resources add permits and forbids on top. Each resource's `spec.text` is parsed as a Cedar policy set: it may hold several `permit` / `forbid` statements and may carry annotations. A statement annotated `@id("...")` keeps that id; any other statement is named `<name>#<n>` where `<name>` is the `Policy` resource's name and `<n>` is the statement's 0-based index in the text. Every admission decision is written to the audit log with the policy IDs that determined it.
 
+A policy id that two `Policy` CRs of one org both hold is a conflict, decided in load order: CRs sort by creation time, then name, and a CR whose id an earlier CR or a baseline policy already holds is left out whole, so the rest of the org still authorizes. The controller marks a left-out CR `Ready=False` with reason `PolicyIdConflict`, naming the holder; it loads again once the holder is deleted. A CR whose text does not validate on its own is `PolicyInvalid` and is not loaded.
+
 ### 7.5 Org isolation layers
 
 | Layer | Mechanism |
