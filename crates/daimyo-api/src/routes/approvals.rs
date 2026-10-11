@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
+use daimyo_types::problem::{Problem, ProblemKind};
 
 use crate::dto::{ApprovalDoc, ListApprovalsQuery, Page, ResolveApprovalRequest};
 use crate::extract::{Json, Path, Query};
@@ -85,7 +86,10 @@ pub async fn resolve_approval(
     Json(body): Json<ResolveApprovalRequest>,
 ) -> Response {
     let Some(id) = resolve_target(&id) else {
-        return crate::problem_response(crate::state::not_found("approval", id));
+        // A bare id names no action. The approval is not missing: say what to add.
+        return crate::problem_response(
+            Problem::new(ProblemKind::NotFound).with_detail("unknown action; use :resolve"),
+        );
     };
     let resolution = daimyo_workflow::Resolution {
         decision: body.decision,

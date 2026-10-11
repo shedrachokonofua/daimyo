@@ -845,6 +845,25 @@ async fn ci_webhook_runs_the_staging_attack_workflow() {
             Some(json!({"decision": decision, "values": {"notes": "looked"}})),
         )
     };
+    // A POST without an action names the unknown action; the approval is not
+    // missing, and it stays open for the resolve below.
+    let bare = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/approvals/{first}"),
+            Some(&token),
+            Some(json!({"decision": "accept", "values": {"notes": "looked"}})),
+        ))
+        .await;
+    assert_eq!(bare.status(), StatusCode::NOT_FOUND);
+    let body = bare
+        .into_body()
+        .collect()
+        .await
+        .expect("a body is read")
+        .to_bytes();
+    let problem: Value = serde_json::from_slice(&body).expect("the body is JSON");
+    assert_eq!(problem["detail"], "unknown action; use :resolve");
     let accepted_approval = json_body(fixture.call(resolve(&first, "accept")).await).await;
     assert_eq!(
         accepted_approval.get("state").and_then(Value::as_str),

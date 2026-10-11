@@ -629,6 +629,8 @@ The workflow engine advances a workflow run only inside PostgreSQL transactions:
 
 Approvals are listed and resolved through the API (`GET /v1/approvals?assignee=me`, `POST /v1/approvals/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `approval::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.
 
+A `POST /v1/approvals/{id}` without the `:resolve` action is a `404` whose detail names the unknown action (`unknown action; use :resolve`); it does not say the approval is missing, because the approval may exist.
+
 ### 11.5 Script workflows (M8)
 
 A **script workflow** is orchestration written as code instead of a graph: a TypeScript module, written by a person or by an agent for the task at hand, that fans out to many agent tasks, cross-checks results, and returns one output. It complements graph workflows (§11.1): graphs suit fixed, audited processes; scripts suit one-off or repeated fan-out work (audits, migrations, research with adversarial verification).
