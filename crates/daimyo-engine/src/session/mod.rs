@@ -348,7 +348,6 @@ impl Sessions {
                 .with_extra("limit", json!("sessions"))
                 .with_extra("retry_after", json!(QUOTA_RETRY_AFTER_SECS)));
         }
-        refresh_hot(&self.deps, &mut tx, &req.org).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
             &mut tx,
@@ -612,8 +611,6 @@ impl Sessions {
             return Err(closed(id));
         }
         let ended = close_in(&mut tx, id, &row).await?;
-        let org = row.org().map_err(row_unreadable)?;
-        refresh_hot(&self.deps, &mut tx, &org).await?;
         audit::append_in(
             &mut tx,
             &AuditRecord {
@@ -922,7 +919,6 @@ async fn warm(
     let agent = parse::<AgentName>("agent", &row.agent)?;
     emit_state(conn, &org, &project, &agent, &session, SessionState::Hot).await?;
     row.state = SessionState::Hot;
-    refresh_hot(deps, conn, &org).await?;
     Ok(())
 }
 
@@ -1280,19 +1276,6 @@ fn unavailable(err: impl std::fmt::Display) -> Problem {
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Unavailable)
         .with_detail(format!("stored session could not be read: {err}"))
-}
-
-/// Sets the hot-session gauge from the org's current count (§11a).
-async fn refresh_hot(
-    deps: &EngineDeps,
-    conn: &mut PgConnection,
-    org: &OrgName,
-) -> Result<(), Problem> {
-    let count = sessions::count_hot_by_org(conn, org)
-        .await
-        .map_err(unavailable)?;
-    deps.metrics.set_active_sessions(org.as_str(), count);
-    Ok(())
 }
 
 /// Starts the session supervisor until `shutdown` (§11a, X3).

@@ -36,7 +36,8 @@ pub fn metrics_router(state: crate::state::ApiState) -> axum::Router {
 }
 
 /// Recomputes the gauges per org: `active_tasks`, `active_sandboxes`,
-/// `approvals_open` and `outbox_failing_rows` from the store, then
+/// `active_sessions`, `approvals_open` and `outbox_failing_rows` from the
+/// store, so every replica reports the org's true count, then
 /// `trigger_consumer_pending` from JetStream once the transaction is done.
 async fn refresh_store_gauges(state: &crate::state::ApiState) {
     let metrics = &state.engine.metrics;
@@ -64,6 +65,10 @@ async fn refresh_store_gauges(state: &crate::state::ApiState) {
             .await
             .unwrap_or(0);
         metrics.set_active_sandboxes(org.as_str(), sandboxes);
+        let sessions = daimyo_store::sessions::count_hot_by_org(&mut tx, org)
+            .await
+            .unwrap_or(0);
+        metrics.set_active_sessions(org.as_str(), sessions);
         let approvals = daimyo_store::approvals::count_open_by_org(&mut tx, org.as_str())
             .await
             .unwrap_or(0);

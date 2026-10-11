@@ -253,6 +253,8 @@ struct Fixture {
     task_issuer: Arc<TaskTokenIssuer>,
     /// The NATS status `/readyz` reports; tests feed it probe outcomes.
     nats_health: Arc<daimyo_api::NatsHealth>,
+    /// The engine dependencies the router runs over, for the in-process gauges.
+    engine: Arc<daimyo_engine::EngineDeps>,
 }
 
 /// The fixture's default signer: a local key for each test org.
@@ -377,6 +379,7 @@ impl Fixture {
             issuer,
             task_issuer,
             nats_health,
+            engine: deps,
         }
     }
 
@@ -3417,5 +3420,27 @@ async fn an_assignee_lists_its_approvals_with_no_org_policy() {
             ),
         ],
         "one row per list, with the rows shown and withheld"
+    );
+}
+
+/// Regression (J-D6): the hot-session gauge is read from the store on every
+/// scrape, so a value this replica's last transition left behind never
+/// reaches the scrape.
+#[tokio::test]
+async fn a_scrape_reports_the_hot_sessions_the_store_holds() {
+    let fixture = Fixture::new().await;
+    fixture.engine.metrics.set_active_sessions(ORG, 2);
+    let response = fixture
+        .metrics
+        .clone()
+        .oneshot(request("GET", "/metrics", None, None))
+        .await
+        .expect("the metrics router answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(raw_body(response).await).expect("metrics are text");
+    assert_eq!(
+        sample(&body, r#"daimyo_active_sessions{org="seven30"}"#),
+        Some(0.0),
+        "the store holds no hot session, whatever this replica last set"
     );
 }
