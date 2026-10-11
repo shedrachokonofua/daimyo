@@ -22,12 +22,14 @@ entity Operation in [Agent] = { "name": String, "agent": String, "call": String,
 entity User in [Org, Group] = {
   "name": String,
   "sub": String,
+  "person": String,
   "org": String,
   "groups": Set<String>,
 };
 entity Service in [Org] = {
   "name": String,
   "sub": String,
+  "person": String,
   "org": String,
   "workflow"?: String,
 };
@@ -37,6 +39,7 @@ entity Task in [Org] = {
   "sub": String,
   "owner": String,
   "caller": String,
+  "caller_person": String,
   "agent_home": String,
   "task_prefix": String,
   "org": String,

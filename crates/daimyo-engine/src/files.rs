@@ -2,8 +2,14 @@
 //!
 //! The API never proxies file bytes. A caller asks for a presigned URL, the
 //! engine checks the key and the caller's Cedar grant, records the row, and
-//! returns the URL. Completion records the size; deletion removes the object
-//! and the row. Every mutation appends an audit row.
+//! returns the URL. Completion records the size the bucket reports; deletion
+//! removes the object and the row. Every mutation appends an audit row.
+//!
+//! Authorization reads the owner, project and prefix from the key alone, so
+//! a registration can never be authorized as someone else's file: a
+//! `users/<person>/` key is owned by `<person>` whoever registers it.
+
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -17,7 +23,7 @@ use futures::StreamExt;
 use serde_json::json;
 use url::Url;
 
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::deps::EngineDeps;
 
@@ -36,17 +42,25 @@ const MAX_EXPIRY: Duration = Duration::days(30);
 /// How long a presigned URL stays valid.
 const PRESIGN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// Rows read per batch while a listing page is being filled.
+const LIST_BATCH: i64 = 200;
+
 /// A request to register an upload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadRequest {
-    /// The object key. Absent means `users/<caller sub>/<ulid>`.
+    /// The object key. Absent means `users/<person>/<ulid>`.
     pub key: Option<String>,
-    /// The project the file belongs to.
+    /// The project the file belongs to. A `projects/<project>/` key must
+    /// name the same project when this is given.
     pub project: Option<String>,
     /// The declared content type.
     pub content_type: Option<String>,
     /// When the file expires.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The exact size of the upload. A presigned upload requires it: the URL
+    /// accepts exactly these bytes. An inline body must have this length when
+    /// it is given.
+    pub size_bytes: Option<i64>,
 }
 
 /// The presigned URL and the key it writes.
@@ -54,7 +68,7 @@ pub struct UploadRequest {
 pub struct PresignedUpload {
     /// The object key.
     pub key: String,
-    /// A presigned PUT.
+    /// A presigned PUT that accepts exactly the declared size.
     pub url: Url,
     /// When the URL stops working.
     pub expires_at: DateTime<Utc>,
@@ -96,67 +110,28 @@ pub async fn presign_upload(
     request: UploadRequest,
     request_id: Option<&str>,
 ) -> Result<PresignedUpload, Problem> {
-    let key = match &request.key {
-        Some(key) => files::validate_key(key).map_err(|err| invalid(err.to_string()))?,
-        None => files::validate_key(&format!("users/{}/{}", principal.sub(), ulid())).unwrap(),
+    let Some(size) = request.size_bytes else {
+        return Err(invalid(
+            "sizeBytes is required: the upload URL accepts exactly that many bytes".to_owned(),
+        ));
     };
-    if !files::api_writable(&key) {
-        return Err(invalid(format!(
-            "key {key} is written by the engine, not the files API"
-        )));
-    }
-    let expires = check_expiry(request.expires_at).map_err(|err| *err)?;
-    authorize(
+    let key = register(
         deps,
         principal,
         org,
-        &key,
-        FileAttrs {
-            owner: principal.sub().as_str(),
-            project: request.project.as_deref(),
-        },
-        Action::FileWrite,
-        request_id,
-    )
-    .await?;
-    enforce_quota(deps, org).await?;
-
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let inserted = daimyo_store::files::insert(
-        &mut tx,
-        org.as_str(),
-        &daimyo_store::files::NewFile {
-            key: key.as_str().to_owned(),
-            owner: principal.sub(),
-            project: request.project.clone(),
-            content_type: request.content_type.clone(),
-            expires_at: expires,
-        },
-    )
-    .await
-    .map_err(|err| *unavailable(err))?;
-    if !inserted {
-        return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-            "file {key} already exists and is owned by someone else"
-        )));
-    }
-    audit(
-        &mut tx,
-        principal,
-        org,
-        "file::write",
-        key.as_str(),
+        &request,
+        size,
         request_id,
         json!({"op": "upload"}),
     )
     .await?;
-    tx.commit().await.map_err(|err| *unavailable(err))?;
-
-    let url = sign(deps, org, key.as_str(), "PUT").await?;
+    let url = match sign_put(deps, org, key.as_str(), size).await {
+        Ok(url) => url,
+        Err(problem) => {
+            discard(deps, org, key.as_str()).await;
+            return Err(problem);
+        }
+    };
     Ok(PresignedUpload {
         key: key.as_str().to_owned(),
         url,
@@ -165,6 +140,10 @@ pub async fn presign_upload(
 }
 
 /// Records the size of a completed upload (§11c.2).
+///
+/// The size recorded is the one the bucket reports, not the caller's: a
+/// completion for an object that never arrived is a conflict, and one whose
+/// length differs from the claim is refused.
 pub async fn complete_upload(
     deps: &EngineDeps,
     principal: &Principal,
@@ -173,22 +152,33 @@ pub async fn complete_upload(
     size_bytes: i64,
     request_id: Option<&str>,
 ) -> Result<(), Problem> {
-    if !(0..=MAX_OBJECT_BYTES).contains(&size_bytes) {
-        return Err(invalid(format!(
-            "size {size_bytes} is outside 0..={MAX_OBJECT_BYTES}"
-        )));
-    }
+    check_size(size_bytes).map_err(|err| *err)?;
     let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
     let row = load(deps, org, key.as_str()).await?;
-    if row.owner != principal.sub() {
+    if principal.person() != Some(row.owner.as_str()) {
         return Err(denied("only the file's owner completes its upload"));
+    }
+    authorize(
+        deps,
+        principal,
+        org,
+        key.as_str(),
+        Action::FileWrite,
+        request_id,
+    )
+    .await?;
+    let stored = stored_size(deps, org, key.as_str()).await?;
+    if stored != size_bytes {
+        return Err(invalid(format!(
+            "the uploaded object is {stored} bytes, not {size_bytes}"
+        )));
     }
     let mut tx = deps
         .store
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), size_bytes)
+    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), stored)
         .await
         .map_err(|err| *unavailable(err))?;
     audit(
@@ -198,7 +188,7 @@ pub async fn complete_upload(
         "file::write",
         key.as_str(),
         request_id,
-        json!({"op": "complete", "size": size_bytes}),
+        json!({"op": "complete", "size": stored}),
     )
     .await?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
@@ -213,20 +203,8 @@ pub async fn presign_download(
     key: &str,
 ) -> Result<PresignedDownload, Problem> {
     let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
-    let row = load(deps, org, key.as_str()).await?;
-    authorize(
-        deps,
-        principal,
-        org,
-        &key,
-        FileAttrs {
-            owner: &row.owner,
-            project: row.project.as_deref(),
-        },
-        Action::FileRead,
-        None,
-    )
-    .await?;
+    load(deps, org, key.as_str()).await?;
+    authorize(deps, principal, org, key.as_str(), Action::FileRead, None).await?;
     // Taken before signing: the URL's signed date is at or after this moment,
     // so the URL never stops working before the reported expiry.
     let expires_at = Utc::now() + Duration::seconds(PRESIGN_TTL.as_secs() as i64);
@@ -235,6 +213,11 @@ pub async fn presign_download(
 }
 
 /// Lists the files under `prefix` the caller may read (§11c.2).
+///
+/// An empty prefix lists the whole org the caller may read. Rows the caller
+/// may not read are skipped, and the scan continues until the page is full or
+/// the rows are exhausted, so a page is never short while more readable rows
+/// remain.
 pub async fn list_files(
     deps: &EngineDeps,
     principal: &Principal,
@@ -243,60 +226,62 @@ pub async fn list_files(
     cursor: Option<&str>,
     limit: i64,
 ) -> Result<(Vec<FileEntry>, Option<String>), Problem> {
-    let prefix = files::normalize(prefix).map_err(|err| invalid(err.to_string()))?;
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let rows = daimyo_store::files::list_prefix(&mut tx, org.as_str(), &prefix, cursor, limit + 1)
-        .await
-        .map_err(|err| *unavailable(err))?;
-    drop(tx);
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        files::normalize(prefix).map_err(|err| invalid(err.to_string()))?
+    };
     let mut page = Vec::new();
     let mut withheld = 0;
-    for row in rows {
-        let key = files::validate_key(&row.key).map_err(|err| invalid(err.to_string()))?;
-        let allowed = async {
-            let authorizer = deps.authz.authorizer(principal.org()).await?;
-            Ok::<_, Problem>(
-                authorizer
-                    .evaluate(&AuthzRequest {
-                        principal: principal.clone(),
-                        action: Action::FileRead,
-                        resource: Resource::File {
-                            org: org.clone(),
-                            key: key.as_str().to_owned(),
-                            owner: row.owner.clone(),
-                            project: row.project.as_deref().unwrap_or("").to_owned(),
-                            prefix: files::PREFIXES
-                                .iter()
-                                .find(|prefix| key.as_str().starts_with(*prefix))
-                                .unwrap_or(&"")
-                                .to_string(),
-                        },
-                        context: daimyo_authz::AuthzContext::default(),
-                    })
-                    .allowed,
-            )
-        }
+    let mut after = cursor.map(str::to_owned);
+    let mut more = false;
+    'scan: loop {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        let rows = daimyo_store::files::list_prefix(
+            &mut tx,
+            org.as_str(),
+            &prefix,
+            after.as_deref(),
+            LIST_BATCH,
+        )
         .await
-        .unwrap_or(false);
-        if !allowed {
-            withheld += 1;
-            continue;
+        .map_err(|err| *unavailable(err))?;
+        drop(tx);
+        let exhausted = (rows.len() as i64) < LIST_BATCH;
+        for row in rows {
+            let key = files::validate_key(&row.key).map_err(|err| invalid(err.to_string()))?;
+            after = Some(row.key.clone());
+            if authorize(deps, principal, org, key.as_str(), Action::FileRead, None)
+                .await
+                .is_err()
+            {
+                withheld += 1;
+                continue;
+            }
+            page.push(FileEntry {
+                key: row.key,
+                owner: row.owner,
+                project: row.project,
+                content_type: row.content_type,
+                size_bytes: row.size_bytes,
+                expires_at: row.expires_at,
+                created_at: row.created_at,
+            });
+            // One entry past the limit proves another page exists.
+            if page.len() as i64 > limit {
+                more = true;
+                break 'scan;
+            }
         }
-        page.push(FileEntry {
-            key: row.key,
-            owner: row.owner,
-            project: row.project,
-            content_type: row.content_type,
-            size_bytes: row.size_bytes,
-            expires_at: row.expires_at,
-            created_at: row.created_at,
-        });
+        if exhausted {
+            break;
+        }
     }
-    let next = if page.len() as i64 > limit {
+    let next = if more {
         page.truncate(limit as usize);
         page.last().map(|entry| entry.key.clone())
     } else {
@@ -327,16 +312,12 @@ pub async fn delete_file(
     request_id: Option<&str>,
 ) -> Result<(), Problem> {
     let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
-    let row = load(deps, org, key.as_str()).await?;
+    load(deps, org, key.as_str()).await?;
     authorize(
         deps,
         principal,
         org,
-        &key,
-        FileAttrs {
-            owner: &row.owner,
-            project: row.project.as_deref(),
-        },
+        key.as_str(),
         Action::FileDelete,
         request_id,
     )
@@ -421,8 +402,137 @@ pub async fn sweep_expired(deps: &EngineDeps, limit: i64) -> Result<u64, Problem
     Ok(removed)
 }
 
+/// Authorizes, checks and records one upload: the row and its audit row
+/// (§11c.2). The presigned and the inline paths share it, so both leave the
+/// same record behind. Returns the normalized key.
+async fn register(
+    deps: &EngineDeps,
+    principal: &Principal,
+    org: &OrgName,
+    request: &UploadRequest,
+    size: i64,
+    request_id: Option<&str>,
+    detail: serde_json::Value,
+) -> Result<ObjectKey, Problem> {
+    let key = match &request.key {
+        Some(key) => files::validate_key(key).map_err(|err| invalid(err.to_string()))?,
+        None => {
+            let person = principal.person().ok_or_else(|| {
+                invalid("a key is required: this principal has no person prefix".to_owned())
+            })?;
+            files::validate_key(&format!("users/{person}/{}", ulid()))
+                .map_err(|err| invalid(err.to_string()))?
+        }
+    };
+    if !files::api_writable(&key) {
+        return Err(invalid(format!(
+            "key {key} is not written through the files API: only users/<person>/ and projects/<project>/ keys are"
+        )));
+    }
+    check_size(size).map_err(|err| *err)?;
+    let expires = check_expiry(request.expires_at).map_err(|err| *err)?;
+    let owner_name = files::key_owner(key.as_str());
+    let project_name = files::key_project(key.as_str());
+    if owner_name.is_empty() && project_name.is_empty() {
+        return Err(invalid(format!(
+            "key {key} names no person or project: use users/<person>/… or projects/<project>/…"
+        )));
+    }
+    let (owner, project) = if owner_name.is_empty() {
+        // A project key: the registrant is recorded as the owner, and the
+        // project names the file's sharing scope.
+        if let Some(declared) = request.project.as_deref().filter(|p| *p != project_name) {
+            return Err(invalid(format!(
+                "key {key} is in project {project_name} but the request names {declared}"
+            )));
+        }
+        (
+            principal.person().unwrap_or("").to_owned(),
+            Some(project_name.to_owned()),
+        )
+    } else {
+        // A person's key: the owner is the person it names. The project is
+        // metadata only; authorization never reads it for these keys.
+        (owner_name.to_owned(), request.project.clone())
+    };
+    authorize(
+        deps,
+        principal,
+        org,
+        key.as_str(),
+        Action::FileWrite,
+        request_id,
+    )
+    .await?;
+    enforce_quota(deps, org, size).await?;
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    if !project_name.is_empty() {
+        daimyo_store::projects::get(&mut tx, org.as_str(), project_name)
+            .await
+            .map_err(|err| *unavailable(err))?
+            .ok_or_else(|| invalid(format!("project {project_name} does not exist in this org")))?;
+    }
+    let inserted = daimyo_store::files::insert(
+        &mut tx,
+        org.as_str(),
+        &daimyo_store::files::NewFile {
+            key: key.as_str().to_owned(),
+            owner,
+            project,
+            content_type: request.content_type.clone(),
+            expires_at: expires,
+        },
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
+    if !inserted {
+        return Err(
+            Problem::new(ProblemKind::Conflict).with_detail(format!("file {key} already exists"))
+        );
+    }
+    audit(
+        &mut tx,
+        principal,
+        org,
+        "file::write",
+        key.as_str(),
+        request_id,
+        detail,
+    )
+    .await?;
+    tx.commit().await.map_err(|err| *unavailable(err))?;
+    Ok(key)
+}
+
+/// Removes a row whose upload could not be finished, and the object it may
+/// have left, so no orphan row claims bytes that never arrived (§11c.2).
+///
+/// Best effort: the failure that caused the cleanup is what the caller
+/// reports.
+async fn discard(deps: &EngineDeps, org: &OrgName, key: &str) {
+    if let (Some(archive), Ok(bucket)) = (&deps.archive, org_bucket(deps, org).await) {
+        archive.delete_key(&bucket, key).await.ok();
+    }
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return;
+    };
+    if daimyo_store::files::delete(&mut tx, org.as_str(), key)
+        .await
+        .is_ok()
+    {
+        tx.commit().await.ok();
+    }
+}
+
 /// Refuses an upload that would exceed the org's file quota (§17).
-async fn enforce_quota(deps: &EngineDeps, org: &OrgName) -> Result<(), Problem> {
+///
+/// The declared size counts against the bytes, so a run of large presigns
+/// cannot pass the cap before any of them completes.
+async fn enforce_quota(deps: &EngineDeps, org: &OrgName, size: i64) -> Result<(), Problem> {
     let mut tx = deps
         .store
         .engine_tx()
@@ -431,7 +541,7 @@ async fn enforce_quota(deps: &EngineDeps, org: &OrgName) -> Result<(), Problem> 
     let (bytes, count) = daimyo_store::files::usage(&mut tx, org.as_str())
         .await
         .map_err(|err| *unavailable(err))?;
-    if count >= MAX_ORG_FILES || bytes >= MAX_ORG_BYTES {
+    if count >= MAX_ORG_FILES || bytes.saturating_add(size) > MAX_ORG_BYTES {
         return Err(Problem::new(ProblemKind::QuotaExceeded)
             .with_detail("the org's file quota is exhausted")
             .with_extra(
@@ -456,21 +566,27 @@ fn check_expiry(expires: Option<DateTime<Utc>>) -> Result<Option<DateTime<Utc>>,
     Ok(Some(expires))
 }
 
-/// The file attributes one Cedar decision reads (§11c.2).
-struct FileAttrs<'a> {
-    /// The file's owner: its row's, or the caller registering an upload.
-    owner: &'a str,
-    /// The project the file belongs to, when it has one.
-    project: Option<&'a str>,
+/// Checks a size is within one object's 1 GiB (§17).
+fn check_size(size: i64) -> Result<(), Box<Problem>> {
+    if (0..=MAX_OBJECT_BYTES).contains(&size) {
+        Ok(())
+    } else {
+        Err(Box::new(invalid(format!(
+            "size {size} is outside 0..={MAX_OBJECT_BYTES}"
+        ))))
+    }
 }
 
-/// Authorizes one file action through Cedar.
+/// Authorizes one file action through Cedar (§11c.2).
+///
+/// The owner, project and prefix Cedar reads come from `key` alone, never from
+/// the row, so the same key gets the same answer whoever registered it. `key`
+/// may also be a directory prefix ending in `/`.
 async fn authorize(
     deps: &EngineDeps,
     principal: &Principal,
     org: &OrgName,
-    key: &ObjectKey,
-    attrs: FileAttrs<'_>,
+    key: &str,
     action: Action,
     request_id: Option<&str>,
 ) -> Result<(), Problem> {
@@ -483,12 +599,12 @@ async fn authorize(
                 action,
                 resource: Resource::File {
                     org: org.clone(),
-                    key: key.as_str().to_owned(),
-                    owner: attrs.owner.to_owned(),
-                    project: attrs.project.unwrap_or("").to_owned(),
+                    key: key.to_owned(),
+                    owner: files::key_owner(key).to_owned(),
+                    project: files::key_project(key).to_owned(),
                     prefix: files::PREFIXES
                         .iter()
-                        .find(|prefix| key.as_str().starts_with(*prefix))
+                        .find(|prefix| key.starts_with(*prefix))
                         .unwrap_or(&"")
                         .to_string(),
                 },
@@ -501,7 +617,7 @@ async fn authorize(
     if decision.allowed {
         Ok(())
     } else {
-        Err(denied("the request is not permitted"))
+        Err(denied(&format!("the request is not permitted for {key}")))
     }
 }
 
@@ -524,13 +640,48 @@ async fn load(
         })
 }
 
-/// Signs a URL for `key` in the org bucket.
+/// The object store of the org's bucket.
+async fn object_store(
+    deps: &EngineDeps,
+    org: &OrgName,
+) -> Result<Arc<object_store::aws::AmazonS3>, Problem> {
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    archive
+        .stores()
+        .for_bucket(&bucket)
+        .map_err(|err| *unavailable(err))
+}
+
+/// The size the bucket holds for `key`. An object that has not arrived is a
+/// conflict: the upload is not complete yet.
+async fn stored_size(deps: &EngineDeps, org: &OrgName, key: &str) -> Result<i64, Problem> {
+    let store = object_store(deps, org).await?;
+    match store.head(&object_store::path::Path::from(key)).await {
+        Ok(meta) => Ok(meta.size as i64),
+        Err(object_store::Error::NotFound { .. }) => Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!("the upload of {key} has not reached the bucket"))),
+        Err(err) => Err(*unavailable(err)),
+    }
+}
+
+/// Signs a GET for `key` in the org bucket.
 async fn sign(deps: &EngineDeps, org: &OrgName, key: &str, method: &str) -> Result<Url, Problem> {
     let bucket = org_bucket(deps, org).await?;
     let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
     daimyo_archive::SessionWorkspace::new(archive.stores().clone())
         .presign_key(&bucket, key, PRESIGN_TTL, method.parse().expect("method"))
         .await
+        .map_err(|err| *unavailable(err))
+}
+
+/// A presigned PUT that accepts exactly `size` bytes (§11c.2).
+async fn sign_put(deps: &EngineDeps, org: &OrgName, key: &str, size: i64) -> Result<Url, Problem> {
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    archive
+        .stores()
+        .presign_put_exact(&bucket, key, PRESIGN_TTL, size)
         .map_err(|err| *unavailable(err))
 }
 
@@ -615,14 +766,25 @@ fn unavailable(err: impl std::fmt::Display) -> Box<Problem> {
     )
 }
 
+/// The directory a prefix input names, with exactly one trailing `/`. A
+/// listing of `users/ada` must not reach `users/ada2/…`, so the list and the
+/// authorization both use the directory (§11c.2).
+fn input_dir(prefix: &str) -> Result<String, Box<Problem>> {
+    let normalized = files::normalize(prefix).map_err(|err| invalid(err.to_string()))?;
+    let trimmed = normalized.trim_end_matches('/');
+    files::validate_key(trimmed).map_err(|err| invalid(err.to_string()))?;
+    Ok(format!("{trimmed}/"))
+}
+
 /// Checks a task's or turn's file inputs before admission (§11c.2).
 ///
 /// Shape first: at most [`files::MAX_FILE_INPUTS`] entries, each naming one
 /// key or prefix and a path that cannot escape `/workspace/inputs`. Then
-/// authorization and existence: a key the caller may not read is
+/// authorization and existence: a key or prefix the caller may not read is
 /// `policy-denied` and one that is not in the bucket is `not-found`, so
-/// neither starts a pod. The 1 GiB total is the sum of the objects the
-/// entries name; a prefix that lists nothing counts zero.
+/// neither starts a pod. A prefix is authorized as the directory it names,
+/// so one decision covers every object under it. The 1 GiB total is the sum
+/// of the objects the entries name; a prefix that lists nothing counts zero.
 pub async fn check_inputs(
     deps: &EngineDeps,
     principal: &Principal,
@@ -633,43 +795,13 @@ pub async fn check_inputs(
     if inputs.is_empty() {
         return Ok(());
     }
-    let bucket = org_bucket(deps, org).await?;
-    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
-    let store = archive
-        .stores()
-        .for_bucket(&bucket)
-        .map_err(|err| *unavailable(err))?;
+    let store = object_store(deps, org).await?;
     let mut total: i64 = 0;
     for input in inputs {
         match (&input.key, &input.prefix) {
             (Some(key), None) => {
                 let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
-                let mut tx = deps
-                    .store
-                    .engine_tx()
-                    .await
-                    .map_err(|err| *unavailable(err))?;
-                let row = daimyo_store::files::get(&mut tx, org.as_str(), key.as_str())
-                    .await
-                    .map_err(|err| *unavailable(err))?;
-                drop(tx);
-                let (owner, project) = match &row {
-                    Some(row) => (row.owner.as_str(), row.project.as_deref()),
-                    // An engine-written object (a task artifact, a dataset) has
-                    // no row: its owner is whoever asks, so only the prefix and
-                    // project rules can allow it.
-                    None => ("", None),
-                };
-                authorize(
-                    deps,
-                    principal,
-                    org,
-                    &key,
-                    FileAttrs { owner, project },
-                    Action::FileRead,
-                    None,
-                )
-                .await?;
+                authorize(deps, principal, org, key.as_str(), Action::FileRead, None).await?;
                 // One byte is enough to prove the object exists and to read
                 // its size: a ranged GET needs only object-level access.
                 let head = store
@@ -688,23 +820,9 @@ pub async fn check_inputs(
                 total = total.saturating_add(head.meta.size as i64);
             }
             (None, Some(prefix)) => {
-                let prefix = files::normalize(prefix).map_err(|err| invalid(err.to_string()))?;
-                let key = files::validate_key(prefix.trim_end_matches('/'))
-                    .map_err(|err| invalid(err.to_string()))?;
-                authorize(
-                    deps,
-                    principal,
-                    org,
-                    &key,
-                    FileAttrs {
-                        owner: "",
-                        project: None,
-                    },
-                    Action::FileRead,
-                    None,
-                )
-                .await?;
-                let mut listed = store.list(Some(&object_store::path::Path::from(prefix.as_str())));
+                let dir = input_dir(prefix).map_err(|err| *err)?;
+                authorize(deps, principal, org, &dir, Action::FileRead, None).await?;
+                let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
                 while let Some(item) = listed.next().await {
                     let meta = item.map_err(|err| *unavailable(err))?;
                     total = total.saturating_add(meta.size as i64);
@@ -729,8 +847,9 @@ pub async fn check_inputs(
 ///
 /// The supervisor calls this at launch, so the URLs are fresh even for a task
 /// that queued a while, and a restarted or adopted replica presigns the same
-/// objects again. A `prefix` entry expands to every object under it, each
-/// landing at `<path>/<remainder>`; a `key` entry lands at `path`.
+/// objects again. A `prefix` entry expands to every object under its
+/// directory, each landing at `<path>/<remainder>`; a `key` entry lands at
+/// `path`.
 pub async fn presign_inputs(
     deps: &EngineDeps,
     org: &OrgName,
@@ -743,17 +862,9 @@ pub async fn presign_inputs(
     if inputs.is_empty() {
         return Ok(None);
     }
-    let bucket = org_bucket(deps, org)
+    let store = object_store(deps, org)
         .await
         .map_err(|err| format!("{err:?}"))?;
-    let archive = deps
-        .archive
-        .as_ref()
-        .ok_or_else(|| "no object storage".to_owned())?;
-    let store = archive
-        .stores()
-        .for_bucket(&bucket)
-        .map_err(|err| err.to_string())?;
     let mut out: Vec<serde_json::Value> = Vec::new();
     for input in &inputs {
         match (&input.key, &input.prefix) {
@@ -764,11 +875,12 @@ pub async fn presign_inputs(
                 out.push(json!({"url": url.as_str(), "path": input.path}));
             }
             (None, Some(prefix)) => {
-                let mut listed = store.list(Some(&object_store::path::Path::from(prefix.as_str())));
+                let dir = input_dir(prefix).map_err(|err| format!("{err:?}"))?;
+                let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
                 while let Some(item) = listed.next().await {
                     let meta = item.map_err(|err| err.to_string())?;
                     let key = meta.location.as_ref();
-                    let remainder = key.strip_prefix(prefix.as_str()).unwrap_or(key);
+                    let remainder = key.strip_prefix(dir.as_str()).unwrap_or(key);
                     if remainder.is_empty() {
                         continue;
                     }
@@ -818,92 +930,53 @@ pub async fn upload_inline(
             "an inline body is at most {MAX_INLINE_BYTES} bytes; use the presigned upload"
         )));
     }
-    let key = match &request.key {
-        Some(key) => files::validate_key(key).map_err(|err| invalid(err.to_string()))?,
-        None => files::validate_key(&format!("users/{}/{}", principal.sub(), ulid())).unwrap(),
-    };
-    if !files::api_writable(&key) {
+    let size = body.len() as i64;
+    if let Some(declared) = request.size_bytes.filter(|declared| *declared != size) {
         return Err(invalid(format!(
-            "key {key} is written by the engine, not the files API"
+            "the inline body is {size} bytes, not the declared {declared}"
         )));
     }
-    let expires = check_expiry(request.expires_at).map_err(|err| *err)?;
-    authorize(
+    let key = register(
         deps,
         principal,
         org,
-        &key,
-        FileAttrs {
-            owner: principal.sub().as_str(),
-            project: request.project.as_deref(),
-        },
-        Action::FileWrite,
-        request_id,
-    )
-    .await?;
-    enforce_quota(deps, org).await?;
-
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let inserted = daimyo_store::files::insert(
-        &mut tx,
-        org.as_str(),
-        &daimyo_store::files::NewFile {
-            key: key.as_str().to_owned(),
-            owner: principal.sub(),
-            project: request.project.clone(),
-            content_type: request.content_type.clone(),
-            expires_at: expires,
-        },
-    )
-    .await
-    .map_err(|err| *unavailable(err))?;
-    if !inserted {
-        return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-            "file {key} already exists and is owned by someone else"
-        )));
-    }
-    audit(
-        &mut tx,
-        principal,
-        org,
-        "file::write",
-        key.as_str(),
+        &request,
+        size,
         request_id,
         json!({"op": "upload", "inline": true}),
     )
     .await?;
-    tx.commit().await.map_err(|err| *unavailable(err))?;
+    if let Err(problem) = store_inline(deps, org, key.as_str(), body, size).await {
+        discard(deps, org, key.as_str()).await;
+        return Err(problem);
+    }
+    Ok(key.as_str().to_owned())
+}
 
-    // The bytes go straight to the bucket; the size is recorded as a
-    // completion would record it.
-    let bucket = org_bucket(deps, org).await?;
-    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
-    let store = archive
-        .stores()
-        .for_bucket(&bucket)
-        .map_err(|err| *unavailable(err))?;
-    let size = body.len() as i64;
-    use object_store::ObjectStoreExt;
+/// Writes an inline body to the bucket and records its size.
+async fn store_inline(
+    deps: &EngineDeps,
+    org: &OrgName,
+    key: &str,
+    body: Vec<u8>,
+    size: i64,
+) -> Result<(), Problem> {
+    let store = object_store(deps, org).await?;
     store
         .put(
-            &object_store::path::Path::from(key.as_str()),
+            &object_store::path::Path::from(key),
             bytes::Bytes::from(body).into(),
         )
         .await
         .map_err(|err| *unavailable(err))?;
-
     let mut tx = deps
         .store
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
-    daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), size)
+    daimyo_store::files::set_size(&mut tx, org.as_str(), key, size)
         .await
         .map_err(|err| *unavailable(err))?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
-    Ok(key.as_str().to_owned())
+    Ok(())
 }

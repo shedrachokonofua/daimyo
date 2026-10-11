@@ -4985,6 +4985,7 @@ async fn a_swept_file_audits_its_resource_and_operation() {
     assert_eq!(rows[0].0, "orgs/seven30/files/uploads/notes.txt");
     assert_eq!(rows[0].1, json!({"op": "expiry"}));
 }
+
 /// Regression (D-A3): cancelling a parent settles the calls it left admitted at
 /// once. No call launches, and none is granted a credential (§8.5).
 #[tokio::test]
@@ -5132,4 +5133,316 @@ async fn a_call_still_starting_when_its_parent_ends_is_canceled_at_once() {
         .map(|data| data["state"].clone())
         .collect();
     assert_eq!(states, vec![json!("admitted"), json!("canceled")]);
+}
+
+/// A registration names a key the caller may write (§11c.2): its own
+/// `users/<person>/`, and the default key lives there too. Another person's
+/// prefix is refused by Cedar, and an engine-owned prefix is refused before
+/// any decision (H2-02, H2-03, N-D1).
+#[tokio::test]
+async fn a_user_registers_only_under_its_own_person_prefix() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let principal = harness.principal();
+    let upload = |key: Option<String>| daimyo_engine::files::UploadRequest {
+        key,
+        project: None,
+        content_type: None,
+        expires_at: None,
+        size_bytes: Some(4),
+    };
+    let u = ulid::Ulid::generate();
+    let own = format!("users/shdrch/{u}-own.txt");
+    let registered = daimyo_engine::files::presign_upload(
+        &deps,
+        &principal,
+        &harness.org,
+        upload(Some(own.clone())),
+        None,
+    )
+    .await
+    .expect("the caller's own prefix is granted");
+    assert_eq!(registered.key, own);
+    let default =
+        daimyo_engine::files::presign_upload(&deps, &principal, &harness.org, upload(None), None)
+            .await
+            .expect("the default key is granted");
+    assert!(
+        default.key.starts_with("users/shdrch/") && default.key.len() > "users/shdrch/".len(),
+        "the default key is under the caller's person prefix: {}",
+        default.key
+    );
+    for key in [
+        format!("users/someone-else/{u}.txt"),
+        format!("users/shdrch2/{u}.txt"),
+    ] {
+        let problem = daimyo_engine::files::presign_upload(
+            &deps,
+            &principal,
+            &harness.org,
+            upload(Some(key.clone())),
+            None,
+        )
+        .await
+        .expect_err("another person's prefix is refused");
+        assert_eq!(problem.kind, ProblemKind::PolicyDenied, "{key}");
+    }
+    for key in [
+        format!("agents/marrow/home/{u}.txt"),
+        format!("tasks/t-{u}/x.txt"),
+        format!("sessions/s-{u}/x.txt"),
+        format!("memory/n-{u}/x.md"),
+        format!("datasets/d-{u}.jsonl"),
+        "users/shdrch".to_owned(),
+        "projects/".to_owned(),
+    ] {
+        let problem = daimyo_engine::files::presign_upload(
+            &deps,
+            &principal,
+            &harness.org,
+            upload(Some(key.clone())),
+            None,
+        )
+        .await
+        .expect_err("not a key the files API writes");
+        assert_eq!(problem.kind, ProblemKind::InvalidInput, "{key}");
+    }
+}
+
+/// A project key is writable only in a project that exists, and a declared
+/// project must match the one the key names (§11c.2).
+#[tokio::test]
+async fn project_keys_need_an_existing_project_and_the_same_name() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
+        .await
+        .expect("the project exists");
+    tx.commit().await.expect("committed");
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let principal = harness.principal();
+    let upload = |key: String, project: Option<&str>| daimyo_engine::files::UploadRequest {
+        key: Some(key),
+        project: project.map(str::to_owned),
+        content_type: None,
+        expires_at: None,
+        size_bytes: Some(4),
+    };
+    let u = ulid::Ulid::generate();
+    let key = format!("projects/{PROJECT}/{u}/a.txt");
+    daimyo_engine::files::presign_upload(
+        &deps,
+        &principal,
+        &harness.org,
+        upload(key.clone(), None),
+        None,
+    )
+    .await
+    .expect("a member writes its project");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let row = daimyo_store::files::get(&mut tx, ORG, &key)
+        .await
+        .expect("query")
+        .expect("row");
+    assert_eq!(row.project.as_deref(), Some(PROJECT));
+    drop(tx);
+    let problem = daimyo_engine::files::presign_upload(
+        &deps,
+        &principal,
+        &harness.org,
+        upload(format!("projects/{PROJECT}/{u}/b.txt"), Some("elsewhere")),
+        None,
+    )
+    .await
+    .expect_err("the declared project must match the key");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+    let problem = daimyo_engine::files::presign_upload(
+        &deps,
+        &principal,
+        &harness.org,
+        upload(format!("projects/no-such-project-{u}/c.txt"), None),
+        None,
+    )
+    .await
+    .expect_err("a project must exist");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+}
+
+/// Completion records the size the bucket holds, not the size the caller
+/// claims, and refuses an upload that never arrived (§11c.2, N-D2).
+#[tokio::test]
+async fn completion_records_the_stored_size_and_refuses_what_never_arrived() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let principal = harness.principal();
+    let key = format!("users/shdrch/{}.txt", ulid::Ulid::generate());
+    daimyo_engine::files::presign_upload(
+        &deps,
+        &principal,
+        &harness.org,
+        daimyo_engine::files::UploadRequest {
+            key: Some(key.clone()),
+            project: None,
+            content_type: None,
+            expires_at: None,
+            size_bytes: Some(5),
+        },
+        None,
+    )
+    .await
+    .expect("registered");
+    let problem =
+        daimyo_engine::files::complete_upload(&deps, &principal, &harness.org, &key, 5, None)
+            .await
+            .expect_err("nothing reached the bucket");
+    assert_eq!(problem.kind, ProblemKind::Conflict);
+    dev_store()
+        .put(
+            &object_store::path::Path::from(key.as_str()),
+            bytes::Bytes::from_static(b"hello").into(),
+        )
+        .await
+        .expect("object written");
+    let problem =
+        daimyo_engine::files::complete_upload(&deps, &principal, &harness.org, &key, 999, None)
+            .await
+            .expect_err("a claim that differs from the object is refused");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput);
+    daimyo_engine::files::complete_upload(&deps, &principal, &harness.org, &key, 5, None)
+        .await
+        .expect("completed");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let row = daimyo_store::files::get(&mut tx, ORG, &key)
+        .await
+        .expect("query")
+        .expect("row");
+    assert_eq!(row.size_bytes, Some(5));
+}
+
+/// The presigned PUT carries the declared length in its signature, so the
+/// bucket refuses any other length (§11c.2, N-D15).
+#[tokio::test]
+async fn a_presigned_put_accepts_exactly_the_declared_length() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let key = format!("users/shdrch/{}.bin", ulid::Ulid::generate());
+    let upload = daimyo_engine::files::presign_upload(
+        &deps,
+        &harness.principal(),
+        &harness.org,
+        daimyo_engine::files::UploadRequest {
+            key: Some(key.clone()),
+            project: None,
+            content_type: None,
+            expires_at: None,
+            size_bytes: Some(5),
+        },
+        None,
+    )
+    .await
+    .expect("registered");
+    assert!(
+        upload
+            .url
+            .query()
+            .is_some_and(|query| query.contains("X-Amz-SignedHeaders=content-length%3Bhost")),
+        "{}",
+        upload.url
+    );
+    let http = reqwest::Client::new();
+    let longer = http
+        .put(upload.url.clone())
+        .body(b"123456".to_vec())
+        .send()
+        .await
+        .expect("sent");
+    assert!(
+        !longer.status().is_success(),
+        "a longer body is refused: {}",
+        longer.status()
+    );
+    let exact = http
+        .put(upload.url)
+        .body(b"12345".to_vec())
+        .send()
+        .await
+        .expect("sent");
+    assert!(exact.status().is_success(), "{}", exact.status());
+}
+
+/// A file input names a directory the caller may read (§11c.2, N-D3): the
+/// caller's own person prefix and a project it belongs to are admitted, and
+/// another person's directory or an engine-owned one is refused.
+#[tokio::test]
+async fn prefix_inputs_are_authorized_by_the_directory_they_name() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
+    let principal = harness.principal();
+    let input = |prefix: String| daimyo_types::files::FileInput {
+        key: None,
+        prefix: Some(prefix),
+        path: "in".to_owned(),
+    };
+    for prefix in ["users/shdrch/".to_owned(), format!("projects/{PROJECT}/")] {
+        let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+        request.files = vec![input(prefix.clone())];
+        admission
+            .create_task(&principal, &request)
+            .await
+            .unwrap_or_else(|problem| panic!("{prefix} is admitted: {problem:?}"));
+    }
+    for prefix in [
+        "users/someone-else/",
+        "users/shdrch2/",
+        "agents/marrow/home/",
+    ] {
+        let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+        request.files = vec![input(prefix.to_owned())];
+        let problem = admission
+            .create_task(&principal, &request)
+            .await
+            .expect_err("refused");
+        assert_eq!(problem.kind, ProblemKind::PolicyDenied, "{prefix}");
+    }
+}
+
+/// An empty prefix lists the files the caller may read, across pages, and
+/// skips the rest (§11c.2, N-D12).
+#[tokio::test]
+async fn an_empty_prefix_lists_the_files_the_caller_may_read() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let principal = harness.principal();
+    let u = ulid::Ulid::generate();
+    let own = format!("users/shdrch/{u}/own.txt");
+    let foreign = format!("users/someone-else/{u}/foreign.txt");
+    upload_owned(&harness, &own, b"own").await;
+    upload_owned(&harness, &foreign, b"foreign").await;
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = daimyo_engine::files::list_files(
+            &deps,
+            &principal,
+            &harness.org,
+            "",
+            cursor.as_deref(),
+            1,
+        )
+        .await
+        .expect("an empty prefix lists");
+        seen.extend(page.into_iter().map(|entry| entry.key));
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert!(seen.contains(&own), "the caller's own file is listed");
+    assert!(!seen.contains(&foreign), "another person's file is not");
 }

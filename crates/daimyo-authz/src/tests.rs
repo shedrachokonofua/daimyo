@@ -1187,3 +1187,70 @@ fn caller_stack_above_the_old_red_zone_still_evaluates_cleanly() {
         }
     }).expect("thread spawns").join().expect("evaluation completes");
 }
+
+fn file_resource(org_name: &str, key: &str, owner: &str) -> Resource {
+    Resource::File {
+        org: org(org_name),
+        key: key.to_owned(),
+        owner: owner.to_owned(),
+        project: String::new(),
+        prefix: "users/".to_owned(),
+    }
+}
+
+/// §11c.2: a person writes and reads its own `users/<person>/` prefix. The
+/// owner the decision reads is the key's person, so another person's prefix
+/// is denied whoever registers it (campaign 2 H2-03, N-D1).
+#[test]
+fn a_person_writes_only_its_own_users_prefix() {
+    let authz = authorizer(&[]);
+    for action in [Action::FileWrite, Action::FileRead, Action::FileDelete] {
+        let own = authz.evaluate(&request(
+            user("seven30", "ada", &[]),
+            action,
+            file_resource("seven30", "users/ada/n.txt", "ada"),
+        ));
+        assert!(
+            own.allowed,
+            "{action:?} on the caller's own prefix: {own:?}"
+        );
+        let other = authz.evaluate(&request(
+            user("seven30", "ada", &[]),
+            action,
+            file_resource("seven30", "users/bob/n.txt", "bob"),
+        ));
+        assert!(!other.allowed, "{action:?} on bob's prefix: {other:?}");
+    }
+}
+
+/// The bare person is the name under `users/`: a principal whose `sub` is
+/// `user:ada` does not own a key named `users/user:ada/`, which is the
+/// pre-canonical form (§11c.2).
+#[test]
+fn the_person_is_the_bare_name_not_the_sub() {
+    let authz = authorizer(&[]);
+    let decision = authz.evaluate(&request(
+        user("seven30", "ada", &[]),
+        Action::FileWrite,
+        file_resource("seven30", "users/user:ada/n.txt", "user:ada"),
+    ));
+    assert!(!decision.allowed, "{decision:?}");
+}
+
+/// A service writes under `users/<service id>/`, its person (§11c.2).
+#[test]
+fn a_service_writes_under_its_own_person_prefix() {
+    let authz = authorizer(&[]);
+    let own = authz.evaluate(&request(
+        service("seven30", "ci:marrow"),
+        Action::FileWrite,
+        file_resource("seven30", "users/ci:marrow/n.txt", "ci:marrow"),
+    ));
+    assert!(own.allowed, "{own:?}");
+    let other = authz.evaluate(&request(
+        service("seven30", "ci:marrow"),
+        Action::FileWrite,
+        file_resource("seven30", "users/ada/n.txt", "ada"),
+    ));
+    assert!(!other.allowed, "{other:?}");
+}

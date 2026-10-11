@@ -20,8 +20,11 @@ pub const PREFIXES: [&str; 7] = [
     "datasets/",
 ];
 
-/// Prefixes the files API never writes: the engine owns them (§11c.2).
-pub const ENGINE_PREFIXES: [&str; 4] = ["tasks/", "sessions/", "memory/", "datasets/"];
+/// The only prefixes the files API writes (§11c.2): a person's own
+/// `users/<sub>/` and a project's `projects/<project>/`. Every other §11c.1
+/// prefix (`agents/`, `tasks/`, `sessions/`, `memory/`, `datasets/`) is
+/// written by the engine or a workspace grant, never through this API.
+pub const WRITABLE_PREFIXES: [&str; 2] = ["users/", "projects/"];
 
 /// Why an object key was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,22 +88,38 @@ pub fn validate_key(key: &str) -> Result<ObjectKey, KeyError> {
     }
     Ok(ObjectKey(decoded))
 }
-
-/// Whether the files API may write `key`: a valid key outside the
-/// engine-owned prefixes (§11c.2).
+/// Whether the files API may write `key`: under `users/` or `projects/`
+/// (§11c.2). Every other prefix is refused before any Cedar decision.
 pub fn api_writable(key: &ObjectKey) -> bool {
-    !ENGINE_PREFIXES
+    WRITABLE_PREFIXES
         .iter()
         .any(|prefix| key.as_str().starts_with(prefix))
 }
 
-/// The first path segment after a §11c.1 prefix, e.g. the agent name in
-/// `agents/<agent>/home/…`.
-pub fn prefix_owner(key: &str) -> Option<&str> {
-    let rest = PREFIXES
-        .iter()
-        .find_map(|prefix| key.strip_prefix(prefix))?;
-    rest.split('/').next().filter(|segment| !segment.is_empty())
+/// The `<sub>` a `users/<sub>/…` key names, or `""` when the key is not
+/// under a person's prefix or names no directory below it (§11c.2).
+///
+/// Authorization reads ownership from the key, never from the row, so a
+/// caller cannot name another person's `users/<sub>/` and be recorded as
+/// its owner. A prefix such as `users/ada/` names `ada` too.
+pub fn key_owner(key: &str) -> &str {
+    segment_under(key, "users/")
+}
+
+/// The `<project>` a `projects/<project>/…` key names, or `""` (§11c.2).
+pub fn key_project(key: &str) -> &str {
+    segment_under(key, "projects/")
+}
+
+/// The first segment after `root`, when a `/` follows it.
+fn segment_under<'a>(key: &'a str, root: &str) -> &'a str {
+    let Some(rest) = key.strip_prefix(root) else {
+        return "";
+    };
+    match rest.split_once('/') {
+        Some((segment, _)) if !segment.is_empty() => segment,
+        _ => "",
+    }
 }
 
 /// Whether `key` names an object inside the directory `prefix`.
@@ -327,11 +346,29 @@ mod tests {
     }
 
     #[test]
-    fn engine_prefixes_are_not_api_writable() {
-        for prefix in ENGINE_PREFIXES {
+    fn only_user_and_project_prefixes_are_api_writable() {
+        for prefix in PREFIXES {
             let key = validate_key(&format!("{prefix}something")).unwrap();
-            assert!(!api_writable(&key), "{prefix}");
+            assert_eq!(
+                api_writable(&key),
+                WRITABLE_PREFIXES.contains(&prefix),
+                "{prefix}"
+            );
         }
+    }
+
+    #[test]
+    fn ownership_comes_from_the_key() {
+        assert_eq!(key_owner("users/user:ada/n.txt"), "user:ada");
+        assert_eq!(key_owner("users/user:ada/"), "user:ada");
+        assert_eq!(key_owner("users/user:ada"), "");
+        assert_eq!(key_owner("users//x"), "");
+        assert_eq!(key_owner("users/ada2/x"), "ada2");
+        assert_eq!(key_owner("projects/qa/x"), "");
+        assert_eq!(key_project("projects/qa/x/y"), "qa");
+        assert_eq!(key_project("projects/qa/"), "qa");
+        assert_eq!(key_project("projects/qa"), "");
+        assert_eq!(key_project("users/ada/x"), "");
     }
 
     #[test]

@@ -69,6 +69,16 @@ impl Principal {
         }
     }
 
+    /// The name under `users/<person>/` for a user or a service (§11c.2): a
+    /// user's id without its `user:` prefix, a service's id as it is. A task
+    /// has none, so it owns no person prefix.
+    pub fn person(&self) -> Option<&str> {
+        match self {
+            Principal::User { id, .. } | Principal::Service { id, .. } => Some(id),
+            Principal::Task { .. } => None,
+        }
+    }
+
     /// The task context, when this principal is a task.
     pub fn task_id(&self) -> Option<&TaskId> {
         match self {

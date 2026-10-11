@@ -135,17 +135,20 @@ permit (
   resource is Dataset
 );
 
-// Files (§11c.2): a user or service may read, write and delete objects it
-// owns and objects under `projects/<project>/`. A task may read any object
-// its caller could read and may write only under its own agent home and its
-// own task prefix. Anything else needs an org Policy.
+// Files (§11c.2): a user or service may read, write and delete objects under
+// its own `users/<person>/` prefix, where `<person>` is the principal's bare
+// name (`person`, the `user:` prefix stripped), and objects under
+// `projects/<project>/`. The owner and project a decision reads come from the
+// key, so a registration is judged by the prefix it writes. A task may read
+// any object its caller could read and may write only under its own agent home
+// and its own task prefix. Anything else needs an org Policy.
 @id("baseline-file-owner")
 permit (
   principal is User,
   action in [Action::"file::read", Action::"file::write", Action::"file::delete"],
   resource is File
 )
-when { resource.owner == principal.sub };
+when { resource.owner == principal.person };
 
 @id("baseline-file-owner-service")
 permit (
@@ -153,7 +156,7 @@ permit (
   action in [Action::"file::read", Action::"file::write", Action::"file::delete"],
   resource is File
 )
-when { resource.owner == principal.sub };
+when { resource.owner == principal.person };
 
 @id("baseline-file-project")
 permit (
@@ -178,7 +181,7 @@ permit (
   resource is File
 )
 when {
-  resource.owner == principal.caller
+  resource.owner == principal.caller_person
   || (resource.prefix == "projects/" && resource.project != "")
   || resource.prefixes.contains(principal.agent_home)
   || resource.prefixes.contains(principal.task_prefix)

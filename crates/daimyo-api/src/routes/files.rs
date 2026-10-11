@@ -47,7 +47,8 @@ fn default_limit() -> i64 {
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadDoc {
-    /// The object key. Absent means `users/<caller>/<ulid>`.
+    /// The object key. Absent means `users/<person>/<ulid>`, where `<person>`
+    /// is the caller's name without its `user:` prefix.
     pub key: Option<String>,
     /// The project the file belongs to.
     pub project: Option<String>,
@@ -55,6 +56,9 @@ pub struct UploadDoc {
     pub content_type: Option<String>,
     /// When the file expires, at most 30 days out.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The exact size in bytes. Required for a presigned upload: the URL
+    /// accepts exactly that many bytes, and the completion must match.
+    pub size_bytes: Option<i64>,
 }
 
 /// The presigned upload the API returns.
@@ -123,6 +127,7 @@ pub async fn create_upload(
         project: body.project,
         content_type: body.content_type,
         expires_at: body.expires_at,
+        size_bytes: body.size_bytes,
     };
     match daimyo_engine::files::presign_upload(&state.engine, &principal, &path.org, request, None)
         .await

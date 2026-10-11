@@ -105,7 +105,11 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
                 named(
                     &sub,
                     org.as_str(),
-                    &[("sub", str_expr(&sub)), ("groups", set_expr(groups))],
+                    &[
+                        ("sub", str_expr(&sub)),
+                        ("person", str_expr(id)),
+                        ("groups", set_expr(groups)),
+                    ],
                 ),
                 parents,
             )
@@ -117,7 +121,7 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
         }
         Principal::Service { org, id } => {
             let uid = uid("Service", id);
-            let mut attrs = vec![("sub", str_expr(id))];
+            let mut attrs = vec![("sub", str_expr(id)), ("person", str_expr(id))];
             if let Some(workflow) = schedule_workflow_name(id) {
                 attrs.push(("workflow", str_expr(workflow)));
             }
@@ -154,6 +158,10 @@ fn principal_entities(principal: &Principal) -> (EntityUid, Vec<Entity>) {
                         ("sub", str_expr(&sub)),
                         ("owner", str_expr(&sub)),
                         ("caller", str_expr(&caller)),
+                        (
+                            "caller_person",
+                            str_expr(caller.strip_prefix("user:").unwrap_or(&caller)),
+                        ),
                         ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
                         ("task_prefix", str_expr(&format!("tasks/{}/", task))),
                     ],
@@ -248,6 +256,10 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                     // read `caller` off the principal, but every Task entity
                     // carries the same shape (§11c.2).
                     ("caller", str_expr(owner)),
+                    (
+                        "caller_person",
+                        str_expr(owner.strip_prefix("user:").unwrap_or(owner)),
+                    ),
                     ("agent_home", str_expr(&format!("agents/{}/home/", agent))),
                     ("task_prefix", str_expr(&format!("tasks/{}/", task))),
                 ],

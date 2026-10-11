@@ -654,14 +654,15 @@ fn parse_outcome(
 fn tool_shape(name: &str) -> (&'static str, Value) {
     match name {
         "files_upload" => (
-            "Stores an inline base64 body of at most 10 MiB, or with no body returns a presigned PUT for a larger upload.",
+            "Stores an inline base64 body of at most 10 MiB, or with no body returns a presigned PUT for a larger upload of exactly sizeBytes.",
             json!({
                 "type": "object",
                 "properties": {
                     "org": { "type": "string" },
-                    "key": { "type": "string", "description": "object key under a writable prefix; defaults to users/<caller>/<ulid>" },
+                    "key": { "type": "string", "description": "object key under a writable prefix; defaults to users/<person>/<ulid>" },
                     "project": { "type": "string" },
                     "contentType": { "type": "string" },
+                    "sizeBytes": { "type": "integer", "description": "exact size in bytes; required without body" },
                     "expiresAt": { "type": "string", "format": "date-time" },
                     "body": { "type": "string", "description": "base64 bytes, at most 10 MiB" },
                 },
@@ -2459,6 +2460,8 @@ struct FilesUploadArgs {
     content_type: Option<String>,
     /// RFC 3339 expiry, at most 30 days out (§11c.2).
     expires_at: Option<String>,
+    /// The exact size; a presigned upload requires it (§11c.2).
+    size_bytes: Option<i64>,
     body: Option<String>,
 }
 
@@ -2506,6 +2509,7 @@ async fn files_upload(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         project: args.project,
         content_type: args.content_type,
         expires_at,
+        size_bytes: args.size_bytes,
     };
     match args.body {
         Some(body) => {
