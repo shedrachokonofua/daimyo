@@ -51,6 +51,7 @@ spec:
     - ALTER ROLE daimyo_engine BYPASSRLS;
   {{- if .Values.cnpg.backup.enabled }}
   backup:
+    retentionPolicy: {{ .Values.cnpg.backup.retentionPolicy | quote }}
     barmanObjectStore:
       destinationPath: {{ .Values.cnpg.backup.destinationPath }}
       endpointURL: {{ .Values.cnpg.backup.endpointURL }}
@@ -69,4 +70,21 @@ spec:
   {{- with .Values.cnpg.extraSpec }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
+{{- if .Values.cnpg.backup.enabled }}
+---
+# WAL archiving alone cannot be restored without a base backup to replay it
+# onto; this takes one on a schedule (spec §18.4).
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ .Values.cnpg.clusterName }}-daily
+  labels:
+    {{- include "daimyo.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.cnpg.backup.schedule | quote }}
+  backupOwnerReference: self
+  method: barmanObjectStore
+  cluster:
+    name: {{ .Values.cnpg.clusterName }}
+{{- end }}
 {{- end }}

@@ -341,6 +341,10 @@ cnpg:
     credentialsSecret: daimyo-s3
     endpointURL: https://s3.home.shdr.ch
     destinationPath: s3://daimyo-backups/
+    # -- Base backup schedule (CNPG six-field cron, seconds first): daily 03:00.
+    schedule: "0 0 3 * * *"
+    # -- How long base backups and WAL are kept in the object store.
+    retentionPolicy: 30d
   # -- Databases/roles created at bootstrap: the owner plus the RLS roles.
   database: daimyo
   owner: daimyo
