@@ -38,29 +38,40 @@ roles:
   - controller
   - outbox
 
-# -- Run `serve --migrate` in a pre-upgrade Job (spec §18.4: migrations run
-# before the new version serves; migrations are expand-then-contract).
+# -- Migrations. Upgrades run `serve --migrate` in a pre-upgrade hook Job
+# (spec §18.4: migrations run before the new version serves; migrations are
+# expand-then-contract). A fresh install has no database to hook into yet, so
+# the server Deployment runs `serve --migrate` itself instead, after the same
+# bounded DB wait. Either way the migrations take sqlx's advisory lock.
 migrate:
-  # -- Enable the pre-install/pre-upgrade migrate Job. The Job runs the new
-  # image as `serve --roles none --migrate` after a bounded (5 min) wait for
-  # the DB to accept connections, so a fresh install whose CNPG Cluster is
-  # still coming up works; it mounts the DB passwords but no NATS, OpenBao
-  # or ServiceAccount credentials. A hook failure fails the upgrade before
-  # any server pod rolls (with `helm --atomic` the old pods stay untouched).
+  # -- Enable migrations: the pre-upgrade Job on upgrades, `--migrate` on the
+  # server Deployment on install. The Job runs the new image as
+  # `serve --roles none --migrate` after a bounded (5 min) wait for the DB; it
+  # mounts the DB passwords but no NATS, OpenBao or ServiceAccount credentials.
+  # A failed hook fails the upgrade before any server pod rolls (with
+  # `helm upgrade --rollback-on-failure` the old pods stay untouched). Off
+  # means no migrations at all (aether runs its own).
   enabled: true
+  # -- Seconds a finished migrate Job is kept. A failed one keeps its pod (the
+  # only place its error is logged) until then.
+  ttlSecondsAfterFinished: 86400
 
-# -- Names of existing Secrets holding credentials. The chart never creates
-# credential Secrets; it mounts these read-only into the server pod and the
-# migrate Job.
+# -- Names of existing Secrets holding credentials. The chart creates only the
+# CNPG role Secrets (`secrets.postgresApi` / `postgresEngine`, `cnpg.enabled`);
+# everything else is mounted read-only from Secrets that must already exist.
 secrets:
   # -- Existing Secret with the PostgreSQL owner password. Key: `password`.
-  # CNPG `managed.roles` generates the passwords for the `api`/`engine`
-  # Secrets below when they do not exist yet, so every Secret shares the
-  # same `password`-key layout that the config-render initContainer mounts.
+  # Without CNPG the owner's password comes from this Secret. With CNPG the
+  # superuser's (`superuserSecret`) comes from it, and the owner's comes from
+  # the operator's `<cluster>-app` Secret.
   postgres: daimyo-postgres
-  # -- Existing Secret with the `daimyo_api` role password. Key: `password`.
+  # -- The `daimyo_api` role's password Secret. Keys: `username` (`daimyo_api`)
+  # and `password`. With `cnpg.enabled` the chart creates it when absent
+  # (cnpg-role-secrets.yaml); a Secret it did not create is used as is, so it
+  # must already have a `username` key or CNPG cannot reconcile the role.
   postgresApi: daimyo-postgres-api
-  # -- Existing Secret with the `daimyo_engine` role password. Key: `password`.
+  # -- The `daimyo_engine` role's password Secret, as `postgresApi`, with
+  # `username` `daimyo_engine`.
   postgresEngine: daimyo-postgres-engine
   # -- Existing Secret with the S3 credentials. Keys: `AWS_ACCESS_KEY_ID` /
   # `AWS_SECRET_ACCESS_KEY` (the same layout as `cnpg.backup.credentialsSecret`).
@@ -324,8 +335,10 @@ networkPolicy:
 natsAccounts:
   enabled: true
 
-# -- CNPG Cluster `daimyo-pg` (spec §18.1: 2 instances, backup to S3).
-# Requires the CloudNativePG operator in the cluster.
+# -- CNPG Cluster `daimyo-pg` (spec §18.1: 2 instances, backup to S3), with the
+# `daimyo_api` / `daimyo_engine` roles (cnpg-role-secrets.yaml). Requires the
+# CloudNativePG operator in the cluster, and the superuser Secret
+# (`secrets.postgres`) to exist: the chart does not create it.
 cnpg:
   # -- Create the CNPG Cluster.
   enabled: true
@@ -333,6 +346,10 @@ cnpg:
   instances: 2
   imageName: ghcr.io/cloudnative-pg/postgresql:17
   storageSize: 20Gi
+  # -- StorageClass for the instances' PGDATA. `null` uses the cluster default,
+  # which is the generic choice. A cluster that enforces a class must set it
+  # here: aether's Kyverno policy rejects a Cluster whose storage does not name
+  # `ceph-rbd` (prod sets it).
   storageClass: null
   # -- Continuous backup to S3 (spec §18.4).
   backup:

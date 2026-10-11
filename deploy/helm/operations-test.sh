@@ -1,0 +1,163 @@
+#!/bin/sh
+# Renders the chart and asserts the operating rules of docs/ops/upgrades.md:
+#
+#   - every container and initContainer of every rendered workload sets its
+#     securityContext at container level. A securityContext nested under
+#     `resources` is rejected by server-side apply and silently dropped by the
+#     API server (campaign 2 S-D1);
+#   - the migrate Job is a pre-upgrade hook only, with one attempt and a TTL
+#     (S-D2, S-D8). The server Deployment migrates (`--migrate`, with the DB
+#     wait) on install only;
+#   - the CNPG role Secrets are basic-auth with `username` and `password`,
+#     kept by `helm.sh/resource-policy: keep`, and render only with
+#     `cnpg.enabled` (S-D3);
+#   - e2e's CNPG values name ceph-rbd (S-D4).
+#
+#   sh deploy/helm/operations-test.sh
+#
+# POSIX sh + awk + helm, so it runs in the `alpine/helm` CI image.
+set -eu
+chart="$(cd "$(dirname "$0")" && pwd)/daimyo"
+values_dev="$chart/values-dev.yaml"
+values_e2e="$chart/values-e2e.yaml"
+failures=0
+fail() {
+  printf '%s\n' "$1" >&2
+  failures=$((failures + 1))
+}
+render() {
+  helm template rel "$chart" --namespace daimyo-system "$@"
+}
+# The documents of one kind from a manifest stream on stdin.
+docs_of_kind() {
+  awk -v want="$1" '
+    /^---/ { if (keep) printf "%s", buf; buf = ""; keep = 0; next }
+    { buf = buf $0 "\n"; if ($0 == "kind: " want) keep = 1 }
+    END { if (keep) printf "%s", buf }
+  '
+}
+# One line per container or initContainer: `<name> <1|0>`, 1 when the
+# container has a `securityContext` key at its own level. Container items sit
+# at the list key's indentation plus two, their keys at plus four; `env`,
+# `volumeMounts` and `ports` entries sit deeper and are not containers.
+containers() {
+  awk '
+    function flush() { if (name != "") print name, has; name = "" }
+    /^---/ { flush(); inlist = 0; next }
+    /^ *(initContainers|containers):$/ {
+      flush()
+      match($0, /^ */); listindent = RLENGTH; inlist = 1; next
+    }
+    inlist {
+      if ($0 ~ /^ *(#.*)?$/) next
+      match($0, /^ */); ind = RLENGTH
+      if (ind <= listindent) { flush(); inlist = 0; next }
+      if (ind == listindent + 2 && $0 ~ /^ *- name: /) {
+        flush(); name = $0; sub(/^ *- name: /, "", name); has = 0; next
+      }
+      if (name != "" && ind == listindent + 4 && $0 ~ /^ *securityContext:/) has = 1
+    }
+    END { flush() }
+  '
+}
+# Asserts every container of a render has a container-level securityContext.
+check_containers() { # <label> <helm args...>
+  label="$1"
+  shift
+  rendered="$(render "$@")"
+  listing="$(printf '%s\n' "$rendered" | containers)"
+  [ -n "$listing" ] || { fail "$label: no containers rendered"; return; }
+  missing="$(printf '%s\n' "$listing" | awk '$2 != 1 { print $1 }')"
+  if [ -n "$missing" ]; then
+    fail "$label: containers without a container-level securityContext: $(printf '%s' "$missing" | tr '\n' ' ')"
+  fi
+}
+check_containers "default values (install)"
+check_containers "values-dev.yaml" -f "$values_dev"
+check_containers "values-e2e.yaml" -f "$values_e2e"
+check_containers "cnpg enabled" --set cnpg.enabled=true
+check_containers "upgrade" --is-upgrade
+# The expected containers exist, so the check above cannot pass vacuously.
+listing="$(render | containers)"
+for want in "server 1" "render-config 1" "wait-for-db 1" "migrate 1"; do
+  printf '%s\n' "$listing" | grep -Fqx -- "$want" \
+    || fail "default render lacks the container line '$want' (listing: $(printf '%s' "$listing" | tr '\n' ';'))"
+done
+printf '%s\n' "$(render -f "$values_dev" | containers)" | grep -Fqx -- "postgres 1" \
+  || fail "dev render lacks the postgres container with a securityContext"
+
+# --- migrate hook ---------------------------------------------------------------
+job="$(render | docs_of_kind Job)"
+[ -n "$job" ] || fail "default render has no migrate Job"
+printf '%s\n' "$job" | grep -Fqx '    helm.sh/hook: pre-upgrade' \
+  || fail "migrate Job is not a pre-upgrade hook: $(printf '%s\n' "$job" | grep 'helm.sh/hook')"
+if printf '%s\n' "$job" | grep 'helm.sh/hook' | grep -q 'pre-install'; then
+  fail "migrate Job still runs on install (pre-install hook)"
+fi
+printf '%s\n' "$job" | grep -Fqx '  backoffLimit: 0' \
+  || fail "migrate Job does not make a single attempt (backoffLimit 0)"
+printf '%s\n' "$job" | grep -Eq '^  ttlSecondsAfterFinished: [0-9]+$' \
+  || fail "migrate Job has no ttlSecondsAfterFinished"
+[ -z "$(render --set migrate.enabled=false | docs_of_kind Job)" ] \
+  || fail "migrate.enabled=false still renders the migrate Job"
+
+# --- server migrates on install, not on upgrade ----------------------------------
+install_dep="$(render | docs_of_kind Deployment)"
+upgrade_dep="$(render --is-upgrade | docs_of_kind Deployment)"
+printf '%s\n' "$install_dep" | grep -Fqx '            - --migrate' \
+  || fail "install: server Deployment does not run serve --migrate"
+printf '%s\n' "$install_dep" | grep -Fq 'name: wait-for-db' \
+  || fail "install: server Deployment has no wait-for-db initContainer"
+if printf '%s\n' "$upgrade_dep" | grep -Fq -- '--migrate'; then
+  fail "upgrade: server Deployment still runs serve --migrate (the hook owns upgrades)"
+fi
+if printf '%s\n' "$upgrade_dep" | grep -Fq 'name: wait-for-db'; then
+  fail "upgrade: server Deployment carries the install-time wait-for-db"
+fi
+off_dep="$(render --set migrate.enabled=false | docs_of_kind Deployment)"
+if printf '%s\n' "$off_dep" | grep -Fq -- '--migrate'; then
+  fail "migrate.enabled=false: server Deployment still migrates"
+fi
+
+# --- CNPG role Secrets ----------------------------------------------------------
+if render --set cnpg.enabled=false | grep -Fq 'type: kubernetes.io/basic-auth'; then
+  fail "cnpg disabled: a basic-auth role Secret renders"
+fi
+cnpg_secrets="$(render --set cnpg.enabled=true | docs_of_kind Secret)"
+basic="$(printf '%s\n' "$cnpg_secrets" | grep -c 'type: kubernetes.io/basic-auth' || true)"
+[ "$basic" = "2" ] || fail "cnpg enabled: $basic basic-auth Secrets, want 2 (postgresApi, postgresEngine)"
+api_user="$(printf '%s' daimyo_api | base64)"
+engine_user="$(printf '%s' daimyo_engine | base64)"
+printf '%s\n' "$cnpg_secrets" | grep -Fq "  username: $api_user" \
+  || fail "cnpg enabled: no username daimyo_api in the basic-auth Secrets"
+printf '%s\n' "$cnpg_secrets" | grep -Fq "  username: $engine_user" \
+  || fail "cnpg enabled: no username daimyo_engine in the basic-auth Secrets"
+kept="$(printf '%s\n' "$cnpg_secrets" | grep -c 'helm.sh/resource-policy: keep' || true)"
+[ "$kept" = "2" ] || fail "cnpg enabled: $kept role Secrets keep their passwords, want 2"
+printf '%s\n' "$cnpg_secrets" | grep -Eq '^  password: [A-Za-z0-9+/=]+$' \
+  || fail "cnpg enabled: role Secrets have no password key"
+# The Secret names follow `secrets.postgresApi` / `postgresEngine`.
+renamed="$(render --set cnpg.enabled=true --set secrets.postgresApi=x-api \
+  --set secrets.postgresEngine=x-engine | docs_of_kind Secret)"
+printf '%s\n' "$renamed" | grep -Fqx '  name: x-api' \
+  && printf '%s\n' "$renamed" | grep -Fqx '  name: x-engine' \
+  || fail "cnpg enabled: role Secrets ignore secrets.postgresApi / postgresEngine"
+# The Cluster's managed roles reference the same Secrets.
+cluster="$(render --set cnpg.enabled=true --show-only templates/cnpg.yaml)"
+printf '%s\n' "$cluster" | grep -Fq 'name: daimyo-postgres-api' \
+  && printf '%s\n' "$cluster" | grep -Fq 'name: daimyo-postgres-engine' \
+  || fail "cnpg enabled: managed roles do not reference the role Secrets"
+
+# --- CNPG storage class ---------------------------------------------------------
+if render --set cnpg.enabled=true --show-only templates/cnpg.yaml | grep -q 'storageClass:'; then
+  fail "cnpg default: a storageClass is set although cnpg.storageClass is null"
+fi
+e2e_cnpg="$(render -f "$values_e2e" --set cnpg.enabled=true --show-only templates/cnpg.yaml)"
+printf '%s\n' "$e2e_cnpg" | grep -Fqx '    storageClass: ceph-rbd' \
+  || fail "values-e2e.yaml: CNPG Cluster does not name storageClass ceph-rbd"
+
+if [ "$failures" -ne 0 ]; then
+  printf '%s assertion(s) failed\n' "$failures" >&2
+  exit 1
+fi
+echo "operations-test: ok"

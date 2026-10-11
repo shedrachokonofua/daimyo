@@ -48,6 +48,12 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        {{- /* On install no pre-upgrade hook runs, so the server migrates the
+               database itself (`--migrate` below) after the same bounded DB wait
+               the hook uses. Upgrades run the hook and skip both. */ -}}
+        {{- if and .Release.IsInstall .Values.migrate.enabled }}
+        {{- include "daimyo.waitForDbInitContainer" . | nindent 8 }}
+        {{- end }}
         {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
       containers:
         - name: server
@@ -59,6 +65,11 @@ spec:
             - serve
             - --roles
             - {{ join "," .Values.roles | quote }}
+            {{- if and .Release.IsInstall .Values.migrate.enabled }}
+            # sqlx takes a Postgres advisory lock for the run, so replicas that
+            # start together apply the migrations one at a time.
+            - --migrate
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080

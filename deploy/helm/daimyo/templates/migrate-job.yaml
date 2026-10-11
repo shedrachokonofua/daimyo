@@ -1,12 +1,15 @@
-{{- /* Pre-install/pre-upgrade migrate Job (spec §18.4).
+{{- /* Pre-upgrade migrate Job (spec §18.4).
        Same config rendering as the Deployment: the `render-config`
        initContainer substitutes the DB passwords; `wait-for-db` waits (bounded,
-       5 min) for the DB Service to accept connections first, so a fresh
-       install whose CNPG Cluster is still coming up works. Then the server
+       5 min) for the DB Service to accept connections first. Then the server
        applies pending migrations and exits (`serve --roles none --migrate`:
        with every role off it never contacts NATS, OpenBao or Kubernetes, so
        the Job mounts none of their credentials and no ServiceAccount token).
-       A hook failure fails the install/upgrade before any server pod rolls. */ -}}
+       It is a pre-upgrade hook only: on install no DB exists yet, so the
+       server Deployment migrates instead (deployment.yaml).
+       A hook failure fails the upgrade before any server pod rolls.
+       One attempt (backoffLimit 0): a failed migration is not retried blindly;
+       the first error is in the hook pod's log (docs/ops/upgrades.md). */ -}}
 {{- if .Values.migrate.enabled }}
 apiVersion: batch/v1
 kind: Job
@@ -15,12 +18,15 @@ metadata:
   labels:
     {{- include "daimyo.labels" . | nindent 4 }}
   annotations:
-    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook: pre-upgrade
     helm.sh/hook-weight: "-5"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
-  backoffLimit: 3
+  backoffLimit: 0
   activeDeadlineSeconds: 600
+  # A failed Job keeps its pod (the log is the only record of the failure)
+  # until this many seconds after it finishes.
+  ttlSecondsAfterFinished: {{ .Values.migrate.ttlSecondsAfterFinished }}
   template:
     metadata:
       labels:

@@ -1,7 +1,11 @@
 Daimyo {{ .Chart.AppVersion }} is pending (namespace {{ .Release.Namespace }}).
 {{- if .Values.migrate.enabled }}
 
-Migrations run first in the `{{ include "daimyo.fullname" . }}-migrate` pre-install/pre-upgrade hook Job.
+{{- if .Release.IsInstall }}
+Migrations run in the server pods on install (`serve --migrate`, after a wait for the database).
+{{- else }}
+Migrations run first in the `{{ include "daimyo.fullname" . }}-migrate` pre-upgrade hook Job.
+{{- end }}
 {{- end }}
 
 API: http://{{ include "daimyo.fullname" . }}-api:{{ .Values.service.port }} (cluster DNS {{ include "daimyo.fullname" . }}-api.{{ .Release.Namespace }}.svc)

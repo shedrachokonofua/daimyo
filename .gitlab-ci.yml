@@ -191,8 +191,10 @@ build:
     - cargo build --workspace
 
 # Chart render tests (POSIX sh + awk + helm, alpine/helm image): the S3
-# secret never renders into a ConfigMap, and the per-org RBAC (spec §18.2)
-# is what the chart promises. No cluster.
+# secret never renders into a ConfigMap, the per-org RBAC (spec §18.2) is what
+# the chart promises, and the operating rules of docs/ops/upgrades.md hold
+# (container securityContexts, the upgrade-only migrate hook, the CNPG role
+# Secrets). No cluster.
 helm-test:
   stage: check
   image:
@@ -201,6 +203,7 @@ helm-test:
   script:
     - sh deploy/helm/storage-secret-test.sh
     - sh deploy/helm/rbac-test.sh
+    - sh deploy/helm/operations-test.sh
 
 rust-test:
   stage: test

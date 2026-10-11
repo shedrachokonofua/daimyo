@@ -70,6 +70,11 @@ spec:
             requests:
               cpu: 100m
               memory: 256Mi
+          # Container-level: privilege escalation off. Not `readOnlyRootFilesystem`,
+          # `runAsNonRoot` or dropped capabilities: the entrypoint runs as root
+          # to initialise the data dir, then gosu switches to postgres.
+          securityContext:
+            allowPrivilegeEscalation: false
       volumes:
         - name: initdb
           configMap:

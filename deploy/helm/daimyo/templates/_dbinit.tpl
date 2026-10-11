@@ -34,9 +34,10 @@
       cp /secrets/litellm/admin-key /etc/daimyo/secrets/litellm-admin-key
       chmod 600 /etc/daimyo/secrets/litellm-admin-key
       {{- if .Values.natsAccounts.enabled }}
-      # NATS account passwords (natsAccounts). The Secret is optional only
-      # for the pre-install migrate hook, which runs before it exists; the
-      # server fails at connect when its password file is missing.
+      # NATS account passwords (natsAccounts). The Secret is optional because
+      # on install the server pods can start before this release creates it
+      # (the migrate run needs no NATS); the server fails at connect when its
+      # password file is missing.
       mkdir -p /etc/daimyo/secrets/nats
       for f in /secrets/nats/*; do
         if [ -f "$f" ]; then
@@ -140,11 +141,13 @@
 {{- .Values.config.database.ownerUrl | splitList "@" | last | splitList "/" | first -}}
 {{- end -}}
 
-{{- /* Waits for the DB to accept TCP connections before migrations run. On a
-       fresh install the CNPG Cluster's `-rw` Service does not exist yet when
-       the pre-install hook fires, so the hook retries with a bounded budget
-       (5 min); past the budget it fails and the hook (hence the upgrade)
-       fails with it. `nc -z` is in the busybox `initContainer.image`. */ -}}
+{{- /* Waits for the DB to accept TCP connections before migrations run. The
+       migrate hook (pre-upgrade) and, on install, the server Deployment's own
+       `serve --migrate` (deployment.yaml) both use it. A fresh install may
+       still be bringing the DB up (the CNPG Cluster's `-rw` Service exists
+       only after it bootstraps), so the wait is bounded (5 min); past the
+       budget the pod or hook fails. `nc -z` is in the busybox
+       `initContainer.image`. */ -}}
 {{- define "daimyo.waitForDbInitContainer" -}}
 - name: wait-for-db
   image: {{ .Values.initContainer.image.repository }}:{{ .Values.initContainer.image.tag }}
@@ -170,12 +173,12 @@
     limits:
       cpu: 100m
       memory: 64Mi
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      runAsNonRoot: true
-      runAsUser: 65532
-      capabilities:
-        drop:
-          - ALL
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    capabilities:
+      drop:
+        - ALL
   {{- end -}}

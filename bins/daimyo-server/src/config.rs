@@ -1039,15 +1039,16 @@ mod tests {
     #[test]
     fn chart_migrate_hook_waits_for_the_db_then_migrates_with_no_role() {
         // The hook runs the new image with the rendered config and DB
-        // secrets, waits for the DB to accept connections (fresh installs:
-        // the CNPG Service does not exist yet when the hook fires), then
-        // applies pending migrations and exits.
+        // secrets, waits for the DB to accept connections, then applies
+        // pending migrations and exits. It is an upgrade-only hook: on install
+        // the server Deployment migrates instead (no DB exists before it).
         let docs = render_chart(&[]);
         let job = find(&docs, "Job", "daimyo-migrate");
         assert_eq!(
-            job["metadata"]["annotations"]["helm.sh/hook"], "pre-install,pre-upgrade",
-            "migrations run before the server pods roll"
+            job["metadata"]["annotations"]["helm.sh/hook"], "pre-upgrade",
+            "migrations run before the server pods roll on upgrade"
         );
+        assert_eq!(job["spec"]["backoffLimit"], 0, "one attempt");
         assert_eq!(
             job["metadata"]["annotations"]["helm.sh/hook-delete-policy"],
             "before-hook-creation,hook-succeeded"

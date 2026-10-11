@@ -114,6 +114,9 @@ orgs:
 
 cnpg:
   enabled: false
+  # aether enforces a storage class on CNPG PGDATA (Kyverno); the CNPG
+  # verification installs on aether must name it. Inert while cnpg is off.
+  storageClass: ceph-rbd
 
 devPostgres:
   enabled: true
