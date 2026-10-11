@@ -6,7 +6,7 @@
        keys into an emptyDir shared with the app container. `sed` metachars
        in passwords are escaped first, so arbitrary passwords are safe. */ -}}
 {{- define "daimyo.dbPlaceholders" -}}
-- __DB_PASSWORD_owner__:{{ .Values.secrets.postgres }}
+- __DB_PASSWORD_owner__:{{ include "daimyo.ownerSecret" . }}
 - __DB_PASSWORD_api__:{{ .Values.secrets.postgresApi }}
 - __DB_PASSWORD_engine__:{{ .Values.secrets.postgresEngine }}
 {{- end -}}
@@ -95,7 +95,7 @@
     sizeLimit: 1Mi
 - name: pg-owner
   secret:
-    secretName: {{ .Values.secrets.postgres }}
+    secretName: {{ include "daimyo.ownerSecret" . }}
     items:
       - key: password
         path: password

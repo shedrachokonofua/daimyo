@@ -1,4 +1,17 @@
 {{- /* Shared labels, names and helpers. */ -}}
+{{- /* The Secret holding the database owner's password (key `password`).
+       With the bundled CNPG Cluster the operator generates the owner's
+       password into `<clusterName>-app` at bootstrap; `secrets.postgres` is
+       only the `postgres` superuser's (`superuserSecret`). Without CNPG the
+       owner password comes from `secrets.postgres`. */ -}}
+{{- define "daimyo.ownerSecret" -}}
+{{- if .Values.cnpg.enabled -}}
+{{- printf "%s-app" .Values.cnpg.clusterName -}}
+{{- else -}}
+{{- .Values.secrets.postgres -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "daimyo.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
