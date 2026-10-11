@@ -1464,9 +1464,19 @@ async fn quota_rejection_records_a_rejected_task() {
             .fetch_one(&mut *tx)
             .await
             .expect("reason");
+    let message: Option<String> =
+        sqlx::query_scalar("SELECT failure_message FROM tasks WHERE state = 'rejected'")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("message");
     let _ = tx.commit().await;
     assert_eq!(rejected, 1);
     assert_eq!(reason, "limits");
+    assert_eq!(
+        message.as_deref(),
+        problem.detail.as_deref(),
+        "the rejected task carries the quota message"
+    );
     assert!(
         deps.metrics
             .render()
@@ -4779,4 +4789,41 @@ async fn a_mount_of_another_projects_store_fails_the_launch() {
     .await
     .expect_err("a store of another project is not mounted");
     assert!(error.contains("harbor"), "{error}");
+}
+
+/// Regression (J-D7): a file the sweeper deletes audits its §15.2 resource and
+/// the operation that deleted it.
+#[tokio::test]
+async fn a_swept_file_audits_its_resource_and_operation() {
+    let harness = Harness::new(Some(10)).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let inserted = daimyo_store::files::insert(
+        &mut tx,
+        ORG,
+        &daimyo_store::files::NewFile {
+            key: "uploads/notes.txt".to_owned(),
+            owner: "user:alice".to_owned(),
+            project: None,
+            content_type: None,
+            expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        },
+    )
+    .await
+    .expect("insert");
+    assert!(inserted);
+    tx.commit().await.expect("commit");
+    let removed = daimyo_engine::files::sweep_expired(&deps, 10)
+        .await
+        .expect("sweep");
+    assert_eq!(removed, 1);
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let rows: Vec<(String, serde_json::Value)> =
+        sqlx::query_as("SELECT resource, detail FROM audit WHERE action = 'file::delete'")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("audit rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "orgs/seven30/files/uploads/notes.txt");
+    assert_eq!(rows[0].1, json!({"op": "expiry"}));
 }

@@ -362,7 +362,7 @@ pub async fn delete_file(
         "file::delete",
         key.as_str(),
         request_id,
-        json!({}),
+        json!({"op": "delete"}),
     )
     .await?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
@@ -405,7 +405,7 @@ pub async fn sweep_expired(deps: &EngineDeps, limit: i64) -> Result<u64, Problem
                     principal: "daimyo:sweeper".to_owned(),
                     act: None,
                     action: "file::delete".to_owned(),
-                    resource: format!("files/{key}"),
+                    resource: format!("orgs/{org}/files/{key}"),
                     decision: crate::audit::Decision::Allow,
                     policy_ids: Vec::new(),
                     request_id: None,
@@ -575,7 +575,7 @@ async fn audit(
             principal: principal.sub(),
             act: daimyo_authz::act_chain(principal),
             action: action.to_owned(),
-            resource: format!("files/{key}"),
+            resource: format!("orgs/{org}/files/{key}"),
             decision: crate::audit::Decision::Allow,
             policy_ids: Vec::new(),
             request_id: request_id.map(str::to_owned),
