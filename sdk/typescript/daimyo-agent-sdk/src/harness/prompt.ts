@@ -22,7 +22,7 @@ import type { HarnessOperation } from "./config.ts";
 export function renderPrompt(
   operation: HarnessOperation,
   input: unknown,
-  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean } = {},
+  opts: { history?: SessionHistoryEntry[]; schemaInstructions?: boolean; notice?: string } = {},
 ): string {
   const record = typeof input === "object" && input !== null && !Array.isArray(input)
     ? (input as Record<string, unknown>)
@@ -58,6 +58,9 @@ export function renderPrompt(
     prompt +=
       "\n\nWhen you are done, reply with only a JSON object (no prose, no code fence) matching this JSON Schema:\n" +
       JSON.stringify(operation.outputSchema);
+  }
+  if (opts.notice !== undefined) {
+    prompt += '\n\n' + opts.notice;
   }
 
   const history = opts.history ?? [];

@@ -41,7 +41,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
-import { modelBaseUrl, workspace } from "../env.ts";
+import { journalEnabled, modelBaseUrl, workspace } from "../env.ts";
 import { TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
@@ -150,7 +150,13 @@ class SessionMap {
   }
 
   get(session: string): string | undefined {
-    return this.ids[session];
+    const exact = this.ids[session];
+    if (exact !== undefined) return exact;
+    // A workspace restored from a fork (or a state dir from before the runner
+    // kept ids per key) carries exactly one other entry: the parent's native
+    // session. Resuming it continues the copied context (§8.7).
+    const entries = Object.values(this.ids);
+    return entries.length === 1 ? entries[0] : undefined;
   }
 
   set(session: string, native: string): void {
@@ -284,15 +290,22 @@ async function runCli(
   input: unknown,
 ): Promise<unknown> {
   const session = ctx.session;
-  const resume = session === undefined ? undefined : sessions.get(session.id);
+  const journalling = journalEnabled();
+  // A durable one-shot task resumes its CLI natively too: its pod journaled
+  // the state dir, and the relaunch restored it (§8.7).
+  const resumeKey =
+    session !== undefined ? session.id : journalling ? `task:${ctx.task.id}` : undefined;
+  const resume = resumeKey === undefined ? undefined : sessions.get(resumeKey);
+  const interrupted = ctx.resume?.interrupted;
   const prompt = renderPrompt(operation, input, {
     history: session?.resumed === true && resume === undefined ? session.history : undefined,
     schemaInstructions: driver.schemaInPrompt,
+    notice: interrupted === undefined ? undefined : interruptedNotice(interrupted),
   });
   const invocation = driver.invocation({
     prompt,
     resume,
-    persist: session !== undefined,
+    persist: session !== undefined || journalling,
     outputSchema: operation.structured ? operation.outputSchema : undefined,
   });
 
@@ -347,7 +360,7 @@ async function runCli(
     driver.observe(line as Record<string, unknown>, observation);
     // Stored at once: a turn interrupted before the CLI exits still hands
     // its session to the next turn.
-    if (session !== undefined && observation.sessionId !== undefined) sessions.set(session.id, observation.sessionId);
+    if (resumeKey !== undefined && observation.sessionId !== undefined) sessions.set(resumeKey, observation.sessionId);
     lines.push(line);
     const reason = haltFor(driver, limits, observation, upstream);
     if (reason !== undefined) stop(reason);
@@ -379,4 +392,29 @@ async function runCli(
   }
   if (!operation.structured) return { text };
   return observation.structured ?? parseStructured(text);
+}
+
+/**
+ * The prompt notice for a tool call the crash interrupted (§8.7).
+ *
+ * The call was not repeated automatically — the sidecar's replay guard
+ * answers a non-safe retry `tool_interrupted` — so the CLI is told what was
+ * in flight and that the effect may already exist.
+ */
+export function interruptedNotice(interrupted: {
+  name: string;
+  args: unknown;
+  output?: unknown;
+}): string {
+  const output =
+    interrupted.output === undefined || interrupted.output === null
+      ? "none"
+      : JSON.stringify(interrupted.output);
+  return [
+    `[daimyo] The previous instance of this task was lost while the tool call "${interrupted.name}"`,
+    `with arguments ${JSON.stringify(interrupted.args)} was in flight. It was NOT repeated`,
+    `automatically, and it may already have taken effect (output journaled before the loss: ${output}).`,
+    "Do not blindly re-run it: verify its effect first (read the target, check the side effect),",
+    "then continue the task from where it stopped.",
+  ].join(" ");
 }

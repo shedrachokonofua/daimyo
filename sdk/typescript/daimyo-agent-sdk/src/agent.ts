@@ -8,7 +8,7 @@ import * as a2a from "./a2a.ts";
 import type { Json } from "./a2a.ts";
 import { parseTaskScope, TaskContext, type TaskScope } from "./context.ts";
 import type { SessionCheckpoint, SessionHistoryEntry } from "./context.ts";
-import { CONFIG } from "./env.ts";
+import { CONFIG, journalEnabled, journalUrl } from "./env.ts";
 import { Blocked, TaskFailure } from "./events.ts";
 
 /** An operation handler receives `(ctx, input)` and returns the result. */
@@ -88,6 +88,8 @@ type Task = {
   done: boolean;
   closed: boolean;
   events: Array<Record<string, unknown>>;
+  /** The session turn this task is, for the journal (spec §8.7). */
+  turn: number | undefined;
 };
 
 type ParsedMessage = {
@@ -118,6 +120,8 @@ export class Agent {
   private onResumeHook: ResumeHook | undefined;
   private readonly operations = new Map<string, Operation>();
   private readonly tasks = new Map<string, Task>();
+  /** In-flight journal posts; `journalDrained` resolves when they land (§8.7). */
+  private readonly journalPosts = new Set<Promise<unknown>>();
   private readonly ajv = new Ajv({ strict: false });
 
   constructor(name: string, opts: AgentOptions = {}) {
@@ -318,6 +322,7 @@ export class Agent {
       done: false,
       closed: false,
       events: [],
+      turn: parsed.task.session?.turn,
     };
     this.tasks.set(taskId, task);
     void this.runTask(task, operation, parsed.task, parsed.input).catch(() => {
@@ -510,8 +515,14 @@ export class Agent {
     let outcome: Outcome | null = null;
     const finished = (async (): Promise<void> => {
       try {
-        if (scope.session?.resumed === true && this.onResumeHook !== undefined) {
-          await this.onResumeHook(scope.session.checkpoint, scope.session.history);
+        if (this.onResumeHook !== undefined) {
+          if (scope.session?.resumed === true) {
+            await this.onResumeHook(scope.session.checkpoint, scope.session.history);
+          } else if (scope.resume !== undefined) {
+            // A durable task relaunched from its journal (§8.7): no session
+            // checkpoint, and the transcript is the restored workspace.
+            await this.onResumeHook(undefined, []);
+          }
         }
         const result = await operation.handler(ctx, input);
         if (signal.aborted) outcome = { kind: "canceled" };
@@ -575,6 +586,34 @@ export class Agent {
     });
     task.history.push(statusMessage);
     await this.setStatus(task, a2a.STATE_WORKING, statusMessage, false);
+    this.journal(task, event);
+  }
+
+  /**
+   * Posts one event to the sidecar's journal (§8.7), fire-and-forget.
+   *
+   * The sidecar assigns the sequence and streams the event to the org
+   * bucket; a pod that does not journal (`DAIMYO_JOURNAL` unset) posts
+   * nothing. A failed post is dropped: the journal is a recovery point, not
+   * a delivery guarantee — the A2A stream above is what the engine relays.
+   */
+  private journal(task: Task, event: Record<string, unknown>): void {
+    if (!journalEnabled()) return;
+    const body = JSON.stringify([{ turn: task.turn, event }]);
+    const post = fetch(journalUrl(), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    }).catch(() => undefined);
+    this.journalPosts.add(post);
+    void post.finally(() => this.journalPosts.delete(post));
+  }
+
+  /** Resolves once every journal post so far has landed; a test seam (§8.7). */
+  async journalDrained(): Promise<void> {
+    while (this.journalPosts.size > 0) {
+      await Promise.allSettled([...this.journalPosts]);
+    }
   }
 
   private async close(task: Task, outcome: Outcome): Promise<void> {
