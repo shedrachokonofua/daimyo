@@ -855,3 +855,57 @@ async fn an_unaudited_person_allow_is_refused() {
     );
     assert!(upstream.calls.lock().await.is_empty());
 }
+
+/// POSTs one built-in call to the decision port, as Claude Code's hook does,
+/// and reads the decision.
+async fn builtin(tool: &str) -> Value {
+    let request = Request::builder()
+        .method(hyper::http::Method::POST)
+        .uri(format!("http://127.0.0.1:{}/permission", ports::DECISION))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&json!({"tool": tool, "args": {}})).unwrap(),
+        )))
+        .unwrap();
+    let response = client()
+        .request(request)
+        .await
+        .expect("the decision port answers");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// A built-in call the policy allows is audited, then allowed (§9.4).
+#[tokio::test]
+async fn a_builtin_allow_is_audited_and_allowed() {
+    let api = Api::new(Duration::from_secs(60));
+    let (api_url, mcp_url) = (
+        spawn_api(api.clone()).await,
+        spawn_upstream(Arc::new(Upstream::default())).await,
+    );
+    let (policies, tools) = policies(Vec::new(), None);
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    assert_eq!(builtin("bash").await["decision"], json!("allow"));
+    assert_eq!(api.audits().await.len(), 1, "the allow is audited");
+}
+
+/// A built-in allow whose audit the API refuses is refused too: no decision
+/// escapes the audit (§9.4).
+#[tokio::test]
+async fn a_builtin_allow_whose_audit_fails_is_refused() {
+    let api = Api::new(Duration::from_secs(60));
+    let (api_url, mcp_url) = (
+        spawn_api(api.clone()).await,
+        spawn_upstream(Arc::new(Upstream::default())).await,
+    );
+    *api.audit_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+    let (policies, tools) = policies(Vec::new(), None);
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    let refused = builtin("bash").await;
+    assert_eq!(refused["decision"], json!("deny"));
+    assert_eq!(
+        refused["reason"],
+        json!("the decision could not be audited")
+    );
+    assert_eq!(api.audits().await.len(), 1, "the audit was attempted");
+}

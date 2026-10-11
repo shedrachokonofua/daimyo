@@ -104,7 +104,13 @@ async fn permission(
     let decision = policy.gate.decide_builtin(tool, &args);
     match decision.decision {
         ToolDecision::Allow => {
-            audit(&policy, None, tool, &decision.policy, ToolDecision::Allow).await;
+            if !audit(&policy, None, tool, &decision.policy, ToolDecision::Allow).await {
+                // An allow the audit did not record is refused: no decision escapes the audit (§9.4).
+                return json_response(
+                    StatusCode::OK,
+                    &json!({"decision": "deny", "reason": "the decision could not be audited"}),
+                );
+            }
             json_response(StatusCode::OK, &json!({"decision": "allow"}))
         }
         ToolDecision::Deny => {
@@ -226,7 +232,9 @@ async fn decide_claude(
     let decision = policy.gate.decide_builtin(group, input);
     match decision.decision {
         ToolDecision::Allow => {
-            audit(&policy, None, group, &decision.policy, ToolDecision::Allow).await;
+            if !audit(&policy, None, group, &decision.policy, ToolDecision::Allow).await {
+                return deny(format!("{tool_name} could not be audited"));
+            }
             allow()
         }
         ToolDecision::Deny => {
