@@ -105,7 +105,7 @@ pub async fn resolve(
     schemas: &dyn SchemaResolver,
 ) -> Result<PendingOutcome, Problem> {
     let rubric = rubric_text(&request.rubric, schemas).await?;
-    if rubric.is_empty() {
+    if rubric.trim().is_empty() {
         return Err(invalid("the rubric is empty"));
     }
     if rubric.len() > RUBRIC_MAX_BYTES {
@@ -275,6 +275,21 @@ mod tests {
             let err = resolve(&request, &project, &schemas).await.unwrap_err();
             assert!(err.detail.unwrap_or_default().contains(detail), "{detail}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_whitespace_only_rubric_is_an_empty_rubric() {
+        let schemas = InMemorySchemas::new();
+        let project = ProjectName::new("marrow").unwrap();
+        let err = resolve(&request("   \n  ", None), &project, &schemas)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert!(
+            err.detail
+                .unwrap_or_default()
+                .contains("the rubric is empty")
+        );
     }
 
     #[test]
