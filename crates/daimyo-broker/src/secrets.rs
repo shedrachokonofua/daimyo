@@ -118,10 +118,37 @@ impl SecretStore for OpenBaoKv {
             .pointer("/data/data")
             .and_then(Value::as_object)
             .ok_or_else(|| failed("the response has no data.data object".into()))?;
-        data.get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(|value| SecretString::new(value.to_owned()))
-            .ok_or_else(|| failed("the secret has no such key".into()))
+        token(data, key).map_err(|reason| failed(reason.into()))
+    }
+}
+
+/// The value under `key` in a KV v2 `data` object. An absent key and an empty
+/// value are different failures, and each names its own.
+fn token(data: &serde_json::Map<String, Value>, key: &str) -> Result<SecretString, &'static str> {
+    match data.get(key) {
+        None => Err("the secret has no such key"),
+        Some(Value::String(value)) if value.is_empty() => Err("the secret's key token is empty"),
+        Some(Value::String(value)) => Ok(SecretString::new(value.clone())),
+        Some(_) => Err("the secret's key token is not a string"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_token_is_not_a_missing_key() {
+        let body = serde_json::json!({"gitlab": "", "other": "x"});
+        let data = body.as_object().expect("an object");
+        assert_eq!(
+            token(data, "gitlab").unwrap_err(),
+            "the secret's key token is empty"
+        );
+        assert_eq!(
+            token(data, "absent").unwrap_err(),
+            "the secret has no such key"
+        );
+        assert_eq!(token(data, "other").expect("a token").expose(), "x");
     }
 }
