@@ -8,13 +8,20 @@
 # creates only the ones that are missing and deletes only those it created
 # (deleting a CRD deletes every Org/Agent/... in the cluster).
 #
-#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3] [--m8]
+#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3] [--m8] [--harness <kind>=<tag>]... [--real-litellm]
 #
 #   --keep   skip teardown for debugging (namespaces, CRDs, token all stay).
 #   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
 #   --tag    image tag (commit SHA or `main`) to resolve every digest from.
 #   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
 #   --m8     also run the M8 schedules probe (1-minute cron across a kill).
+#   --harness <kind>=<tag>  pin a harness image (claude-code, codex, omp) to the
+#            digest of daimyo-harness-<kind> at exactly <tag> (repeatable; no
+#            fallback to main). Sets config.harness.images.<kind>.
+#   --real-litellm  route model calls to production's gateway (in-cluster
+#            litellm.litellm.svc:4000), with the admin key copied from
+#            daimyo-system's daimyo-litellm Secret (never printed). Real models
+#            (moira/*) need it: the fake gateway serves no completions.
 #
 # Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
 # python3 (+PyYAML for ConfigMap mirroring), openssl (the signer key), and
@@ -66,7 +73,11 @@ M3=0
 M8=0
 ID=""
 TAG="main"
+HARNESS_PINS=()
+REAL_LITELLM=0
 REGISTRY="registry.gitlab.home.shdr.ch/so/daimyo"
+
+usage() { sed -n '3,/^set -euo/p' "$0" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -75,7 +86,10 @@ while [ $# -gt 0 ]; do
     --tag) TAG="$2"; shift 2 ;;
     --m3) M3=1; shift ;;
     --m8) M8=1; shift ;;
-    *) echo "unknown flag: $1 (want --keep, --id <id>, --tag <tag>, --m3, --m8)" >&2; exit 2 ;;
+    --harness) HARNESS_PINS+=("$2"); shift 2 ;;
+    --real-litellm) REAL_LITELLM=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown flag: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
 
@@ -152,7 +166,7 @@ trap teardown EXIT
 
 # --- 0. digests -------------------------------------------------------------
 log "resolving image digests for tag $TAG"
-digest() {
+digest() { # <repo> <tag> [strict: no main fallback]
   local repo="$1" tag="$2" rid
   rid=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
     "projects/so%2Fdaimyo/registry/repositories?per_page=100" 2>/dev/null \
@@ -167,7 +181,7 @@ for r in json.load(sys.stdin):
   out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
     "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
-  if [ -z "$out" ]; then
+  if [ -z "$out" ] && [ -z "${3:-}" ]; then
     # Image jobs are path-filtered and a superseded pipeline is canceled
     # before `tag-unchanged` runs, so a commit may tag only the images it
     # rebuilt. Fall back to the repo's `main` (its latest build) and say so.
@@ -188,6 +202,19 @@ SERVER_IMAGE="${REGISTRY}/daimyo-server@${SERVER_DIGEST}"
 SIDECAR_IMAGE="${REGISTRY}/daimyo-sidecar@${SIDECAR_DIGEST}"
 CTL_IMAGE="${REGISTRY}/daimyoctl@${CTL_DIGEST}"
 ECHO_IMAGE="${REGISTRY}/echo-agent@${ECHO_DIGEST}"
+HARNESS_SETS=()
+for pin in ${HARNESS_PINS[@]+"${HARNESS_PINS[@]}"}; do
+  kind="${pin%%=*}"
+  htag="${pin#*=}"
+  { [ "$kind" != "$pin" ] && [ -n "$htag" ]; } || fail "--harness wants <kind>=<tag>, got $pin"
+  hdigest="$(digest "daimyo-harness-${kind}" "$htag" strict)"
+  HARNESS_SETS+=(--set "config.harness.images.${kind}=${REGISTRY}/daimyo-harness-${kind}@${hdigest}")
+  log "harness ${kind}: ${REGISTRY}/daimyo-harness-${kind}@${hdigest}"
+done
+LITELLM_UPSTREAM="http://fake-litellm.${SYS_NS}.svc:4000"
+if [ "$REAL_LITELLM" -eq 1 ]; then
+  LITELLM_UPSTREAM="http://litellm.litellm.svc.cluster.local:4000"
+fi
 log "server:    $SERVER_IMAGE"
 log "sidecar:   $SIDECAR_IMAGE"
 log "daimyoctl: $CTL_IMAGE"
@@ -294,8 +321,16 @@ mirror_configmap "$WORK/test-issuer.yaml" test-issuer-app "$ROOT/deploy/e2e/test
 "${KUBECTL[@]}" -n "$SYS_NS" wait --for=condition=complete job/e2e-s3-init --timeout=300s >/dev/null
 
 log "creating litellm + postgres + s3 secrets"
-"${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
-  --from-literal=admin-key=e2e-fake-admin >/dev/null
+if [ "$REAL_LITELLM" -eq 1 ]; then
+  # The gateway's admin key, copied straight from the platform Secret into
+  # this install's (never printed, never written to the workdir).
+  "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
+    --from-file=admin-key=<("${KUBECTL[@]}" -n daimyo-system get secret daimyo-litellm \
+      -o jsonpath='{.data.admin-key}' | base64 --decode) >/dev/null
+else
+  "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-litellm \
+    --from-literal=admin-key=e2e-fake-admin >/dev/null
+fi
 "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-postgres \
   --from-literal=password=daimyo >/dev/null
 # Storage credentials reach the server from this Secret (values
@@ -334,12 +369,13 @@ log "rendering chart (release $RELEASE, fullname $FULLNAME)"
   --set sidecarImage.repository="${REGISTRY}/daimyo-sidecar" \
   --set "sidecarImage.tag=${SIDECAR_DIGEST}" \
   --set config.apiUpstream="http://${API_SVC_NAME}.${SYS_NS}.svc:80" \
-  --set config.litellm.upstream="http://fake-litellm.${SYS_NS}.svc:4000" \
+  --set "config.litellm.upstream=${LITELLM_UPSTREAM}" \
   --set config.database.ownerUrl="postgres://daimyo:__DB_PASSWORD_owner__@${PG_SVC}:5432/daimyo" \
   --set config.database.apiUrl="postgres://daimyo_api:__DB_PASSWORD_api__@${PG_SVC}:5432/daimyo" \
   --set config.database.engineUrl="postgres://daimyo_engine:__DB_PASSWORD_engine__@${PG_SVC}:5432/daimyo" \
   --set config.nats.default.url="nats://${NATS_SVC}:4222" \
   --set config.storage.endpoint="http://e2e-s3.${SYS_NS}.svc.cluster.local:9000" \
+  ${HARNESS_SETS[@]+"${HARNESS_SETS[@]}"} \
   > "$WORK/chart.yaml"
 
 log "applying chart (release-ns objects to $SYS_NS, org RBAC to $CFG_NS and $TASKS_NS)"

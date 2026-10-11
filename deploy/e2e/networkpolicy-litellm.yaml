@@ -1,0 +1,25 @@
+# Egress from task pods to the production gateway (`--real-litellm`): the
+# sidecar's model grant dials `litellm.litellm.svc:4000`, which the default
+# tasks policy (`networkpolicies.yaml`) does not admit. NetworkPolicies are
+# additive, so this one only adds that path, and the script applies it only
+# for real-model runs. Task pods (not sandboxes) are selected, as there.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: daimyo-e2e-tasks-litellm
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+spec:
+  podSelector:
+    matchExpressions:
+      - key: daimyo.shdr.ch/sandbox
+        operator: DoesNotExist
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: litellm
+      ports:
+        - port: 4000
+          protocol: TCP

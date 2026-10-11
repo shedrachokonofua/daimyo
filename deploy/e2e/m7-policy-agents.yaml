@@ -1,0 +1,44 @@
+# Tool-permission-policy check (§9.4), applied after the e2e install with
+# `E2E_ORG`, `E2E_INSTANCE` and `E2E_SYS_NS` substituted (see `deploy/e2e/fake-mcp.yaml`
+# for the server it calls). One claude-code harness agent with an `mcp` grant:
+#   - fake_lookup, fake_publish: `policy: ask`, every call parks on an approval;
+#   - fake_wipe: `policy: deny`, hidden from the tool list and refused.
+# The model grant is capped at $0.25 and the run at six turns.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: policy-probe
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  project: marrow
+  description: Calls the fake MCP tools under §9.4 policies.
+  contract: v1
+  harness:
+    kind: claude-code
+    model: moira/flash
+    maxTurns: 6
+    systemPrompt: |
+      You are a test probe. Do exactly what the task says, using only the
+      fake MCP tools, then reply with the tool's result text verbatim.
+    tools: {bash: false, files: false, web: false}
+  operations:
+    - name: ask
+      inputSchema:
+        type: object
+        required: [prompt]
+        properties: {prompt: {type: string}}
+  grants:
+    - name: models
+      model: {models: [moira/flash], budgetUsd: 0.25}
+    - name: fake
+      mcp:
+        url: http://fake-mcp.E2E_SYS_NS.svc:8080/mcp
+        tools:
+          - {name: fake_lookup, policy: ask}
+          - {name: fake_publish, policy: ask}
+          - {name: fake_wipe, policy: deny}
+  endpoints:
+    stable: {revision: latest}
