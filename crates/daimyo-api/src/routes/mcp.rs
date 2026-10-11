@@ -714,7 +714,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "agent_get" => (
-            "Reads one agent with its revisions and endpoints.",
+            "Reads one agent with its revisions, endpoints and operations (each with its input and output schemas).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1300,12 +1300,15 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         }
         let revisions = crate::state::agent_revisions(state.store(), &args.org, &row.name).await?;
         let endpoints = crate::state::agent_endpoints(state.store(), &args.org, &row.name).await?;
+        let operations =
+            crate::state::agent_operations(state.store(), &args.org, &row.name, &endpoints).await?;
         items.push(json!({
             "name": name.as_str(),
             "project": project.as_str(),
             "description": row.spec.get("description"),
             "revisions": revisions,
             "endpoints": endpoints,
+            "operations": operations,
         }));
     }
     daimyo_authz::audit_list(
@@ -1392,12 +1395,15 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
     }
     let revisions = crate::state::agent_revisions(state.store(), &args.org, &row.name).await?;
     let endpoints = crate::state::agent_endpoints(state.store(), &args.org, &row.name).await?;
+    let operations =
+        crate::state::agent_operations(state.store(), &args.org, &row.name, &endpoints).await?;
     Ok(json!({
         "name": row.name,
         "project": row.project,
         "description": row.spec.get("description"),
         "revisions": revisions,
         "endpoints": endpoints,
+        "operations": operations,
     }))
 }
 

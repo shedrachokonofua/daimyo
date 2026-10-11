@@ -13,7 +13,9 @@ use utoipa::IntoParams;
 
 use crate::dto::{AgentView, Page, RevisionView};
 use crate::extract::Path;
-use crate::state::{ApiState, agent_endpoints, agent_revisions, not_found, unavailable};
+use crate::state::{
+    ApiState, agent_endpoints, agent_operations, agent_revisions, not_found, unavailable,
+};
 
 /// Path parameters of the org-scoped agent routes.
 #[derive(serde::Deserialize, IntoParams)]
@@ -88,6 +90,11 @@ pub async fn list_agents(
             Ok(endpoints) => endpoints,
             Err(problem) => return crate::problem_response(problem),
         };
+        let operations =
+            match agent_operations(state.store(), &path.org, &row.name, &endpoints).await {
+                Ok(operations) => operations,
+                Err(problem) => return crate::problem_response(problem),
+            };
         items.push(AgentView {
             name,
             project: ProjectName::new(row.project).expect("the project parsed above"),
@@ -98,6 +105,7 @@ pub async fn list_agents(
                 .map(str::to_owned),
             revisions: redact_conditions(revisions),
             endpoints,
+            operations,
         });
     }
     if let Err(problem) = audit_list(

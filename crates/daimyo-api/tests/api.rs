@@ -983,6 +983,125 @@ async fn the_agent_view_lists_a_deleted_agents_revisions_as_retired() {
     assert!(live.get("retiredAt").is_none(), "{live}");
 }
 
+/// The agent view lists each operation of the stable revision with its input
+/// and output schemas: an image agent's declared operation, and a harness
+/// agent's default `ask` (§14.1).
+#[tokio::test]
+async fn the_agent_view_lists_each_operation_with_its_schemas() {
+    let fixture = Fixture::new().await;
+    let harness = "researcher";
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        harness,
+        &json!({ "project": PROJECT, "description": "Answers questions." }),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("the harness agent is written");
+    let compiled = json!({
+        "image": "registry.gitlab.home.shdr.ch/daimyo/harness-claude-code@sha256:01",
+        "harness": "claude-code",
+        "contract": "v1",
+        "operations": [{
+            "name": "ask",
+            "inputSchema": daimyo_types::crd::HarnessSpec::ask_input_schema(),
+            "outputSchema": daimyo_types::crd::HarnessSpec::text_output_schema(),
+        }],
+        "resources": { "cpu": "1", "memory": "2Gi", "workspace": "4Gi" },
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "configContents": {},
+        "contentHash": "hash-harness",
+    });
+    daimyo_store::revisions::insert(&mut tx, ORG, harness, "r-1", "hash-harness", &compiled)
+        .await
+        .expect("the harness revision is written");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, harness, "r-1", true, &json!([]))
+        .await
+        .expect("the harness revision is ready");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, harness, "stable", "r-1", None, None)
+        .await
+        .expect("the harness endpoint is written");
+    tx.commit().await.expect("commit");
+    let token = fixture.token("alice");
+
+    let image = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/orgs/{ORG}/agents/{AGENT}"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        image["items"][0]["operations"],
+        json!([{
+            "name": OPERATION,
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            },
+            "outputSchema": { "type": "object" },
+        }]),
+        "the image agent lists its declared operation: {image}"
+    );
+
+    let harness_view = json_body(
+        fixture
+            .call(request(
+                "GET",
+                &format!("/v1/orgs/{ORG}/agents/{harness}"),
+                Some(&token),
+                None,
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        harness_view["items"][0]["operations"],
+        json!([{
+            "name": "ask",
+            "inputSchema": daimyo_types::crd::HarnessSpec::ask_input_schema(),
+            "outputSchema": daimyo_types::crd::HarnessSpec::text_output_schema(),
+        }]),
+        "the harness agent lists its default ask: {harness_view}"
+    );
+}
+
+/// An operation the agent does not serve is `not-found`, and the detail names
+/// the operations it does serve.
+#[tokio::test]
+async fn an_unknown_operation_names_the_valid_operations() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let path = format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/nope/tasks");
+    let mut req = request(
+        "POST",
+        &path,
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    req.headers_mut()
+        .insert("idempotency-key", "k-unknown-op".parse().unwrap());
+    let response = fixture.call(req).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = json_body(response).await;
+    let detail = body["detail"].as_str().expect("the problem has a detail");
+    assert!(
+        detail.ends_with(&format!("valid operations: {OPERATION}")),
+        "the detail names the valid operations: {detail}"
+    );
+}
+
 #[tokio::test]
 async fn the_openid_configuration_is_served_without_a_token() {
     let fixture = Fixture::new().await;

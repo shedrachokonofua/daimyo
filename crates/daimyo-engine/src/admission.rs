@@ -126,8 +126,18 @@ impl Admission {
             .find(|op| op.name == req.operation)
             .cloned()
             .ok_or_else(|| {
+                let valid: Vec<&str> = compiled
+                    .operations
+                    .iter()
+                    .map(|op| op.name.as_str())
+                    .collect();
+                let valid = if valid.is_empty() {
+                    "none".to_owned()
+                } else {
+                    valid.join(", ")
+                };
                 Problem::new(ProblemKind::NotFound).with_detail(format!(
-                    "operation {} is not in revision {revision}",
+                    "operation {} is not in revision {revision}; valid operations: {valid}",
                     req.operation
                 ))
             })?;

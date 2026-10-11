@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
+use daimyo_config::CompiledRevision;
 use daimyo_engine::{AuthzSource, EngineDeps};
 use daimyo_events::NatsRouter;
 use daimyo_identity::{Authenticator, IssuerConfig, Signer, TaskTokenIssuer};
@@ -19,7 +20,7 @@ use daimyo_workflow::{Approvals, WorkflowAdmission, WorkflowDeps};
 use serde_json::Value;
 use url::Url;
 
-use crate::dto::{EndpointView, RevisionView};
+use crate::dto::{EndpointView, OperationView, RevisionView};
 
 /// Longest an OIDC discovery document is reused (§7.1).
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
@@ -657,4 +658,40 @@ pub(crate) async fn agent_endpoints(
             })
         })
         .collect()
+}
+
+/// The operations `stable` serves, read from its revision: what a task created
+/// without an endpoint runs (§14.1). Empty when the agent has no stable
+/// endpoint or the revision is missing, retired or not ready.
+pub(crate) async fn agent_operations(
+    store: &Store,
+    org: &OrgName,
+    agent: &str,
+    endpoints: &[EndpointView],
+) -> Result<Vec<OperationView>, Problem> {
+    let Some(stable) = endpoints.iter().find(|endpoint| endpoint.name == "stable") else {
+        return Ok(Vec::new());
+    };
+    let mut tx = store.org_tx(org).await.map_err(unavailable_store)?;
+    let row = revisions::get(&mut tx, org.as_str(), agent, stable.revision.as_str())
+        .await
+        .map_err(unavailable_store)?;
+    let Some(row) = row.filter(|row| row.ready && row.retired_at.is_none()) else {
+        return Ok(Vec::new());
+    };
+    let compiled: CompiledRevision = serde_json::from_value(row.compiled).map_err(|err| {
+        unavailable(format!(
+            "stored revision {} did not parse: {err}",
+            stable.revision
+        ))
+    })?;
+    Ok(compiled
+        .operations
+        .into_iter()
+        .map(|operation| OperationView {
+            name: operation.name,
+            input_schema: operation.input_schema,
+            output_schema: operation.output_schema,
+        })
+        .collect())
 }

@@ -204,6 +204,19 @@ pub struct EndpointView {
     pub canary_weight: Option<i32>,
 }
 
+/// One operation an agent serves, as the agents routes return it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationView {
+    /// Operation name, e.g. `ask`.
+    #[schema(value_type = String)]
+    pub name: OperationName,
+    /// The JSON Schema the operation's input must match.
+    pub input_schema: Value,
+    /// The JSON Schema the operation's output matches.
+    pub output_schema: Value,
+}
+
 /// An agent with its revisions and endpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +234,9 @@ pub struct AgentView {
     pub revisions: Vec<RevisionView>,
     /// Named endpoints, ordered by name.
     pub endpoints: Vec<EndpointView>,
+    /// Operations the stable revision serves, in declaration order; empty
+    /// when the agent has no stable endpoint or its revision is not ready.
+    pub operations: Vec<OperationView>,
 }
 
 /// The body of `POST …/tasks`.

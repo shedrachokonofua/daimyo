@@ -868,3 +868,37 @@ async fn list_tools_answer_items_and_a_next_cursor() {
     );
     client.cancel().await.expect("the client closes");
 }
+
+/// `agent_get` and `agents_list` both list the agent's operations with their
+/// schemas, so a chat model can discover what to invoke (§14.3).
+#[tokio::test]
+async fn agent_views_list_each_operation_with_its_schemas() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    let expected = json!([{
+        "name": OPERATION,
+        "inputSchema": {
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+        },
+        "outputSchema": { "type": "object" },
+    }]);
+    let agent = call_tool(
+        &client,
+        "agent_get",
+        json!({"org": ORG, "project": PROJECT, "agent": AGENT}),
+    )
+    .await;
+    assert_eq!(
+        agent["operations"], expected,
+        "agent_get lists them: {agent}"
+    );
+    let agents = call_tool(&client, "agents_list", json!({"org": ORG})).await;
+    assert_eq!(
+        agents["items"][0]["operations"], expected,
+        "agents_list lists them: {agents}"
+    );
+    client.cancel().await.expect("the client closes");
+}

@@ -11,8 +11,9 @@ use utoipa::{Modify, OpenApi};
 
 use crate::dto::{
     AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc, DatasetSummaryDoc, EndpointView,
-    JsonDoc, ListApprovalsQuery, ListTasksQuery, Page, ProblemDoc, ResolveApprovalRequest,
-    RevisionView, StartWorkflowRunRequest, StepTaskDoc, TaskView, WebhookAccepted, WorkflowRunDoc,
+    JsonDoc, ListApprovalsQuery, ListTasksQuery, OperationView, Page, ProblemDoc,
+    ResolveApprovalRequest, RevisionView, StartWorkflowRunRequest, StepTaskDoc, TaskView,
+    WebhookAccepted, WorkflowRunDoc,
 };
 use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{
@@ -132,6 +133,7 @@ use crate::state::ApiState;
         Page<AgentView>,
         RevisionView,
         EndpointView,
+        OperationView,
         AttestationDoc,
         Page<AttestationDoc>,
         AuditVerifyDoc,

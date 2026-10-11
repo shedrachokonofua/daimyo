@@ -966,7 +966,7 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | `GET` | `/v1/orgs/{org}/attestations/{id}` |
 | `POST` | `/v1/orgs/{org}/attestations/{id}:revoke` |
 | `GET` | `/v1/orgs/{org}/audit:verify` (§15.2) |
-| `GET` | `/v1/orgs/{org}/agents`, `/v1/orgs/{org}/agents/{agent}` (with revisions and endpoints) |
+| `GET` | `/v1/orgs/{org}/agents`, `/v1/orgs/{org}/agents/{agent}` (with revisions, endpoints and operations: each operation's name and input and output schemas, from the `stable` revision) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
 | `GET` | `/v1/sessions?org=&agent=&state=`, `/v1/sessions/{id}` |
