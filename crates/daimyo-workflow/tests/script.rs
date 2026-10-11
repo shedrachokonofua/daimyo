@@ -700,6 +700,37 @@ async fn a_script_event_wait_timeout_fails_the_call() {
 }
 
 #[tokio::test]
+async fn a_script_event_wait_timeout_fails_without_runner_polling() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("workflow-runner/job");
+    world
+        .mirror("event-timeout-no-poll", script_spec("..."))
+        .await;
+    let run = world.start("event-timeout-no-poll", json!({})).await;
+    world.drain(&run, 4).await;
+    let call = serde_json::from_value(json!({
+        "kind": "waitEvent", "type": "deploy", "subject": "deploy", "timeout": "0s"
+    }))
+    .unwrap();
+    let pending = report(&world, &run, ".", 0, None, call).await;
+    assert_eq!(
+        daimyo_workflow::fire_due_timers(&world.deps)
+            .await
+            .expect("fire deadline"),
+        1
+    );
+    assert_eq!(world.drain(&run, 4).await, WorkflowRunState::Failed);
+    assert_eq!(
+        step_state(&world.store, &run, &pending.step_path).await,
+        Some(WorkflowStepState::Failed)
+    );
+    assert_eq!(
+        world.run_row(&run).await.failure.as_deref(),
+        Some("step timeout")
+    );
+}
+
+#[tokio::test]
 async fn a_script_event_wait_returns_the_matching_event_and_replays() {
     let world = World::new(&[]).await;
     world.launcher.hold("workflow-runner/job");

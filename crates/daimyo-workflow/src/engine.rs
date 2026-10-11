@@ -582,6 +582,22 @@ async fn drive_script(
     rows: &[WorkflowStepRow],
     orphans: &mut Vec<Orphan>,
 ) -> Result<bool, Problem> {
+    for row in rows.iter().filter(|row| row.step_type == "waitEvent") {
+        if row.state == WorkflowStepState::Failed
+            || script::expire_event_wait(conn, run, row).await?
+        {
+            finish_run(
+                conn,
+                run,
+                WorkflowRunState::Failed,
+                Some("step timeout"),
+                None,
+                orphans,
+            )
+            .await?;
+            return Ok(false);
+        }
+    }
     let runner = rows
         .iter()
         .filter(|row| row.step_path == script::RUNNER_STEP)
@@ -1601,11 +1617,21 @@ async fn schedule_timeout(
     }
     // Due at the same instant `step_timed_out` measures from, the row's
     // database start time, so the advance the timer wakes sees the timeout.
+    schedule_deadline(conn, run, path, row.started_at + timeout.to_time_delta()).await
+}
+
+/// Arms the durable wake-up used by both graph and script step deadlines.
+pub(crate) async fn schedule_deadline(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    deadline: DateTime<Utc>,
+) -> Result<(), Problem> {
     timers::insert(
         conn,
         &ulid::Ulid::generate().to_string(),
         &run.org_id,
-        row.started_at + timeout.to_time_delta(),
+        deadline,
         KIND_WORKFLOW_STEP,
         &format!("{}/{path}", run.id),
     )

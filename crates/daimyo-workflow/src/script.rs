@@ -712,6 +712,9 @@ async fn start_event_wait(
         None,
     )
     .await?;
+    if let Some(deadline) = deadline {
+        engine::schedule_deadline(conn, run, path, deadline).await?;
+    }
     Ok(outcome_of(&fresh_row(conn, &run.id, path).await?))
 }
 
@@ -821,6 +824,34 @@ fn parse_agent(project: &str, agent: &str) -> Result<(ProjectName, AgentName), P
     ))
 }
 
+/// Fails an overdue event wait when either the runner polls or its timer wakes the run.
+pub(crate) async fn expire_event_wait(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRow,
+) -> Result<bool, Problem> {
+    if row.state != WorkflowStepState::Running {
+        return Ok(false);
+    }
+    let Some(wait) = daimyo_store::event_waits::get_open_for_step(conn, &run.id, &row.step_path)
+        .await
+        .map_err(into_problem)?
+    else {
+        return Ok(false);
+    };
+    if !wait.deadline.is_some_and(|deadline| deadline <= Utc::now()) {
+        return Ok(false);
+    }
+    engine::fail_step(conn, run, row, "step timeout").await?;
+    daimyo_store::event_waits::delete(conn, &wait.id)
+        .await
+        .map_err(into_problem)?;
+    workflow_runs::flag_for_advance(conn, &run.id)
+        .await
+        .map_err(into_problem)?;
+    Ok(true)
+}
+
 /// Polls a pending call, completing it once its task, approval or timer has
 /// finished (§11.5).
 pub async fn poll_call(
@@ -843,15 +874,7 @@ pub async fn poll_call(
                 vec!["step timeout".to_owned()],
             ));
         }
-        if let Some(wait) = daimyo_store::event_waits::get_open_for_step(&mut tx, run_id, step_path)
-            .await
-            .map_err(into_problem)?
-            && wait.deadline.is_some_and(|deadline| deadline <= Utc::now())
-        {
-            engine::fail_step(&mut tx, &run, &row, "step timeout").await?;
-            daimyo_store::event_waits::delete(&mut tx, &wait.id)
-                .await
-                .map_err(into_problem)?;
+        if expire_event_wait(&mut tx, &run, &row).await? {
             tx.commit().await.map_err(into_problem)?;
             return Err(invalid_input(
                 "the event wait call failed",
