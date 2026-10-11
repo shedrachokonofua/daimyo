@@ -54,6 +54,13 @@ const WORKSPACE_VOLUME: &str = "workspace";
 const WORKSPACE_MOUNT: &str = "/workspace";
 /// Set by kubelet in every pod; its presence means the kit runs in-cluster.
 pub const SERVICE_HOST_ENV: &str = "KUBERNETES_SERVICE_HOST";
+/// Label every conformance agent pod carries. The chart's
+/// `allow-conformance-kit` NetworkPolicy admits the kit's ingress to pods
+/// with it, in the tasks namespace the kit runs in (I-D2).
+pub const AGENT_POD_LABEL: &str = "daimyo.shdr.ch/conformance-agent";
+/// Label a kit that runs in-cluster (a Job, see `docs/ops/conformance-kit.md`)
+/// carries, so the NetworkPolicy lets it reach the agent pods.
+pub const KIT_POD_LABEL: &str = "daimyo.shdr.ch/conformance-kit";
 /// How long an in-cluster run waits for the pod to get an IP.
 const POD_IP_TIMEOUT: Duration = Duration::from_secs(120);
 /// How often an in-cluster run polls the pod for its IP.
@@ -358,7 +365,10 @@ pub fn pod_manifest(
     canary: &Canary,
     mounts: &[KubeMount],
 ) -> Pod {
-    let labels = BTreeMap::from([("app".to_owned(), "daimyo-conformance".to_owned())]);
+    let labels = BTreeMap::from([
+        ("app".to_owned(), "daimyo-conformance".to_owned()),
+        (AGENT_POD_LABEL.to_owned(), "true".to_owned()),
+    ]);
     let pull_secrets = if cfg.image_pull_secrets.is_empty() {
         None
     } else {
@@ -923,6 +933,41 @@ mod tests {
             }],
         );
         insta::assert_yaml_snapshot!("conformance-pod", serde_json::to_value(&pod).unwrap());
+    }
+
+    #[test]
+    fn the_conformance_pod_carries_the_label_the_kit_policy_selects() {
+        let pod = pod_manifest(
+            "registry.example/echo@sha256:0123",
+            &test_env(),
+            &test_config(),
+            "daimyo-conformance-x",
+            &Canary::generate(),
+            &[],
+        );
+        let labels = pod.metadata.labels.expect("the pod is labelled");
+        assert_eq!(labels[AGENT_POD_LABEL], "true");
+        assert_eq!(labels["app"], "daimyo-conformance");
+        assert_eq!(AGENT_POD_LABEL, "daimyo.shdr.ch/conformance-agent");
+        assert_eq!(KIT_POD_LABEL, "daimyo.shdr.ch/conformance-kit");
+    }
+
+    /// The in-cluster kit Job the docs describe labels its pod template, so
+    /// the chart's `allow-conformance-kit` policy admits the kit to the agent.
+    #[test]
+    fn the_documented_kit_job_carries_the_kit_label() {
+        let docs = include_str!("../../../deploy/conformance/kit-job.yaml");
+        let job: serde_json::Value = docs
+            .split("\n---\n")
+            .map(|doc| serde_yaml::from_str::<serde_json::Value>(doc).expect("the document parses"))
+            .find(|doc| doc["kind"] == "Job")
+            .expect("the kit Job is documented");
+        let template = &job["spec"]["template"];
+        assert_eq!(template["metadata"]["labels"][KIT_POD_LABEL], "true");
+        assert!(
+            template["spec"]["containers"][0]["resources"]["limits"]["memory"].is_string(),
+            "the kit pod declares limits: every <org>-tasks ResourceQuota requires them"
+        );
     }
 
     #[test]

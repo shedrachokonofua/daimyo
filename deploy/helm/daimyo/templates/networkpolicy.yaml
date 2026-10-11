@@ -1,6 +1,10 @@
 {{- /* NetworkPolicy (plan decision P5): the engine reaches agent pods by pod
        IP on port 8080, so every `<org>-tasks` namespace allows ingress on
-       8080 from `daimyo-system`. One policy per org from values.orgs[]. */ -}}
+       8080 from `daimyo-system`. One policy per org from values.orgs[].
+       The conformance kit (§13.7) runs in-cluster as a pod labelled
+       `daimyo.shdr.ch/conformance-kit: "true"` and dials the conformance
+       agent pods, labelled `daimyo.shdr.ch/conformance-agent: "true"`, in
+       the same namespace: the second policy admits exactly that. */ -}}
 {{- if .Values.networkPolicy.create }}
 {{- range $org := .Values.orgs }}
 {{- $tasks := $org.tasksNamespace | default (printf "%s-tasks" $org.name) }}
@@ -20,6 +24,28 @@ spec:
         - namespaceSelector:
             matchLabels:
               name: {{ $.Release.Namespace }}
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-conformance-kit
+  namespace: {{ $tasks }}
+  labels:
+    {{- include "daimyo.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      daimyo.shdr.ch/conformance-agent: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              daimyo.shdr.ch/conformance-kit: "true"
       ports:
         - port: 8080
           protocol: TCP

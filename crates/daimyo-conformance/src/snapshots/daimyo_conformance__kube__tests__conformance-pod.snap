@@ -7,6 +7,7 @@ kind: Pod
 metadata:
   labels:
     app: daimyo-conformance
+    daimyo.shdr.ch/conformance-agent: "true"
   name: daimyo-conformance-01j9z8
   namespace: seven30-tasks
 spec:

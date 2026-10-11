@@ -1,0 +1,91 @@
+# The conformance kit run in-cluster (docs/ops/conformance-kit.md).
+#
+# The kit runs in the org's tasks namespace, so the kit pod and the conformance
+# agent pods it creates share the namespace the chart's `allow-conformance-kit`
+# NetworkPolicy covers: the kit pod carries `daimyo.shdr.ch/conformance-kit`,
+# the agent pods `daimyo.shdr.ch/conformance-agent`, and that policy admits the
+# kit's ingress to the agent on 8080. Replace `seven30`, the release name
+# `daimyo` in the Role reference, the agent image digest and the server URL.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: conformance-kit
+  namespace: seven30-tasks
+---
+# The release's tasks Role: pods, pods/exec, pods/log, and the grant Secrets and
+# ConfigMaps the kit creates and reaps in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: conformance-kit
+  namespace: seven30-tasks
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: daimyo-tasks
+subjects:
+  - kind: ServiceAccount
+    name: conformance-kit
+    namespace: seven30-tasks
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: conformance-kit
+  namespace: seven30-tasks
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        daimyo.shdr.ch/conformance-kit: "true"
+    spec:
+      serviceAccountName: conformance-kit
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kit
+          image: registry.gitlab.home.shdr.ch/so/daimyo/daimyoctl@sha256:replace-with-digest
+          args:
+            - conformance
+            - registry.gitlab.home.shdr.ch/so/daimyo/echo-agent@sha256:replace-with-digest
+            - --runtime
+            - kubernetes
+            - --namespace
+            - seven30-tasks
+            - --pull-secret
+            - daimyo-gitlab-registry
+            - --attest
+            - --org
+            - seven30
+            - -o
+            - json
+          env:
+            - name: DAIMYO_SERVER
+              value: https://daimyo.home.shdr.ch
+            - name: DAIMYO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: conformance-kit-token
+                  key: token
+          # Every <org>-tasks namespace carries a ResourceQuota on limits.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+      imagePullSecrets:
+        - name: daimyo-gitlab-registry

@@ -204,6 +204,7 @@ helm-test:
     - sh deploy/helm/storage-secret-test.sh
     - sh deploy/helm/rbac-test.sh
     - sh deploy/helm/operations-test.sh
+    - sh deploy/helm/networkpolicy-test.sh
 
 rust-test:
   stage: test

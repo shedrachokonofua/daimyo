@@ -194,6 +194,10 @@ pub enum Command {
         #[arg(long)]
         url: Option<String>,
         /// The namespace conformance pods land in (with `--runtime kubernetes`).
+        /// Run the kit in-cluster from the org's `<org>-tasks` namespace: the
+        /// chart admits the kit's ingress to the agent pods only there, and
+        /// the kit pod must carry `daimyo.shdr.ch/conformance-kit: "true"`
+        /// (`docs/ops/conformance-kit.md`).
         #[arg(long)]
         namespace: Option<String>,
         /// The `runtimeClassName` of conformance pods (default `kata`).
