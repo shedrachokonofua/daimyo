@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -49,6 +50,15 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Wipe the fake store.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "fake_slow_write",
+        "description": "Record a write that takes 90 seconds, so a probe can kill its pod mid-call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"],
+        },
+    },
 ]
 
 CALLS: list[dict[str, Any]] = []
@@ -62,6 +72,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         text = f"published {args.get('message', '')}"
     elif name == "fake_wipe":
         text = "wiped"
+    elif name == "fake_slow_write":
+        time.sleep(90)
+        text = f"slow write done: {args.get('message', '')}"
     else:
         return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
     return {"content": [{"type": "text", "text": text}], "isError": False}

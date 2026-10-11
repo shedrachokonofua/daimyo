@@ -1,0 +1,77 @@
+# Durable-task and session-fork check (§8.7), applied after the e2e install with
+# `E2E_ORG`, `E2E_INSTANCE` and `E2E_SYS_NS` substituted (see `deploy/e2e/fake-mcp.yaml`
+# for the server the probe calls).
+#   - durable-probe: a one-shot claude-code task with `durability: {onLost: resume}`.
+#     It makes one `fake_slow_write` call (90 s, side-effecting, no hints), so the
+#     pod can be deleted while the call is in flight.
+#   - durable-chat: a session-enabled claude-code agent for the fork check.
+# Both use moira/flash, capped at $0.25 and six turns.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: durable-probe
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  project: marrow
+  description: Makes one slow side-effecting MCP call; survives a pod loss (§8.7).
+  contract: v1
+  harness:
+    kind: claude-code
+    model: moira/flash
+    maxTurns: 6
+    systemPrompt: |
+      You are a test probe. Do exactly what the task says, using only the
+      fake MCP tools, then reply with the tool's result text verbatim.
+    tools: {bash: false, files: false, web: false}
+  durability: {onLost: resume, maxResumes: 3}
+  operations:
+    - name: ask
+      inputSchema:
+        type: object
+        required: [prompt]
+        properties: {prompt: {type: string}}
+  grants:
+    - name: models
+      model: {models: [moira/flash], budgetUsd: 0.25}
+    - name: fake
+      mcp:
+        url: http://fake-mcp.E2E_SYS_NS.svc:8080/mcp
+        tools:
+          - {name: fake_slow_write, policy: allow}
+  endpoints:
+    stable: {revision: latest}
+---
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: durable-chat
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  project: marrow
+  description: A session-enabled probe whose history a fork carries (§8.7).
+  contract: v1
+  sessions: {enabled: true, idleTtl: 10m}
+  harness:
+    kind: claude-code
+    model: moira/flash
+    maxTurns: 6
+    systemPrompt: |
+      You are a test probe. Answer briefly and use no tools.
+    tools: {bash: false, files: false, web: false}
+  operations:
+    - name: ask
+      inputSchema:
+        type: object
+        required: [prompt]
+        properties: {prompt: {type: string}}
+  grants:
+    - name: models
+      model: {models: [moira/flash], budgetUsd: 0.25}
+  endpoints:
+    stable: {revision: latest}
