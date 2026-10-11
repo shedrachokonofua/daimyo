@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,\n               attempt, input, output, error, task_id, approval_id, timer_id,\n               started_at, ended_at, updated_at\n        FROM workflow_steps\n        WHERE step_type = 'agent' AND state = 'running' AND task_id IS NOT NULL\n        ",
+  "query": "\n        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,\n               attempt, input, output, error, task_id, approval_id, timer_id,\n               started_at, ended_at, updated_at\n        FROM workflow_steps\n        WHERE step_type IN ('agent', 'script') AND state = 'running' AND task_id IS NOT NULL\n        ",
   "describe": {
     "columns": [
       {
@@ -202,5 +202,5 @@
       false
     ]
   },
-  "hash": "9845085559ee960fd042ec503887bc50a00545225105bc9ddfaafc793315dad3"
+  "hash": "089cb118f3980eba9c50ed6597b070cda99d1f0c96142f050f627ae3a419b4cc"
 }

@@ -342,7 +342,7 @@ async fn reconcile_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
     }
 }
 
-/// Flags workflow runs whose `agent` steps already finished (M4 Task C).
+/// Flags workflow runs whose agent or script runner tasks already finished.
 ///
 /// A crash between the task engine's terminal commit and the `on_task_terminal`
 /// hook would leave such a step running forever; this scan wakes the advance

@@ -924,6 +924,81 @@ async fn a_failed_script_run_carries_the_script_reason() {
 }
 
 #[tokio::test]
+async fn reconcile_settles_terminal_runners_without_a_task_event() {
+    for state in [
+        TaskState::Failed,
+        TaskState::TimedOut,
+        TaskState::Canceled,
+        TaskState::Lost,
+        TaskState::Running,
+    ] {
+        let world = World::new(&[]).await;
+        world.launcher.hold("workflow-runner/job");
+        world
+            .mirror("audit", script_spec("fail('runner boom')"))
+            .await;
+        let run = world.start("audit", json!({})).await;
+        world.drain(&run, 2).await;
+        let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+        // The production claim loop consumes this flag before advancing;
+        // the direct test helper deliberately does not claim a lease.
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        sqlx::query("UPDATE workflow_runs SET needs_advance = false WHERE id = $1")
+            .bind(&run)
+            .execute(&mut *tx)
+            .await
+            .expect("consume advance flag");
+        tx.commit().await.expect("commit");
+        assert!(!world.run_row(&run).await.needs_advance);
+        // Simulate a committed task transition whose terminal hook was lost
+        // during a restart. No task event or manual run flag follows it.
+        {
+            let mut inner = world.launcher.inner.lock().expect("lock");
+            let runner = inner.tasks.get_mut(&task).expect("runner task");
+            runner.state = state;
+            runner.failure = Some("runner boom".to_owned());
+        }
+        assert_eq!(
+            daimyo_workflow::reconcile_terminal_tasks(&world.deps)
+                .await
+                .expect("reconcile"),
+            usize::from(state.is_terminal()),
+            "reconcile must flag terminal runner {state:?} only"
+        );
+        assert_eq!(world.run_row(&run).await.needs_advance, state.is_terminal());
+        daimyo_workflow::advance_until_idle(&world.deps, &run)
+            .await
+            .expect("one advance round");
+        let row = world.run_row(&run).await;
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        let steps = workflow_steps::list_by_run(&mut tx, &run)
+            .await
+            .expect("steps");
+        let latest = steps
+            .iter()
+            .filter(|step| step.step_path == "script")
+            .max_by_key(|step| step.attempt)
+            .expect("runner row");
+        if state == TaskState::Lost {
+            assert_eq!(row.state, WorkflowRunState::Running);
+            assert_eq!(latest.attempt, 2);
+            assert_ne!(latest.task_id.as_deref(), Some(task.as_str()));
+            assert_eq!(world.launcher.starts().len(), 2);
+        } else if state == TaskState::Running {
+            assert_eq!(row.state, WorkflowRunState::Running);
+            assert_eq!(latest.state, WorkflowStepState::Running);
+            assert_eq!(world.launcher.starts().len(), 1);
+        } else {
+            assert_eq!(row.state, WorkflowRunState::Failed, "runner {state:?}");
+            assert_eq!(row.failure.as_deref(), Some("runner boom"));
+            assert_eq!(latest.state, WorkflowStepState::Failed);
+            assert_eq!(latest.error.as_deref(), Some("runner boom"));
+            assert_eq!(world.launcher.starts().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_runner_refused_for_quota_starts_when_capacity_frees() {
     let world = World::new(&[("workflow-runner/job", json!({"done": true}))]).await;
     world.launcher.set_quota_full(true);

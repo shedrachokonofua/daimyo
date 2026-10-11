@@ -479,7 +479,7 @@ pub async fn find_child_workflow(
     row.map(|row| workflow_step_row!(row)).transpose()
 }
 
-/// Lists every running `agent` step attempt that already created its task.
+/// Lists running `agent` and `script` runner attempts that created a task.
 ///
 /// The periodic reconciliation scans these rows: a step whose task already
 /// reached a terminal state flags its workflow run for advance (§11.3).
@@ -492,7 +492,7 @@ pub async fn list_running_with_tasks(conn: &mut PgConnection) -> Result<Vec<Work
                attempt, input, output, error, task_id, approval_id, timer_id,
                started_at, ended_at, updated_at
         FROM workflow_steps
-        WHERE step_type = 'agent' AND state = 'running' AND task_id IS NOT NULL
+        WHERE step_type IN ('agent', 'script') AND state = 'running' AND task_id IS NOT NULL
         "#
     )
     .fetch_all(conn)
