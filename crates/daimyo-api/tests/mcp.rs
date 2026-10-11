@@ -942,7 +942,7 @@ async fn an_inline_upload_up_to_the_cap_fits_the_mcp_body_limit() {
     let problem = over_cap
         .structured_content
         .expect("the engine returns a problem");
-    assert_eq!(problem["status"], json!(400));
+    assert_eq!(problem["status"], json!(422));
     assert_eq!(
         problem["type"],
         json!("https://daimyo.home.shdr.ch/errors/invalid-input")
