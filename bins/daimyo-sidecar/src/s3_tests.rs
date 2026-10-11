@@ -265,3 +265,103 @@ async fn both_addressing_styles_reach_the_bucket() {
     shutdown.cancel();
     handle.join().unwrap();
 }
+
+/// Percent-encodes `value` the way a client escapes a query value.
+fn escape(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The text between the first `open` and the `close` after it.
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = text[start..].find(close)? + start;
+    Some(&text[start..end])
+}
+
+#[tokio::test]
+async fn a_list_stays_inside_the_granted_directory_and_pages_with_an_escaped_token() {
+    let prefix = prefix();
+    let base = prefix.trim_end_matches('/').to_owned();
+    for key in [
+        format!("{prefix}a.txt"),
+        format!("{prefix}b.txt"),
+        format!("{prefix}c.txt"),
+        // A sibling whose name starts with the granted directory's name.
+        format!("{base}X/leak.txt"),
+    ] {
+        seed(&key, b"x").await;
+    }
+    let (shutdown, handle, _server) = start(grants(vec![writes(&prefix)])).await;
+    // The prefix without its slash names the sibling too: refused.
+    let (status, _, _) = send(
+        Method::GET,
+        &format!("/{BUCKET}?list-type=2&prefix={base}"),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a prefix without its slash");
+    // The directory itself is no object, so a PUT to its bare name is refused.
+    let (status, _, _) = send(Method::PUT, &format!("/{BUCKET}/{base}"), None, &[], b"x").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the bare directory name");
+    // A client escapes the slashes; the listing holds the directory's keys only.
+    let list = format!("/{BUCKET}?list-type=2&prefix={}", escape(&prefix));
+    let (status, _, body) = send(Method::GET, &list, None, &[], b"").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body).into_owned();
+    assert!(text.contains("a.txt"), "{text}");
+    assert!(!text.contains("leak.txt"), "{text}");
+    // A first page cut short carries a token; page two sends it escaped.
+    let page = format!(
+        "/{BUCKET}?list-type=2&max-keys=1&prefix={}",
+        escape(&prefix)
+    );
+    let (status, _, body) = send(Method::GET, &page, None, &[], b"").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let token = between(&text, "<NextContinuationToken>", "</NextContinuationToken>")
+        .expect("a truncated first page carries a token")
+        .to_owned();
+    let next = format!("{page}&continuation-token={}", escape(&token));
+    let (status, _, body) = send(Method::GET, &next, None, &[], b"").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_leading_double_slash_before_the_bucket_is_refused() {
+    let prefix = prefix();
+    seed(&format!("{prefix}a.txt"), b"x").await;
+    let (shutdown, handle, _server) = start(grants(vec![writes(&prefix)])).await;
+    let (status, _, _) = send(
+        Method::GET,
+        &format!("//{BUCKET}/{prefix}a.txt"),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a GET");
+    let (status, _, _) = send(
+        Method::PUT,
+        &format!("//{BUCKET}/{prefix}b.txt"),
+        None,
+        &[],
+        b"x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a PUT");
+    shutdown.cancel();
+    handle.join().unwrap();
+}

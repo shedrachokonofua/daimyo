@@ -170,15 +170,27 @@ fn authorize(
     if bucket != s3.bucket {
         return Err(Denial::OtherBucket);
     }
+    // A query component must decode once, and a prefix must be named once: a
+    // second prefix could name a different one from the one authorized.
+    if query.split('&').any(|pair| query_decode(pair).is_none())
+        || query_values(query, "prefix").len() > 1
+    {
+        return Err(Denial::Unsupported);
+    }
     let operation = operation(method, query);
     let write = operation.writes();
     if let Some(source) = copy_source(headers)? {
         authorize_copy_source(s3, &source)?;
     }
     if key.is_empty() {
-        // A bucket-level list is allowed when the requested prefix is granted.
-        let prefix = query_param(query, "prefix").unwrap_or_default();
-        return if granted(s3, &prefix, write) {
+        // A bucket-level list names its prefix as the client sent it. A list
+        // matches decoded keys, so the prefix is decoded once, then it must
+        // stay inside a granted directory past its `/` boundary.
+        let prefix = match query_values(query, "prefix").first() {
+            Some(raw) => query_decode(raw).ok_or(Denial::Unsupported)?,
+            None => String::new(),
+        };
+        return if listable(s3, &prefix, write) {
             Ok(Target { key, write })
         } else {
             Err(Denial::OutsidePrefix)
@@ -240,6 +252,15 @@ fn granted(s3: &S3Route, key: &str, write: bool) -> bool {
     })
 }
 
+/// Whether a bucket-level request on `prefix` stays inside a granted directory
+/// with enough access. A list reads, and `write` includes `read`.
+fn listable(s3: &S3Route, prefix: &str, write: bool) -> bool {
+    s3.prefixes.iter().any(|grant| {
+        let enough = !write || matches!(grant.access, S3Access::Write);
+        enough && daimyo_types::files::prefix_within(prefix, &grant.prefix)
+    })
+}
+
 /// The S3 operation a request performs, as far as the grant cares.
 enum Operation {
     Get,
@@ -284,7 +305,7 @@ fn operation(method: &Method, query: &str) -> Operation {
 /// path is the key. Either way the path must survive percent-decoding
 /// unchanged, so an encoded slash or dot cannot name another object.
 fn bucket_and_key(host: Option<&str>, path: &str) -> Option<(String, String)> {
-    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix('/').unwrap_or(path);
     if !unchanged_by_decoding(path) {
         return None;
     }
@@ -331,12 +352,38 @@ fn query_has(query: &str, name: &str) -> bool {
     })
 }
 
-/// The value of query parameter `name`.
-fn query_param(query: &str, name: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        (key == name).then(|| value.to_owned())
-    })
+/// Every value of query parameter `name`, still percent-encoded as sent.
+fn query_values(query: &str, name: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (key == name).then(|| value.to_owned())
+        })
+        .collect()
+}
+
+/// A query component percent-decoded once, as SigV4 canonicalizes it. `None`
+/// for a malformed escape or a value that is not UTF-8. `+` stays a plus sign.
+fn query_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let text = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(text, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Builds the re-signed upstream request.
@@ -486,11 +533,16 @@ pub(crate) fn canonical_query(query: &str) -> String {
     if query.is_empty() {
         return String::new();
     }
+    // Each component is decoded once and then encoded for the canonical form:
+    // a value the client already escaped, such as a continuation token, must
+    // not be escaped a second time, or the signature would not match.
     let mut pairs: Vec<(String, String)> = query
         .split('&')
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (uri_encode(key), uri_encode(value))
+            let key = query_decode(key).unwrap_or_else(|| key.to_owned());
+            let value = query_decode(value).unwrap_or_else(|| value.to_owned());
+            (uri_encode(&key), uri_encode(&value))
         })
         .collect();
     pairs.sort();
@@ -889,6 +941,72 @@ mod tests {
         );
         let content_type = &forwarded[0].1;
         assert_eq!(content_type, "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn a_list_prefix_must_stay_inside_the_granted_directory() {
+        let route = route();
+        let list = |query: &str| decide(&route, &Method::GET, "/daimyo-qa", query);
+        // No slash after the directory: `users/ada` also names `users/adaX/`.
+        for prefix in ["users/ada", "users/adaX/", "users/", ""] {
+            let query = format!("list-type=2&prefix={prefix}");
+            assert_eq!(list(&query).unwrap_err(), Denial::OutsidePrefix, "{prefix}");
+        }
+        assert!(list("list-type=2&prefix=users/ada/").is_ok());
+        assert!(list("list-type=2&prefix=users/ada/sub/").is_ok());
+    }
+
+    #[test]
+    fn a_list_prefix_is_decoded_once_before_it_is_granted() {
+        let route = route();
+        let list = |query: &str| decide(&route, &Method::GET, "/daimyo-qa", query);
+        // A client escapes the slash; the decoded prefix is inside the grant.
+        assert!(list("list-type=2&prefix=users%2Fada%2F").is_ok());
+        // A double escape decodes to a still-encoded prefix: refused.
+        assert_eq!(
+            list("list-type=2&prefix=users%252Fbob%252F").unwrap_err(),
+            Denial::OutsidePrefix
+        );
+        assert_eq!(
+            list("list-type=2&prefix=users%2Fada%2F%2e%2e%2Fbob%2F").unwrap_err(),
+            Denial::OutsidePrefix
+        );
+    }
+
+    #[test]
+    fn a_malformed_query_escape_or_a_second_prefix_is_refused() {
+        let route = route();
+        let list = |query: &str| decide(&route, &Method::GET, "/daimyo-qa", query);
+        assert_eq!(
+            list("list-type=2&prefix=users%zz").unwrap_err(),
+            Denial::Unsupported
+        );
+        assert_eq!(
+            list("list-type=2&prefix=users/ada/&prefix=users/bob/").unwrap_err(),
+            Denial::Unsupported
+        );
+    }
+
+    #[test]
+    fn a_key_equal_to_the_directory_and_a_double_slash_bucket_are_refused() {
+        let route = route();
+        let denial = decide(&route, &Method::PUT, "/daimyo-qa/users/ada", "").unwrap_err();
+        assert_eq!(denial, Denial::OutsidePrefix);
+        for path in ["//daimyo-qa/users/ada/x", "//daimyo-qa/users/ada/"] {
+            assert!(decide(&route, &Method::GET, path, "").is_err(), "{path}");
+        }
+        assert!(copy(&route, "//daimyo-qa/users/ada/src.txt").is_err());
+    }
+
+    #[test]
+    fn the_canonical_query_encodes_each_component_once() {
+        // A continuation token the client already escaped is signed as its
+        // decoded value, encoded once: the same as the unescaped spelling.
+        let escaped = canonical_query("list-type=2&continuation-token=1%2Fabc%3D");
+        let plain = canonical_query("list-type=2&continuation-token=1/abc=");
+        assert_eq!(escaped, plain);
+        assert_eq!(escaped, "continuation-token=1%2Fabc%3D&list-type=2");
+        assert_eq!(canonical_query("prefix=a%20b"), "prefix=a%20b");
     }
 
     #[test]

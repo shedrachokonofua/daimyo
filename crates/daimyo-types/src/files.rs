@@ -103,16 +103,28 @@ pub fn prefix_owner(key: &str) -> Option<&str> {
     rest.split('/').next().filter(|segment| !segment.is_empty())
 }
 
-/// Whether `key` names an object inside `prefix`.
+/// Whether `key` names an object inside the directory `prefix`.
 ///
-/// Both are normalized first. A prefix matches a key only at a segment
-/// boundary, so `users/ada` does not cover `users/ada2/x`.
+/// Both are normalized first. The key must lie strictly below the directory:
+/// `users/ada/x` is inside `users/ada/` (or `users/ada`), but the key
+/// `users/ada` itself is not, and neither is `users/ada2/x`.
 pub fn key_within(key: &str, prefix: &str) -> bool {
     let (Ok(key), Ok(prefix)) = (normalize(key), normalize(prefix)) else {
         return false;
     };
-    let prefix = prefix.trim_end_matches('/');
-    key == prefix || key.starts_with(&format!("{prefix}/"))
+    key.starts_with(&format!("{}/", prefix.trim_end_matches('/')))
+}
+
+/// Whether a LIST prefix stays inside the granted directory `prefix`.
+///
+/// A list prefix is a string match on keys, so it must extend the directory
+/// past its `/` boundary: `agents/x/home/` and `agents/x/home/sub` qualify,
+/// while `agents/x/home` and `agents/x/homeX/` do not.
+pub fn prefix_within(list_prefix: &str, prefix: &str) -> bool {
+    let (Ok(list_prefix), Ok(prefix)) = (normalize(list_prefix), normalize(prefix)) else {
+        return false;
+    };
+    list_prefix.starts_with(&format!("{}/", prefix.trim_end_matches('/')))
 }
 
 /// Normalizes a key or prefix: percent-decode once, reject a key the
@@ -359,6 +371,25 @@ mod tests {
         assert!(!key_within("users/ada2/notes.txt", "users/ada"));
         assert!(!key_within("users/ada/../../x", "users/ada"));
         assert!(!key_within("users/ada/%2e%2e/x", "users"));
+    }
+
+    #[test]
+    fn a_key_is_never_the_directory_itself() {
+        // The granted directory `home/` does not contain the object `home`.
+        assert!(!key_within("agents/x/home", "agents/x/home/"));
+        assert!(!key_within("agents/x/home", "agents/x/home"));
+        assert!(key_within("agents/x/home/a", "agents/x/home/"));
+    }
+
+    #[test]
+    fn a_list_prefix_stays_inside_the_directory_past_its_boundary() {
+        assert!(prefix_within("agents/x/home/", "agents/x/home/"));
+        assert!(prefix_within("agents/x/home/sub/", "agents/x/home"));
+        assert!(!prefix_within("agents/x/home", "agents/x/home/"));
+        assert!(!prefix_within("agents/x/homeX/", "agents/x/home/"));
+        assert!(!prefix_within("agents/x/", "agents/x/home/"));
+        assert!(!prefix_within("", "agents/x/home/"));
+        assert!(!prefix_within("agents/x/home/../../y/", "agents/x/home/"));
     }
 
     #[test]
