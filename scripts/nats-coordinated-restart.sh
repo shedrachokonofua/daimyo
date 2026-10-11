@@ -7,7 +7,8 @@
 # old `$G` account can no longer load once accounts exist. That is exactly how
 # the 2026-10-10 accounts rollout failed (docs/ops/upgrades.md). This script
 # switches the StatefulSet to OnDelete, deletes all pods together, waits until
-# every pod's monitoring `/healthz` reports ok, and restores RollingUpdate.
+# every replacement pod is Ready and its monitoring `/healthz` reports ok, and
+# restores RollingUpdate.
 #
 #   scripts/nats-coordinated-restart.sh <kube-context> <namespace> <release>
 #
@@ -15,8 +16,8 @@
 #   1. park:    patch the StatefulSet to OnDelete (the patch this script
 #               applies; `kubectl patch statefulset <release>-nats --type merge
 #               -p '{"spec":{"updateStrategy":{"type":"OnDelete","rollingUpdate":null}}}'`)
-#   2. upgrade: `helm upgrade` WITHOUT --wait or --rollback-on-failure: both
-#               wait for a rollout that OnDelete never performs
+#   2. upgrade: `helm upgrade` WITHOUT --wait: it returns without replacing any
+#               NATS pod (campaign 2 S3-05; docs/ops/upgrades.md)
 #   3. restart: this script with --wait-helm, which starts once helm reports
 #               the release `deployed`
 #
@@ -26,7 +27,8 @@
 #                      and consumer; asks for confirmation unless `--yes`.
 #   --yes              skip the --wipe-jetstream confirmation prompt.
 #   --wait-helm        wait until `helm status` reports no pending operation.
-#   --health-timeout S seconds to wait for every pod's /healthz (default 300).
+#   --health-timeout S seconds for the whole wait: every pod replaced and Ready,
+#                      then `/healthz` ok on each (default 300).
 #
 # The StatefulSet, pod labels and JetStream mount are what the nats subchart
 # renders (deploy/helm/daimyo/charts/nats-2.15.0.tgz): `<release>-nats`,
@@ -39,6 +41,8 @@ wipe=false
 yes=false
 wait_helm=false
 health_timeout=300
+# Seconds between polls of a pod's state and of /healthz (tests shorten it).
+poll_seconds="${NATS_RESTART_POLL_SECONDS:-3}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --wipe-jetstream) wipe=true ;;
@@ -94,10 +98,15 @@ log "setting $sts update strategy to OnDelete"
 "${kubectl[@]}" patch statefulset "$sts" --type merge \
   -p '{"spec":{"updateStrategy":{"type":"OnDelete","rollingUpdate":null}}}' >/dev/null
 
+# Name and UID of every NATS pod before the delete: the UID tells the old pod
+# (still terminating, still answering /healthz) from its replacement.
 pods=()
-while IFS= read -r pod; do
-  [ -n "$pod" ] && pods+=("$pod")
-done < <("${kubectl[@]}" get pods -l "app.kubernetes.io/instance=${release},app.kubernetes.io/name=nats" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+old_uids=()
+while read -r name uid; do
+  [ -n "$name" ] || continue
+  pods+=("$name")
+  old_uids+=("$uid")
+done < <("${kubectl[@]}" get pods -l "app.kubernetes.io/instance=${release},app.kubernetes.io/name=nats" -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}')
 [ "${#pods[@]}" -gt 0 ] || die "no NATS pods found for release $release in $namespace"
 
 if [ "$wipe" = true ]; then
@@ -120,12 +129,40 @@ restore() {
 }
 trap restore EXIT
 
+# The gate looks at the replacements only. A pod being deleted keeps answering
+# /healthz for its whole grace period, and the StatefulSet creates the new pod
+# (new UID) only once the old one is gone. So each pod must show a UID other
+# than the recorded one, no deletionTimestamp, and Ready=True; then /healthz.
+# "<uid>/<deletionTimestamp>/<Ready>" of a pod; empty when the pod does not exist.
+pod_state() {
+  "${kubectl[@]}" get pod "$1" \
+    -o jsonpath='{.metadata.uid}/{.metadata.deletionTimestamp}/{.status.conditions[?(@.type=="Ready")].status}' \
+    2>/dev/null || true
+}
 deadline=$((SECONDS + health_timeout))
-for pod in "${pods[@]}"; do
+new_uids=()
+for i in "${!pods[@]}"; do
+  pod="${pods[$i]}"
+  log "waiting for $pod to be replaced by a Ready pod"
+  while :; do
+    IFS=/ read -r uid deleting ready <<<"$(pod_state "$pod")" || true
+    if [ -n "$uid" ] && [ "$uid" != "${old_uids[$i]}" ] && [ -z "$deleting" ] && [ "$ready" = True ]; then
+      break
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || die "$pod was not replaced by a Ready pod within ${health_timeout}s"
+    sleep "$poll_seconds"
+  done
+  new_uids+=("$uid")
+done
+for i in "${!pods[@]}"; do
+  pod="${pods[$i]}"
   log "waiting for $pod /healthz"
   until "${kubectl[@]}" exec "$pod" -c nats -- wget -q -O - http://127.0.0.1:8222/healthz >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || die "$pod /healthz not ok within ${health_timeout}s"
-    sleep 3
+    sleep "$poll_seconds"
   done
+  # `exec` resolves the pod by name: the check counts only if it still is the replacement.
+  IFS=/ read -r uid deleting ready <<<"$(pod_state "$pod")" || true
+  [ "$uid" = "${new_uids[$i]}" ] || die "$pod was replaced during the health gate; rerun the restart"
 done
-log "all ${#pods[@]} pods report /healthz ok"
+log "all ${#pods[@]} new pods are Ready and report /healthz ok"
