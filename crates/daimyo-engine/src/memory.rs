@@ -263,7 +263,7 @@ pub async fn create_store(
         principal,
         org,
         "memory::write",
-        &audit_resource(&name, "", None),
+        &audit_resource(org, &name, "", None),
         request_id,
         json!({"op": "create-store", "project": request.project.as_str(), "search": request.search}),
     )
@@ -423,7 +423,7 @@ pub async fn delete_store(
         principal,
         &org,
         "memory::delete",
-        &audit_resource(&name, "", None),
+        &audit_resource(&org, &name, "", None),
         request_id,
         json!({"op": "delete-store", "bucket": bucket}),
     )
@@ -853,6 +853,7 @@ pub async fn search(
     // Each pass returns twice the asked-for hits, so fusion has room to
     // reorder without losing a document that only one pass found.
     let per_pass = limit.saturating_mul(2).max(10);
+    let started = std::time::Instant::now();
     let mut tx = deps
         .store
         .engine_tx()
@@ -889,6 +890,8 @@ pub async fn search(
         None => Vec::new(),
     };
     drop(tx);
+    deps.metrics
+        .observe_memory_search(org.as_str(), started.elapsed().as_secs_f64());
     let hits = fuse(
         lexical
             .iter()
@@ -1260,7 +1263,7 @@ pub async fn sync(
             principal,
             &org,
             "memory::write",
-            &audit_resource(&name, &namespace, None),
+            &audit_resource(&org, &name, &namespace, None),
             None,
             json!({
                 "op": "sync",
@@ -1710,7 +1713,7 @@ async fn record_version(
         principal,
         org,
         action,
-        &audit_resource(store, &namespace, Some(&path)),
+        &audit_resource(org, store, &namespace, Some(&path)),
         request_id,
         detail,
     )
@@ -1856,14 +1859,19 @@ async fn audit(
     .map_err(|err| *unavailable(err))
 }
 
-/// The audit resource of a store or one of its documents.
-fn audit_resource(store: &str, namespace: &str, path: Option<&str>) -> String {
-    match (namespace.is_empty(), path) {
-        (_, None) if namespace.is_empty() => format!("memory-stores/{store}"),
-        (_, None) => format!("memory-stores/{store}/{namespace}"),
-        (true, Some(path)) => format!("memory-stores/{store}/{path}"),
-        (false, Some(path)) => format!("memory-stores/{store}/{namespace}/{path}"),
+/// The audit resource of a store or one of its documents, in the §15.2 form
+/// `orgs/<org>/memory-stores/<store>[/<namespace>][/<path>]`.
+fn audit_resource(org: &OrgName, store: &str, namespace: &str, path: Option<&str>) -> String {
+    let mut resource = format!("orgs/{org}/memory-stores/{store}");
+    if !namespace.is_empty() {
+        resource.push('/');
+        resource.push_str(namespace);
     }
+    if let Some(path) = path {
+        resource.push('/');
+        resource.push_str(path);
+    }
+    resource
 }
 
 /// The namespace a request addresses, and the one Cedar sees (§11c.3).

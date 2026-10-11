@@ -1240,6 +1240,17 @@ async fn a_search_ranks_a_note() {
     assert_eq!(items[0]["path"], json!("runbook.md"), "{body}");
     assert_eq!(items[0]["matched"], json!("text"), "{body}");
     assert_eq!(items[0]["version"], json!(1), "{body}");
+    // The search's duration is observed on the replica that ran it (J-D5).
+    let searches = fixture
+        .engine
+        .metrics
+        .render()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(r#"daimyo_memory_search_duration_seconds_count{org="seven30"} "#)
+        })
+        .and_then(|count| count.trim().parse::<u64>().ok());
+    assert!(searches.is_some_and(|count| count >= 1), "{searches:?}");
 }
 
 #[tokio::test]
@@ -1950,4 +1961,35 @@ async fn a_dream_names_its_dreamer_in_the_request() {
         ))
         .await;
     assert_problem(malformed, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+}
+
+/// Regression (J-D7): memory audit rows name their store in the §15.2
+/// `orgs/<org>/<kind>/<id>` form, not a bare `memory-stores/` path.
+#[tokio::test]
+async fn memory_audit_rows_name_their_store_in_the_spec_form() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    write_doc(&fixture, &token, "notes", "runbook.md", "the runbook").await;
+    let mut tx = fixture
+        .store
+        .engine_tx()
+        .await
+        .expect("an engine transaction");
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, resource FROM audit WHERE action LIKE 'memory::%' ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("audit rows");
+    assert!(
+        rows.len() >= 2,
+        "the store and the document are both audited: {rows:?}"
+    );
+    for (action, resource) in &rows {
+        assert!(
+            resource.starts_with("orgs/seven30/memory-stores/notes"),
+            "{action} names its store in the spec form: {resource}"
+        );
+    }
 }
