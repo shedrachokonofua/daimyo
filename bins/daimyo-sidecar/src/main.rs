@@ -55,6 +55,9 @@ mod journal_tests;
 #[path = "memory_tests.rs"]
 mod memory_tests;
 #[cfg(test)]
+#[path = "s3_tests.rs"]
+mod s3_tests;
+#[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod snapshot_tests;
 

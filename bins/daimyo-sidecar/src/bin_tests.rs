@@ -123,7 +123,7 @@ async fn handle(
 }
 
 /// Starts a sidecar for `grants` and waits until `/readyz` answers 200.
-async fn start(
+pub(crate) async fn start(
     grants: GrantsFile,
 ) -> (
     CancellationToken,
