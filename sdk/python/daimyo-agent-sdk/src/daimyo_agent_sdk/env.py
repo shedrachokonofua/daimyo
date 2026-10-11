@@ -184,6 +184,6 @@ def journal_enabled() -> bool:
     return os.environ.get(JOURNAL) == "1"
 
 
-def journal_url() -> str:
-    """The sidecar's journal endpoint on the readiness port (§8.7)."""
-    return "http://127.0.0.1:15000/journal/events"
+def journal_url(route: str = "events") -> str:
+    """The sidecar's journal endpoint for ``route`` on the readiness port (§8.7)."""
+    return f"http://127.0.0.1:15000/journal/{route}"

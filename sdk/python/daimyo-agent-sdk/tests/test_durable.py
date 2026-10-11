@@ -109,14 +109,22 @@ async def run(agent: Agent, task: dict[str, Any] | None = None) -> list[dict[str
 
 
 class _JournalHandler(BaseHTTPRequestHandler):
-    """The sidecar's journal endpoint (§8.7): records what it receives."""
+    """The sidecar's journal endpoints (§8.7): records what it receives."""
 
     received: list[dict[str, Any]] = []
+    calls: list[str] = []
+    turn_status = 204
 
     def do_POST(self) -> None:  # noqa: N802 — the stdlib's name
         length = int(self.headers.get("content-length", "0"))
-        type(self).received.extend(json.loads(self.rfile.read(length)))
-        self.send_response(204)
+        body = self.rfile.read(length).decode("utf-8")
+        if self.path == "/journal/events":
+            type(self).received.extend(json.loads(body))
+            status = 204
+        else:
+            type(self).calls.append(f"{self.path} {body}".strip())
+            status = type(self).turn_status if self.path == "/journal/turn" else 204
+        self.send_response(status)
         self.end_headers()
 
     def log_message(self, *args: Any) -> None:
@@ -127,6 +135,8 @@ class _JournalHandler(BaseHTTPRequestHandler):
 def journal() -> Iterator[list[dict[str, Any]]]:
     """The sidecar's fixed loopback journal port (§8.7), recording its posts."""
     _JournalHandler.received = []
+    _JournalHandler.calls = []
+    _JournalHandler.turn_status = 204
     server = ThreadingHTTPServer(("127.0.0.1", 15000), _JournalHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -136,6 +146,12 @@ def journal() -> Iterator[list[dict[str, Any]]]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def sidecar_calls(journal: list[dict[str, Any]]) -> list[str]:
+    """The turn-start and sync requests the sidecar received, in order."""
+    return _JournalHandler.calls
 
 
 async def test_emitted_events_are_posted_with_the_session_turn(
@@ -168,6 +184,46 @@ async def test_nothing_is_posted_without_the_journal_env(
     await run(agent)
     await agent.journal_drained()
     assert journal == []
+
+
+async def test_a_session_turn_starts_its_journal_turn_before_its_handler_and_syncs_after(
+    journal: list[dict[str, Any]], sidecar_calls: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    agent = Agent("echo", description="Echoes its input.")
+
+    @agent.operation("say", input_schema={"type": "object"}, output_schema={"type": "object"})
+    async def say(ctx, payload):  # noqa: ANN001
+        sidecar_calls.append("handler")
+        await ctx.emit(Text(text="turn two"))
+        return {"echo": payload}
+
+    task = {**TASK, "session": {"id": "01JA0EXK2CHVARG90P8QW3S7D5", "turn": 2, "resumed": False}}
+    frames = await run(agent, task)
+    assert frames[-1]["result"]["status"]["state"] == "completed"
+    await agent.journal_drained()
+    assert sidecar_calls == ['/journal/turn {"turn":2}', "handler", "/journal/sync"]
+    assert journal == [{"turn": 2, "event": {"type": "text", "text": "turn two"}}]
+
+
+async def test_a_session_turn_does_not_run_when_the_journal_cannot_start_it(
+    journal: list[dict[str, Any]], sidecar_calls: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAIMYO_JOURNAL", "1")
+    _JournalHandler.turn_status = 502
+    ran: list[str] = []
+    agent = Agent("echo", description="Echoes its input.")
+
+    @agent.operation("say", input_schema={"type": "object"}, output_schema={"type": "object"})
+    async def say(ctx, payload):  # noqa: ANN001
+        ran.append("handler")
+        return {"echo": payload}
+
+    task = {**TASK, "session": {"id": "01JA0EXK2CHVARG90P8QW3S7D5", "turn": 2, "resumed": False}}
+    frames = await run(agent, task)
+    assert frames[-1]["result"]["status"]["state"] == "failed"
+    assert ran == []
+    assert sidecar_calls[:1] == ['/journal/turn {"turn":2}']
 
 
 async def test_a_failed_post_does_not_fail_the_task(monkeypatch: pytest.MonkeyPatch) -> None:

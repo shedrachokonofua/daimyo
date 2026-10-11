@@ -361,6 +361,10 @@ class Agent:
 
         async def drive() -> None:
             try:
+                # The turn's state starts from what the previous turn left, before
+                # its CLI writes anything (§8.7).
+                if task.turn is not None:
+                    await self._journal_turn(task.turn)
                 session = scope.session
                 if self._on_resume is not None:
                     if session is not None and session.resumed:
@@ -408,6 +412,9 @@ class Agent:
                 # An abandoned handler may still write `outcome`; it no longer counts.
                 final = {"canceled": True}
             await self._drain(task, events)
+            if worker.done() and task.turn is not None:
+                # The state the finished turn left is archived under its turn (§8.7).
+                await self._journal_sync()
             await self._close(task, final)
         finally:
             task.done.set()
@@ -491,6 +498,32 @@ class Agent:
                     headers={"content-type": "application/json"},
                 )
         except Exception:  # noqa: BLE001 — a failed post is dropped (§8.7)
+            pass
+
+    async def _journal_turn(self, turn: int) -> None:
+        """Start a session turn in the journal (§8.7).
+
+        Waits for the posts of the turns before it, then has the sidecar
+        archive what they left and tag what follows with ``turn``. A turn the
+        journal cannot start does not run.
+        """
+        if not journal_enabled():
+            return
+        await self.journal_drained()
+        async with httpx.AsyncClient() as client:
+            response = await client.post(journal_url("turn"), json={"turn": turn})
+        if response.status_code >= 300:
+            raise RuntimeError(f"the journal did not start turn {turn}: HTTP {response.status_code}")
+
+    async def _journal_sync(self) -> None:
+        """Archive the state a finished turn left (§8.7); best effort, since the sidecar's interval sync retries."""
+        if not journal_enabled():
+            return
+        await self.journal_drained()
+        try:
+            async with httpx.AsyncClient() as client:
+                await client.post(journal_url("sync"))
+        except Exception:  # noqa: BLE001 — the sidecar's interval sync retries (§8.7)
             pass
 
     async def _close(self, task: _Task, outcome: dict[str, Any]) -> None:

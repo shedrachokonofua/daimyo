@@ -14,6 +14,15 @@ import { parseHarnessConfig, type HarnessConfig } from "../src/harness/config.ts
 import { createHarnessAgent, interruptedNotice } from "../src/harness/runner.ts";
 import { resultOf, statusDataOf, statusOf, type Frame } from "./frames.ts";
 
+const SESSION_TURN = {
+  id: "01JA0EXK2CHVARG90P8QW3S7D5",
+  turn: 2,
+  resumed: true,
+  history: [
+    { turn: 1, role: "user", input: { prompt: "hi" } },
+    { turn: 1, role: "agent", result: { text: "ok" } },
+  ],
+};
 const MODEL_BASE_URL = "http://127.0.0.1:15001/v1";
 const ASK_INPUT = {
   type: "object",
@@ -232,6 +241,31 @@ describe("durable harness tasks", () => {
     expect(existsSync(join(workspace, ".daimyo/harness/sessions.json"))).toBe(false);
   });
 });
+/** A stand-in sidecar on the fixed journal port: `calls` records each request in order. */
+async function journalSidecar(
+  reply: (path: string) => { status: number; body?: string } = () => ({ status: 204 }),
+): Promise<{ calls: string[]; close: () => void }> {
+  const calls: string[] = [];
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const path = request.url ?? "";
+      const body = Buffer.concat(chunks).toString("utf-8");
+      if (path === "/journal/events") {
+        const entries = JSON.parse(body) as Array<{ turn?: number; event: { text?: string } }>;
+        for (const entry of entries) calls.push(`event turn=${entry.turn} ${entry.event.text ?? ""}`);
+      } else {
+        calls.push(`${request.method} ${path} ${body}`.trim());
+      }
+      const answer = reply(path);
+      response.writeHead(answer.status, { "content-type": "application/json" }).end(answer.body ?? "");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(15000, "127.0.0.1", resolve));
+  return { calls, close: () => server.close() };
+}
+
 describe("journal posts", () => {
   test("emitted events are posted to the sidecar when the pod journals", async () => {
     process.env["DAIMYO_JOURNAL"] = "1";
@@ -268,6 +302,47 @@ describe("journal posts", () => {
       expect(entry.turn).toBeUndefined();
     } finally {
       server.close();
+    }
+  });
+
+  test("a session turn starts its journal turn before its CLI runs and syncs after it", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    const sidecar = await journalSidecar();
+    try {
+      const agent = new Agent("journal-test", { description: "journals" });
+      agent.operation("ask", { inputSchema: ASK_INPUT, description: "asks" })(async (ctx) => {
+        sidecar.calls.push("handler");
+        await ctx.emit({ type: "text", text: "turn two" });
+        return { text: "ok" };
+      });
+      const frames = await stream(agent, { ...TASK, session: SESSION_TURN }, { prompt: "hi" });
+      expect(finalState(frames)).toBe("completed");
+      expect(sidecar.calls).toEqual([
+        'POST /journal/turn {"turn":2}',
+        "handler",
+        "event turn=2 turn two",
+        "POST /journal/sync",
+      ]);
+    } finally {
+      sidecar.close();
+    }
+  });
+
+  test("a session turn does not run when the journal cannot start it", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    const sidecar = await journalSidecar((path) => (path === "/journal/turn" ? { status: 502 } : { status: 204 }));
+    try {
+      let ran = false;
+      const agent = new Agent("journal-test", { description: "journals" });
+      agent.operation("ask", { inputSchema: ASK_INPUT, description: "asks" })(async () => {
+        ran = true;
+        return { text: "ok" };
+      });
+      const frames = await stream(agent, { ...TASK, session: SESSION_TURN }, { prompt: "hi" });
+      expect(finalState(frames)).toBe("failed");
+      expect(ran).toBe(false);
+    } finally {
+      sidecar.close();
     }
   });
 });

@@ -5,6 +5,9 @@
 //!
 //! - `POST /journal/events` appends agent events; the body is a JSON array of
 //!   `{"turn"?, "event"}` objects and the answer is `{"lastSequence"}`.
+//! - `POST /journal/turn` starts turn `{"turn"}`: it archives what the previous
+//!   turn left, then tags later archives with the new turn; the answer is
+//!   `{"turn"}`.
 //! - `POST /journal/sync` archives the workspace's changes into the journal;
 //!   the answer is `{"synced": true}`.
 //! - `GET /journal/manifest` returns the manifest the pod holds.
@@ -118,6 +121,12 @@ pub struct IncomingEvent {
     pub event: AgentEvent,
 }
 
+/// The body of a `POST /journal/turn`.
+#[derive(Deserialize)]
+struct TurnStart {
+    turn: u32,
+}
+
 /// One tool of a `tools/list` answer, with the annotations the guard reads.
 #[derive(Deserialize)]
 pub(crate) struct ListedTool {
@@ -192,8 +201,8 @@ impl Journal {
             .iter()
             .any(|event| matches!(event.event, AgentEvent::ToolResult { .. }));
         for event in events {
-            if event.turn.is_some() {
-                self.turn = event.turn;
+            if let Some(turn) = event.turn {
+                self.begin_turn(turn).await?;
             }
             self.pending.push(JournalLine {
                 sequence: self.next_sequence,
@@ -206,6 +215,24 @@ impl Journal {
             self.sync().await?;
         }
         Ok(self.manifest.last_sequence)
+    }
+
+    /// Starts `turn`: archives what the previous turn left, then tags every
+    /// later archive with `turn` (§8.7).
+    ///
+    /// A state archive carries the turn that was in progress when it was
+    /// taken, and a fork at turn `k` restores only the archives tagged at or
+    /// before `k`. So the archive taken here must hold exactly what turn
+    /// `turn - 1` left: the runner calls this before it starts the turn's CLI,
+    /// and the turn's first events can arrive only after the CLI has already
+    /// written to the workspace. A turn that is not newer is a no-op.
+    pub async fn begin_turn(&mut self, turn: u32) -> Result<(), Error> {
+        if self.turn.is_some_and(|current| current >= turn) {
+            return Ok(());
+        }
+        self.sync().await?;
+        self.turn = Some(turn);
+        Ok(())
     }
 
     /// Flushes the buffered events and archives the workspace's changes.
@@ -507,6 +534,7 @@ pub async fn serve(
     let result = match (method, path.as_str()) {
         (Method::POST, "/journal/events") => append(&mut journal, &body).await,
         (Method::POST, "/journal/sync") => journal.sync().await.map(|()| json!({"synced": true})),
+        (Method::POST, "/journal/turn") => start_turn(&mut journal, &body).await,
         (Method::GET, "/journal/manifest") => {
             Ok(serde_json::to_value(journal.manifest()).expect("JSON"))
         }
@@ -532,6 +560,14 @@ async fn append(journal: &mut Journal, body: &Bytes) -> Result<Value, Error> {
         serde_json::from_slice(body).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
     let last = journal.append(events).await?;
     Ok(json!({"lastSequence": last}))
+}
+
+/// Starts the posted turn: the archive of the turn before it, then the tag.
+async fn start_turn(journal: &mut Journal, body: &Bytes) -> Result<Value, Error> {
+    let start: TurnStart =
+        serde_json::from_slice(body).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
+    journal.begin_turn(start.turn).await?;
+    Ok(json!({"turn": start.turn}))
 }
 
 /// Syncs the journal every `intervalSecs` and once more on shutdown (§8.7).

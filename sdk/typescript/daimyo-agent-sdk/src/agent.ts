@@ -515,6 +515,9 @@ export class Agent {
     let outcome: Outcome | null = null;
     const finished = (async (): Promise<void> => {
       try {
+        // The turn's state starts from what the previous turn left, before
+        // its CLI writes anything (§8.7).
+        if (task.turn !== undefined) await this.journalTurn(task.turn);
         if (this.onResumeHook !== undefined) {
           if (scope.session?.resumed === true) {
             await this.onResumeHook(scope.session.checkpoint, scope.session.history);
@@ -573,6 +576,8 @@ export class Agent {
     }
     if (!forced) await finished;
     if (forced) return { kind: "canceled" };
+    // The state the finished turn left is archived under its turn (§8.7).
+    if (task.turn !== undefined) await this.journalSync();
     return outcome ?? { kind: "canceled" };
   }
 
@@ -587,6 +592,32 @@ export class Agent {
     task.history.push(statusMessage);
     await this.setStatus(task, a2a.STATE_WORKING, statusMessage, false);
     this.journal(task, event);
+  }
+
+  /**
+   * Starts a session turn in the journal (§8.7): waits for the posts of the
+   * turns before it, then has the sidecar archive what they left and tag
+   * what follows with `turn`. A turn that cannot be started does not run.
+   */
+  private async journalTurn(turn: number): Promise<void> {
+    if (!journalEnabled()) return;
+    await this.journalDrained();
+    const response = await fetch(journalUrl("turn"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turn }),
+    });
+    if (!response.ok) throw new Error(`the journal did not start turn ${turn}: HTTP ${response.status}`);
+  }
+
+  /**
+   * Archives the state a finished turn left (§8.7). Best effort: the
+   * sidecar's interval sync retries whatever this one misses.
+   */
+  private async journalSync(): Promise<void> {
+    if (!journalEnabled()) return;
+    await this.journalDrained();
+    await fetch(journalUrl("sync"), { method: "POST" }).catch(() => undefined);
   }
 
   /**

@@ -3048,6 +3048,16 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
         sink.start_sequence, 3,
         "the fork continues the parent's sequence"
     );
+    // The agent learns it journals from its env: without it the SDK posts no
+    // events, the sidecar never tags a turn, and a fork restores every turn.
+    assert_eq!(
+        launches[0]
+            .env
+            .get(daimyo_types::contract::env::JOURNAL)
+            .map(String::as_str),
+        Some("1"),
+        "the forked pod's agent is told it journals"
+    );
 
     let resumed: Vec<_> = backend
         .messages()

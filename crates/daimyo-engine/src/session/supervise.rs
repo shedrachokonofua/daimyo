@@ -1757,6 +1757,11 @@ fn agent_env(
             vars.insert(env::AWS_REGION.to_owned(), region);
         }
     }
+    // A journalling pod tells its agent so: the SDK posts its events, and the
+    // sidecar tags each archived state with the turn it was captured in (§8.7).
+    if grants.journal.is_some() {
+        vars.insert(env::JOURNAL.to_owned(), "1".to_owned());
+    }
     vars
 }
 

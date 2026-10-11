@@ -116,9 +116,9 @@ export function journalEnabled(): boolean {
   return process.env[JOURNAL] === "1";
 }
 
-/** The sidecar's journal endpoint on the readiness port (§8.7). */
-export function journalUrl(): string {
-  return "http://127.0.0.1:15000/journal/events";
+/** The sidecar's journal endpoints on the readiness port (§8.7). */
+export function journalUrl(route: "events" | "turn" | "sync" = "events"): string {
+  return `http://127.0.0.1:15000/journal/${route}`;
 }
 
 /**

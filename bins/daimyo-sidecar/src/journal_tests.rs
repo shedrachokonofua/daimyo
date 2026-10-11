@@ -216,6 +216,43 @@ async fn a_restore_replays_the_chain_with_changes_and_deletions() {
     );
 }
 
+/// A fork at turn 1 must not carry a file that turn 2's CLI wrote, even when a
+/// timer sync lands before turn 2's first event is posted (§8.7).
+#[tokio::test]
+async fn a_turn_tags_the_state_it_wrote_and_no_later_state() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("notes.txt"), b"alpha").unwrap();
+    let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+    journal.begin_turn(1).await.unwrap();
+    std::fs::write(workspace.path().join("turn1.txt"), b"one").unwrap();
+    journal
+        .append(vec![posted(tool_result("t1"))])
+        .await
+        .unwrap();
+    // Turn 2 starts: its CLI writes a file before any of its events arrive.
+    journal.begin_turn(2).await.unwrap();
+    std::fs::write(workspace.path().join("turn2.txt"), b"two").unwrap();
+    journal.sync().await.unwrap();
+
+    let manifest = adopted(&prefix, workspace.path()).await;
+    let chain = manifest.restore_chain().expect("a chain");
+    let tags: Vec<Option<u32>> = chain.increments.iter().map(|inc| inc.turn).collect();
+    assert_eq!(
+        tags,
+        vec![Some(1), Some(2)],
+        "turn 2's file is archived under turn 2"
+    );
+    let fork = manifest.forked(1);
+    let fork_chain = fork.restore_chain().expect("a chain");
+    let kept: Vec<Option<u32>> = fork_chain.increments.iter().map(|inc| inc.turn).collect();
+    assert_eq!(
+        kept,
+        vec![Some(1)],
+        "a fork at turn 1 keeps no turn-2 state"
+    );
+}
+
 #[tokio::test]
 async fn a_resumed_journal_continues_the_sequence_and_the_chain() {
     let prefix = prefix();
