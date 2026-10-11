@@ -2177,6 +2177,7 @@ async fn seed_gated_agent(fixture: &Fixture, agent: &str, ready: bool) {
         agent,
         &serde_json::to_value(agent_spec()).unwrap(),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("the agent is written");
