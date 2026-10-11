@@ -351,7 +351,7 @@ v1 uses task tokens for Daimyo API calls made by agents (through the sidecar) an
 
 ### 7.3 Delegation
 
-When a task creates another task or a sandbox through the Daimyo API, the new resource records the calling principal, and the new task's token carries `act: {sub: <caller sub>, act: <caller's act>}` (RFC 8693 actor claim). Cedar policies can reason about the chain; audit records keep it.
+When a task creates another task or a sandbox through the Daimyo API, the new resource records the calling principal, and the new task's token carries `act: {sub: <caller sub>, act: <caller's act>}` (RFC 8693 actor claim). A task that a user or service starts directly, rather than as a call, carries `act: {sub: <that principal>, act: null}`: the creating principal heads the chain. Every task's `act` therefore names the principal its work ultimately acts for, and the file rules (§11c.2) walk the chain to that caller. Cedar policies can reason about the chain; audit records keep it.
 
 A task's calls end with it: when a task is cancelled, times out, or is lost, every non-terminal task it started through a call (`principal` = `task:<org>/<project>/<agent>/<id>` of the caller, created by API, A2A, or MCP) is cancelled with reason `canceled` and message `parent task <id> ended <state>`, recursively down the call tree (§8.5). A caller that succeeds, fails, or needs review leaves its calls running. Tasks the caller's events triggered, its sessions' turns, and workflow runs it started are not calls and keep their own lifecycle.
 
