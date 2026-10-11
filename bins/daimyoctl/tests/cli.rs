@@ -781,3 +781,25 @@ async fn workflows_start_posts_to_the_workflow_runs_route() {
         )),
     );
 }
+
+/// `--help` must not print the token from `DAIMYO_TOKEN`: clap shows env
+/// defaults unless the argument hides them.
+#[test]
+fn help_does_not_print_the_token_from_the_environment() {
+    const SECRET: &str = "dmt_help_must_not_print_this";
+    for args in [&["--help"][..], &["schedules", "get", "--help"][..]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
+            .env("DAIMYO_TOKEN", SECRET)
+            .args(args)
+            .output()
+            .expect("daimyoctl runs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("--token"), "help lists the flag:\n{text}");
+        assert!(!text.contains(SECRET), "help prints the token:\n{text}");
+    }
+}

@@ -24,7 +24,7 @@ pub struct Cli {
     )]
     pub server: String,
     /// Bearer token; `DAIMYO_TOKEN` and the cached token are fallbacks.
-    #[arg(long, global = true, env = "DAIMYO_TOKEN")]
+    #[arg(long, global = true, env = "DAIMYO_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// The organization commands default to; every command needing an org
     /// accepts its own `--org` to override this.
