@@ -23,6 +23,13 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// The HTTP timeout of one approval API call.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The first wait before a transient poll failure is read again; it doubles
+/// per failure up to [`POLL_RETRY_MAX`] (§9.4).
+const POLL_RETRY_BASE: Duration = Duration::from_millis(200);
+
+/// The longest wait between reads of a failing approval API.
+const POLL_RETRY_MAX: Duration = Duration::from_secs(2);
+
 /// The sidecar's view of one parked approval (§9.4).
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,23 +132,41 @@ impl ApprovalApi {
     /// passes (§9.4). A poll past the deadline reads back whatever the
     /// server holds: the server expires the approval on that poll, so the
     /// caller sees `expired`.
+    ///
+    /// A transient failure (see [`ApprovalError::is_transient`]) never
+    /// decides the call: the poll waits with backoff and reads again, until
+    /// the deadline. A definitive failure, or a transient one still failing
+    /// at the deadline, is returned and the call is refused.
     pub async fn poll(
         &self,
         approval: &str,
         deadline: std::time::Instant,
     ) -> Result<ApprovalPoll, ApprovalError> {
+        let path = format!("/v1/tasks/{}/tool-approvals/{approval}", self.task);
+        let mut retry = POLL_RETRY_BASE;
         loop {
-            let response = self
-                .get(&format!(
-                    "/v1/tasks/{}/tool-approvals/{approval}",
-                    self.task
-                ))
-                .await?;
-            let poll: ApprovalPoll = response.json().await.map_err(ApprovalError::Transport)?;
-            if !poll.is_open() || std::time::Instant::now() >= deadline {
-                return Ok(poll);
+            let read = match self.get(&path).await {
+                Ok(response) => response
+                    .json::<ApprovalPoll>()
+                    .await
+                    .map_err(ApprovalError::Transport),
+                Err(err) => Err(err),
+            };
+            match read {
+                Ok(poll) => {
+                    if !poll.is_open() || std::time::Instant::now() >= deadline {
+                        return Ok(poll);
+                    }
+                    retry = POLL_RETRY_BASE;
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+                Err(err) if err.is_transient() && std::time::Instant::now() < deadline => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    tokio::time::sleep(retry.min(remaining)).await;
+                    retry = (retry * 2).min(POLL_RETRY_MAX);
+                }
+                Err(err) => return Err(err),
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 
@@ -221,4 +246,18 @@ pub enum ApprovalError {
     /// The API's answer was not the shape the sidecar reads.
     #[error("the approval API's answer was not the expected shape")]
     Shape,
+}
+
+impl ApprovalError {
+    /// Whether a later read may succeed: the API was unreachable, the
+    /// connection failed mid-body, or the API answered 5xx. A 4xx, or an
+    /// answer of the wrong shape or body, is definitive and fails the call
+    /// closed at once (§9.4).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            ApprovalError::Transport(err) => !err.is_decode(),
+            ApprovalError::Status(code) => *code >= 500,
+            ApprovalError::Shape => false,
+        }
+    }
 }

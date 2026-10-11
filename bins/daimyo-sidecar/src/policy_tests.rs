@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -59,6 +60,10 @@ struct Api {
     counter: Mutex<u64>,
     /// How long an approval stays open before the API expires it.
     timeout: Duration,
+    /// Polls answered so far, injected failures included.
+    polls: Mutex<usize>,
+    /// Statuses the next polls answer with, before the real answer.
+    poll_failures: Mutex<Vec<StatusCode>>,
 }
 
 impl Api {
@@ -68,7 +73,19 @@ impl Api {
             audits: Mutex::new(Vec::new()),
             counter: Mutex::new(0),
             timeout,
+            polls: Mutex::new(0),
+            poll_failures: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Makes the next polls answer with `statuses`, one per poll, in order.
+    async fn fail_polls(&self, statuses: &[StatusCode]) {
+        self.poll_failures.lock().await.extend_from_slice(statuses);
+    }
+
+    /// How many polls the sidecar has made.
+    async fn poll_count(&self) -> usize {
+        *self.polls.lock().await
     }
 
     /// Resolves an open approval, as `POST /v1/approvals/{id}:resolve` would.
@@ -143,7 +160,15 @@ async fn park(State(api): State<Arc<Api>>, body: axum::Json<Value>) -> axum::Jso
 async fn poll(
     State(api): State<Arc<Api>>,
     Path((_, approval)): Path<(String, String)>,
-) -> axum::Json<Value> {
+) -> axum::response::Response {
+    *api.polls.lock().await += 1;
+    let injected = {
+        let mut failures = api.poll_failures.lock().await;
+        (!failures.is_empty()).then(|| failures.remove(0))
+    };
+    if let Some(status) = injected {
+        return status.into_response();
+    }
     let mut approvals = api.approvals.lock().await;
     if let Some(row) = approvals.get_mut(&approval)
         && row.state == "open"
@@ -160,6 +185,7 @@ async fn poll(
         "decision": row.decision,
         "note": row.note,
     }))
+    .into_response()
 }
 
 /// `POST /v1/tasks/{task}/tool-calls`.
@@ -491,6 +517,66 @@ async fn ask_parks_the_call_and_resumes_on_approve() {
     );
     assert_eq!(upstream.calls.lock().await.as_slice(), ["desktop_open"]);
     let _ = approval;
+}
+
+/// A transient approval-poll failure never decides a call: the API fails
+/// twice with 503, then answers `approved`, and the call reaches the server
+/// (§9.4).
+#[tokio::test]
+async fn a_transient_poll_failure_is_retried_until_the_approval_answers() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let (api_url, mcp_url) = (
+        spawn_api(api.clone()).await,
+        spawn_upstream(upstream.clone()).await,
+    );
+    let (policies, tools) = policies(
+        Vec::new(),
+        Some(vec![entry("desktop_open", ToolPolicy::Ask)]),
+    );
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    api.fail_polls(&[StatusCode::SERVICE_UNAVAILABLE, StatusCode::BAD_GATEWAY])
+        .await;
+    let answer = tokio::spawn(async move { rpc(call(3, "desktop_open")).await });
+    api.wait_open().await;
+    api.resolve("allow_once", None).await;
+    let answer = answer.await.unwrap();
+    assert_eq!(
+        answer["result"]["content"][0]["text"],
+        json!("done"),
+        "{answer}"
+    );
+    assert_eq!(upstream.calls.lock().await.as_slice(), ["desktop_open"]);
+    assert_eq!(
+        api.poll_count().await,
+        3,
+        "two failed polls, then the approved one"
+    );
+}
+
+/// A definitive poll refusal (4xx) fails the call closed at once, without a
+/// retry and without reaching the server (§9.4).
+#[tokio::test]
+async fn a_forbidden_poll_is_refused_at_once() {
+    let api = Api::new(Duration::from_secs(60));
+    let upstream = Arc::new(Upstream::default());
+    let (api_url, mcp_url) = (
+        spawn_api(api.clone()).await,
+        spawn_upstream(upstream.clone()).await,
+    );
+    let (policies, tools) = policies(
+        Vec::new(),
+        Some(vec![entry("desktop_open", ToolPolicy::Ask)]),
+    );
+    let _running = start(grants(&mcp_url, &api_url, policies, tools)).await;
+    api.fail_polls(&[StatusCode::FORBIDDEN]).await;
+    let answer = rpc(call(3, "desktop_open")).await;
+    assert!(answer.get("error").is_some(), "{answer}");
+    assert!(
+        upstream.calls.lock().await.is_empty(),
+        "a refused call never reaches the server"
+    );
+    assert_eq!(api.poll_count().await, 1, "no retry after a 4xx");
 }
 
 /// A rejection returns the approver's note to the agent, and the call never
