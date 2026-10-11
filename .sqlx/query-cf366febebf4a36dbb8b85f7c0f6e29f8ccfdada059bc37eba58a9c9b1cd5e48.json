@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE memory_dreams\n        SET state = $4,\n            agent = COALESCE($5, agent),\n            task_id = COALESCE($6, task_id),\n            error = $7,\n            updated_at = now()\n        WHERE org_id = $1 AND id = $2 AND state = $3\n        RETURNING id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_dreams",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cf366febebf4a36dbb8b85f7c0f6e29f8ccfdada059bc37eba58a9c9b1cd5e48"
+}

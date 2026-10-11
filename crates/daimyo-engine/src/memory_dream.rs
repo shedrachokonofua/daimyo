@@ -53,18 +53,28 @@ pub struct DreamView {
     pub id: String,
     /// The store it consolidates.
     pub store: String,
-    /// `pending`, `running`, `candidate`, `applied`, `denied`, `failed` or
-    /// `canceled`.
+    /// `pending`, `running`, `candidate`, `applying`, `applied`, `denied`,
+    /// `failed` or `canceled`.
     pub state: String,
     /// When it was started.
     pub created_at: DateTime<Utc>,
     /// The dreamer task, once started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskId>,
+    /// Whether the candidate set is applied as soon as it is recorded.
+    pub auto_apply: bool,
+    /// The candidate version set, once the dreamer has recorded one.
+    pub candidate: Value,
+    /// How many documents applying the candidate set wrote.
+    pub applied: i64,
+    /// Why the dream failed, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Starts a dream of `store`: the dreamer task whose candidate set is applied
-/// only through [`approve`] (§11c.3).
+/// only through [`approve`], or as soon as it is recorded when `auto_apply` is
+/// set (§11c.3).
 ///
 /// `since` opens the transcript window that far back; `instructions` is what
 /// the requester asks the dreamer to look for. The caller must be permitted
@@ -85,6 +95,7 @@ pub async fn start(
     store: &str,
     since: Option<ChronoDuration>,
     instructions: Option<&str>,
+    auto_apply: bool,
 ) -> Result<DreamView, Problem> {
     let org = principal.org().clone();
     let name =
@@ -108,6 +119,7 @@ pub async fn start(
                 namespace: String::new(),
                 since: since_at,
                 instructions: instructions.map(str::to_owned),
+                auto_apply,
                 created_by: principal.sub(),
             },
         )
@@ -146,6 +158,7 @@ pub async fn start(
         deps,
         &org,
         &id,
+        "pending",
         "running",
         Some(&agent_name),
         Some(task.id.as_str()),
@@ -159,6 +172,10 @@ pub async fn start(
         state: "running".to_owned(),
         created_at,
         task: Some(task.id),
+        auto_apply,
+        candidate: json!([]),
+        applied: 0,
+        error: None,
     })
 }
 
@@ -193,9 +210,15 @@ pub(crate) async fn on_terminal(deps: &EngineDeps, context: &TaskContext, state:
         }
     };
     for dream in dreams {
-        if let Err(err) = record_result(deps, &dream.org_id, &dream.id, context, state).await {
-            let error = problem_text(&err);
-            warn!(dream = %dream.id, error, "a dream's result was not recorded");
+        match record_result(deps, &dream.org_id, &dream.id, context, state).await {
+            Err(err) => {
+                let error = problem_text(&err);
+                warn!(dream = %dream.id, error, "a dream's result was not recorded");
+            }
+            Ok(()) if dream.auto_apply && matches!(state, TaskState::Succeeded) => {
+                apply_on_record(deps, &dream).await;
+            }
+            Ok(()) => {}
         }
     }
 }
@@ -203,16 +226,19 @@ pub(crate) async fn on_terminal(deps: &EngineDeps, context: &TaskContext, state:
 /// Applies a dream's candidate set as new memory versions — the approval path
 /// (§11c.3). Nothing but this call turns a candidate into versions.
 ///
-/// Each entry becomes one ordinary write or delete under the approver's
-/// principal, so it is authorized and audited like any memory change. The
-/// first entry that fails stops the apply: the dream is recorded `failed`
-/// with the count of versions that landed, and the failure is returned.
+/// The candidate set is claimed first: a compare-and-set from `candidate` to
+/// `applying`. Of any number of approvals of one set, only the one that makes
+/// the claim applies it. Each entry then becomes one ordinary write or delete
+/// under the approver's principal, so it is authorized and audited like any
+/// memory change. The first entry that fails stops the apply: the dream is
+/// recorded `failed` with the count of versions that landed, and the failure
+/// is returned. A crash after the claim leaves the dream `applying`.
 ///
 /// # Errors
 ///
-/// `not-found` for an unknown dream, `conflict` when it is not in
-/// `candidate`, `policy-denied` when the caller may not dream, and whatever
-/// the writes return.
+/// `not-found` for an unknown dream, `conflict` when it is not in `candidate`
+/// or another approval claimed it first, `policy-denied` when the caller may
+/// not dream, and whatever the writes return.
 pub async fn approve(
     deps: &EngineDeps,
     principal: &Principal,
@@ -225,7 +251,11 @@ pub async fn approve(
     }
     let store = load_store(deps, &org, &dream.store).await?;
     authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
-    let entries = candidates_of(&dream.candidate).map_err(invalid)?;
+    let entries = candidate_entries(&dream.candidate).map_err(invalid)?;
+    let claimed = move_state(deps, &org, id, "candidate", "applying", None, None, None).await?;
+    if !claimed {
+        return Err(conflict(id, "already claimed by another approval"));
+    }
     let mut applied = 0i64;
     for entry in &entries {
         let path = entry
@@ -261,15 +291,8 @@ pub async fn approve(
                     "applying candidate {path} failed: {}",
                     problem_text(&problem)
                 );
-                if let Err(err) = set_applied(deps, &org, id, "failed", applied).await {
-                    let error = problem_text(&err);
-                    warn!(
-                        dream = id,
-                        error, "a dream's apply failure was not recorded"
-                    );
-                }
                 if let Err(err) =
-                    set_state(deps, &org, id, "failed", None, None, Some(&error)).await
+                    set_applied(deps, &org, id, "applying", "failed", applied, Some(&error)).await
                 {
                     let error = problem_text(&err);
                     warn!(
@@ -282,7 +305,7 @@ pub async fn approve(
             }
         }
     }
-    set_applied(deps, &org, id, "applied", applied).await?;
+    set_applied(deps, &org, id, "applying", "applied", applied, None).await?;
     deps.metrics.observe_memory_dream(org.as_str(), "applied");
     dream.state = "applied".to_owned();
     dream.applied = applied;
@@ -307,10 +330,64 @@ pub async fn deny(
     }
     let store = load_store(deps, &org, &dream.store).await?;
     authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
-    set_state(deps, &org, id, "denied", None, None, None).await?;
+    set_state(deps, &org, id, "candidate", "denied", None, None, None).await?;
     deps.metrics.observe_memory_dream(org.as_str(), "denied");
     dream.state = "denied".to_owned();
     Ok(view_of(&dream))
+}
+
+/// Reads one dream, its candidate set included, so a reviewer can see what an
+/// approval would write. The candidate set is the store's content, so reading
+/// it needs the `memory::dream` permission that approving it does.
+///
+/// # Errors
+///
+/// `not-found` for an unknown dream or store, `policy-denied` when the caller
+/// may not dream.
+pub async fn read(
+    deps: &EngineDeps,
+    principal: &Principal,
+    id: &str,
+) -> Result<DreamView, Problem> {
+    let org = principal.org().clone();
+    let dream = load_dream(deps, &org, id).await?;
+    let store = load_store(deps, &org, &dream.store).await?;
+    authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
+    Ok(view_of(&dream))
+}
+
+/// Applies a candidate set of a dream started with `auto_apply`, as the
+/// requester who started it (§11c.3).
+///
+/// Only a `user:` requester is applied this way, and it is re-authorized as a
+/// user principal with no group claims, because the engine does not keep the
+/// requester's groups. A grant that comes from a group therefore refuses, and
+/// the candidate set stays recorded for an approval. Refusals are logged and
+/// never change how the dreamer task ended.
+async fn apply_on_record(deps: &EngineDeps, dream: &rows::DreamTask) {
+    let Some(user) = dream.created_by.strip_prefix("user:") else {
+        warn!(
+            dream = %dream.id,
+            requester = %dream.created_by,
+            "an auto-applied dream waits for an approval: its requester is not a user"
+        );
+        return;
+    };
+    let Ok(org) = OrgName::new(dream.org_id.as_str()) else {
+        return;
+    };
+    let principal = Principal::User {
+        org,
+        id: user.to_owned(),
+        groups: Vec::new(),
+    };
+    match approve(deps, &principal, &dream.id).await {
+        Err(problem) if !matches!(problem.kind, ProblemKind::Conflict) => {
+            let error = problem_text(&problem);
+            warn!(dream = %dream.id, error, "an auto-applied dream was not applied; it waits for an approval");
+        }
+        _ => {}
+    }
 }
 
 /// Records one dream's outcome from its dreamer task's terminal state.
@@ -359,9 +436,18 @@ async fn record_result(
                     Ok(())
                 }
                 Err(error) => {
-                    rows::set_dream_state(&mut tx, org, id, "failed", None, None, Some(&error))
-                        .await
-                        .map_err(unavailable)?;
+                    rows::set_dream_state(
+                        &mut tx,
+                        org,
+                        id,
+                        "running",
+                        "failed",
+                        None,
+                        None,
+                        Some(&error),
+                    )
+                    .await
+                    .map_err(unavailable)?;
                     tx.commit().await.map_err(unavailable)?;
                     deps.metrics.observe_memory_dream(org, "failed");
                     Ok(())
@@ -369,7 +455,7 @@ async fn record_result(
             }
         }
         TaskState::Canceled => {
-            rows::set_dream_state(&mut tx, org, id, "canceled", None, None, None)
+            rows::set_dream_state(&mut tx, org, id, "running", "canceled", None, None, None)
                 .await
                 .map_err(unavailable)?;
             tx.commit().await.map_err(unavailable)?;
@@ -385,9 +471,18 @@ async fn record_result(
                 Some(payload) => format!("the dreamer reported itself blocked: {payload}"),
                 None => "the dreamer reported itself blocked".to_owned(),
             };
-            rows::set_dream_state(&mut tx, org, id, "failed", None, None, Some(&error))
-                .await
-                .map_err(unavailable)?;
+            rows::set_dream_state(
+                &mut tx,
+                org,
+                id,
+                "running",
+                "failed",
+                None,
+                None,
+                Some(&error),
+            )
+            .await
+            .map_err(unavailable)?;
             tx.commit().await.map_err(unavailable)?;
             deps.metrics.observe_memory_dream(org, "failed");
             Ok(())
@@ -401,9 +496,18 @@ async fn record_result(
                 .map(|reason| format!(": {reason}"))
                 .unwrap_or_default();
             let error = format!("the dreamer task ended {state:?}{reason}");
-            rows::set_dream_state(&mut tx, org, id, "failed", None, None, Some(&error))
-                .await
-                .map_err(unavailable)?;
+            rows::set_dream_state(
+                &mut tx,
+                org,
+                id,
+                "running",
+                "failed",
+                None,
+                None,
+                Some(&error),
+            )
+            .await
+            .map_err(unavailable)?;
             tx.commit().await.map_err(unavailable)?;
             deps.metrics.observe_memory_dream(org, "failed");
             Ok(())
@@ -411,44 +515,73 @@ async fn record_result(
     }
 }
 
-/// Moves a dream to `state`, naming its dreamer task or why it failed.
+/// Moves a dream from `from` to `to`, naming its dreamer task or why it
+/// failed. A dream no longer in `from` is a `conflict`.
+#[allow(clippy::too_many_arguments)]
 async fn set_state(
     deps: &EngineDeps,
     org: &OrgName,
     id: &str,
-    state: &str,
+    from: &str,
+    to: &str,
     agent: Option<&str>,
     task: Option<&str>,
     error: Option<&str>,
 ) -> Result<(), Problem> {
+    if move_state(deps, org, id, from, to, agent, task, error).await? {
+        Ok(())
+    } else {
+        Err(moved_on(id, from))
+    }
+}
+
+/// Compare-and-set of a dream's state; `false` when it is no longer in `from`.
+#[allow(clippy::too_many_arguments)]
+async fn move_state(
+    deps: &EngineDeps,
+    org: &OrgName,
+    id: &str,
+    from: &str,
+    to: &str,
+    agent: Option<&str>,
+    task: Option<&str>,
+    error: Option<&str>,
+) -> Result<bool, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    rows::set_dream_state(&mut tx, org.as_str(), id, state, agent, task, error)
+    let moved = rows::set_dream_state(&mut tx, org.as_str(), id, from, to, agent, task, error)
         .await
         .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(())
+    Ok(moved)
 }
 
-/// Records how many documents an apply wrote and the state it landed in.
+/// Records how many documents an apply wrote and the state it landed in,
+/// moving the dream from `from`.
 async fn set_applied(
     deps: &EngineDeps,
     org: &OrgName,
     id: &str,
-    state: &str,
+    from: &str,
+    to: &str,
     applied: i64,
+    error: Option<&str>,
 ) -> Result<(), Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    rows::set_dream_applied(&mut tx, org.as_str(), id, state, applied)
+    let moved = rows::set_dream_applied(&mut tx, org.as_str(), id, from, to, applied, error)
         .await
         .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(())
+    if moved {
+        Ok(())
+    } else {
+        Err(moved_on(id, from))
+    }
 }
 
 /// Records a dream as `failed` and returns the cause to the caller.
 async fn fail(deps: &EngineDeps, org: &OrgName, id: &str, cause: Problem) -> Problem {
     let error = problem_text(&cause);
-    match set_state(deps, org, id, "failed", None, None, Some(&error)).await {
+    match set_state(deps, org, id, "pending", "failed", None, None, Some(&error)).await {
         Ok(()) => deps.metrics.observe_memory_dream(org.as_str(), "failed"),
         Err(err) => {
             let error = problem_text(&err);
@@ -794,7 +927,19 @@ fn view_of(dream: &rows::DreamRow) -> DreamView {
             .task_id
             .as_deref()
             .and_then(|task| TaskId::new(task).ok()),
+        auto_apply: dream.auto_apply,
+        candidate: dream.candidate.clone(),
+        applied: dream.applied,
+        error: dream.error.clone(),
     }
+}
+
+/// The candidate set as `record_result` stored it: the normalized entries.
+fn candidate_entries(candidate: &Value) -> Result<Vec<Value>, String> {
+    candidate
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "the recorded candidate set is not a list".to_owned())
 }
 
 /// The `invalid-input` problem.
@@ -809,8 +954,15 @@ fn denied(detail: String) -> Problem {
 
 /// The `conflict` problem: a dream that is not in the state an act needs.
 fn conflict(id: &str, state: &str) -> Problem {
+    Problem::new(ProblemKind::Conflict).with_detail(format!(
+        "memory dream {id} is {state}, which does not allow this"
+    ))
+}
+
+/// The `conflict` problem for a transition another request made first.
+fn moved_on(id: &str, from: &str) -> Problem {
     Problem::new(ProblemKind::Conflict)
-        .with_detail(format!("memory dream {id} is {state}, not candidate"))
+        .with_detail(format!("memory dream {id} left {from} before this change"))
 }
 
 /// The `unavailable` problem for a storage or database error.

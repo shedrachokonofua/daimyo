@@ -189,6 +189,12 @@ fn authenticated_routes() -> Routes {
             "/v1/memory-stores/{store}/restore",
             post(memory::restore_memory),
         )
+        // Dreams are read and decided by id; `:approve` and `:deny` arrive
+        // inside the `{dream}` segment, as `:dream` does on a store.
+        .route(
+            "/v1/memory-dreams/{dream}",
+            get(memory::read_dream).post(memory::dream_action),
+        )
         .route(
             "/v1/orgs/{org}/attestations",
             post(attestations::create_attestation).get(attestations::list_attestations),

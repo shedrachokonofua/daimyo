@@ -424,7 +424,8 @@ async fn search_ranks_text_and_vectors() {
     assert_eq!(owed[0].current_version, 2);
 }
 
-/// A dream records a candidate set and is found by its dreamer task.
+/// A dream records a candidate set, is claimed for apply and is recorded as
+/// applied, and is found by its dreamer task.
 #[tokio::test]
 async fn a_dream_moves_from_running_to_applied() {
     let owner_url = fresh_database().await;
@@ -442,15 +443,17 @@ async fn a_dream_moves_from_running_to_applied() {
             namespace: String::new(),
             since: Some(Utc::now() - ChronoDuration::days(7)),
             instructions: Some("merge the duplicates".to_owned()),
+            auto_apply: false,
             created_by: "user:ada".to_owned(),
         },
     )
     .await
     .expect("insert");
-    memory::set_dream_state(
+    let running = memory::set_dream_state(
         &mut tx,
         "seven30",
         "dream-1",
+        "pending",
         "running",
         Some("dreamer"),
         Some("task-9"),
@@ -458,11 +461,12 @@ async fn a_dream_moves_from_running_to_applied() {
     )
     .await
     .expect("running");
-    let running = memory::list_running_dreams(&mut tx, 10)
+    assert!(running);
+    let listed = memory::list_running_dreams(&mut tx, 10)
         .await
         .expect("running");
-    assert_eq!(running.len(), 1);
-    assert_eq!(running[0].agent.as_deref(), Some("dreamer"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent.as_deref(), Some("dreamer"));
 
     let candidate =
         json!([{ "path": "a.md", "action": "write", "sizeBytes": 12, "note": "merged" }]);
@@ -476,9 +480,25 @@ async fn a_dream_moves_from_running_to_applied() {
     )
     .await
     .expect("candidate");
-    memory::set_dream_applied(&mut tx, "seven30", "dream-1", "applied", 1)
-        .await
-        .expect("applied");
+    let claimed = memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        "dream-1",
+        "candidate",
+        "applying",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("claim");
+    assert!(claimed);
+    let applied = memory::set_dream_applied(
+        &mut tx, "seven30", "dream-1", "applying", "applied", 1, None,
+    )
+    .await
+    .expect("applied");
+    assert!(applied);
 
     let dream = memory::get_dream(&mut tx, "seven30", "dream-1")
         .await
@@ -487,11 +507,14 @@ async fn a_dream_moves_from_running_to_applied() {
     assert_eq!(dream.state, "applied");
     assert_eq!(dream.applied, 1);
     assert_eq!(dream.candidate, candidate);
+    assert!(!dream.auto_apply);
     let of_task = memory::dreams_of_task(&mut tx, "task-9")
         .await
         .expect("task");
     assert_eq!(of_task.len(), 1);
     assert_eq!(of_task[0].id, "dream-1");
+    assert!(!of_task[0].auto_apply);
+    assert_eq!(of_task[0].created_by, "user:ada");
 
     let page = memory::list_dreams(&mut tx, "seven30", "notes", None, 10)
         .await
@@ -501,6 +524,114 @@ async fn a_dream_moves_from_running_to_applied() {
         .await
         .expect("page");
     assert!(after.is_empty());
+}
+
+/// Claims a candidate set for apply in its own transaction, as an approval
+/// does, and reports whether this call made the claim.
+async fn claim_candidate(store: &Store, id: &str) -> bool {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let claimed = memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        id,
+        "candidate",
+        "applying",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("claim");
+    tx.commit().await.expect("commit");
+    claimed
+}
+
+/// Two approvals of one candidate set cannot both apply it: the claim moves
+/// `candidate` to `applying` once, whichever transaction gets there first, and
+/// a deny or a second apply after that finds nothing to move.
+#[tokio::test]
+async fn two_approvals_of_one_candidate_cannot_both_apply_it() {
+    let owner_url = fresh_database().await;
+    let store = Store::connect(&owner_url, &owner_url)
+        .await
+        .expect("connect");
+    let mut tx = store.engine_tx().await.expect("tx");
+    memory::insert_dream(
+        &mut tx,
+        &NewDream {
+            id: "dream-2".to_owned(),
+            org_id: "seven30".to_owned(),
+            store: "notes".to_owned(),
+            project: "marrow".to_owned(),
+            namespace: String::new(),
+            since: None,
+            instructions: None,
+            auto_apply: false,
+            created_by: "user:ada".to_owned(),
+        },
+    )
+    .await
+    .expect("insert");
+    memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        "dream-2",
+        "pending",
+        "running",
+        Some("dreamer"),
+        Some("task-10"),
+        None,
+    )
+    .await
+    .expect("running");
+    let candidate =
+        json!([{ "path": "a.md", "action": "write", "sizeBytes": 3, "content": "one" }]);
+    memory::set_dream_candidate(&mut tx, "seven30", "dream-2", &candidate, None, "candidate")
+        .await
+        .expect("candidate");
+    tx.commit().await.expect("commit");
+
+    let (first, second) = tokio::join!(
+        claim_candidate(&store, "dream-2"),
+        claim_candidate(&store, "dream-2")
+    );
+    assert!(
+        first ^ second,
+        "exactly one approval claims it: {first} {second}"
+    );
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    let denied = memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        "dream-2",
+        "candidate",
+        "denied",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("deny");
+    assert!(!denied, "a claimed candidate cannot be denied");
+    let applied = memory::set_dream_applied(
+        &mut tx, "seven30", "dream-2", "applying", "applied", 1, None,
+    )
+    .await
+    .expect("applied");
+    assert!(applied);
+    let again = memory::set_dream_applied(
+        &mut tx, "seven30", "dream-2", "applying", "applied", 2, None,
+    )
+    .await
+    .expect("applied again");
+    assert!(!again, "an applied dream is not applied twice");
+    let dream = memory::get_dream(&mut tx, "seven30", "dream-2")
+        .await
+        .expect("get")
+        .expect("present");
+    assert_eq!(dream.state, "applied");
+    assert_eq!(dream.applied, 1);
 }
 
 /// Versions page newest first, and a cursor does not skip or repeat a row.

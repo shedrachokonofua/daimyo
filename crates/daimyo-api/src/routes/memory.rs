@@ -318,6 +318,9 @@ pub struct DreamDoc {
     pub since: Option<String>,
     /// What the dreamer should look for.
     pub instructions: Option<String>,
+    /// Whether the candidate set is applied as the requester as soon as the
+    /// dreamer records it, instead of waiting for an approval.
+    pub auto_apply: Option<bool>,
 }
 
 /// `POST /v1/orgs/{org}/memory-stores` — create a store (§11c.3).
@@ -870,9 +873,10 @@ pub async fn search_memory(
 /// `POST /v1/memory-stores/{store}:dream` — start a dream (§11c.3).
 ///
 /// A dream is the store's consolidation run: a built-in `dreamer` agent reads
-/// the store plus recent task transcripts and proposes a note, which the
-/// engine records as a version once the dreamer task ends. This route starts
-/// one and answers with the dream it recorded.
+/// the store plus recent task transcripts and proposes a version set, which the
+/// engine records once the dreamer task ends. This route starts one and answers
+/// with the dream it recorded. `autoApply` applies that set as the requester
+/// once it is recorded, instead of waiting for an approval.
 #[utoipa::path(
     post,
     path = "/v1/memory-stores/{store}:dream",
@@ -902,6 +906,7 @@ pub async fn dream_memory(
         DreamDoc {
             since: None,
             instructions: None,
+            auto_apply: None,
         }
     } else {
         match parse_body(&body) {
@@ -919,17 +924,128 @@ pub async fn dream_memory(
         &store,
         since,
         request.instructions.as_deref(),
+        request.auto_apply.unwrap_or(false),
     )
     .await
     {
-        Ok(dream) => match serde_json::to_value(&dream) {
-            Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
-            Err(error) => crate::problem_response(
-                Problem::new(ProblemKind::Internal)
-                    .with_detail(format!("the dream could not be rendered: {error}")),
-            ),
-        },
+        Ok(dream) => dream_response(StatusCode::ACCEPTED, &dream),
         Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Path parameters of one memory dream.
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct DreamPath {
+    /// The dream's id.
+    pub dream: String,
+}
+
+/// `GET /v1/memory-dreams/{dream}` — one dream with its candidate set, to
+/// review before it is approved (§11c.3).
+#[utoipa::path(
+    get,
+    path = "/v1/memory-dreams/{dream}",
+    tag = "memory",
+    params(DreamPath),
+    responses(
+        (status = 200, description = "The dream, its candidate set included.", body = crate::dto::JsonDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn read_dream(
+    State(state): State<Arc<crate::state::ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<DreamPath>,
+) -> Response {
+    match daimyo_engine::memory_dream::read(&state.engine, &principal, &path.dream).await {
+        Ok(dream) => dream_response(StatusCode::OK, &dream),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/memory-dreams/{dream}` with an action suffix. `:approve` applies
+/// the candidate set and `:deny` discards it; both suffixes arrive inside the
+/// `{dream}` segment, as `:dream` does on a store.
+pub async fn dream_action(
+    state: State<Arc<crate::state::ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    Path(path): Path<DreamPath>,
+) -> Response {
+    if let Some(dream) = path.dream.strip_suffix(":approve") {
+        return approve_dream(state, principal, dream).await;
+    }
+    if let Some(dream) = path.dream.strip_suffix(":deny") {
+        return deny_dream(state, principal, dream).await;
+    }
+    crate::problem_response(
+        Problem::new(ProblemKind::NotFound)
+            .with_detail("POST on a memory dream takes the :approve or :deny suffix"),
+    )
+}
+
+/// `POST /v1/memory-dreams/{dream}:approve` — apply a dream's candidate set as
+/// new memory versions (§11c.3). Only the first approval of a candidate set
+/// applies it; a second one answers `conflict`.
+#[utoipa::path(
+    post,
+    path = "/v1/memory-dreams/{dream}:approve",
+    tag = "memory",
+    params(DreamPath),
+    responses(
+        (status = 200, description = "The dream, applied.", body = crate::dto::JsonDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The dream is not a candidate, or another approval claimed it.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn approve_dream(
+    state: State<Arc<crate::state::ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    dream: &str,
+) -> Response {
+    match daimyo_engine::memory_dream::approve(&state.engine, &principal.0, dream).await {
+        Ok(view) => dream_response(StatusCode::OK, &view),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/memory-dreams/{dream}:deny` — discard a dream's candidate set; it
+/// is never applied (§11c.3).
+#[utoipa::path(
+    post,
+    path = "/v1/memory-dreams/{dream}:deny",
+    tag = "memory",
+    params(DreamPath),
+    responses(
+        (status = 200, description = "The dream, denied.", body = crate::dto::JsonDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The dream is not a candidate.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn deny_dream(
+    state: State<Arc<crate::state::ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    dream: &str,
+) -> Response {
+    match daimyo_engine::memory_dream::deny(&state.engine, &principal.0, dream).await {
+        Ok(view) => dream_response(StatusCode::OK, &view),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Renders a dream as the API returns it.
+fn dream_response(status: StatusCode, dream: &daimyo_engine::memory_dream::DreamView) -> Response {
+    match serde_json::to_value(dream) {
+        Ok(value) => (status, Json(value)).into_response(),
+        Err(error) => crate::problem_response(
+            Problem::new(ProblemKind::Internal)
+                .with_detail(format!("the dream could not be rendered: {error}")),
+        ),
     }
 }
 

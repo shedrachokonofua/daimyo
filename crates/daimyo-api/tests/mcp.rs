@@ -47,6 +47,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "memory_restore",
     "memory_search",
     "memory_dream",
+    "memory_dream_resolve",
     "files_upload",
     "files_list",
     "files_get",

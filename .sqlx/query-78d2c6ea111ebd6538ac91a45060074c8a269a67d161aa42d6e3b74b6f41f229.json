@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,\n               since, instructions, candidate, applied, error, created_by, created_at, updated_at\n        FROM memory_dreams\n        WHERE org_id = $1 AND store = $2 AND ($3::text IS NULL OR id < $3)\n        ORDER BY id DESC\n        LIMIT $4\n        ",
+  "query": "\n        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,\n               since, instructions, auto_apply, candidate, applied, error, created_by,\n               created_at, updated_at\n        FROM memory_dreams\n        WHERE org_id = $1 AND id = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -126,6 +126,17 @@
       },
       {
         "ordinal": 11,
+        "name": "auto_apply",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "memory_dreams",
+            "name": "auto_apply"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
         "name": "candidate",
         "type_info": "Jsonb",
         "origin": {
@@ -136,7 +147,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "applied",
         "type_info": "Int8",
         "origin": {
@@ -147,7 +158,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "error",
         "type_info": "Text",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "created_by",
         "type_info": "Text",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +191,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -194,9 +205,7 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Text",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -213,11 +222,12 @@
       true,
       false,
       false,
+      false,
       true,
       false,
       false,
       false
     ]
   },
-  "hash": "b85d40f9219bd59f477a6e68cf4aa227ba4ace49a668860411ad9e9c2e5b77a3"
+  "hash": "78d2c6ea111ebd6538ac91a45060074c8a269a67d161aa42d6e3b74b6f41f229"
 }

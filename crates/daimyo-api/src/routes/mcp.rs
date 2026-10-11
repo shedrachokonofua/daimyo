@@ -78,6 +78,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "memory_restore",
     "memory_search",
     "memory_dream",
+    "memory_dream_resolve",
 ];
 
 /// Longest `task_events_tail`/`session_events_tail` long-poll when no new event arrives (§14.3).
@@ -627,6 +628,9 @@ fn handler_for(name: &str) -> Handler {
         "memory_dream" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(memory_dream(ctx)) as _)
         }
+        "memory_dream_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(memory_dream_resolve(ctx)) as _
+        }),
         "sandbox_delete" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_delete(ctx)) as _)
         }
@@ -1174,8 +1178,23 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         "type": "string",
                         "description": "what the dream should focus on",
                     },
+                    "autoApply": {
+                        "type": "boolean",
+                        "description": "apply the candidate set as the caller as soon as the dreamer records it",
+                    },
                 },
                 "required": ["store"],
+            }),
+        ),
+        "memory_dream_resolve" => (
+            "Approves or denies a dream's candidate set. Approving writes the candidate versions as new memory versions; only the first approval applies a set (§11c.3).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dreamId": { "type": "string" },
+                    "decision": { "type": "string", "enum": ["approve", "deny"] },
+                },
+                "required": ["dreamId", "decision"],
             }),
         ),
         _ => (
@@ -2311,6 +2330,7 @@ mod tests {
             "memory_restore" => MemoryRestoreArgs,
             "memory_search" => MemorySearchArgs,
             "memory_dream" => MemoryDreamArgs,
+            "memory_dream_resolve" => MemoryDreamResolveArgs,
         )
     }
 
@@ -2649,6 +2669,7 @@ struct MemoryDreamArgs {
     store: String,
     since: Option<String>,
     instructions: Option<String>,
+    auto_apply: Option<bool>,
 }
 /// `memory_list_stores {org, project?, cursor?, limit?}` — the stores the
 /// caller may read (§11c.3).
@@ -2816,6 +2837,7 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         &args.store,
         since,
         args.instructions.as_deref(),
+        args.auto_apply.unwrap_or(false),
     )
     .await?;
     Ok(json!({
@@ -2824,6 +2846,40 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         "state": dream.state,
         "createdAt": dream.created_at,
         "task": dream.task.map(|task| task.to_string()),
+    }))
+}
+/// Arguments of `memory_dream_resolve` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct MemoryDreamResolveArgs {
+    dream_id: String,
+    decision: String,
+}
+/// `memory_dream_resolve {dreamId, decision}` — approves or denies a dream's
+/// candidate set (§11c.3). Approving writes the candidate versions; only the
+/// first approval of a set applies it.
+async fn memory_dream_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: MemoryDreamResolveArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let dream = match args.decision.as_str() {
+        "approve" => {
+            daimyo_engine::memory_dream::approve(&state.engine, principal, &args.dream_id).await?
+        }
+        "deny" => {
+            daimyo_engine::memory_dream::deny(&state.engine, principal, &args.dream_id).await?
+        }
+        other => {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("decision must be approve or deny, not {other:?}")));
+        }
+    };
+    Ok(json!({
+        "id": dream.id,
+        "store": dream.store,
+        "state": dream.state,
+        "applied": dream.applied,
+        "error": dream.error,
     }))
 }
 /// One memory entry as the tools show it (§11c.3).

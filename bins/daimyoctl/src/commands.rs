@@ -1795,6 +1795,15 @@ pub struct DreamDoc {
     /// The dreamer task, once one exists.
     #[serde(default)]
     pub task: Option<String>,
+    /// Whether the candidate set applies as soon as the dreamer records it.
+    #[serde(default)]
+    pub auto_apply: bool,
+    /// How many documents applying the candidate set wrote.
+    #[serde(default)]
+    pub applied: i64,
+    /// Why the dream failed, when it did.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// `daimyoctl memory` — list, read, write, restore and dream store memory
@@ -1938,22 +1947,56 @@ pub async fn memory(
             print_json(&doc, format);
         }
         MemoryAction::Dream {
+            action:
+                Some(crate::DreamAction::Approve {
+                    org: decision_org,
+                    dream,
+                }),
+            ..
+        } => {
+            let org = crate::resolve_org(decision_org, org)?;
+            let doc: DreamDoc = client
+                .post(
+                    &format!("/v1/memory-dreams/{dream}:approve?org={org}"),
+                    Some(&json!({})),
+                )
+                .await?;
+            print_json(&doc, format);
+        }
+        MemoryAction::Dream {
+            action:
+                Some(crate::DreamAction::Deny {
+                    org: decision_org,
+                    dream,
+                }),
+            ..
+        } => {
+            let org = crate::resolve_org(decision_org, org)?;
+            let doc: DreamDoc = client
+                .post(
+                    &format!("/v1/memory-dreams/{dream}:deny?org={org}"),
+                    Some(&json!({})),
+                )
+                .await?;
+            print_json(&doc, format);
+        }
+        MemoryAction::Dream {
+            action: None,
             org: action_org,
             store,
             since,
             apply,
         } => {
-            if apply {
-                bail!(
-                    "memory dream --apply is not supported: the dream API records no approval \
-                     intent, so a dream's candidate set waits on an approval in the shared \
-                     approvals table (resolve it with `daimyoctl approvals resolve`)"
-                );
-            }
+            let Some(store) = store else {
+                bail!("memory dream needs a store to dream over, or approve|deny with a dream id");
+            };
             let org = crate::resolve_org(action_org, org)?;
             let mut body = json!({});
             if let Some(since) = &since {
                 body["since"] = json!(since);
+            }
+            if apply {
+                body["autoApply"] = json!(true);
             }
             let dream: DreamDoc = client
                 .post(

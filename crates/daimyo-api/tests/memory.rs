@@ -1239,11 +1239,236 @@ async fn the_openapi_document_lists_the_memory_paths() {
         "/v1/memory-stores/{store}:sync",
         "/v1/memory-stores/{store}:search",
         "/v1/memory-stores/{store}:dream",
+        "/v1/memory-dreams/{dream}",
+        "/v1/memory-dreams/{dream}:approve",
+        "/v1/memory-dreams/{dream}:deny",
         "/v1/memory-stores/{store}/memories",
         "/v1/memory-stores/{store}/memories/{path}",
         "/v1/memory-stores/{store}/versions",
         "/v1/memory-stores/{store}/restore",
     ] {
         assert!(doc["paths"].get(path).is_some(), "openapi lists {path}");
+    }
+}
+
+/// Starts a dream of `notes` as the caller, then records `candidate` as the
+/// dreamer's result, as the completion path does. Returns the dream's id.
+async fn dream_with_candidate(fixture: &Fixture, token: &str, candidate: Value) -> String {
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(token),
+            Some(json!({ "instructions": "tidy the runbook" })),
+        ))
+        .await;
+    let status = started.status();
+    let raw = started
+        .into_body()
+        .collect()
+        .await
+        .expect("a body")
+        .to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    let body: Value = serde_json::from_slice(&raw).expect("json");
+    let id = body["id"].as_str().expect("the dream has an id").to_owned();
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    let recorded =
+        daimyo_store::memory::set_dream_candidate(&mut tx, ORG, &id, &candidate, None, "candidate")
+            .await
+            .expect("the candidate set is recorded");
+    assert!(recorded, "the dream was still running");
+    tx.commit().await.expect("the transaction commits");
+    id
+}
+
+/// An approved candidate set is written as new versions: the document of the
+/// approval is version 2, after the version the user wrote.
+#[tokio::test]
+async fn an_approved_candidate_set_is_written_as_new_versions() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let candidate = json!([{
+        "path": "runbook.md",
+        "action": "write",
+        "sizeBytes": 7,
+        "content": "v2 text",
+        "note": "merged",
+    }]);
+    let id = dream_with_candidate(&fixture, &token, candidate.clone()).await;
+
+    let reviewed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-dreams/{id}?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let status = reviewed.status();
+    let raw = raw_body(reviewed).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let body: Value = serde_json::from_slice(&raw).expect("json");
+    assert_eq!(body["state"], json!("candidate"), "{body}");
+    assert_eq!(body["candidate"], candidate, "{body}");
+
+    let approved = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:approve?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(approved.status(), StatusCode::OK);
+    let body = json_body(approved).await;
+    assert_eq!(body["state"], json!("applied"), "{body}");
+    assert_eq!(body["applied"], json!(1), "{body}");
+
+    let doc = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "runbook.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(raw_body(doc).await, b"v2 text".to_vec());
+    let first = fixture
+        .call(request(
+            "GET",
+            &format!("{}&version=1", memory_url("notes", "runbook.md")),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(raw_body(first).await, b"v2 text".to_vec());
+}
+
+/// Two approvals of one candidate set at once apply it once: one answers 200,
+/// the other `conflict`, and the document has one new version, not two.
+#[tokio::test]
+async fn two_approvals_at_once_apply_the_candidate_set_once() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let candidate =
+        json!([{ "path": "runbook.md", "action": "write", "sizeBytes": 2, "content": "v1" }]);
+    let id = dream_with_candidate(&fixture, &token, candidate).await;
+
+    let approve = || {
+        fixture.call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:approve?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+    };
+    let (first, second) = tokio::join!(approve(), approve());
+    let mut statuses = [first.status(), second.status()];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+
+    let doc = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "runbook.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(raw_body(doc).await, b"v1".to_vec());
+    let second = fixture
+        .call(request(
+            "GET",
+            &format!("{}&version=2", memory_url("notes", "runbook.md")),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(second.status(), StatusCode::NOT_FOUND);
+}
+
+/// A denied candidate set is never applied: a later approval is a conflict and
+/// the document is never written.
+#[tokio::test]
+async fn a_denied_candidate_set_is_never_applied() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let candidate =
+        json!([{ "path": "runbook.md", "action": "write", "sizeBytes": 2, "content": "no" }]);
+    let id = dream_with_candidate(&fixture, &token, candidate).await;
+
+    let denied = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:deny?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(denied.status(), StatusCode::OK);
+    assert_eq!(json_body(denied).await["state"], json!("denied"));
+
+    let approved = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-dreams/{id}:approve?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(approved, StatusCode::CONFLICT, "conflict").await;
+    let doc = fixture
+        .call(request(
+            "GET",
+            &memory_url("notes", "runbook.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(doc.status(), StatusCode::NOT_FOUND);
+}
+
+/// A dream names whether its candidate set applies on its own.
+#[tokio::test]
+async fn a_dream_started_with_auto_apply_says_so() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(json!({ "autoApply": true })),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(started).await["autoApply"], json!(true));
+}
+
+/// A decision on a dream that does not exist is `not-found`, for both verbs.
+#[tokio::test]
+async fn a_decision_on_an_unknown_dream_is_not_found() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    for verb in [":approve", ":deny"] {
+        let response = fixture
+            .call(request(
+                "POST",
+                &format!("/v1/memory-dreams/01UNKNOWN{verb}?org={ORG}"),
+                Some(&token),
+                None,
+            ))
+            .await;
+        assert_problem(response, StatusCode::NOT_FOUND, "not-found").await;
     }
 }

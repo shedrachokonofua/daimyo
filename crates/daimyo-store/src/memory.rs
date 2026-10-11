@@ -36,6 +36,7 @@ macro_rules! dream_row {
             approval_id: row.approval_id,
             since: row.since,
             instructions: row.instructions,
+            auto_apply: row.auto_apply,
             candidate: row.candidate,
             applied: row.applied,
             error: row.error,
@@ -911,8 +912,8 @@ pub struct DreamRow {
     pub project: String,
     /// The namespace it consolidates.
     pub namespace: String,
-    /// `pending`, `running`, `candidate`, `applied`, `denied`, `failed` or
-    /// `canceled`.
+    /// `pending`, `running`, `candidate`, `applying`, `applied`, `denied`,
+    /// `failed` or `canceled`.
     pub state: String,
     /// The dreamer agent that ran it.
     pub agent: Option<String>,
@@ -924,6 +925,9 @@ pub struct DreamRow {
     pub since: Option<DateTime<Utc>>,
     /// What the requester asked the dreamer to look for.
     pub instructions: Option<String>,
+    /// Whether the candidate set is applied as soon as it is recorded, which
+    /// `daimyoctl memory dream --apply` asks for.
+    pub auto_apply: bool,
     /// The candidate version set: `[{path, action, sizeBytes?, note?}]`.
     pub candidate: Value,
     /// How many documents applying it wrote.
@@ -955,6 +959,8 @@ pub struct NewDream {
     pub since: Option<DateTime<Utc>>,
     /// What the dreamer should look for.
     pub instructions: Option<String>,
+    /// Whether its candidate set is applied as soon as it is recorded.
+    pub auto_apply: bool,
     /// The principal starting it.
     pub created_by: String,
 }
@@ -964,8 +970,8 @@ pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<(
     sqlx::query!(
         r#"
         INSERT INTO memory_dreams
-            (id, org_id, store, project, namespace, since, instructions, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            (id, org_id, store, project, namespace, since, instructions, auto_apply, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
         dream.id,
         dream.org_id,
@@ -974,6 +980,7 @@ pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<(
         dream.namespace,
         dream.since,
         dream.instructions,
+        dream.auto_apply,
         dream.created_by,
     )
     .execute(conn)
@@ -990,7 +997,8 @@ pub async fn get_dream(
     let row = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+               since, instructions, auto_apply, candidate, applied, error, created_by,
+               created_at, updated_at
         FROM memory_dreams
         WHERE org_id = $1 AND id = $2
         "#,
@@ -1007,7 +1015,8 @@ pub async fn get_dream_by_id(conn: &mut PgConnection, id: &str) -> Result<Option
     let row = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+               since, instructions, auto_apply, candidate, applied, error, created_by,
+               created_at, updated_at
         FROM memory_dreams
         WHERE id = $1
         "#,
@@ -1029,7 +1038,8 @@ pub async fn list_dreams(
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+               since, instructions, auto_apply, candidate, applied, error, created_by,
+               created_at, updated_at
         FROM memory_dreams
         WHERE org_id = $1 AND store = $2 AND ($3::text IS NULL OR id < $3)
         ORDER BY id DESC
@@ -1045,13 +1055,21 @@ pub async fn list_dreams(
     Ok(rows.into_iter().map(|row| dream_row!(row)).collect())
 }
 
-/// Moves a dream to a new state, recording the dreamer agent and task or why
-/// it failed.
+/// Moves a dream from `from` to `to`, recording the dreamer agent and task or
+/// why it failed.
+///
+/// The move happens only while the dream is still in `from`, so it is a
+/// compare-and-set: `false` means another transition got there first, and the
+/// caller must not act on the state it read. Approval moves `candidate` to
+/// `applying` through this, so of two approvals of one candidate set only the
+/// first applies it.
+#[allow(clippy::too_many_arguments)]
 pub async fn set_dream_state(
     conn: &mut PgConnection,
     org_id: &str,
     id: &str,
-    state: &str,
+    from: &str,
+    to: &str,
     agent: Option<&str>,
     task_id: Option<&str>,
     error: Option<&str>,
@@ -1059,17 +1077,18 @@ pub async fn set_dream_state(
     let updated = sqlx::query_scalar!(
         r#"
         UPDATE memory_dreams
-        SET state = $3,
-            agent = COALESCE($4, agent),
-            task_id = COALESCE($5, task_id),
-            error = $6,
+        SET state = $4,
+            agent = COALESCE($5, agent),
+            task_id = COALESCE($6, task_id),
+            error = $7,
             updated_at = now()
-        WHERE org_id = $1 AND id = $2
+        WHERE org_id = $1 AND id = $2 AND state = $3
         RETURNING id
         "#,
         org_id,
         id,
-        state,
+        from,
+        to,
         agent,
         task_id,
         error,
@@ -1110,36 +1129,43 @@ pub async fn set_dream_candidate(
     Ok(updated.is_some())
 }
 
-/// Records that a candidate set was applied, and how many documents it wrote.
+/// Moves a dream from `from` to `to` and records how many documents its apply
+/// wrote, and why it stopped when it did not finish. Like [`set_dream_state`]
+/// this only moves a dream still in `from`.
 pub async fn set_dream_applied(
     conn: &mut PgConnection,
     org_id: &str,
     id: &str,
-    state: &str,
+    from: &str,
+    to: &str,
     applied: i64,
+    error: Option<&str>,
 ) -> Result<bool> {
     let updated = sqlx::query_scalar!(
         r#"
         UPDATE memory_dreams
-        SET state = $3, applied = $4, updated_at = now()
-        WHERE org_id = $1 AND id = $2
+        SET state = $4, applied = $5, error = $6, updated_at = now()
+        WHERE org_id = $1 AND id = $2 AND state = $3
         RETURNING id
         "#,
         org_id,
         id,
-        state,
+        from,
+        to,
         applied,
+        error,
     )
     .fetch_optional(conn)
     .await?;
     Ok(updated.is_some())
 }
 
-/// The dreams a task is the dreamer for: `(org, dream id)`.
+/// The dreams a task is the dreamer for, with what the completion path needs
+/// to settle each one.
 pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Vec<DreamTask>> {
     let rows = sqlx::query!(
         r#"
-        SELECT org_id, id FROM memory_dreams WHERE task_id = $1
+        SELECT org_id, id, auto_apply, created_by FROM memory_dreams WHERE task_id = $1
         "#,
         task_id,
     )
@@ -1150,17 +1176,24 @@ pub async fn dreams_of_task(conn: &mut PgConnection, task_id: &str) -> Result<Ve
         .map(|row| DreamTask {
             org_id: row.org_id,
             id: row.id,
+            auto_apply: row.auto_apply,
+            created_by: row.created_by,
         })
         .collect())
 }
 
-/// A dream and the org it runs in.
+/// A dream whose dreamer task settles: its org, id, whether it applies its
+/// candidate set on its own, and who started it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DreamTask {
     /// The org.
     pub org_id: String,
     /// The dream's id.
     pub id: String,
+    /// Whether its candidate set is applied as soon as it is recorded.
+    pub auto_apply: bool,
+    /// The principal that started it.
+    pub created_by: String,
 }
 
 /// The dreams whose dreamer task has not reported, oldest first.
@@ -1168,7 +1201,8 @@ pub async fn list_running_dreams(conn: &mut PgConnection, limit: i64) -> Result<
     let rows = sqlx::query!(
         r#"
         SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
-               since, instructions, candidate, applied, error, created_by, created_at, updated_at
+               since, instructions, auto_apply, candidate, applied, error, created_by,
+               created_at, updated_at
         FROM memory_dreams
         WHERE state = 'running'
         ORDER BY created_at

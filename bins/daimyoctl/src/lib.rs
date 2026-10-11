@@ -710,19 +710,46 @@ pub enum MemoryAction {
         /// The version to restore.
         version: i64,
     },
-    /// Dream a store: run the dreamer over it and record a candidate set.
+    /// Dream a store (`dream <store>`), or decide a dream's candidate set
+    /// (`dream approve <dream>`, `dream deny <dream>`).
+    #[command(args_conflicts_with_subcommands = true)]
     Dream {
+        /// Approves or denies a dream's candidate set, instead of dreaming.
+        #[command(subcommand)]
+        action: Option<DreamAction>,
         /// The org; defaults to the configured one.
         #[arg(long)]
         org: Option<String>,
-        /// The store name.
-        store: String,
+        /// The store to dream over.
+        store: Option<String>,
         /// How far back to read transcripts, e.g. `7d`.
         #[arg(long)]
         since: Option<String>,
-        /// Record the requester's own approval of the candidate set (§11c.3).
-        /// The dream API records no approval intent yet, so this errors.
+        /// Apply the candidate set as the requester as soon as the dreamer
+        /// records it, instead of waiting for an approval (§11c.3).
         #[arg(long)]
         apply: bool,
+    },
+}
+
+/// What `daimyoctl memory dream` does besides starting one (§11c.3).
+#[derive(Debug, Subcommand)]
+pub enum DreamAction {
+    /// Apply a dream's candidate set as new memory versions. Only the first
+    /// approval of a candidate set applies it.
+    Approve {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The dream's id.
+        dream: String,
+    },
+    /// Discard a dream's candidate set; it is never applied.
+    Deny {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The dream's id.
+        dream: String,
     },
 }
