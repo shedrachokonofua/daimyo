@@ -1490,12 +1490,11 @@ async fn task_creation_and_denial_append_audit_rows() {
             .await
             .expect("audit rows");
     let _ = conn.commit().await;
-    // Each request records its Cedar decision, then admission records the
-    // outcome: created, or refused by the quota after Cedar allowed it.
+    // An admitted call records one row: its Cedar decision. A call refused by
+    // the quota after Cedar allowed it adds the refusal (§15.2).
     assert_eq!(
         rows,
         vec![
-            ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "deny".to_owned()),

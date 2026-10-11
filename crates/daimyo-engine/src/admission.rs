@@ -254,12 +254,7 @@ impl Admission {
                 AdmissionAudit {
                     principal,
                     action: "agent::invoke",
-                    resource: format!(
-                        "agents/{}/{}/operations/{}",
-                        req.agent.as_str(),
-                        req.project.as_str(),
-                        req.operation.as_str()
-                    ),
+                    resource: operation_resource(req),
                     decision: crate::audit::Decision::Deny,
                     policy_ids: decision.policy_ids,
                     task: &task,
@@ -309,12 +304,7 @@ impl Admission {
                 AdmissionAudit {
                     principal,
                     action: "agent::invoke",
-                    resource: format!(
-                        "agents/{}/{}/operations/{}",
-                        req.agent.as_str(),
-                        req.project.as_str(),
-                        req.operation.as_str()
-                    ),
+                    resource: operation_resource(req),
                     decision: crate::audit::Decision::Deny,
                     policy_ids: decision.policy_ids,
                     task: &task,
@@ -366,25 +356,8 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         debug_assert_eq!(transitioned.task.state, TaskState::Admitted);
-        audit_admission(
-            &mut tx,
-            AdmissionAudit {
-                principal,
-                action: "agent::invoke",
-                resource: format!(
-                    "agents/{}/{}/operations/{}",
-                    req.agent.as_str(),
-                    req.project.as_str(),
-                    req.operation.as_str()
-                ),
-                decision: crate::audit::Decision::Allow,
-                policy_ids: decision.policy_ids,
-                task: &task,
-                detail: json!({"revision": revision.to_string()}),
-                request_id: req.request_id.as_deref(),
-            },
-        )
-        .await?;
+        // The Cedar decision (step 2) already audited this allow on the canonical
+        // operation resource; a second `agent::invoke` row would duplicate it (§15.2).
         tx.commit().await.map_err(unavailable)?;
         // The task's root span starts the trace every replica derives (§15.4).
         crate::TraceContext::for_task(&task).record_root(
@@ -870,6 +843,19 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
         "input": &req.input,
         "outcome": &req.outcome,
     }))
+}
+
+/// The audit resource of the request's operation: the canonical
+/// `orgs/<org>/projects/<project>/agents/<agent>/operations/<operation>` that
+/// every `agent::invoke` row names (§15.2).
+fn operation_resource(req: &CreateTask) -> String {
+    Resource::Operation {
+        org: req.org.clone(),
+        project: req.project.clone(),
+        agent: req.agent.clone(),
+        operation: req.operation.clone(),
+    }
+    .to_string()
 }
 
 /// Inserts the task row `id`, whose idempotency key the caller claimed.

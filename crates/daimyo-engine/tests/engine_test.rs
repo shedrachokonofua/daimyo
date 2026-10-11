@@ -1159,17 +1159,34 @@ async fn admission_decisions_are_audited() {
             .await
             .expect("audit rows");
     let _ = tx.commit().await;
-    // Each request records its Cedar decision, then admission records the
-    // outcome: created, or refused by the quota after Cedar allowed it.
+    // An admitted call records one row: its Cedar decision. A call refused by
+    // the quota after Cedar allowed it adds the refusal. Every row names the
+    // canonical operation resource (§15.2).
     assert_eq!(
         rows,
         vec![
             ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "allow".to_owned()),
-            ("agent::invoke".to_owned(), "allow".to_owned()),
             ("agent::invoke".to_owned(), "deny".to_owned()),
         ],
         "create and deny both append audit rows"
+    );
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let resources: Vec<String> =
+        sqlx::query_scalar("SELECT resource FROM audit WHERE action = 'agent::invoke' ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await
+            .expect("audit resources");
+    let _ = tx.commit().await;
+    let operation = harness.request(AGENT, json!({})).operation;
+    let canonical = format!(
+        "orgs/{}/projects/{}/agents/{AGENT}/operations/{operation}",
+        harness.org, harness.project
+    );
+    assert_eq!(
+        resources,
+        vec![canonical; 3],
+        "one canonical resource per row"
     );
 }
 
