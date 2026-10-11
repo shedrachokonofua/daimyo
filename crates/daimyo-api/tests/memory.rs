@@ -233,6 +233,40 @@ struct Fixture {
     issuer: TestIssuer,
     /// The task-token issuer the fixture's task tokens come from.
     task_issuer: Arc<TaskTokenIssuer>,
+    /// The engine the router runs over, for the loops a test drives directly.
+    engine: Arc<EngineDeps>,
+}
+
+/// A deterministic embedder for the indexer tests. A text is placed on one of
+/// three axes by the concept it names, so a query finds a document by meaning
+/// and not by any word the two share.
+struct KeywordEmbedder;
+
+#[async_trait::async_trait]
+impl daimyo_broker::Embedder for KeywordEmbedder {
+    async fn embed(&self, _model: &str, input: &[String]) -> daimyo_broker::Result<Vec<Vec<f32>>> {
+        Ok(input
+            .iter()
+            .map(|text| {
+                let text = text.to_lowercase();
+                let mut axis = vec![0.0_f32; 3];
+                if ["deploy", "rollout", "release", "ship"]
+                    .iter()
+                    .any(|word| text.contains(word))
+                {
+                    axis[0] = 1.0;
+                } else if ["billing", "invoice"]
+                    .iter()
+                    .any(|word| text.contains(word))
+                {
+                    axis[1] = 1.0;
+                } else {
+                    axis[2] = 1.0;
+                }
+                axis
+            })
+            .collect())
+    }
 }
 
 impl Fixture {
@@ -273,19 +307,22 @@ impl Fixture {
         })
         .await
         .expect("nats connects");
-        let broker = Arc::new(Broker::new(
-            Arc::new(LiteLlm::new(
-                Url::parse("http://127.0.0.1:4000").unwrap(),
-                SecretString::new("sk-dev-placeholder-not-used"),
-            )),
-            task_issuer.clone(),
-            BrokerConfig::new(
-                Url::parse("http://127.0.0.1:4000").unwrap(),
-                Url::parse(BASE_URL).unwrap(),
-                Url::parse("https://gitlab.home.shdr.ch").unwrap(),
-            ),
-            Arc::new(StaticSecrets::new()),
-        ));
+        let broker = Arc::new(
+            Broker::new(
+                Arc::new(LiteLlm::new(
+                    Url::parse("http://127.0.0.1:4000").unwrap(),
+                    SecretString::new("sk-dev-placeholder-not-used"),
+                )),
+                task_issuer.clone(),
+                BrokerConfig::new(
+                    Url::parse("http://127.0.0.1:4000").unwrap(),
+                    Url::parse(BASE_URL).unwrap(),
+                    Url::parse("https://gitlab.home.shdr.ch").unwrap(),
+                ),
+                Arc::new(StaticSecrets::new()),
+            )
+            .with_embedder(Arc::new(KeywordEmbedder)),
+        );
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             backend: Arc::new(FakeBackend::new()),
@@ -309,7 +346,7 @@ impl Fixture {
             Arc::new(sandbox_policies()),
         ));
         let state = ApiState::new(
-            deps,
+            deps.clone(),
             signer,
             nats,
             Url::parse(BASE_URL).unwrap(),
@@ -327,6 +364,7 @@ impl Fixture {
             store,
             issuer,
             task_issuer,
+            engine: deps,
         }
     }
 
@@ -1472,4 +1510,74 @@ async fn a_decision_on_an_unknown_dream_is_not_found() {
             .await;
         assert_problem(response, StatusCode::NOT_FOUND, "not-found").await;
     }
+}
+
+/// Searches `store` for `query`, returning the hits' paths and how each matched.
+async fn search_hits(fixture: &Fixture, token: &str, store: &str, query: &str) -> Vec<Value> {
+    let answered = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/{store}:search?org={ORG}"),
+            Some(token),
+            Some(json!({ "query": query })),
+        ))
+        .await;
+    assert_eq!(answered.status(), StatusCode::OK);
+    json_body(answered).await["items"]
+        .as_array()
+        .expect("items")
+        .clone()
+}
+
+/// A written document is embedded by one indexer round, and a search finds it
+/// by meaning: the query shares no word with the text, so only the vector pass
+/// can find it. Before the round there are no chunks, so nothing is found.
+#[tokio::test]
+async fn an_indexed_document_is_found_by_meaning() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let created = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            Some(json!({ "name": "runbooks", "project": PROJECT, "search": true })),
+        ))
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    write_doc(
+        &fixture,
+        &token,
+        "runbooks",
+        "rollout.md",
+        "The rollout procedure: drain the queue, then roll the pods.",
+    )
+    .await;
+
+    let before = search_hits(&fixture, &token, "runbooks", "how do we deploy").await;
+    assert!(before.is_empty(), "nothing is indexed yet: {before:?}");
+
+    let indexed = daimyo_engine::memory_index::index_pending(&fixture.engine, 10).await;
+    assert!(indexed >= 1, "the indexer embeds the changed document");
+
+    let hits = search_hits(&fixture, &token, "runbooks", "how do we deploy").await;
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["path"], json!("rollout.md"), "{hits:?}");
+    assert_eq!(hits[0]["matched"], json!("vector"), "{hits:?}");
+
+    // A document about something else is not returned for the same query.
+    write_doc(
+        &fixture,
+        &token,
+        "runbooks",
+        "billing.md",
+        "Invoices go out on the first working day.",
+    )
+    .await;
+    daimyo_engine::memory_index::index_pending(&fixture.engine, 10).await;
+    let hits = search_hits(&fixture, &token, "runbooks", "how do we deploy").await;
+    assert!(
+        hits.iter().all(|hit| hit["path"] != json!("billing.md")),
+        "{hits:?}"
+    );
 }

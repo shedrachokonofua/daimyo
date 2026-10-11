@@ -887,8 +887,12 @@ pub async fn search_vector(
     )
     .fetch_all(conn)
     .await?;
+    // A chunk with no similarity to the query is no match, so it is dropped
+    // here rather than ranked into the results: the SQL orders by similarity,
+    // so every positive one comes before any zero.
     Ok(rows
         .into_iter()
+        .filter(|row| row.score > 0.0)
         .map(|row| VectorHit {
             path: row.path,
             chunk: row.chunk,
