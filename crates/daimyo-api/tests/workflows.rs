@@ -1166,6 +1166,43 @@ async fn script_names_are_dns_labels_and_saves_never_replace() {
     assert_eq!(generated, generated.to_ascii_lowercase());
 }
 
+/// A retry of `:run` with a name and the same `Idempotency-Key` returns the
+/// first run: the name the first attempt took is not a conflict on the retry
+/// (§11.5).
+#[tokio::test]
+async fn script_run_retry_with_a_name_returns_the_same_run() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("shdrch", &["group:seven30-developer"]);
+    let run_path = format!(
+        "/v1/orgs/{}/projects/{PROJECT}/workflow-scripts:run",
+        fixture.org
+    );
+    let run = || {
+        Request::builder()
+            .method("POST")
+            .uri(&run_path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "d-q4-retry-1")
+            .body(Body::from(
+                serde_json::to_vec(&json!({"name": "d-q4-named", "source": "return {};"})).unwrap(),
+            ))
+            .expect("a request builds")
+    };
+    let first = fixture.call(run()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = json_body(first).await;
+    let again = fixture.call(run()).await;
+    assert_eq!(
+        again.status(),
+        StatusCode::OK,
+        "a retry with the same key is not a name conflict"
+    );
+    let again = json_body(again).await;
+    assert_eq!(again["id"], first["id"], "the retry returns the first run");
+    assert_eq!(again["workflow"], json!("d-q4-named"));
+}
+
 /// `:save` names the project in the URL, and a run from another project is
 /// refused as `invalid-input` (§11.5).
 #[tokio::test]

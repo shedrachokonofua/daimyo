@@ -179,16 +179,36 @@ impl WorkflowAdmission {
             ),
         };
         check_workflow_name(&name)?;
-        self.store_script(
+        self.authorize(
             principal,
-            &NewScript {
+            Action::WorkflowStart,
+            Resource::Workflow {
                 org: req.org.clone(),
                 project: req.project.clone(),
-                name: name.clone(),
-                source: req.source.clone(),
-                language: req.language,
+                workflow: name.clone(),
             },
         )
+        .await?;
+        // A retry of a start that already ran returns that run (§11.5). The
+        // script is not stored again, so a name the first attempt took is not
+        // a conflict on the retry.
+        if let Some(key) = &req.idempotency_key {
+            let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+            if let Some(existing) =
+                idempotency::get(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
+                    .await
+                    .map_err(into_problem)?
+            {
+                return load_view(&mut tx, &existing).await;
+            }
+        }
+        self.store_script(&NewScript {
+            org: req.org.clone(),
+            project: req.project.clone(),
+            name: name.clone(),
+            source: req.source.clone(),
+            language: req.language,
+        })
         .await?;
         self.start(
             principal,
@@ -259,20 +279,10 @@ impl WorkflowAdmission {
     }
 
     /// Mirrors `script` as a new script workflow named `name` (§11.5).
-    async fn store_script(&self, principal: &Principal, script: &NewScript) -> Result<(), Problem> {
+    async fn store_script(&self, script: &NewScript) -> Result<(), Problem> {
         let org = &script.org;
         let project = &script.project;
         let name = &script.name;
-        self.authorize(
-            principal,
-            Action::WorkflowStart,
-            Resource::Workflow {
-                org: org.clone(),
-                project: project.clone(),
-                workflow: name.to_owned(),
-            },
-        )
-        .await?;
         let spec = WorkflowSpec {
             project: project.clone(),
             input: daimyo_types::crd::WorkflowInput {
