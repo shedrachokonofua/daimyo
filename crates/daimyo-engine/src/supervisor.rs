@@ -1251,9 +1251,10 @@ impl Supervisor {
             "the instance is gone; resuming the durable task from its journal"
         );
         // The journal: the recovery point, the call the crash interrupted,
-        // and the presigned restore of the chain. A journal that cannot be
+        // and the presigned restore of the chain. A manifest that cannot be
         // read relaunches the task without a restore: the agent starts over
         // from its input, which is what a non-durable task would have lost.
+        // A segment that cannot be read ends the task lost instead (§8.7).
         let prefix = daimyo_archive::journal::task_prefix(
             &self.row.project,
             &self.row.agent,

@@ -748,25 +748,27 @@ async fn plant_journal(row: &TaskRow) -> String {
 /// Plants a journal of one event segment per element of `segments`; each
 /// element holds that segment's `{sequence, event}` lines.
 async fn plant_journal_segments(row: &TaskRow, segments: &[Vec<Value>]) -> String {
+    plant_journal_holding(row, segments, &[]).await
+}
+
+/// Plants the journal of `segments` like [`plant_journal_segments`], except
+/// that the segments whose indices are in `held` are named by the manifest but
+/// not stored: a read of one finds nothing until [`store_segment`] writes it.
+async fn plant_journal_holding(row: &TaskRow, segments: &[Vec<Value>], held: &[usize]) -> String {
     let prefix =
         daimyo_archive::journal::task_prefix(&row.project, &row.agent, &row.id, row.created_at);
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
     let mut planted = Vec::new();
-    for lines in segments {
+    for (index, lines) in segments.iter().enumerate() {
         let first = lines[0]["sequence"].as_u64().expect("a sequence");
         let last = lines[lines.len() - 1]["sequence"]
             .as_u64()
             .expect("a sequence");
-        let key = format!("{prefix}events-{first:012}.jsonl");
-        let body = lines
-            .iter()
-            .map(|line| format!("{line}\n"))
-            .collect::<String>();
-        daimyo_archive::journal::write_object(&stores, BUCKET, &key, bytes::Bytes::from(body))
-            .await
-            .expect("segment stored");
+        if !held.contains(&index) {
+            store_segment(&prefix, lines).await;
+        }
         planted.push(daimyo_archive::journal::Segment {
-            key,
+            key: segment_key(&prefix, first),
             first_sequence: first,
             last_sequence: last,
             turn: None,
@@ -798,6 +800,36 @@ async fn plant_journal_segments(row: &TaskRow, segments: &[Vec<Value>]) -> Strin
     .await
     .expect("manifest stored");
     prefix
+}
+
+/// The key of the journal segment whose first event has sequence `first`.
+fn segment_key(prefix: &str, first: u64) -> String {
+    format!("{prefix}events-{first:012}.jsonl")
+}
+
+/// Stores one segment's `{sequence, event}` lines under `prefix`.
+async fn store_segment(prefix: &str, lines: &[Value]) {
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let first = lines[0]["sequence"].as_u64().expect("a sequence");
+    let body = lines
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    daimyo_archive::journal::write_object(
+        &stores,
+        BUCKET,
+        &segment_key(prefix, first),
+        bytes::Bytes::from(body),
+    )
+    .await
+    .expect("segment stored");
+}
+
+/// One journal segment whose only event is a `tool_call` with no result.
+fn open_call_segment() -> Vec<Value> {
+    vec![
+        json!({"sequence": 1, "event": {"type": "tool_call", "id": "t1", "name": "shell", "args": {"command": "true"}}}),
+    ]
 }
 
 fn resume_durable(max_resumes: Option<u8>) -> Option<DurabilitySpec> {
@@ -1156,4 +1188,92 @@ async fn an_exhausted_budget_ends_lost() {
     assert_eq!(row.failure_reason, Some(FailureReason::Lost));
     assert_eq!(row.resumes_used, 1, "no resume past the budget");
     assert_eq!(rig.seen().len(), 2, "exactly two instances ran");
+}
+
+/// A journal segment the manifest names that no read finds ends the task
+/// `lost` with the journal's message, not resumed: the calls it held are
+/// unknown to the replay guard, so none of them may run again (§8.7).
+#[tokio::test]
+async fn an_unreadable_journal_segment_ends_the_task_lost() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let row = rig.row(&created.id).await;
+    plant_journal_holding(&row, &[open_call_segment()], &[0]).await;
+    let shutdown = CancellationToken::new();
+    let engine = {
+        let deps = deps.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move { Engine::new(deps).run(token).await })
+    };
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the journal could not be read to guard interrupted calls; not resumed"),
+    );
+    assert_eq!(rig.seen().len(), 1, "the agent ran exactly once");
+}
+
+/// A journal read that fails once is retried, and the resume goes on from the
+/// journal (§8.7). The segment is stored shortly after the pod is gone, so the
+/// first read misses it and a retry, within the backoff, finds it.
+#[tokio::test]
+async fn a_transient_journal_read_failure_is_retried_then_resumes() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let row = rig.row(&created.id).await;
+    let segment = open_call_segment();
+    let prefix = plant_journal_holding(&row, std::slice::from_ref(&segment), &[0]).await;
+    let shutdown = CancellationToken::new();
+    let engine = {
+        let deps = deps.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move { Engine::new(deps).run(token).await })
+    };
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend.kill(created.id.as_str());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store_segment(&prefix, &segment).await;
+    });
+    let row = rig.terminal(&created.id).await;
+    late.await.expect("the segment is stored");
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(
+        row.state,
+        TaskState::Succeeded,
+        "the resumed task completes"
+    );
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2, "the agent ran again after the resume");
+    let resume = seen[1].task.resume.as_ref().expect("the resume context");
+    assert_eq!(resume.last_event, 1);
+    let named: Vec<&str> = resume
+        .interrupted
+        .iter()
+        .map(|call| call.id.as_str())
+        .collect();
+    assert_eq!(named, ["t1"], "the call the crash interrupted is named");
 }
