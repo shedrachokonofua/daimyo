@@ -1247,6 +1247,72 @@ async fn an_org_change_recompiles_its_agents() {
 }
 
 #[tokio::test]
+async fn org_tool_policy_conditions_validate_when_and_auto_shape() {
+    let store = fresh_store().await;
+    let config = open_config();
+    for (entry, expected_status, expected_reason) in [
+        (
+            json!({"name": "m2/a_ok", "policy": "auto", "when": "args.text =="}),
+            "False",
+            reason::TOOL_POLICY_INVALID,
+        ),
+        (
+            json!({"name": "m2/a_ok", "policy": "auto"}),
+            "False",
+            reason::TOOL_POLICY_INVALID,
+        ),
+        (
+            json!({"name": "m2/a_ok", "policy": "auto", "when": "args.text == 'block' ? 'deny' : 'allow'"}),
+            "True",
+            "Valid",
+        ),
+    ] {
+        let org: Org = serde_json::from_value(json!({
+            "apiVersion": "daimyo.shdr.ch/v1alpha1",
+            "kind": "Org",
+            "metadata": {"name": "seven30", "uid": "org-uid", "generation": 1},
+            "spec": {
+                "issuers": [],
+                "namespaces": {"config": "org-seven30", "tasks": "seven30-tasks"},
+                "storage": {"bucket": "daimyo"},
+                "secrets": {"openbaoPath": "orgs/seven30"},
+                "toolPolicies": [entry],
+            },
+        }))
+        .unwrap();
+        let (client, mut requests) = scripted_kube(vec![
+            json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "AgentList", "metadata": {}, "items": []}),
+            serde_json::to_value(&org).unwrap(),
+        ]);
+        apply_org(&store, client, &org, &config).await.unwrap();
+        let (list, _) = requests.recv().await.unwrap();
+        assert!(list.starts_with("GET "), "{list}");
+        let (patch, body) = requests.recv().await.unwrap();
+        assert!(
+            patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30/status?"),
+            "{patch}"
+        );
+        let ready = body["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|condition| condition["type"] == "Ready")
+            .unwrap();
+        assert_eq!(ready["status"], expected_status, "{body}");
+        assert_eq!(ready["reason"], expected_reason, "{body}");
+        if expected_status == "False" {
+            assert!(
+                ready["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("toolPolicies[0]"),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_built_in_runner_is_ready_without_an_attestation() {
     let store = fresh_store().await;
     let image = format!("registry.example/daimyo-harness-workflow-runner@{DIGEST}");

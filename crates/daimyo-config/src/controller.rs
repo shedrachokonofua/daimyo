@@ -1744,14 +1744,14 @@ pub async fn apply_org(
     )
     .await?;
 
+    let failures = crate::cel::validate_org_tool_policies(&org.spec);
+    let status = if failures.is_empty() {
+        ready_status("org mirrored")
+    } else {
+        status_from(&failures)
+    };
     let api: Api<Org> = Api::all(client);
-    patch_status(
-        &api,
-        &name,
-        org.status.as_ref(),
-        ready_status("org mirrored"),
-    )
-    .await?;
+    patch_status(&api, &name, org.status.as_ref(), status).await?;
     Ok(())
 }
 

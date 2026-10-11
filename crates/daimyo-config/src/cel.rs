@@ -87,6 +87,24 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
     conditions
 }
 
+/// Validates org-wide tool policies at reconcile time (§9.4).
+pub fn validate_org_tool_policies(org: &daimyo_types::crd::OrgSpec) -> Vec<Condition> {
+    org.tool_policies
+        .iter()
+        .enumerate()
+        .flat_map(|(index, entry)| {
+            validate_tool_entry(
+                &format!("toolPolicies[{index}]"),
+                &entry.name,
+                entry.policy,
+                entry.when.as_deref(),
+            )
+            .into_iter()
+            .map(|condition| tool_policy_invalid(condition.message))
+        })
+        .collect()
+}
+
 /// Validates one tool policy entry (§9.4): its name is non-empty, an `auto`
 /// policy carries a `when` rule, and every `when` rule compiles.
 fn validate_tool_entry(
