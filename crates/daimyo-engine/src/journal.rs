@@ -85,6 +85,11 @@ where
     }
 }
 
+/// The failure message of a task or session turn whose journal could not be
+/// read to guard its interrupted calls: it ends `lost`, not resumed (§8.7).
+pub(crate) const UNRESUMABLE: &str =
+    "the journal could not be read to guard interrupted calls; not resumed";
+
 /// The tool calls the journal leaves open, when any were in flight at the
 /// crash (§8.7): every `tool_call` of the kept segments with no `tool_result`
 /// after it, in call order. A call a later `tool_result` answers is closed,

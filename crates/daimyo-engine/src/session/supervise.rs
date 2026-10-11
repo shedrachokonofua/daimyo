@@ -38,6 +38,7 @@ use tracing::warn;
 
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
+use crate::journal::UNRESUMABLE;
 use crate::machine::{TaskInput, next_state};
 use crate::session::{GRANT_RENEW_LEAD, GRANT_WINDOW, HISTORY_CAP_BYTES, PRESIGN_TTL};
 use daimyo_store::tasks::TaskPatch;
@@ -454,8 +455,24 @@ impl Guard {
             }
             None => None,
         };
-        if let Some(turn) = &self.resume_turn {
-            self.resume = Some(self.resume_context(turn, journal_manifest.as_ref()).await?);
+        if let Some(turn) = self.resume_turn.clone() {
+            match self
+                .resume_context(&turn, journal_manifest.as_ref())
+                .await?
+            {
+                Some(resume) => self.resume = Some(resume),
+                // The turn ended lost: nothing resumes it. With no turn
+                // queued behind it the session goes cold, as any loss with
+                // nothing to run does (D-K2-4).
+                None => {
+                    self.resume_turn = None;
+                    if !self.has_queued_turn().await? {
+                        tear_down_pod(&self.deps, &self.session()?, None).await;
+                        self.go_cold_after_loss().await?;
+                        return Ok(None);
+                    }
+                }
+            }
         }
         // A fork restores its copied journal chain; otherwise the saved
         // workspace snapshot remains the cold path (§11a.2, §8.7).
@@ -1321,7 +1338,10 @@ impl Guard {
                 Some(resume) => Some(resume.clone()),
                 None => {
                     let manifest = self.journal_manifest().await;
-                    Some(self.resume_context(turn, manifest.as_ref()).await?)
+                    match self.resume_context(turn, manifest.as_ref()).await? {
+                        Some(resume) => Some(resume),
+                        None => return Err(UNRESUMABLE.to_owned()),
+                    }
                 }
             }
         } else {
@@ -1690,28 +1710,41 @@ impl Guard {
         Ok(())
     }
 
+    /// The recovery point a resumed turn is delivered with (§8.7). `None`
+    /// when the journal could not be read: the calls it held are unknown to
+    /// the replay guard, so the turn has been ended `lost` instead, exactly
+    /// as a task's would be, and must not be delivered again.
     async fn resume_context(
         &self,
         turn: &tasks::TaskRow,
         manifest: Option<&daimyo_archive::journal::Manifest>,
-    ) -> Result<TaskResume, String> {
+    ) -> Result<Option<TaskResume>, String> {
         let interrupted = match manifest {
             Some(manifest) => {
-                crate::journal::interrupted_calls(
+                match crate::journal::interrupted_calls(
                     &self.deps,
                     &self.bucket().await?,
                     manifest,
                     Some(self.turn_number(turn).await?),
                 )
                 .await
+                {
+                    Ok(calls) => calls,
+                    Err(reason) => {
+                        warn!(session = %self.row.id, task_id = %turn.id, error = %reason, "the journal could not be read; the turn is not resumed");
+                        self.lose_turns(std::slice::from_ref(turn), Some(UNRESUMABLE))
+                            .await?;
+                        return Ok(None);
+                    }
+                }
             }
             None => Vec::new(),
         };
-        Ok(TaskResume {
+        Ok(Some(TaskResume {
             last_event: manifest.map_or(0, |manifest| manifest.last_sequence),
             interrupted,
             journal: self.journal_prefix(),
-        })
+        }))
     }
 
     /// Ends the turns a vanished pod left in flight and clears the handle (X3).
@@ -1719,7 +1752,7 @@ impl Guard {
     /// relaunch a pod for (D-K2-4).
     async fn lose_inflight(&mut self) -> Result<bool, String> {
         let turns = self.in_flight_turns().await?;
-        self.lose_turns(&turns).await?;
+        self.lose_turns(&turns, None).await?;
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1737,6 +1770,23 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = None;
         Ok(!queued)
+    }
+
+    /// Whether a turn is queued for the session's next pod.
+    async fn has_queued_turn(&self) -> Result<bool, String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let queued = sessions::next_pending_turn(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some();
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(queued)
     }
 
     /// Takes a session whose pod is gone to `cold` without a snapshot: there
@@ -1791,10 +1841,14 @@ impl Guard {
     }
 
     /// Ends the given in-flight turns `lost` (§8.5) after the backend confirmed
-    /// their pod is gone. The lost turns' end
-    /// restarts the idle timer, as every turn's end does: the session was in
-    /// use until then, not since the turn was queued (§11a.2).
-    async fn lose_turns(&self, turns: &[tasks::TaskRow]) -> Result<(), String> {
+    /// their pod is gone, with `message` as their failure message. The lost
+    /// turns' end restarts the idle timer, as every turn's end does: the
+    /// session was in use until then, not since the turn was queued (§11a.2).
+    async fn lose_turns(
+        &self,
+        turns: &[tasks::TaskRow],
+        message: Option<&str>,
+    ) -> Result<(), String> {
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1816,6 +1870,7 @@ impl Guard {
                 Some(FailureReason::Lost),
                 TaskPatch {
                     ended: true,
+                    failure_message: message.map(str::to_owned),
                     ..TaskPatch::default()
                 },
                 events.state(TaskState::Lost, Some(FailureReason::Lost)),
@@ -1849,7 +1904,8 @@ impl Guard {
     async fn fail_start(&mut self, error: &str) -> Result<(), String> {
         let session = self.session()?;
         warn!(%session, %error, "session pod did not start");
-        self.lose_turns(&self.in_flight_turns().await?).await?;
+        self.lose_turns(&self.in_flight_turns().await?, None)
+            .await?;
         self.tear_down().await;
         let mut tx = self
             .deps

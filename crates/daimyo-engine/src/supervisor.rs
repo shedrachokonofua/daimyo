@@ -1279,13 +1279,11 @@ impl Supervisor {
                 {
                     Ok(calls) => calls,
                     Err(reason) => {
-                        const UNRESUMABLE: &str =
-                            "the journal could not be read to guard interrupted calls; not resumed";
                         warn!(task_id = %task, error = %reason, "the journal could not be read; not resumed");
                         self.transition(
                             TaskInput::PodGone,
                             TaskPatch {
-                                failure_message: Some(UNRESUMABLE.to_owned()),
+                                failure_message: Some(crate::journal::UNRESUMABLE.to_owned()),
                                 ..TaskPatch::default()
                             },
                         )

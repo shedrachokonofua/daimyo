@@ -2284,3 +2284,74 @@ async fn a_live_session_replacement_before_message_save_rebuilds_resume_on_adopt
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].event.data["attempt"], json!(1));
 }
+
+/// Plants a session journal whose manifest names a segment that was never
+/// stored, so no read of it succeeds.
+async fn plant_unreadable_session_journal(id: &SessionId) {
+    let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let manifest = Manifest {
+        version: 1,
+        last_sequence: 1,
+        segments: vec![daimyo_archive::journal::Segment {
+            key: segment_key(&prefix, 1),
+            first_sequence: 1,
+            last_sequence: 1,
+            turn: Some(1),
+        }],
+        chains: Vec::new(),
+        updated: Utc::now().to_rfc3339(),
+    };
+    daimyo_archive::journal::write_object(
+        &stores,
+        BUCKET,
+        &format!("{prefix}{MANIFEST_KEY}"),
+        bytes::Bytes::from(serde_json::to_vec(&manifest).expect("manifest")),
+    )
+    .await
+    .expect("manifest stored");
+}
+
+/// A durable session turn whose journal cannot be read ends `lost` with the
+/// journal's message, exactly as a task's would: the calls it held are unknown
+/// to the replay guard, so it is never delivered again. With nothing queued
+/// the session goes cold and no replacement pod starts (§8.7, D-K2-4).
+#[tokio::test]
+async fn an_unreadable_session_journal_ends_the_turn_lost_and_the_session_cold() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let task = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    plant_unreadable_session_journal(&created.id).await;
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&task).await;
+    rig.wait_session(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the journal could not be read to guard interrupted calls; not resumed"),
+    );
+    assert_eq!(
+        rig.seen().len(),
+        1,
+        "the lost turn was never delivered again"
+    );
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        1,
+        "no replacement pod starts for a turn that cannot resume"
+    );
+    assert!(rig.session_row(&created.id).await.pod_handle.is_none());
+}
