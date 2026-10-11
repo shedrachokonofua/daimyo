@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_nats::jetstream::context::PublishErrorKind;
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::{LockKey, Store};
-use daimyo_types::events::CloudEvent;
+use daimyo_types::events::{CloudEvent, is_valid_subject};
 use daimyo_types::ids::OrgName;
 use serde::Deserialize;
 use tokio::time::sleep;
@@ -28,7 +29,8 @@ const RETRY_BASE: Duration = Duration::from_secs(1);
 /// Upper bound on a failing row's retry delay.
 const RETRY_CAP: Duration = Duration::from_secs(5 * 60);
 
-/// Told about every outbox row JetStream acknowledged (§15.4 metrics).
+/// Told about every outbox row JetStream acknowledged (§15.4 metrics), and
+/// every row dead-lettered because no retry can publish it (§12.2).
 ///
 /// The publisher is the one place every committed event passes exactly once
 /// (bar a crash between the ack and the mark), so outbox lag and the
@@ -37,6 +39,10 @@ pub trait PublishObserver: Send + Sync {
     /// The row of `org` carrying `event` was acknowledged `lag` after it
     /// was committed.
     fn published(&self, org: &str, lag: Duration, event: &CloudEvent);
+
+    /// A row of `org` was dead-lettered: its failure cannot be fixed by a
+    /// retry, so the row is never published.
+    fn dead_lettered(&self, org: &str);
 }
 
 /// Moves committed `outbox` rows to JetStream, one replica at a time (D17).
@@ -56,7 +62,7 @@ impl OutboxPublisher {
         }
     }
 
-    /// Reports every published row to `observer`.
+    /// Reports every published and dead-lettered row to `observer`.
     pub fn with_observer(mut self, observer: Arc<dyn PublishObserver>) -> Self {
         self.observer = Some(observer);
         self
@@ -70,8 +76,9 @@ impl OutboxPublisher {
     /// replicas never publish side by side. Each pass publishes up to 100 due rows with
     /// `Nats-Msg-Id` set to the CloudEvent id and marks them published only
     /// after JetStream acks; a crash in between is deduplicated by the stream
-    /// window (§12.2). A row that fails to publish is retried with backoff
-    /// and never holds up the others (see [`publish_batch`]).
+    /// window (§12.2). A row that fails to publish is retried with backoff,
+    /// or dead-lettered when no retry can fix it, and never holds up the
+    /// others (see [`publish_batch`]).
     pub async fn run(self, shutdown: CancellationToken) {
         let mut backoff = IDLE;
         loop {
@@ -129,14 +136,18 @@ impl OutboxPublisher {
 
 /// Publishes one batch of due rows and returns how many were marked published.
 ///
-/// Streams are ensured once per org per batch. A row that cannot be published
-/// (no stream for its subject, a NATS error, an invalid org or event) records
-/// the attempt and its error, is logged with its subject, and becomes due
-/// again after an exponential backoff of 1s doubling to at most 5 minutes;
-/// the remaining rows still publish. Rows are never dropped. Only a store
+/// Streams are ensured once per org per batch. A row fails permanently when no
+/// retry can fix it: an invalid subject or org, a payload that is not a
+/// CloudEvent, or a message over the server's size limit. Such a row is marked
+/// dead on this first attempt, with its error, and is never retried (§12.2).
+/// A transient failure (no stream for its subject, a NATS error) records the
+/// attempt and its error, and the row becomes due again after an exponential
+/// backoff of 1s doubling to at most 5 minutes; transient rows are never
+/// dropped. Either way the remaining rows still publish, and only a store
 /// failure aborts the batch.
 ///
-/// Once the marks commit, `observer` hears about every published row.
+/// Once the marks commit, `observer` hears about every published row and every
+/// dead-lettered row.
 ///
 /// Tests call this directly to simulate a crash after the ack and before the
 /// mark commits.
@@ -155,6 +166,7 @@ pub async fn publish_batch(
     let mut ensured: HashMap<String, Option<String>> = HashMap::new();
     let mut published = Vec::with_capacity(rows.len());
     let mut acknowledged = Vec::with_capacity(rows.len());
+    let mut dead = Vec::new();
     for row in &rows {
         match publish_row(nats, row, &mut ensured).await {
             Ok(event) => {
@@ -164,7 +176,18 @@ pub async fn publish_batch(
                     .unwrap_or_default();
                 acknowledged.push((row, lag, event));
             }
-            Err(error) => {
+            Err(failure) if failure.permanent => {
+                warn!(
+                    outbox_id = row.id,
+                    org = %row.org_id,
+                    subject = %row.subject,
+                    error = %failure.error,
+                    "outbox row can never publish; dead-lettering"
+                );
+                outbox::mark_dead(&mut tx, row.id, &failure.error).await?;
+                dead.push(row.org_id.clone());
+            }
+            Err(failure) => {
                 let attempts = row.attempts.saturating_add(1);
                 let retry_after = retry_delay(attempts);
                 warn!(
@@ -173,10 +196,10 @@ pub async fn publish_batch(
                     subject = %row.subject,
                     attempts,
                     retry_in_secs = retry_after.as_secs(),
-                    error = %error,
+                    error = %failure.error,
                     "outbox row failed to publish; retrying later"
                 );
-                outbox::record_failure(&mut tx, row.id, &error, retry_after).await?;
+                outbox::record_failure(&mut tx, row.id, &failure.error, retry_after).await?;
             }
         }
     }
@@ -188,19 +211,53 @@ pub async fn publish_batch(
         for (row, lag, event) in &acknowledged {
             observer.published(&row.org_id, *lag, event);
         }
+        for org in &dead {
+            observer.dead_lettered(org);
+        }
     }
     Ok(published.len())
 }
 
+/// Why a row failed to publish: a permanent failure dead-letters the row, a
+/// transient one leaves it to retry (§12.2).
+struct Failure {
+    /// The row's `last_error`.
+    error: String,
+    /// Whether no retry can fix the failure.
+    permanent: bool,
+}
+
+impl Failure {
+    fn transient(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            permanent: false,
+        }
+    }
+
+    fn permanent(error: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            permanent: true,
+        }
+    }
+}
+
 /// Publishes one row and waits for its ack, returning the published event;
-/// the error is the row's `last_error`.
+/// the error says why the row failed and whether a retry could help.
 async fn publish_row(
     nats: &NatsRouter,
     row: &OutboxRow,
     ensured: &mut HashMap<String, Option<String>>,
-) -> std::result::Result<CloudEvent, String> {
+) -> std::result::Result<CloudEvent, Failure> {
     let org = OrgName::new(row.org_id.clone())
-        .map_err(|err| format!("invalid org {:?}: {err}", row.org_id))?;
+        .map_err(|err| Failure::permanent(format!("invalid org {:?}: {err}", row.org_id)))?;
+    if !is_valid_subject(&row.subject) {
+        return Err(Failure::permanent(format!(
+            "invalid subject format: {:?}",
+            row.subject
+        )));
+    }
     let js = nats.for_org(&org);
     let streams_error = match ensured.get(&row.org_id) {
         Some(outcome) => outcome.clone(),
@@ -214,11 +271,14 @@ async fn publish_row(
         }
     };
     if let Some(error) = streams_error {
-        return Err(error);
+        return Err(Failure::transient(error));
     }
-    let event = CloudEvent::deserialize(&row.event).map_err(|err| Error::Event(err).to_string())?;
-    let payload =
-        Bytes::from(serde_json::to_vec(&event).map_err(|err| Error::Event(err).to_string())?);
+    let event = CloudEvent::deserialize(&row.event)
+        .map_err(|err| Failure::permanent(Error::Event(err).to_string()))?;
+    let payload = Bytes::from(
+        serde_json::to_vec(&event)
+            .map_err(|err| Failure::permanent(Error::Event(err).to_string()))?,
+    );
     let ack = js
         .send_publish(
             row.subject.clone(),
@@ -227,11 +287,23 @@ async fn publish_row(
                 .message_id(&event.id),
         )
         .await
-        .map_err(|err| Error::Publish(err).to_string())?;
+        .map_err(publish_failure)?;
     // Ack before the row is marked, so a crash here republishes and
     // JetStream drops the duplicate (§12.2).
-    ack.await.map_err(|err| Error::Publish(err).to_string())?;
+    ack.await.map_err(publish_failure)?;
     Ok(event)
+}
+
+/// Classifies a JetStream publish error: a message over the server's size
+/// limit can never publish, while the other errors may clear on a retry.
+fn publish_failure(err: async_nats::jetstream::context::PublishError) -> Failure {
+    let permanent = matches!(err.kind(), PublishErrorKind::MaxPayloadExceeded);
+    let error = Error::Publish(err).to_string();
+    if permanent {
+        Failure::permanent(error)
+    } else {
+        Failure::transient(error)
+    }
 }
 
 /// The delay before retrying a row that has failed `attempts` times: 1s,

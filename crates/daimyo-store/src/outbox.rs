@@ -27,20 +27,24 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
     /// When a failed row is next due; `None` until the first failure.
     pub next_attempt_at: Option<DateTime<Utc>>,
+    /// When the row was dead-lettered: a failure no retry can fix. A dead row
+    /// is never published or retried (§12.2).
+    pub dead_at: Option<DateTime<Utc>>,
 }
 
 /// Fetches the oldest due unpublished rows, newest-last, for the publisher.
 ///
 /// A row is due until its first failed attempt, then again once its backoff
 /// (`next_attempt_at`) has passed, so a failing row never hides the rows
-/// behind it.
+/// behind it. Dead rows are never due.
 pub async fn fetch_unpublished(conn: &mut PgConnection, limit: i64) -> Result<Vec<OutboxRow>> {
     let rows = sqlx::query_as!(
         OutboxRow,
         r#"
-        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at
+        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at, dead_at
         FROM outbox
         WHERE published_at IS NULL
+          AND dead_at IS NULL
           AND (next_attempt_at IS NULL OR next_attempt_at <= now())
         ORDER BY id ASC
         LIMIT $1
@@ -57,7 +61,7 @@ pub async fn get(conn: &mut PgConnection, id: i64) -> Result<Option<OutboxRow>> 
     let row = sqlx::query_as!(
         OutboxRow,
         r#"
-        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at
+        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at, dead_at
         FROM outbox
         WHERE id = $1
         "#,
@@ -111,13 +115,34 @@ pub async fn record_failure(
     Ok(())
 }
 
-/// Counts unpublished rows whose last publish attempt failed, per org.
+/// Dead-letters a row whose failure no retry can fix (§12.2): counts the
+/// attempt, keeps `error`, and marks the row dead so it is never due again.
+/// The row stays unpublished, for an operator to inspect.
+pub async fn mark_dead(conn: &mut PgConnection, id: i64, error: &str) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE outbox
+        SET attempts = attempts + 1,
+            last_error = $2,
+            dead_at = now()
+        WHERE id = $1
+        "#,
+        id,
+        error
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Counts unpublished rows whose last publish attempt failed, per org. Dead
+/// rows are not failing: they will never publish, so they are not counted.
 pub async fn count_failing_by_org(conn: &mut PgConnection) -> Result<Vec<(String, i64)>> {
     let rows = sqlx::query!(
         r#"
         SELECT org_id, count(*) AS "count!"
         FROM outbox
-        WHERE published_at IS NULL AND attempts > 0
+        WHERE published_at IS NULL AND dead_at IS NULL AND attempts > 0
         GROUP BY org_id
         "#
     )

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT org_id, count(*) AS \"count!\"\n        FROM outbox\n        WHERE published_at IS NULL AND attempts > 0\n        GROUP BY org_id\n        ",
+  "query": "\n        SELECT org_id, count(*) AS \"count!\"\n        FROM outbox\n        WHERE published_at IS NULL AND dead_at IS NULL AND attempts > 0\n        GROUP BY org_id\n        ",
   "describe": {
     "columns": [
       {
@@ -29,5 +29,5 @@
       null
     ]
   },
-  "hash": "eeb877695c524711a45cea588a7f82d1b18f787e3a009618df067b16af65849c"
+  "hash": "817c09667541705a4344003ee44a69061215c4189ecb51af72c441118d06f31e"
 }

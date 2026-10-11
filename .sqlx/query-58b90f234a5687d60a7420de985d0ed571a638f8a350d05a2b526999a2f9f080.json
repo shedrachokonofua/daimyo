@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at\n        FROM outbox\n        WHERE published_at IS NULL\n          AND (next_attempt_at IS NULL OR next_attempt_at <= now())\n        ORDER BY id ASC\n        LIMIT $1\n        ",
+  "query": "\n        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at, dead_at\n        FROM outbox\n        WHERE published_at IS NULL\n          AND dead_at IS NULL\n          AND (next_attempt_at IS NULL OR next_attempt_at <= now())\n        ORDER BY id ASC\n        LIMIT $1\n        ",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "next_attempt_at"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "dead_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "dead_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +116,9 @@
       false,
       false,
       true,
+      true,
       true
     ]
   },
-  "hash": "7ee1c87682d53a541c98d125d7fe046b051dfc1f353fe86964a56507bcf99350"
+  "hash": "58b90f234a5687d60a7420de985d0ed571a638f8a350d05a2b526999a2f9f080"
 }

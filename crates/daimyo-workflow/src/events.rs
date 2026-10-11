@@ -9,7 +9,7 @@
 
 use daimyo_store::{approvals, outbox, workflow_runs};
 use daimyo_types::events::{
-    APPROVAL_V1, CloudEvent, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, approval_resource,
+    APPROVAL_V1, CloudEvent, WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, approval_resource, subject_token,
     workflow_run_resource, workflow_step_resource,
 };
 use daimyo_types::ids::{OrgName, ProjectName};
@@ -47,9 +47,16 @@ async fn emit(
     Ok(())
 }
 
-/// Subject of a workflow run state event (§12.2).
+/// Subject of a workflow run state event (§12.2). Every name is escaped into a
+/// valid token, so no workflow name can produce an invalid subject.
 pub fn run_subject(org: &str, project: &str, workflow: &str, run: &str) -> String {
-    format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.state")
+    format!(
+        "daimyo.{}.workflows.{}.{}.{}.state",
+        subject_token(org),
+        subject_token(project),
+        subject_token(workflow),
+        subject_token(run)
+    )
 }
 
 /// Subject of a workflow step state event (§12.2).
@@ -57,7 +64,8 @@ pub fn run_subject(org: &str, project: &str, workflow: &str, run: &str) -> Strin
 /// A script call outside any phase has the step path `./<index>` (§11.5);
 /// the root phase's `.` would leave an empty token in the NATS subject, which
 /// no stream can match, so it travels as `_`. The event payload keeps the
-/// real step path.
+/// real step path. Step path separators stay token separators; each token is
+/// escaped like every other name.
 pub fn step_subject(
     org: &str,
     project: &str,
@@ -73,12 +81,27 @@ pub fn step_subject(
             None => step_path.to_owned(),
         }
     };
-    format!("daimyo.{org}.workflows.{project}.{workflow}.{run}.step.{path}")
+    let path = path
+        .split('.')
+        .map(subject_token)
+        .collect::<Vec<_>>()
+        .join(".");
+    format!(
+        "daimyo.{}.workflows.{}.{}.{}.step.{path}",
+        subject_token(org),
+        subject_token(project),
+        subject_token(workflow),
+        subject_token(run)
+    )
 }
 
 /// Subject of an approval event (§12.2).
 pub fn approval_subject(org: &str, approval: &str) -> String {
-    format!("daimyo.{org}.approvals.{approval}")
+    format!(
+        "daimyo.{}.approvals.{}",
+        subject_token(org),
+        subject_token(approval)
+    )
 }
 
 /// Payload of a `daimyo.workflow.run.v1` event.
@@ -266,7 +289,7 @@ pub(crate) async fn emit_tool_approval(
 
 #[cfg(test)]
 mod tests {
-    use super::step_subject;
+    use super::{approval_subject, run_subject, step_subject};
 
     /// Every subject token must be non-empty and free of the NATS wildcards,
     /// or no stream matches and the event never publishes (§12.2).
@@ -297,5 +320,20 @@ mod tests {
             step_subject("org", "proj", "wf", "run", "evaluate.map[0].taskA"),
             "daimyo.org.workflows.proj.wf.run.step.evaluate.map[0].taskA"
         );
+    }
+
+    #[test]
+    fn a_name_nats_cannot_carry_still_makes_a_valid_subject() {
+        let run = run_subject("org", "proj", "Bad Name", "run");
+        assert_eq!(run, "daimyo.org.workflows.proj.Bad%20Name.run.state");
+        assert!(daimyo_types::events::is_valid_subject(&run));
+        let step = step_subject("org", "proj", "wf.x", "run", "./bad key");
+        assert_eq!(
+            step,
+            "daimyo.org.workflows.proj.wf%2Ex.run.step._/bad%20key"
+        );
+        assert!(daimyo_types::events::is_valid_subject(&step));
+        let approval = approval_subject("org", "a b");
+        assert_eq!(approval, "daimyo.org.approvals.a%20b");
     }
 }

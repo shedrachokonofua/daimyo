@@ -61,6 +61,44 @@ pub fn source(org: &OrgName, project: &ProjectName) -> String {
     format!("/orgs/{org}/projects/{project}")
 }
 
+/// Escapes one name into a NATS subject token (§12.2). Bytes NATS cannot carry
+/// in a token (control and non-ASCII bytes, space, `.`, `*`, `>`) and the escape
+/// character `%` become `%XX`, so a name cannot break a subject's token
+/// structure and distinct names stay distinct. Printable names pass unchanged;
+/// an empty name becomes `%`, which no escape produces.
+pub fn subject_token(name: impl std::fmt::Display) -> String {
+    let name = name.to_string();
+    if name.is_empty() {
+        return "%".to_owned();
+    }
+    let mut token = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if is_token_byte(byte) && !matches!(byte, b'.' | b'*' | b'>' | b'%') {
+            token.push(char::from(byte));
+        } else {
+            token.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    token
+}
+
+/// Whether NATS accepts `subject` for publishing: non-empty, dot-separated
+/// tokens of printable ASCII, with no wildcard token (§12.2).
+pub fn is_valid_subject(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.split('.').all(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| is_token_byte(byte) && !matches!(byte, b'*' | b'>'))
+        })
+}
+
+/// A printable ASCII byte, the only kind a NATS subject token may carry.
+fn is_token_byte(byte: u8) -> bool {
+    (b'!'..=b'~').contains(&byte)
+}
+
 /// The subject for a task state or event (§12.2).
 pub fn task_subject(
     org: &OrgName,
@@ -70,14 +108,18 @@ pub fn task_subject(
     kind: TaskSubjectKind,
 ) -> String {
     format!(
-        "daimyo.{org}.tasks.{project}.{agent}.{task}.{}",
+        "daimyo.{}.tasks.{}.{}.{}.{}",
+        subject_token(org),
+        subject_token(project),
+        subject_token(agent),
+        subject_token(task),
         kind.suffix()
     )
 }
 
 /// The subject an org's audit records are published on (§12.1, Q6).
 pub fn audit_subject(org: &OrgName) -> String {
-    format!("daimyo.{org}.audit")
+    format!("daimyo.{}.audit", subject_token(org))
 }
 
 /// The subject a sandbox's state events are published on (§12.1).
@@ -85,7 +127,11 @@ pub fn audit_subject(org: &OrgName) -> String {
 /// The org's `TASKS` stream carries `daimyo.<org>.sandboxes.>` with the other
 /// execution events (§12.2).
 pub fn sandbox_subject(org: &OrgName, sandbox: &str) -> String {
-    format!("daimyo.{org}.sandboxes.{sandbox}")
+    format!(
+        "daimyo.{}.sandboxes.{}",
+        subject_token(org),
+        subject_token(sandbox)
+    )
 }
 
 /// The subject a session's `SESSION_V1` events are published on (§11a, M6).
@@ -99,7 +145,13 @@ pub fn session_subject(
     agent: &AgentName,
     session: &SessionId,
 ) -> String {
-    format!("daimyo.{org}.sessions.{project}.{agent}.{session}")
+    format!(
+        "daimyo.{}.sessions.{}.{}.{}",
+        subject_token(org),
+        subject_token(project),
+        subject_token(agent),
+        subject_token(session)
+    )
 }
 
 /// A session's resource path, the `subject` of its CloudEvents (§12.1).
@@ -227,6 +279,32 @@ mod tests {
             session_resource(&agent, &session),
             "agents/marrow/sessions/01JA0EXK2CHVARG90P8QW3S7D5"
         );
+    }
+
+    #[test]
+    fn subject_tokens_escape_what_nats_cannot_carry() {
+        assert_eq!(subject_token("Bad Name"), "Bad%20Name");
+        assert_eq!(subject_token("a.b*c>d"), "a%2Eb%2Ac%3Ed");
+        assert_eq!(subject_token("100%"), "100%25");
+        assert_eq!(subject_token("plain-name_1"), "plain-name_1");
+        assert_eq!(subject_token("\u{e9}"), "%C3%A9");
+        assert_eq!(subject_token(""), "%");
+        for name in ["Bad Name", "a.b", "tab\there", "x*", "\u{e9}", "100%", ""] {
+            let subject = format!("daimyo.seven30.workflows.p.{}.r.state", subject_token(name));
+            assert!(is_valid_subject(&subject), "{subject}");
+        }
+    }
+
+    #[test]
+    fn valid_subjects_have_non_empty_wildcard_free_tokens() {
+        assert!(is_valid_subject("daimyo.seven30.audit"));
+        assert!(is_valid_subject("daimyo.o.workflows.p.wf.r.step._/0"));
+        assert!(!is_valid_subject(""));
+        assert!(!is_valid_subject("daimyo..audit"));
+        assert!(!is_valid_subject("daimyo.o.audit."));
+        assert!(!is_valid_subject("daimyo.Bad Name.audit"));
+        assert!(!is_valid_subject("daimyo.*.audit"));
+        assert!(!is_valid_subject("daimyo.>"));
     }
 
     #[test]

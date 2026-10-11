@@ -15,7 +15,8 @@
 //! - `session_snapshots_total{org,outcome}`: every session workspace
 //!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
-//!   publisher, once per acknowledged row ([`daimyo_events::PublishObserver`]);
+//!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
+//!   per dead-lettered row ([`daimyo_events::PublishObserver`]);
 //! - the gauges: refreshed from the store and JetStream on every scrape.
 
 use std::time::Duration;
@@ -26,7 +27,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 22] = [
+const INSTRUMENTS: [(&str, &str, &str); 23] = [
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -85,6 +86,11 @@ const INSTRUMENTS: [(&str, &str, &str); 22] = [
         "daimyo_outbox_failing_rows",
         "Unpublished outbox rows whose last publish attempt failed.",
         "gauge",
+    ),
+    (
+        "daimyo_outbox_dead_rows_total",
+        "Outbox rows dead-lettered because a retry cannot fix them, by org.",
+        "counter",
     ),
     (
         "daimyo_schedule_fires_total",
@@ -165,6 +171,7 @@ pub struct Metrics {
     approvals_open: IntGaugeVec,
     outcome_grades_total: IntCounterVec,
     outbox_failing_rows: IntGaugeVec,
+    outbox_dead_rows_total: IntCounterVec,
     nats_up: prometheus::IntGauge,
     task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
@@ -316,6 +323,14 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let outbox_dead_rows_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_outbox_dead_rows_total",
+                "Outbox rows dead-lettered because a retry cannot fix them, by org.",
+            ),
+            &["org"],
+        )
+        .expect("metric names are valid");
         let task_duration_seconds = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "daimyo_task_duration_seconds",
@@ -356,6 +371,7 @@ impl Metrics {
             memory_sync_total.clone(),
             memory_index_total.clone(),
             memory_dreams_total.clone(),
+            outbox_dead_rows_total.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -404,6 +420,7 @@ impl Metrics {
             approvals_open,
             outcome_grades_total,
             outbox_failing_rows,
+            outbox_dead_rows_total,
             nats_up,
             task_duration_seconds,
             outbox_lag_seconds,
@@ -614,6 +631,11 @@ impl daimyo_events::PublishObserver for Metrics {
             self.observe_workflow_step(step_type, state);
         }
     }
+
+    /// A row that cannot publish is dead-lettered (§12.2): counted per org.
+    fn dead_lettered(&self, org: &str) {
+        self.outbox_dead_rows_total.with_label_values(&[org]).inc();
+    }
 }
 
 impl Default for Metrics {
@@ -767,6 +789,28 @@ mod tests {
                 .with_label_values(&["agent", "succeeded"])
                 .get(),
             1
+        );
+    }
+
+    #[test]
+    fn dead_lettered_rows_count_per_org() {
+        use daimyo_events::PublishObserver;
+
+        let metrics = Metrics::new();
+        metrics.dead_lettered("o");
+        metrics.dead_lettered("o");
+        assert_eq!(
+            metrics
+                .outbox_dead_rows_total
+                .with_label_values(&["o"])
+                .get(),
+            2
+        );
+        assert!(
+            metrics
+                .render()
+                .contains(r#"daimyo_outbox_dead_rows_total{org="o"} 2"#),
+            "the dead-letter counter is exposed"
         );
     }
 }

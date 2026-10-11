@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at\n        FROM outbox\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id, org_id, subject, event, created_at, attempts, last_error, next_attempt_at, dead_at\n        FROM outbox\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "next_attempt_at"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "dead_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "outbox",
+            "name": "dead_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +116,9 @@
       false,
       false,
       true,
+      true,
       true
     ]
   },
-  "hash": "91e6f6f497a6ec1ed16e89eeb29dc6fc7177e604bb2127228f91f77b09685ddb"
+  "hash": "317fa15a098fcafa1ddd9e32144a207f207a0c178112288c99ec7105d14ae360"
 }

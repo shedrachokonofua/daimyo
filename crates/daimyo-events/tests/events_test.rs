@@ -35,13 +35,20 @@ use daimyo_types::task::TaskState;
 
 /// Records what the publisher reports to its observer.
 #[derive(Default)]
-struct Recorded(parking_lot::Mutex<Vec<(String, Duration, String)>>);
+struct Recorded(
+    parking_lot::Mutex<Vec<(String, Duration, String)>>,
+    parking_lot::Mutex<Vec<String>>,
+);
 
 impl daimyo_events::PublishObserver for Recorded {
     fn published(&self, org: &str, lag: Duration, event: &CloudEvent) {
         self.0
             .lock()
             .push((org.to_owned(), lag, event.r#type.clone()));
+    }
+
+    fn dead_lettered(&self, org: &str) {
+        self.1.lock().push(org.to_owned());
     }
 }
 
@@ -358,6 +365,75 @@ async fn unroutable_row_does_not_block_later_rows_and_retries_with_backoff() {
         "the second backoff (2s) is longer than the first (1s): {second_retry}"
     );
     assert_eq!(stream_messages(&nats, &org, "TASKS").await, 1);
+}
+
+#[tokio::test]
+async fn an_invalid_subject_is_dead_lettered_and_the_failing_gauge_returns_to_zero() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let task = TaskId::generate();
+    // A workflow name with a space: the subject NATS cannot publish (campaign 2 J-D3).
+    let ids = insert_rows(
+        &store,
+        &org,
+        &[
+            (
+                format!("daimyo.{org}.workflows.proj.Bad Name.run.state"),
+                state_event(&org, &task, "running"),
+            ),
+            (
+                subject(&org, &task, TaskSubjectKind::State),
+                state_event(&org, &task, "running"),
+            ),
+        ],
+    )
+    .await;
+    let dead_row = ids[0];
+
+    let observer = Recorded::default();
+    let published = publish_batch(&store, &nats, Some(&observer))
+        .await
+        .expect("publish");
+    assert_eq!(published, 1, "the routable row publishes past the dead one");
+    assert_eq!(
+        observer.1.lock().clone(),
+        vec![org.as_str().to_owned()],
+        "the dead row is reported to the observer"
+    );
+
+    let dead = outbox_row(&store, dead_row).await;
+    assert!(dead.dead_at.is_some(), "the row is dead-lettered");
+    assert_eq!(
+        dead.attempts, 1,
+        "a permanent failure is dead on its first attempt"
+    );
+    assert!(
+        dead.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("invalid subject format")),
+        "the error is kept: {:?}",
+        dead.last_error
+    );
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        let failing = outbox::count_failing_by_org(&mut tx).await.expect("count");
+        assert!(
+            failing.is_empty(),
+            "the failing gauge returns to 0: {failing:?}"
+        );
+    }
+
+    // A dead row is never due again, so no later pass retries it.
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        outbox::make_due_all(&mut tx).await.expect("make due");
+        tx.commit().await.expect("commit");
+    }
+    assert_eq!(publish_batch(&store, &nats, None).await.expect("again"), 0);
+    assert_eq!(outbox_row(&store, dead_row).await.attempts, 1);
+    assert!(unpublished(&store).await.is_empty(), "no row is due");
+    assert_eq!(stream_messages(&nats, &org, "WORKFLOWS").await, 0);
 }
 
 #[tokio::test]

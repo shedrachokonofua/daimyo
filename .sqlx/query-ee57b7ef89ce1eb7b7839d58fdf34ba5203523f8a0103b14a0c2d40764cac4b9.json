@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outbox\n        SET attempts = attempts + 1,\n            last_error = $2,\n            dead_at = now()\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ee57b7ef89ce1eb7b7839d58fdf34ba5203523f8a0103b14a0c2d40764cac4b9"
+}
