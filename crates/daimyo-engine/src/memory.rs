@@ -33,8 +33,9 @@ use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::Handle;
 use daimyo_store::memory as rows;
+use daimyo_store::sessions;
 use daimyo_types::crd::{GrantSpec, S3Grant};
-use daimyo_types::ids::{OrgName, ProjectName};
+use daimyo_types::ids::{OrgName, ProjectName, SessionId};
 use daimyo_types::memory::{
     self, BaselineDoc, MemoryMount, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary,
 };
@@ -626,7 +627,7 @@ pub async fn write_memory(
         &Bytes::copy_from_slice(content),
     )
     .await?;
-    let (task_id, session_id) = task_and_session(principal);
+    let (task_id, session_id) = attribution(deps, principal).await?;
     record_version(
         deps,
         principal,
@@ -670,7 +671,7 @@ pub async fn delete_memory(
     .await?;
     let namespace = requested_namespace(user)?;
     let path = memory::validate_path(path).map_err(|err| invalid(err.to_string()))?;
-    let (task_id, session_id) = task_and_session(principal);
+    let (task_id, session_id) = attribution(deps, principal).await?;
     record_version(
         deps,
         principal,
@@ -788,7 +789,7 @@ pub async fn restore_memory(
                 .with_detail(format!("memory {path} has no version {version}"))
         })?;
     drop(tx);
-    let (task_id, session_id) = task_and_session(principal);
+    let (task_id, session_id) = attribution(deps, principal).await?;
     record_version(
         deps,
         principal,
@@ -1218,7 +1219,7 @@ pub async fn sync(
             memory::MAX_SYNC_CHANGES
         )));
     }
-    let (task_id, session_id) = task_and_session(principal);
+    let (task_id, session_id) = attribution(deps, principal).await?;
     let mut summary = SyncSummary::default();
     let mut recorded: Vec<String> = Vec::new();
     for change in &request.changes {
@@ -1894,12 +1895,37 @@ fn caller_sub(principal: &Principal) -> Option<String> {
     }
 }
 
-/// The task and session a write is attributed to.
-fn task_and_session(principal: &Principal) -> (Option<String>, Option<String>) {
-    match principal {
-        Principal::Task { task, .. } => (Some(task.to_string()), None),
-        _ => (None, None),
+/// The task and session a write is attributed to (§11c.3).
+///
+/// A task pod writes for its task. A session pod's token names the session as
+/// its task (§11a.2), so its writes are attributed to the session and to the
+/// turn that ran last, which is the turn that wrote them.
+async fn attribution(
+    deps: &EngineDeps,
+    principal: &Principal,
+) -> Result<(Option<String>, Option<String>), Problem> {
+    let Principal::Task { task, .. } = principal else {
+        return Ok((None, None));
+    };
+    let Ok(session) = SessionId::new(task.as_str()) else {
+        return Ok((Some(task.to_string()), None));
+    };
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let found = sessions::get(&mut tx, &session)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    if found.is_none() {
+        return Ok((Some(task.to_string()), None));
     }
+    let turns = sessions::turns(&mut tx, &session)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let turn = turns.last().map(|row| row.id.clone());
+    Ok((turn, Some(session.as_str().to_owned())))
 }
 
 /// The sha256 of a body, as the hex string the keys and rows carry.

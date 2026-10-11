@@ -1711,3 +1711,126 @@ async fn an_encoded_document_path_is_refused_not_decoded() {
     let body = json_body(listed).await;
     assert_eq!(body["items"], json!([]), "{body}");
 }
+
+/// A task token whose task is `session`: a session pod's hot token names the
+/// session as its task (§11a.2).
+async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation: &str) -> String {
+    fixture
+        .task_issuer
+        .issue(TaskClaims {
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(agent).unwrap(),
+            task: TaskId::new(session).unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            operation: OperationName::new(operation).unwrap(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:alice"),
+            aud: "daimyo".to_owned(),
+            exp: chrono::Utc::now() + chrono::Duration::minutes(10),
+            act: Some(Actor::new("user:alice", None)),
+        })
+        .await
+        .expect("a session token is issued")
+}
+
+#[tokio::test]
+async fn a_session_turns_writes_are_attributed_to_the_session_and_turn() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let org = OrgName::new(ORG).unwrap();
+    let session = daimyo_types::ids::SessionId::generate();
+    let turn = TaskId::generate();
+    let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    daimyo_store::sessions::insert(
+        &mut tx,
+        &daimyo_store::sessions::NewSession {
+            id: session.clone(),
+            org: org.clone(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new("scribe").unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            turn_operation: OperationName::new(OPERATION).unwrap(),
+            owner: "user:alice".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 3600,
+            expires_at: deadline,
+        },
+    )
+    .await
+    .expect("the session is written");
+    daimyo_store::tasks::insert(
+        &mut tx,
+        &daimyo_store::tasks::NewTask {
+            id: turn.clone(),
+            org: org.clone(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new("scribe").unwrap(),
+            operation: OperationName::new(OPERATION).unwrap(),
+            revision: RevisionId::from_number(1).unwrap(),
+            state: daimyo_types::task::TaskState::Running,
+            input: json!({}),
+            trigger: json!({ "kind": "api" }),
+            principal: "user:alice".to_owned(),
+            act: None,
+            deadline,
+            session_id: Some(session.as_str().to_owned()),
+            files: json!([]),
+            outcome: None,
+        },
+    )
+    .await
+    .expect("the turn is written");
+    tx.commit().await.expect("the rows commit");
+
+    // The session pod writes and syncs through its hot token: each version
+    // names the session, and the turn that ran last.
+    let pod = session_token(&fixture, session.as_str(), "scribe", OPERATION).await;
+    let written = fixture
+        .call(raw_request(
+            "PUT",
+            &memory_url("notes", "session.md"),
+            &pod,
+            b"from the session".to_vec(),
+        ))
+        .await;
+    assert_eq!(written.status(), StatusCode::OK);
+    let synced = fixture
+        .call(request(
+            "POST",
+            "/v1/memory-stores/notes:sync",
+            Some(&pod),
+            Some(json!({ "changes": [{ "path": "session.md", "deleted": true }] })),
+        ))
+        .await;
+    assert_eq!(synced.status(), StatusCode::OK);
+
+    let versions = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/versions?org={ORG}&path=session.md"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(versions).await;
+    for (index, item) in body["items"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            item["sessionId"],
+            json!(session.as_str()),
+            "version {index}: {body}"
+        );
+        assert_eq!(
+            item["taskId"],
+            json!(turn.as_str()),
+            "version {index}: {body}"
+        );
+    }
+    assert_eq!(body["items"].as_array().unwrap().len(), 2, "{body}");
+}
