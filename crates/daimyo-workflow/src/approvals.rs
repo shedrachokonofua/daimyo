@@ -42,6 +42,9 @@ use crate::view::{ApprovalQuery, ApprovalView, Page, Resolution, ToolApprovalVie
 /// The audit action of one tool-call decision (§9.4, §15.2).
 const TOOL_CALL_ACTION: &str = "tool::call";
 
+/// Maximum number of Unicode characters from a resolution note in audit detail.
+const RESOLUTION_AUDIT_NOTE_MAX_CHARS: usize = 256;
+
 /// Lists and resolves approvals, and parks tool calls on them (§9.4, §11.4).
 pub struct Approvals {
     deps: Arc<WorkflowDeps>,
@@ -150,6 +153,7 @@ impl Approvals {
                 id: "*".to_owned(),
                 assignees: Vec::new(),
             },
+            json!({}),
         )
         .await?;
         let assignees: Vec<String> = match query.assignee.as_deref() {
@@ -256,6 +260,11 @@ impl Approvals {
                 id: approval.id.clone(),
                 assignees: approval.assignees.clone(),
             },
+            json!({
+                "decision": resolution.decision,
+                "note": note.as_deref().map(|note| note.chars().take(RESOLUTION_AUDIT_NOTE_MAX_CHARS).collect::<String>()),
+                "resolver": principal.sub(),
+            }),
         )
         .await?;
         if !approval
@@ -602,6 +611,7 @@ impl Approvals {
             .await
             .map_err(into_problem)?;
         for row in &expired {
+            audit_terminal_approval(&mut tx, row, "expired").await?;
             emit_tool_approval(
                 &mut tx,
                 &row.org_id.parse().map_err(into_problem)?,
@@ -619,6 +629,7 @@ impl Approvals {
             .await
             .map_err(into_problem)?;
         for row in &canceled {
+            audit_terminal_approval(&mut tx, row, "canceled").await?;
             emit_tool_approval(
                 &mut tx,
                 &row.org_id.parse().map_err(into_problem)?,
@@ -724,10 +735,11 @@ impl Approvals {
         principal: &Principal,
         action: Action,
         resource: Resource,
+        detail: Value,
     ) -> Result<(), Problem> {
         let authorizer = self.authz.authorizer(principal.org()).await?;
         let decision = authorizer
-            .authorize(
+            .authorize_with_detail(
                 &self.deps.store,
                 &AuthzRequest {
                     principal: principal.clone(),
@@ -736,6 +748,7 @@ impl Approvals {
                     context: daimyo_authz::AuthzContext::default(),
                 },
                 None,
+                detail,
             )
             .await
             .map_err(into_problem)?;
@@ -745,6 +758,41 @@ impl Approvals {
             Err(denied(&decision.policy_ids))
         }
     }
+}
+
+/// Records a sweeper's terminal approval transition in the same transaction.
+pub(crate) async fn audit_terminal_approval(
+    conn: &mut PgConnection,
+    approval: &ApprovalRow,
+    cause: &str,
+) -> Result<(), Problem> {
+    let action = match cause {
+        "expired" => "approval::expire",
+        "canceled" => "approval::cancel",
+        _ => unreachable!("only expiry and cancellation are terminal sweep transitions"),
+    };
+    let record = AuditRecord {
+        org: approval.org_id.parse().map_err(into_problem)?,
+        principal: "daimyo:sweeper".to_owned(),
+        act: None,
+        action: action.to_owned(),
+        resource: format!(
+            "orgs/{}/projects/{}/approvals/{}",
+            approval.org_id, approval.project, approval.id
+        ),
+        decision: AuditDecision::NotApplicable,
+        policy_ids: Vec::new(),
+        request_id: None,
+        detail: json!({
+            "approvalId": approval.id,
+            "cause": cause,
+            "workflowRunId": approval.workflow_run_id,
+            "taskId": approval.task_id,
+            "expiresAt": approval.expires_at,
+        }),
+    };
+    audit::append_in(conn, &record).await.map_err(into_problem)?;
+    Ok(())
 }
 
 /// The audit record of one tool-call decision (§9.4, §15.2): the policy that

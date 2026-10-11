@@ -1057,6 +1057,55 @@ async fn container_steps_run_until_their_children_settle() {
 }
 
 #[tokio::test]
+async fn approval_resolve_audit_records_decision_note_and_resolver() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "triage",
+            spec(json!([{
+                "id": "review",
+                "approval": {
+                    "title": "'review'",
+                    "assignees": ["user:shdrch"],
+                    "form": {"type": "object"},
+                    "decisions": ["accept", "reject"]
+                }
+            }])),
+        )
+        .await;
+    for note in ["refused".to_owned(), "\u{00e9}".repeat(300)] {
+        let id = world.start("triage", json!({})).await;
+        daimyo_workflow::advance_until_idle(&world.deps, &id)
+            .await
+            .unwrap();
+        let approval_id = step_row(&world.store, &id, "steps.review")
+            .await
+            .approval_id
+            .unwrap();
+        world
+            .approvals()
+            .resolve_with_note(
+                &user(),
+                &approval_id,
+                Resolution {
+                    decision: "reject".to_owned(),
+                    values: json!({}),
+                },
+                Some(note.clone()),
+            )
+            .await
+            .unwrap();
+        let mut conn = world.store.engine_conn().await.unwrap();
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit WHERE action = 'approval::resolve' AND resource LIKE $1 ORDER BY id DESC LIMIT 1"
+        ).bind(format!("%{approval_id}")).fetch_one(&mut *conn).await.unwrap();
+        assert_eq!(detail["decision"], "reject");
+        assert_eq!(detail["resolver"], user().sub());
+        assert_eq!(detail["note"], note.chars().take(256).collect::<String>());
+    }
+}
+
+#[tokio::test]
 async fn approval_resolve_checks_authz_validation_and_expiry() {
     let world = World::new(&[]).await;
     world
