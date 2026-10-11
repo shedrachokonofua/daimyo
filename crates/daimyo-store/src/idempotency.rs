@@ -162,6 +162,28 @@ pub async fn release(conn: &mut PgConnection, key: KeyRef<'_>, resource_id: &str
     Ok(())
 }
 
+/// The resource a principal's key under `scope` created, when the key is held.
+///
+/// Unlike [`claim`], this ignores the request the key was bound to. A caller
+/// that re-attaches to what an earlier attempt created (a grader after a
+/// restart) needs it even when the request's deadline has moved on.
+pub async fn held(conn: &mut PgConnection, key: KeyRef<'_>) -> Result<Option<String>> {
+    let row = sqlx::query_scalar!(
+        r#"
+        SELECT resource_id
+        FROM idempotency_keys
+        WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4
+        "#,
+        key.org_id,
+        key.scope,
+        key.principal,
+        key.key
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row)
+}
+
 /// The hex SHA-256 of `request` in canonical JSON: object members sorted by
 /// name, no whitespace. Two requests hash alike exactly when they are equal
 /// JSON, whatever order their members were sent in.

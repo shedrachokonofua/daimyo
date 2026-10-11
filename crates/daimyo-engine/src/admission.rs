@@ -35,7 +35,7 @@ use crate::machine::{TaskInput, next_state};
 use crate::view::{CreateTask, ListTasks, Page, TaskView};
 
 /// Scope of the idempotency keys admission records (§8.2).
-const IDEMPOTENCY_SCOPE: &str = "tasks";
+pub(crate) const IDEMPOTENCY_SCOPE: &str = "tasks";
 
 /// How soon a quota rejection tells the caller to try again (§10.1).
 const QUOTA_RETRY_AFTER_SECS: u64 = 30;

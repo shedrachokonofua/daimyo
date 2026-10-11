@@ -139,6 +139,9 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     let Ok(request) = serde_json::from_str::<JsonRpcRequest<Value>>(&body) else {
         return failure(Value::Null, -32600, "invalid request");
     };
+    if request.method == daimyo_a2a::METHOD_TASKS_RESUBSCRIBE {
+        return resubscribe(&request);
+    }
     let Ok(params) =
         serde_json::from_value::<MessageSendParams>(request.params.clone().unwrap_or(Value::Null))
     else {
@@ -156,21 +159,7 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     let Ok(message) = serde_json::from_value::<TaskMessage>(Value::Object(data)) else {
         return failure(request.id.clone(), -32602, "task message did not decode");
     };
-    let mode = match message.input.get("mode").and_then(Value::as_str) {
-        Some("blocked") => Mode::Blocked,
-        Some("failed") => Mode::Failed,
-        Some("budget") => Mode::Budget,
-        Some("budget-key") => Mode::BudgetKey,
-        Some("stubborn") => Mode::Stubborn,
-        Some("refuse") => Mode::Refuse,
-        Some("grade") => Mode::Grade,
-        Some("draft") => Mode::Draft,
-        Some("malformed") => Mode::Malformed,
-        // A grader's input carries the rubric (§6.4), so the test grader
-        // scores it without the caller naming a mode.
-        _ if message.input.get("rubric").is_some() => Mode::Grade,
-        _ => Mode::Echo,
-    };
+    let mode = mode_of(&message.input);
     if mode == Mode::Refuse {
         return failure(request.id.clone(), -32601, "unknown operation explode");
     }
@@ -181,9 +170,57 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     )
 }
 
+/// The mode a message's input selects. A grader's input carries the rubric
+/// (§6.4), so the test grader scores it without the caller naming a mode.
+fn mode_of(input: &Value) -> Mode {
+    match input.get("mode").and_then(Value::as_str) {
+        Some("blocked") => Mode::Blocked,
+        Some("failed") => Mode::Failed,
+        Some("budget") => Mode::Budget,
+        Some("budget-key") => Mode::BudgetKey,
+        Some("stubborn") => Mode::Stubborn,
+        Some("refuse") => Mode::Refuse,
+        Some("grade") => Mode::Grade,
+        Some("draft") => Mode::Draft,
+        Some("malformed") => Mode::Malformed,
+        _ if input.get("rubric").is_some() => Mode::Grade,
+        _ => Mode::Echo,
+    }
+}
+
+/// The prefix of a scripted task's A2A id. The id names the input the task
+/// ran on, so `tasks/resubscribe` replays the same stream without any state.
+const SCRIPTED_TASK_PREFIX: &str = "scripted:";
+
+fn scripted_task_id(input: &Value) -> String {
+    format!("{SCRIPTED_TASK_PREFIX}{input}")
+}
+
+/// `tasks/resubscribe`: the stream of the scripted task whose id names it,
+/// replayed from its opening item (§8.5). An id that names no input is not
+/// found.
+fn resubscribe(request: &JsonRpcRequest<Value>) -> Response {
+    let input = request
+        .params
+        .as_ref()
+        .and_then(|params| params.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| id.strip_prefix(SCRIPTED_TASK_PREFIX))
+        .and_then(|input| serde_json::from_str::<Value>(input).ok());
+    let Some(input) = input else {
+        return failure(request.id.clone(), -32001, "task not found");
+    };
+    let mode = mode_of(&input);
+    sse(
+        request.id.clone(),
+        events(mode, input),
+        mode == Mode::Malformed,
+    )
+}
+
 /// The stream one mode produces: the opening task, one event, one terminal.
 fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, StreamResult> {
-    let task_id = "task-scripted".to_owned();
+    let task_id = scripted_task_id(&input);
     let opening = StreamResult::Task(Task {
         kind: KIND_TASK.to_owned(),
         id: task_id.clone(),

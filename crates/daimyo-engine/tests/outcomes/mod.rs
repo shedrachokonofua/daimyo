@@ -597,3 +597,110 @@ async fn a_grader_refused_by_the_org_quota_is_admitted_once_a_slot_frees() {
     assert_eq!(grades.len(), 1, "one grade, once admitted");
     assert!(grades[0].passed);
 }
+
+/// Holds every grader launch forever: the replica dies while its grader is
+/// admitted but not yet running, which is the mid-grade point a restart must
+/// survive.
+struct HeldGrader(Arc<RoutingBackend>);
+
+#[async_trait]
+impl Backend for HeldGrader {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if spec.task.agent.as_str() == GRADER {
+            std::future::pending::<()>().await;
+        }
+        self.0.start(spec).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.0.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.0.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.0.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.0.replace_grants(handle, grants).await
+    }
+}
+
+/// Every grader task the org admitted, oldest first.
+async fn graders(harness: &super::Harness) -> Vec<String> {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE org_id = $1 AND agent = $2 ORDER BY created_at, id",
+    )
+    .bind(harness.org.as_str())
+    .bind(GRADER)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("graders");
+    let _ = tx.commit().await;
+    ids
+}
+
+/// A server that dies mid-grade re-attaches to the grader it admitted: each
+/// iteration has one grader, and the recovered grade is that grader's (§6.4).
+#[tokio::test]
+async fn a_server_that_dies_mid_grade_re_attaches_to_its_grader() {
+    let (harness, backend) = world().await;
+    let held = harness.deps_with_backend_and_authz(
+        super::LEASE_TTL,
+        Arc::new(HeldGrader(backend.clone())),
+        permitting(),
+    );
+    let created = Admission::new(held.clone())
+        .create_task(
+            &harness.principal(),
+            &request(&harness, json!({"mode": "draft"}), 3),
+        )
+        .await
+        .expect("admitted");
+
+    // Replica one admits the first grader, whose launch never returns.
+    let (first, _first_shutdown) = super::start_engine(held);
+    let first_grader = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(id) = graders(&harness).await.into_iter().next() {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer admitted its grader");
+    first.abort();
+
+    // Replica two adopts the writer once its lease lapses and grades again.
+    let deps = harness.deps_with_backend_and_authz(super::LEASE_TTL, backend.clone(), permitting());
+    let (second, second_shutdown) = super::start_engine(deps);
+    let row = harness.terminal_recorded(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    let grades = harness.grades(&row.id).await;
+    assert_eq!(
+        graders(&harness).await.len(),
+        grades.len(),
+        "one grader per iteration"
+    );
+    assert_eq!(
+        grades[0].grader_task, first_grader,
+        "the recovered grade is the first replica's grader"
+    );
+}

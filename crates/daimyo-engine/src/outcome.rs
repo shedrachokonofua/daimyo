@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use daimyo_store::grades::{self, GradeRow};
+use daimyo_store::idempotency;
 use daimyo_store::tasks::{self, TaskPatch, TaskRow};
 use daimyo_types::events::{TASK_ARTIFACT_V1, TASK_GRADED_V1};
 use daimyo_types::ids::{SessionId, TaskId};
@@ -22,6 +23,7 @@ use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use serde_json::Value;
 use tracing::warn;
 
+use crate::admission::IDEMPOTENCY_SCOPE;
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
 use crate::machine::TaskInput;
@@ -169,6 +171,10 @@ async fn same_pod(deps: &EngineDeps, row: &TaskRow) -> bool {
 /// The grader is a child task of this one, so its spend lands on its own
 /// ledger row and its end cascades from this task's cancel. A grader that
 /// does not succeed, or whose output is not a grade, fails the outcome.
+///
+/// The grader's idempotency key names the caller's task and iteration only, so
+/// a server that died mid-grade re-attaches to the grader it admitted instead
+/// of admitting a second one for the same iteration (§6.4).
 async fn run_grader(
     deps: &Arc<EngineDeps>,
     row: &TaskRow,
@@ -178,12 +184,17 @@ async fn run_grader(
     heart: &Heart,
 ) -> Result<Grade, String> {
     let artifacts = stored_artifacts(deps, task).await;
-    let grader = admit_child(deps, row, heart, || {
-        grader_request(row, resolved, result, &artifacts)
-    })
-    .await
-    .map_err(|detail| format!("the grader was not admitted: {detail}"))?;
-    let graded = wait_for_terminal(deps, &grader.id, heart).await?;
+    let build = || grader_request(row, resolved, result, &artifacts);
+    let grader = match attached_grader(deps, row, &build()?).await? {
+        Some(grader) => grader,
+        None => {
+            admit_child(deps, row, heart, build)
+                .await
+                .map_err(|detail| format!("the grader was not admitted: {detail}"))?
+                .id
+        }
+    };
+    let graded = wait_for_terminal(deps, &grader, heart).await?;
     if graded.state != TaskState::Succeeded {
         let reason = graded
             .failure_reason
@@ -201,7 +212,7 @@ async fn run_grader(
         iteration: resolved.iteration + 1,
         passed: output["passed"].as_bool().unwrap_or(false),
         criteria: serde_json::from_value(output["criteria"].clone()).unwrap_or_default(),
-        grader_task: grader.id.to_string(),
+        grader_task: grader.to_string(),
     })
 }
 
@@ -220,18 +231,65 @@ fn grader_request(
         operation: resolved.grader.operation.clone(),
         input: outcome::grader_input(&resolved.rubric, result, artifacts),
         endpoint: Some("stable".to_owned()),
-        idempotency_key: format!(
-            "outcome:{}:{}:{}",
-            row.id,
-            resolved.iteration + 1,
-            ulid::Ulid::generate()
-        ),
+        idempotency_key: format!("outcome:{}:{}", row.id, resolved.iteration + 1),
         trigger: TriggerInfo::new(TriggerKind::Api, task_sub(row)),
         deadline: Some(remaining(row)),
         request_id: None,
         files: Vec::new(),
         outcome: None,
     })
+}
+
+/// The grader an earlier attempt of this iteration admitted, when its key is
+/// still held: the server died mid-grade, so the grader is re-attached rather
+/// than admitted again. The held grader must have been asked the same question
+/// (its input, agent, operation and project); a different one under the same
+/// key is refused.
+async fn attached_grader(
+    deps: &EngineDeps,
+    row: &TaskRow,
+    request: &CreateTask,
+) -> Result<Option<TaskId>, String> {
+    let sub = task_principal(row)?.sub();
+    let key = idempotency::KeyRef {
+        org_id: &row.org_id,
+        scope: IDEMPOTENCY_SCOPE,
+        principal: &sub,
+        key: &request.idempotency_key,
+    };
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| err.to_string())?;
+    let held = idempotency::held(&mut tx, key)
+        .await
+        .map_err(|err| err.to_string())?;
+    let grader = match held {
+        Some(id) => {
+            let id = TaskId::new(id).map_err(|err| err.to_string())?;
+            let found = tasks::get(&mut tx, &id)
+                .await
+                .map_err(|err| err.to_string())?;
+            Some(found.ok_or_else(|| format!("the grader {id} of this attempt is gone"))?)
+        }
+        None => None,
+    };
+    tx.commit().await.map_err(|err| err.to_string())?;
+    let Some(grader) = grader else {
+        return Ok(None);
+    };
+    if grader.agent != request.agent.as_str()
+        || grader.operation != request.operation.as_str()
+        || grader.project != request.project.as_str()
+        || grader.input != request.input
+    {
+        return Err(format!(
+            "the grader {} admitted for this attempt asked another question",
+            grader.id
+        ));
+    }
+    grader.task_id().map(Some).map_err(|err| err.to_string())
 }
 
 /// How long a child task gets: what remains of the caller's deadline, at
