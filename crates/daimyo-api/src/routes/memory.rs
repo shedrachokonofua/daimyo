@@ -70,6 +70,20 @@ impl MemoryPath {
     }
 }
 
+/// The document path a request names, as the wire spelled it (§11c.3).
+///
+/// axum percent-decodes a wildcard capture, so `a%2fb.md` would reach the
+/// engine as `a/b.md`, and `a%2e%2e/x.md` as `a../x.md`. A document path is
+/// never percent-encoded: the request target is refused first, so an encoded
+/// byte is refused as the invalid path it spells rather than decoded.
+fn document<'a>(uri: &axum::http::Uri, path: &'a MemoryPath) -> Result<&'a str, Problem> {
+    if uri.path().contains('%') {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("a document path is not percent-encoded"));
+    }
+    Ok(path.doc())
+}
+
 /// Query parameters of the store listing.
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -538,13 +552,18 @@ pub async fn read_memory(
     State(state): State<Arc<crate::state::ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<MemoryPath>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Query(query): Query<ReadQuery>,
 ) -> Response {
+    let doc = match document(&uri, &path) {
+        Ok(doc) => doc,
+        Err(problem) => return crate::problem_response(problem),
+    };
     match daimyo_engine::memory::read_memory(
         &state.engine,
         &principal,
         &path.store,
-        path.doc(),
+        doc,
         query.version,
         query.user.as_deref(),
     )
@@ -585,16 +604,21 @@ pub async fn write_memory(
     State(state): State<Arc<crate::state::ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<MemoryPath>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Query(query): Query<UserQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let request_id = crate::request_id(&headers);
+    let doc = match document(&uri, &path) {
+        Ok(doc) => doc,
+        Err(problem) => return crate::problem_response(problem),
+    };
     match daimyo_engine::memory::write_memory(
         &state.engine,
         &principal,
         &path.store,
-        path.doc(),
+        doc,
         &body.0,
         query.user.as_deref(),
         Some(&request_id),
@@ -629,15 +653,20 @@ pub async fn delete_memory(
     State(state): State<Arc<crate::state::ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<MemoryPath>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Query(query): Query<UserQuery>,
     headers: HeaderMap,
 ) -> Response {
     let request_id = crate::request_id(&headers);
+    let doc = match document(&uri, &path) {
+        Ok(doc) => doc,
+        Err(problem) => return crate::problem_response(problem),
+    };
     match daimyo_engine::memory::delete_memory(
         &state.engine,
         &principal,
         &path.store,
-        path.doc(),
+        doc,
         query.user.as_deref(),
         Some(&request_id),
     )

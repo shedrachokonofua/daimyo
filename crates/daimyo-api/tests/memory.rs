@@ -1580,3 +1580,42 @@ async fn an_indexed_document_is_found_by_meaning() {
         "{hits:?}"
     );
 }
+
+#[tokio::test]
+async fn an_encoded_document_path_is_refused_not_decoded() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    // axum would decode these to `a/b.md` and `a../x.md`; the wire spelling
+    // is what is refused, on writes and reads alike.
+    for path in ["a%2fb.md", "a%2e%2e/x.md", "%2e%2e%2fx.md"] {
+        let written = fixture
+            .call(raw_request(
+                "PUT",
+                &memory_url("notes", path),
+                &token,
+                b"nope".to_vec(),
+            ))
+            .await;
+        assert_problem(written, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+        let read = fixture
+            .call(request(
+                "GET",
+                &memory_url("notes", path),
+                Some(&token),
+                None,
+            ))
+            .await;
+        assert_problem(read, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let body = json_body(listed).await;
+    assert_eq!(body["items"], json!([]), "{body}");
+}
