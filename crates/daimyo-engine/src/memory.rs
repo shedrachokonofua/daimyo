@@ -1097,7 +1097,7 @@ pub async fn resolve_mounts(
         });
         pod.push(PodMount::new(mount));
     }
-    drop(tx);
+    tx.commit().await.map_err(|err| err.to_string())?;
     let _ = archive;
     Ok(ResolvedMounts {
         fetch: (!fetch.is_empty())

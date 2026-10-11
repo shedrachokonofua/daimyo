@@ -4650,3 +4650,37 @@ async fn one_malformed_agent_event_does_not_lose_the_task() {
         "valid events after the malformed event are relayed"
     );
 }
+
+/// A mount of `store` in the harness's project, as the revision compiles it (§11c.3).
+fn memory_mount(store: &str) -> daimyo_types::memory::MemoryMount {
+    daimyo_types::memory::MemoryMount {
+        store: store.to_owned(),
+        scope: daimyo_types::memory::MemoryScope::Shared,
+        access: daimyo_types::memory::MemoryAccess::Write,
+        description: None,
+    }
+}
+
+#[tokio::test]
+async fn a_mount_creates_its_store_in_the_agents_project_on_first_use() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let resolved = daimyo_engine::memory::resolve_mounts(
+        &deps,
+        &harness.org,
+        &harness.project,
+        &[memory_mount("firstuse")],
+        Some("user:ada"),
+    )
+    .await
+    .expect("the mount resolves");
+    assert_eq!(resolved.sync.expect("a write mount syncs").mounts.len(), 1);
+    // The store row outlives the resolution: the launch that follows and the
+    // sync that reports to it both name a store that exists (§11c.3).
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let row = daimyo_store::memory::get_store(&mut tx, harness.org.as_str(), "firstuse")
+        .await
+        .expect("read")
+        .expect("the store is created on first use");
+    assert_eq!(row.project, harness.project.as_str());
+}
