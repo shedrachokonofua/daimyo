@@ -727,30 +727,47 @@ async fn seed_agent(
 /// Plants the journal a real sidecar would have streamed before the crash:
 /// a manifest whose last segment ends on a tool call with no result.
 async fn plant_journal(row: &TaskRow) -> String {
+    plant_journal_segments(
+        row,
+        &[vec![
+            json!({"sequence": 1, "event": {"type": "text", "text": "thinking"}}),
+            json!({"sequence": 2, "event": {"type": "tool_call", "id": "t1", "name": "shell", "args": {"command": "true"}, "server": "tools"}}),
+        ]],
+    )
+    .await
+}
+
+/// Plants a journal of one event segment per element of `segments`; each
+/// element holds that segment's `{sequence, event}` lines.
+async fn plant_journal_segments(row: &TaskRow, segments: &[Vec<Value>]) -> String {
     let prefix =
         daimyo_archive::journal::task_prefix(&row.project, &row.agent, &row.id, row.created_at);
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
-    let segment = format!("{prefix}events-000000000001.jsonl");
-    let lines = [
-        json!({"sequence": 1, "event": {"type": "text", "text": "thinking"}}),
-        json!({"sequence": 2, "event": {"type": "tool_call", "id": "t1", "name": "shell", "args": {"command": "true"}, "server": "tools"}}),
-    ];
-    let body = lines
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-    daimyo_archive::journal::write_object(&stores, BUCKET, &segment, bytes::Bytes::from(body))
-        .await
-        .expect("segment stored");
+    let mut planted = Vec::new();
+    for lines in segments {
+        let first = lines[0]["sequence"].as_u64().expect("a sequence");
+        let last = lines[lines.len() - 1]["sequence"]
+            .as_u64()
+            .expect("a sequence");
+        let key = format!("{prefix}events-{first:012}.jsonl");
+        let body = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        daimyo_archive::journal::write_object(&stores, BUCKET, &key, bytes::Bytes::from(body))
+            .await
+            .expect("segment stored");
+        planted.push(daimyo_archive::journal::Segment {
+            key,
+            first_sequence: first,
+            last_sequence: last,
+            turn: None,
+        });
+    }
     let manifest = Manifest {
         version: 1,
-        last_sequence: 2,
-        segments: vec![daimyo_archive::journal::Segment {
-            key: segment,
-            first_sequence: 1,
-            last_sequence: 2,
-            turn: None,
-        }],
+        last_sequence: planted.last().map_or(0, |segment| segment.last_sequence),
+        segments: planted,
         chains: vec![daimyo_archive::journal::Chain {
             generation: 1,
             base: daimyo_archive::journal::StateObject {
@@ -841,7 +858,9 @@ async fn a_pod_deleted_mid_task_resumes_and_completes() {
     let resume = seen[1].task.resume.as_ref().expect("the resume context");
     assert_eq!(resume.last_event, 2);
     assert_eq!(resume.journal, prefix);
-    let interrupted = resume.interrupted.as_ref().expect("the interrupted call");
+    let [interrupted] = resume.interrupted.as_slice() else {
+        panic!("one call was in flight: {:?}", resume.interrupted);
+    };
     assert_eq!(interrupted.id, "t1");
     assert_eq!(interrupted.name, "shell");
     assert_eq!(interrupted.server.as_deref(), Some("tools"));
@@ -874,10 +893,9 @@ async fn a_pod_deleted_mid_task_resumes_and_completes() {
         "the sequence continues without gaps"
     );
     assert_eq!(sink.prefix, prefix);
-    let guard = sink
-        .resume_guard
-        .as_ref()
-        .expect("the replay guard is armed");
+    let [guard] = sink.resume_guard.as_slice() else {
+        panic!("the guard is armed with the call: {:?}", sink.resume_guard);
+    };
     assert_eq!(guard.id, "t1");
     // The first launch already journalled, from sequence 1.
     let first_sink = specs[0]
@@ -886,6 +904,91 @@ async fn a_pod_deleted_mid_task_resumes_and_completes() {
         .as_ref()
         .expect("a durable task journals from its first launch");
     assert_eq!(first_sink.start_sequence, 1);
+}
+
+/// A pod lost with several calls open resumes with every one of them guarded,
+/// across the journal's segments: a call a later segment's `tool_result`
+/// answers is closed, and the others are named (§8.7).
+#[tokio::test]
+async fn a_resume_guards_every_call_left_open() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let row = rig.row(&created.id).await;
+    let prefix = plant_journal_segments(
+        &row,
+        &[
+            vec![
+                json!({"sequence": 1, "event": {"type": "tool_call", "id": "t1", "name": "shell", "args": {"command": "true"}, "server": "tools"}}),
+                json!({"sequence": 2, "event": {"type": "tool_call", "id": "t2", "name": "deploy", "args": {"target": "prod"}, "server": "tools"}}),
+            ],
+            vec![
+                json!({"sequence": 3, "event": {"type": "tool_result", "id": "t2", "ok": true, "summary": "deployed"}}),
+                json!({"sequence": 4, "event": {"type": "tool_call", "id": "t3", "name": "shell", "args": {"command": "true"}, "server": "tools"}}),
+            ],
+        ],
+    )
+    .await;
+
+    let shutdown = CancellationToken::new();
+    let engine = {
+        let deps = deps.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move { Engine::new(deps).run(token).await })
+    };
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(
+        row.state,
+        TaskState::Succeeded,
+        "the resumed task completes"
+    );
+
+    let seen = rig.seen();
+    let resume = seen[1].task.resume.as_ref().expect("the resume context");
+    assert_eq!(resume.last_event, 4);
+    assert_eq!(resume.journal, prefix);
+    let named: Vec<&str> = resume
+        .interrupted
+        .iter()
+        .map(|call| call.id.as_str())
+        .collect();
+    assert_eq!(
+        named,
+        ["t1", "t3"],
+        "the calls left open are named in order"
+    );
+
+    let specs = rig.backend.specs(created.id.as_str());
+    let sink = specs[1]
+        .grants
+        .journal
+        .as_ref()
+        .expect("the relaunched pod journals");
+    let guarded: Vec<&str> = sink
+        .resume_guard
+        .iter()
+        .map(|call| call.id.as_str())
+        .collect();
+    assert_eq!(
+        guarded,
+        ["t1", "t3"],
+        "the replay guard arms every open call"
+    );
+    assert_eq!(
+        sink.start_sequence, 5,
+        "the sequence continues after the last segment"
+    );
 }
 
 /// A pod still terminating when its stream drops is waited for: the engine

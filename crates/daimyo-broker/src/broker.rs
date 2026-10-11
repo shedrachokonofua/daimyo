@@ -678,7 +678,7 @@ impl Broker {
         prefix: String,
         interval_secs: u64,
         start_sequence: u64,
-        guard: Option<InterruptedToolCall>,
+        guard: Vec<InterruptedToolCall>,
     ) -> Result<JournalSink> {
         let storage = self.cfg.storage.as_ref().ok_or_else(|| {
             BrokerError::Model("the server has no S3 credential to journal with".to_owned())

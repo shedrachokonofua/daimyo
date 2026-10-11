@@ -110,20 +110,46 @@ pub struct SessionHistoryEntry {
 /// The `resume` object of a relaunched durable task's `TaskContext` (§8.7).
 ///
 /// It names the journal the pod restores from, the last committed event
-/// sequence, and the tool call the crash interrupted, when one was in
-/// flight. Event sequence numbers continue without gaps or repeats: the
-/// resumed agent's first event is `last_event + 1`.
+/// sequence, and every tool call the crash left open. Event sequence numbers
+/// continue without gaps or repeats: the resumed agent's first event is
+/// `last_event + 1`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskResume {
     /// The sequence of the last event the journal committed.
     pub last_event: u64,
-    /// The tool call the crash interrupted, when one was in flight (§8.7).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interrupted: Option<InterruptedToolCall>,
+    /// Every tool call left open when the instance was lost: a `tool_call`
+    /// with no matching `tool_result` in the journal (§8.7). Empty when
+    /// nothing was in flight. A single object, as written before the list,
+    /// is read as a one-element list.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "one_or_many"
+    )]
+    pub interrupted: Vec<InterruptedToolCall>,
     /// The journal's location in the org bucket, e.g.
     /// `tasks/<project>/<agent>/<yyyy>/<mm>/<task_id>/journal/`.
     pub journal: String,
+}
+
+/// Reads a list of interrupted calls, or one call written before the list
+/// existed (§8.7); `null` reads as an empty list.
+pub(crate) fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<InterruptedToolCall>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<InterruptedToolCall>),
+        One(InterruptedToolCall),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::Many(calls)) => calls,
+        Some(OneOrMany::One(call)) => vec![call],
+    })
 }
 
 /// A tool call the crash interrupted, as the resumed agent receives it (§8.7).
@@ -618,5 +644,71 @@ mod tests {
                 }
             ])
         );
+    }
+
+    #[test]
+    fn a_resume_names_every_open_call_and_reads_one_from_before_the_list() {
+        let call = json!({"id": "t1", "name": "shell", "args": {"command": "true"}});
+        let listed: TaskResume = serde_json::from_value(json!({
+            "lastEvent": 4,
+            "journal": "j/",
+            "interrupted": [call.clone(), {"id": "t2", "name": "deploy", "args": {}}],
+        }))
+        .unwrap();
+        let names: Vec<&str> = listed.interrupted.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["shell", "deploy"]);
+
+        // A single object, as written before the list, is one call.
+        let single: TaskResume = serde_json::from_value(json!({
+            "lastEvent": 4,
+            "journal": "j/",
+            "interrupted": call,
+        }))
+        .unwrap();
+        assert_eq!(single.interrupted.len(), 1);
+        assert_eq!(single.interrupted[0].id, "t1");
+
+        // Nothing in flight: absent on the wire, empty in memory.
+        let none: TaskResume =
+            serde_json::from_value(json!({"lastEvent": 4, "journal": "j/"})).unwrap();
+        assert!(none.interrupted.is_empty());
+        assert!(
+            serde_json::to_value(&none)
+                .unwrap()
+                .get("interrupted")
+                .is_none()
+        );
+        // Written as a list.
+        assert_eq!(
+            serde_json::to_value(&single).unwrap()["interrupted"][0]["id"],
+            "t1"
+        );
+    }
+
+    #[test]
+    fn a_journal_sink_arms_a_list_and_reads_one_call_from_before_the_list() {
+        let mut sink = json!({
+            "endpoint": "http://127.0.0.1:9000/",
+            "region": "us-east-1",
+            "bucket": "b",
+            "prefix": "tasks/p/a/2026/10/01J/journal/",
+            "accessKeyId": "k",
+            "secretAccessKey": "s",
+            "intervalSecs": 5,
+            "startSequence": 5,
+        });
+        let fresh: crate::grants::JournalSink = serde_json::from_value(sink.clone()).unwrap();
+        assert!(fresh.resume_guard.is_empty());
+
+        sink["resumeGuard"] = json!({"id": "t1", "name": "shell", "args": {}});
+        let legacy: crate::grants::JournalSink = serde_json::from_value(sink.clone()).unwrap();
+        assert_eq!(legacy.resume_guard.len(), 1);
+
+        sink["resumeGuard"] = json!([
+            {"id": "t1", "name": "shell", "args": {}},
+            {"id": "t2", "name": "deploy", "args": {}},
+        ]);
+        let listed: crate::grants::JournalSink = serde_json::from_value(sink).unwrap();
+        assert_eq!(listed.resume_guard.len(), 2);
     }
 }

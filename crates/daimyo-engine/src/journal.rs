@@ -3,8 +3,9 @@
 //! The sidecar streams a journal to the org bucket while a durable task or a
 //! session runs; the engine reads it back to relaunch a task whose instance
 //! was lost and to fork a session. The manifest is the recovery point: its
-//! last segment holds the events a crash interrupted, and its newest chain
-//! is what a relaunched pod restores.
+//! segments hold the events a crash interrupted (the tool calls left open
+//! among them are the replay guard's), and its newest chain is what a
+//! relaunched pod restores.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use daimyo_launcher::JournalRestore;
 use daimyo_store::orgs;
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::deps::EngineDeps;
 
@@ -55,46 +57,67 @@ pub(crate) async fn read_manifest(
         .ok()
 }
 
-/// The tool call the journal leaves open, when one was in flight at the crash
-/// (§8.7): the last `tool_call` of the newest segment with no `tool_result`
-/// after it. `turn` restricts the search to one session turn's events.
-pub(crate) async fn interrupted_call(
+/// The tool calls the journal leaves open, when any were in flight at the
+/// crash (§8.7): every `tool_call` of the kept segments with no `tool_result`
+/// after it, in call order. A call a later `tool_result` answers is closed,
+/// whichever segment holds it. `turn` restricts the search to one session
+/// turn's events.
+///
+/// A segment that cannot be read is skipped with a warning: its calls are
+/// then unknown to the replay guard, which is the same tolerance a journal
+/// that cannot be read gets everywhere else in the relaunch.
+pub(crate) async fn interrupted_calls(
     deps: &Arc<EngineDeps>,
     bucket: &str,
     manifest: &Manifest,
     turn: Option<u32>,
-) -> Option<InterruptedToolCall> {
-    let archive = deps.archive.as_ref()?;
-    let last = manifest.segments.last()?;
-    let bytes = journal::read_object(archive.stores(), bucket, &last.key)
-        .await
-        .ok()??;
+) -> Vec<InterruptedToolCall> {
+    let Some(archive) = deps.archive.as_ref() else {
+        return Vec::new();
+    };
     let mut open: Vec<InterruptedToolCall> = Vec::new();
-    for line in String::from_utf8_lossy(&bytes).lines() {
-        let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
-            continue;
+    for segment in &manifest.segments {
+        let bytes = match journal::read_object(archive.stores(), bucket, &segment.key).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                warn!(key = %segment.key, "a journal segment the manifest names is missing");
+                continue;
+            }
+            Err(error) => {
+                warn!(%error, key = %segment.key, "reading a journal segment failed");
+                continue;
+            }
         };
-        if turn.is_some() && line.turn != turn {
-            continue;
-        }
-        match serde_json::from_value::<AgentEvent>(line.event) {
-            Ok(AgentEvent::ToolCall {
-                id,
-                name,
-                args,
-                server,
-            }) => open.push(InterruptedToolCall {
-                id,
-                name,
-                args,
-                server,
-                output: None,
-            }),
-            Ok(AgentEvent::ToolResult { id, .. }) => open.retain(|call| call.id != id),
-            _ => {}
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
+                continue;
+            };
+            if turn.is_some() && line.turn != turn {
+                continue;
+            }
+            match serde_json::from_value::<AgentEvent>(line.event) {
+                Ok(AgentEvent::ToolCall {
+                    id,
+                    name,
+                    args,
+                    server,
+                }) => open.push(InterruptedToolCall {
+                    id,
+                    name,
+                    args,
+                    server,
+                    output: None,
+                }),
+                Ok(AgentEvent::ToolResult { id, .. }) => {
+                    if let Some(index) = open.iter().rposition(|call| call.id == id) {
+                        open.remove(index);
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    open.pop()
+    open
 }
 
 /// The presigned restore of a journal chain: a GET of the manifest and one of

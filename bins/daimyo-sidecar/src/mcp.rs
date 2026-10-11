@@ -29,6 +29,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use serde_json::Value;
 
+use crate::journal::{BatchVerdict, ToolAnnotationStore};
 use crate::proxy::ProxyBody;
 
 /// JSON-RPC error code for a tool outside the grant's allowlist (§9.1).
@@ -607,6 +608,11 @@ pub async fn forward(
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
         return too_large();
     };
+    // Where this route's `tools/list` answers are learned, before any filter sees them (§8.7).
+    let learner = match journal.as_ref() {
+        Some(journal) => Some(journal.lock().await.annotations()),
+        None => None,
+    };
     // The replay guard of a resumed pod (§8.7): the interrupted tool call is
     // answered here, before it reaches the server a second time.
     if let Some(journal) = journal.as_ref() {
@@ -656,9 +662,9 @@ pub async fn forward(
         relay_headers(&mut parts.headers, false);
         let bytes = body.size_hint().lower();
         crate::proxy::record(&method, target, status, bytes, started);
-        if let Some(journal) = journal.as_ref() {
+        if let Some(learner) = learner.as_ref() {
             let buffered = read_json_body(body).await.unwrap_or_default();
-            learn_tools(journal, &server, &buffered).await;
+            learn_body(learner, &server, &buffered);
             crate::proxy::record(&method, target, status, buffered.len() as u64, started);
             return Response::from_parts(parts, ProxyBody::once(buffered));
         }
@@ -671,19 +677,25 @@ pub async fn forward(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if event_stream {
-        let body = FilteredSseBody::new(body, filter);
+        let body = FilteredSseBody::new(body, filter, learner);
         return Response::from_parts(parts, ProxyBody::filtered(body));
     }
     // hyper sets `Content-Length` from the whole body sent.
     let body = match read_json_body(body).await {
-        Some(bytes) => match filter_with(&filter, &bytes) {
-            Some(filtered) => {
-                // Re-serialized, so no upstream coding applies any more.
-                parts.headers.remove(header::CONTENT_ENCODING);
-                ProxyBody::once(filtered)
+        Some(bytes) => {
+            // Learned before the allowlist and policy filter the list (§8.7).
+            if let Some(learner) = learner.as_ref() {
+                learn_body(learner, &server, &bytes);
             }
-            None => ProxyBody::once(bytes),
-        },
+            match filter_with(&filter, &bytes) {
+                Some(filtered) => {
+                    // Re-serialized, so no upstream coding applies any more.
+                    parts.headers.remove(header::CONTENT_ENCODING);
+                    ProxyBody::once(filtered)
+                }
+                None => ProxyBody::once(bytes),
+            }
+        }
         None => ProxyBody::empty(),
     };
     Response::from_parts(parts, body)
@@ -844,14 +856,18 @@ pub struct FilteredSseBody {
     queue: std::collections::VecDeque<Bytes>,
     /// The upstream finished; `partial` holds the tail to flush.
     done: bool,
+    /// Where the tool annotations of each `tools/list` frame are learned.
+    learner: Option<ToolAnnotationStore>,
 }
 
 impl FilteredSseBody {
-    /// Wraps `inner`, filtering each frame's tool list through `filter`.
-    pub fn new(inner: Incoming, filter: ToolFilter) -> Self {
+    /// Wraps `inner`, filtering each frame's tool list through `filter`, and
+    /// learning the tool annotations of each `tools/list` frame into `learner`.
+    pub fn new(inner: Incoming, filter: ToolFilter, learner: Option<ToolAnnotationStore>) -> Self {
         Self {
             inner,
             filter,
+            learner,
             partial: BytesMut::new(),
             queue: std::collections::VecDeque::new(),
             done: false,
@@ -870,9 +886,16 @@ impl FilteredSseBody {
         }
     }
 
-    /// Filters one complete SSE frame, or `None` to pass it through.
+    /// Filters one complete SSE frame, or `None` to pass it through. A frame
+    /// that is a `tools/list` answer is learned first, so the filter below
+    /// never hides what the replay guard must know (§8.7).
     fn filter_frame(&self, frame: &[u8]) -> Option<Bytes> {
         let data = sse_data(frame)?;
+        if let Some(learner) = &self.learner
+            && let Ok(message) = serde_json::from_slice::<Value>(&data)
+        {
+            learner.learn_message(&self.filter.server, &message);
+        }
         let filtered = filter_with(&self.filter, &data)?;
         Some(sse_frame(&filtered))
     }
@@ -1186,23 +1209,23 @@ mod tests {
 pub enum GuardDecision {
     /// No interrupted call matches: forward the request.
     Pass,
-    /// The interrupted call is known to be safe: forward it, once.
+    /// Every interrupted call the request carries is known to be safe: forward
+    /// it, once.
     Forward,
-    /// The interrupted call is not known to be safe: answer this JSON-RPC
+    /// An interrupted call is not known to be safe: answer this JSON-RPC
     /// result instead of forwarding.
     Interrupt(Bytes),
 }
 
 /// The replay guard's verdict on one request (§8.7).
 ///
-/// A request that is not JSON, or carries no `tools/call`, passes through. A
-/// single call matching the guard's server, name and arguments is claimed
-/// once: forwarded when the tool's `tools/list` annotations say
+/// A request that is not JSON, or carries no `tools/call`, passes through. Each
+/// `tools/call` that matches an interrupted call the guard still holds claims
+/// it once: forwarded when the tool's `tools/list` annotations say
 /// `readOnlyHint` or `idempotentHint`, otherwise answered `tool_interrupted`.
-/// A batch carrying that call takes the call's verdict for the whole batch:
-/// unsafe, nothing in it runs — the interrupted call is answered with the
-/// `tool_interrupted` result and its other calls with a JSON-RPC error, so the
-/// agent resends them one by one.
+/// A batch takes one verdict: when any call it claims is unsafe, nothing in it
+/// runs — the unsafe calls are answered `tool_interrupted` and its other calls
+/// with a JSON-RPC error, so the agent resends them one by one.
 pub async fn replay_guard(
     journal: &crate::journal::JournalHandle,
     server: &str,
@@ -1217,53 +1240,50 @@ pub async fn replay_guard(
     let Some((name, args)) = tool_call(&entry) else {
         return GuardDecision::Pass;
     };
-    match crate::journal::replay(journal, server, &name, &args).await {
-        crate::journal::ReplayVerdict::Pass => GuardDecision::Pass,
-        crate::journal::ReplayVerdict::Forward => GuardDecision::Forward,
-        crate::journal::ReplayVerdict::Interrupt(result) => {
+    match crate::journal::claim_batch(journal, server, &[(0, name, args)]).await {
+        BatchVerdict::Pass => GuardDecision::Pass,
+        BatchVerdict::Forward => GuardDecision::Forward,
+        BatchVerdict::Interrupt(interrupted) => {
+            let Some((_, result)) = interrupted.into_iter().next() else {
+                return GuardDecision::Pass;
+            };
             GuardDecision::Interrupt(answer(&entry, result))
         }
     }
 }
 
-/// The guard's verdict on a batch that carries the armed call (§8.7).
+/// The guard's verdict on a JSON-RPC batch (§8.7).
 async fn batch_guard(
     journal: &crate::journal::JournalHandle,
     server: &str,
     items: &[Value],
 ) -> GuardDecision {
-    let mut armed = None;
-    for (position, item) in items.iter().enumerate() {
-        if let Some((name, args)) = tool_call(item)
-            && crate::journal::armed(journal, server, &name, &args).await
-        {
-            armed = Some((position, name, args));
-            break;
-        }
-    }
-    let Some((position, name, args)) = armed else {
-        return GuardDecision::Pass;
-    };
-    match crate::journal::replay(journal, server, &name, &args).await {
-        crate::journal::ReplayVerdict::Pass => GuardDecision::Pass,
-        crate::journal::ReplayVerdict::Forward => GuardDecision::Forward,
-        crate::journal::ReplayVerdict::Interrupt(result) => {
+    let calls: Vec<(usize, String, Value)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(position, item)| tool_call(item).map(|(name, args)| (position, name, args)))
+        .collect();
+    match crate::journal::claim_batch(journal, server, &calls).await {
+        BatchVerdict::Pass => GuardDecision::Pass,
+        BatchVerdict::Forward => GuardDecision::Forward,
+        BatchVerdict::Interrupt(interrupted) => {
             let answers: Vec<Value> = items
                 .iter()
                 .enumerate()
-                .filter_map(|(index, item)| {
+                .filter_map(|(position, item)| {
                     let id = item.get("id")?.clone();
-                    Some(if index == position {
-                        serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result.clone()})
-                    } else {
-                        serde_json::json!({
+                    Some(match interrupted.iter().find(|(claimed, _)| *claimed == position) {
+                        Some((_, result)) => {
+                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result.clone()})
+                        }
+                        None => serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "error": {
                                 "code": -32600,
                                 "message": "not run: the batch carried a tool call the resumed task must not repeat; send the calls one by one",
                             },
-                        })
+                        }),
                     })
                 })
                 .collect();
@@ -1295,10 +1315,27 @@ fn answer(entry: &Value, result: Value) -> Bytes {
     Bytes::from(serde_json::to_vec(&answer).expect("the answer serializes"))
 }
 
-/// Records the tool annotations of one forwarded `tools/list` answer (§8.7).
-///
-/// A body that is not a tools list is ignored, so every response may be
-/// passed through here.
-pub async fn learn_tools(journal: &crate::journal::JournalHandle, server: &str, body: &[u8]) {
-    crate::journal::learn_tools(journal, server, &Bytes::from(body.to_vec())).await;
+/// Records the annotations of one `tools/list` answer, as one JSON message or
+/// as SSE frames (§8.7). A body that is not a tools list is ignored, so every
+/// response may be offered here.
+pub fn learn_body(store: &crate::journal::ToolAnnotationStore, server: &str, body: &[u8]) {
+    if let Ok(message) = serde_json::from_slice::<Value>(body) {
+        store.learn_message(server, &message);
+        return;
+    }
+    let mut rest = body;
+    while !rest.is_empty() {
+        let end = find_frame_end(rest).unwrap_or(rest.len());
+        learn_frame(store, server, &rest[..end]);
+        rest = &rest[end..];
+    }
+}
+
+/// Learns the tools of one SSE frame's JSON payload (§8.7).
+fn learn_frame(store: &crate::journal::ToolAnnotationStore, server: &str, frame: &[u8]) {
+    if let Some(data) = sse_data(frame)
+        && let Ok(message) = serde_json::from_slice::<Value>(&data)
+    {
+        store.learn_message(server, &message);
+    }
 }

@@ -18,12 +18,13 @@
 //! a crash between a data PUT and the manifest loses only the uncommitted
 //! flush: the recovery point is always a consistent prefix.
 //!
-//! On a resumed pod the replay guard answers the interrupted tool call
-//! itself. The agent retries the call exactly as before; the sidecar
+//! On a resumed pod the replay guard answers every tool call the crash left
+//! open, each once. The agent retries a call exactly as before; the sidecar
 //! forwards it only when it is known to be safe — an MCP tool whose
 //! `tools/list` annotations say `readOnlyHint` or `idempotentHint` — and
 //! otherwise answers `tool_interrupted` with the call and any output already
-//! journaled, so the agent decides (§8.7).
+//! journaled, so the agent decides. The answer is journaled as the call's
+//! `tool_result` (§8.7).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -66,9 +67,11 @@ pub struct Journal {
     pending: Vec<JournalLine>,
     /// The sequence the next accepted event gets.
     next_sequence: u64,
-    guard: Guard,
+    /// The interrupted calls the pod armed the replay guard with, not yet
+    /// answered (§8.7). Each is claimed once.
+    guard: Vec<InterruptedToolCall>,
     /// MCP tool annotations learned from `tools/list`, keyed `server/tool`.
-    annotations: HashMap<String, ToolAnnotations>,
+    annotations: ToolAnnotationStore,
     /// The workspace as the last sync archived it, keyed by relative path.
     snapshot: HashMap<String, FileState>,
     workspace: PathBuf,
@@ -77,17 +80,6 @@ pub struct Journal {
     turn: Option<u32>,
     /// Whether the first archive of this pod was written.
     based: bool,
-}
-
-/// What the replay guard does with a retried tool call (§8.7).
-#[derive(Clone, Debug, PartialEq)]
-enum Guard {
-    /// No interrupted call is armed.
-    Idle,
-    /// The next matching call is forwarded: it is known to be safe.
-    Forward(InterruptedToolCall),
-    /// The next matching call is answered with `tool_interrupted`.
-    Interrupt(InterruptedToolCall),
 }
 
 /// The annotations of one MCP tool, as its server advertised them (§8.7).
@@ -101,6 +93,52 @@ impl ToolAnnotations {
     /// Whether re-running the tool is known to be safe (§8.7).
     fn replay_safe(self) -> bool {
         self.read_only || self.idempotent
+    }
+}
+
+/// The MCP tool annotations learned from `tools/list` answers, keyed
+/// `server/tool` (§8.7).
+///
+/// Held apart from the journal's lock: a streamed `tools/list` answer is
+/// learned frame by frame as it passes, and the lock of the journal is an
+/// async one.
+#[derive(Clone, Default)]
+pub struct ToolAnnotationStore(Arc<std::sync::Mutex<HashMap<String, ToolAnnotations>>>);
+
+impl ToolAnnotationStore {
+    /// Records the annotations one `tools/list` answer advertised.
+    pub(crate) fn learn(&self, server: &str, tools: &[ListedTool]) {
+        let mut known = self.0.lock().expect("the tool annotations lock");
+        for tool in tools {
+            known.insert(
+                format!("{server}/{}", tool.name),
+                ToolAnnotations {
+                    read_only: tool.annotations.read_only_hint.unwrap_or(false),
+                    idempotent: tool.annotations.idempotent_hint.unwrap_or(false),
+                },
+            );
+        }
+    }
+
+    /// Records the tools of a JSON-RPC message that is a `tools/list` answer;
+    /// any other message is ignored, so every response may be offered here.
+    pub fn learn_message(&self, server: &str, message: &Value) {
+        let Some(tools) = message.pointer("/result/tools") else {
+            return;
+        };
+        if let Ok(tools) = serde_json::from_value::<Vec<ListedTool>>(tools.clone()) {
+            self.learn(server, &tools);
+        }
+    }
+
+    /// Whether `server`'s tool `name` is known to be safe to repeat. A tool
+    /// whose annotations were never learned is not.
+    fn replay_safe(&self, server: &str, name: &str) -> bool {
+        self.0
+            .lock()
+            .expect("the tool annotations lock")
+            .get(&format!("{server}/{name}"))
+            .is_some_and(|annotations| annotations.replay_safe())
     }
 }
 
@@ -170,10 +208,7 @@ impl Journal {
                 Manifest::default()
             }
         };
-        let guard = match sink.resume_guard.clone() {
-            Some(call) => Guard::Interrupt(normalized(call)),
-            None => Guard::Idle,
-        };
+        let guard = sink.resume_guard.iter().cloned().map(normalized).collect();
         Ok(Self {
             next_sequence: sink.start_sequence.max(manifest.last_sequence + 1),
             sink,
@@ -181,7 +216,7 @@ impl Journal {
             manifest,
             pending: Vec::new(),
             guard,
-            annotations: HashMap::new(),
+            annotations: ToolAnnotationStore::default(),
             snapshot: HashMap::new(),
             workspace,
             staging,
@@ -385,68 +420,96 @@ impl Journal {
         .await
     }
 
-    /// Records the annotations a `tools/list` answer advertised (§8.7).
-    pub(crate) fn learn(&mut self, server: &str, tools: &[ListedTool]) {
-        for tool in tools {
-            self.annotations.insert(
-                format!("{server}/{}", tool.name),
-                ToolAnnotations {
-                    read_only: tool.annotations.read_only_hint.unwrap_or(false),
-                    idempotent: tool.annotations.idempotent_hint.unwrap_or(false),
-                },
-            );
-        }
-        // The interrupted call's verdict can only be given once its server's
-        // tools are known; until then it stays an interruption.
-        if let Guard::Interrupt(call) = &self.guard
-            && call.server.as_deref() == Some(server)
-        {
-            let safe = self
-                .annotations
-                .get(&format!("{server}/{}", call.name))
-                .is_some_and(|annotations| annotations.replay_safe());
-            if safe {
-                self.guard = Guard::Forward(call.clone());
+    /// The annotation store the journal learns `tools/list` answers into.
+    pub fn annotations(&self) -> ToolAnnotationStore {
+        self.annotations.clone()
+    }
+
+    /// The replay guard's verdict on one request's `tools/call`s (§8.7).
+    ///
+    /// Each request call claims the armed call it matches, and each armed call
+    /// is claimed at most once. When any claimed call is not known to be safe,
+    /// only the unsafe ones are claimed — each answered `tool_interrupted` and
+    /// closed in the journal — and nothing in the request runs; the safe ones
+    /// stay armed for the agent's resend. When every claimed call is safe, all
+    /// are claimed and the request is forwarded. Annotations are read at the
+    /// claim, so a `tools/list` answered after the resume still counts.
+    pub fn claim_batch(&mut self, server: &str, calls: &[(usize, String, Value)]) -> BatchVerdict {
+        // (index in the guard, position in the request)
+        let mut matched: Vec<(usize, usize)> = Vec::new();
+        for (position, name, args) in calls {
+            let index = self.guard.iter().enumerate().position(|(index, call)| {
+                !matched.iter().any(|(claimed, _)| *claimed == index)
+                    && matches_call(call, server, name, args)
+            });
+            if let Some(index) = index {
+                matched.push((index, *position));
             }
         }
+        if matched.is_empty() {
+            return BatchVerdict::Pass;
+        }
+        let any_unsafe = matched
+            .iter()
+            .any(|(index, _)| !self.is_safe(server, *index));
+        if any_unsafe {
+            matched.retain(|(index, _)| !self.is_safe(server, *index));
+        }
+        // Descending index order: each removal leaves the lower indexes in place.
+        matched.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+        let claimed: Vec<(usize, InterruptedToolCall)> = matched
+            .into_iter()
+            .map(|(index, position)| (position, self.guard.remove(index)))
+            .collect();
+        if !any_unsafe {
+            return BatchVerdict::Forward;
+        }
+        let mut interrupted = Vec::with_capacity(claimed.len());
+        for (position, call) in claimed {
+            self.close_interrupted(&call);
+            interrupted.push((position, interrupted_result(&call)));
+        }
+        BatchVerdict::Interrupt(interrupted)
     }
 
-    /// The replay guard's answer to one `tools/call`, when it claims it (§8.7).
-    ///
-    /// `None` forwards the call. A claimed call is answered once: the guard
-    /// then stands down, so the agent's own later calls pass through.
-    pub fn claim(&mut self, server: &str, name: &str, args: &Value) -> Option<GuardAnswer> {
-        let call = match &self.guard {
-            Guard::Idle => return None,
-            Guard::Forward(call) | Guard::Interrupt(call) => call.clone(),
-        };
-        if !matches_call(&call, server, name, args) {
-            return None;
-        }
-        let answer = match &self.guard {
-            Guard::Forward(_) => GuardAnswer::Forward,
-            Guard::Interrupt(call) => GuardAnswer::Interrupted(interrupted_result(call)),
-            Guard::Idle => return None,
-        };
-        self.guard = Guard::Idle;
-        Some(answer)
+    /// Whether the guard's call at `index` is known to be safe to repeat.
+    fn is_safe(&self, server: &str, index: usize) -> bool {
+        self.annotations
+            .replay_safe(server, &self.guard[index].name)
     }
 
-    /// Whether the guard is armed for this call, without claiming it (§8.7).
-    pub fn armed_for(&self, server: &str, name: &str, args: &Value) -> bool {
-        match &self.guard {
-            Guard::Idle => false,
-            Guard::Forward(call) | Guard::Interrupt(call) => matches_call(call, server, name, args),
-        }
+    /// Closes an interrupted call in the journal. Its `tool_result` is the
+    /// `tool_interrupted` answer the agent received, so a later resume does not
+    /// find the call still open (§8.7).
+    fn close_interrupted(&mut self, call: &InterruptedToolCall) {
+        let event = AgentEvent::ToolResult {
+            id: call.id.clone(),
+            ok: false,
+            summary: format!(
+                "tool_interrupted: the {} call was not repeated after its instance was lost",
+                call.name
+            ),
+        };
+        self.pending.push(JournalLine {
+            sequence: self.next_sequence,
+            turn: self.turn,
+            event: serde_json::to_value(&event).expect("an event is JSON"),
+        });
+        self.next_sequence += 1;
     }
 }
 
-/// What the replay guard answers a claimed `tools/call` with.
-pub enum GuardAnswer {
-    /// The call is safe: forward it unchanged.
+/// The replay guard's verdict on one request (§8.7).
+#[derive(Debug, PartialEq)]
+pub enum BatchVerdict {
+    /// No armed call is in the request: forward it.
+    Pass,
+    /// Every armed call it carries is known to be safe: forward it.
     Forward,
-    /// The call is not known to be safe: answer this JSON-RPC result.
-    Interrupted(Value),
+    /// An armed call is not known to be safe: run nothing, and answer each
+    /// interrupted call with its `tool_interrupted` result, by the position
+    /// it holds in the request.
+    Interrupt(Vec<(usize, Value)>),
 }
 
 /// Whether an armed call is this `tools/call`: the same server, name and arguments (§8.7).
@@ -595,50 +658,15 @@ pub async fn run(journal: JournalHandle, shutdown: CancellationToken) {
     }
 }
 
-/// Records the annotations of one `tools/list` answer (§8.7).
-///
-/// Called by the MCP proxy for every `tools/list` it forwards; a body that is
-/// not a tools list is ignored.
-pub async fn learn_tools(journal: &JournalHandle, server: &str, body: &Bytes) {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return;
-    };
-    let Some(tools) = value.pointer("/result/tools") else {
-        return;
-    };
-    let Ok(tools) = serde_json::from_value::<Vec<ListedTool>>(tools.clone()) else {
-        return;
-    };
-    journal.lock().await.learn(server, &tools);
-}
-
-/// The replay guard's verdict on one `tools/call` (§8.7).
-pub enum ReplayVerdict {
-    /// No interrupted call matches: forward it.
-    Pass,
-    /// The call is known to be safe: forward it, and the guard stands down.
-    Forward,
-    /// The call is not known to be safe: answer this JSON-RPC result instead.
-    Interrupt(Value),
-}
-
-/// Decides what happens to one `tools/call` the agent retries (§8.7).
-pub async fn replay(
+/// The replay guard's verdict on one request the agent sends: a `tools/call`
+/// or a JSON-RPC batch of them (§8.7). `calls` are the request's `tools/call`
+/// entries with their position in the request.
+pub async fn claim_batch(
     journal: &JournalHandle,
     server: &str,
-    name: &str,
-    args: &Value,
-) -> ReplayVerdict {
-    match journal.lock().await.claim(server, name, args) {
-        None => ReplayVerdict::Pass,
-        Some(GuardAnswer::Forward) => ReplayVerdict::Forward,
-        Some(GuardAnswer::Interrupted(result)) => ReplayVerdict::Interrupt(result),
-    }
-}
-
-/// Whether the replay guard is armed for this `tools/call`, without claiming it (§8.7).
-pub async fn armed(journal: &JournalHandle, server: &str, name: &str, args: &Value) -> bool {
-    journal.lock().await.armed_for(server, name, args)
+    calls: &[(usize, String, Value)],
+) -> BatchVerdict {
+    journal.lock().await.claim_batch(server, calls)
 }
 
 /// A JSON response.

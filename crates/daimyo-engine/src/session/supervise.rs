@@ -1147,7 +1147,7 @@ impl Guard {
                 self.journal_prefix(),
                 crate::supervisor::JOURNAL_INTERVAL_SECS,
                 start_sequence,
-                None,
+                Vec::new(),
             )
             .await
         {

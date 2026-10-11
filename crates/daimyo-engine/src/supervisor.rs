@@ -1232,7 +1232,7 @@ impl Supervisor {
             if let Some(manifest) = crate::journal::read_manifest(&self.deps, bucket, &prefix).await
             {
                 let interrupted =
-                    crate::journal::interrupted_call(&self.deps, bucket, &manifest, None).await;
+                    crate::journal::interrupted_calls(&self.deps, bucket, &manifest, None).await;
                 restore = crate::journal::restore(&self.deps, bucket, &prefix, &manifest).await;
                 start_sequence = manifest.last_sequence + 1;
                 resume_ctx = Some(TaskResume {
@@ -1243,7 +1243,7 @@ impl Supervisor {
             } else {
                 resume_ctx = Some(TaskResume {
                     last_event: 0,
-                    interrupted: None,
+                    interrupted: Vec::new(),
                     journal: prefix.clone(),
                 });
             }
@@ -1356,7 +1356,9 @@ impl Supervisor {
                 prefix,
                 JOURNAL_INTERVAL_SECS,
                 start_sequence,
-                resume.and_then(|resume| resume.interrupted.clone()),
+                resume
+                    .map(|resume| resume.interrupted.clone())
+                    .unwrap_or_default(),
             )
             .await
         {

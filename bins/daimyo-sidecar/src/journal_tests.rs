@@ -10,9 +10,9 @@ use daimyo_archive::journal::{MANIFEST_KEY, Manifest};
 use daimyo_archive::{DEFAULT_PRESIGN_TTL, ObjectStores, SessionWorkspace, StorageConfig};
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use daimyo_types::grants::{JournalSink, SecretString};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::journal::{self, GuardAnswer, IncomingEvent, Journal};
+use crate::journal::{self, BatchVerdict, IncomingEvent, Journal, ListedAnnotations, ListedTool};
 
 /// The dev bucket the snapshot tests use.
 const BUCKET: &str = "daimyo-dev";
@@ -43,7 +43,7 @@ impl Drop for TempDir {
 }
 
 /// A sink against the dev S3 with a unique prefix.
-fn sink(prefix: &str, start_sequence: u64, guard: Option<InterruptedToolCall>) -> JournalSink {
+fn sink(prefix: &str, start_sequence: u64, guard: Vec<InterruptedToolCall>) -> JournalSink {
     let storage = StorageConfig::from_env();
     JournalSink {
         endpoint: storage.endpoint.parse().expect("the endpoint is a URL"),
@@ -67,7 +67,7 @@ fn prefix() -> String {
 async fn open(prefix: &str, start_sequence: u64, workspace: &Path) -> (Journal, TempDir) {
     let staging = TempDir::new("staging");
     let journal = Journal::open(
-        sink(prefix, start_sequence, None),
+        sink(prefix, start_sequence, Vec::new()),
         workspace.to_path_buf(),
         staging.path().to_path_buf(),
     )
@@ -296,142 +296,163 @@ async fn a_resumed_journal_continues_the_sequence_and_the_chain() {
 
 #[tokio::test]
 async fn the_guard_answers_an_unsafe_retry_as_interrupted_once() {
+    let mut call = echo_call("t1");
+    call.output = Some(json!("partial"));
+    let (mut journal, _workspace, _staging) = armed(vec![call]).await;
+    // Before the server's tools are known, the call is not known to be safe.
+    journal
+        .annotations()
+        .learn("tools", &[listed("shell", Some(false), None)]);
+    let answers = match journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]) {
+        BatchVerdict::Interrupt(answers) => answers,
+        other => panic!("an unsafe retry is interrupted, got {other:?}"),
+    };
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].0, 0,
+        "the answer names the retried call's position"
+    );
+    let result = &answers[0].1;
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"]["status"], "tool_interrupted");
+    assert_eq!(result["structuredContent"]["id"], "t1");
+    assert_eq!(result["structuredContent"]["output"], "partial");
+    // The guard stands down: the agent's own next call passes through.
+    assert_eq!(
+        journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Pass
+    );
+}
+
+#[tokio::test]
+async fn every_call_open_at_the_loss_is_guarded_once_each() {
+    // Two calls were in flight when the instance was lost: each retry is
+    // answered, and neither runs.
+    let deploy = open_call("t2", "deploy", json!({"target": "prod"}), Some("tools"));
+    let (mut journal, _workspace, _staging) = armed(vec![echo_call("t1"), deploy]).await;
+    for (name, args, id) in [
+        ("shell", echo_args(), "t1"),
+        ("deploy", json!({"target": "prod"}), "t2"),
+    ] {
+        match journal.claim_batch("tools", &[request_call(0, name, args)]) {
+            BatchVerdict::Interrupt(answers) => {
+                assert_eq!(answers[0].1["structuredContent"]["id"], id);
+            }
+            other => panic!("the {name} retry is interrupted, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Pass,
+        "the agent's own call is its decision"
+    );
+    assert_eq!(
+        journal.claim_batch(
+            "tools",
+            &[request_call(0, "deploy", json!({"target": "prod"}))]
+        ),
+        BatchVerdict::Pass
+    );
+}
+
+#[tokio::test]
+async fn a_batch_with_an_unsafe_open_call_keeps_its_safe_one_armed() {
+    let read = open_call("t1", "read", json!({"path": "a"}), Some("tools"));
+    let (mut journal, _workspace, _staging) = armed(vec![read, echo_call("t2")]).await;
+    journal.annotations().learn(
+        "tools",
+        &[
+            listed("read", Some(true), None),
+            listed("shell", None, None),
+        ],
+    );
+    let batch = [
+        request_call(0, "read", json!({"path": "a"})),
+        request_call(1, "shell", echo_args()),
+    ];
+    match journal.claim_batch("tools", &batch) {
+        BatchVerdict::Interrupt(answers) => {
+            // Only the unsafe call is answered, by its position; nothing runs.
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].0, 1);
+            assert_eq!(answers[0].1["structuredContent"]["id"], "t2");
+        }
+        other => panic!("the batch is interrupted, got {other:?}"),
+    }
+    // The safe call stayed armed: the agent's resend of it is forwarded.
+    assert_eq!(
+        journal.claim_batch("tools", &[request_call(0, "read", json!({"path": "a"}))]),
+        BatchVerdict::Forward
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_answer_is_journaled_as_the_calls_result() {
     let prefix = prefix();
     let workspace = TempDir::new("ws");
     let staging = TempDir::new("staging");
-    let call = InterruptedToolCall {
-        id: "t1".to_owned(),
-        name: "shell".to_owned(),
-        args: json!({"command": "echo hi"}),
-        server: Some("tools".to_owned()),
-        output: Some(json!("partial")),
-    };
     let mut journal = Journal::open(
-        sink(&prefix, 1, Some(call.clone())),
+        sink(&prefix, 1, vec![echo_call("t1")]),
         workspace.path().to_path_buf(),
         staging.path().to_path_buf(),
     )
     .await
     .unwrap();
+    assert!(matches!(
+        journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Interrupt(_)
+    ));
+    // The agent's next tool result flushes the answer with it.
+    journal
+        .append(vec![posted(tool_call("t2")), posted(tool_result("t2"))])
+        .await
+        .unwrap();
 
-    // Before the server's tools are known, the call is not known to be safe.
-    journal.learn(
-        "tools",
-        &[crate::journal::ListedTool {
-            name: "shell".to_owned(),
-            annotations: crate::journal::ListedAnnotations {
-                read_only_hint: Some(false),
-                idempotent_hint: None,
-            },
-        }],
-    );
-    match journal.claim("tools", "shell", &json!({"command": "echo hi"})) {
-        Some(GuardAnswer::Interrupted(result)) => {
-            assert_eq!(result["isError"], true);
-            assert_eq!(result["structuredContent"]["status"], "tool_interrupted");
-            assert_eq!(result["structuredContent"]["id"], "t1");
-            assert_eq!(result["structuredContent"]["output"], "partial");
-        }
-        _ => panic!("an unsafe retry is interrupted"),
-    }
-    // The guard stands down: the agent's own next call passes through.
-    assert!(
-        journal
-            .claim("tools", "shell", &json!({"command": "echo hi"}))
-            .is_none()
-    );
+    // The answer is the first event of the segment, so a later resume does
+    // not find t1 open.
+    let manifest = adopted(&prefix, workspace.path()).await;
+    let segment = presign(&manifest.segments[0].key).await;
+    let body = reqwest::get(segment).await.unwrap().bytes().await.unwrap();
+    let lines: Vec<daimyo_archive::journal::JournalLine> = String::from_utf8(body.to_vec())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].sequence, 1);
+    assert_eq!(lines[0].event["type"], "tool_result");
+    assert_eq!(lines[0].event["id"], "t1");
+    assert_eq!(lines[0].event["ok"], false);
+    assert_eq!(lines[2].sequence, 3);
 }
 
 #[tokio::test]
 async fn the_guard_forwards_a_read_only_retry() {
-    let prefix = prefix();
-    let workspace = TempDir::new("ws");
-    let staging = TempDir::new("staging");
-    let call = InterruptedToolCall {
-        id: "t1".to_owned(),
-        name: "read".to_owned(),
-        args: json!({"path": "a"}),
-        server: Some("tools".to_owned()),
-        output: None,
-    };
-    let mut journal = Journal::open(
-        sink(&prefix, 1, Some(call)),
-        workspace.path().to_path_buf(),
-        staging.path().to_path_buf(),
-    )
-    .await
-    .unwrap();
-    journal.learn(
-        "tools",
-        &[crate::journal::ListedTool {
-            name: "read".to_owned(),
-            annotations: crate::journal::ListedAnnotations {
-                read_only_hint: Some(true),
-                idempotent_hint: None,
-            },
-        }],
+    let call = open_call("t1", "read", json!({"path": "a"}), Some("tools"));
+    let (mut journal, _workspace, _staging) = armed(vec![call]).await;
+    journal
+        .annotations()
+        .learn("tools", &[listed("read", Some(true), None)]);
+    assert_eq!(
+        journal.claim_batch("tools", &[request_call(0, "read", json!({"path": "a"}))]),
+        BatchVerdict::Forward
     );
-    assert!(matches!(
-        journal.claim("tools", "read", &json!({"path": "a"})),
-        Some(GuardAnswer::Forward)
-    ));
 }
 
 #[tokio::test]
 async fn a_different_call_is_the_agents_own() {
-    let prefix = prefix();
-    let workspace = TempDir::new("ws");
-    let staging = TempDir::new("staging");
-    let call = InterruptedToolCall {
-        id: "t1".to_owned(),
-        name: "shell".to_owned(),
-        args: json!({"command": "echo hi"}),
-        server: Some("tools".to_owned()),
-        output: None,
-    };
-    let mut journal = Journal::open(
-        sink(&prefix, 1, Some(call)),
-        workspace.path().to_path_buf(),
-        staging.path().to_path_buf(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        journal
-            .claim("tools", "shell", &json!({"command": "echo there"}))
-            .is_none()
+    let (mut journal, _workspace, _staging) = armed(vec![echo_call("t1")]).await;
+    assert_eq!(
+        journal.claim_batch(
+            "tools",
+            &[request_call(0, "shell", json!({"command": "echo there"}))]
+        ),
+        BatchVerdict::Pass
     );
-    assert!(
-        journal
-            .claim("other", "shell", &json!({"command": "echo hi"}))
-            .is_none()
+    assert_eq!(
+        journal.claim_batch("other", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Pass
     );
-}
-
-/// A journal armed with `call`; its directories live as long as the returned guards.
-async fn armed(call: InterruptedToolCall) -> (Journal, TempDir, TempDir) {
-    let prefix = prefix();
-    let workspace = TempDir::new("ws");
-    let staging = TempDir::new("staging");
-    let journal = Journal::open(
-        sink(&prefix, 1, Some(call)),
-        workspace.path().to_path_buf(),
-        staging.path().to_path_buf(),
-    )
-    .await
-    .unwrap();
-    (journal, workspace, staging)
-}
-
-/// The interrupted `shell` call as a harness journals it, with the given name and server.
-fn interrupted_shell(name: &str, server: Option<&str>) -> InterruptedToolCall {
-    InterruptedToolCall {
-        id: "t1".to_owned(),
-        name: name.to_owned(),
-        args: json!({"command": "echo hi"}),
-        server: server.map(str::to_owned),
-        output: None,
-    }
 }
 
 #[tokio::test]
@@ -439,60 +460,103 @@ async fn an_mcp_name_is_guarded_as_the_servers_tool() {
     // Claude Code journals mcp__<server>__<tool> and Codex or omp <server>/<tool>,
     // both without a server field: the guard matches the tool the proxy sees.
     for name in ["mcp__tools__shell", "tools/shell"] {
-        let (mut journal, _workspace, _staging) = armed(interrupted_shell(name, None)).await;
+        let (mut journal, _workspace, _staging) =
+            armed(vec![open_call("t1", name, echo_args(), None)]).await;
         assert!(
             matches!(
-                journal.claim("tools", "shell", &json!({"command": "echo hi"})),
-                Some(GuardAnswer::Interrupted(_))
+                journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+                BatchVerdict::Interrupt(_)
             ),
             "{name} is guarded as tools/shell"
         );
     }
     // The same tool name on another server is the agent's own call.
-    let (mut journal, _workspace, _staging) =
-        armed(interrupted_shell("mcp__other__shell", None)).await;
-    assert!(
-        journal
-            .claim("tools", "shell", &json!({"command": "echo hi"}))
-            .is_none()
+    let (mut journal, _workspace, _staging) = armed(vec![open_call(
+        "t1",
+        "mcp__other__shell",
+        echo_args(),
+        None,
+    )])
+    .await;
+    assert_eq!(
+        journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Pass
     );
 }
 
 #[tokio::test]
 async fn an_idempotent_tool_is_forwarded_on_retry() {
-    let (mut journal, _workspace, _staging) =
-        armed(interrupted_shell("shell", Some("tools"))).await;
-    journal.learn(
-        "tools",
-        &[crate::journal::ListedTool {
-            name: "shell".to_owned(),
-            annotations: crate::journal::ListedAnnotations {
-                read_only_hint: None,
-                idempotent_hint: Some(true),
-            },
-        }],
+    let (mut journal, _workspace, _staging) = armed(vec![echo_call("t1")]).await;
+    journal
+        .annotations()
+        .learn("tools", &[listed("shell", None, Some(true))]);
+    assert_eq!(
+        journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Forward
     );
-    assert!(matches!(
-        journal.claim("tools", "shell", &json!({"command": "echo hi"})),
-        Some(GuardAnswer::Forward)
-    ));
 }
 
 #[tokio::test]
 async fn a_tool_without_hints_is_interrupted_on_retry() {
-    let (mut journal, _workspace, _staging) =
-        armed(interrupted_shell("shell", Some("tools"))).await;
-    journal.learn(
-        "tools",
-        &[crate::journal::ListedTool {
-            name: "shell".to_owned(),
-            annotations: crate::journal::ListedAnnotations::default(),
-        }],
-    );
+    let (mut journal, _workspace, _staging) = armed(vec![echo_call("t1")]).await;
+    journal
+        .annotations()
+        .learn("tools", &[listed("shell", None, None)]);
     assert!(matches!(
-        journal.claim("tools", "shell", &json!({"command": "echo hi"})),
-        Some(GuardAnswer::Interrupted(_))
+        journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
+        BatchVerdict::Interrupt(_)
     ));
+}
+
+/// One interrupted call, as a harness journals it.
+fn open_call(id: &str, name: &str, args: Value, server: Option<&str>) -> InterruptedToolCall {
+    InterruptedToolCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        args,
+        server: server.map(str::to_owned),
+        output: None,
+    }
+}
+
+/// The `shell` call of the guard tests: `echo hi` on the `tools` grant.
+fn echo_call(id: &str) -> InterruptedToolCall {
+    open_call(id, "shell", echo_args(), Some("tools"))
+}
+
+fn echo_args() -> Value {
+    json!({"command": "echo hi"})
+}
+
+/// One `tools/call` of a request, at `position`.
+fn request_call(position: usize, name: &str, args: Value) -> (usize, String, Value) {
+    (position, name.to_owned(), args)
+}
+
+/// One `tools/list` entry with its hints.
+fn listed(name: &str, read_only: Option<bool>, idempotent: Option<bool>) -> ListedTool {
+    ListedTool {
+        name: name.to_owned(),
+        annotations: ListedAnnotations {
+            read_only_hint: read_only,
+            idempotent_hint: idempotent,
+        },
+    }
+}
+
+/// A journal armed with `calls`; its directories live as long as the returned guards.
+async fn armed(calls: Vec<InterruptedToolCall>) -> (Journal, TempDir, TempDir) {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    let staging = TempDir::new("staging");
+    let journal = Journal::open(
+        sink(&prefix, 1, calls),
+        workspace.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .unwrap();
+    (journal, workspace, staging)
 }
 
 /// A stand-in S3 endpoint that refuses a PUT without a `Content-Length` with
@@ -560,7 +624,7 @@ async fn a_streamed_archive_is_sent_with_its_length() {
     let workspace = TempDir::new("ws");
     std::fs::write(workspace.path().join("notes.txt"), b"alpha").unwrap();
     let staging = TempDir::new("staging");
-    let mut at_stub = sink(&prefix, 1, None);
+    let mut at_stub = sink(&prefix, 1, Vec::new());
     at_stub.endpoint = endpoint.parse().expect("the stub is a URL");
     let mut journal = Journal::open(
         at_stub,

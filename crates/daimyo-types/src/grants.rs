@@ -76,7 +76,7 @@ impl GrantsFile {
 /// The engine writes this into the grants Secret. The sidecar streams the
 /// agent's events and the workspace's changed files to the org bucket under
 /// `prefix` as they happen; on a resumed pod the replay guard refuses a
-/// re-run of the interrupted tool call unless it is known to be safe.
+/// re-run of each tool call the crash left open unless it is known to be safe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalSink {
@@ -98,10 +98,15 @@ pub struct JournalSink {
     /// The sequence number the next journaled event gets: 1 on a first
     /// launch, the journal's committed sequence + 1 on a resume (§8.7).
     pub start_sequence: u64,
-    /// The tool call a crash interrupted, which the replay guard enforces
-    /// on this pod (§8.7); absent on a first launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_guard: Option<crate::contract::InterruptedToolCall>,
+    /// The tool calls a crash left open, which the replay guard enforces on
+    /// this pod (§8.7), each answered at most once; empty on a first launch.
+    /// A single object, as written before the list, is read as one call.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::contract::one_or_many"
+    )]
+    pub resume_guard: Vec<crate::contract::InterruptedToolCall>,
 }
 
 /// A credential the sidecar proxies on behalf of the agent (§9.1).

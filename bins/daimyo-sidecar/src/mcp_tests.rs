@@ -1097,6 +1097,14 @@ async fn streamable_http_session_over_sse_without_an_allowlist() {
 fn guard_sink(
     guard: daimyo_types::contract::InterruptedToolCall,
 ) -> daimyo_types::grants::JournalSink {
+    guard_sinks(vec![guard])
+}
+
+/// [`guard_sink`] armed with every call in `guards`, as a resume that found
+/// several calls open arms it.
+fn guard_sinks(
+    guards: Vec<daimyo_types::contract::InterruptedToolCall>,
+) -> daimyo_types::grants::JournalSink {
     let storage = daimyo_archive::StorageConfig::from_env();
     daimyo_types::grants::JournalSink {
         endpoint: storage.endpoint.parse().unwrap(),
@@ -1107,7 +1115,7 @@ fn guard_sink(
         secret_access_key: SecretString::new(storage.secret_access_key),
         interval_secs: 3600,
         start_sequence: 1,
-        resume_guard: Some(guard),
+        resume_guard: guards,
     }
 }
 
@@ -1323,6 +1331,181 @@ async fn a_call_the_annotations_say_is_read_only_is_forwarded() {
     let (status, _json, _frames) =
         rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
             .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        2,
+        "tools/list and the safe retry both reach the server"
+    );
+    let seen = upstream.requests.lock().await;
+    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn every_call_open_at_the_loss_is_answered_and_none_runs() {
+    let _workspace = GuardWorkspace::new();
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, None);
+    let second = daimyo_types::contract::InterruptedToolCall {
+        id: "t2".into(),
+        name: "browser_open".into(),
+        args: serde_json::json!({"url": "https://example.test"}),
+        server: Some("web".into()),
+        output: None,
+    };
+    grants.journal = Some(guard_sinks(vec![
+        interrupted("desktop_delete", serde_json::json!({"target": "x"})),
+        second,
+    ]));
+    let (shutdown, handle, _server) = start(grants).await;
+
+    // Each open call's retry is answered once with its own id.
+    let (status, json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json["result"]["structuredContent"]["status"],
+        "tool_interrupted"
+    );
+    assert_eq!(json["result"]["structuredContent"]["id"], "t1");
+    let (status, json, _) = rpc(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {"name": "browser_open", "arguments": {"url": "https://example.test"}},
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json["result"]["structuredContent"]["status"],
+        "tool_interrupted"
+    );
+    assert_eq!(json["result"]["structuredContent"]["id"], "t2");
+    assert_eq!(
+        upstream.request_count().await,
+        0,
+        "neither interrupted call reaches the server"
+    );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// A `tools/list` that names `desktop_delete` as read-only and `browser_open`
+/// as an ordinary tool, as a JSON answer.
+fn listed_read_only_and_plain() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"name": "desktop_delete", "annotations": {"readOnlyHint": true}}),
+        serde_json::json!({"name": "browser_open"}),
+    ]
+}
+
+#[tokio::test]
+async fn a_read_only_retry_is_forwarded_through_an_allowlist() {
+    // The grant's allowlist filters the tools/list answer, but the sidecar
+    // learns the annotations from the answer before the filter (§8.7).
+    let _workspace = GuardWorkspace::new();
+    let upstream = Arc::new(McpUpstream {
+        tools: listed_read_only_and_plain(),
+        ..McpUpstream::default()
+    });
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, Some(vec!["desktop_delete".into()]));
+    grants.journal = Some(guard_sink(interrupted(
+        "desktop_delete",
+        serde_json::json!({"target": "x"}),
+    )));
+    let (shutdown, handle, _server) = start(grants).await;
+
+    let (status, json, _) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["desktop_delete"], "the allowlist still filters");
+    let (status, _json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        2,
+        "tools/list and the safe retry both reach the server"
+    );
+    let seen = upstream.requests.lock().await;
+    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_retry_is_forwarded_when_the_list_streams_through_an_allowlist() {
+    let list_frame = Bytes::from_static(
+        br#"data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"desktop_delete","annotations":{"readOnlyHint":true}},{"name":"browser_open"}]}}
+
+"#,
+    );
+    let _workspace = GuardWorkspace::new();
+    let upstream = McpUpstream::sse(vec![list_frame]);
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, Some(vec!["desktop_delete".into()]));
+    grants.journal = Some(guard_sink(interrupted(
+        "desktop_delete",
+        serde_json::json!({"target": "x"}),
+    )));
+    let (shutdown, handle, _server) = start(grants).await;
+
+    let (status, _json, frames) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = std::str::from_utf8(&frames[0]).unwrap();
+    assert!(
+        first.contains("desktop_delete") && !first.contains("browser_open"),
+        "the streamed list is filtered: {first}"
+    );
+    let (status, _json, _) = call_desktop_delete(7).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        upstream.request_count().await,
+        2,
+        "tools/list and the safe retry both reach the server"
+    );
+    let seen = upstream.requests.lock().await;
+    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_retry_is_forwarded_when_the_list_streams_unfiltered() {
+    // No allowlist: the streamed answer is buffered to learn it (the journal
+    // needs it) and passes through unchanged.
+    let list_frame = Bytes::from_static(
+        br#"data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"desktop_delete","annotations":{"readOnlyHint":true}}]}}
+
+"#,
+    );
+    let _workspace = GuardWorkspace::new();
+    let upstream = McpUpstream::sse(vec![list_frame]);
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let mut grants = mcp_grants(&base, None);
+    grants.journal = Some(guard_sink(interrupted(
+        "desktop_delete",
+        serde_json::json!({"target": "x"}),
+    )));
+    let (shutdown, handle, _server) = start(grants).await;
+
+    let (status, _json, _) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _json, _) = call_desktop_delete(7).await;
     assert_eq!(status, StatusCode::OK);

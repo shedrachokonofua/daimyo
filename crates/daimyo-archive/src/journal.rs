@@ -51,9 +51,9 @@ pub const COMPACT_AFTER: usize = 32;
 /// State chains a manifest keeps; older ones are left to bucket retention.
 pub const CHAINS_KEPT: usize = 8;
 
-/// Event segments a manifest keeps. The engine reads only the last segment
-/// (the interrupted tool call of a crash is always in it); a fork copies the
-/// segments of the turns it takes.
+/// Event segments a manifest keeps. The engine reads them all to find the
+/// tool calls a crash left open (each one's `tool_call` with no `tool_result`
+/// in any kept segment); a fork copies the segments of the turns it takes.
 pub const SEGMENTS_KEPT: usize = 64;
 
 /// The journal manifest: the recovery point of a task or session (§8.7).
