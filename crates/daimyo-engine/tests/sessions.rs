@@ -899,6 +899,12 @@ impl Backend for RecordingBackend {
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         self.inner.locate(handle).await
     }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         self.inner.finish(handle).await
     }
@@ -1824,6 +1830,12 @@ impl Backend for FlakyBackend {
         }
         self.inner.locate(handle).await
     }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         self.inner.finish(handle).await
     }
@@ -2185,6 +2197,88 @@ async fn a_renewal_near_expiry_mints_once_and_revokes_the_set_it_replaced() {
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
 }
 
+/// A renewal changes only credentials and expiry: the journal sink and the
+/// memory sync block the launch layered onto the pod's file survive it, with
+/// the sidecar's sequence and baseline as the pod had them (§8.7, §11c.3).
+#[tokio::test]
+async fn a_renewal_keeps_the_journal_sink_and_the_memory_block() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.grant_handoff = Duration::from_millis(200);
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+
+    // The pod's file as a journaling, memory-mounting launch leaves it.
+    let handle = Handle(json!({ "task": created.id.as_str() }));
+    let journal: daimyo_types::grants::JournalSink = serde_json::from_value(json!({
+        "endpoint": "http://s3.example:9000",
+        "region": "us-east-1",
+        "bucket": "daimyo-acme",
+        "prefix": format!("sessions/p/a/{}/journal/", created.id),
+        "accessKeyId": "AKIA",
+        "secretAccessKey": "secret",
+        "intervalSecs": 5,
+        "startSequence": 42
+    }))
+    .expect("journal sink");
+    let memory: daimyo_types::memory::MemorySync = serde_json::from_value(json!({
+        "bucket": "daimyo-acme",
+        "intervalSecs": 60,
+        "mounts": [{
+            "store": "notes",
+            "dir": "/workspace/memory/notes",
+            "access": "write",
+            "prefix": "memory/notes/",
+            "baseline": [{"path": "plan.md", "sha256": "ab", "sizeBytes": 2}]
+        }]
+    }))
+    .expect("memory sync");
+    let live = backend
+        .read_grants(&handle)
+        .await
+        .expect("the pod has grants")
+        .with_journal(journal.clone())
+        .with_memory(memory.clone());
+    backend
+        .replace_grants(&handle, &live)
+        .await
+        .expect("planted");
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '10 minutes' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    until_row(&harness, &created.id, |row| {
+        row.grants_expires_at
+            .is_some_and(|at| at > chrono::Utc::now() + chrono::Duration::hours(7))
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-2"),
+        "the pod holds the renewed set"
+    );
+    let renewed = backend
+        .grants(created.id.as_str())
+        .expect("the pod holds a file");
+    assert_eq!(renewed.journal, Some(journal), "the journal sink survives");
+    assert_eq!(renewed.memory, Some(memory), "the memory block survives");
+}
+
 /// A pod that died is relaunched with one new set, and the dead pod's set
 /// is revoked once the new pod is up.
 #[tokio::test]
@@ -2481,6 +2575,12 @@ impl Backend for CountingBackend {
     }
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         self.inner.locate(handle).await
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
     }
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         self.finishes

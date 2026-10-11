@@ -1473,13 +1473,28 @@ impl Guard {
     /// it replaces is revoked after [`EngineConfig::grant_handoff`], once
     /// the kubelet has delivered the new file.
     ///
+    /// The launch layers the journal sink (§8.7) and the memory sync block
+    /// (§11c.3) onto the minted file, and a fresh mint carries neither, so
+    /// both are copied from the file the pod holds: a renewal changes only
+    /// credentials and expiry, and the sidecar's journal sequence and memory
+    /// baseline stay as they are. When the pod's file cannot be read the
+    /// renewal fails and is retried; the current set is still valid.
+    ///
     /// [`EngineConfig::grant_handoff`]: crate::EngineConfig::grant_handoff
     async fn renew_grants(&mut self) -> Result<(), String> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(());
         };
         let task = self.grants_task()?;
-        let (set, expires) = self.mint_set().await?;
+        let live = self
+            .deps
+            .backend
+            .read_grants(&handle)
+            .await
+            .map_err(|err| format!("reading the pod's grants before renewal failed: {err}"))?;
+        let (mut set, expires) = self.mint_set().await?;
+        set.file.journal = live.journal;
+        set.file.memory = live.memory;
         if let Err(err) = self.deps.backend.replace_grants(&handle, &set.file).await {
             // The pod never saw this set: it goes now, the old one stays.
             if let Ok(mut conn) = self.deps.store.engine_conn().await
