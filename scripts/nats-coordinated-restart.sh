@@ -11,9 +11,14 @@
 #
 #   scripts/nats-coordinated-restart.sh <kube-context> <namespace> <release>
 #
-# Run it after `helm upgrade` has applied the new config (the rollout stays
-# parked on OnDelete until this script deletes the pods), or let it wait: with
-# `--wait-helm` it blocks until no helm operation is in progress on the release.
+# Order matters. The new config must not roll pod by pod, so park first:
+#   1. park:    patch the StatefulSet to OnDelete (the patch this script
+#               applies; `kubectl patch statefulset <release>-nats --type merge
+#               -p '{"spec":{"updateStrategy":{"type":"OnDelete","rollingUpdate":null}}}'`)
+#   2. upgrade: `helm upgrade` WITHOUT --wait or --rollback-on-failure: both
+#               wait for a rollout that OnDelete never performs
+#   3. restart: this script with --wait-helm, which starts once helm reports
+#               the release `deployed`
 #
 #   --wipe-jetstream   also delete /data/jetstream on every pod before the
 #                      restart, for account-model changes whose old JetStream
@@ -28,7 +33,7 @@
 # `app.kubernetes.io/instance=<release>`, store at /data.
 set -euo pipefail
 
-usage() { sed -n '2,28p' "$0" >&2; exit 2; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2; }
 
 wipe=false
 yes=false
@@ -70,10 +75,15 @@ if [ "$wait_helm" = true ]; then
   log "waiting for helm release $release to finish"
   deadline=$((SECONDS + health_timeout))
   while true; do
-    status="$("${helm[@]}" status "$release" -o json 2>/dev/null | sed -n 's/.*"status": *"\([^"]*\)".*/\1/p' | head -1 || true)"
+    # `info.status` of the release (`deployed`, `failed`, `pending-upgrade`, ...).
+    # The first `"status"` in the JSON is a container's readiness, not the release's.
+    status="$("${helm[@]}" status "$release" -o json 2>/dev/null \
+      | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["status"])' 2>/dev/null || true)"
     case "$status" in
       deployed) break ;;
       failed) die "helm release $release is failed; fix it before restarting NATS" ;;
+      pending-*|uninstalling|"") ;;
+      *) die "helm release $release is '$status'; fix it before restarting NATS" ;;
     esac
     [ "$SECONDS" -lt "$deadline" ] || die "helm release $release still '$status' after ${health_timeout}s"
     sleep 5
@@ -81,7 +91,8 @@ if [ "$wait_helm" = true ]; then
 fi
 
 log "setting $sts update strategy to OnDelete"
-"${kubectl[@]}" patch statefulset "$sts" --type merge -p '{"spec":{"updateStrategy":{"type":"OnDelete"}}}' >/dev/null
+"${kubectl[@]}" patch statefulset "$sts" --type merge \
+  -p '{"spec":{"updateStrategy":{"type":"OnDelete","rollingUpdate":null}}}' >/dev/null
 
 pods=()
 while IFS= read -r pod; do
