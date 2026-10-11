@@ -337,8 +337,9 @@ natsAccounts:
 
 # -- CNPG Cluster `daimyo-pg` (spec §18.1: 2 instances, backup to S3), with the
 # `daimyo_api` / `daimyo_engine` roles (cnpg-role-secrets.yaml). Requires the
-# CloudNativePG operator in the cluster, and the superuser Secret
-# (`secrets.postgres`) to exist: the chart does not create it.
+# CloudNativePG operator in the cluster. `secrets.postgres` is referenced as
+# `superuserSecret`; a fresh cluster bootstrapped without that Secret (verified
+# on aether), so the chart neither creates nor requires it.
 cnpg:
   # -- Create the CNPG Cluster.
   enabled: true

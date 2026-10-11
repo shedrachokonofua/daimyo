@@ -2,23 +2,43 @@
 
 How a Daimyo release moves forward on a cluster. The chart is
 `deploy/helm/daimyo`; migrations live in `crates/daimyo-store/migrations` and
-are applied by `daimyo-server serve --migrate`.
+are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
+(`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
 ## Images
 
 CI pushes every deployable image tagged with the full commit SHA
 (`<registry>/<name>:<sha>`), and tags images a pipeline did not rebuild with
 that same SHA (`tag-unchanged` in `.gitlab-ci.yml`), so one SHA names a
-consistent set. Deploy by digest, not by tag: resolve each image with
-`crane digest <image>:<sha>` and set the chart values to `repository@sha256:…`
-(`image.tag`, `sidecarImage.tag`, and `config.harness.images.*`, which the
-chart already renders as digests). A tag can move; a digest cannot.
+consistent set. Deploy by digest, not by tag. Resolve each digest from the
+GitLab registry API, the way `scripts/e2e-aether.sh` does:
+
+```sh
+repo_id=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+  "projects/so%2Fdaimyo/registry/repositories?per_page=100" \
+  | python3 -c 'import json,sys; print(next(r["id"] for r in json.load(sys.stdin) if r["name"] == "daimyo-server"))')
+GITLAB_HOST=gitlab.home.shdr.ch glab api \
+  "projects/so%2Fdaimyo/registry/repositories/${repo_id}/tags/<sha>" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])'
+```
+
+`skopeo inspect --format '{{.Digest}}' docker://<registry>/<name>:<sha>` gives the
+same answer where skopeo is installed. Set the chart values to
+`repository@sha256:…` (`image.tag`, `sidecarImage.tag`, and
+`config.harness.images.*`, which the chart already renders as digests). A tag
+can move; a digest cannot. Not every SHA has every image tagged: deploy a SHA
+that CI tagged for all the images you need.
 
 ## CRDs
 
-The CRDs in `deploy/helm/daimyo/crds/` are not installed by the chart. When a
-release changes them, apply them before the upgrade, server-side, so field
-ownership stays with the apiserver and existing clusters keep working:
+The CRDs in `deploy/helm/daimyo/crds/` are installed by Helm on the first
+`helm install` unless that is run with `--skip-crds`. Clusters that manage the
+daimyo CRDs separately (aether, prod) must pass `--skip-crds`: otherwise the
+install fails with a field-ownership conflict against the existing CRDs
+(`conflict with "kubectl-client-side-apply"`).
+
+Helm never upgrades `crds/`. When a release changes a CRD, apply it before the
+upgrade, server-side, so field ownership stays with the apiserver:
 
 ```sh
 kubectl apply --server-side --force-conflicts=false \
@@ -28,28 +48,69 @@ kubectl apply --server-side --force-conflicts=false \
 CRDs only grow in `v1alpha1` (spec §18.4); a release never renames or removes a
 field the previous version still serves.
 
+## Fresh install
+
+```sh
+helm install daimyo deploy/helm/daimyo -n daimyo-system -f <env values> \
+  --skip-crds --timeout 15m
+```
+
+Before it, the Secrets the chart reads must exist (see `values.yaml`,
+`secrets.*` and `secretFiles.*`): the owner password (`secrets.postgres`
+without CNPG), the S3 credentials (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`), the LiteLLM admin key, and the OpenBao token when
+`openbao.auth` is `token`.
+
+With `cnpg.enabled`, the chart creates the `daimyo_api` and `daimyo_engine`
+role Secrets (`secrets.postgresApi` / `postgresEngine`, basic-auth, generated
+password). It does not create the superuser Secret (`secrets.postgres`), and a
+fresh cluster came up healthy without it. A cluster that enforces a storage
+class (aether's Kyverno policy does) must set `cnpg.storageClass`; the default
+`null` is rejected there.
+
+On install there is no pre-upgrade hook, because there is no database for it
+to run against yet. The **server Deployment** migrates instead: with
+`migrate.enabled` its pods run `serve --migrate` after an init container that
+waits up to 5 minutes for the database to accept connections. On a fresh CNPG
+install the `<cluster>-rw` Service exists only once the Cluster has bootstrapped
+(a minute or two), so the wait covers that gap. sqlx takes a Postgres advisory
+lock for the migration run, so replicas that start together apply the
+migrations one at a time. A failed migration crash-loops the server pods;
+`kubectl logs deploy/<release>-daimyo-server` shows the error.
+
 ## The upgrade
 
 ```sh
 helm upgrade daimyo deploy/helm/daimyo -n daimyo-system -f <env values> \
-  --atomic --timeout 10m
+  --rollback-on-failure --timeout 10m
 ```
 
-`--atomic` rolls the release back if anything in it fails. The chart's migrate
-hook (`migrate.enabled`, on by default) runs first:
+`--rollback-on-failure` rolls the release back if anything in it fails. On
+upgrades the chart's migrate hook runs first:
 
-- it is a `pre-install,pre-upgrade` Job (`<release>-daimyo-migrate`) using the
-  new server image, the rendered `daimyo.toml` and the database Secrets,
-  invoked as `serve --roles none --migrate`;
+- it is a `pre-upgrade` Job (`<fullname>-migrate`; `daimyo-migrate` in prod)
+  using the new server image, the rendered `daimyo.toml` and the database
+  Secrets, invoked as `serve --roles none --migrate`;
 - with every role off the process applies pending migrations and exits, so the
   Job mounts no NATS credentials, no OpenBao token and no ServiceAccount
   token;
-- `wait-for-db` probes the database for up to 5 minutes first, so a fresh
-  install whose CNPG Cluster is still creating its `-rw` Service succeeds
-  instead of failing immediately;
-- the Job is deleted on success (`before-hook-creation,hook-succeeded`); if it
-  fails, the upgrade fails before any server pod is touched, and `--atomic`
-  rolls the release back onto the old pods.
+- `wait-for-db` probes the database for up to 5 minutes first;
+- it makes one attempt (`backoffLimit: 0`): a failed migration is not retried
+  blindly, because a retry repeats the same failure and hides the first error;
+- on success it is deleted (`hook-succeeded`). On failure the upgrade fails
+  before any server pod is touched, and `--rollback-on-failure` restores the
+  previous release onto the old pods.
+
+When the hook fails, read its log. Helm's message ends with
+`Job Failed` and does not carry the SQL error:
+
+```sh
+kubectl -n daimyo-system logs job/daimyo-migrate --all-containers
+```
+
+The failed Job and its pod stay until `migrate.ttlSecondsAfterFinished` (one
+day by default) or the next upgrade, so there is time to read them. Fix the
+cause and upgrade again; the hook applies only the migrations not yet recorded.
 
 Once the hook succeeds the server pods roll. Then smoke-check the release:
 
@@ -72,17 +133,29 @@ and the streams created under the old `$G` account could not be loaded once
 accounts existed. The recovery was to restart all three nodes together after
 wiping the old JetStream state.
 
-For such a change, upgrade with the NATS StatefulSet held still and restart it
-as a unit:
+For such a change the StatefulSet must be parked **before** the pod template
+changes, or the new config rolls pod by pod. In this order:
 
 ```sh
+# 1. Park: OnDelete, so the upgrade does not roll the pods.
+kubectl --context <context> -n daimyo-system patch statefulset daimyo-nats \
+  --type merge \
+  -p '{"spec":{"updateStrategy":{"type":"OnDelete","rollingUpdate":null}}}'
+
+# 2. Upgrade WITHOUT --wait or --rollback-on-failure: both wait for a rollout
+#    that OnDelete never performs.
+helm upgrade daimyo deploy/helm/daimyo -n daimyo-system -f <env values>
+
+# 3. Restart as a unit. --wait-helm blocks until helm reports the release
+#    deployed, then deletes every NATS pod at once.
 scripts/nats-coordinated-restart.sh --wait-helm <context> daimyo-system daimyo
 ```
 
-The script sets the StatefulSet's update strategy to `OnDelete` (so the
-upgrade's pod-template change does not roll pods one by one), waits for Helm
-to finish, deletes every NATS pod at once, waits until each pod's monitoring
-`/healthz` reports ok, and restores `RollingUpdate`.
+Step 3 deletes every NATS pod together, waits until each pod's monitoring
+`/healthz` reports ok, and restores `RollingUpdate` (partition 0). The script
+also sets OnDelete itself, so running it without step 1 still parks the
+StatefulSet, but only after an unparked rollout may already have replaced some
+pods.
 
 When the new account model cannot load the JetStream state written by the old
 one — the `$G` case — wipe that state as part of the restart:
@@ -108,8 +181,8 @@ migration has run is therefore not a rollback — the pods crash.
 
 What does work:
 
-- **before the migrate hook succeeds**, `--atomic` restores the previous
-  release and the old pods were never stopped;
+- **before the migrate hook succeeds**, `--rollback-on-failure` restores the
+  previous release and the old pods were never stopped;
 - **after it succeeds**, roll forward. Fix the new version and upgrade again;
   the hook only applies migrations that are not yet recorded, so re-running it
   is safe.
