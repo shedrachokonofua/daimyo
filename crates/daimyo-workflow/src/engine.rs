@@ -404,7 +404,7 @@ pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Prob
 /// steps whose children settled are recorded before the next steps start.
 pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
-    let Some(run) = workflow_runs::get_for_update(&mut tx, id)
+    let Some(mut run) = workflow_runs::get_for_update(&mut tx, id)
         .await
         .map_err(into_problem)?
     else {
@@ -416,6 +416,9 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
     if run.state == WorkflowRunState::Pending {
+        // The row now says Running. Keep the loaded run in step, so a refusal
+        // finished later in this advance leaves Running, not a stale Pending
+        // that matches no row (which would strand the run with no step).
         workflow_runs::transition(
             &mut tx,
             &run.id,
@@ -427,6 +430,7 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         )
         .await
         .map_err(into_problem)?;
+        run.state = WorkflowRunState::Running;
         emit_run(
             &mut tx,
             &org,

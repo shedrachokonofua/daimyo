@@ -22,7 +22,8 @@ mod view;
 pub use admission::{AuthzSource, RunScript, WorkflowAdmission};
 pub use approvals::{Approvals, ToolApprovalSweep, ToolCall, ToolCallOutcome};
 pub use engine::{
-    WorkflowDeps, WorkflowEngine, advance_until_idle, fire_due_timers, reconcile_terminal_tasks,
+    WorkflowDeps, WorkflowEngine, advance_one, advance_until_idle, fire_due_timers,
+    reconcile_terminal_tasks,
 };
 pub use error::TriggerError;
 pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef, TaskSnapshot};

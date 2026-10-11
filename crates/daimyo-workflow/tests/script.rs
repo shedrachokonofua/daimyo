@@ -20,8 +20,8 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
 use daimyo_workflow::{
-    Approvals, CreateTaskRequest, StartWorkflow, TaskLauncher, TaskRef, WorkflowAdmission,
-    WorkflowDeps, WorkflowEngine,
+    Approvals, CreateTaskRequest, RunScript, StartWorkflow, TaskLauncher, TaskRef,
+    WorkflowAdmission, WorkflowDeps, WorkflowEngine,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1153,4 +1153,78 @@ async fn a_runner_refused_for_quota_starts_when_capacity_frees() {
     elapse(&world.store, &run).await;
     assert_eq!(world.drain(&run, 6).await, WorkflowRunState::Succeeded);
     assert_eq!(world.launcher.starts().len(), 1);
+}
+
+/// The request `:run` builds from a script named `name` (§11.5).
+fn run_request(name: &str, source: &str) -> RunScript {
+    RunScript {
+        org: ORG.parse().unwrap(),
+        project: PROJECT.parse().unwrap(),
+        name: Some(name.to_owned()),
+        source: source.to_owned(),
+        language: None,
+        input: json!({}),
+        idempotency_key: None,
+        trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+    }
+}
+
+/// Same as `a_runner_refused_for_quota_starts_when_capacity_frees`, through the
+/// `workflow-scripts:run` path (`WorkflowAdmission::run_script`), which is what
+/// the route calls.
+#[tokio::test]
+async fn a_script_run_refused_for_quota_at_start_waits_then_starts() {
+    let world = World::new(&[("workflow-runner/job", json!({"done": true}))]).await;
+    world.launcher.set_quota_full(true);
+    let run = world
+        .admission()
+        .run_script(
+            &user(),
+            run_request("quota-start", "await agent('siege/echo', {})"),
+        )
+        .await
+        .expect("run_script")
+        .id;
+    daimyo_workflow::advance_until_idle(&world.deps, &run)
+        .await
+        .expect("first advance");
+    assert_eq!(
+        step_state(&world.store, &run, "script").await,
+        Some(WorkflowStepState::Pending)
+    );
+    assert_eq!(world.launcher.quota_refusals(), 1);
+    world.launcher.set_quota_full(false);
+    elapse(&world.store, &run).await;
+    assert_eq!(world.drain(&run, 6).await, WorkflowRunState::Succeeded);
+    assert_eq!(world.launcher.starts().len(), 1);
+}
+
+/// A runner refused at run start for a reason other than quota must end the
+/// run with that reason. Before the fix the first advance's refusal was
+/// finished against the pre-transition (`pending`) run state, matched no row,
+/// and left the run `running` forever with no step.
+#[tokio::test]
+async fn a_runner_refused_at_start_fails_the_run_with_its_reason() {
+    let world = World::new(&[]).await;
+    world.launcher.refuse("workflow-runner/job");
+    let run = world
+        .admission()
+        .run_script(
+            &user(),
+            run_request("refused-start", "await agent('siege/echo', {})"),
+        )
+        .await
+        .expect("run_script")
+        .id;
+    // One advance, as the engine loop gives a claimed run: it is not re-flagged
+    // when it leaves the run with no work, so the advance must end the run.
+    daimyo_workflow::advance_one(&world.deps, &run)
+        .await
+        .expect("advance");
+    let row = world.run_row(&run).await;
+    assert_eq!(row.state, WorkflowRunState::Failed);
+    assert_eq!(
+        row.failure.as_deref(),
+        Some("input does not match the schema of job")
+    );
 }
