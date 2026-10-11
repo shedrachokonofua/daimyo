@@ -457,3 +457,90 @@ async fn a_tool_without_hints_is_interrupted_on_retry() {
         Some(GuardAnswer::Interrupted(_))
     ));
 }
+
+/// A stand-in S3 endpoint that refuses a PUT without a `Content-Length` with
+/// 411 Length Required, as RustFS does in CI. It answers a GET with 404 (no
+/// manifest yet) and every PUT that carries a length with 200.
+async fn length_enforcing_endpoint() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the stub binds");
+    let address = listener.local_addr().expect("the stub has an address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let head_end = loop {
+                    let mut chunk = [0u8; 8192];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let method = head.split_whitespace().next().unwrap_or("").to_owned();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok());
+                let status = if method == "get" {
+                    "404 Not Found"
+                } else if let Some(length) = length {
+                    let mut have = buf.len() - head_end;
+                    while have < length {
+                        let mut chunk = [0u8; 8192];
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        have += read;
+                    }
+                    "200 OK"
+                } else {
+                    "411 Length Required"
+                };
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn a_streamed_archive_is_sent_with_its_length() {
+    let endpoint = length_enforcing_endpoint().await;
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("notes.txt"), b"alpha").unwrap();
+    let staging = TempDir::new("staging");
+    let mut at_stub = sink(&prefix, 1, None);
+    at_stub.endpoint = endpoint.parse().expect("the stub is a URL");
+    let mut journal = Journal::open(
+        at_stub,
+        workspace.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    )
+    .await
+    .expect("the journal opens");
+    // The tool result flushes the events and streams the workspace archive:
+    // the stub refuses the archive PUT unless it carries a Content-Length.
+    journal
+        .append(vec![posted(tool_call("t1")), posted(tool_result("t1"))])
+        .await
+        .expect("the flush lands on an endpoint that requires a length");
+    assert_eq!(journal.manifest().last_sequence, 2);
+    assert!(
+        journal.manifest().restore_chain().is_some(),
+        "the archive was stored as the chain's base"
+    );
+}

@@ -671,8 +671,14 @@ async fn put_file(
             source,
         })?;
     // The signature names the archive's hash, so the body streams: the
-    // sidecar never holds a multi-gigabyte archive in memory.
+    // sidecar never holds a multi-gigabyte archive in memory. The length is
+    // known from the finished file, and it is sent: a chunked body is refused
+    // by some S3 servers (411 Length Required), so the PUT carries
+    // Content-Length like every other upload here.
     let mut request = bare_request(sink, Method::PUT, key, "application/zstd")?;
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(packed.bytes));
     re_sign_payload(&mut request, sink, key, &packed.sha256)?;
     *request.body_mut() = Some(reqwest::Body::wrap_stream(
         tokio_util::io::ReaderStream::new(file),
