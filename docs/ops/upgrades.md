@@ -142,8 +142,10 @@ kubectl --context <context> -n daimyo-system patch statefulset daimyo-nats \
   --type merge \
   -p '{"spec":{"updateStrategy":{"type":"OnDelete","rollingUpdate":null}}}'
 
-# 2. Upgrade WITHOUT --wait or --rollback-on-failure: both wait for a rollout
-#    that OnDelete never performs.
+# 2. Upgrade without --wait. Observed (campaign 2 S3-05): with the StatefulSet
+#    parked, `helm upgrade --wait` returned `deployed` about 7 s after it started,
+#    and no NATS pod was replaced. Helm's wait does not hold the parked rollout.
+#    Check `helm status daimyo -n daimyo-system` reports `deployed` before step 3.
 helm upgrade daimyo deploy/helm/daimyo -n daimyo-system -f <env values>
 
 # 3. Restart as a unit. --wait-helm blocks until helm reports the release
@@ -151,11 +153,17 @@ helm upgrade daimyo deploy/helm/daimyo -n daimyo-system -f <env values>
 scripts/nats-coordinated-restart.sh --wait-helm <context> daimyo-system daimyo
 ```
 
-Step 3 deletes every NATS pod together, waits until each pod's monitoring
-`/healthz` reports ok, and restores `RollingUpdate` (partition 0). The script
+Step 3 deletes every NATS pod together, waits until each pod has been replaced by
+a Ready pod and its monitoring `/healthz` reports ok, and restores `RollingUpdate`
+(partition 0). The script
 also sets OnDelete itself, so running it without step 1 still parks the
 StatefulSet, but only after an unparked rollout may already have replaced some
 pods.
+
+Helm's `deployed` after step 2 means the chart is applied, not that NATS runs the
+new config: the pods keep the old config until step 3 deletes them. The script's
+gate checks each replacement pod (new UID, Ready, then `/healthz`), so a successful
+step 3 is the signal to look for.
 
 When the new account model cannot load the JetStream state written by the old
 one — the `$G` case — wipe that state as part of the restart:
