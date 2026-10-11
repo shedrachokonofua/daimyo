@@ -1401,3 +1401,64 @@ async fn a_runner_image_that_is_not_a_digest_is_refused() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn a_mount_of_another_projects_store_is_not_ready() {
+    let store = fresh_store().await;
+    let mut tx = store.engine_tx().await.unwrap();
+    for (name, project) in [("board", "harbor"), ("notes", "marrow")] {
+        daimyo_store::memory::insert_store(
+            &mut tx,
+            org().as_str(),
+            &daimyo_store::memory::NewStore {
+                name: name.to_owned(),
+                project: project.to_owned(),
+                description: None,
+                search: false,
+                created_by: "user:ada".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // A store is project-scoped: `board` belongs to harbor, so an agent in
+    // marrow may not mount it, while its own `notes` mounts cleanly (§11c.3).
+    let mut echo = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    echo.config = None;
+    echo.memory = ["board", "notes"]
+        .into_iter()
+        .map(|store| daimyo_types::memory::MemoryMount {
+            store: store.to_owned(),
+            ..Default::default()
+        })
+        .collect();
+    let (_, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &agent_name(),
+        1,
+        &echo,
+        None,
+        &open_config(),
+    )
+    .await
+    .expect("reconcile");
+    let refused: Vec<&str> = conditions
+        .iter()
+        .filter(|condition| {
+            condition.r#type == "Ready" && condition.reason == reason::MEMORY_MOUNT_INVALID
+        })
+        .map(|condition| condition.message.as_str())
+        .collect();
+    assert_eq!(refused.len(), 1, "{conditions:?}");
+    assert!(refused[0].contains("board"), "{refused:?}");
+    assert!(
+        conditions
+            .iter()
+            .any(|c| c.r#type == "Ready" && c.status == "False"),
+        "{conditions:?}"
+    );
+}

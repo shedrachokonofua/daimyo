@@ -66,6 +66,9 @@ pub mod reason {
     pub const DUPLICATE_MEMORY_STORE: &str = "DuplicateMemoryStore";
     /// An agent attaches more memory stores than §17 allows.
     pub const MEMORY_LIMIT: &str = "MemoryLimit";
+    /// A memory mount names a store another project owns: a store is
+    /// project-scoped, so a mount names one in the agent's own project (§11c.3).
+    pub const MEMORY_MOUNT_INVALID: &str = "MemoryMountInvalid";
     /// An `Agent` takes the name of a built-in platform agent (§11.5).
     pub const RESERVED_AGENT_NAME: &str = "ReservedAgentName";
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
@@ -121,6 +124,8 @@ pub enum ConditionReason {
     DuplicateMemoryStore,
     /// An agent attaches more memory stores than §17 allows.
     MemoryLimit,
+    /// A memory mount names a store another project owns (§11c.3).
+    MemoryMountInvalid,
     /// An `Agent` takes the name of a built-in platform agent (§11.5).
     ReservedAgentName,
 }
@@ -149,6 +154,7 @@ impl ConditionReason {
             Self::MemoryStoreInvalid => reason::MEMORY_STORE_INVALID,
             Self::DuplicateMemoryStore => reason::DUPLICATE_MEMORY_STORE,
             Self::MemoryLimit => reason::MEMORY_LIMIT,
+            Self::MemoryMountInvalid => reason::MEMORY_MOUNT_INVALID,
             Self::ReservedAgentName => reason::RESERVED_AGENT_NAME,
         }
     }

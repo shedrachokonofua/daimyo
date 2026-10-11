@@ -462,6 +462,16 @@ async fn seed(store: &Store, issuer: &Url) {
         &[write_mount("notes")],
     )
     .await;
+    // An agent of marrow whose revision mounts a store of harbor: the routes
+    // refuse it whatever its revision says, since a store is project-scoped.
+    seed_agent(
+        &mut tx,
+        PROJECT,
+        "harbor-scribe",
+        OPERATION,
+        &[write_mount("board")],
+    )
+    .await;
     seed_agent(
         &mut tx,
         DREAMER_PROJECT,
@@ -1598,6 +1608,69 @@ async fn a_store_of_a_project_that_does_not_exist_is_refused() {
         .call(request("GET", &store_url("orphan"), Some(&token), None))
         .await;
     assert_problem(missing, StatusCode::NOT_FOUND, "not-found").await;
+}
+
+#[tokio::test]
+async fn a_task_reaches_no_store_of_another_project() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    daimyo_store::memory::insert_store(
+        &mut tx,
+        ORG,
+        &daimyo_store::memory::NewStore {
+            name: "board".to_owned(),
+            project: "harbor".to_owned(),
+            description: None,
+            search: false,
+            created_by: "user:bob".to_owned(),
+        },
+    )
+    .await
+    .expect("the store row is written");
+    tx.commit().await.expect("the store commits");
+    write_doc(&fixture, &token, "board", "todo.md", "harbor's list").await;
+
+    // The agent's revision mounts `board`, yet the task reaches none of it.
+    let task = fixture
+        .task_token(PROJECT, "harbor-scribe", OPERATION)
+        .await;
+    let read = fixture
+        .call(request("GET", &store_url("board"), Some(&task), None))
+        .await;
+    assert_problem(read, StatusCode::FORBIDDEN, "policy-denied").await;
+    let document = fixture
+        .call(request(
+            "GET",
+            &memory_url("board", "todo.md"),
+            Some(&task),
+            None,
+        ))
+        .await;
+    assert_problem(document, StatusCode::FORBIDDEN, "policy-denied").await;
+    let write = fixture
+        .call(raw_request(
+            "PUT",
+            &memory_url("board", "todo.md"),
+            &task,
+            b"nope".to_vec(),
+        ))
+        .await;
+    assert_problem(write, StatusCode::FORBIDDEN, "policy-denied").await;
+    let sync = fixture
+        .call(request(
+            "POST",
+            "/v1/memory-stores/board:sync",
+            Some(&task),
+            Some(json!({ "changes": [{ "path": "todo.md", "deleted": true }] })),
+        ))
+        .await;
+    assert_problem(sync, StatusCode::FORBIDDEN, "policy-denied").await;
 }
 
 #[tokio::test]

@@ -1052,6 +1052,19 @@ pub async fn resolve_mounts(
         )
         .await
         .map_err(|err| err.to_string())?;
+        // The store is created on first use in the agent's project (§11c.3);
+        // one that already exists belongs to a project, which must be this one.
+        let row = rows::get_store(&mut tx, org.as_str(), &mount.store)
+            .await
+            .map_err(|err| err.to_string())?;
+        if let Some(row) = row
+            && row.project != project.as_str()
+        {
+            return Err(format!(
+                "memory store {} belongs to project {}, not {project}",
+                mount.store, row.project
+            ));
+        }
     }
     let mut fetch: Vec<serde_json::Value> = Vec::new();
     let mut sync_mounts = Vec::new();
@@ -1560,6 +1573,18 @@ async fn authorize_store(
     context: &AuthzContext,
     request_id: Option<&str>,
 ) -> Result<(), Problem> {
+    // A task reaches only the stores of its own project, whatever its revision
+    // mounts: a store is project-scoped (§11c.3).
+    if let Principal::Task {
+        project: task_project,
+        ..
+    } = principal
+        && task_project.as_str() != project
+    {
+        return Err(denied(&format!(
+            "{action} on memory store {name} is not permitted"
+        )));
+    }
     let authorizer = deps.authz.authorizer(org).await?;
     let decision = authorizer
         .authorize(

@@ -228,6 +228,7 @@ async fn mirror_agent(
         compile_revision(agent, contents.as_ref(), schemas, &config.harness_images).await;
     let mut spec_failures = crate::cel::validate_agent_cel(agent);
     spec_failures.extend(crate::schedules::conditions(&agent.schedules, true));
+    spec_failures.extend(memory_mount_conditions(&mut tx, org, agent).await?);
     // Grant secrets stay inside the org's OpenBao path (§7.5); the broker
     // refuses the same paths again at mint.
     let openbao_path = daimyo_store::orgs::openbao_path(&mut tx, org.as_str()).await?;
@@ -411,6 +412,38 @@ async fn mirror_agent(
     upsert_endpoints(&mut tx, org.as_str(), agent_name.as_str(), &agent.endpoints).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok((outcome, conditions))
+}
+
+/// The memory mounts that name a store another project owns (§11c.3).
+///
+/// A store is project-scoped: the first agent that mounts a name creates it in
+/// that agent's project, so a later agent in another project may not attach
+/// it. Such a mount is `Ready=False` with reason `MemoryMountInvalid`.
+async fn memory_mount_conditions(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    agent: &AgentSpec,
+) -> Result<Vec<Condition>, ControllerError> {
+    let mut failures = Vec::new();
+    for mount in &agent.memory {
+        // A name that is no valid store is `MemoryStoreInvalid`, reported by compile.
+        let Ok(name) = daimyo_types::memory::validate_store(&mount.store) else {
+            continue;
+        };
+        let Some(row) = daimyo_store::memory::get_store(conn, org.as_str(), &name).await? else {
+            continue;
+        };
+        if row.project != agent.project.as_str() {
+            failures.push(compile::not_ready(
+                compile::ConditionReason::MemoryMountInvalid,
+                format!(
+                    "memory store {name} belongs to project {}; an agent in {} may mount only its own project's stores (§11c.3)",
+                    row.project, agent.project
+                ),
+            ));
+        }
+    }
+    Ok(failures)
 }
 
 /// Mirrors the built-in runner onto `image` in `org` (§11.5).

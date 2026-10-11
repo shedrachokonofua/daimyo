@@ -4684,3 +4684,34 @@ async fn a_mount_creates_its_store_in_the_agents_project_on_first_use() {
         .expect("the store is created on first use");
     assert_eq!(row.project, harness.project.as_str());
 }
+
+#[tokio::test]
+async fn a_mount_of_another_projects_store_fails_the_launch() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::memory::insert_store(
+        &mut tx,
+        harness.org.as_str(),
+        &daimyo_store::memory::NewStore {
+            name: "board".to_owned(),
+            project: "harbor".to_owned(),
+            description: None,
+            search: false,
+            created_by: "user:ada".to_owned(),
+        },
+    )
+    .await
+    .expect("the store row is written");
+    tx.commit().await.expect("commit");
+    let error = daimyo_engine::memory::resolve_mounts(
+        &deps,
+        &harness.org,
+        &harness.project,
+        &[memory_mount("board")],
+        Some("user:ada"),
+    )
+    .await
+    .expect_err("a store of another project is not mounted");
+    assert!(error.contains("harbor"), "{error}");
+}
