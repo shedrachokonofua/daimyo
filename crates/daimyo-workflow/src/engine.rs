@@ -11,6 +11,7 @@
 //! A crash resumes from the last committed step: a step that already has a
 //! task, approval or timer is reconciled instead of started again.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,9 +23,9 @@ use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunRow, Workflow
 use daimyo_store::workflow_steps::{self, NewWorkflowStep, WorkflowStepRow, WorkflowStepState};
 use daimyo_store::workflows;
 use daimyo_store::{LockKey, Store};
-use daimyo_types::crd::{StepKind, WorkflowSpec, WorkflowStep};
+use daimyo_types::crd::{AgentStep, StepKind, WorkflowSpec, WorkflowStep};
 use daimyo_types::events::CloudEvent;
-use daimyo_types::ids::{OrgName, ProjectName, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
@@ -37,7 +38,7 @@ use tracing::{info, warn};
 use crate::error::into_problem;
 use crate::events::{emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
-use crate::launcher::{self, CreateTaskRequest, TaskLauncher};
+use crate::launcher::{self, CreateTaskRequest, TaskLauncher, TaskRef};
 use crate::script;
 
 /// How many workflow runs one advance round claims.
@@ -48,6 +49,12 @@ const TIMER_BATCH: i64 = 32;
 const LEASE: Duration = Duration::from_secs(30);
 /// How often the loops poll when idle.
 const POLL: Duration = Duration::from_millis(200);
+
+/// The first wait before a quota-refused `agent` step asks admission again;
+/// each later refusal doubles the wait, up to `QUOTA_RETRY_MAX_SECS` (§8.3).
+const QUOTA_RETRY_MIN_SECS: i64 = 1;
+/// The longest wait between admission retries of a quota-refused `agent` step.
+const QUOTA_RETRY_MAX_SECS: i64 = 15;
 
 /// Services the workflow engine is wired with.
 pub struct WorkflowDeps {
@@ -673,6 +680,245 @@ async fn arm_retry_timer(
     .map_err(into_problem)
 }
 
+/// One `agent` step attempt's evaluated request.
+struct AgentCall {
+    agent: AgentName,
+    operation: OperationName,
+    input: Value,
+    endpoint: Option<String>,
+}
+
+/// Evaluates an `agent` step's expressions in the scope of `path` and parses
+/// its agent and operation names.
+fn agent_call(
+    run_input: &Value,
+    indexed: &BTreeMap<String, WorkflowStepRow>,
+    path: &str,
+    agent: &AgentStep,
+) -> Result<AgentCall, String> {
+    let scope = graph::scope_at(run_input, indexed, path)?;
+    let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))?;
+    let endpoint = match &agent.endpoint {
+        Some(source) => Some(graph::eval_string(
+            source,
+            &scope,
+            &format!("{path}.agent.endpoint"),
+        )?),
+        None => None,
+    };
+    Ok(AgentCall {
+        agent: agent
+            .agent
+            .parse()
+            .map_err(|err| format!("{path}.agent.agent: {err}"))?,
+        operation: agent
+            .operation
+            .parse()
+            .map_err(|err| format!("{path}.agent.operation: {err}"))?,
+        input,
+        endpoint,
+    })
+}
+
+/// Asks task admission to start attempt `attempt` of the `agent` step at `path`.
+async fn start_agent(
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    path: &str,
+    call: &AgentCall,
+    attempt: i32,
+) -> Result<TaskRef, Problem> {
+    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
+    let project: ProjectName = run.project.parse().map_err(into_problem)?;
+    let principal = workflow_principal(run)?;
+    deps.tasks
+        .start_task(
+            &principal,
+            CreateTaskRequest {
+                org,
+                project,
+                agent: call.agent.clone(),
+                operation: call.operation.clone(),
+                input: call.input.clone(),
+                endpoint: call.endpoint.clone(),
+                idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
+                trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+            },
+        )
+        .await
+}
+
+/// When the next admission of a refused step is due. The first refusal waits
+/// the minimum; each later one doubles the previous wait up to the maximum.
+/// Nothing waits past the run's deadline, so the run still times out on time.
+fn next_admission_at(
+    now: DateTime<Utc>,
+    previous: Option<&timers::TimerRow>,
+    deadline: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    let floor = chrono::Duration::seconds(QUOTA_RETRY_MIN_SECS);
+    let cap = chrono::Duration::seconds(QUOTA_RETRY_MAX_SECS);
+    let wait = match previous {
+        None => floor,
+        Some(timer) => ((timer.due_at - timer.created_at).max(floor) * 2).min(cap),
+    };
+    let due = now + wait;
+    deadline.map_or(due, |deadline| due.min(deadline))
+}
+
+/// Keeps an `agent` step pending after task admission refused it for the org's
+/// quota (§8.2). The attempt holds no task; its timer wakes the run to ask
+/// admission again. `pending` is the row a refused retry already holds, or
+/// `None` for the first refusal, which inserts it.
+#[allow(clippy::too_many_arguments)]
+async fn defer_agent(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    step_id: &str,
+    attempt: i32,
+    call: &AgentCall,
+    problem: &Problem,
+    pending: Option<&WorkflowStepRow>,
+) -> Result<(), Problem> {
+    let error = problem
+        .detail
+        .clone()
+        .unwrap_or_else(|| problem.title.clone());
+    let previous = match pending.and_then(|row| row.timer_id.as_deref()) {
+        Some(id) => timers::get(conn, id).await.map_err(into_problem)?,
+        None => None,
+    };
+    let timer_id = ulid::Ulid::generate().to_string();
+    let due_at = next_admission_at(Utc::now(), previous.as_ref(), run.deadline);
+    timers::insert(
+        conn,
+        &timer_id,
+        &run.org_id,
+        due_at,
+        KIND_WORKFLOW_STEP,
+        &format!("{}/{path}", run.id),
+    )
+    .await
+    .map_err(into_problem)?;
+    if pending.is_some() {
+        workflow_steps::defer(conn, &run.id, path, attempt, &timer_id, &error)
+            .await
+            .map_err(into_problem)?;
+        return Ok(());
+    }
+    workflow_steps::insert_pending(
+        conn,
+        &NewWorkflowStep {
+            workflow_run_id: run.id.clone(),
+            org: run.org_id.clone(),
+            step_path: path.to_owned(),
+            step_id: step_id.to_owned(),
+            step_type: "agent".to_owned(),
+            input: Some(call.input.clone()),
+            task_id: None,
+            approval_id: None,
+            timer_id: Some(timer_id),
+            endpoint: call.endpoint.clone(),
+        },
+        attempt,
+        &error,
+    )
+    .await
+    .map_err(into_problem)?;
+    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
+    let project: ProjectName = run.project.parse().map_err(into_problem)?;
+    emit_step(
+        conn,
+        &org,
+        &project,
+        &run.workflow,
+        &run.id,
+        path,
+        "agent",
+        "pending",
+        attempt,
+        None,
+        Some(&error),
+    )
+    .await
+}
+
+/// Asks admission again for a `pending` `agent` step once its timer is due
+/// (§8.2). Returns whether the attempt moved on (it started, or it failed), so
+/// the advance re-evaluates the run. A refusal that is not a quota fails the
+/// attempt, so retry and `onFailure` apply; an unavailable store is returned
+/// so the advance is retried.
+async fn retry_deferred_agent(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    rows: &[WorkflowStepRow],
+    row: &WorkflowStepRow,
+) -> Result<bool, Problem> {
+    let Some(timer_id) = row.timer_id.as_deref() else {
+        return Ok(false);
+    };
+    let Some(timer) = timers::get(conn, timer_id).await.map_err(into_problem)? else {
+        return Ok(false);
+    };
+    if timer.fired_at.is_none() && timer.due_at > Utc::now() {
+        return Ok(false);
+    }
+    let Some(step) = graph::find_step(spec, &row.step_path) else {
+        return Ok(false);
+    };
+    let StepKind::Agent(agent) = &step.kind else {
+        return Ok(false);
+    };
+    let indexed = graph::index_steps(rows);
+    let call = match agent_call(&run.input, &indexed, &row.step_path, agent) {
+        Ok(call) => call,
+        Err(error) => {
+            fail_step(conn, run, row, &error).await?;
+            return Ok(true);
+        }
+    };
+    match start_agent(deps, run, &row.step_path, &call, row.attempt).await {
+        Ok(started) => {
+            let endpoint = call.endpoint.clone().unwrap_or_else(|| "stable".to_owned());
+            workflow_steps::admit(
+                conn,
+                &run.id,
+                &row.step_path,
+                row.attempt,
+                started.id.as_str(),
+                &endpoint,
+            )
+            .await
+            .map_err(into_problem)?;
+            emit_step_state(conn, run, row, "running", None, None).await?;
+            Ok(true)
+        }
+        Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
+            defer_agent(
+                conn,
+                run,
+                &row.step_path,
+                &row.step_id,
+                row.attempt,
+                &call,
+                &problem,
+                Some(row),
+            )
+            .await?;
+            Ok(false)
+        }
+        Err(problem) if problem.kind == ProblemKind::Unavailable => Err(problem),
+        Err(problem) => {
+            let error = problem.detail.unwrap_or(problem.title);
+            fail_step(conn, run, row, &error).await?;
+            Ok(true)
+        }
+    }
+}
+
 pub(crate) async fn load_spec(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
@@ -708,6 +954,15 @@ async fn reconcile(
 ) -> Result<bool, Problem> {
     let mut changed = false;
     for row in rows {
+        if row.state == WorkflowStepState::Pending {
+            // A refused agent step waits here until its admission timer is due (§8.2).
+            if step_timed_out(conn, run, spec, row, orphans).await?
+                || retry_deferred_agent(conn, deps, run, spec, rows, row).await?
+            {
+                changed = true;
+            }
+            continue;
+        }
         if row.state != WorkflowStepState::Running {
             continue;
         }
@@ -972,8 +1227,6 @@ async fn start_step(
     step: &WorkflowStep,
     attempt: i32,
 ) -> Result<(), StartError> {
-    let org: OrgName = run.org_id.parse().map_err(into_problem)?;
-    let project: ProjectName = run.project.parse().map_err(into_problem)?;
     let rows = workflow_steps::list_by_run(conn, &run.id)
         .await
         .map_err(into_problem)?;
@@ -995,56 +1248,35 @@ async fn start_step(
     }
     match &step.kind {
         StepKind::Agent(agent) => {
-            let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))
-                .map_err(StartError::Step)?;
-            let endpoint = match &agent.endpoint {
-                Some(source) => Some(
-                    graph::eval_string(source, &scope, &format!("{path}.agent.endpoint"))
-                        .map_err(StartError::Step)?,
-                ),
-                None => None,
-            };
-            let key = launcher::idempotency_key(&run.id, path, attempt);
-            let principal = workflow_principal(run)?;
-            let started = deps
-                .tasks
-                .start_task(
-                    &principal,
-                    CreateTaskRequest {
-                        org: org.clone(),
-                        project: project.clone(),
-                        agent: agent.agent.parse().map_err(|err| {
-                            StartError::Step(format!("{path}.agent.agent: {err}"))
-                        })?,
-                        operation: agent.operation.parse().map_err(|err| {
-                            StartError::Step(format!("{path}.agent.operation: {err}"))
-                        })?,
-                        input: input.clone(),
-                        endpoint: endpoint.clone(),
-                        idempotency_key: key,
-                        trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
-                    },
-                )
-                .await
-                .map_err(admission_error)?;
-            // Admission's default endpoint (§8.2) when the step names none.
-            let started_endpoint = endpoint.unwrap_or_else(|| "stable".to_owned());
-            insert_step(
-                conn,
-                run,
-                path,
-                &step.id,
-                "agent",
-                attempt,
-                Some(input),
-                Some(StepTask {
-                    id: started.id.to_string(),
-                    endpoint: started_endpoint,
-                }),
-                None,
-                None,
-            )
-            .await?;
+            let call = agent_call(&run.input, &indexed, path, agent).map_err(StartError::Step)?;
+            match start_agent(deps, run, path, &call, attempt).await {
+                Ok(started) => {
+                    // Admission's default endpoint (§8.2) when the step names none.
+                    let started_endpoint =
+                        call.endpoint.clone().unwrap_or_else(|| "stable".to_owned());
+                    insert_step(
+                        conn,
+                        run,
+                        path,
+                        &step.id,
+                        "agent",
+                        attempt,
+                        Some(call.input.clone()),
+                        Some(StepTask {
+                            id: started.id.to_string(),
+                            endpoint: started_endpoint,
+                        }),
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+                // A quota refusal is transient (§8.2): the step waits, pending, for capacity.
+                Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
+                    defer_agent(conn, run, path, &step.id, attempt, &call, &problem, None).await?;
+                }
+                Err(problem) => return Err(admission_error(problem)),
+            }
         }
         StepKind::Approval(approval) => {
             let title =

@@ -86,6 +86,10 @@ struct FakeInner {
     refused: Vec<String>,
     /// Tasks canceled through [`TaskLauncher::cancel_task`].
     canceled: Vec<String>,
+    /// While set, task admission refuses every new start as over the org's quota (429).
+    quota_full: bool,
+    /// How many starts quota admission refused.
+    quota_refusals: usize,
 }
 
 struct FakeTask {
@@ -107,6 +111,8 @@ impl FakeLauncher {
                 starts: Vec::new(),
                 refused: Vec::new(),
                 canceled: Vec::new(),
+                quota_full: false,
+                quota_refusals: 0,
             }),
         })
     }
@@ -163,6 +169,16 @@ impl FakeLauncher {
     fn canceled(&self) -> Vec<String> {
         self.inner.lock().expect("lock").canceled.clone()
     }
+
+    /// Makes task admission refuse every new start as over the org's quota.
+    fn set_quota_full(&self, full: bool) {
+        self.inner.lock().expect("lock").quota_full = full;
+    }
+
+    /// How many starts quota admission has refused.
+    fn quota_refusals(&self) -> usize {
+        self.inner.lock().expect("lock").quota_refusals
+    }
 }
 
 #[async_trait]
@@ -180,6 +196,14 @@ impl TaskLauncher for FakeLauncher {
         }
         let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
+        if inner.quota_full {
+            inner.quota_refusals += 1;
+            return Err(Problem::new(ProblemKind::QuotaExceeded)
+                .with_detail("10 org tasks are active, the limit is 10")
+                .with_extra("limit", json!(10))
+                .with_extra("scope", json!("org"))
+                .with_extra("retry_after", json!(30)));
+        }
         if inner.refused.contains(&key) {
             return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
                 "input does not match the schema of {}",
@@ -1848,6 +1872,90 @@ async fn an_admission_refusal_fails_the_step_after_its_retries() {
         run_row(&world.store, &id).await.failure.as_deref(),
         Some("steps.work: input does not match the schema of strict")
     );
+}
+
+#[tokio::test]
+async fn a_quota_refusal_keeps_the_agent_step_pending_until_capacity_frees() {
+    let world = World::new(&[("siege/attack", json!({"findings": []}))]).await;
+    world.launcher.set_quota_full(true);
+    world
+        .mirror("quota", spec(json!([agent("work", "attack", "{}")])))
+        .await;
+    let id = world.start("quota", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("first advance");
+    // The refusal waits as a pending step: the run keeps running, the error is recorded.
+    let first = step_row(&world.store, &id, "steps.work").await;
+    assert_eq!(first.state, WorkflowStepState::Pending);
+    assert_eq!(
+        first.error.as_deref(),
+        Some("10 org tasks are active, the limit is 10")
+    );
+    assert_eq!(world.launcher.quota_refusals(), 1);
+    assert_eq!(
+        run_row(&world.store, &id).await.state,
+        WorkflowRunState::Running
+    );
+
+    // Backoff has not elapsed: another advance does not ask admission again.
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("advance before backoff");
+    assert_eq!(world.launcher.quota_refusals(), 1);
+
+    // The backoff passes while capacity is still full: refused again, still pending.
+    elapse(&world.store, &id).await;
+    assert_eq!(world.drain(&id, 2).await, WorkflowRunState::Running);
+    assert_eq!(world.launcher.quota_refusals(), 2);
+    assert_eq!(
+        step_row(&world.store, &id, "steps.work").await.state,
+        WorkflowStepState::Pending
+    );
+
+    // Capacity frees and the backoff passes: the step starts and the run succeeds.
+    world.launcher.set_quota_full(false);
+    elapse(&world.store, &id).await;
+    assert_eq!(world.drain(&id, 6).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_state(&world.store, &id, "steps.work").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+    assert_eq!(world.launcher.starts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_quota_deferred_step_ends_with_the_run_deadline() {
+    let world = World::new(&[]).await;
+    world.launcher.set_quota_full(true);
+    world
+        .mirror(
+            "quota-deadline",
+            spec(json!([agent("work", "attack", "{}")])),
+        )
+        .await;
+    let id = world.start("quota-deadline", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("first advance");
+    assert_eq!(
+        step_state(&world.store, &id, "steps.work").await,
+        Some(WorkflowStepState::Pending)
+    );
+    // The run's deadline passes while the step waits: the run times out and the step is canceled.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE workflow_runs SET deadline = now() - interval '1 second' WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .expect("deadline");
+    tx.commit().await.expect("commit");
+    assert_eq!(world.drain(&id, 4).await, WorkflowRunState::TimedOut);
+    assert_eq!(
+        step_state(&world.store, &id, "steps.work").await,
+        Some(WorkflowStepState::Canceled)
+    );
+    assert_eq!(world.launcher.quota_refusals(), 1);
 }
 
 #[tokio::test]

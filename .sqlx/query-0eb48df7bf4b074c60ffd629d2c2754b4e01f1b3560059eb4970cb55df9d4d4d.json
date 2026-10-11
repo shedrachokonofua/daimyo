@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE workflow_steps\n        SET timer_id = $4::text, error = $5::text, updated_at = now()\n        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3\n          AND state = 'pending'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0eb48df7bf4b074c60ffd629d2c2754b4e01f1b3560059eb4970cb55df9d4d4d"
+}

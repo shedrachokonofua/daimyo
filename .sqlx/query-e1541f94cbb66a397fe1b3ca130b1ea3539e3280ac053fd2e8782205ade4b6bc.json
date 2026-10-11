@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE workflow_steps\n        SET state = 'canceled', error = $2::text, ended_at = now(),\n            updated_at = now()\n        WHERE workflow_run_id = $1 AND state = 'running'\n        RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state,\n                  attempt, input, output, error, task_id, approval_id, timer_id,\n                  started_at, ended_at, updated_at\n        ",
+  "query": "\n        UPDATE workflow_steps\n        SET state = 'canceled', error = $2::text, ended_at = now(),\n            updated_at = now()\n        WHERE workflow_run_id = $1 AND state IN ('running', 'pending')\n        RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state,\n                  attempt, input, output, error, task_id, approval_id, timer_id,\n                  started_at, ended_at, updated_at\n        ",
   "describe": {
     "columns": [
       {
@@ -205,5 +205,5 @@
       false
     ]
   },
-  "hash": "108b99057de5a0ae9f6cd00b648e2a9453c567323f9773015d07684bd32d9ae8"
+  "hash": "e1541f94cbb66a397fe1b3ca130b1ea3539e3280ac053fd2e8782205ade4b6bc"
 }

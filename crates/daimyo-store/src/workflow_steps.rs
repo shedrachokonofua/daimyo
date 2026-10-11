@@ -189,6 +189,95 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
     Ok(())
 }
 
+/// Inserts an `agent` step attempt that task admission refused for the org's
+/// quota (§8.2): it waits `pending`, with no task, until `timer_id` fires.
+pub async fn insert_pending(
+    conn: &mut PgConnection,
+    step: &NewWorkflowStep,
+    attempt: i32,
+    error: &str,
+) -> Result<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO workflow_steps (
+            workflow_run_id, org_id, step_path, step_id, step_type, state,
+            attempt, input, timer_id, endpoint, error
+        )
+        VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10::text)
+        "#,
+        step.workflow_run_id,
+        step.org,
+        step.step_path,
+        step.step_id,
+        step.step_type,
+        attempt,
+        step.input,
+        step.timer_id,
+        step.endpoint,
+        error
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records another refusal of a pending attempt: `timer_id` wakes its next
+/// admission. Returns `false` when the attempt is no longer `pending`.
+pub async fn defer(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    timer_id: &str,
+    error: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE workflow_steps
+        SET timer_id = $4::text, error = $5::text, updated_at = now()
+        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
+          AND state = 'pending'
+        "#,
+        workflow_run_id,
+        step_path,
+        attempt,
+        timer_id,
+        error
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Admits a pending attempt: from now on it runs `task_id` on `endpoint`.
+/// Returns `false` when the attempt is no longer `pending`.
+pub async fn admit(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    task_id: &str,
+    endpoint: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE workflow_steps
+        SET state = 'running', task_id = $4::text, endpoint = $5::text,
+            timer_id = NULL, error = NULL, updated_at = now()
+        WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
+          AND state = 'pending'
+        "#,
+        workflow_run_id,
+        step_path,
+        attempt,
+        task_id,
+        endpoint
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Reads one step attempt.
 pub async fn get(
     conn: &mut PgConnection,
@@ -281,7 +370,7 @@ pub async fn fail(
         SET state = 'failed', error = $4::text, ended_at = now(),
             updated_at = now()
         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
-          AND state = 'running'
+          AND state IN ('running', 'pending')
         "#,
         workflow_run_id,
         step_path,
@@ -305,7 +394,7 @@ pub async fn cancel_running(
         UPDATE workflow_steps
         SET state = 'canceled', error = $2::text, ended_at = now(),
             updated_at = now()
-        WHERE workflow_run_id = $1 AND state = 'running'
+        WHERE workflow_run_id = $1 AND state IN ('running', 'pending')
         RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state,
                   attempt, input, output, error, task_id, approval_id, timer_id,
                   started_at, ended_at, updated_at
