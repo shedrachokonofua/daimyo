@@ -39,6 +39,10 @@ use daimyo_a2a::{
 use futures::StreamExt;
 /// JSON-RPC code for an internal failure (no protocol constant exists).
 const CODE_INTERNAL_ERROR: i64 = -32603;
+/// JSON-RPC implementation-defined server error for a refused quota: the
+/// caller asked for nothing invalid, so it is not `-32602` (no protocol
+/// constant exists; the `quota-exceeded` problem rides in `data`).
+const CODE_QUOTA_EXCEEDED: i64 = -32000;
 use daimyo_config::CompiledRevision;
 use daimyo_engine::CreateTask;
 use daimyo_store::{a2a_contexts, agents, endpoints, revisions};
@@ -1274,8 +1278,9 @@ fn rpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Respon
 /// Authentication and authorization failures keep their meaning across the
 /// bindings: unauthenticated is `-32600` (the request cannot be served as
 /// made), policy-denied is a task-level refusal, missing tasks are
-/// task-not-found, and everything else is invalid-params or an internal
-/// error carried in `data`.
+/// task-not-found, a refused quota is the server error `-32000`, and
+/// everything else is invalid-params or an internal error. Each carries the
+/// problem document in `data`, so the `quota-exceeded` type survives.
 fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
     let (code, message) = match problem.kind {
         ProblemKind::Unauthenticated => (
@@ -1309,12 +1314,19 @@ fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
                 .clone()
                 .unwrap_or_else(|| "invalid input".to_owned()),
         ),
-        ProblemKind::QuotaExceeded | ProblemKind::BudgetExceeded => (
-            CODE_INVALID_PARAMS,
+        ProblemKind::QuotaExceeded => (
+            CODE_QUOTA_EXCEEDED,
             problem
                 .detail
                 .clone()
                 .unwrap_or_else(|| "quota exceeded".to_owned()),
+        ),
+        ProblemKind::BudgetExceeded => (
+            CODE_INVALID_PARAMS,
+            problem
+                .detail
+                .clone()
+                .unwrap_or_else(|| "budget exceeded".to_owned()),
         ),
         ProblemKind::Unavailable | ProblemKind::Internal => (
             CODE_INTERNAL_ERROR,
@@ -1339,4 +1351,44 @@ fn problem_detail(problem: &Problem) -> Value {
         "detail": problem.detail,
         "extra": extra,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `error` member of the JSON-RPC answer `problem` maps to.
+    async fn rpc_error_of(problem: &Problem) -> Value {
+        let response = rpc_error_from_problem(json!("1"), problem);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        serde_json::from_slice::<Value>(&body).expect("JSON")["error"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_refused_quota_is_a_server_error_not_invalid_params() {
+        let quota = Problem::new(ProblemKind::QuotaExceeded)
+            .with_detail("the org has no concurrent session slot free")
+            .with_extra("limit", json!("sessions"))
+            .with_extra("retry_after", json!(30));
+        let error = rpc_error_of(&quota).await;
+        assert_eq!(error["code"], json!(CODE_QUOTA_EXCEEDED));
+        assert_ne!(error["code"], json!(CODE_INVALID_PARAMS));
+        let data = &error["data"];
+        assert!(
+            data["type"]
+                .as_str()
+                .is_some_and(|kind| kind.ends_with("/quota-exceeded")),
+            "{data}"
+        );
+        assert_eq!(data["extra"]["retry_after"], json!(30));
+        assert_eq!(data["extra"]["limit"], json!("sessions"));
+    }
+
+    #[tokio::test]
+    async fn invalid_input_stays_invalid_params() {
+        let error = rpc_error_of(&Problem::new(ProblemKind::InvalidInput)).await;
+        assert_eq!(error["code"], json!(CODE_INVALID_PARAMS));
+    }
 }

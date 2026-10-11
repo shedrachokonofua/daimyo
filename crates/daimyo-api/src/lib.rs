@@ -138,13 +138,36 @@ pub fn problem_response(problem: Problem) -> Response {
     let status = axum::http::StatusCode::from_u16(problem.status())
         .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
     let body = problem.to_json();
-    (
+    let mut response = (
         status,
         [(header::CONTENT_TYPE, "application/problem+json")],
         axum::Json(body),
     )
-        .into_response()
+        .into_response();
+    if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, retry_after_value(&problem));
+    }
+    response
 }
+
+/// The wait a 429 tells the caller to observe: the problem's `retry_after`
+/// member in seconds (§16), or [`DEFAULT_RETRY_AFTER_SECS`] when the quota
+/// names none. The header and the body carry the same number.
+fn retry_after_value(problem: &Problem) -> axum::http::HeaderValue {
+    let secs = problem
+        .extra
+        .get("retry_after")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+    axum::http::HeaderValue::from_str(&secs.to_string())
+        .unwrap_or(axum::http::HeaderValue::from_static("30"))
+}
+
+/// The `Retry-After` wait for a quota that does not say how long (RFC 9110
+/// §10.2.3). The sandbox and engine quotas all name theirs; this is the floor.
+const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
 
 /// Builds the router with the request-context middleware applied.
 ///
@@ -158,3 +181,31 @@ pub fn router_with_logging(state: ApiState) -> axum::Router {
 /// Keeps the shared-state alias in scope for the middleware signatures above.
 #[allow(dead_code)]
 type SharedState = Arc<ApiState>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_types::problem::ProblemKind;
+    use serde_json::json;
+
+    #[test]
+    fn a_429_carries_the_problems_retry_after_as_a_header() {
+        let quota = Problem::new(ProblemKind::QuotaExceeded).with_extra("retry_after", json!(12));
+        let response = problem_response(quota);
+        assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "12");
+    }
+
+    #[test]
+    fn a_429_without_a_named_wait_still_says_when_to_retry() {
+        let response = problem_response(Problem::new(ProblemKind::QuotaExceeded));
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+    }
+
+    #[test]
+    fn only_a_429_carries_retry_after() {
+        let conflict = Problem::new(ProblemKind::Conflict).with_extra("retry_after", json!(5));
+        let response = problem_response(conflict);
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+    }
+}
