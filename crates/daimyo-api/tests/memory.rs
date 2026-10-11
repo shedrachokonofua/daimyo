@@ -1582,6 +1582,25 @@ async fn an_indexed_document_is_found_by_meaning() {
 }
 
 #[tokio::test]
+async fn a_store_of_a_project_that_does_not_exist_is_refused() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let refused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/memory-stores"),
+            Some(&token),
+            Some(json!({ "name": "orphan", "project": "nosuchproject" })),
+        ))
+        .await;
+    assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    let missing = fixture
+        .call(request("GET", &store_url("orphan"), Some(&token), None))
+        .await;
+    assert_problem(missing, StatusCode::NOT_FOUND, "not-found").await;
+}
+
+#[tokio::test]
 async fn an_encoded_document_path_is_refused_not_decoded() {
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");

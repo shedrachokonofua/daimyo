@@ -230,6 +230,16 @@ pub async fn create_store(
         .engine_tx()
         .await
         .map_err(|err| *unavailable(err))?;
+    if daimyo_store::projects::get(&mut tx, org.as_str(), request.project.as_str())
+        .await
+        .map_err(|err| *unavailable(err))?
+        .is_none()
+    {
+        return Err(invalid(format!(
+            "project {} does not exist",
+            request.project
+        )));
+    }
     let created = rows::insert_store(
         &mut tx,
         org.as_str(),
