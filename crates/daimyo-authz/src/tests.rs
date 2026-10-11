@@ -1005,3 +1005,56 @@ fn a_user_reads_and_cancels_only_the_runs_it_started() {
         );
     }
 }
+
+/// Regression (campaign 2 A-D1 follow-up): a forbid that errors does not apply
+/// in Cedar, so it must deny rather than let the permit through (§7.4).
+#[test]
+fn an_erroring_forbid_denies_the_request() {
+    let authz = authorizer(&[
+        ("org-allow-all", r#"permit(principal, action, resource);"#),
+        (
+            "org-broken-forbid",
+            r#"forbid(principal, action, resource) when { 9223372036854775807 + 1 == 0 };"#,
+        ),
+    ]);
+    let decision = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::AgentInvoke,
+        operation_resource("seven30", "say"),
+    ));
+    assert!(
+        !decision.allowed,
+        "an erroring forbid allowed: {decision:?}"
+    );
+}
+
+/// Regression (campaign 2 A-D1 follow-up): Cedar reports a shallow stack as a
+/// policy error, so a deep caller must get the same decision on a small stack
+/// as on a large one. The task-calls forbid must still deny on a 256 KiB stack.
+#[test]
+fn a_shallow_caller_stack_does_not_change_the_decision() {
+    let authz = authorizer(&[(
+        "org-task-invoke",
+        r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
+    )]);
+    let mut req = request(
+        task_principal("seven30"),
+        Action::AgentInvoke,
+        operation_resource("seven30", "say"),
+    );
+    req.context.calls = vec!["marrow.shape".to_owned()];
+    let decision = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || authz.evaluate(&req))
+        .expect("thread spawns")
+        .join()
+        .expect("evaluation completes");
+    assert!(!decision.allowed, "a shallow stack allowed: {decision:?}");
+    assert!(
+        decision
+            .policy_ids
+            .iter()
+            .any(|id| id == "baseline-task-calls"),
+        "{decision:?}"
+    );
+}

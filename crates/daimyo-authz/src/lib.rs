@@ -21,8 +21,8 @@ pub use error::AuthzError;
 pub use resource::Resource;
 
 use cedar_policy::{
-    Authorizer as CedarAuthorizer, Decision as CedarDecision, Policy, PolicyId, PolicySet, Schema,
-    Validator,
+    Authorizer as CedarAuthorizer, Decision as CedarDecision, Effect, Policy, PolicyId, PolicySet,
+    Schema, Validator,
 };
 use daimyo_store::audit::{self, AuditRecord};
 use daimyo_store::{Store, StoreError};
@@ -36,6 +36,10 @@ const SCHEMA: &str = include_str!("../schema.cedarschema");
 const BASELINE: &str = include_str!("../baseline.cedar");
 /// The holder [`PolicyConflict`] names for a baseline policy id.
 const BASELINE_HOLDER: &str = "baseline";
+/// Stack kept free before Cedar evaluates a request; below it Cedar errors.
+const EVAL_RED_ZONE: usize = 256 * 1024;
+/// The stack a deep caller's evaluation grows into when it is short.
+const EVAL_STACK_SEGMENT: usize = 4 * 1024 * 1024;
 
 /// The outcome of one authorization request.
 ///
@@ -213,11 +217,23 @@ impl Authorizer {
                 };
             }
         };
-        let response =
+        // Cedar runs on the calling thread's stack and reports a shallow stack
+        // as a policy error. The admission path is deep, so grow the stack for
+        // the evaluation: a shallow stack must not change the decision.
+        let response = stacker::maybe_grow(EVAL_RED_ZONE, EVAL_STACK_SEGMENT, || {
             self.cedar
-                .is_authorized(&compiled.request, &self.policies, &compiled.entities);
+                .is_authorized(&compiled.request, &self.policies, &compiled.entities)
+        });
+        // Cedar skips a policy that errors. A forbid that errors would then let
+        // the request through, so an erroring forbid denies it (§7.4: fail closed).
+        let forbid_errored = response.diagnostics().errors().any(|error| {
+            let cedar_policy::AuthorizationError::PolicyEvaluationError(error) = error;
+            self.policies
+                .policy(error.policy_id())
+                .is_some_and(|policy| policy.effect() == Effect::Forbid)
+        });
         Decision {
-            allowed: response.decision() == CedarDecision::Allow,
+            allowed: response.decision() == CedarDecision::Allow && !forbid_errored,
             policy_ids: response
                 .diagnostics()
                 .reason()
