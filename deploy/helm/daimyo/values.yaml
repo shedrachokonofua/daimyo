@@ -224,6 +224,18 @@ config:
     # `workflow-runner: registry.gitlab.home.shdr.ch/so/daimyo/daimyo-harness-workflow-runner@sha256:<hex>`.
     # Without it a script run fails with `the workflow-runner image is not configured`.
     images: {}
+  # -- Tool permission policies (spec §9.4). Empty keeps the server defaults.
+  toolPolicies: {}
+    # approvalTimeoutSecs: 600
+  # -- Memory stores (spec §11c.3). Empty keeps the server defaults:
+  # embedding alias `text-embedding-3-small`, indexer every 30 s, dreamer
+  # `dreamer/dreamer.dream`. Set `embeddingModel` to an embedding alias your
+  # LiteLLM serves, or memory search finds nothing by meaning.
+  memory: {}
+    # embeddingModel: text-embedding-3-small
+    # indexIntervalSecs: 30
+    # dreamerAgent: dreamer/dreamer.dream
+    # maxMountBytes: 1073741824
   # -- `roles.*` is intentionally not set here: roles come from `--roles`
   # (`.Values.roles`), so CLI and config cannot disagree.
 

@@ -141,3 +141,24 @@ data:
     {{ $kind | quote }} = {{ $image | quote }}
     {{- end }}
     {{- end }}
+    {{- with .Values.config.toolPolicies }}
+    [toolPolicies]
+    {{- with .approvalTimeoutSecs }}
+    approvalTimeoutSecs = {{ . }}
+    {{- end }}
+    {{- end }}
+    {{- with .Values.config.memory }}
+    [memory]
+    {{- with .embeddingModel }}
+    embeddingModel = {{ . | quote }}
+    {{- end }}
+    {{- with .indexIntervalSecs }}
+    indexIntervalSecs = {{ . }}
+    {{- end }}
+    {{- with .dreamerAgent }}
+    dreamerAgent = {{ . | quote }}
+    {{- end }}
+    {{- with .maxMountBytes }}
+    maxMountBytes = {{ . | int64 }}
+    {{- end }}
+    {{- end }}
