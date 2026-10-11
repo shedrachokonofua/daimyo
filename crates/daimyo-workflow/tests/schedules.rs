@@ -342,6 +342,9 @@ async fn overlap_skip_holds_the_slot_without_a_second_run() {
             session_id: None,
             files: serde_json::json!([]),
             outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: None,
         },
     )
     .await

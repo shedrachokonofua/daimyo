@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome\n        FROM tasks\n        WHERE ($1::text IS NULL OR org_id = $1)\n          AND ($2::text IS NULL OR project = $2)\n          AND ($3::text IS NULL OR agent = $3)\n          AND ($4::text IS NULL OR state = $4)\n          AND ($5::text IS NULL OR id < $5)\n        ORDER BY id DESC\n        LIMIT $6\n        ",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint\n        FROM tasks\n        WHERE state = ANY($1::text[])\n          AND (\n                (lease_expires_at IS NOT NULL AND lease_expires_at < now())\n             OR (lease_expires_at IS NULL AND deadline < now())\n          )\n          AND (lease_owner IS NULL OR lease_owner <> $2)\n        ORDER BY lease_expires_at NULLS LAST\n        ",
   "describe": {
     "columns": [
       {
@@ -310,16 +310,45 @@
             "name": "outcome"
           }
         }
+      },
+      {
+        "ordinal": 28,
+        "name": "endpoint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "endpoint"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "config_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "config_version"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "fingerprint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "fingerprint"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8"
+        "TextArray",
+        "Text"
       ]
     },
     "nullable": [
@@ -350,8 +379,11 @@
       true,
       false,
       false,
+      true,
+      true,
+      false,
       true
     ]
   },
-  "hash": "0020c8337b44967b9b49b32bef7022b0cd31c119e67bec0c3d035454a5cfa7ec"
+  "hash": "b1ec05146acf14507efb2d458b25bec2d48cc112a76a12f07092c9c6bce589ae"
 }

@@ -6,6 +6,7 @@ use sqlx::PgConnection;
 use daimyo_store::agents;
 use daimyo_store::endpoints;
 use daimyo_store::revisions;
+use daimyo_types::crd::Condition;
 use daimyo_types::ids::RevisionId;
 
 /// Why an endpoint could not be resolved to a revision.
@@ -29,14 +30,27 @@ pub enum ResolveError {
         endpoint: String,
     },
     /// The endpoint names a revision that is missing, not ready, or retired
-    /// (its agent was deleted, §6.5).
+    /// (its agent was deleted, §6.5), or the agent has no ready revision at
+    /// all. `condition` is the `Ready` condition that says why, when the
+    /// revision has one.
     #[error("endpoint {endpoint} of {agent} has no ready revision")]
     NotReady {
         /// Agent name.
         agent: String,
         /// Endpoint name.
         endpoint: String,
+        /// Why the revision is not ready.
+        condition: Option<NotReadyReason>,
     },
+}
+
+/// The `Ready` condition of a revision that is not ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotReadyReason {
+    /// The condition's reason, e.g. `AttestationMissing`.
+    pub reason: String,
+    /// The condition's message.
+    pub message: String,
 }
 
 /// Resolves `endpoint` to the revision a new task should pin (§15.3).
@@ -59,6 +73,15 @@ pub async fn resolve_endpoint(
         if agents::get(conn, org, agent).await?.is_none() {
             return Err(ResolveError::AgentNotFound {
                 agent: agent.to_owned(),
+            });
+        }
+        // An agent with no ready revision has no endpoint row at all: that is
+        // not ready, and the condition says why (campaign 2 I-D4).
+        if revisions::latest_ready(conn, org, agent).await?.is_none() {
+            return Err(ResolveError::NotReady {
+                agent: agent.to_owned(),
+                endpoint: endpoint.to_owned(),
+                condition: current_not_ready(conn, org, agent).await?,
             });
         }
         return Err(ResolveError::NotFound {
@@ -87,9 +110,10 @@ pub async fn resolve_endpoint(
     let revision = revisions::get(conn, org, agent, &id).await?;
     match revision {
         Some(revision) if runnable(&revision) => Ok(parse_revision(&revision.id)?),
-        _ => Err(ResolveError::NotReady {
+        other => Err(ResolveError::NotReady {
             agent: agent.to_owned(),
             endpoint: endpoint.to_owned(),
+            condition: other.as_ref().and_then(not_ready_reason),
         }),
     }
 }
@@ -98,6 +122,35 @@ pub async fn resolve_endpoint(
 /// of its agent (§6.5).
 fn runnable(revision: &revisions::RevisionRow) -> bool {
     revision.ready && revision.retired_at.is_none()
+}
+
+/// Why `revision` is not ready: its `Ready` condition, when that is not `True`.
+fn not_ready_reason(revision: &revisions::RevisionRow) -> Option<NotReadyReason> {
+    let conditions: Vec<Condition> = serde_json::from_value(revision.conditions.clone()).ok()?;
+    conditions
+        .into_iter()
+        .find(|condition| condition.r#type == "Ready" && condition.status != "True")
+        .map(|condition| NotReadyReason {
+            reason: condition.reason,
+            message: condition.message,
+        })
+}
+
+/// The reason no endpoint of `agent` resolves when it has no ready revision:
+/// the `Ready` condition of its current revision, or of its newest one.
+async fn current_not_ready(
+    conn: &mut PgConnection,
+    org: &str,
+    agent: &str,
+) -> Result<Option<NotReadyReason>, ResolveError> {
+    let current = agents::get(conn, org, agent)
+        .await?
+        .and_then(|row| row.current_revision);
+    let revision = match current {
+        Some(id) => revisions::get(conn, org, agent, &id).await?,
+        None => revisions::list(conn, org, agent).await?.into_iter().next(),
+    };
+    Ok(revision.as_ref().and_then(not_ready_reason))
 }
 
 fn parse_revision(id: &str) -> Result<RevisionId, ResolveError> {

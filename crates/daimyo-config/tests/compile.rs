@@ -847,6 +847,7 @@ async fn attestation_flips_the_revision_ready() {
         "0.1.0",
         "ci:seven30/marrow",
         &serde_json::json!({}),
+        daimyo_store::attestations::AttestationSource::Manual,
     )
     .await
     .expect("attestation inserts");

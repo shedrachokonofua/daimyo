@@ -504,6 +504,9 @@ async fn seed(store: &Store, issuer: &Url) {
             session_id: None,
             files: serde_json::json!([]),
             outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: None,
         },
     )
     .await
@@ -2053,6 +2056,7 @@ async fn attestations_round_trip_and_gate_revisions() {
             "imageDigest": digest,
             "contract": "v1",
             "result": "pass",
+            "source": "manual",
         })]
     );
 
@@ -2147,6 +2151,348 @@ async fn a_ci_service_token_may_post_attestations() {
     assert_eq!(response.status(), StatusCode::OK);
     let posted = json_body(response).await;
     assert_eq!(posted["principal"], json!("ci:seven30/marrow"));
+}
+
+/// A valid image digest the revocation tests gate on.
+const GATED_DIGEST: &str =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+/// Seeds agent `agent` whose only revision is compiled from [`GATED_DIGEST`]:
+/// ready, or waiting for an attestation (`AttestationMissing`).
+async fn seed_gated_agent(fixture: &Fixture, agent: &str, ready: bool) {
+    let mut compiled = compiled_revision();
+    compiled["image"] = json!(format!(
+        "registry.gitlab.home.shdr.ch/seven30/marrow@{GATED_DIGEST}"
+    ));
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        agent,
+        &serde_json::to_value(agent_spec()).unwrap(),
+        1,
+    )
+    .await
+    .expect("the agent is written");
+    daimyo_store::revisions::insert(&mut tx, ORG, agent, "r-1", "hash-gated", &compiled)
+        .await
+        .expect("the revision is written");
+    daimyo_store::agents::set_current_revision(&mut tx, ORG, agent, "r-1")
+        .await
+        .expect("the current revision is set");
+    let conditions = if ready {
+        json!([])
+    } else {
+        json!([{
+            "type": "Ready",
+            "status": "False",
+            "reason": "AttestationMissing",
+            "message": "no passing attestation",
+            "lastTransitionTime": chrono::Utc::now().to_rfc3339(),
+        }])
+    };
+    daimyo_store::revisions::set_ready(&mut tx, ORG, agent, "r-1", ready, &conditions)
+        .await
+        .expect("the revision readiness is set");
+    tx.commit().await.expect("the agent transaction commits");
+}
+
+/// The task path of operation [`OPERATION`] on `agent`.
+fn task_path_of(agent: &str) -> String {
+    format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{agent}/operations/{OPERATION}/tasks")
+}
+
+/// A body the kit posts: a full kit report, so the attestation is `source: kit`.
+fn kit_attestation_body(digest: &str, note: &str) -> Value {
+    json!({
+        "imageDigest": digest,
+        "contract": "v1",
+        "result": "pass",
+        "kitVersion": "0.1.0",
+        "report": {
+            "checks": [{ "name": "readiness", "status": "pass", "detail": note }],
+            "kit_version": "0.1.0",
+            "contract": "v1",
+        },
+    })
+}
+
+/// A body posted by hand: no kit report, so the attestation is `source: manual`.
+fn manual_attestation_body(digest: &str) -> Value {
+    json!({
+        "imageDigest": digest,
+        "contract": "v1",
+        "result": "pass",
+        "kitVersion": "0.1.0",
+        "report": { "note": "checked by hand" },
+    })
+}
+
+/// The agent view's revision `id`'s `ready` flag.
+async fn revision_ready(fixture: &Fixture, agent: &str, id: &str) -> bool {
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/agents/{agent}"),
+            Some(&fixture.token("alice")),
+            None,
+        ))
+        .await;
+    let status = response.status();
+    let body = json_body(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"][0]["revisions"]
+        .as_array()
+        .expect("revisions")
+        .iter()
+        .find(|revision| revision["id"] == id)
+        .unwrap_or_else(|| panic!("revision {id} is listed"))["ready"]
+        .as_bool()
+        .expect("ready is a bool")
+}
+
+#[tokio::test]
+async fn revoking_an_attestation_reverts_only_the_revisions_it_gated() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let attestations = format!("/v1/orgs/{ORG}/attestations");
+    seed_gated_agent(&fixture, "gated", false).await;
+    assert!(!revision_ready(&fixture, "gated", "r-1").await);
+
+    // The kit's pass opens the gate, and the recheck flips the revision ready.
+    let response = fixture
+        .call(request(
+            "POST",
+            &attestations,
+            Some(&token),
+            Some(kit_attestation_body(GATED_DIGEST, "kit run")),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let kit = json_body(response).await;
+    assert_eq!(kit["source"], json!("kit"), "{kit}");
+    assert!(kit["revokedAt"].is_null(), "{kit}");
+    assert!(revision_ready(&fixture, "gated", "r-1").await);
+
+    // A second, hand-posted pass: a manual attestation of the same image.
+    let response = fixture
+        .call(request(
+            "POST",
+            &attestations,
+            Some(&token),
+            Some(manual_attestation_body(GATED_DIGEST)),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let manual = json_body(response).await;
+    assert_eq!(manual["source"], json!("manual"), "{manual}");
+
+    // The listing names each row's source, newest first.
+    let response = fixture
+        .call(request("GET", &attestations, Some(&token), None))
+        .await;
+    let listed = json_body(response).await;
+    assert_eq!(listed["items"][0]["source"], json!("manual"), "{listed}");
+    assert_eq!(listed["items"][1]["source"], json!("kit"), "{listed}");
+
+    // Revocation needs a reason, and an attestation that exists.
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("{attestations}/{}:revoke", kit["id"].as_str().unwrap()),
+            Some(&token),
+            Some(json!({ "reason": "  " })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("{attestations}/01ZZZZZZZZZZZZZZZZZZZZZZZZ:revoke"),
+            Some(&token),
+            Some(json!({ "reason": "typo" })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Revoking the kit's pass leaves the revision ready: the manual pass stands.
+    let kit_id = kit["id"].as_str().unwrap().to_owned();
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("{attestations}/{kit_id}:revoke"),
+            Some(&token),
+            Some(json!({ "reason": "kit report was for another build" })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let revoked = json_body(response).await;
+    assert_eq!(revoked["revokedBy"], json!("user:alice"), "{revoked}");
+    assert_eq!(
+        revoked["revocationReason"],
+        json!("kit report was for another build"),
+        "{revoked}"
+    );
+    assert!(revoked["revokedAt"].is_string(), "{revoked}");
+    assert!(revision_ready(&fixture, "gated", "r-1").await);
+
+    // Revoking again is a conflict; a read shows the revocation.
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("{attestations}/{kit_id}:revoke"),
+            Some(&token),
+            Some(json!({ "reason": "again" })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("{attestations}/{kit_id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let read = json_body(response).await;
+    assert_eq!(read["revokedBy"], json!("user:alice"), "{read}");
+    assert_eq!(read["source"], json!("kit"), "{read}");
+
+    // Revoking the last passing attestation reverts the revision: a task on
+    // its endpoint names the condition that says why.
+    let manual_id = manual["id"].as_str().unwrap().to_owned();
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("{attestations}/{manual_id}:revoke"),
+            Some(&token),
+            Some(json!({ "reason": "checked by the wrong person" })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!revision_ready(&fixture, "gated", "r-1").await);
+    let mut create = request(
+        "POST",
+        &task_path_of("gated"),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    create
+        .headers_mut()
+        .insert("idempotency-key", "k-gated".parse().unwrap());
+    let response = fixture.call(create).await;
+    assert_problem(response, StatusCode::CONFLICT, "revision-not-ready").await;
+}
+
+#[tokio::test]
+async fn a_never_ready_agent_answers_a_task_with_its_condition() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    seed_gated_agent(&fixture, "never", false).await;
+
+    let mut create = request(
+        "POST",
+        &task_path_of("never"),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    create
+        .headers_mut()
+        .insert("idempotency-key", "k-never".parse().unwrap());
+    let response = fixture.call(create).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT, "not a 404");
+    let body = json_body(response).await;
+    assert_eq!(
+        body["type"],
+        json!("https://daimyo.home.shdr.ch/errors/revision-not-ready"),
+        "{body}"
+    );
+    assert_eq!(body["condition"], json!("AttestationMissing"), "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("AttestationMissing")
+                && detail.contains("never")),
+        "{body}"
+    );
+
+    // An endpoint the ready agent does not declare is still not found.
+    let mut unknown = request(
+        "POST",
+        &tasks_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" }, "endpoint": "nosuch" })),
+    );
+    unknown
+        .headers_mut()
+        .insert("idempotency-key", "k-nosuch".parse().unwrap());
+    let response = fixture.call(unknown).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_task_view_names_its_endpoint_bundle_version_and_fingerprint() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let mut create = request(
+        "POST",
+        &tasks_path(),
+        Some(&token),
+        Some(json!({ "input": { "text": "hi" } })),
+    );
+    create
+        .headers_mut()
+        .insert("idempotency-key", "k-view".parse().unwrap());
+    let response = fixture.call(create).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = json_body(response).await;
+    assert_eq!(created["endpoint"], json!("stable"), "{created}");
+    assert_eq!(created["configVersion"], json!(1), "{created}");
+    assert_eq!(
+        created["fingerprint"],
+        json!("hash"),
+        "the revision's content hash: {created}"
+    );
+
+    let id = created["id"].as_str().unwrap();
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/tasks/{id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    let read = json_body(response).await;
+    assert_eq!(read["endpoint"], json!("stable"), "{read}");
+    assert_eq!(read["configVersion"], json!(1), "{read}");
+    assert_eq!(read["fingerprint"], json!("hash"), "{read}");
+}
+
+#[tokio::test]
+async fn the_openapi_document_lists_attestation_revocation_and_the_task_fields() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .call(request("GET", "/v1/openapi.json", None, None))
+        .await;
+    let doc = json_body(response).await;
+    let paths = doc["paths"].as_object().expect("paths");
+    assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}:revoke"));
+    assert!(paths.contains_key("/v1/orgs/{org}/attestations/{id}"));
+    let task = &doc["components"]["schemas"]["TaskView"]["properties"];
+    for field in ["endpoint", "configVersion", "fingerprint"] {
+        assert!(
+            task.get(field).is_some(),
+            "TaskView documents {field}: {task}"
+        );
+    }
 }
 
 /// The path of one org dataset.

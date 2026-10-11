@@ -4,7 +4,7 @@
 //! `task_create`, `task_get`, `task_cancel`, `task_events_tail`,
 //! `session_create`, `session_send`, `session_events_tail`, `sessions_list`,
 //! `session_close`, `workflow_start`, `workflow_run_get`, `approvals_list`,
-//! `approval_resolve`, `sandbox_create`, `sandbox_exec`,
+//! `approval_resolve`, `attestation_revoke`, `sandbox_create`, `sandbox_exec`,
 //! `sandbox_read_file`, `sandbox_write_file`, `sandbox_delete`.
 //!
 //! Authentication rides the HTTP layer: the axum route checks the bearer
@@ -61,6 +61,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_save",
     "approvals_list",
     "approval_resolve",
+    "attestation_revoke",
     "sandbox_create",
     "sandbox_exec",
     "sandbox_read_file",
@@ -558,6 +559,9 @@ fn handler_for(name: &str) -> Handler {
         "approval_resolve" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(approval_resolve(ctx)) as _
         }),
+        "attestation_revoke" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
+            Box::pin(attestation_revoke(ctx)) as _
+        }),
         "sandbox_create" => {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(sandbox_create(ctx)) as _)
         }
@@ -945,6 +949,18 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "limit": { "type": "number" },
                     "cursor": { "type": "string" },
                 },
+            }),
+        ),
+        "attestation_revoke" => (
+            "Revokes a conformance attestation of the org (attestationId from GET /v1/orgs/{org}/attestations). A revoked attestation no longer opens the gate: agents whose revisions relied on it turn not ready with reason AttestationRevoked unless another passing attestation stands. Requires attestation::write; reason is recorded.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "attestationId": { "type": "string" },
+                    "reason": { "type": "string" },
+                },
+                "required": ["org", "attestationId", "reason"],
             }),
         ),
         "approval_resolve" => (
@@ -1992,6 +2008,32 @@ async fn approval_resolve(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     }
 }
 
+/// Arguments of `attestation_revoke` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct AttestationRevokeArgs {
+    org: OrgName,
+    attestation_id: String,
+    reason: String,
+}
+
+/// `attestation_revoke {org, attestationId, reason}`.
+async fn attestation_revoke(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: AttestationRevokeArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let doc = crate::routes::attestations::revoke(
+        state,
+        principal,
+        &args.org,
+        &args.attestation_id,
+        &args.reason,
+        None,
+    )
+    .await?;
+    Ok(serde_json::to_value(&doc).unwrap_or(Value::Null))
+}
+
 /// Arguments of `sandbox_create` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -2271,6 +2313,7 @@ mod tests {
             "files_list" => FilesListArgs,
             "files_get" => FilesGetArgs,
             "approval_resolve" => ApprovalResolveArgs,
+            "attestation_revoke" => AttestationRevokeArgs,
             "sandbox_create" => SandboxCreateArgs,
             "sandbox_exec" => SandboxExecArgs,
             "sandbox_read_file" => SandboxReadFileArgs,

@@ -87,6 +87,16 @@ pub struct TaskView {
     /// cannot see the end of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grades: Vec<Grade>,
+    /// The endpoint the task was admitted on (§6.3); absent for session turns
+    /// (they pin their session's revision) and tasks admitted before the
+    /// endpoint was recorded.
+    pub endpoint: Option<String>,
+    /// The bundle version the task's revision was compiled from; `0` without a
+    /// bundle (§6.2).
+    pub config_version: u32,
+    /// The revision the task pins, by fingerprint: its content hash (§15.1).
+    /// Absent only for a task that predates the column with no readable revision.
+    pub fingerprint: Option<String>,
 }
 
 impl TaskView {
@@ -121,9 +131,16 @@ impl TaskView {
             updated_at: row.updated_at,
             ended_at: row.ended_at,
             deadline: row.deadline,
+            endpoint: row.endpoint.clone(),
+            config_version: parse_config_version(row.config_version)?,
+            fingerprint: row.fingerprint.clone(),
             grades: Vec::new(),
         })
     }
+}
+
+fn parse_config_version(value: i64) -> Result<u32, String> {
+    u32::try_from(value).map_err(|err| format!("config version {value}: {err}"))
 }
 
 fn parse<T>(what: &str, value: &str) -> Result<T, String>

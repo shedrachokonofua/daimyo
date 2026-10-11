@@ -295,16 +295,13 @@ async fn mirror_agent(
                             compile::reason::VALID,
                             "revision compiled",
                         ),
-                        Condition::new(
-                            "Ready",
-                            "False",
-                            compile::reason::ATTESTATION_MISSING,
-                            format!(
-                                "no passing attestation for image digest {} and contract {}",
-                                digest.as_deref().unwrap_or("unknown"),
-                                revision.contract,
-                            ),
-                        ),
+                        attestation_gap(
+                            &mut tx,
+                            org.as_str(),
+                            digest.as_deref(),
+                            &revision.contract,
+                        )
+                        .await?,
                     ],
                 )
             } else {
@@ -526,6 +523,42 @@ pub fn image_digest(image: &str) -> Option<String> {
         .then(|| format!("sha256:{hex}"))
 }
 
+/// The `Ready=False` condition of a revision with no passing, unrevoked
+/// attestation for its image digest and contract (M5, F3, I-D3):
+/// `AttestationRevoked` when a passing attestation for them was revoked,
+/// else `AttestationMissing`.
+async fn attestation_gap(
+    conn: &mut PgConnection,
+    org: &str,
+    digest: Option<&str>,
+    contract: &str,
+) -> Result<Condition, ControllerError> {
+    let shown = digest.unwrap_or("unknown");
+    let revoked = match digest {
+        Some(digest) => {
+            daimyo_store::attestations::has_revoked_passing(conn, org, digest, contract).await?
+        }
+        None => false,
+    };
+    Ok(if revoked {
+        Condition::new(
+            "Ready",
+            "False",
+            compile::reason::ATTESTATION_REVOKED,
+            format!(
+                "the passing attestation for image digest {shown} and contract {contract} was revoked"
+            ),
+        )
+    } else {
+        Condition::new(
+            "Ready",
+            "False",
+            compile::reason::ATTESTATION_MISSING,
+            format!("no passing attestation for image digest {shown} and contract {contract}"),
+        )
+    })
+}
+
 /// Re-evaluates the attestation gate for one agent's revisions (M5, F3).
 ///
 /// Revisions that compiled before their attestation arrived carry
@@ -588,15 +621,7 @@ pub async fn recheck_attestations(
                     compile::reason::VALID,
                     "revision compiled",
                 ),
-                Condition::new(
-                    "Ready",
-                    "False",
-                    compile::reason::ATTESTATION_MISSING,
-                    format!(
-                        "no passing attestation for image digest {digest} and contract {}",
-                        compiled.contract,
-                    ),
-                ),
+                attestation_gap(&mut tx, org.as_str(), Some(&digest), &compiled.contract).await?,
             ]
         };
         daimyo_store::revisions::set_ready(
@@ -1044,7 +1069,10 @@ async fn refresh_unattested_agents(
             .status
             .as_ref()
             .and_then(|status| status.get("Ready"))
-            .is_some_and(|ready| ready.reason == compile::reason::ATTESTATION_MISSING);
+            .is_some_and(|ready| {
+                ready.reason == compile::reason::ATTESTATION_MISSING
+                    || ready.reason == compile::reason::ATTESTATION_REVOKED
+            });
         if !waiting || !in_org_namespace(&agent) {
             continue;
         }

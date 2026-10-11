@@ -218,6 +218,8 @@ spec:
 
 The controller compiles each change to an `Agent` or its referenced `ConfigBundle` version into an immutable revision row: image digest, contract version, resolved schemas, resolved bundle contents, resources, lifecycle limits, grants, permitted sandbox classes and callees, and a content hash. A revision becomes `Ready` after validation (schemas compile, image reference is a digest, grants reference existing secrets, Cedar policies parse). Tasks always pin one revision.
 
+Attestation gating (M5, F3) is a condition of `Ready`, not of compilation. A revision whose image digest and contract have no passing, unrevoked attestation (§13.7) is `Ready=False` with reason `AttestationMissing`. An attestation is revocable: `POST /v1/orgs/{org}/attestations/{id}:revoke` (Cedar `attestation::write`, audited with the revoker and the reason) marks it revoked and keeps its report. Revoking the last passing attestation for a revision's image digest and contract turns those revisions `Ready=False` with reason `AttestationRevoked`; a passing attestation that still stands keeps them ready, and a later passing attestation makes them ready again. A task on an endpoint whose revision is not ready is refused with `409 revision-not-ready`, whose detail names that `Ready` condition's reason. A task view records the endpoint it was admitted on (`endpoint`), the bundle version its revision was compiled from (`configVersion`, `0` without a bundle) and the revision's fingerprint, its content hash (`fingerprint`, §15.1).
+
 ### 6.3 Declarative agents (M7)
 
 An `Agent` may omit `image` and declare `spec.harness` instead; the controller compiles it onto a built-in harness image shipped with Daimyo (by digest), so a new agent is only a CR applied with `kubectl` or GitOps like any other Daimyo resource:
@@ -920,7 +922,9 @@ The contract is identical for **agent** operations (an LLM loop) and **job** ope
 | `sdk/typescript/daimyo-agent-sdk` | The same contract for TypeScript agents, plus adapters for pi/omp and for JSON-event CLIs (Codex `exec --json`, Claude Code `--output-format stream-json`) |
 | `daimyoctl conformance <image>` | Runs the image locally with a fake Daimyo and sidecar; checks readiness, card/operation match, `message/stream` with a schema-valid result, `tasks/cancel` within 60 s, `tasks/resubscribe` (the replay reopens the task and carries every event and the terminal the original stream did; an event-less job agent passes on the task and its terminal), `/status`, and that no environment variable or mounted file in the agent container matches any granted secret. `--runtime kubernetes` runs the image in a pod beside `daimyo-sidecar conformance`, the real proxy over in-pod fakes with the canaries as in-memory grants (no grants file); in-cluster the kit dials the pod IP, elsewhere it port-forwards, which Kata pods may refuse (`--runtime-class` selects a runc class) |
 
-Each agent repository runs conformance in CI and records the outcome with `POST /v1/orgs/{org}/attestations` (body: image digest, contract version, result, conformance kit version), authenticated as the CI principal. From M5, the controller marks a revision `Ready` only if its image digest has a passing attestation for its contract version.
+Each agent repository runs conformance in CI and records the outcome with `POST /v1/orgs/{org}/attestations` (body: image digest, contract version, result, conformance kit version, and the full kit report), authenticated as the CI principal. From M5, the controller marks a revision `Ready` only if its image digest has a passing, unrevoked attestation for its contract version. Each attestation records its `source`: `kit` when the post carries a full kit report (what `daimyoctl conformance --attest` posts), `manual` otherwise. An attestation is revoked with `POST /v1/orgs/{org}/attestations/{id}:revoke` (`daimyoctl attestations revoke`, the MCP tool `attestation_revoke`), see §6.2.
+
+The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod carries `daimyo.shdr.ch/conformance-kit: "true"`, and the conformance agent pods it creates carry `daimyo.shdr.ch/conformance-agent: "true"`; the chart's `allow-conformance-kit` NetworkPolicy admits the kit's ingress to those pods on 8080, in that namespace only (`docs/ops/conformance-kit.md`).
 
 ## 14. Interfaces
 
@@ -945,6 +949,8 @@ Each agent repository runs conformance in CI and records the outcome with `POST 
 | sandbox routes | §10.1 |
 | `POST` | `/v1/orgs/{org}/webhooks/{name}` |
 | `POST` | `/v1/orgs/{org}/attestations` |
+| `GET` | `/v1/orgs/{org}/attestations/{id}` |
+| `POST` | `/v1/orgs/{org}/attestations/{id}:revoke` |
 | `GET` | `/v1/orgs/{org}/audit:verify` (§15.2) |
 | `GET` | `/v1/orgs/{org}/agents`, `/v1/orgs/{org}/agents/{agent}` (with revisions and endpoints) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |

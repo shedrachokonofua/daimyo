@@ -87,6 +87,9 @@ fn new_turn(id: &str, session: &str, state: TaskState) -> NewTask {
         session_id: Some(session.to_owned()),
         files: serde_json::json!([]),
         outcome: None,
+        endpoint: None,
+        config_version: 0,
+        fingerprint: None,
     }
 }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
+  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint\n        FROM tasks\n        WHERE id = $1\n        FOR UPDATE\n        ",
   "describe": {
     "columns": [
       {
@@ -310,6 +310,39 @@
             "name": "outcome"
           }
         }
+      },
+      {
+        "ordinal": 28,
+        "name": "endpoint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "endpoint"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "config_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "config_version"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "fingerprint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "fingerprint"
+          }
+        }
       }
     ],
     "parameters": {
@@ -345,8 +378,11 @@
       true,
       false,
       false,
+      true,
+      true,
+      false,
       true
     ]
   },
-  "hash": "48cc20b5dfde490b0a6c8351c585f8efd4934ca2f591b1f544013b56e831052d"
+  "hash": "be52a78894f991ed31130724c1184d750d3426874b162951b5fa352e7e8d4a95"
 }

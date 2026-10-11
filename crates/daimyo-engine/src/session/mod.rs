@@ -852,6 +852,9 @@ async fn queue_turn(
             files: serde_json::to_value(files).expect("file inputs serialize"),
             outcome: outcome
                 .map(|outcome| serde_json::to_value(&outcome).expect("outcome serializes")),
+            endpoint: None,
+            config_version: i64::from(compiled.config_version()),
+            fingerprint: Some(compiled.content_hash.clone()),
         },
     )
     .await
@@ -1072,14 +1075,15 @@ fn resolve_problem(err: ResolveError, agent: &str, endpoint: &str) -> Problem {
         ResolveError::AgentNotFound { .. } => Problem::new(ProblemKind::NotFound)
             .with_detail(format!("agent {agent} not found"))
             .with_extra("agent", json!(agent)),
-        ResolveError::NotFound { .. } | ResolveError::NotReady { .. } => {
-            Problem::new(ProblemKind::RevisionNotReady)
-                .with_detail(format!(
-                    "endpoint {endpoint} of {agent} has no ready revision"
-                ))
-                .with_extra("agent", json!(agent))
-                .with_extra("endpoint", json!(endpoint))
+        ResolveError::NotReady { condition, .. } => {
+            crate::admission::not_ready_problem(agent, endpoint, condition.as_ref())
         }
+        ResolveError::NotFound { .. } => Problem::new(ProblemKind::RevisionNotReady)
+            .with_detail(format!(
+                "endpoint {endpoint} of {agent} has no ready revision"
+            ))
+            .with_extra("agent", json!(agent))
+            .with_extra("endpoint", json!(endpoint)),
         ResolveError::Store(err) => unavailable(err),
     }
 }

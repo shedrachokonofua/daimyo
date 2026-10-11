@@ -199,6 +199,10 @@ fn authenticated_routes() -> Routes {
             "/v1/orgs/{org}/attestations",
             post(attestations::create_attestation).get(attestations::list_attestations),
         )
+        .route(
+            "/v1/orgs/{org}/attestations/{id}",
+            get(attestations::get_attestation).post(attestations::revoke_attestation),
+        )
         .route("/v1/orgs/{org}/audit:verify", get(audit::verify_audit))
         .route("/v1/orgs/{org}/schedules", get(schedules::list_schedules))
         .route(

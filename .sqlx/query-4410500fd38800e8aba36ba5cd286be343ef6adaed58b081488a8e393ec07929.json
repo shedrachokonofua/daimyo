@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT EXISTS(\n            SELECT 1 FROM attestations\n            WHERE org_id = $1 AND image_digest = $2 AND contract = $3 AND result = 'pass'\n        )\n        ",
+  "query": "\n        SELECT EXISTS(\n            SELECT 1 FROM attestations\n            WHERE org_id = $1 AND image_digest = $2 AND contract = $3\n              AND result = 'pass' AND revoked_at IS NOT NULL\n        )\n        ",
   "describe": {
     "columns": [
       {
@@ -21,5 +21,5 @@
       null
     ]
   },
-  "hash": "da30ae7087d87852a39da5e647aae7ed28ab6a76f668e7d1a737e514c0c0573a"
+  "hash": "4410500fd38800e8aba36ba5cd286be343ef6adaed58b081488a8e393ec07929"
 }

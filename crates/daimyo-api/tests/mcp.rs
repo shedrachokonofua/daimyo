@@ -67,6 +67,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "workflow_save",
     "approvals_list",
     "approval_resolve",
+    "attestation_revoke",
     "sandbox_create",
     "sandbox_exec",
     "sandbox_read_file",

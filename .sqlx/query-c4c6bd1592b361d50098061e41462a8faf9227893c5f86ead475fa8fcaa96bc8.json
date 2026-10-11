@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, image_digest, contract, result, kit_version, principal, report, created_at\n        FROM attestations\n        WHERE org_id = $1 AND ($2::text IS NULL OR image_digest = $2)\n        ORDER BY created_at DESC, id DESC\n        ",
+  "query": "\n        SELECT id, image_digest, contract, result, kit_version, principal, report, created_at,\n               source, revoked_at, revoked_by, revocation_reason\n        FROM attestations\n        WHERE org_id = $1 AND ($2::text IS NULL OR image_digest = $2)\n        ORDER BY created_at DESC, id DESC\n        ",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,50 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "revoked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "revoked_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "revoked_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "revocation_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "revocation_reason"
+          }
+        }
       }
     ],
     "parameters": {
@@ -106,8 +150,12 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "0591813744e2e63da1018bd20cfe9d223b0bee00c2fc4f15764f2284f5177af3"
+  "hash": "c4c6bd1592b361d50098061e41462a8faf9227893c5f86ead475fa8fcaa96bc8"
 }

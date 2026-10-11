@@ -1,0 +1,163 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE attestations\n        SET revoked_at = now(), revoked_by = $3, revocation_reason = $4\n        WHERE org_id = $1 AND id = $2\n        RETURNING id, image_digest, contract, result, kit_version, principal, report, created_at,\n                  source, revoked_at, revoked_by, revocation_reason\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "contract",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "contract"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "result",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kit_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "kit_version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "principal",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "principal"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "report",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "report"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "source"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "revoked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "revoked_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "revoked_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "revocation_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attestations",
+            "name": "revocation_reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "089d9bc7e6372956a4ca92ca61086f6f585a39e23b9ea30ae73949294cd6551c"
+}

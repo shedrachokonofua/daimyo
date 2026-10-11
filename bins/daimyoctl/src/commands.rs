@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
-    AgentsAction, ApprovalsAction, AuditAction, FilesAction, MemoryAction, SandboxAction,
-    SchedulesAction, SessionsAction, TasksAction, WorkflowsAction,
+    AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, FilesAction, MemoryAction,
+    SandboxAction, SchedulesAction, SessionsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1470,6 +1470,34 @@ pub async fn audit(
             } else {
                 ExitCode::FAILURE
             })
+        }
+    }
+}
+
+/// Runs `daimyoctl attestations …`.
+pub async fn attestations(
+    client: &Client,
+    action: AttestationsAction,
+    global_org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        AttestationsAction::Revoke { id, org, reason } => {
+            let org = crate::resolve_org(org, global_org)?;
+            let body = serde_json::json!({ "reason": reason });
+            let doc: serde_json::Value = client
+                .post(
+                    &format!("/v1/orgs/{org}/attestations/{id}:revoke"),
+                    Some(&body),
+                )
+                .await
+                .with_context(|| format!("attestation {id} of {org} could not be revoked"))?;
+            if format == Format::Json {
+                print_json(&doc, format);
+            } else {
+                println!("revoked attestation {id} of {org}");
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

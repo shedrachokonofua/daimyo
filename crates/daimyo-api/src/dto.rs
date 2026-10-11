@@ -64,6 +64,18 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     pub grades: Vec<Grade>,
+    /// The endpoint the task was admitted on (§6.3); `null` for a session turn
+    /// (it pins its session's revision) and a task admitted before the endpoint
+    /// was recorded.
+    #[schema(value_type = Option<String>)]
+    pub endpoint: Option<String>,
+    /// The bundle version the task's revision was compiled from; `0` without a
+    /// bundle (§6.2). The `configVersion` the agent receives.
+    #[serde(default)]
+    pub config_version: u32,
+    /// The revision the task pins, by fingerprint: its content hash (§15.1).
+    #[schema(value_type = Option<String>)]
+    pub fingerprint: Option<String>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.

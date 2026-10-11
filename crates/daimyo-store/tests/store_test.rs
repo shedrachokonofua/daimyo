@@ -71,6 +71,9 @@ fn new_task(state: TaskState) -> NewTask {
         session_id: None,
         files: serde_json::json!([]),
         outcome: None,
+        endpoint: None,
+        config_version: 0,
+        fingerprint: None,
     }
 }
 

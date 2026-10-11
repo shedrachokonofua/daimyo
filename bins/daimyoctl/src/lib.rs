@@ -169,6 +169,12 @@ pub enum Command {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Revoke conformance attestations (M5, campaign 2 I-D3).
+    Attestations {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: AttestationsAction,
+    },
     /// Check an agent image against the agent contract (M5).
     Conformance {
         /// The agent image to check.
@@ -233,6 +239,25 @@ pub fn resolve_org(command: Option<String>, global: Option<&str>) -> Result<Stri
     command
         .or_else(|| global.map(str::to_owned))
         .context("the command needs an org: pass --org or set DAIMYO_ORG")
+}
+
+/// The `attestations` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AttestationsAction {
+    /// Revoke a conformance attestation. The revision it gated stops being
+    /// ready with reason `AttestationRevoked` unless another passing
+    /// attestation for its image digest and contract stands.
+    Revoke {
+        /// The attestation id.
+        id: String,
+        /// The organization (defaults to the global `--org`).
+        #[arg(long)]
+        org: Option<String>,
+        /// Why the attestation is revoked; recorded on the attestation and in
+        /// the audit trail.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 /// The `audit` subcommands.

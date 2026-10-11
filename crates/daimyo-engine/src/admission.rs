@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Utc};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Decision, Resource};
-use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
+use daimyo_config::{CompiledRevision, NotReadyReason, ResolveError, resolve_endpoint};
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{StoreError, agents, idempotency, ledger, orgs, projects, revisions};
 use daimyo_types::crd::{OrgSpec, ProjectSpec};
@@ -106,13 +106,12 @@ impl Admission {
                 return Err(Problem::new(ProblemKind::NotFound)
                     .with_detail(format!("endpoint {endpoint} of {agent} not found")));
             }
-            Err(ResolveError::NotReady { agent, endpoint }) => {
-                return Err(Problem::new(ProblemKind::RevisionNotReady)
-                    .with_detail(format!(
-                        "endpoint {endpoint} of {agent} has no ready revision"
-                    ))
-                    .with_extra("agent", json!(agent))
-                    .with_extra("endpoint", json!(endpoint)));
+            Err(ResolveError::NotReady {
+                agent,
+                endpoint,
+                condition,
+            }) => {
+                return Err(not_ready_problem(&agent, &endpoint, condition.as_ref()));
             }
             Err(ResolveError::Store(err)) => return Err(unavailable(err)),
         };
@@ -240,6 +239,8 @@ impl Admission {
                 req,
                 principal,
                 &revision,
+                endpoint,
+                &compiled,
                 TaskState::Rejected,
                 deadline_at,
             )
@@ -290,6 +291,8 @@ impl Admission {
                 req,
                 principal,
                 &revision,
+                endpoint,
+                &compiled,
                 TaskState::Rejected,
                 deadline_at,
             )
@@ -336,6 +339,8 @@ impl Admission {
             req,
             principal,
             &revision,
+            endpoint,
+            &compiled,
             TaskState::Pending,
             deadline_at,
         )
@@ -889,12 +894,15 @@ fn operation_resource(req: &CreateTask) -> String {
 }
 
 /// Inserts the task row `id`, whose idempotency key the caller claimed.
+#[allow(clippy::too_many_arguments)]
 async fn insert_task(
     conn: &mut PgConnection,
     id: &TaskId,
     req: &CreateTask,
     principal: &Principal,
     revision: &RevisionId,
+    endpoint: &str,
+    compiled: &CompiledRevision,
     state: TaskState,
     deadline: DateTime<Utc>,
 ) -> Result<(), Problem> {
@@ -919,6 +927,9 @@ async fn insert_task(
                 .outcome
                 .as_ref()
                 .map(|outcome| serde_json::to_value(outcome).expect("outcome serializes")),
+            endpoint: Some(endpoint.to_owned()),
+            config_version: i64::from(compiled.config_version()),
+            fingerprint: Some(compiled.content_hash.clone()),
         },
     )
     .await
@@ -1220,6 +1231,30 @@ fn parse_task_id(value: &str) -> Result<TaskId, Problem> {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("stored task id {value:?} is not a task id"))
     })
+}
+
+/// The `revision-not-ready` problem for an endpoint with no ready revision,
+/// naming the `Ready` condition that says why when the revision has one
+/// (campaign 2 I-D4). Shared by task admission and session resolution.
+pub(crate) fn not_ready_problem(
+    agent: &str,
+    endpoint: &str,
+    condition: Option<&NotReadyReason>,
+) -> Problem {
+    let problem = Problem::new(ProblemKind::RevisionNotReady)
+        .with_extra("agent", json!(agent))
+        .with_extra("endpoint", json!(endpoint));
+    match condition {
+        Some(condition) => problem
+            .with_detail(format!(
+                "endpoint {endpoint} of {agent} has no ready revision: Ready=False {}: {}",
+                condition.reason, condition.message
+            ))
+            .with_extra("condition", json!(condition.reason)),
+        None => problem.with_detail(format!(
+            "endpoint {endpoint} of {agent} has no ready revision"
+        )),
+    }
 }
 
 fn unavailable(err: impl std::fmt::Display) -> Problem {

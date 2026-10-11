@@ -15,7 +15,9 @@ use crate::dto::{
     RevisionView, StartWorkflowRunRequest, StepTaskDoc, TaskView, WebhookAccepted, WorkflowRunDoc,
 };
 use crate::routes::artifacts::ArtifactDoc;
-use crate::routes::attestations::{AttestationDoc, CreateAttestationRequest};
+use crate::routes::attestations::{
+    AttestationDoc, CreateAttestationRequest, RevokeAttestationRequest,
+};
 use crate::routes::audit::{AuditBreakDoc, AuditVerifyDoc};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
 use crate::routes::schedules::{ScheduleDoc, ScheduleRunDoc, ScheduleTarget};
@@ -92,6 +94,8 @@ use crate::state::ApiState;
         crate::routes::agents::get_agent,
         crate::routes::attestations::create_attestation,
         crate::routes::attestations::list_attestations,
+        crate::routes::attestations::get_attestation,
+        crate::routes::attestations::revoke_attestation,
         crate::routes::audit::verify_audit,
         crate::routes::sandboxes::create_sandbox,
         crate::routes::sandboxes::get_sandbox,
@@ -137,6 +141,7 @@ use crate::state::ApiState;
         ScheduleTarget,
         AuditBreakDoc,
         CreateAttestationRequest,
+        RevokeAttestationRequest,
         CreateTaskRequest,
         ListTasksQuery, JsonDoc, ProblemDoc,
         DatasetDoc,
@@ -178,7 +183,7 @@ use crate::state::ApiState;
         (name = "approvals", description = "List and resolve approvals."),
         (name = "webhooks", description = "Verified external event ingress."),
         (name = "agents", description = "Read agents, their revisions and endpoints."),
-        (name = "attestations", description = "Post and list conformance attestations."),
+        (name = "attestations", description = "Post, read, list and revoke conformance attestations."),
         (name = "audit", description = "Verify the org audit hash chain."),
         (name = "schedules", description = "List, pause, resume and run cron schedules."),
         (name = "datasets", description = "Upload and read org datasets."),

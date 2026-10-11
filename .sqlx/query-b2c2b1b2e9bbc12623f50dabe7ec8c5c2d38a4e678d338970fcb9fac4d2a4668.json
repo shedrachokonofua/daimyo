@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT EXISTS(\n            SELECT 1 FROM attestations\n            WHERE org_id = $1 AND image_digest = $2 AND contract = $3\n              AND result = 'pass' AND revoked_at IS NULL\n        )\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b2c2b1b2e9bbc12623f50dabe7ec8c5c2d38a4e678d338970fcb9fac4d2a4668"
+}

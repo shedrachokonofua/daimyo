@@ -339,6 +339,9 @@ fn task_doc(view: &TaskView) -> TaskDoc {
         ended_at: view.ended_at,
         deadline: view.deadline,
         grades: view.grades.clone(),
+        endpoint: view.endpoint.clone(),
+        config_version: view.config_version,
+        fingerprint: view.fingerprint.clone(),
     }
 }
 

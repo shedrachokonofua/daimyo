@@ -587,6 +587,9 @@ fn turn_doc(turn: &daimyo_engine::session::TurnView) -> TurnDoc {
             grades: turn.task.grades.clone(),
             ended_at: turn.task.ended_at,
             deadline: turn.task.deadline,
+            endpoint: turn.task.endpoint.clone(),
+            config_version: turn.task.config_version,
+            fingerprint: turn.task.fingerprint.clone(),
         },
         turn: turn.turn,
     }

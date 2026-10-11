@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, project, agent, operation, revision, state, failure_reason,\n               input, result, blocked, trigger, principal, act, deadline, lease_owner,\n               lease_expires_at, backend_handle, session_id, created_at, updated_at,\n               ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome\n        FROM tasks\n        WHERE id = $1\n        FOR UPDATE\n        ",
+  "query": "SELECT id, org_id, project, agent, operation, revision, state, failure_reason, input, result, blocked, trigger, principal, act, deadline, lease_owner, lease_expires_at, backend_handle, session_id, created_at, updated_at, ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint FROM tasks WHERE session_id = $1 ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -310,6 +310,39 @@
             "name": "outcome"
           }
         }
+      },
+      {
+        "ordinal": 28,
+        "name": "endpoint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "endpoint"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "config_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "config_version"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "fingerprint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "fingerprint"
+          }
+        }
       }
     ],
     "parameters": {
@@ -345,8 +378,11 @@
       true,
       false,
       false,
+      true,
+      true,
+      false,
       true
     ]
   },
-  "hash": "7843bf01b00961bb23e38f4bf55c699a0e99a353f3e1c86cd4203cfd63e8e46c"
+  "hash": "64d5d458dcba2a0ad964fa524b1860aba46de3faf9130862a1d59643ff65c623"
 }

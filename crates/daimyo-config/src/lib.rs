@@ -33,6 +33,6 @@ pub use controller::{
 pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages};
 pub use platform::{RUNNER_AGENT, is_platform_agent};
-pub use resolve::{ResolveError, resolve_endpoint};
+pub use resolve::{NotReadyReason, ResolveError, resolve_endpoint};
 
 pub use daimyo_types::crd::{ConfigRef, GrantSpec, Resources};

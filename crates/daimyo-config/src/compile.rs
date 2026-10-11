@@ -34,6 +34,9 @@ pub mod reason {
     pub const SCHEMA_REF_MISSING: &str = "SchemaRefMissing";
     /// No passing attestation exists for the revision's image digest and contract.
     pub const ATTESTATION_MISSING: &str = "AttestationMissing";
+    /// A passing attestation for the revision's image digest and contract was
+    /// revoked, and no other passing attestation stands (I-D3).
+    pub const ATTESTATION_REVOKED: &str = "AttestationRevoked";
     /// An image agent's operation declares no input or output schema.
     pub const SCHEMA_MISSING: &str = "SchemaMissing";
     /// The agent sets both `image` and `harness` (§6.3).
@@ -102,6 +105,9 @@ pub enum ConditionReason {
     SchemaRefMissing,
     /// No passing attestation exists for the revision's image digest and contract.
     AttestationMissing,
+    /// A passing attestation for the revision's image digest and contract was
+    /// revoked, and no other passing attestation stands (I-D3).
+    AttestationRevoked,
     /// An image agent's operation has no input or output schema.
     SchemaMissing,
     /// Both `image` and `harness` are set.
@@ -146,6 +152,7 @@ impl ConditionReason {
             Self::DuplicateOperation => reason::DUPLICATE_OPERATION,
             Self::SchemaRefMissing => reason::SCHEMA_REF_MISSING,
             Self::AttestationMissing => reason::ATTESTATION_MISSING,
+            Self::AttestationRevoked => reason::ATTESTATION_REVOKED,
             Self::SchemaMissing => reason::SCHEMA_MISSING,
             Self::HarnessAndImage => reason::HARNESS_AND_IMAGE,
             Self::ImageMissing => reason::IMAGE_MISSING,

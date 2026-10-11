@@ -127,6 +127,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         }
         Command::Eval { action } => daimyoctl::eval::eval(&client, action, format).await,
         Command::Audit { action } => daimyoctl::commands::audit(&client, action, org, format).await,
+        Command::Attestations { action } => {
+            daimyoctl::commands::attestations(&client, action, org, format).await
+        }
         Command::Conformance {
             image,
             agent,
