@@ -190,12 +190,14 @@ pub enum SchemaResolveError {
     /// The ConfigMap API call failed. The message is one sentence (the API
     /// status message), not the client's debug dump, because it lands on the
     /// agent's `Ready` condition.
-    #[error("configmap {name}/{key} could not be read: {}", kube_failure(.source))]
+    #[error("configmap {name}/{key} could not be read: {}", kube_failure(.source, .namespace))]
     Kube {
         /// ConfigMap name.
         name: String,
         /// Key inside the ConfigMap.
         key: String,
+        /// Namespace the ConfigMap was read from (`org-<org>`).
+        namespace: String,
         /// The underlying client error.
         #[source]
         source: kube::Error,
@@ -214,11 +216,13 @@ pub enum SchemaResolveError {
 }
 
 /// Describes a failed ConfigMap read for a condition message.
-fn kube_failure(err: &kube::Error) -> String {
+fn kube_failure(err: &kube::Error, namespace: &str) -> String {
     match err {
         kube::Error::Api(status) if status.code == 403 => {
-            "daimyo-server is not allowed to read ConfigMaps in this namespace (403 Forbidden)"
-                .to_owned()
+            let org = namespace.strip_prefix("org-").unwrap_or(namespace);
+            format!(
+                "org {org} has no config-namespace RBAC; add it to orgs[] (daimyo-server may not read ConfigMaps in {namespace}: 403 Forbidden)"
+            )
         }
         kube::Error::Api(status) if !status.message.is_empty() => {
             format!("{} ({})", status.message, status.code)
@@ -233,6 +237,7 @@ fn kube_failure(err: &kube::Error) -> String {
 /// Resolves schema refs from ConfigMaps in one namespace (P3).
 pub struct KubeConfigMapSchemas {
     api: Api<ConfigMap>,
+    namespace: String,
 }
 
 impl KubeConfigMapSchemas {
@@ -240,6 +245,7 @@ impl KubeConfigMapSchemas {
     pub fn new(client: kube::Client, namespace: &str) -> Self {
         Self {
             api: Api::namespaced(client, namespace),
+            namespace: namespace.to_owned(),
         }
     }
 }
@@ -258,6 +264,7 @@ impl SchemaResolver for KubeConfigMapSchemas {
                 return Err(SchemaResolveError::Kube {
                     name: name.to_owned(),
                     key: key.to_owned(),
+                    namespace: self.namespace.clone(),
                     source,
                 });
             }
@@ -1219,6 +1226,7 @@ mod tests {
             Err(SchemaResolveError::Kube {
                 name: name.to_owned(),
                 key: key.to_owned(),
+                namespace: "org-qa".to_owned(),
                 source: kube::Error::Api(status.boxed()),
             })
         }
@@ -1256,7 +1264,7 @@ mod tests {
         assert_eq!(
             prompt_ref_message(&forbidden),
             "system prompt configmap d-no-such-cm/prompt.md could not be read: \
-             daimyo-server is not allowed to read ConfigMaps in this namespace (403 Forbidden)"
+             org qa has no config-namespace RBAC; add it to orgs[] (daimyo-server may not read ConfigMaps in org-qa: 403 Forbidden)"
         );
     }
 
