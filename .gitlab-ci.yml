@@ -206,6 +206,17 @@ helm-test:
     - sh deploy/helm/operations-test.sh
     - sh deploy/helm/networkpolicy-test.sh
 
+# Operations script tests, no cluster: the NATS restart gate against a fake
+# kubectl (campaign 2 S3-01), and e2e-aether.sh's helpers (short-SHA tag
+# resolution S3-02, Org-before-namespaces teardown S3-04, this run's sandbox
+# G-N5) against a fake kubectl and a scratch git repository. Needs bash, git
+# and python3, as the operator's machine does.
+scripts-test:
+  stage: check
+  script:
+    - bash scripts/tests/nats-coordinated-restart-test.sh
+    - bash scripts/tests/e2e-aether-test.sh
+
 rust-test:
   stage: test
   extends: .cargo-job

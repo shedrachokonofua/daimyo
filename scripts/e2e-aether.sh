@@ -12,7 +12,7 @@
 #
 #   --keep   skip teardown for debugging (namespaces, CRDs, token all stay).
 #   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
-#   --tag    image tag (commit SHA or `main`) to resolve every digest from.
+#   --tag    image tag (commit SHA, short or full, or `main`) to resolve every digest from.
 #   --m3     also run the M3 probes (sandboxes + `calls` delegation) below.
 #   --m8     also run the M8 schedules probe (1-minute cron across a kill).
 #   --harness <kind>=<tag>  pin a harness image (claude-code, codex, omp) to the
@@ -85,6 +85,79 @@ HELM_FROM=""
 REGISTRY="registry.gitlab.home.shdr.ch/so/daimyo"
 
 usage() { sed -n '3,/^set -euo/p' "$0" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//'; }
+# BEGIN testable: scripts/tests/e2e-aether-test.sh extracts this block.
+# A short SHA resolves to the full commit SHA in this checkout; anything else
+# (a full SHA, `main`, other names) is used as given.
+resolve_tag() { # <tag>
+  case "$1" in
+    *[!0-9a-f]*|"") printf '%s\n' "$1"; return 0 ;;
+  esac
+  if [ "${#1}" -lt 7 ] || [ "${#1}" -ge 40 ]; then printf '%s\n' "$1"; return 0; fi
+  local full
+  full="$(git -C "$ROOT" rev-parse --verify --quiet "$1^{commit}")" || {
+    echo "tag $1 is a short SHA that this checkout does not resolve; pass the full 40-character SHA" >&2
+    return 1
+  }
+  printf '%s\n' "$full"
+}
+
+# The Org is deleted before its namespaces (campaign 2 S3-04). Its finalizer
+# (`daimyo.shdr.ch/org`) holds the delete until the controller sees the
+# confirmation annotation, and that controller runs in $SYS_NS: deleting the
+# namespaces first leaves the Org terminating for good. The wait is bounded.
+# The finalizer is removed by hand only for an Org of this install whose
+# controller is already gone.
+ORG_POLL_SECONDS="${ORG_POLL_SECONDS:-5}"
+ORG_WAIT_TRIES="${ORG_WAIT_TRIES:-24}"
+org_exists() { "${KUBECTL[@]}" get org.daimyo.shdr.ch "$ORG" -o name >/dev/null 2>&1; }
+server_running() { # the install's server pods (the controller) still running
+  [ -n "$("${KUBECTL[@]}" -n "$SYS_NS" get pods \
+    -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=server" \
+    --field-selector=status.phase=Running -o name 2>/dev/null || true)" ]
+}
+org_teardown() {
+  org_exists || return 0
+  log "teardown: confirming and deleting Org $ORG before its namespaces"
+  "${KUBECTL[@]}" annotate org.daimyo.shdr.ch "$ORG" "daimyo.shdr.ch/confirm-delete=$ORG" \
+    --overwrite >/dev/null 2>&1 || true
+  "${KUBECTL[@]}" delete org.daimyo.shdr.ch "$ORG" --wait=false >/dev/null 2>&1 || true
+  for _ in $(seq 1 "$ORG_WAIT_TRIES"); do
+    org_exists || { log "teardown: Org $ORG gone"; return 0; }
+    sleep "$ORG_POLL_SECONDS"
+  done
+  local instance deleting patch
+  instance="$("${KUBECTL[@]}" get org.daimyo.shdr.ch "$ORG" \
+    -o jsonpath='{.metadata.labels.daimyo\.shdr\.ch/instance}' 2>/dev/null || true)"
+  deleting="$("${KUBECTL[@]}" get org.daimyo.shdr.ch "$ORG" \
+    -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null || true)"
+  if [ "$instance" = "$FULLNAME" ] && [ -n "$deleting" ] && ! server_running; then
+    log "WARN: Org $ORG is still terminating and its controller is gone: removing its daimyo.shdr.ch/org finalizer"
+    patch="$("${KUBECTL[@]}" get org.daimyo.shdr.ch "$ORG" -o json | python3 -c '
+import json, sys
+org = json.load(sys.stdin)
+keep = [f for f in org["metadata"].get("finalizers", []) if f != "daimyo.shdr.ch/org"]
+print(json.dumps({"metadata": {"finalizers": keep or None}}))')"
+    "${KUBECTL[@]}" patch org.daimyo.shdr.ch "$ORG" --type merge -p "$patch" >/dev/null 2>&1 || true
+  else
+    log "WARN: Org $ORG is still present after the wait (instance ${instance:-?}, deleting ${deleting:-none}); its controller is running, so its finalizer is left alone"
+  fi
+}
+
+# This run's sandbox pods (campaign 2 G-N5): those whose sandbox id (label
+# `daimyo.shdr.ch/sandbox`) is not in the baseline file, the ids that were in the
+# tasks namespace before the probe task started. Reads a pod list (JSON) on
+# stdin and prints `<sandbox-id> <pod-name>` per pod.
+run_sandbox_pods() { # <baseline-file>
+  python3 -c '
+import json, sys
+seen = set(open(sys.argv[1]).read().split())
+for pod in json.load(sys.stdin)["items"]:
+    sid = pod["metadata"].get("labels", {}).get("daimyo.shdr.ch/sandbox")
+    if sid and sid not in seen:
+        print(sid, pod["metadata"]["name"])
+' "$1"
+}
+# END testable
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -100,6 +173,10 @@ while [ $# -gt 0 ]; do
     *) echo "unknown flag: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
+# A registry tag is a full commit SHA: a short SHA (7-39 hex digits) resolves to
+# the full SHA of this checkout (campaign 2 S3-02).
+TAG="$(resolve_tag "$TAG")"
+[ -z "$HELM_FROM" ] || HELM_FROM="$(resolve_tag "$HELM_FROM")"
 
 if [ -z "$ID" ]; then
   ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
@@ -133,10 +210,10 @@ teardown() {
     exit "$code"
   fi
   set +e
+  # The Org goes first: its controller runs in $SYS_NS and clears the Org's finalizer.
+  org_teardown
   log "teardown: deleting namespaces $SYS_NS $CFG_NS $TASKS_NS"
   "${KUBECTL[@]}" delete ns "$SYS_NS" "$CFG_NS" "$TASKS_NS" --wait=false >/dev/null 2>&1
-  # The Org is cluster-scoped, so the namespace deletes above miss it.
-  "${KUBECTL[@]}" delete org.daimyo.shdr.ch "$ORG" --wait=false >/dev/null 2>&1
   for crd in ${CREATED_CRDS[@]+"${CREATED_CRDS[@]}"}; do
     log "teardown: deleting CRD $crd (created by this task)"
     "${KUBECTL[@]}" delete crd "$crd" --wait=false >/dev/null 2>&1
@@ -964,11 +1041,14 @@ print('child', t['id'], 'echo.say succeeded with', json.dumps(t['result']))"
   # the sandbox runs, its guest kernel (Kata evidence; the sandbox only lives
   # for the few seconds of the script), and once while the agent runs, its
   # live env and a tar of its writable mounts (no-credential evidence).
+  # Sandboxes already in the namespace belong to other runs: this run's sandbox
+  # is the one whose id was not there before the probe task (G-N5).
+  "${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/sandbox -o json 2>/dev/null \
+    | run_sandbox_pods /dev/null | cut -d' ' -f1 > "$WORK/sandbox-baseline" || true
   (
     for _ in $(seq 1 600); do
       sb=$("${KUBECTL[@]}" -n "$TASKS_NS" get pod -l daimyo.shdr.ch/sandbox -o json 2>/dev/null || true)
-      sbname=$(echo "$sb" | python3 -c \
-        "import json,sys; print(json.load(sys.stdin)['items'][0]['metadata']['name'])" 2>/dev/null || true)
+      sbname=$(echo "$sb" | run_sandbox_pods "$WORK/sandbox-baseline" | awk 'NR == 1 { print $2 }' || true)
       if [ -n "$sbname" ]; then
         echo "$sb" > "$WORK/sandboxpod.json"
         if [ ! -s "$WORK/sandbox-kernel.txt" ]; then
@@ -1139,7 +1219,7 @@ EOF
     && fail "probe grants Secret ${PROBE_POD}-grants still exists" || true
   log "probe task pod $PROBE_POD and its grants Secret deleted"
   "${KUBECTL[@]}" -n "$TASKS_NS" get pods,secrets -o name | tee "$WORK/tasks-ns-after.log"
-  grep -iE "sandbox|${PROBE_POD}" "$WORK/tasks-ns-after.log" \
+  grep -E "^(pod/${SANDBOX_POD}|pod/${PROBE_POD}|secret/${PROBE_POD}-grants)$" "$WORK/tasks-ns-after.log" \
     && fail "sandbox or probe objects left in $TASKS_NS" || log "no sandbox/probe pods or Secrets left in $TASKS_NS"
   psql_q "SELECT id, class, owner_kind, owner, state, pod FROM sandboxes WHERE id = '${SANDBOX_ID}'" \
     | tee "$WORK/sandbox-row.log"
