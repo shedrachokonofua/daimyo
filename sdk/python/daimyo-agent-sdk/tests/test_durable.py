@@ -34,13 +34,16 @@ TASK = {
 RESUME = {
     "lastEvent": 42,
     "journal": "tasks/marrow/echo/2026/10/01J/journal/",
-    "interrupted": {
-        "id": "t1",
-        "name": "shell",
-        "args": {"command": "deploy"},
-        "server": "tools",
-        "output": "partial",
-    },
+    "interrupted": [
+        {
+            "id": "t1",
+            "name": "shell",
+            "args": {"command": "deploy"},
+            "server": "tools",
+            "output": "partial",
+        },
+        {"id": "t2", "name": "publish", "args": {"target": "docs"}},
+    ],
 }
 EMITTED = {"type": "text", "text": "hello journal"}
 
@@ -261,13 +264,19 @@ def test_task_resume_parsing_exposes_the_resume_scope() -> None:
     assert scope.resume.last_event == 42
     assert scope.resume.journal == "tasks/marrow/echo/2026/10/01J/journal/"
     interrupted = scope.resume.interrupted
-    assert isinstance(interrupted, InterruptedToolCall)
-    assert interrupted.id == "t1"
-    assert interrupted.name == "shell"
-    assert interrupted.args == {"command": "deploy"}
-    assert interrupted.server == "tools"
-    assert interrupted.output == "partial"
-    assert TaskResumeScope.model_validate({"lastEvent": 1, "journal": "j/"}).interrupted is None
+    assert [call.id for call in interrupted] == ["t1", "t2"]
+    assert all(isinstance(call, InterruptedToolCall) for call in interrupted)
+    first = interrupted[0]
+    assert first.name == "shell"
+    assert first.args == {"command": "deploy"}
+    assert first.server == "tools"
+    assert first.output == "partial"
+    assert TaskResumeScope.model_validate({"lastEvent": 1, "journal": "j/"}).interrupted == []
+    # One call from before the list reads as a one-element list.
+    single = TaskResumeScope.model_validate(
+        {"lastEvent": 1, "journal": "j/", "interrupted": {"id": "t1", "name": "shell"}}
+    )
+    assert [call.name for call in single.interrupted] == ["shell"]
 
 
 async def test_ctx_resumed_and_ctx_interrupted() -> None:
@@ -276,13 +285,12 @@ async def test_ctx_resumed_and_ctx_interrupted() -> None:
     await run(agent, {**TASK, "resume": RESUME})
     assert record["resumed"] is True
     interrupted = record["interrupted"]
-    assert isinstance(interrupted, InterruptedToolCall)
-    assert interrupted.name == "shell"
-    assert interrupted.args == {"command": "deploy"}
+    assert [call.name for call in interrupted] == ["shell", "publish"], "every open call is named"
+    assert all(isinstance(call, InterruptedToolCall) for call in interrupted)
     record.clear()
     await run(agent)
     assert record["resumed"] is False
-    assert record["interrupted"] is None
+    assert record["interrupted"] == []
 
 
 def test_a_malformed_resume_object_is_rejected() -> None:
@@ -292,6 +300,10 @@ def test_a_malformed_resume_object_is_rejected() -> None:
         TaskResumeScope.model_validate({"lastEvent": 1})
     with pytest.raises(ValidationError):
         TaskResumeScope.model_validate({"lastEvent": 1, "journal": "j/", "interrupted": {"id": 2}})
+    with pytest.raises(ValidationError):
+        TaskResumeScope.model_validate(
+            {"lastEvent": 1, "journal": "j/", "interrupted": [{"id": "t1", "name": "shell"}, {"id": 2}]}
+        )
 
 
 async def test_a_malformed_resume_object_is_rejected_on_the_wire() -> None:

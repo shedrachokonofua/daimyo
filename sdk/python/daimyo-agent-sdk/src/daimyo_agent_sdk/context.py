@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator
 
 from daimyo_agent_sdk.env import MemoryMount, mcp_servers, memory, model_base_url
 from daimyo_agent_sdk.events import AgentEvent, Blocked, Done, Trigger
@@ -65,14 +65,25 @@ class TaskResumeScope(BaseModel):
     """The ``resume`` object of a relaunched durable task (§8.7).
 
     Event sequence numbers continue without gaps or repeats: the resumed
-    agent's first event is ``last_event + 1``.
+    agent's first event is ``last_event + 1``. ``interrupted`` holds every
+    tool call the crash left open; it is empty when nothing was in flight.
     """
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     last_event: StrictInt = Field(alias="lastEvent")
-    interrupted: InterruptedToolCall | None = None
+    interrupted: list[InterruptedToolCall] = Field(default_factory=list)
     journal: StrictStr
+
+    @field_validator("interrupted", mode="before")
+    @classmethod
+    def one_or_many(cls, value: Any) -> Any:
+        """A list of calls; one call from before the list is a one-element list (§8.7)."""
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return [value]
+        return value
 
 
 class TaskScope(BaseModel):
@@ -102,8 +113,8 @@ class TaskContext:
 
     ``task_id`` is the A2A task id. ``session`` is the session scope when
     this invocation is a session turn, or ``None`` for one-shot tasks
-    (spec §11a.4). ``resumed`` is true and ``interrupted`` names the tool
-    call a crash interrupted, when the task is relaunched from its journal
+    (spec §11a.4). ``resumed`` is true and ``interrupted`` names every tool
+    call a crash left open, when the task is relaunched from its journal
     (spec §8.7). ``emit`` publishes one vocabulary event
     as an A2A status update. On ``tasks/cancel`` ``cancelled`` becomes true
     and the SDK cancels the handler's asyncio task, so the handler sees
@@ -143,9 +154,9 @@ class TaskContext:
         return self.resume is not None
 
     @property
-    def interrupted(self) -> InterruptedToolCall | None:
-        """The tool call a crash interrupted, or ``None`` (§8.7)."""
-        return self.resume.interrupted if self.resume is not None else None
+    def interrupted(self) -> list[InterruptedToolCall]:
+        """Every tool call a crash left open, or ``[]`` when none was (§8.7)."""
+        return self.resume.interrupted if self.resume is not None else []
 
     @property
     def model_base_url(self) -> str | None:

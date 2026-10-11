@@ -40,8 +40,8 @@ export type InterruptedToolCall = {
 export type TaskResumeScope = {
   /** The sequence of the last event the journal committed. */
   lastEvent: number;
-  /** The tool call the crash interrupted, when one was in flight. */
-  interrupted?: InterruptedToolCall;
+  /** Every tool call left open when the instance was lost; empty when none was. */
+  interrupted: InterruptedToolCall[];
   /** The journal's location in the org bucket. */
   journal: string;
 };
@@ -258,21 +258,30 @@ export function parseResumeScope(data: unknown): TaskResumeScope {
   if (typeof rec["journal"] !== "string") {
     throw new Error("resume is not a valid resume scope: journal must be a string");
   }
-  const interrupted = rec["interrupted"];
-  if (interrupted !== undefined) {
+  return {
+    lastEvent: rec["lastEvent"] as number,
+    interrupted: parseInterrupted(rec["interrupted"]),
+    journal: rec["journal"] as string,
+  };
+}
+
+/**
+ * The tool calls a crash left open (spec §8.7): a list, or one call from
+ * before the list existed, which reads as a one-element list.
+ */
+function parseInterrupted(data: unknown): InterruptedToolCall[] {
+  if (data === undefined || data === null) return [];
+  const calls: unknown[] = Array.isArray(data) ? data : [data];
+  return calls.map((call) => {
     if (
-      typeof interrupted !== "object" ||
-      interrupted === null ||
-      Array.isArray(interrupted) ||
-      typeof (interrupted as Record<string, unknown>)["id"] !== "string" ||
-      typeof (interrupted as Record<string, unknown>)["name"] !== "string"
+      typeof call !== "object" ||
+      call === null ||
+      Array.isArray(call) ||
+      typeof (call as Record<string, unknown>)["id"] !== "string" ||
+      typeof (call as Record<string, unknown>)["name"] !== "string"
     ) {
       throw new Error("resume is not a valid resume scope: interrupted needs id and name");
     }
-  }
-  return {
-    lastEvent: rec["lastEvent"] as number,
-    interrupted: interrupted as InterruptedToolCall | undefined,
-    journal: rec["journal"] as string,
-  };
+    return call as InterruptedToolCall;
+  });
 }

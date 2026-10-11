@@ -149,32 +149,59 @@ function finalState(frames: Frame[]): unknown {
 }
 
 describe("resume scope", () => {
-  test("parses the §8.7 resume object", () => {
+  test("parses the §8.7 resume object with every interrupted call", () => {
     const scope = parseTaskScope({
       ...TASK,
       resume: {
         lastEvent: 42,
         journal: "tasks/p/a/2026/10/01J/journal/",
-        interrupted: { id: "t1", name: "shell", args: { command: "true" }, server: "tools" },
+        interrupted: [
+          { id: "t1", name: "shell", args: { command: "true" }, server: "tools" },
+          { id: "t2", name: "deploy", args: { target: "prod" } },
+        ],
       },
     });
     expect(scope.resume?.lastEvent).toBe(42);
-    expect(scope.resume?.interrupted?.name).toBe("shell");
-    expect(parseResumeScope({ lastEvent: 1, journal: "j/" }).interrupted).toBeUndefined();
+    expect(scope.resume?.interrupted.map((call) => call.name)).toEqual(["shell", "deploy"]);
+    expect(parseResumeScope({ lastEvent: 1, journal: "j/" }).interrupted).toEqual([]);
+  });
+
+  test("reads a single interrupted call from before the list as a one-element list", () => {
+    const scope = parseResumeScope({
+      lastEvent: 1,
+      journal: "j/",
+      interrupted: { id: "t1", name: "shell", args: {} },
+    });
+    expect(scope.interrupted.map((call) => call.id)).toEqual(["t1"]);
   });
 
   test("rejects a malformed resume object", () => {
     expect(() => parseResumeScope({ lastEvent: "x", journal: "j/" })).toThrow();
     expect(() => parseResumeScope({ lastEvent: 1 })).toThrow();
     expect(() => parseResumeScope({ lastEvent: 1, journal: "j/", interrupted: { id: 2 } })).toThrow();
+    expect(() =>
+      parseResumeScope({ lastEvent: 1, journal: "j/", interrupted: [{ id: "t1", name: "shell", args: {} }, { id: 2 }] }),
+    ).toThrow();
   });
 
   test("the interrupted-call notice names the call and its output", () => {
-    const notice = interruptedNotice({ name: "shell", args: { command: "deploy" }, output: "partial" });
+    const notice = interruptedNotice([{ name: "shell", args: { command: "deploy" }, output: "partial" }]);
     expect(notice).toContain("shell");
     expect(notice).toContain("deploy");
     expect(notice).toContain("partial");
     expect(notice).toContain("NOT repeated");
+  });
+
+  test("the notice names every interrupted call, in order", () => {
+    const notice = interruptedNotice([
+      { name: "shell", args: { command: "deploy" } },
+      { name: "publish", args: { target: "docs" }, output: "half" },
+    ]);
+    expect(notice).toContain('1. the tool call "shell"');
+    expect(notice).toContain('2. the tool call "publish"');
+    expect(notice.indexOf("shell")).toBeLessThan(notice.indexOf("publish"));
+    expect(notice).toContain("2 tool calls were in flight");
+    expect(notice).toContain("half");
   });
 });
 
@@ -215,7 +242,7 @@ describe("durable harness tasks", () => {
         resume: {
           lastEvent: 2,
           journal: "tasks/p/a/2026/10/01J/journal/",
-          interrupted: { id: "t1", name: "shell", args: { command: "deploy" } },
+          interrupted: [{ id: "t1", name: "shell", args: { command: "deploy" } }],
         },
       },
       { prompt: "work" },
@@ -230,6 +257,36 @@ describe("durable harness tasks", () => {
     expect(run.argv[resumeFlag + 1]).toBe("cli-native-1");
     expect(run.stdin).toContain("NOT repeated");
     expect(run.stdin).toContain("deploy");
+  });
+
+  test("a resumed run names every tool call that was in flight", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    const transcript = writeTranscript();
+    const workspace = join(dir, "workspace-two-calls");
+    await stream(agentFor(transcript, workspace), TASK, { prompt: "work" });
+    rmSync(record, { force: true });
+    const resumed = await stream(
+      agentFor(transcript, workspace),
+      {
+        ...TASK,
+        resume: {
+          lastEvent: 4,
+          journal: "tasks/p/a/2026/10/01J/journal/",
+          interrupted: [
+            { id: "t1", name: "shell", args: { command: "deploy" } },
+            { id: "t2", name: "publish", args: { target: "docs" }, output: "half" },
+          ],
+        },
+      },
+      { prompt: "work" },
+    );
+    expect(finalState(resumed)).toBe("completed");
+    const run = recorded()[0];
+    if (run === undefined) throw new Error("no recorded run");
+    expect(run.stdin).toContain("2 tool calls were in flight");
+    expect(run.stdin).toContain("deploy");
+    expect(run.stdin).toContain("publish");
+    expect(run.stdin).toContain("half");
   });
 
   test("a task that does not journal keeps no CLI session", async () => {

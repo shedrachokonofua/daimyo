@@ -330,11 +330,11 @@ async function runCli(
   const resumeKey =
     session !== undefined ? session.id : journalling ? `task:${ctx.task.id}` : undefined;
   const resume = resumeKey === undefined ? undefined : sessions.get(resumeKey);
-  const interrupted = ctx.resume?.interrupted;
+  const interrupted = ctx.resume?.interrupted ?? [];
   const prompt = renderPrompt(operation, input, {
     history: session?.resumed === true && resume === undefined ? session.history : undefined,
     schemaInstructions: driver.schemaInPrompt,
-    notice: interrupted === undefined ? undefined : interruptedNotice(interrupted),
+    notice: interrupted.length === 0 ? undefined : interruptedNotice(interrupted),
   });
   const invocation = driver.invocation({
     prompt,
@@ -430,26 +430,33 @@ async function runCli(
 }
 
 /**
- * The prompt notice for a tool call the crash interrupted (§8.7).
+ * The prompt notice for the tool calls the crash interrupted (§8.7).
  *
- * The call was not repeated automatically — the sidecar's replay guard
- * answers a non-safe retry `tool_interrupted` — so the CLI is told what was
- * in flight and that the effect may already exist.
+ * None was repeated automatically — the sidecar's replay guard answers each
+ * non-safe retry `tool_interrupted` — so the CLI is told every call that was
+ * in flight and that its effect may already exist. Every call is named, in
+ * the order the journal recorded them.
  */
-export function interruptedNotice(interrupted: {
-  name: string;
-  args: unknown;
-  output?: unknown;
-}): string {
-  const output =
-    interrupted.output === undefined || interrupted.output === null
-      ? "none"
-      : JSON.stringify(interrupted.output);
+export function interruptedNotice(
+  interrupted: readonly { name: string; args: unknown; output?: unknown }[],
+): string {
+  const single = interrupted.length === 1;
+  const named = interrupted.map((call, index) => {
+    const output =
+      call.output === undefined || call.output === null ? "none" : JSON.stringify(call.output);
+    const label = single ? "" : `${index + 1}. `;
+    return (
+      `${label}the tool call "${call.name}" with arguments ${JSON.stringify(call.args)} ` +
+      `(output journaled before the loss: ${output})`
+    );
+  });
+  const header = single
+    ? "[daimyo] The previous instance of this task was lost while a tool call was in flight."
+    : `[daimyo] The previous instance of this task was lost while ${interrupted.length} tool calls were in flight.`;
   return [
-    `[daimyo] The previous instance of this task was lost while the tool call "${interrupted.name}"`,
-    `with arguments ${JSON.stringify(interrupted.args)} was in flight. It was NOT repeated`,
-    `automatically, and it may already have taken effect (output journaled before the loss: ${output}).`,
-    "Do not blindly re-run it: verify its effect first (read the target, check the side effect),",
-    "then continue the task from where it stopped.",
-  ].join(" ");
+    `${header} ${single ? "The call was" : "The calls were"} NOT repeated automatically, and ${single ? "it may" : "each may"} already have taken effect:`,
+    ...named,
+    `Do not blindly re-run ${single ? "it" : "them"}: verify ${single ? "its effect" : "each one's effect"} first`,
+    "(read the target, check the side effect), then continue the task from where it stopped.",
+  ].join("\n");
 }
