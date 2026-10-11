@@ -280,13 +280,29 @@ impl Supervisor {
         &mut self,
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
+        if self.row.backend_handle.is_none() {
+            // A crash during readiness can leave deterministic objects even
+            // though no handle was recorded. Remove them before replacing
+            // credentials, or AlreadyExists would reuse the revoked Secret.
+            let namespace = daimyo_types::crd::tasks_namespace(&self.context.org);
+            if let Err(err) = self
+                .deps
+                .backend
+                .discard_unrecorded(&namespace, &self.context.id)
+                .await
+            {
+                return self
+                    .fail_start(format!("cleaning the unrecorded launch failed: {err}"))
+                    .await;
+            }
+        }
         let grants = match self.mint_grants().await {
             Ok(grants) => grants,
-            // The broker rolled back what it minted. Retrying would mint and
-            // fail again on every adoption, so the start fails here (§8.3).
+            // A mint or superseded-set revocation failure ends the start;
+            // adoption must not repeatedly mint replacement credentials (§8.3).
             Err(StepError::Failed(err)) => {
                 return self
-                    .fail_start(format!("minting grants failed: {err}"))
+                    .fail_start(format!("preparing launch grants failed: {err}"))
                     .await;
             }
             Err(err) => return Err(err),
@@ -421,7 +437,20 @@ impl Supervisor {
     ) -> Result<Launch, StepError> {
         let mut backoff = LAUNCH_RETRY_FIRST;
         loop {
-            let err = match self.deps.backend.start(spec).await {
+            // Readiness may outlast the lease; keep this claim alive while
+            // the backend is starting, not just during retry backoff.
+            let backend = self.deps.backend.clone();
+            let start = backend.start(spec);
+            tokio::pin!(start);
+            let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let started = loop {
+                tokio::select! {
+                    started = &mut start => break started,
+                    _ = heartbeat.tick() => self.touch_lease().await,
+                }
+            };
+            let err = match started {
                 Ok(started) => return Ok(Launch::Started(started)),
                 Err(err) if err.is_capacity() => err,
                 // A start the deadline cut short (the backend bounds its
@@ -1564,8 +1593,8 @@ impl Supervisor {
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
-        broker
-            .mint(
+        let minted = broker
+            .mint_set(
                 &self.deps.store,
                 &context,
                 Some(self.row.principal.as_str()),
@@ -1574,7 +1603,22 @@ impl Supervisor {
                 act,
             )
             .await
-            .map_err(|err| StepError::Failed(err.to_string()))
+            .map_err(|err| StepError::Failed(format!("minting grants: {err}")))?;
+        if self.row.backend_handle.is_none() {
+            // An adopted, unlaunched task cannot recover its old secret file.
+            // Retire those unreachable credentials as soon as the replacement
+            // is minted rather than leaving them live until task completion.
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!(
+                    "opening connection to revoke superseded grants: {err}"
+                ))
+            })?;
+            broker
+                .revoke_superseded(&mut conn, &context.id, &minted.id)
+                .await
+                .map_err(|err| StepError::Failed(format!("revoking superseded grants: {err}")))?;
+        }
+        Ok(minted.file)
     }
 
     /// Persists the backend handle before the launch is acknowledged (§8.3).

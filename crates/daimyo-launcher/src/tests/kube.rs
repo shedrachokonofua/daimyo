@@ -23,6 +23,8 @@ use super::{TASK, config, spec};
 enum Step {
     /// Echo the request body back, as a create does.
     EchoCreated,
+    /// Assert a pod is force-deleted before a capacity retry or re-mint.
+    DeletePodImmediately,
     /// Respond with these bytes.
     Body(StatusCode, String),
 }
@@ -48,6 +50,14 @@ fn recording(steps: Vec<Step>) -> (Client, mpsc::UnboundedReceiver<String>) {
                     let kind = kind_of(&request);
                     let body = request.into_body().collect_bytes().await.unwrap();
                     (StatusCode::CREATED, with_type_meta(kind, &body))
+                }
+                Some(Step::DeletePodImmediately) => {
+                    assert_eq!(request.method(), http::Method::DELETE);
+                    assert!(request.uri().path().contains("/pods/"));
+                    let body = request.into_body().collect_bytes().await.unwrap();
+                    let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(params["gracePeriodSeconds"], 0);
+                    (StatusCode::OK, status_body("Success", 200))
                 }
                 Some(Step::Body(status, body)) => (status, body.into_bytes()),
                 None => (StatusCode::NOT_FOUND, status_body("NotFound", 404)),
@@ -313,7 +323,7 @@ async fn a_rejected_pod_create_removes_what_the_start_made() {
         Step::EchoCreated,
         Step::EchoCreated,
         Step::Body(StatusCode::FORBIDDEN, forbidden),
-        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::DeletePodImmediately,
         Step::Body(StatusCode::OK, status("Success", 200)),
         Step::Body(StatusCode::OK, status("Success", 200)),
     ]);
@@ -330,6 +340,55 @@ async fn a_rejected_pod_create_removes_what_the_start_made() {
     assert!(deletes[0].contains("/pods/"), "{seen:?}");
     assert!(deletes[1].contains("/secrets/"), "{seen:?}");
     assert!(deletes[2].contains("/configmaps/"), "{seen:?}");
+}
+
+#[tokio::test]
+async fn an_unrecorded_launch_discards_deterministic_objects_before_re_mint() {
+    let (client, mut seen) = recording(vec![
+        Step::DeletePodImmediately,
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    let spec = spec();
+    backend
+        .discard_unrecorded(&spec.namespace, &spec.task.id)
+        .await
+        .unwrap();
+    let seen = paths(&mut seen, 3).await;
+    for (path, suffix) in seen.iter().zip(["", "-grants", "-config"]) {
+        assert!(path.starts_with("DELETE"), "{seen:?}");
+        assert!(
+            path.contains(&manifest::object_name(&spec.task.id, suffix)),
+            "{seen:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_capacity_timeout_force_deletes_a_pod_that_can_race_scheduling() {
+    let mut pod = pending_pod();
+    pod.status = Some(k8s_openapi::api::core::v1::PodStatus {
+        phase: Some("Pending".to_owned()),
+        ..Default::default()
+    });
+    let mut steps = creates();
+    steps.push(Step::Body(
+        StatusCode::OK,
+        serde_json::to_string(&pod).unwrap(),
+    ));
+    steps.push(Step::DeletePodImmediately);
+    steps.push(Step::Body(StatusCode::OK, status("Success", 200)));
+    steps.push(Step::Body(StatusCode::OK, status("Success", 200)));
+    let (client, mut seen) = recording(steps);
+    let backend = KataPodBackend::new(client, config()).with_start_timeout(Duration::ZERO);
+    let error = backend.start(&spec()).await.unwrap_err();
+    assert!(error.is_capacity(), "{error}");
+    let seen = paths(&mut seen, 7).await;
+    assert!(
+        seen[4].starts_with("DELETE") && seen[4].contains("/pods/"),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test]
@@ -492,4 +551,27 @@ async fn a_forbidden_kind_is_skipped_and_the_listable_ones_are_reaped() {
         )),
         "{seen:?}"
     );
+}
+
+#[tokio::test]
+async fn a_failed_start_whose_cleanup_fails_is_not_retried_as_capacity() {
+    let quota = serde_json::to_string(&json!({
+        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+        "reason": "Forbidden", "code": 403, "message": "exceeded quota"
+    }))
+    .unwrap();
+    let (client, mut seen) = recording(vec![
+        Step::EchoCreated,
+        Step::EchoCreated,
+        Step::Body(StatusCode::FORBIDDEN, quota),
+        Step::Body(StatusCode::FORBIDDEN, status("Forbidden", 403)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    let error = backend.start(&spec()).await.unwrap_err();
+    assert!(!error.is_capacity(), "{error}");
+    assert!(
+        error.to_string().contains("could not be cleaned up"),
+        "{error}"
+    );
+    assert_eq!(paths(&mut seen, 4).await.len(), 4);
 }

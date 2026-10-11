@@ -24,11 +24,27 @@ pub struct Handle(pub Value);
 /// agent still there?"); `finish` tears the task down idempotently.
 #[async_trait]
 pub trait Backend: Send + Sync {
-    /// Creates the task and waits until the agent answers `/readyz` (120 s).
+    /// Creates the task and waits until the agent answers `/readyz` (300 s).
     ///
     /// Returns the handle to persist and the base URL the engine opens the A2A
     /// stream against.
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError>;
+
+    /// Removes an unrecorded launch before minting replacement credentials.
+    /// Deterministic-name backends must remove all task objects, including
+    /// those created before a crash could persist a handle.
+    async fn discard_unrecorded(
+        &self,
+        namespace: &str,
+        task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), LaunchError> {
+        let mut objects = self.task_objects(namespace).await?;
+        objects.sort_by_key(|object| object.kind);
+        for object in objects.iter().filter(|object| object.task == task.as_str()) {
+            self.delete_task_object(namespace, object).await?;
+        }
+        Ok(())
+    }
     /// The grants file the task's sidecar holds, read back from the cluster.
     ///
     /// A durable task's resume relaunches with the same task id, token

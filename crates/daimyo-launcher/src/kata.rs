@@ -103,12 +103,45 @@ impl Backend for KataPodBackend {
                 // A failed start leaves nothing behind. A session retries
                 // under the same names and `create` adopts what exists, so a
                 // leftover Secret would hand the next pod revoked grants.
-                if let Err(cleanup) = self.remove(&handle).await {
-                    tracing::warn!(pod = %handle.pod, error = %cleanup, "cleaning up a failed start failed");
+                if let Err(cleanup) = self
+                    .discard_unrecorded(&handle.namespace, &spec.task.id)
+                    .await
+                {
+                    return Err(LaunchError::Handle(format!(
+                        "failed start ({error}) could not be cleaned up: {cleanup}"
+                    )));
                 }
                 Err(error)
             }
         }
+    }
+
+    async fn discard_unrecorded(
+        &self,
+        namespace: &str,
+        task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), LaunchError> {
+        // Force deletion: placement can race a capacity timeout, and a normal
+        // grace period would let the next start reuse a terminating pod.
+        delete_with_params(
+            &Api::<Pod>::namespaced(self.client.clone(), namespace),
+            &manifest::object_name(task, ""),
+            &DeleteParams {
+                grace_period_seconds: Some(0),
+                ..DeleteParams::default()
+            },
+        )
+        .await?;
+        delete(
+            &Api::<Secret>::namespaced(self.client.clone(), namespace),
+            &manifest::object_name(task, "-grants"),
+        )
+        .await?;
+        delete(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), namespace),
+            &manifest::object_name(task, "-config"),
+        )
+        .await
     }
 
     async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
@@ -414,9 +447,10 @@ impl KataPodBackend {
         let until_deadline = (handle.deadline - Utc::now())
             .to_std()
             .unwrap_or(Duration::ZERO);
-        let deadline = Instant::now() + self.start_timeout.min(until_deadline);
+        let budget = self.start_timeout.min(until_deadline);
+        let deadline = Instant::now() + budget;
         loop {
-            match pods.get(&handle.pod).await {
+            let pending = match pods.get(&handle.pod).await {
                 Ok(pod) if pod_failed(&pod) => {
                     return Err(start_error(
                         handle,
@@ -428,12 +462,19 @@ impl KataPodBackend {
                     if let Some(url) = self.probe_if_running(&pod, handle).await? {
                         return Ok(url);
                     }
+                    pod_pending(&pod)
                 }
                 // Created a moment ago; the apiserver may not list it yet.
-                Err(kube::Error::Api(status)) if status.is_not_found() => {}
+                Err(kube::Error::Api(status)) if status.is_not_found() => false,
                 Err(error) => return Err(LaunchError::Kubernetes(error)),
-            }
+            };
             if Instant::now() >= deadline {
+                if pending {
+                    return Err(LaunchError::Capacity(format!(
+                        "pod {} is still pending after {budget:?}",
+                        handle.pod
+                    )));
+                }
                 return Err(start_error(
                     handle,
                     self.start_timeout,
@@ -564,7 +605,18 @@ async fn delete<K>(api: &Api<K>, name: &str) -> Result<(), LaunchError>
 where
     K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
 {
-    match api.delete(name, &DeleteParams::default()).await {
+    delete_with_params(api, name, &DeleteParams::default()).await
+}
+
+async fn delete_with_params<K>(
+    api: &Api<K>,
+    name: &str,
+    params: &DeleteParams,
+) -> Result<(), LaunchError>
+where
+    K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
+    match api.delete(name, params).await {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(status)) if status.is_not_found() => Ok(()),
         Err(error) => Err(LaunchError::Kubernetes(error)),
@@ -605,6 +657,60 @@ fn containers_started(pod: &Pod) -> bool {
                 .any(|status| status.name == SIDECAR_CONTAINER && status.ready)
         });
     agent_running && sidecar_ready
+}
+
+/// Only an unplaced Pending pod represents cluster capacity. Scheduled pods
+/// (including image pulls and container configuration failures) fail readiness.
+pub(crate) fn pod_pending(pod: &Pod) -> bool {
+    let Some(status) = &pod.status else {
+        return false;
+    };
+    if status.phase.as_deref() != Some("Pending")
+        || pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.as_ref())
+            .is_some()
+        || status
+            .conditions
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|condition| {
+                condition.type_ == "PodScheduled"
+                    && (condition.status == "True"
+                        || condition
+                            .reason
+                            .as_deref()
+                            .is_some_and(|reason| reason != "Unschedulable"))
+            })
+    {
+        return false;
+    }
+    // Container waiting reasons are not placement failures, including those
+    // on the native sidecar in initContainerStatuses.
+    !status
+        .container_statuses
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .chain(
+            status
+                .init_container_statuses
+                .as_deref()
+                .unwrap_or_default(),
+        )
+        .any(|container| {
+            container.state.as_ref().is_some_and(|state| {
+                state.running.is_some()
+                    || state.terminated.is_some()
+                    || state
+                        .waiting
+                        .as_ref()
+                        .and_then(|waiting| waiting.reason.as_deref())
+                        .is_some()
+            })
+        })
 }
 
 fn pod_failed(pod: &Pod) -> bool {

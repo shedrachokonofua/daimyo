@@ -732,3 +732,65 @@ fn memory_volume_names_are_valid_distinct_labels() {
     assert_ne!(one, two, "stores sharing a prefix stay distinct");
     assert_eq!(&one[..56], &two[..56], "the shared prefix is kept");
 }
+
+#[test]
+fn a_pod_still_pending_at_the_readiness_timeout_is_a_capacity_shortage() {
+    let pod = serde_json::from_value(json!({
+        "metadata": {"name": "task-x"},
+        "status": {"phase": "Pending", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable"
+        }]}
+    }))
+    .unwrap();
+    assert!(crate::kata::pod_pending(&pod));
+}
+
+#[test]
+fn scheduled_and_noncapacity_pending_pods_fail_readiness() {
+    for status in [
+        json!({"phase": "Running"}),
+        json!({"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "True"}]}),
+        json!({"phase": "Pending", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "SchedulingGated"
+        }]}),
+    ] {
+        let pod = serde_json::from_value(json!({"metadata": {}, "status": status})).unwrap();
+        assert!(!crate::kata::pod_pending(&pod));
+    }
+    let pod = serde_json::from_value(json!({
+        "metadata": {}, "spec": {"containers": [], "nodeName": "worker"},
+        "status": {"phase": "Pending"}
+    }))
+    .unwrap();
+    assert!(!crate::kata::pod_pending(&pod));
+}
+
+#[test]
+fn image_and_container_errors_are_not_capacity_including_sidecars() {
+    for field in ["containerStatuses", "initContainerStatuses"] {
+        for reason in [
+            "ImagePullBackOff",
+            "ErrImagePull",
+            "InvalidImageName",
+            "CreateContainerConfigError",
+            "CrashLoopBackOff",
+        ] {
+            let mut status = json!({"phase": "Pending"});
+            status[field] = json!([{
+                "name": "container", "image": "agent:1", "imageID": "",
+                "ready": false, "restartCount": 0,
+                "state": {"waiting": {"reason": reason}}
+            }]);
+            let pod = serde_json::from_value(json!({"metadata": {}, "status": status})).unwrap();
+            assert!(!crate::kata::pod_pending(&pod), "{field}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn scheduled_pods_keep_the_300_second_readiness_timeout() {
+    assert_eq!(
+        crate::kata::START_TIMEOUT,
+        std::time::Duration::from_secs(300)
+    );
+}

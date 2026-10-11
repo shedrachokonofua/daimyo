@@ -3545,6 +3545,8 @@ struct QuotaBackend {
     inner: Arc<RecordingBackend>,
     rejections: AtomicU64,
     attempts: AtomicU64,
+    delay: Duration,
+    cleanups: AtomicU64,
 }
 
 /// The message a ResourceQuota rejection of a task pod carries.
@@ -3554,18 +3556,31 @@ const QUOTA_MESSAGE: &str = "pods \"task-x\" is forbidden: exceeded quota: names
 
 impl QuotaBackend {
     fn new(rejections: u64) -> Arc<Self> {
+        Self::slow(rejections, Duration::ZERO)
+    }
+
+    fn slow(rejections: u64, delay: Duration) -> Arc<Self> {
         Arc::new(Self {
             inner: RecordingBackend::new(),
             rejections: AtomicU64::new(rejections),
             attempts: AtomicU64::new(0),
+            delay,
+            cleanups: AtomicU64::new(0),
         })
     }
 }
 
 #[async_trait]
 impl Backend for QuotaBackend {
+    async fn discard_unrecorded(&self, namespace: &str, task: &TaskId) -> Result<(), LaunchError> {
+        self.inner.discard_unrecorded(namespace, task).await?;
+        self.cleanups.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
         let rejected = self
             .rejections
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -3637,6 +3652,109 @@ async fn a_quota_rejected_launch_is_retried_until_capacity_frees() {
         "the starting event says why the task waits: {}",
         states[1]
     );
+}
+
+/// Each start outlasts the lease, with a second replica scanning for adoption.
+/// Capacity retries must keep the claim and reuse exactly one minted grant set.
+#[tokio::test]
+async fn a_launch_retried_through_capacity_refusals_mints_one_grant_set() {
+    let harness = Harness::new(None).await;
+    let backend = QuotaBackend::slow(2, Duration::from_millis(1500));
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let (other, other_shutdown) =
+        start_engine(harness.deps_with_backend(LEASE_TTL, backend.clone()));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    other_shutdown.cancel();
+    engine.await.expect("engine stops");
+    other.await.expect("other engine stops");
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(backend.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        backend.cleanups.load(Ordering::SeqCst),
+        1,
+        "capacity retries reuse one launch"
+    );
+
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let minted: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, count(*) FROM grants_issued WHERE task_id = $1 GROUP BY name")
+            .bind(created.id.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .expect("grant rows");
+    tx.commit().await.expect("commit");
+    assert!(!minted.is_empty(), "the task was granted nothing");
+    for (name, count) in minted {
+        assert_eq!(count, 1, "grant {name} was minted {count} times");
+    }
+}
+
+#[tokio::test]
+async fn adopting_an_unlaunched_task_revokes_the_unreachable_grant_set() {
+    let harness = Harness::new(None).await;
+    let backend = QuotaBackend::slow(2, Duration::from_millis(1500));
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
+        .await
+        .expect("admitted");
+    let (first, first_shutdown) = start_engine(deps);
+    harness
+        .wait_for_state(&created.id, TaskState::Starting)
+        .await;
+    first_shutdown.cancel();
+    first
+        .await
+        .expect("first engine stops during capacity backoff");
+    let (second, second_shutdown) =
+        start_engine(harness.deps_with_backend(LEASE_TTL, backend.clone()));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while backend.attempts.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("adopter starts the replacement launch");
+    // The replacement backend is still starting, not terminal cleanup: the
+    // old set must already be revoked and the new one must remain live.
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let sets: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT name, count(*) FILTER (WHERE revoked_at IS NULL), \
+         count(*) FILTER (WHERE revoked_at IS NOT NULL) \
+         FROM grants_issued WHERE task_id = $1 GROUP BY name",
+    )
+    .bind(created.id.as_str())
+    .fetch_all(&mut *tx)
+    .await
+    .expect("grant rows");
+    tx.commit().await.expect("commit");
+    assert!(!sets.is_empty());
+    for (name, live, revoked) in sets {
+        assert_eq!((live, revoked), (1, 1), "grant {name}");
+    }
+    assert_eq!(
+        backend.cleanups.load(Ordering::SeqCst),
+        2,
+        "the adopter cleans before replacing grants"
+    );
+    assert_eq!(
+        harness.terminal(&created.id).await.state,
+        TaskState::Succeeded
+    );
+    second_shutdown.cancel();
+    second.await.expect("second engine stops");
 }
 
 /// Regression (D8): a task the cluster never has room for fails `start` at
