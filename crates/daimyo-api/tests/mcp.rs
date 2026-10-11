@@ -412,6 +412,7 @@ async fn seed(store: &Store, issuer: &Url) {
         "workflow-start",
         None,
         r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+        chrono::Utc::now(),
         1,
     )
     .await
