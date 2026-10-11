@@ -56,3 +56,17 @@ metadata:
     daimyo.shdr.ch/instance: E2E_INSTANCE
 spec:
   text: permit (principal is User, action == Action::"approval::read", resource is Approval);
+---
+# Resolving a tool approval needs an org Policy permitting `approval::resolve`
+# (the baseline only forbids it to non-assignees); the forbid still confines
+# the permit to the assignee, which is the user that started the task.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Policy
+metadata:
+  name: e2e-approval-resolve
+  namespace: org-E2E_ORG
+  labels:
+    app.kubernetes.io/part-of: daimyo-e2e
+    daimyo.shdr.ch/instance: E2E_INSTANCE
+spec:
+  text: permit (principal is User, action == Action::"approval::resolve", resource is Approval);
