@@ -37,13 +37,6 @@ spec:
         {{- include "daimyo.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: dev-postgres
     spec:
-      # Dev-only: the stock postgres image starts as root, initializes the
-      # data dir, then drops to the postgres user itself. Forcing
-      # runAsUser 999 breaks initdb's chmod on the fresh emptyDir, so only
-      # the seccomp profile is set here (kind clusters are throwaway).
-      securityContext:
-        seccompProfile:
-          type: RuntimeDefault
       containers:
         - name: postgres
           image: {{ .Values.devPostgres.image.repository }}:{{ .Values.devPostgres.image.tag }}
@@ -60,6 +53,8 @@ spec:
               value: {{ .Values.devPostgres.password | quote }}
             - name: POSTGRES_DB
               value: daimyo
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
           volumeMounts:
             - name: initdb
               mountPath: /docker-entrypoint-initdb.d
@@ -70,11 +65,19 @@ spec:
             requests:
               cpu: 100m
               memory: 256Mi
-          # Container-level: privilege escalation off. Not `readOnlyRootFilesystem`,
-          # `runAsNonRoot` or dropped capabilities: the entrypoint runs as root
-          # to initialise the data dir, then gosu switches to postgres.
+          # Restricted profile, all at container level. Non-root: the image's
+          # postgres user (uid 999) starts the server and runs initdb itself.
+          # PGDATA is a subdirectory of the emptyDir (root-owned at the mount
+          # point): postgres creates it, so it never chmods the mount point.
           securityContext:
             allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 999
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
       volumes:
         - name: initdb
           configMap:

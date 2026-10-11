@@ -84,6 +84,8 @@
     capabilities:
       drop:
         - ALL
+    seccompProfile:
+      type: RuntimeDefault
 {{- end -}}
 
 {{- define "daimyo.configVolumes" -}}
@@ -181,4 +183,6 @@
     capabilities:
       drop:
         - ALL
+    seccompProfile:
+      type: RuntimeDefault
   {{- end -}}

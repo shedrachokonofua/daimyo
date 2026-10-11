@@ -12,6 +12,9 @@
 #     kept by `helm.sh/resource-policy: keep`, and render only with
 #     `cnpg.enabled` (S-D3);
 #   - e2e's CNPG values name ceph-rbd (S-D4).
+#   - every container and initContainer meets the PodSecurity `restricted`
+#     profile in its own securityContext, NATS subchart and dev-postgres
+#     included (campaign 2 S3-03);
 #
 #   sh deploy/helm/operations-test.sh
 #
@@ -85,6 +88,93 @@ for want in "server 1" "render-config 1" "wait-for-db 1" "migrate 1"; do
 done
 printf '%s\n' "$(render -f "$values_dev" | containers)" | grep -Fqx -- "postgres 1" \
   || fail "dev render lacks the postgres container with a securityContext"
+
+# --- restricted profile (campaign 2 S3-03) -------------------------------------
+# Each container and initContainer of every rendered pod meets the PodSecurity
+# `restricted` profile in its own securityContext: no privilege escalation,
+# non-root, RuntimeDefault seccomp, all capabilities dropped, never uid 0 or
+# privileged. Pod-level fields do not count: the chart sets every one of them
+# on the container.
+#
+# One line per container: `<name>|<its securityContext, flattened>`.
+restricted_containers() {
+  awk '
+    function flush() { if (name != "") print name "|" sc; name = ""; sc = "" }
+    /^---/ { flush(); inlist = 0; insc = 0; next }
+    /^ *(initContainers|containers):$/ {
+      flush()
+      match($0, /^ */); listindent = RLENGTH; inlist = 1; itemcol = -1; insc = 0; next
+    }
+    inlist {
+      if ($0 ~ /^ *(#.*)?$/) next
+      match($0, /^ */); ind = RLENGTH
+      if (ind < listindent || (ind == listindent && $0 !~ /^ *- /)) {
+        flush(); inlist = 0; insc = 0; next
+      }
+      # Items start at one column, fixed by the first dash: the subchart writes
+      # the dash at the column of its list key, the chart templates two columns
+      # in. A dash deeper than the item column is a nested list (args, drop, env).
+      if ($0 ~ /^ *- /) {
+        if (itemcol < 0 && (ind == listindent || ind == listindent + 2)) itemcol = ind
+        if (itemcol >= 0 && ind == itemcol) {
+          flush(); keycol = ind + 2; insc = 0
+          line = $0; sub(/^ *- /, "", line)
+          if (line ~ /^name: /) { name = line; sub(/^name: /, "", name) }
+          next
+        }
+      }
+      if (itemcol < 0) next
+      if (ind == keycol && $0 ~ /^ *name: /) { name = $0; sub(/^ *name: /, "", name); next }
+      if (insc) {
+        if (ind > scind) { text = $0; sub(/^ +/, "", text); sc = sc " " text; next }
+        insc = 0
+      }
+      if (ind == keycol && $0 ~ /^ *securityContext:/) {
+        insc = 1; scind = ind; sc = ""; next
+      }
+    }
+    END { flush() }
+  '
+}
+# The violations of restricted_containers lines on stdin, one per container.
+restricted_violations() {
+  awk -F'|' '
+    {
+      sc = " " $2 " "
+      bad = ""
+      if (index(sc, " allowPrivilegeEscalation: false ") == 0) bad = bad " allowPrivilegeEscalation"
+      if (index(sc, " runAsNonRoot: true ") == 0) bad = bad " runAsNonRoot"
+      if (index(sc, " seccompProfile: type: RuntimeDefault ") == 0) bad = bad " seccompProfile"
+      if (index(sc, " drop: - ALL ") == 0) bad = bad " capabilities.drop=ALL"
+      if (index(sc, " runAsUser: 0 ") > 0) bad = bad " runAsUser=0"
+      if (index(sc, " privileged: true ") > 0) bad = bad " privileged"
+      if (bad != "") print $1 ":" bad
+    }
+  '
+}
+check_restricted() { # <label> <helm args...>
+  label="$1"
+  shift
+  listing="$(render "$@" | restricted_containers)"
+  [ -n "$listing" ] || { fail "$label: no containers rendered"; return; }
+  violations="$(printf '%s\n' "$listing" | restricted_violations)"
+  if [ -n "$violations" ]; then
+    fail "$label: restricted profile violated: $(printf '%s' "$violations" | tr '\n' ';')"
+  fi
+}
+check_restricted "default values (install)"
+check_restricted "values-dev.yaml" -f "$values_dev"
+check_restricted "values-e2e.yaml" -f "$values_e2e"
+check_restricted "cnpg enabled" --set cnpg.enabled=true
+check_restricted "upgrade" --is-upgrade
+# The subchart NATS pods and dev-postgres are among the rendered pods above.
+nats_listing="$(render | restricted_containers)"
+for want in nats reloader; do
+  printf '%s\n' "$nats_listing" | grep -q "^$want|" \
+    || fail "default render has no $want container for the restricted check"
+done
+printf '%s\n' "$(render -f "$values_dev" | restricted_containers)" | grep -q '^postgres|' \
+  || fail "dev render has no postgres container for the restricted check"
 
 # --- migrate hook ---------------------------------------------------------------
 job="$(render | docs_of_kind Job)"

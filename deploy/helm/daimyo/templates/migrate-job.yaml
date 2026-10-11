@@ -101,6 +101,8 @@ spec:
             capabilities:
               drop:
                 - ALL
+            seccompProfile:
+              type: RuntimeDefault
       volumes:
         # The migrate container touches only the database: no OpenBao token
         # volume, no NATS credentials, no ServiceAccount token (the pod sets

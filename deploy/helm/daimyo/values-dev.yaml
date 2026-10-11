@@ -76,6 +76,39 @@ nats:
           enabled: false
   natsBox:
     enabled: false
+  # No PVC here, so JetStream's store (/data) is an emptyDir: the NATS image has
+  # no /data and the containers run as 65532. Helm replaces lists rather than
+  # merging them, so the auth patches from values.yaml are repeated in full.
+  podTemplate:
+    patch:
+      - op: add
+        path: /spec/volumes/-
+        value:
+          name: daimyo-nats-auth
+          secret:
+            secretName:
+              $tplYaml: "{{ .Release.Name }}-nats-auth"
+            items:
+              - key: accounts.conf
+                path: accounts.conf
+      - op: add
+        path: /spec/volumes/-
+        value:
+          name: daimyo-nats-data
+          emptyDir: {}
+  container:
+    patch:
+      - op: add
+        path: /volumeMounts/-
+        value:
+          name: daimyo-nats-auth
+          mountPath: /etc/nats-auth
+          readOnly: true
+      - op: add
+        path: /volumeMounts/-
+        value:
+          name: daimyo-nats-data
+          mountPath: /data
 
 resources:
   requests:

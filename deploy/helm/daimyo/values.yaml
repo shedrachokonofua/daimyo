@@ -417,7 +417,25 @@ nats:
             items:
               - key: accounts.conf
                 path: accounts.conf
+    # fsGroup lets the non-root NATS process write its JetStream PVC.
+    merge:
+      spec:
+        securityContext:
+          fsGroup: 65532
   container:
+    # Restricted profile, container level (campaign 2 S3-03). The NATS image runs
+    # as root unless told otherwise; the chart runs it as 65532, like the server.
+    merge:
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
     patch:
       - op: add
         path: /volumeMounts/-
@@ -425,6 +443,20 @@ nats:
           name: daimyo-nats-auth
           mountPath: /etc/nats-auth
           readOnly: true
+  reloader:
+    # The config reloader signals nats-server through the shared PID namespace,
+    # so both run as one uid. Restricted profile as for the container above.
+    merge:
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
   natsBox:
     enabled: false
 

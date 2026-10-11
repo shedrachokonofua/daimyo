@@ -130,6 +130,8 @@ spec:
             capabilities:
               drop:
                 - ALL
+            seccompProfile:
+              type: RuntimeDefault
       volumes:
         {{- include "daimyo.configVolumes" . | nindent 8 }}
         {{- if include "daimyo.openbaoUsed" . }}
