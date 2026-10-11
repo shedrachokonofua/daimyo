@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT project, name, spec, generation, updated_at\n        FROM workflows\n        WHERE org_id = $1\n        ORDER BY name\n        ",
+  "query": "\n        SELECT project, name, spec, generation, not_ready_reason, updated_at\n        FROM workflows\n        WHERE org_id = $1\n        ORDER BY name\n        ",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,17 @@
       },
       {
         "ordinal": 4,
+        "name": "not_ready_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "not_ready_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -69,8 +80,9 @@
       false,
       false,
       false,
+      true,
       false
     ]
   },
-  "hash": "ecca42654b15bdca962e7cbb524c134a430c6bcdf77659ef0e06cbf59b364883"
+  "hash": "fb7b5b0997e205670ab1e8b9d103405f9a81d5a40a99a5f2e4848c426d3e6ef2"
 }

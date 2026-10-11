@@ -480,6 +480,57 @@ fn spec(steps: Value) -> Value {
     })
 }
 
+#[tokio::test]
+async fn start_refuses_not_ready_generation_and_accepts_ready_generation() {
+    let world = World::new(&[]).await;
+    let workflow = spec(json!([agent("first", "plan", "input")]));
+    let reason = "workflow shape is invalid: script source is empty";
+    let mut tx = world.store.engine_tx().await.unwrap();
+    workflows::upsert_with_readiness(
+        &mut tx,
+        ORG,
+        PROJECT,
+        "not-ready",
+        &workflow,
+        2,
+        Some(reason),
+    )
+    .await
+    .unwrap();
+    // A late reconciliation of the old valid generation must not reopen admission.
+    assert!(
+        !workflows::upsert(&mut tx, ORG, PROJECT, "not-ready", &workflow, 1)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let request = || StartWorkflow {
+        org: ORG.parse().unwrap(),
+        project: PROJECT.parse().unwrap(),
+        workflow: "not-ready".to_owned(),
+        input: json!({}),
+        idempotency_key: None,
+        trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+    };
+    let problem = world
+        .admission()
+        .start(&user(), request())
+        .await
+        .unwrap_err();
+    assert_eq!(problem.status(), 409);
+    assert_eq!(
+        problem.detail.as_deref(),
+        Some(format!("workflow not-ready is not ready: {reason}").as_str())
+    );
+    let mut tx = world.store.engine_tx().await.unwrap();
+    workflows::upsert(&mut tx, ORG, PROJECT, "not-ready", &workflow, 3)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let run = world.admission().start(&user(), request()).await.unwrap();
+    assert_eq!(run.state, "pending");
+}
+
 fn agent(id: &str, operation: &str, input: &str) -> Value {
     json!({
         "id": id,

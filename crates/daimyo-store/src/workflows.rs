@@ -22,6 +22,8 @@ pub struct WorkflowRow {
     pub spec: Value,
     /// Generation of the spec this row reflects.
     pub generation: i64,
+    /// Why the current generation cannot start; `None` means ready.
+    pub not_ready_reason: Option<String>,
     /// When the row was last written.
     pub updated_at: DateTime<Utc>,
 }
@@ -38,14 +40,29 @@ pub async fn upsert(
     spec: &Value,
     generation: i64,
 ) -> Result<bool> {
+    upsert_with_readiness(conn, org_id, project, name, spec, generation, None).await
+}
+
+/// Mirrors a generation and its readiness atomically, ignoring stale writers.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_with_readiness(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    name: &str,
+    spec: &Value,
+    generation: i64,
+    not_ready_reason: Option<&str>,
+) -> Result<bool> {
     let done = sqlx::query!(
         r#"
-        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at, origin)
-        VALUES ($1, $2, $3, $4, $5, now(), $6)
+        INSERT INTO workflows (org_id, project, name, spec, generation, not_ready_reason, updated_at, origin)
+        VALUES ($1, $2, $3, $4, $5, $6, now(), $7)
         ON CONFLICT (org_id, name) DO UPDATE
             SET project = EXCLUDED.project,
                 spec = EXCLUDED.spec,
                 generation = EXCLUDED.generation,
+                not_ready_reason = EXCLUDED.not_ready_reason,
                 updated_at = now(),
                 origin = EXCLUDED.origin
             WHERE workflows.generation <= EXCLUDED.generation
@@ -55,6 +72,7 @@ pub async fn upsert(
         name,
         spec,
         generation,
+        not_ready_reason,
         Origin::Crd.as_str()
     )
     .execute(conn)
@@ -96,7 +114,7 @@ pub async fn insert_new(
 pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<WorkflowRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT project, name, spec, generation, updated_at
+        SELECT project, name, spec, generation, not_ready_reason, updated_at
         FROM workflows
         WHERE org_id = $1 AND name = $2
         "#,
@@ -110,6 +128,7 @@ pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Op
         name: row.name,
         spec: row.spec,
         generation: row.generation,
+        not_ready_reason: row.not_ready_reason,
         updated_at: row.updated_at,
     }))
 }
@@ -122,7 +141,7 @@ pub async fn list_by_project(
 ) -> Result<Vec<WorkflowRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT project, name, spec, generation, updated_at
+        SELECT project, name, spec, generation, not_ready_reason, updated_at
         FROM workflows
         WHERE org_id = $1 AND project = $2
         ORDER BY name
@@ -139,6 +158,7 @@ pub async fn list_by_project(
             name: row.name,
             spec: row.spec,
             generation: row.generation,
+            not_ready_reason: row.not_ready_reason,
             updated_at: row.updated_at,
         })
         .collect())
@@ -150,7 +170,7 @@ pub async fn list_by_project(
 pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<WorkflowRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT project, name, spec, generation, updated_at
+        SELECT project, name, spec, generation, not_ready_reason, updated_at
         FROM workflows
         WHERE org_id = $1
         ORDER BY name
@@ -166,6 +186,7 @@ pub async fn list_by_org(conn: &mut PgConnection, org_id: &str) -> Result<Vec<Wo
             name: row.name,
             spec: row.spec,
             generation: row.generation,
+            not_ready_reason: row.not_ready_reason,
             updated_at: row.updated_at,
         })
         .collect())

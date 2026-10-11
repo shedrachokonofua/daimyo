@@ -634,6 +634,8 @@ spec:
 
 The workflow engine advances a workflow run only inside PostgreSQL transactions: each step start or completion updates `workflow_steps`, appends an event, and inserts into `outbox`. Timers live in `timers`; event waits live in `event_waits` and are matched by the trigger consumer (§12.3). A crash at any point resumes from the last committed step state; steps already started are reconciled against their task, approval, or timer rather than restarted.
 
+Workflow start admission refuses a mirrored current generation that is invalid or not ready with `conflict` (409), detail `workflow <name> is not ready: <reason>`. The controller stores its validation failures with the spec and generation atomically, including unresolved ConfigMap references; a stale valid generation cannot clear a newer failure. A successful reconciliation clears the failure. API, MCP, triggers and schedules share this admission.
+
 ### 11.4 Approvals
 
 Approvals are listed and resolved through the API (`GET /v1/approvals?assignee=me`, `POST /v1/approvals/{id}:resolve`), `daimyoctl`, and MCP. Resolution is validated against the task's form schema and allowed decisions and requires `approval::resolve`. Expiry (the step timeout) resolves the task as `expired`, and the step fails unless the workflow handles it.

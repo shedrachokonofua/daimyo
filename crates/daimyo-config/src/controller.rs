@@ -2230,11 +2230,10 @@ pub async fn apply_sandbox_class(
 }
 /// Mirrors one workflow and reports CEL and shape errors on its status.
 ///
-/// The row stores the spec and the CR generation (§11). A spec whose
-/// expressions do not compile, or whose graph shape is invalid, is still
-/// mirrored — the engine refuses to start it — and the status carries
-/// `Ready=False` with reason `CelInvalid` (naming the expression path) or
-/// `WorkflowInvalid`.
+/// The row stores the spec, CR generation and validation failures atomically
+/// (§11). Invalid specs remain mirrored for inspection, but admission refuses
+/// to start them. The CR status carries the same `Ready=False` failures,
+/// including `CelInvalid`, `WorkflowInvalid` and unresolved references.
 ///
 /// A form or script source whose ConfigMap is missing settles
 /// [`Settled::Waiting`], so the watch retries it until the ConfigMap appears.
@@ -2267,6 +2266,21 @@ pub async fn apply_workflow(
             )),
         }
     }
+    // Report unresolved references rather than the empty-source shape error.
+    failures.splice(0..0, crate::cel::validate_workflow(&stored));
+    failures.extend(crate::schedules::conditions(
+        &workflow.spec.schedules,
+        false,
+    ));
+    let status = if failures.is_empty() {
+        ready_status("workflow mirrored")
+    } else {
+        status_from(&failures)
+    };
+    let not_ready_reason = status
+        .get("Ready")
+        .filter(|condition| condition.status != "True")
+        .map(|condition| condition.message.as_str());
     let mut tx = store.engine_tx().await?;
     daimyo_store::schedules::replace_owner(
         &mut tx,
@@ -2277,31 +2291,21 @@ pub async fn apply_workflow(
         &crate::schedules::entries(&workflow.spec.schedules, chrono::Utc::now()),
     )
     .await?;
-    daimyo_store::workflows::upsert(
+    daimyo_store::workflows::upsert_with_readiness(
         &mut tx,
         org.as_str(),
         workflow.spec.project.as_str(),
         &name,
         &serde_json::to_value(&stored).expect("workflow spec is JSON"),
         generation,
+        not_ready_reason,
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-    // Report unresolved references rather than the empty-source shape error.
-    failures.splice(0..0, crate::cel::validate_workflow(&stored));
-    failures.extend(crate::schedules::conditions(
-        &workflow.spec.schedules,
-        false,
-    ));
     let settled = if waits_on_dependency(&failures) {
         Settled::Waiting
     } else {
         Settled::Done
-    };
-    let status = if failures.is_empty() {
-        ready_status("workflow mirrored")
-    } else {
-        status_from(&failures)
     };
     let api: Api<Workflow> = Api::namespaced(client, &namespace);
     patch_status(&api, &name, workflow.status.as_ref(), status).await?;
@@ -3120,6 +3124,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(mirrored.generation, 2);
+        assert_eq!(
+            mirrored.not_ready_reason.as_deref(),
+            if resolved {
+                None
+            } else {
+                Some("script source configmap://workflow-source/script.py does not exist")
+            }
+        );
         let mut expected = original;
         if resolved {
             expected["script"]["source"] = json!({"code": "return input\n"});

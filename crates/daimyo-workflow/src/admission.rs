@@ -112,10 +112,20 @@ impl WorkflowAdmission {
             .await
             .map_err(into_problem)?
             .ok_or_else(|| not_found("workflow", &req.workflow))?;
-        let spec: WorkflowSpec = serde_json::from_value(row.spec).map_err(into_problem)?;
-        if spec.project != req.project {
+        if row.project != req.project.as_str() {
             return Err(not_found("workflow", &req.workflow));
         }
+        if let Some(reason) = &row.not_ready_reason {
+            return Err(conflict(format!(
+                "workflow {} is not ready: {reason}",
+                req.workflow
+            )));
+        }
+        let spec: WorkflowSpec = serde_json::from_value(row.spec)
+            .map_err(|err| conflict(format!("workflow {} is not ready: {err}", req.workflow)))?;
+        spec.validate().map_err(|reason| {
+            conflict(format!("workflow {} is not ready: {reason}", req.workflow))
+        })?;
         validate_input(&spec, &req.input)?;
         let id = ulid::Ulid::generate().to_string();
         let deadline = spec
