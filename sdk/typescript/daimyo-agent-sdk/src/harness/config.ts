@@ -122,6 +122,12 @@ export function needsPermissionHook(tools: ResolvedTools): boolean {
   return TOOL_GROUPS.some((group) => tools[group].enabled && (tools[group].policy === "ask" || tools[group].policy === "auto"));
 }
 
+/** Whether any group carries a policy other than `allow`. Such a turn needs the sidecar's decision endpoint: the
+ * endpoint enforces the group's policy, so the turn must not run without it (§9.4). */
+export function needsPermissionEndpoint(tools: ResolvedTools): boolean {
+  return TOOL_GROUPS.some((group) => tools[group].policy !== "allow");
+}
+
 /** Validates the `{"harness": {...}}` bundle; throws on any mismatch. */
 export function parseHarnessConfig(bundle: unknown): HarnessConfig {
   const harness = object(object(bundle, "the bundle")["harness"], "harness");

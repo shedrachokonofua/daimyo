@@ -46,7 +46,7 @@ import { journalEnabled, modelBaseUrl, workspace } from "../env.ts";
 import { TaskFailure } from "../events.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
-import type { HarnessConfig, HarnessOperation } from "./config.ts";
+import { needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import { createDriver, newObservation, type HarnessDriver, type Observation } from "./drivers.ts";
 import { parseStructured, renderPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
@@ -62,16 +62,30 @@ const answerCheck = new Ajv({ strict: false });
 /** The sidecar's tool-decision port (§9.4): `ports::DECISION`. */
 export const PERMISSION_PORT = 15008;
 
+/** The sidecar's tool-decision endpoint on loopback (§9.4). */
+export const PERMISSION_BASE_URL = `http://127.0.0.1:${PERMISSION_PORT}`;
+
+/** How long a turn that needs the decision endpoint waits for it before it fails (§9.4). */
+export const PERMISSION_WAIT_MS = 60_000;
+
 /**
- * The sidecar's tool-decision base URL when the task carries tool permission
- * policies, else `undefined`: the sidecar binds the port only for a grants
- * file with a policy block (§9.4). Probed once at startup, so an agent
- * without policies pays nothing per tool call.
+ * The decision endpoint's base URL once its `/readyz` answers 200, else
+ * `undefined`. It is probed until it answers or `waitMs` has passed, and at
+ * least once, so a turn that needs no hook passes `waitMs` 0 and pays one
+ * probe. The sidecar binds the port before it reports ready, and only for a
+ * grants file with a policy block (§9.4): a turn that needs the hook waits
+ * for it rather than running its groups pre-approved.
  */
-export async function detectPermissionEndpoint(timeoutMs = 1500): Promise<string | undefined> {
-  const base = `http://127.0.0.1:${PERMISSION_PORT}`;
-  const response = await fetch(`${base}/readyz`, { signal: AbortSignal.timeout(timeoutMs) }).catch(() => undefined);
-  return response?.ok === true ? base : undefined;
+export async function awaitPermissionEndpoint(base: string, waitMs: number): Promise<string | undefined> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const response = await fetch(`${base}/readyz`, { signal: AbortSignal.timeout(1500) }).catch(() => undefined);
+    if (response?.ok === true) return base;
+    if (Date.now() >= deadline) return undefined;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 250);
+    await promise;
+  }
 }
 
 /** How the runner is set up; every field but `config` defaults from the environment. */
@@ -94,12 +108,11 @@ export type HarnessRunnerOptions = {
   /** Failed model calls in a row after which a task fails; {@link DEFAULT_MAX_MODEL_ERRORS}. */
   maxModelErrors?: number;
   /**
-   * The sidecar's tool-decision base URL when the task carries tool
-   * permission policies (§9.4); see {@link detectPermissionEndpoint}. Absent
-   * means the sidecar binds no decision port, so built-in tools run as
-   * declared and no CLI permission hook is installed.
+   * The sidecar's tool-decision endpoint (§9.4), probed on every turn so a
+   * sidecar that binds after the runner starts is still seen. `url` defaults
+   * to {@link PERMISSION_BASE_URL} and `waitMs` to {@link PERMISSION_WAIT_MS}.
    */
-  permissionUrl?: string;
+  permission?: { url?: string; waitMs?: number };
 };
 
 /** A minimal async queue: the line reader pushes, the adapter pulls. */
@@ -212,13 +225,17 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     mcpServers: options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]),
     env: { ...env, HOME: home, TMPDIR: tmp },
     binary: options.binary ?? env["DAIMYO_HARNESS_BINARY"],
-    permissionUrl: options.permissionUrl,
   });
   driver.prepare();
   const sessions = new SessionMap(join(stateDir, "sessions.json"));
   const limits: Limits = {
     maxTurns: config.maxTurns,
     maxModelErrors: options.maxModelErrors ?? DEFAULT_MAX_MODEL_ERRORS,
+  };
+  const permission: PermissionRequest = {
+    url: options.permission?.url ?? PERMISSION_BASE_URL,
+    waitMs: options.permission?.waitMs ?? PERMISSION_WAIT_MS,
+    required: needsPermissionEndpoint(resolveTools(config.tools)),
   };
 
   const agent = new Agent(options.name ?? `daimyo-harness-${config.kind}`, {
@@ -230,12 +247,14 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
     agent.operation(operation.name, {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
-    })((ctx, input) => runTurn(driver, proxy, sessions, limits, operation, ctx, input));
+    })((ctx, input) => runTurn(driver, proxy, sessions, limits, permission, operation, ctx, input));
   }
   return agent;
 }
 
 type Limits = { maxTurns?: number; maxModelErrors: number };
+/** The decision endpoint a turn is checked against (§9.4). */
+type PermissionRequest = { url: string; waitMs: number; required: boolean };
 
 /** Why the runner stopped a CLI before it finished; `budget` failures end with reason `budget` (§8.6). */
 type Halt = { kind: "failed"; reason: string; budget?: true } | { kind: "schema"; output: unknown };
@@ -275,13 +294,14 @@ async function runTurn(
   proxy: ModelProxy,
   sessions: SessionMap,
   limits: Limits,
+  permission: PermissionRequest,
   operation: HarnessOperation,
   ctx: TaskContext,
   input: unknown,
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
-    return await runCli(driver, proxy, sessions, limits, operation, ctx, input);
+    return await runCli(driver, proxy, sessions, limits, permission, operation, ctx, input);
   } finally {
     release?.();
   }
@@ -293,10 +313,16 @@ async function runCli(
   proxy: ModelProxy,
   sessions: SessionMap,
   limits: Limits,
+  permission: PermissionRequest,
   operation: HarnessOperation,
   ctx: TaskContext,
   input: unknown,
 ): Promise<unknown> {
+  // A turn that needs the decision endpoint never starts without it: its groups' policies are enforced there, so a
+  // missing endpoint fails the task rather than running them pre-approved (§9.4). Other turns still use the endpoint
+  // when it answers, so an org policy binds a group the agent allows.
+  const permissionUrl = await awaitPermissionEndpoint(permission.url, permission.required ? permission.waitMs : 0);
+  if (permissionUrl === undefined && permission.required) throw new Error("the permission endpoint is unavailable");
   const session = ctx.session;
   const journalling = journalEnabled();
   // A durable one-shot task resumes its CLI natively too: its pod journaled
@@ -315,6 +341,7 @@ async function runCli(
     resume,
     persist: session !== undefined || journalling,
     outputSchema: operation.structured ? operation.outputSchema : undefined,
+    permissionUrl,
   });
 
   const [command, ...args] = invocation.argv;

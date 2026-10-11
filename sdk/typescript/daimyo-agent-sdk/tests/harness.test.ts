@@ -98,6 +98,33 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** Decision endpoints a test started; stopped after it. */
+const endpoints: Array<{ stop: (force?: boolean) => void }> = [];
+
+afterEach(() => {
+  for (const endpoint of endpoints.splice(0)) endpoint.stop(true);
+});
+
+/** A decision endpoint answering `/readyz`: 503 for its first `notReadyProbes` probes, then 200 (§9.4). */
+function decisionEndpoint(notReadyProbes = 0): string {
+  let probes = 0;
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => (probes++ < notReadyProbes ? new Response("not ready", { status: 503 }) : new Response("ok")),
+  });
+  endpoints.push(server);
+  return `http://127.0.0.1:${server.port}`;
+}
+
+/** A loopback URL nothing listens on: the sidecar has not bound its decision port (§9.4). */
+function silentEndpoint(): string {
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+  const url = `http://127.0.0.1:${server.port}`;
+  server.stop(true);
+  return url;
+}
+
 /** A runner over the fake CLI replaying `transcript`. */
 function agentFor(
   transcript: string,
@@ -111,7 +138,7 @@ function agentFor(
     maxModelErrors?: number;
     modelBaseUrl?: string;
     modelCall?: boolean;
-    permissionUrl?: string;
+    permission?: { url: string; waitMs?: number };
   } & Overrides = {},
 ): Agent {
   return createHarnessAgent({
@@ -120,7 +147,7 @@ function agentFor(
     modelBaseUrl: opts.modelBaseUrl ?? MODEL_BASE_URL,
     binary,
     maxModelErrors: opts.maxModelErrors,
-    permissionUrl: opts.permissionUrl,
+    permission: opts.permission,
     env: {
       PATH: process.env["PATH"],
       HOME: dir,
@@ -820,10 +847,11 @@ describe("tool permission policies (§9.4)", () => {
   });
 
   test("claude asks the sidecar for a hooked group and never gets a denied one", async () => {
+    const url = decisionEndpoint();
     await run(
       agentFor(`${FIXTURES}/claude-harness.jsonl`, {
         tools: { bash: { policy: "ask" }, files: { policy: "deny" }, web: true },
-        permissionUrl: "http://127.0.0.1:15008",
+        permission: { url },
       }),
       { prompt: "Summarize" },
     );
@@ -843,11 +871,11 @@ describe("tool permission policies (§9.4)", () => {
     const mcpConfig = JSON.parse(
       readFileSync(join(dir, "workspace", ".daimyo", "harness", "claude-mcp.json"), "utf-8"),
     );
-    expect(mcpConfig.mcpServers["daimyo"]).toEqual({ type: "http", url: "http://127.0.0.1:15008/mcp" });
+    expect(mcpConfig.mcpServers["daimyo"]).toEqual({ type: "http", url: `${url}/mcp` });
   });
 
   test("claude without a decision endpoint pre-approves its groups as before", async () => {
-    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "Summarize" });
+    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`, { permission: { url: silentEndpoint() } }), { prompt: "Summarize" });
     const [call] = recorded();
     expect(flag(call?.argv ?? [], "--permission-mode")).toBe("dontAsk");
     expect(call?.argv).not.toContain("--permission-prompt-tool");
@@ -855,12 +883,47 @@ describe("tool permission policies (§9.4)", () => {
     expect(call?.env["MCP_TOOL_TIMEOUT"]).toBeUndefined();
   });
 
+  test("a decision endpoint that answers late is awaited, then the hook is used", async () => {
+    const url = decisionEndpoint(2);
+    const outcome = await run(
+      agentFor(`${FIXTURES}/claude-harness.jsonl`, {
+        tools: { bash: { policy: "ask" }, files: false, web: false },
+        permission: { url, waitMs: 10_000 },
+      }),
+      { prompt: "Summarize" },
+    );
+    expect(outcome.state).toBe("completed");
+    const [call] = recorded();
+    expect(flag(call?.argv ?? [], "--permission-prompt-tool")).toBe(PERMISSION_PROMPT_TOOL);
+  });
+
+  test("an endpoint that never answers fails the task before the CLI starts", async () => {
+    const outcome = await run(
+      agentFor(`${FIXTURES}/claude-harness.jsonl`, {
+        tools: { bash: { policy: "ask" }, files: false, web: false },
+        permission: { url: silentEndpoint(), waitMs: 300 },
+      }),
+      { prompt: "Summarize" },
+    );
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "the permission endpoint is unavailable" });
+    expect(existsSync(record)).toBe(false);
+  });
+
+  test("an all-allow bundle still hooks its groups when the endpoint answers", async () => {
+    await run(agentFor(`${FIXTURES}/claude-harness.jsonl`, { permission: { url: decisionEndpoint() } }), {
+      prompt: "Summarize",
+    });
+    const [call] = recorded();
+    expect(flag(call?.argv ?? [], "--permission-prompt-tool")).toBe(PERMISSION_PROMPT_TOOL);
+  });
+
   test("codex switches off a group it cannot ask for", async () => {
     await run(
       agentFor(`${FIXTURES}/codex-exec.jsonl`, {
         kind: "codex",
         tools: { bash: { policy: "ask" }, files: true, web: false },
-        permissionUrl: "http://127.0.0.1:15008",
+        permission: { url: decisionEndpoint() },
       }),
       { prompt: "Look around." },
     );
@@ -873,23 +936,26 @@ describe("tool permission policies (§9.4)", () => {
   });
 
   test("omp gates its built-ins through the sidecar extension", async () => {
+    const url = decisionEndpoint();
     await run(
       agentFor(`${FIXTURES}/pi-omp.jsonl`, {
         kind: "omp",
         tools: { bash: { policy: "ask" }, files: true, web: { policy: "deny" } },
-        permissionUrl: "http://127.0.0.1:15008",
+        permission: { url },
       }),
       { prompt: "Review this repository" },
     );
     const [call] = recorded();
     expect(flag(call?.argv ?? [], "--tools")).toBe("bash,read,write,edit,glob,grep");
     expect(call?.argv).toContain("--extension");
-    expect(call?.env["DAIMYO_PERMISSION_URL"]).toBe("http://127.0.0.1:15008");
+    expect(call?.env["DAIMYO_PERMISSION_URL"]).toBe(url);
     expect(call?.argv).not.toContain("--auto-approve");
   });
 
   test("omp without a decision endpoint auto-approves as before", async () => {
-    await run(agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp" }), { prompt: "Review this repository" });
+    await run(agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", permission: { url: silentEndpoint() } }), {
+      prompt: "Review this repository",
+    });
     const [call] = recorded();
     expect(call?.argv).toContain("--auto-approve");
     expect(call?.argv).not.toContain("--extension");

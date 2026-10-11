@@ -58,13 +58,6 @@ export type DriverContext = {
   env: Record<string, string | undefined>;
   /** Override for the CLI executable (tests, dev shells). */
   binary?: string;
-  /**
-   * The sidecar's tool-decision base URL (`http://127.0.0.1:15008`) when the
-   * task carries tool permission policies (§9.4). Absent means the sidecar
-   * binds no decision port, so built-ins run as declared and no CLI
-   * permission hook is installed.
-   */
-  permissionUrl?: string;
 };
 
 /** One turn to run. */
@@ -76,6 +69,8 @@ export type Turn = {
   persist: boolean;
   /** The output schema of a structured operation. */
   outputSchema?: Record<string, unknown>;
+  /** The sidecar's tool-decision base URL when the turn's policies need it (§9.4); absent means no permission hook. */
+  permissionUrl?: string;
 };
 
 /** A ready-to-spawn process. */
@@ -229,15 +224,6 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "claude");
   const mcpPath = join(ctx.stateDir, "claude-mcp.json");
   const baseUrl = ctx.modelBaseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
-  // With the sidecar's decision endpoint, every enabled group goes through
-  // Claude Code's permission prompt tool instead of being pre-approved: an
-  // org-level policy can ask for a group the agent allows, and only the
-  // sidecar's engine sees both levels (§9.4). The granted MCP servers stay
-  // pre-approved — the sidecar enforces their policies on the proxied call.
-  const hooked = ctx.permissionUrl !== undefined && claudeGroupTools(ctx.config).length > 0;
-  const servers: McpServer[] = hooked
-    ? [...ctx.mcpServers, { name: PERMISSION_SERVER, url: `${ctx.permissionUrl}/mcp` }]
-    : ctx.mcpServers;
   return {
     kind: "claude-code",
     schemaInPrompt: false,
@@ -245,9 +231,18 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
     prepare() {
       mkdirSync(home, { recursive: true });
       writeSkills(join(home, "skills"), ctx.config);
-      if (servers.length > 0) writeFileSync(mcpPath, claudeMcpConfig(servers));
     },
     invocation(turn) {
+      // With the sidecar's decision endpoint, every enabled group goes through
+      // Claude Code's permission prompt tool instead of being pre-approved: an
+      // org-level policy can ask for a group the agent allows, and only the
+      // sidecar's engine sees both levels (§9.4). The granted MCP servers stay
+      // pre-approved — the sidecar enforces their policies on the proxied call.
+      const hooked = turn.permissionUrl !== undefined && claudeGroupTools(ctx.config).length > 0;
+      const servers: McpServer[] = hooked
+        ? [...ctx.mcpServers, { name: PERMISSION_SERVER, url: `${turn.permissionUrl}/mcp` }]
+        : ctx.mcpServers;
+      if (servers.length > 0) writeFileSync(mcpPath, claudeMcpConfig(servers));
       // `--json-schema` answers through the synthetic `StructuredOutput` tool,
       // which `--tools` would otherwise filter out.
       const always = claudeAlwaysTools(ctx.config);
@@ -564,7 +559,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       if (ctx.config.systemPrompt !== undefined) argv.push(`--append-system-prompt=${ctx.config.systemPrompt}`);
       // The permission extension decides every built-in call through the
       // sidecar's endpoint, so omp's own approval prompts never appear (§9.4).
-      if (ctx.permissionUrl !== undefined && tools.length > 0) argv.push("--extension", permissionExtension);
+      if (turn.permissionUrl !== undefined && tools.length > 0) argv.push("--extension", permissionExtension);
       else argv.push("--auto-approve");
       if (turn.resume !== undefined) argv.push("--session-dir", sessionDir, "--resume", turn.resume);
       else if (turn.persist) argv.push("--session-dir", sessionDir);
@@ -577,7 +572,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
           ...ctx.env,
           PI_CODING_AGENT_DIR: agentDir,
           DAIMYO_MODEL_API_KEY: PLACEHOLDER_KEY,
-          DAIMYO_PERMISSION_URL: ctx.permissionUrl,
+          DAIMYO_PERMISSION_URL: turn.permissionUrl,
         }),
       };
     },
