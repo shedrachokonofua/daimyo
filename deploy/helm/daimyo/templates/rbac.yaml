@@ -72,9 +72,12 @@ rules:
   # `list` for the orphan task-object reaper (30fa883): it walks the tasks
   # namespaces for `daimyo.shdr.ch/task`-labelled Secrets/ConfigMaps no
   # finish will reach; without `list` only pods were reaped.
+  # `patch` for the policy refresh (§9.4): a running task's grants Secret is
+  # merge-patched with the Org's tool policies on each lease heartbeat. Without
+  # it every refresh is refused with 403 and an Org change never reaches the task.
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "get", "list", "delete"]
+    verbs: ["create", "get", "list", "patch", "delete"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "get", "list", "delete"]

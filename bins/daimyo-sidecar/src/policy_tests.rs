@@ -909,3 +909,56 @@ async fn a_builtin_allow_whose_audit_fails_is_refused() {
     );
     assert_eq!(api.audits().await.len(), 1, "the audit was attempted");
 }
+
+/// A replaced grants file changes the next decision (§9.4). The engine
+/// rewrites the grants Secret on a running task's lease heartbeat, and the
+/// sidecar's watch rebuilds its policy from the new bytes: an Org `deny`
+/// added after launch stops the next call, with no restart.
+#[test]
+fn a_replaced_grants_file_changes_the_next_decision() {
+    let dir = std::env::temp_dir().join(format!("daimyo-policy-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("grants.json");
+    let (agent_only, tools) = policies(
+        Vec::new(),
+        Some(vec![entry("fake_lookup", ToolPolicy::Ask)]),
+    );
+    let before = grants(
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:2",
+        agent_only,
+        tools,
+    );
+    std::fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+    let watch = crate::policy::PolicyWatch::new(&before);
+    let files = crate::grants::GrantsWatch::new(Some(path.clone()), before);
+    let decide = || {
+        watch
+            .current(&files)
+            .expect("the grants carry a policy block")
+            .gate
+            .decide_mcp(GRANT, "fake_lookup", &json!({}))
+    };
+    assert_eq!(
+        decide().decision,
+        daimyo_types::tool_policy::ToolDecision::Ask
+    );
+    let (org_deny, tools) = policies(
+        vec![ToolPolicyEntry {
+            name: "fake_lookup".to_owned(),
+            policy: ToolPolicy::Deny,
+            when: None,
+        }],
+        Some(vec![entry("fake_lookup", ToolPolicy::Ask)]),
+    );
+    let after = grants("http://127.0.0.1:1", "http://127.0.0.1:2", org_deny, tools);
+    std::fs::write(&path, serde_json::to_vec(&after).unwrap()).unwrap();
+    let decided = decide();
+    assert_eq!(
+        decided.decision,
+        daimyo_types::tool_policy::ToolDecision::Deny
+    );
+    assert_eq!(decided.policy, "org:fake_lookup=deny");
+    let _ = std::fs::remove_dir_all(&dir);
+}

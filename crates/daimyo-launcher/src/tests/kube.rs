@@ -437,6 +437,66 @@ async fn finish_is_idempotent_when_everything_is_already_gone() {
     backend.finish(&handle()).await.unwrap();
 }
 
+/// A policy refresh rewrites the running task's grants Secret with a merge
+/// patch (§9.4). The apiserver must see a PATCH on that Secret, which the
+/// tasks Role has to grant (see the test below).
+#[tokio::test]
+async fn replacing_grants_merge_patches_the_grants_secret() {
+    let (client, mut seen) = recording(vec![Step::Body(
+        StatusCode::OK,
+        serde_json::to_string(&json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": format!("task-{}-grants", TASK.to_lowercase())},
+        }))
+        .unwrap(),
+    )]);
+    let backend = KataPodBackend::new(client, config());
+    backend
+        .replace_grants(&handle(), &spec().grants)
+        .await
+        .unwrap();
+    let seen = paths(&mut seen, 1).await;
+    assert!(
+        seen[0].starts_with("PATCH") && seen[0].contains("/secrets/task-"),
+        "{seen:?}"
+    );
+}
+
+/// The verbs the chart's tasks-namespace Role grants on Secrets.
+fn chart_secret_verbs() -> Vec<String> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/helm/daimyo/templates/rbac.yaml"
+    );
+    let rbac = std::fs::read_to_string(path).expect("the chart's rbac.yaml");
+    let mut lines = rbac.lines();
+    lines
+        .find(|line| line.trim() == r#"resources: ["secrets"]"#)
+        .expect("a secrets rule in rbac.yaml");
+    let verbs = lines
+        .next()
+        .and_then(|line| line.trim().strip_prefix("verbs:"))
+        .expect("the verbs line of the secrets rule");
+    serde_json::from_str(verbs.trim()).expect("verbs as a flow list")
+}
+
+/// Every Secret call the Kata backend makes needs a verb the tasks Role
+/// grants, or the call is refused with a 403 at runtime: `create` (start),
+/// `get` (`read_grants`), `patch` (`replace_grants`, the policy refresh of
+/// §9.4), `list` (the orphan reaper) and `delete` (finish). A missing
+/// `patch` silently stops org tool policies reaching running tasks.
+#[test]
+fn the_tasks_role_grants_each_secret_verb_the_backend_uses() {
+    let granted = chart_secret_verbs();
+    for verb in ["create", "get", "patch", "list", "delete"] {
+        assert!(
+            granted.iter().any(|granted| granted == verb),
+            "the tasks Role grants secrets {granted:?} but the backend needs {verb:?}"
+        );
+    }
+}
+
 /// Labelled pods, grants Secrets and config ConfigMaps are found by the task
 /// label alone, so the sweep can reap the objects of a start that failed (or
 /// a server that crashed) before any handle was recorded.
