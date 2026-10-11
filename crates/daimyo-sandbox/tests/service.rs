@@ -998,6 +998,88 @@ async fn a_sandbox_whose_pod_vanished_fails_and_frees_its_quota_slot() {
     );
 }
 
+/// G3-01: a sandbox whose TTL runs out ends with its pod `DeadlineExceeded`,
+/// since the pod's `activeDeadlineSeconds` is the TTL. That is an expiry, not a
+/// loss: reconciliation leaves it to the reaper, which deletes it and publishes
+/// no `failed` event. A pod ended the same way while its TTL has not run out
+/// is still lost.
+#[tokio::test]
+async fn a_sandbox_whose_ttl_ran_out_is_deleted_not_failed() {
+    let store = store().await;
+    seed(&store, true).await;
+    let ids = sandbox_ids(2);
+    insert_sandbox(&store, &ids[0], SandboxState::Ready).await;
+    insert_sandbox(&store, &ids[1], SandboxState::Ready).await;
+    let mut tx = store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE sandboxes SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(&ids[0])
+        .execute(&mut *tx)
+        .await
+        .expect("expire the first sandbox");
+    tx.commit().await.expect("commit");
+    let deadline = json!({"phase": "Failed", "reason": "DeadlineExceeded"});
+    let (cluster, client) = mock_cluster().await;
+    list_pods(
+        &cluster,
+        vec![
+            pod_json(&ids[0], Some(deadline.clone())),
+            pod_json(&ids[1], Some(deadline)),
+        ],
+    )
+    .await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+
+    assert_eq!(
+        service.reconcile_lost().await.expect("reconcile"),
+        1,
+        "only the sandbox whose TTL has not run out is lost"
+    );
+    assert_eq!(
+        service.get(&user(), &ids[0]).await.expect("reads").state,
+        "ready",
+        "reconciliation leaves an expired sandbox to the reaper"
+    );
+    let lost = service.get(&user(), &ids[1]).await.expect("reads");
+    assert_eq!(lost.state, "failed");
+    assert_eq!(
+        lost.message.as_deref(),
+        Some("the sandbox pod was lost (DeadlineExceeded)")
+    );
+
+    assert_eq!(service.reap_expired().await.expect("reap"), 1);
+    let expired = service.get(&user(), &ids[0]).await.expect("reads");
+    assert_eq!(expired.state, "deleted");
+    assert_eq!(expired.message, None, "an expiry records no failure");
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        vec![
+            daimyo_sandbox::pod_name(&ids[0]),
+            daimyo_sandbox::pod_name(&ids[1]),
+        ],
+        "the expired pod is reaped and the lost one is removed"
+    );
+    let states: Vec<String> = events(&store, &ids[0])
+        .await
+        .iter()
+        .map(|event| {
+            event["data"]["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        states,
+        ["deleting", "deleted"],
+        "an expiry publishes no failure"
+    );
+}
+
 /// G2-D1: a pod that finished (evicted) names its reason; a running one does not.
 #[tokio::test]
 async fn a_finished_pod_fails_its_sandbox_with_the_pods_reason() {

@@ -41,6 +41,9 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 pub const DEFAULT_RETRY_AFTER: u64 = 30;
 /// The idempotency scope sandbox creates share (§10.1).
 const IDEMPOTENCY_SCOPE: &str = "sandbox";
+/// The pod status reason the kubelet gives a pod ended by its
+/// `activeDeadlineSeconds` (G3-01).
+const DEADLINE_EXCEEDED: &str = "DeadlineExceeded";
 
 /// The Cedar policies of one org, as `(policy id, cedar text)` pairs (§7.4).
 ///
@@ -998,7 +1001,8 @@ impl SandboxService {
     }
 
     /// Marks each sandbox whose pod is gone, or has finished, as `failed`, and
-    /// returns how many (G2-D1).
+    /// returns how many (G2-D1). A pod that ended `DeadlineExceeded` past its
+    /// sandbox's TTL is left to the reaper, which deletes it (G3-01).
     ///
     /// Checked for every `ready` sandbox, and for each `creating` one older than
     /// twice a launch's start timeout (its replica died mid-create; a live launch
@@ -1038,10 +1042,15 @@ impl SandboxService {
             .map(|pod| (pod.name_any(), pod))
             .collect();
         let mut lost = 0;
+        let now = Utc::now();
         for row in rows {
             let Some(reason) = lost_reason(pods.get(&pod_of(row))) else {
                 continue;
             };
+            if ttl_ran_out(row, &reason, now) {
+                // The reaper deletes it, with no failure (G3-01).
+                continue;
+            }
             if self.mark_lost(row, org, &reason).await? {
                 lost += 1;
             }
@@ -1075,8 +1084,9 @@ impl SandboxService {
     }
 
     /// Explains a failed pod call. When the pod is gone or has finished, the
-    /// sandbox is recorded as lost and the caller gets the `failed` conflict;
-    /// otherwise the original failure stands (G2-D1).
+    /// sandbox is recorded as lost and the caller gets the `failed` conflict,
+    /// unless its TTL ran out: then the sandbox is `expired` and the reaper
+    /// deletes it (G2-D1, G3-01). Otherwise the original failure stands.
     async fn pod_failure(&self, row: &SandboxRow, err: SandboxError) -> SandboxError {
         let Ok(org) = OrgName::new(&row.org_id) else {
             return err;
@@ -1087,6 +1097,13 @@ impl SandboxService {
         let Some(reason) = lost_reason(pod.as_ref()) else {
             return err;
         };
+        if ttl_ran_out(row, &reason, Utc::now()) {
+            return SandboxError::Conflict {
+                id: row.id.clone(),
+                state: "expired".to_owned(),
+                message: None,
+            };
+        }
         match self.mark_lost(row, &org, &reason).await {
             Ok(true) => SandboxError::Conflict {
                 id: row.id.clone(),
@@ -1186,6 +1203,14 @@ fn lost_reason(pod: Option<&Pod>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether a pod that `reason` ends has run out of its sandbox's TTL. The pod
+/// carries `activeDeadlineSeconds` equal to the TTL, so the kubelet ends it
+/// `DeadlineExceeded` at expiry: an expiry the reaper completes, not a loss
+/// (G3-01).
+fn ttl_ran_out(row: &SandboxRow, reason: &str, now: DateTime<Utc>) -> bool {
+    reason == DEADLINE_EXCEEDED && row.expires_at <= now
 }
 
 /// The failure message of a sandbox whose pod was lost (G2-D1).
