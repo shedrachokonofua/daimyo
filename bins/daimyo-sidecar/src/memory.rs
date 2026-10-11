@@ -21,7 +21,8 @@
 //! [`MAX_SYNC_CHANGES`]; a successful report replaces the in-memory
 //! baseline, so the next tick reports only new changes. Failures are per
 //! mount and never fatal: a failed upload or report leaves the baseline
-//! alone and the next sync retries it.
+//! alone and the next sync retries it. A request that gets no answer within
+//! [`SYNC_REQUEST_TIMEOUT`] is a failure too, so the loop is never held.
 //!
 //! The module also answers `POST` [`MCP_PATH`] on the `mcp` proxy port: a
 //! stateless Streamable-HTTP MCP server named `daimyo` that exposes exactly
@@ -55,6 +56,11 @@ use crate::proxy::{ProxyBody, record};
 
 /// The sync interval used when the grants file names none (§11c.3).
 pub const DEFAULT_INTERVAL_SECS: u64 = 60;
+
+/// The longest one sync request may take. An upload or report that has not
+/// answered by then is abandoned and the next tick retries the same changes,
+/// so a request the engine never answers cannot hold the loop (§11c.3).
+const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The path of the built-in MCP endpoint on the `mcp` proxy port (§11c.3).
 ///
@@ -448,7 +454,7 @@ fn object_url(bucket: &str, key: &str) -> Result<url::Url, String> {
 
 /// `PUT`s one document body to its live key through the S3 proxy.
 async fn put_object(url: url::Url, bytes: Vec<u8>) -> Result<(), String> {
-    let response = http_client()
+    let response = sync_client()
         .put(url.clone())
         .header(header::CONTENT_TYPE, DOC_CONTENT_TYPE)
         .body(bytes)
@@ -466,7 +472,7 @@ async fn put_object(url: url::Url, bytes: Vec<u8>) -> Result<(), String> {
 
 /// `DELETE`s one live key through the S3 proxy.
 async fn delete_object(url: url::Url) -> Result<(), String> {
-    let response = http_client()
+    let response = sync_client()
         .delete(url.clone())
         .send()
         .await
@@ -488,7 +494,7 @@ async fn report(store: &str, changes: &[SyncChange]) -> Result<SyncSummary, Stri
     let body = SyncRequest {
         changes: changes.to_vec(),
     };
-    let response = http_client()
+    let response = sync_client()
         .post(url.as_str())
         .json(&body)
         .send()
@@ -507,7 +513,19 @@ async fn report(store: &str, changes: &[SyncChange]) -> Result<SyncSummary, Stri
         .map_err(|error| format!("the sync report for '{store}' answered no summary: {error}"))
 }
 
-/// The HTTP client the sync and the built-in endpoint share; loopback only.
+/// The HTTP client the sync's uploads, deletes and reports share: loopback
+/// only, and every request bounded by [`SYNC_REQUEST_TIMEOUT`].
+fn sync_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(SYNC_REQUEST_TIMEOUT)
+            .build()
+            .expect("the sync client builds")
+    });
+    &CLIENT
+}
+
+/// The HTTP client the built-in endpoint's searches share; loopback only.
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> =
         std::sync::LazyLock::new(reqwest::Client::new);

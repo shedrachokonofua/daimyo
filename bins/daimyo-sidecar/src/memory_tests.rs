@@ -110,6 +110,8 @@ struct S3Upstream {
 struct ApiUpstream {
     requests: Requests,
     fail_syncs: AtomicBool,
+    /// The next `:sync` never answers, as a wedged engine would not.
+    hang_next_sync: AtomicBool,
 }
 
 /// Records one request as the fake upstreams see it.
@@ -161,6 +163,10 @@ async fn api_route(
     upstream.requests.push(see(&method, &headers, &path, &body));
     let full = format!("/{path}");
     if full.ends_with(":sync") {
+        if upstream.hang_next_sync.swap(false, Ordering::AcqRel) {
+            // Longer than any test waits; the sidecar must give up before this.
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
         if upstream.fail_syncs.load(Ordering::Acquire) {
             return json_reply(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -343,8 +349,19 @@ async fn start_sidecar(
     ServerHandle,
     tokio::sync::MutexGuard<'static, ()>,
 ) {
-    let server = SERVER.lock().await;
     let config = SidecarConfig::from_grants(grants).unwrap();
+    start_config(config).await
+}
+
+/// Starts a sidecar from `config` and waits for readiness; see [`start_sidecar`].
+async fn start_config(
+    config: SidecarConfig,
+) -> (
+    CancellationToken,
+    ServerHandle,
+    tokio::sync::MutexGuard<'static, ()>,
+) {
+    let server = SERVER.lock().await;
     let shutdown = CancellationToken::new();
     // `spawn_server` runs the sidecar on its own current-thread runtime. It
     // must not run on a multi-thread test worker whose thread the axum
@@ -444,6 +461,127 @@ async fn a_changed_file_is_uploaded_and_reported() {
     );
     assert_eq!(rig.s3.requests.all().len(), 1);
     assert_eq!(rig.api.requests.ending_with(":sync").len(), 1);
+}
+
+#[tokio::test]
+async fn a_write_in_a_live_session_is_synced_without_an_exec_or_a_close() {
+    // A session pod boots with an empty baseline and one `write` mount, and
+    // its sync loop ticks every second. A document the agent writes mid-session
+    // must reach the bucket and the engine within a few seconds, with no
+    // `memory-sync` exec and no session close (§11c.3).
+    let mount = TempDir::new("session-mount");
+    let memory = MemorySync {
+        bucket: BUCKET.into(),
+        interval_secs: 1,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: mount.path().display().to_string(),
+            access: MemoryAccess::Write,
+            prefix: PREFIX.into(),
+            baseline: vec![],
+        }],
+    };
+    let rig = rig(Some(memory)).await;
+    // Let the loop's first tick run over the still-empty mount.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(rig.s3.requests.all().is_empty());
+    std::fs::write(mount.path().join("session.md"), "# mid-session").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && rig.api.requests.ending_with(":sync").is_empty() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let uploads = rig.s3.requests.all();
+    assert_eq!(uploads.len(), 1, "{uploads:?}");
+    assert_eq!(uploads[0].method, "PUT");
+    assert_eq!(uploads[0].path, format!("/{BUCKET}/{PREFIX}session.md"));
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1, "{syncs:?}");
+    let report: Value = serde_json::from_slice(&syncs[0].body).unwrap();
+    assert_eq!(report["changes"][0]["path"], "session.md");
+}
+
+#[tokio::test]
+async fn a_renewed_session_grants_file_keeps_the_sync_running() {
+    // A session pod's sidecar re-reads its grants file, which a renewal
+    // rewrites with a fresh token and keys while the sync loop runs (§9.1).
+    let s3 = Arc::new(S3Upstream::default());
+    let api = Arc::new(ApiUpstream::default());
+    let s3_base = spawn_s3(Arc::clone(&s3)).await;
+    let api_base = spawn_api(Arc::clone(&api)).await;
+    let mount = TempDir::new("session-mount");
+    let spool = TempDir::new("session-spool");
+    let memory = MemorySync {
+        bucket: BUCKET.into(),
+        interval_secs: 1,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: mount.path().display().to_string(),
+            access: MemoryAccess::Write,
+            prefix: PREFIX.into(),
+            baseline: vec![],
+        }],
+    };
+    let path = spool.path().join("grants.json");
+    let launch = grants(&s3_base, &api_base, Some(memory.clone()));
+    let launch_memory = Some(memory);
+    std::fs::write(&path, serde_json::to_vec(&launch).unwrap()).unwrap();
+    let config = SidecarConfig::from_grants_at(path.clone(), launch).unwrap();
+    let (shutdown, handle, _server) = start_config(config).await;
+    let renewed = serde_json::to_string(&grants(&s3_base, &api_base, launch_memory))
+        .unwrap()
+        .replace("\"task-token\"", "\"task-token-2\"");
+    std::fs::write(&path, renewed.as_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::write(mount.path().join("session.md"), "# renewed").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && api.requests.ending_with(":sync").is_empty() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    shutdown.cancel();
+    let _ = handle.join();
+    let syncs = api.requests.ending_with(":sync");
+    assert_eq!(syncs.len(), 1, "{syncs:?}");
+    assert_eq!(
+        syncs[0].authorization.as_deref(),
+        Some("Bearer task-token-2")
+    );
+}
+
+#[tokio::test]
+async fn a_report_that_never_answers_does_not_stop_the_sync_loop() {
+    // The engine never answers the first report. A wedged request must not
+    // hold the loop: the sidecar gives up on it and the next tick retries the
+    // same changes. Only a new process (an exec at turn end or close) synced
+    // before this, which is why writes waited for the session to end.
+    let mount = TempDir::new("session-mount");
+    let memory = MemorySync {
+        bucket: BUCKET.into(),
+        interval_secs: 1,
+        mounts: vec![SyncMount {
+            store: STORE.into(),
+            dir: mount.path().display().to_string(),
+            access: MemoryAccess::Write,
+            prefix: PREFIX.into(),
+            baseline: vec![],
+        }],
+    };
+    let rig = rig(Some(memory)).await;
+    rig.api.hang_next_sync.store(true, Ordering::Release);
+    std::fs::write(mount.path().join("session.md"), "# wedged").unwrap();
+    // The sidecar gives up on the hung report after SYNC_REQUEST_TIMEOUT (60 s)
+    // and retries on the tick after it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while std::time::Instant::now() < deadline && rig.api.requests.ending_with(":sync").len() < 2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let syncs = rig.api.requests.ending_with(":sync");
+    assert_eq!(
+        syncs.len(),
+        2,
+        "the loop retried after the hung report: {syncs:?}"
+    );
+    let report: Value = serde_json::from_slice(&syncs[1].body).unwrap();
+    assert_eq!(report["changes"][0]["path"], "session.md");
 }
 
 #[tokio::test]
