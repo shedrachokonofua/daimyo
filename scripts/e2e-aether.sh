@@ -8,7 +8,7 @@
 # creates only the ones that are missing and deletes only those it created
 # (deleting a CRD deletes every Org/Agent/... in the cluster).
 #
-#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3] [--m8] [--harness <kind>=<tag>]... [--real-litellm]
+#   scripts/e2e-aether.sh [--keep] [--id <id>] [--tag <tag>] [--m3] [--m8] [--harness <kind>=<tag>]... [--real-litellm] [--helm-upgrade <old-tag>]
 #
 #   --keep   skip teardown for debugging (namespaces, CRDs, token all stay).
 #   --id     reuse a fixed 8-hex id instead of generating one (re-runs).
@@ -22,6 +22,12 @@
 #            litellm.litellm.svc:4000), with the admin key copied from
 #            daimyo-system's daimyo-litellm Secret (never printed). Real models
 #            (moira/*) need it: the fake gateway serves no completions.
+#   --helm-upgrade <old-tag>  exercise the release path instead of `helm template |
+#            kubectl apply`: `helm install` (--skip-crds) at <old-tag>'s server and
+#            sidecar digests, then `helm upgrade` to --tag, which runs the chart's
+#            pre-upgrade migrate hook. Asserts the fresh install's own migrations,
+#            the hook's Completed event, the migration rows, and readiness on the new
+#            image, then continues with the usual probes. Migrate is on in both steps.
 #
 # Prerequisites on the Mac: kubectl with context `admin@aether-k8s`, helm,
 # python3 (+PyYAML for ConfigMap mirroring), openssl (the signer key), and
@@ -75,6 +81,7 @@ ID=""
 TAG="main"
 HARNESS_PINS=()
 REAL_LITELLM=0
+HELM_FROM=""
 REGISTRY="registry.gitlab.home.shdr.ch/so/daimyo"
 
 usage() { sed -n '3,/^set -euo/p' "$0" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//'; }
@@ -88,6 +95,7 @@ while [ $# -gt 0 ]; do
     --m8) M8=1; shift ;;
     --harness) HARNESS_PINS+=("$2"); shift 2 ;;
     --real-litellm) REAL_LITELLM=1; shift ;;
+    --helm-upgrade) HELM_FROM="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown flag: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -198,6 +206,13 @@ SERVER_DIGEST="$(digest daimyo-server "$TAG")"
 SIDECAR_DIGEST="$(digest daimyo-sidecar "$TAG")"
 CTL_DIGEST="$(digest daimyoctl "$TAG")"
 ECHO_DIGEST="$(digest echo-agent "$TAG")"
+OLD_SERVER_DIGEST=""
+OLD_SIDECAR_DIGEST=""
+if [ -n "$HELM_FROM" ]; then
+  OLD_SERVER_DIGEST="$(digest daimyo-server "$HELM_FROM" strict)"
+  OLD_SIDECAR_DIGEST="$(digest daimyo-sidecar "$HELM_FROM" strict)"
+  log "helm install at $HELM_FROM: server ${REGISTRY}/daimyo-server@${OLD_SERVER_DIGEST}"
+fi
 SERVER_IMAGE="${REGISTRY}/daimyo-server@${SERVER_DIGEST}"
 SIDECAR_IMAGE="${REGISTRY}/daimyo-sidecar@${SIDECAR_DIGEST}"
 CTL_IMAGE="${REGISTRY}/daimyoctl@${CTL_DIGEST}"
@@ -352,6 +367,70 @@ openssl ecparam -name prime256v1 -genkey -noout \
 "${KUBECTL[@]}" -n "$SYS_NS" create secret generic daimyo-e2e-signer \
   --from-file="${ORG}.pem=$WORK/signer.pem" >/dev/null
 
+# The release path (`--helm-upgrade <old-tag>`): a real Helm release, so the
+# chart's hooks run. A fresh install has no pre-upgrade hook; the server
+# Deployment migrates itself (`--migrate`). The upgrade then runs the hook.
+helm_release_path() {
+  local b_total b_ok b_max a_total a_ok a_max events images
+  migrations_state() { # -> "<rows> <successful> <max version>"
+    "${KUBECTL[@]}" -n "$SYS_NS" exec "${PG_SVC}-0" -- psql -U daimyo -d daimyo -At \
+      -c "SELECT count(*), count(*) FILTER (WHERE success), coalesce(max(version), 0) FROM _sqlx_migrations" \
+      | tr '|' ' '
+  }
+  log "helm install $RELEASE at $HELM_FROM (the server migrates on install)"
+  if ! "${HELM[@]}" install "$RELEASE" "$ROOT/deploy/helm/daimyo" --kube-context "$CTX" \
+    -n "$SYS_NS" --skip-crds -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
+    "${CHART_SETS[@]}" --set migrate.enabled=true \
+    --set "image.tag=${OLD_SERVER_DIGEST}" --set "sidecarImage.tag=${OLD_SIDECAR_DIGEST}" \
+    --wait --timeout 900s > "$WORK/helm-install.log" 2>&1; then
+    cat "$WORK/helm-install.log" >&2
+    fail "helm install at $HELM_FROM failed"
+  fi
+  read -r b_total b_ok b_max <<< "$(migrations_state)"
+  [ "$b_total" -gt 0 ] && [ "$b_ok" = "$b_total" ] \
+    || fail "fresh install: $b_ok of $b_total migrations successful"
+  "${KUBECTL[@]}" -n "$SYS_NS" logs "deploy/${FULLNAME}-server" 2>/dev/null \
+    | grep -q "migrations applied" \
+    || fail "fresh install: the server never logged 'migrations applied'"
+  "${KUBECTL[@]}" -n "$SYS_NS" get "job/${FULLNAME}-migrate" >/dev/null 2>&1 \
+    && fail "fresh install created the pre-upgrade hook Job"
+  log "install: $b_total migrations applied by the server (max version $b_max)"
+
+  log "helm upgrade $RELEASE to $TAG: the pre-upgrade hook runs the migrations"
+  if ! "${HELM[@]}" upgrade "$RELEASE" "$ROOT/deploy/helm/daimyo" --kube-context "$CTX" \
+    -n "$SYS_NS" --skip-crds -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
+    "${CHART_SETS[@]}" --set migrate.enabled=true \
+    --set "image.tag=${SERVER_DIGEST}" --set "sidecarImage.tag=${SIDECAR_DIGEST}" \
+    --wait --timeout 900s > "$WORK/helm-upgrade.log" 2>&1; then
+    cat "$WORK/helm-upgrade.log" >&2
+    "${KUBECTL[@]}" -n "$SYS_NS" logs "job/${FULLNAME}-migrate" --all-containers --tail=100 >&2 || true
+    fail "helm upgrade to $TAG failed"
+  fi
+  # The hook Job is deleted on success (hook-succeeded), so its Completed
+  # event is the evidence that it ran during this upgrade.
+  events="$("${KUBECTL[@]}" -n "$SYS_NS" get events \
+    --field-selector "involvedObject.kind=Job,involvedObject.name=${FULLNAME}-migrate" \
+    -o jsonpath='{range .items[*]}{.reason}{"\n"}{end}')"
+  printf '%s\n' "$events" | grep -qx 'Completed' \
+    || fail "no Completed event for ${FULLNAME}-migrate: the hook did not run"
+  read -r a_total a_ok a_max <<< "$(migrations_state)"
+  [ "$a_ok" = "$a_total" ] && [ "$a_total" -ge "$b_total" ] && [ "$a_max" -ge "$b_max" ] \
+    || fail "after the upgrade: $a_ok of $a_total migrations successful, max $a_max (before: $b_total, max $b_max)"
+  log "migrations: $b_total at $HELM_FROM -> $a_total at $TAG (max version $b_max -> $a_max)"
+
+  "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
+  images="$("${KUBECTL[@]}" -n "$SYS_NS" get pods -l app.kubernetes.io/component=server \
+    -o jsonpath='{.items[*].spec.containers[?(@.name=="server")].image}')"
+  case "$images" in
+    *"$SERVER_DIGEST"*) ;;
+    *) fail "server pods run '$images', not $TAG" ;;
+  esac
+  "${KUBECTL[@]}" -n "$SYS_NS" exec "${NATS_SVC}-0" -c nats -- \
+    wget -q -O /dev/null "http://${API_SVC}/readyz" \
+    || fail "/readyz on the $TAG server is not OK"
+  log "upgraded to $TAG: hook completed, migrations applied, server ready"
+}
+
 # --- 5. chart ----------------------------------------------------------------
 # `daimyo.fullname` is the release itself when it contains "daimyo" (ours
 # does: `daimyo-e2e-<id>`), else `<release>-daimyo`. Derive it the same way
@@ -360,6 +439,25 @@ PG_SVC="${FULLNAME}-dev-postgres"
 NATS_SVC="${RELEASE}-nats"
 API_SVC_NAME="${FULLNAME}-api"
 API_SVC="${API_SVC_NAME}.${SYS_NS}.svc"
+# The values both paths share. Image tags differ per step (install at the old
+# tag, upgrade at the new one), so each path sets its own.
+CHART_SETS=(
+  --set "orgs[0].name=${ORG}"
+  --set "image.repository=${REGISTRY}/daimyo-server"
+  --set image.pullPolicy=IfNotPresent
+  --set "sidecarImage.repository=${REGISTRY}/daimyo-sidecar"
+  --set "config.apiUpstream=http://${API_SVC_NAME}.${SYS_NS}.svc:80"
+  --set "config.litellm.upstream=${LITELLM_UPSTREAM}"
+  --set "config.database.ownerUrl=postgres://daimyo:__DB_PASSWORD_owner__@${PG_SVC}:5432/daimyo"
+  --set "config.database.apiUrl=postgres://daimyo_api:__DB_PASSWORD_api__@${PG_SVC}:5432/daimyo"
+  --set "config.database.engineUrl=postgres://daimyo_engine:__DB_PASSWORD_engine__@${PG_SVC}:5432/daimyo"
+  --set "config.nats.default.url=nats://${NATS_SVC}:4222"
+  --set "config.storage.endpoint=http://e2e-s3.${SYS_NS}.svc.cluster.local:9000"
+  ${HARNESS_SETS[@]+"${HARNESS_SETS[@]}"}
+)
+if [ -n "$HELM_FROM" ]; then
+  helm_release_path
+else
 log "rendering chart (release $RELEASE, fullname $FULLNAME)"
 # The org's secret prefix `orgs/<org>` (org-agent.yaml) gets its own static
 # entry, so a grant that names another org's path has a real secret to be
@@ -375,20 +473,9 @@ KV
   -f "$ROOT/deploy/helm/daimyo/values-e2e.yaml" \
   -f "$WORK/e2e-kv.yaml" \
   --namespace "$SYS_NS" \
-  --set "orgs[0].name=${ORG}" \
-  --set image.repository="${REGISTRY}/daimyo-server" \
+  "${CHART_SETS[@]}" \
   --set "image.tag=${SERVER_DIGEST}" \
-  --set image.pullPolicy=IfNotPresent \
-  --set sidecarImage.repository="${REGISTRY}/daimyo-sidecar" \
   --set "sidecarImage.tag=${SIDECAR_DIGEST}" \
-  --set config.apiUpstream="http://${API_SVC_NAME}.${SYS_NS}.svc:80" \
-  --set "config.litellm.upstream=${LITELLM_UPSTREAM}" \
-  --set config.database.ownerUrl="postgres://daimyo:__DB_PASSWORD_owner__@${PG_SVC}:5432/daimyo" \
-  --set config.database.apiUrl="postgres://daimyo_api:__DB_PASSWORD_api__@${PG_SVC}:5432/daimyo" \
-  --set config.database.engineUrl="postgres://daimyo_engine:__DB_PASSWORD_engine__@${PG_SVC}:5432/daimyo" \
-  --set config.nats.default.url="nats://${NATS_SVC}:4222" \
-  --set config.storage.endpoint="http://e2e-s3.${SYS_NS}.svc.cluster.local:9000" \
-  ${HARNESS_SETS[@]+"${HARNESS_SETS[@]}"} \
   > "$WORK/chart.yaml"
 
 log "applying chart (release-ns objects to $SYS_NS, org RBAC to $CFG_NS and $TASKS_NS)"
@@ -480,6 +567,7 @@ log "migrations done; starting the server"
 "${KUBECTL[@]}" -n "$SYS_NS" scale "deploy/${FULLNAME}-server" \
   --replicas="$(cat "$WORK/chart.yaml.server-replicas")" >/dev/null
 "${KUBECTL[@]}" -n "$SYS_NS" rollout status "deploy/${FULLNAME}-server" --timeout=300s >/dev/null
+fi
 # --- 6. network policies -------------------------------------------------------
 log "applying NetworkPolicies in $TASKS_NS"
 sed "s/E2E_SYSTEM_NS/${SYS_NS}/g" "$ROOT/deploy/e2e/networkpolicies.yaml" > "$WORK/netpol.yaml"
