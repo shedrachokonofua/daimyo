@@ -24,7 +24,7 @@ impl Default for Caps {
 }
 
 /// How one engine replica behaves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngineConfig {
     /// Lease owner written into `tasks.lease_owner`.
     pub replica_id: String,
@@ -71,9 +71,14 @@ pub struct EngineConfig {
     pub memory_index_interval: Duration,
     /// How many documents one indexer pass embeds.
     pub memory_index_batch: i64,
-    /// The built-in dreamer that consolidates a store, as
-    /// `<project>/<agent>.<operation>` (§11c.3).
-    pub memory_dreamer: String,
+    /// The model alias the built-in dreamer runs on (`[memory] dreamerModel`,
+    /// §11c.3). `None` refuses a dream that names no `agent` (`invalid-input`).
+    pub memory_dreamer_model: Option<String>,
+    /// The dollar budget of the built-in dreamer's model grant (§11c.3).
+    pub memory_dreamer_budget_usd: f64,
+    /// Image of the claude-code harness the built-in dreamer runs, pinned by
+    /// digest (`[harness.images].claude-code`); `None` when none is configured.
+    pub dreamer_image: Option<String>,
     /// How many archived transcripts one dream reads at most (§11c.3).
     pub memory_dream_transcripts: i64,
 }
@@ -101,7 +106,9 @@ impl Default for EngineConfig {
             memory_embedding_model: "text-embedding-3-small".to_owned(),
             memory_index_interval: Duration::from_secs(30),
             memory_index_batch: 32,
-            memory_dreamer: "dreamer/dreamer.dream".to_owned(),
+            memory_dreamer_model: None,
+            memory_dreamer_budget_usd: 0.25,
+            dreamer_image: None,
             memory_dream_transcripts: 100,
         }
     }

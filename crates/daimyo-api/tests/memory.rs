@@ -42,14 +42,30 @@ const PROJECT: &str = "marrow";
 const AGENT: &str = "echo";
 /// The operation the fixture's agents run.
 const OPERATION: &str = "say";
-/// The project of the built-in dreamer agent (`[memory] dreamerAgent`).
+/// The project of a custom dreamer a dream may name as its `agent`.
 const DREAMER_PROJECT: &str = "dreamer";
-/// The built-in dreamer agent itself.
-const DREAMER: &str = "dreamer";
+/// The custom dreamer agent a dream names in the request.
+const CUSTOM_DREAMER: &str = "custom-dreamer";
+/// The model the fixture's built-in dreamer runs on (`[memory] dreamerModel`).
+const DREAMER_MODEL: &str = "moira/flash";
 /// The operation the dreamer runs.
 const DREAM_OPERATION: &str = "dream";
 /// The public base URL the API believes it serves.
 const BASE_URL: &str = "http://127.0.0.1:8080";
+
+/// The engine's config for the fixture: the built-in dreamer runs `dreamer_model`
+/// through a pinned claude-code harness image (§11c.3).
+fn engine_config(dreamer_model: Option<&str>) -> EngineConfig {
+    EngineConfig {
+        memory_dreamer_model: dreamer_model.map(str::to_owned),
+        memory_dreamer_budget_usd: 0.25,
+        dreamer_image: Some(format!(
+            "registry.example/daimyo-harness-claude-code@sha256:{}",
+            "a".repeat(64)
+        )),
+        ..EngineConfig::default()
+    }
+}
 
 /// The admin URL of the dev PostgreSQL.
 fn database_url() -> String {
@@ -271,17 +287,26 @@ impl daimyo_broker::Embedder for KeywordEmbedder {
 impl Fixture {
     /// Builds a fixture over a fresh database, authorizing with the baseline.
     async fn new() -> Self {
-        Self::build(Arc::new(BaselineAuthz)).await
+        Self::build(Arc::new(BaselineAuthz), Some(DREAMER_MODEL)).await
+    }
+
+    /// Builds a fixture over a fresh database with no `[memory] dreamerModel`.
+    async fn without_dreamer_model() -> Self {
+        Self::build(Arc::new(BaselineAuthz), None).await
     }
 
     /// Builds a fixture over a fresh database whose engine authorizes with
     /// `authz`.
     async fn with_authz(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
-        Self::build(authz).await
+        Self::build(authz, Some(DREAMER_MODEL)).await
     }
 
-    /// Builds a fixture over a fresh database.
-    async fn build(authz: Arc<dyn daimyo_engine::AuthzSource>) -> Self {
+    /// Builds a fixture over a fresh database whose dreamer runs on
+    /// `dreamer_model` (`None` leaves the built-in dreamer unconfigured).
+    async fn build(
+        authz: Arc<dyn daimyo_engine::AuthzSource>,
+        dreamer_model: Option<&str>,
+    ) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -332,7 +357,7 @@ impl Fixture {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz,
-            cfg: EngineConfig::default(),
+            cfg: engine_config(dreamer_model),
             sandbox: None,
             workflow: None,
         });
@@ -451,8 +476,10 @@ async fn seed(store: &Store, issuer: &Url) {
     daimyo_store::projects::upsert(&mut tx, ORG, DREAMER_PROJECT, &json!({}), 1)
         .await
         .expect("the dreamer project is written");
-    // Three agents: a read-only mount, a writable mount, and the built-in
-    // dreamer the `[memory] dreamerAgent` config names.
+    // Four agents: a read-only mount, a writable mount, a harbor mount the
+    // routes refuse, and a custom dreamer a dream may name as its `agent`.
+    // The built-in dreamer has no agent object: it is mirrored on the first
+    // dream (§11c.3).
     seed_agent(&mut tx, PROJECT, AGENT, OPERATION, &[read_mount("notes")]).await;
     seed_agent(
         &mut tx,
@@ -475,7 +502,7 @@ async fn seed(store: &Store, issuer: &Url) {
     seed_agent(
         &mut tx,
         DREAMER_PROJECT,
-        DREAMER,
+        CUSTOM_DREAMER,
         DREAM_OPERATION,
         &[write_mount("notes")],
     )
@@ -1834,4 +1861,90 @@ async fn a_session_turns_writes_are_attributed_to_the_session_and_turn() {
         );
     }
     assert_eq!(body["items"].as_array().unwrap().len(), 2, "{body}");
+}
+
+#[tokio::test]
+async fn a_built_in_dream_runs_the_dreamer_with_no_agent_object() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(json!({})),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let body = json_body(started).await;
+    assert!(body["task"].is_string(), "{body}");
+    // No `Agent` object names the dreamer: the dream mirrors the built-in row,
+    // filed under the platform project that every project resolves to (§11c.3).
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    let row = daimyo_store::agents::get(&mut tx, ORG, "dreamer")
+        .await
+        .expect("the row reads")
+        .expect("the built-in dreamer is mirrored");
+    assert_eq!(row.project, "platform");
+}
+
+#[tokio::test]
+async fn a_built_in_dream_without_a_dreamer_model_is_refused() {
+    let fixture = Fixture::without_dreamer_model().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    let refused = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(json!({})),
+        ))
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(refused).await;
+    assert_eq!(body["detail"], "no dreamer model configured", "{body}");
+}
+
+#[tokio::test]
+async fn a_dream_names_its_dreamer_in_the_request() {
+    let fixture = Fixture::without_dreamer_model().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    // A named dreamer runs without a `[memory] dreamerModel`: the model belongs
+    // to the built-in dreamer alone.
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(
+                json!({ "agent": format!("{DREAMER_PROJECT}/{CUSTOM_DREAMER}.{DREAM_OPERATION}") }),
+            ),
+        ))
+        .await;
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let body = json_body(started).await;
+    assert!(body["task"].is_string(), "{body}");
+    // The request's dreamer ran instead of the built-in one, so none is mirrored.
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    assert!(
+        daimyo_store::agents::get(&mut tx, ORG, "dreamer")
+            .await
+            .expect("the row reads")
+            .is_none(),
+        "the built-in dreamer is not mirrored for a named dreamer"
+    );
+    drop(tx);
+    // A name that is no `<project>/<agent>.<operation>` is invalid input.
+    let malformed = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/memory-stores/notes:dream?org={ORG}"),
+            Some(&token),
+            Some(json!({ "agent": CUSTOM_DREAMER })),
+        ))
+        .await;
+    assert_problem(malformed, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
 }

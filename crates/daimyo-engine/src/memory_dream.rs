@@ -3,8 +3,8 @@
 //! A dream is started against one store ([`start`]): it records a
 //! `memory_dreams` row, builds the dream's input — the store's documents plus
 //! the archived transcripts of the tasks and sessions of the agents that mount
-//! it — and starts one task of the dreamer harness agent the config names
-//! (`[memory] dreamerAgent`, `<project>/<agent>.<operation>`).
+//! it — and starts one task of the built-in `dreamer` agent (§11c.3), or of
+//! the agent a request names (`agent`, `<project>/<agent>.<operation>`).
 //!
 //! When that task reaches a terminal state, the engine's completion path calls
 //! [`on_terminal`], which records the dreamer's candidate version set with
@@ -77,7 +77,9 @@ pub struct DreamView {
 /// set (§11c.3).
 ///
 /// `since` opens the transcript window that far back; `instructions` is what
-/// the requester asks the dreamer to look for. The caller must be permitted
+/// the requester asks the dreamer to look for. `agent` names the dreamer as
+/// `<project>/<agent>.<operation>`; without it the built-in `dreamer` runs on
+/// the server's `[memory] dreamerModel` (§11c.3). The caller must be permitted
 /// `memory::dream` on the store, which this audits like every other memory
 /// decision. The dreamer task runs as the caller, so admission authorizes and
 /// accounts it like any other task.
@@ -85,10 +87,12 @@ pub struct DreamView {
 /// # Errors
 ///
 /// Returns `not-found` for an unknown store, `policy-denied` when the caller
-/// may not dream, `invalid-input` for a malformed `[memory] dreamerAgent` or
-/// store name, and `unavailable` when the bucket or database cannot be read.
-/// A dream whose input could not be built or whose task could not be started
-/// is recorded `failed`, and the cause is returned.
+/// may not dream, `invalid-input` for a malformed `agent`, a store name that
+/// is no store name, or the built-in dreamer when the server names no
+/// `[memory] dreamerModel` (`no dreamer model configured`), and `unavailable`
+/// when the bucket or database cannot be read. A dream whose input could not
+/// be built or whose task could not be started is recorded `failed`, and the
+/// cause is returned.
 pub async fn start(
     deps: &EngineDeps,
     principal: &Principal,
@@ -96,13 +100,17 @@ pub async fn start(
     since: Option<ChronoDuration>,
     instructions: Option<&str>,
     auto_apply: bool,
+    agent: Option<&str>,
 ) -> Result<DreamView, Problem> {
     let org = principal.org().clone();
     let name =
         daimyo_types::memory::validate_store(store).map_err(|err| invalid(err.to_string()))?;
     let row = load_store(deps, &org, &name).await?;
     authorize_dream(deps, principal, &org, &row, "").await?;
-    let (project, agent, operation) = parse_dreamer(&deps.cfg.memory_dreamer)?;
+    let (project, agent, operation) = match agent {
+        Some(spec) => parse_dreamer(spec)?,
+        None => builtin_dreamer(deps, &row)?,
+    };
     let agent_name = agent.as_str().to_owned();
     let id = ulid::Ulid::generate().to_string();
     let created_at = Utc::now();
@@ -685,7 +693,7 @@ async fn fail(deps: &EngineDeps, org: &OrgName, id: &str, cause: Problem) -> Pro
     cause
 }
 
-/// The dreamer the config names, `<project>/<agent>.<operation>`.
+/// The dreamer a request names, `<project>/<agent>.<operation>`.
 fn parse_dreamer(spec: &str) -> Result<(ProjectName, AgentName, OperationName), Problem> {
     let (project, rest) = spec
         .split_once('/')
@@ -697,6 +705,23 @@ fn parse_dreamer(spec: &str) -> Result<(ProjectName, AgentName, OperationName), 
         ProjectName::new(project).map_err(|err| invalid(err.to_string()))?,
         AgentName::new(agent).map_err(|err| invalid(err.to_string()))?,
         OperationName::new(operation).map_err(|err| invalid(err.to_string()))?,
+    ))
+}
+
+/// The built-in dreamer a dream of `store` runs (§11c.3): the platform agent,
+/// whose task is filed under the store's project. Refused when the server
+/// names no dreamer model or image, so a dream never starts with no dreamer.
+fn builtin_dreamer(
+    deps: &EngineDeps,
+    store: &rows::StoreRow,
+) -> Result<(ProjectName, AgentName, OperationName), Problem> {
+    crate::admission::dreamer_config(&deps.cfg)?;
+    Ok((
+        ProjectName::new(&store.project).map_err(|err| invalid(err.to_string()))?,
+        AgentName::new(daimyo_config::DREAMER_AGENT)
+            .expect("the dreamer name is a valid agent name"),
+        OperationName::new(daimyo_config::DREAMER_OPERATION)
+            .expect("dream is a valid operation name"),
     ))
 }
 

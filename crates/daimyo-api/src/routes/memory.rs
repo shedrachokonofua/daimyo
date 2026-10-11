@@ -335,6 +335,9 @@ pub struct DreamDoc {
     /// Whether the candidate set is applied as the requester as soon as the
     /// dreamer records it, instead of waiting for an approval.
     pub auto_apply: Option<bool>,
+    /// The dreamer to run, as `<project>/<agent>.<operation>`. Absent, the
+    /// built-in `dreamer` runs on the server's `[memory] dreamerModel` (§11c.3).
+    pub agent: Option<String>,
 }
 
 /// `POST /v1/orgs/{org}/memory-stores` — create a store (§11c.3).
@@ -941,6 +944,7 @@ pub async fn dream_memory(
             since: None,
             instructions: None,
             auto_apply: None,
+            agent: None,
         }
     } else {
         match parse_body(&body) {
@@ -959,6 +963,7 @@ pub async fn dream_memory(
         since,
         request.instructions.as_deref(),
         request.auto_apply.unwrap_or(false),
+        request.agent.as_deref(),
     )
     .await
     {

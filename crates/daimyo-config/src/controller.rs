@@ -21,8 +21,8 @@ use sqlx::PgConnection;
 use daimyo_store::mirror::{MirroredKind, Origin};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{
-    Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Policy,
-    Project, RevisionRef, SandboxClass, Status, Workflow, config_namespace,
+    Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, HarnessKind, Org,
+    Policy, Project, RevisionRef, SandboxClass, Status, Workflow, config_namespace,
 };
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
@@ -142,9 +142,10 @@ pub enum ControllerError {
         "invalid controller instance {0:?}: want 1-63 characters of [A-Za-z0-9-_.], alphanumeric at both ends"
     )]
     InvalidInstance(String),
-    /// The built-in runner cannot run from the configured image (§11.5).
-    #[error("the built-in workflow-runner is not ready: {0}")]
-    RunnerNotReady(String),
+    /// A built-in platform agent (the runner or the dreamer) cannot run from
+    /// the server's configured image (§11.5, §11c.3).
+    #[error("the built-in platform agent is not ready: {0}")]
+    PlatformNotReady(String),
 }
 
 /// Mirrors one agent and compiles a revision when its content changed.
@@ -199,7 +200,8 @@ pub async fn reconcile_agent(
 }
 
 /// Mirrors and compiles one agent: what [`reconcile_agent`] does for an
-/// `Agent` object, and what [`ensure_runner`] does for the built-in runner.
+/// `Agent` object, and what [`ensure_runner`] and [`ensure_dreamer`] do for
+/// the built-in agents.
 #[allow(clippy::too_many_arguments)]
 async fn mirror_agent(
     store: &Store,
@@ -469,7 +471,7 @@ async fn memory_mount_conditions(
 /// platform row always runs the server's configured image: a new image
 /// reaches every org on its next script run. The runner has no attestation
 /// gate, since the server owns its image. An image that does not compile
-/// (not pinned to a digest) is [`ControllerError::RunnerNotReady`].
+/// (not pinned to a digest) is [`ControllerError::PlatformNotReady`].
 pub async fn ensure_runner(
     store: &Store,
     org: &OrgName,
@@ -477,13 +479,7 @@ pub async fn ensure_runner(
 ) -> Result<(), ControllerError> {
     let name =
         AgentName::new(platform::RUNNER_AGENT).expect("the runner name is a valid agent name");
-    // The row is rewritten at the generation it already has: no `Agent`
-    // object owns it, so nothing else moves that generation.
-    let mut tx = store.engine_tx().await?;
-    let generation = daimyo_store::agents::get(&mut tx, org.as_str(), name.as_str())
-        .await?
-        .map_or(1, |row| row.generation);
-    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    let generation = platform_generation(store, org, &name).await?;
     let (outcome, conditions) = mirror_agent(
         store,
         &compile::InMemorySchemas::new(),
@@ -496,9 +492,66 @@ pub async fn ensure_runner(
         Origin::Platform,
     )
     .await?;
+    platform_ready(outcome, &conditions)
+}
+
+/// Mirrors the built-in dreamer for `org` (§11c.3).
+///
+/// The engine calls this before it admits a dreamer task. The dreamer is a
+/// claude-code harness agent on the server's own claude-code `image` (pinned
+/// by digest), running `model` under a model grant capped at `budget_usd`.
+/// Like the runner it has no attestation gate, and its name is reserved.
+pub async fn ensure_dreamer(
+    store: &Store,
+    org: &OrgName,
+    image: &str,
+    model: &str,
+    budget_usd: f64,
+) -> Result<(), ControllerError> {
+    let name =
+        AgentName::new(platform::DREAMER_AGENT).expect("the dreamer name is a valid agent name");
+    let generation = platform_generation(store, org, &name).await?;
+    let config = ControllerConfig {
+        harness_images: HarnessImages::from([(HarnessKind::ClaudeCode, image.to_owned())]),
+        ..ControllerConfig::default()
+    };
+    let (outcome, conditions) = mirror_agent(
+        store,
+        &compile::InMemorySchemas::new(),
+        org,
+        &name,
+        generation,
+        &platform::dreamer_spec(model, budget_usd),
+        None,
+        &config,
+    )
+    .await?;
+    platform_ready(outcome, &conditions)
+}
+
+/// The generation a platform row is rewritten at: the one it already has.
+/// No `Agent` object owns the row, so nothing else moves that generation.
+async fn platform_generation(
+    store: &Store,
+    org: &OrgName,
+    name: &AgentName,
+) -> Result<i64, ControllerError> {
+    let mut tx = store.engine_tx().await?;
+    let generation = daimyo_store::agents::get(&mut tx, org.as_str(), name.as_str())
+        .await?
+        .map_or(1, |row| row.generation);
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(generation)
+}
+
+/// Whether a platform agent's mirror is ready, and if not, why.
+fn platform_ready(
+    outcome: ReconcileOutcome,
+    conditions: &[Condition],
+) -> Result<(), ControllerError> {
     if outcome == ReconcileOutcome::Superseded {
-        return Err(ControllerError::RunnerNotReady(
-            "a newer built-in runner generation is stored".to_owned(),
+        return Err(ControllerError::PlatformNotReady(
+            "a newer generation of the built-in agent is stored".to_owned(),
         ));
     }
     let failed: Vec<String> = conditions
@@ -509,7 +562,7 @@ pub async fn ensure_runner(
     if failed.is_empty() {
         Ok(())
     } else {
-        Err(ControllerError::RunnerNotReady(failed.join("; ")))
+        Err(ControllerError::PlatformNotReady(failed.join("; ")))
     }
 }
 

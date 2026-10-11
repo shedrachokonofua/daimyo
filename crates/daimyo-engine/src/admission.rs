@@ -74,7 +74,11 @@ impl Admission {
         // and resolves from any project (§11.5).
         let platform = daimyo_config::is_platform_agent(req.agent.as_str());
         if platform && principal.org() == &req.org {
-            self.ensure_runner(&req.org).await?;
+            if req.agent.as_str() == daimyo_config::DREAMER_AGENT {
+                self.ensure_dreamer(&req.org).await?;
+            } else {
+                self.ensure_runner(&req.org).await?;
+            }
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let Some(agent_row) = agents::get(&mut tx, req.org.as_str(), req.agent.as_str())
@@ -389,13 +393,16 @@ impl Admission {
         };
         daimyo_config::ensure_runner(&self.deps.store, org, image)
             .await
-            .map_err(|err| match err {
-                daimyo_config::ControllerError::RunnerNotReady(reason) => {
-                    Problem::new(ProblemKind::RevisionNotReady)
-                        .with_detail(format!("the workflow-runner image is not usable: {reason}"))
-                }
-                other => unavailable(other),
-            })
+            .map_err(|err| platform_problem(err, daimyo_config::RUNNER_AGENT))
+    }
+
+    /// Mirrors the built-in dreamer for `org` on the server's claude-code image
+    /// and `[memory] dreamerModel` (§11c.3).
+    async fn ensure_dreamer(&self, org: &OrgName) -> Result<(), Problem> {
+        let (image, model, budget_usd) = dreamer_config(&self.deps.cfg)?;
+        daimyo_config::ensure_dreamer(&self.deps.store, org, image, model, budget_usd)
+            .await
+            .map_err(|err| platform_problem(err, daimyo_config::DREAMER_AGENT))
     }
 
     /// Cancels a task (§8.5).
@@ -1260,6 +1267,37 @@ pub(crate) fn not_ready_problem(
 fn unavailable(err: impl std::fmt::Display) -> Problem {
     warn!(error = %err, "store error during admission");
     Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed")
+}
+
+/// The built-in dreamer's settings: the server's claude-code image, the
+/// `[memory] dreamerModel` and its budget (§11c.3). A dream cannot run without
+/// a model or an image, so their absence is `invalid-input` (422).
+pub(crate) fn dreamer_config(
+    cfg: &crate::config::EngineConfig,
+) -> Result<(&str, &str, f64), Problem> {
+    let Some(model) = cfg.memory_dreamer_model.as_deref() else {
+        return Err(
+            Problem::new(ProblemKind::InvalidInput).with_detail("no dreamer model configured")
+        );
+    };
+    let Some(image) = cfg.dreamer_image.as_deref() else {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("no claude-code harness image configured for the dreamer"));
+    };
+    Ok((image, model, cfg.memory_dreamer_budget_usd))
+}
+
+/// The refusal of a built-in agent the engine cannot mirror: a revision that
+/// is not ready, or a store failure.
+fn platform_problem(err: daimyo_config::ControllerError, agent: &str) -> Problem {
+    match err {
+        daimyo_config::ControllerError::PlatformNotReady(reason) => {
+            Problem::new(ProblemKind::RevisionNotReady)
+                .with_detail(format!("the built-in {agent} is not usable: {reason}"))
+                .with_extra("agent", json!(agent))
+        }
+        other => unavailable(other),
+    }
 }
 
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {

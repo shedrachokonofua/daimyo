@@ -239,13 +239,17 @@ config:
   toolPolicies: {}
     # approvalTimeoutSecs: 600
   # -- Memory stores (spec §11c.3). Empty keeps the server defaults:
-  # embedding alias `text-embedding-3-small`, indexer every 30 s, dreamer
-  # `dreamer/dreamer.dream`. Set `embeddingModel` to an embedding alias your
-  # LiteLLM serves, or memory search finds nothing by meaning.
+  # embedding alias `text-embedding-3-small`, indexer every 30 s, and no
+  # built-in dreamer model. Set `embeddingModel` to an embedding alias your
+  # LiteLLM serves, or memory search finds nothing by meaning. Set
+  # `dreamerModel` to the model the built-in dreamer consolidates stores on
+  # (a claude-code harness image is required: `harness.images.claude-code`);
+  # until then a dream that names no `agent` is refused.
   memory: {}
     # embeddingModel: text-embedding-3-small
     # indexIntervalSecs: 30
-    # dreamerAgent: dreamer/dreamer.dream
+    # dreamerModel: moira/strong
+    # dreamerBudgetUsd: 0.25
     # maxMountBytes: 1073741824
   # -- `roles.*` is intentionally not set here: roles come from `--roles`
   # (`.Values.roles`), so CLI and config cannot disagree.

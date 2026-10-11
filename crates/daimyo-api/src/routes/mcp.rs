@@ -1186,6 +1186,10 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         "type": "boolean",
                         "description": "apply the candidate set as the caller as soon as the dreamer records it",
                     },
+                    "agent": {
+                        "type": "string",
+                        "description": "the dreamer to run as <project>/<agent>.<operation>; absent runs the built-in dreamer",
+                    },
                 },
                 "required": ["store"],
             }),
@@ -2668,6 +2672,7 @@ struct MemoryDreamArgs {
     since: Option<String>,
     instructions: Option<String>,
     auto_apply: Option<bool>,
+    agent: Option<String>,
 }
 /// `memory_list_stores {org, project?, cursor?, limit?}` — the stores the
 /// caller may read (§11c.3).
@@ -2836,6 +2841,7 @@ async fn memory_dream(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         since,
         args.instructions.as_deref(),
         args.auto_apply.unwrap_or(false),
+        args.agent.as_deref(),
     )
     .await?;
     Ok(json!({

@@ -1,36 +1,56 @@
-//! The built-in `workflow-runner` agent (§11.5).
+//! The built-in platform agents (§11.5, §11c.3).
 //!
-//! Script workflows run their script as the `job` of one platform agent that
-//! every project can use without an `Agent` object. Its image is the server's
-//! `[harness.images]` entry `workflow-runner`, the same way a declarative
-//! harness agent compiles onto its kind's image (§6.3), except that the server
-//! owns this image, so it carries no attestation gate. Its name is reserved:
-//! an `Agent` may not use it, because the one platform row per org is the
-//! runner every project resolves to.
+//! Two agents belong to no project and need no `Agent` object, so every
+//! project can use them:
+//!
+//! - `workflow-runner` runs script workflows. Its image is the server's
+//!   `[harness.images].workflow-runner` entry, the same way a declarative
+//!   harness agent compiles onto its kind's image (§6.3), except that the
+//!   server owns this image, so it carries no attestation gate.
+//! - `dreamer` consolidates a memory store (§11c.3). It is a claude-code
+//!   harness agent on the server's own claude-code image, run on the server's
+//!   `[memory] dreamerModel` under a model grant capped at
+//!   `[memory] dreamerBudgetUsd`, with a system prompt the server ships.
+//!
+//! Their names are reserved: an `Agent` may not use them, because the one
+//! platform row per org is the one every project resolves to.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
 use daimyo_types::crd::{
-    AgentSpec, EndpointSpec, FreeformJson, OperationSpec, Resources, RevisionRef, SchemaRef,
+    AgentSpec, EndpointSpec, FreeformJson, GrantSpec, HarnessKind, HarnessSpec, HarnessTools,
+    ModelGrant, OperationSpec, PromptSource, Resources, RevisionRef, SchemaRef,
 };
 use daimyo_types::ids::{OperationName, ProjectName};
 
 /// The name of the built-in runner agent (§11.5).
 pub const RUNNER_AGENT: &str = "workflow-runner";
 
+/// The name of the built-in dreamer agent (§11c.3).
+pub const DREAMER_AGENT: &str = "dreamer";
+
 /// The runner's operation: the script job.
 const RUNNER_OPERATION: &str = "job";
 
-/// The project the built-in agent's row is filed under. The agent belongs to
-/// no project: a run in any project resolves to it.
+/// The dreamer's operation: consolidate one store.
+pub const DREAMER_OPERATION: &str = "dream";
+
+/// The project the built-in agents' rows are filed under. They belong to no
+/// project: a run or dream in any project resolves to them.
 const PLATFORM_PROJECT: &str = "platform";
+
+/// The dreamer's system prompt, shipped with the server (§11c.3).
+const DREAMER_PROMPT: &str = include_str!("dreamer_prompt.txt");
+
+/// The turns a dreamer may take: it reads its input and answers once.
+const DREAMER_MAX_TURNS: u32 = 4;
 
 /// Whether `name` is the name of a platform agent. Such names are reserved:
 /// an `Agent` cannot use them.
 pub fn is_platform_agent(name: &str) -> bool {
-    name == RUNNER_AGENT
+    name == RUNNER_AGENT || name == DREAMER_AGENT
 }
 
 /// The spec of the built-in runner compiled onto `image` (§11.5).
@@ -74,6 +94,65 @@ pub fn runner_spec(image: &str) -> AgentSpec {
     }
 }
 
+/// The spec of the built-in dreamer (§11c.3).
+///
+/// A claude-code harness agent running `model`, the server's `[memory]
+/// dreamerModel`, with one model grant for that model capped at `budget_usd`.
+/// Its one operation takes the store's documents and transcripts
+/// (`dream_input_schema`) and answers with a candidate version set
+/// (`dream_output_schema`). It has no tool groups: everything it reads is in
+/// its input.
+pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
+    AgentSpec {
+        project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
+        description: Some("Consolidates a memory store (spec §11c.3).".to_owned()),
+        contract: "v1".to_owned(),
+        image: None,
+        harness: Some(HarnessSpec {
+            kind: HarnessKind::ClaudeCode,
+            model: model.to_owned(),
+            system_prompt: Some(PromptSource::Inline(DREAMER_PROMPT.to_owned())),
+            skills: Vec::new(),
+            tools: HarnessTools::default(),
+            max_turns: Some(DREAMER_MAX_TURNS),
+        }),
+        resources: Resources::default(),
+        operations: vec![OperationSpec {
+            name: OperationName::new(DREAMER_OPERATION).expect("dream is a valid operation name"),
+            input_schema: Some(SchemaRef::Inline(FreeformJson(dream_input_schema()))),
+            output_schema: Some(SchemaRef::Inline(FreeformJson(dream_output_schema()))),
+            deadline: None,
+            prompt_template: None,
+        }],
+        config: None,
+        grants: vec![GrantSpec {
+            name: "models".to_owned(),
+            model: Some(ModelGrant {
+                models: vec![model.to_owned()],
+                budget_usd: Some(budget_usd),
+            }),
+            git: None,
+            http: None,
+            mcp: None,
+            s3: None,
+        }],
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        triggers: Vec::new(),
+        schedules: Vec::new(),
+        endpoints: BTreeMap::from([(
+            "stable".to_owned(),
+            EndpointSpec {
+                revision: RevisionRef::Latest,
+                weight: None,
+            },
+        )]),
+        sessions: None,
+        durability: None,
+        memory: Vec::new(),
+    }
+}
+
 /// The JSON Schema of the runner's input: the document `runner_input` builds
 /// in `daimyo-workflow`.
 fn runner_input_schema() -> Value {
@@ -92,6 +171,58 @@ fn runner_input_schema() -> Value {
             "input": {},
             "seed": {"type": "string"},
             "startedAt": {"type": "string"}
+        }
+    })
+}
+
+/// The JSON Schema of the dreamer's input: the document `dream_input` builds
+/// in `daimyo-engine` (§11c.3).
+fn dream_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["store", "project", "documents", "transcripts"],
+        "properties": {
+            "store": {"type": "string"},
+            "project": {"type": "string"},
+            "since": {"type": "string"},
+            "instructions": {"type": "string"},
+            "truncated": {"type": "boolean"},
+            "documents": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    }
+                }
+            },
+            "transcripts": {"type": "array"}
+        }
+    })
+}
+
+/// The JSON Schema of the dreamer's answer: `{candidates: [{path, action,
+/// content?, note?}]}`, the candidate version set the engine records.
+fn dream_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["candidates"],
+        "properties": {
+            "candidates": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path", "action"],
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "action": {"enum": ["write", "delete"]},
+                        "content": {"type": "string"},
+                        "note": {"type": "string"}
+                    }
+                }
+            }
         }
     })
 }

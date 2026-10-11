@@ -1398,7 +1398,10 @@ async fn a_runner_image_that_is_not_a_digest_is_refused() {
         .await
         .expect_err("a tag is not a pinned image");
     assert!(
-        matches!(&error, daimyo_config::ControllerError::RunnerNotReady(why) if why.contains("sha256")),
+        matches!(
+            &error,
+            daimyo_config::ControllerError::PlatformNotReady(why) if why.contains("sha256")
+        ),
         "{error:?}"
     );
 }
@@ -1460,6 +1463,77 @@ async fn a_mount_of_another_projects_store_is_not_ready() {
         conditions
             .iter()
             .any(|c| c.r#type == "Ready" && c.status == "False"),
+        "{conditions:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_built_in_dreamer_is_ready_on_the_configured_model_without_an_attestation() {
+    let store = fresh_store().await;
+    let image = format!("registry.example/daimyo-harness-claude-code@{DIGEST}");
+    daimyo_config::ensure_dreamer(&store, &org(), &image, "moira/flash", 0.25)
+        .await
+        .expect("the dreamer mirrors");
+    let mut tx = store.engine_tx().await.unwrap();
+    let resolved = resolve_endpoint(
+        &mut tx,
+        org().as_str(),
+        daimyo_config::DREAMER_AGENT,
+        "stable",
+        &mut StdRng::seed_from_u64(1),
+    )
+    .await
+    .expect("the stable dreamer resolves");
+    let row = daimyo_store::revisions::get(
+        &mut tx,
+        org().as_str(),
+        daimyo_config::DREAMER_AGENT,
+        resolved.as_str(),
+    )
+    .await
+    .unwrap()
+    .expect("revision stored");
+    assert!(
+        row.ready,
+        "the server owns the dreamer image: no attestation gate"
+    );
+    let compiled: daimyo_config::CompiledRevision = serde_json::from_value(row.compiled).unwrap();
+    assert_eq!(compiled.image, image);
+    assert!(compiled.harness.is_some(), "a claude-code harness");
+    let models: Vec<&daimyo_types::crd::ModelGrant> = compiled
+        .grants
+        .iter()
+        .filter_map(|grant| grant.model.as_ref())
+        .collect();
+    assert_eq!(models.len(), 1, "{:?}", compiled.grants);
+    assert_eq!(models[0].models, ["moira/flash"]);
+    assert_eq!(models[0].budget_usd, Some(0.25));
+}
+
+#[tokio::test]
+async fn an_agent_may_not_take_the_built_in_dreamer_name() {
+    let store = fresh_store().await;
+    let image = format!("registry.example/echo@{DIGEST}");
+    let dreamer = AgentName::new(daimyo_config::DREAMER_AGENT).unwrap();
+    let (outcome, conditions) = reconcile_agent(
+        &store,
+        &InMemorySchemas::new(),
+        &org(),
+        &dreamer,
+        1,
+        &agent(&image, 1),
+        None,
+        &open_config(),
+    )
+    .await
+    .expect("reconcile");
+    assert_eq!(outcome, ReconcileOutcome::Reserved);
+    assert!(
+        conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status == "False"
+                && condition.reason == reason::RESERVED_AGENT_NAME
+        }),
         "{conditions:?}"
     );
 }

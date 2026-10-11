@@ -155,8 +155,11 @@ data:
     {{- with .indexIntervalSecs }}
     indexIntervalSecs = {{ . }}
     {{- end }}
-    {{- with .dreamerAgent }}
-    dreamerAgent = {{ . | quote }}
+    {{- with .dreamerModel }}
+    dreamerModel = {{ . | quote }}
+    {{- end }}
+    {{- with .dreamerBudgetUsd }}
+    dreamerBudgetUsd = {{ . }}
     {{- end }}
     {{- with .maxMountBytes }}
     maxMountBytes = {{ . | int64 }}

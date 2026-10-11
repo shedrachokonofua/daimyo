@@ -482,8 +482,9 @@ fn default_tool_approval_timeout_secs() -> u32 {
 /// Memory store indexing and dreams (§11c.3).
 ///
 /// `[memory]` names the embedding alias the indexer uses, how often it runs,
-/// the built-in dreamer agent and the mount size cap. Every field defaults
-/// to the engine's [`EngineConfig`] value, so the section may be omitted.
+/// the built-in dreamer's model and budget, and the mount size cap. Every
+/// field defaults to the engine's [`EngineConfig`] value, so the section may
+/// be omitted.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MemorySection {
@@ -493,10 +494,14 @@ pub struct MemorySection {
     /// How often the memory indexer looks for documents to index, in seconds.
     #[serde(default = "default_index_interval_secs")]
     pub index_interval_secs: u64,
-    /// The built-in dreamer that consolidates a store, as
-    /// `<project>/<agent>.<operation>` (§11c.3).
-    #[serde(default = "default_dreamer_agent")]
-    pub dreamer_agent: String,
+    /// The LiteLLM model alias the built-in dreamer consolidates stores on
+    /// (§11c.3). Empty, the default, leaves the built-in dreamer unconfigured:
+    /// a dream that names no `agent` is refused.
+    #[serde(default)]
+    pub dreamer_model: String,
+    /// The dollar budget of the built-in dreamer's model grant (§11c.3).
+    #[serde(default = "default_dreamer_budget_usd")]
+    pub dreamer_budget_usd: f64,
     /// The largest total of documents one mount fetches into `/memory` (§17).
     #[serde(default = "default_max_mount_bytes")]
     pub max_mount_bytes: i64,
@@ -507,7 +512,8 @@ impl Default for MemorySection {
         Self {
             embedding_model: default_embedding_model(),
             index_interval_secs: default_index_interval_secs(),
-            dreamer_agent: default_dreamer_agent(),
+            dreamer_model: String::new(),
+            dreamer_budget_usd: default_dreamer_budget_usd(),
             max_mount_bytes: default_max_mount_bytes(),
         }
     }
@@ -523,9 +529,9 @@ fn default_index_interval_secs() -> u64 {
     EngineConfig::default().memory_index_interval.as_secs()
 }
 
-/// The engine's default dreamer, `<project>/<agent>.<operation>`.
-fn default_dreamer_agent() -> String {
-    EngineConfig::default().memory_dreamer
+/// The engine's default dreamer budget, in dollars.
+fn default_dreamer_budget_usd() -> f64 {
+    EngineConfig::default().memory_dreamer_budget_usd
 }
 
 /// The engine's default mount size cap.
@@ -772,6 +778,19 @@ mod tests {
             "the runner is no harness kind"
         );
         assert_eq!(dev("").unwrap().harness.runner_image(), None);
+    }
+
+    #[test]
+    fn the_built_in_dreamer_is_configured_by_memory_model_and_budget() {
+        let config = dev("[memory]\ndreamerModel = \"moira/flash\"\n").unwrap();
+        assert_eq!(config.memory.dreamer_model, "moira/flash");
+        assert_eq!(config.memory.dreamer_budget_usd, 0.25);
+        let unset = dev("").unwrap();
+        assert!(unset.memory.dreamer_model.is_empty());
+        assert!(
+            dev("[memory]\ndreamerAgent = \"dreamer/dreamer.dream\"\n").is_err(),
+            "the dreamer is no longer named by an agent key"
+        );
     }
 
     #[test]

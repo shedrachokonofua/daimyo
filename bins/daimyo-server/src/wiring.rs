@@ -16,8 +16,8 @@ use daimyo_identity::{
 use daimyo_launcher::{Backend, FakeBackend, KataConfig, KataPodBackend};
 use daimyo_store::{Store, orgs};
 use daimyo_types::crd::{
-    Agent, ConfigBundle, Org, Policy, Project, SandboxClass, Workflow, config_namespace,
-    tasks_namespace,
+    Agent, ConfigBundle, HarnessKind, Org, Policy, Project, SandboxClass, Workflow,
+    config_namespace, tasks_namespace,
 };
 use daimyo_types::ids::OrgName;
 
@@ -106,7 +106,14 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         memory_index_interval: std::time::Duration::from_secs(
             config.memory.index_interval_secs.max(1),
         ),
-        memory_dreamer: config.memory.dreamer_agent.clone(),
+        memory_dreamer_model: Some(config.memory.dreamer_model.clone())
+            .filter(|model| !model.is_empty()),
+        memory_dreamer_budget_usd: config.memory.dreamer_budget_usd,
+        dreamer_image: config
+            .harness
+            .harness_images()
+            .get(&HarnessKind::ClaudeCode)
+            .cloned(),
         memory_max_mount_bytes: config.memory.max_mount_bytes,
         ..EngineConfig::default()
     };
