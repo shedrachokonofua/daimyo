@@ -2347,8 +2347,8 @@ async fn files_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, P
 async fn files_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: FilesGetArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let url =
+    let download =
         daimyo_engine::files::presign_download(&state.engine, principal, &args.org, &args.key)
             .await?;
-    Ok(json!({ "key": args.key, "url": url.to_string() }))
+    Ok(json!({ "key": args.key, "url": download.url.to_string() }))
 }

@@ -101,6 +101,13 @@ impl BrokerConfig {
         self.tool_approval_timeout_secs = secs;
         self
     }
+
+    /// Sets the server-held S3 credential `s3` grants and journal sinks
+    /// re-sign with (§9.1). Without it, both refuse to mint.
+    pub fn with_storage(mut self, storage: S3Upstream) -> Self {
+        self.storage = Some(storage);
+        self
+    }
 }
 
 /// Mints per-task grants and revokes them when the task ends (§9).

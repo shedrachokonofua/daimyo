@@ -4172,3 +4172,34 @@ async fn presign_inputs_signs_owned_keys_and_skips_an_empty_list() {
     let row = harness.row(&created.id).await;
     assert_eq!(row.files, json!([{ "key": key, "path": "n.txt" }]));
 }
+
+/// Regression: a presigned download reported `expiresAt` as the response time,
+/// so a client saw the URL as expired the moment it was issued. The reported
+/// expiry must be the URL's own ten-minute lifetime.
+#[tokio::test]
+async fn a_presigned_download_reports_when_its_url_stops_working() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    upload_owned(&harness, &key, b"expires").await;
+    let deps = harness.deps_with_archive(Duration::from_secs(30));
+
+    let before = chrono::Utc::now();
+    let download =
+        daimyo_engine::files::presign_download(&deps, &harness.principal(), &harness.org, &key)
+            .await
+            .expect("presigned");
+    let after = chrono::Utc::now();
+
+    assert!(
+        download.url.as_str().contains("X-Amz-Expires=600"),
+        "{}",
+        download.url
+    );
+    let ttl = chrono::Duration::minutes(10);
+    assert!(
+        download.expires_at >= before + ttl && download.expires_at <= after + ttl,
+        "expires_at {} is not ten minutes after signing",
+        download.expires_at
+    );
+}

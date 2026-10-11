@@ -216,10 +216,10 @@ pub async fn get_file(
 ) -> Response {
     let key = path.key().to_owned();
     match daimyo_engine::files::presign_download(&state.engine, &principal, &path.org, &key).await {
-        Ok(url) => Json(PresignedDoc {
+        Ok(download) => Json(PresignedDoc {
             key,
-            url: url.to_string(),
-            expires_at: Utc::now(),
+            url: download.url.to_string(),
+            expires_at: download.expires_at,
         })
         .into_response(),
         Err(problem) => crate::problem_response(problem),

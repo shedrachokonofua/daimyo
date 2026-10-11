@@ -60,6 +60,15 @@ pub struct PresignedUpload {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A presigned GET and when it stops working.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresignedDownload {
+    /// A presigned GET.
+    pub url: Url,
+    /// When the URL stops working.
+    pub expires_at: DateTime<Utc>,
+}
+
 /// One file as the API lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -202,7 +211,7 @@ pub async fn presign_download(
     principal: &Principal,
     org: &OrgName,
     key: &str,
-) -> Result<Url, Problem> {
+) -> Result<PresignedDownload, Problem> {
     let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
     let row = load(deps, org, key.as_str()).await?;
     authorize(
@@ -218,7 +227,11 @@ pub async fn presign_download(
         None,
     )
     .await?;
-    sign(deps, org, key.as_str(), "GET").await
+    // Taken before signing: the URL's signed date is at or after this moment,
+    // so the URL never stops working before the reported expiry.
+    let expires_at = Utc::now() + Duration::seconds(PRESIGN_TTL.as_secs() as i64);
+    let url = sign(deps, org, key.as_str(), "GET").await?;
+    Ok(PresignedDownload { url, expires_at })
 }
 
 /// Lists the files under `prefix` the caller may read (§11c.2).

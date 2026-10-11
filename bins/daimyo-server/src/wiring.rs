@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use daimyo_api::{ApiState, StorePolicies};
-use daimyo_broker::{Broker, BrokerConfig, LiteLlm, OpenBaoKv, SecretStore, StaticSecrets};
+use daimyo_broker::{
+    Broker, BrokerConfig, LiteLlm, OpenBaoKv, S3Upstream, SecretStore, StaticSecrets,
+};
 use daimyo_config::Controller;
 use daimyo_engine::{Engine, EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_streams};
@@ -25,6 +27,29 @@ use url::Url;
 
 use crate::Error;
 use crate::config::{Config, LauncherKind, Roles, SecretsKind, SignerKind};
+
+/// The broker's configuration (§9.1). Model, git and API grants point at the
+/// configured upstreams; the `s3` grant and the journal sink re-sign with the
+/// `[storage]` credential the archive and presigned URLs already use.
+fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
+    let storage = &config.storage;
+    let endpoint = Url::parse(&storage.endpoint)
+        .map_err(|err| Error::Usage(format!("storage.endpoint is not a URL: {err}")))?;
+    let broker = BrokerConfig::new(
+        config.litellm.upstream.clone(),
+        config.api_upstream.clone(),
+        config.git.default_base_url.clone(),
+    )
+    // Written into every grants file that carries a policy block, so the
+    // sidecar and the API agree on when an `ask` approval denies (§9.4).
+    .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs);
+    Ok(broker.with_storage(S3Upstream {
+        endpoint,
+        access_key_id: storage.access_key_id.clone(),
+        secret_access_key: storage.secret_access_key.clone(),
+        region: storage.region.clone(),
+    }))
+}
 
 /// Starts every selected role and returns when they have all stopped.
 pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) -> Result<(), Error> {
@@ -51,14 +76,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             daimyo_types::grants::SecretString::new(read_secret(&config.litellm.admin_key_file)?),
         )),
         issuer.clone(),
-        BrokerConfig::new(
-            config.litellm.upstream.clone(),
-            config.api_upstream.clone(),
-            config.git.default_base_url.clone(),
-        )
-        // Written into every grants file that carries a policy block, so the
-        // sidecar and the API agree on when an `ask` approval denies (§9.4).
-        .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs),
+        broker_config(&config)?,
         secrets.clone(),
     ));
 
@@ -1025,5 +1043,38 @@ impl daimyo_workflow::ScheduleMetrics for ScheduleMetrics {
         self.0
             .observe_schedule_fires(org, kind, "skipped_missed", count);
         self.0.observe_schedule_slots_skipped(org, count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dev config `scripts/dev-native.sh` runs with, plus the launcher
+    /// section it supplies.
+    fn dev() -> Config {
+        let dev = include_str!("../../../deploy/dev/daimyo.toml");
+        toml::from_str(&format!(
+            "{dev}\n[launcher]\nkind = \"fake\"\nsidecarImage = \"sidecar\"\n"
+        ))
+        .expect("the dev config parses")
+    }
+
+    /// Regression: the server built its broker without the storage credential,
+    /// so every `s3` grant and journal sink refused to mint ("the server has no
+    /// S3 credential"). The broker must carry the same `[storage]` credential
+    /// the archive and the presigned URLs use.
+    #[test]
+    fn the_broker_carries_the_storage_credential() {
+        let config = dev();
+        let broker = broker_config(&config).expect("the dev config builds a broker config");
+        let storage = broker
+            .storage
+            .expect("s3 grants and journal sinks need the storage credential");
+        let endpoint = Url::parse(&config.storage.endpoint).expect("the endpoint is a URL");
+        assert_eq!(storage.endpoint.as_str(), endpoint.as_str());
+        assert_eq!(storage.access_key_id, config.storage.access_key_id);
+        assert_eq!(storage.secret_access_key, config.storage.secret_access_key);
+        assert_eq!(storage.region, config.storage.region);
     }
 }
