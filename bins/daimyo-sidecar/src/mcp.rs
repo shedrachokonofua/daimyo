@@ -482,6 +482,12 @@ impl ToolFilter {
         }
     }
 
+    /// Whether any filtering applies at all: without an allowlist and
+    /// without a policy engine, responses stream unbuffered.
+    pub fn filters(&self) -> bool {
+        self.tools.is_some() || self.policy.is_some()
+    }
+
     /// Whether `name` survives the filter: the allowlist forwards it and no
     /// policy denies it (§9.4: a denied tool is hidden from tool lists).
     pub fn keeps(&self, name: &str) -> bool {
@@ -511,7 +517,7 @@ pub fn filter_json_response(tools: &[String], body: &[u8]) -> Option<Bytes> {
 }
 
 /// [`filter_json_response`] over a [`ToolFilter`]: the allowlist and the
-/// policy engine's denials (§9.1, §9.4), and the image rule (R3-01).
+/// policy engine's denials (§9.1, §9.4).
 pub fn filter_with(filter: &ToolFilter, body: &[u8]) -> Option<Bytes> {
     let Ok(message) = serde_json::from_slice::<Value>(body) else {
         return None;
@@ -524,10 +530,10 @@ pub fn filter_with(filter: &ToolFilter, body: &[u8]) -> Option<Bytes> {
     let mut changed = false;
     let rewritten: Vec<Value> = messages
         .into_iter()
-        .map(|entry| match rewrite_entry(filter, &entry) {
-            Some(rewritten) => {
+        .map(|entry| match filter_tools_value(filter, &entry) {
+            Some(filtered) => {
                 changed = true;
-                rewritten
+                filtered
             }
             None => entry,
         })
@@ -569,54 +575,17 @@ fn filter_tools_value(filter: &ToolFilter, entry: &Value) -> Option<Value> {
     Some(new_entry)
 }
 
-/// One response entry rewritten by the allowlist, the policy and the image
-/// rule, or `None` when none of them applies.
-fn rewrite_entry(filter: &ToolFilter, entry: &Value) -> Option<Value> {
-    let tools = filter_tools_value(filter, entry);
-    let normalized = image_result_without_structured_content(tools.as_ref().unwrap_or(entry));
-    normalized.or(tools)
-}
-
-/// Drops `structuredContent` from a `tools/call` result that carries an image
-/// block, or `None` when there is nothing to drop (R3-01).
-///
-/// Claude Code 2.1 maps a result's `structuredContent` to the tool result
-/// before its `content` array, so a screenshot sent beside its metadata
-/// reaches the model as that metadata alone and the image never arrives. The
-/// text block a server sends beside the image carries the same metadata, so
-/// only the structured copy goes.
-fn image_result_without_structured_content(entry: &Value) -> Option<Value> {
-    let result = entry.get("result")?.as_object()?;
-    if !result.contains_key("structuredContent") {
-        return None;
-    }
-    let carries_image = result
-        .get("content")?
-        .as_array()?
-        .iter()
-        .any(|block| block.get("type").and_then(Value::as_str) == Some("image"));
-    if !carries_image {
-        return None;
-    }
-    let mut new_entry = entry.clone();
-    new_entry
-        .get_mut("result")
-        .and_then(Value::as_object_mut)?
-        .remove("structuredContent");
-    Some(new_entry)
-}
-
 /// Forwards one MCP request to `upstream_uri` (§9.1, §9.4).
 ///
 /// The request body is read whole (bounded), so refused calls can be answered
 /// locally and a 307/308 redirect can replay it. `tools`, when set, is the
 /// grant's allowlist and `policy`, when set, is the task's policy engine:
 /// together they decide every `tools/call` ([`decide_request`]) and filter
-/// every `tools/list` response ([`ToolFilter`]). Every response also passes
-/// the image rule of [`image_result_without_structured_content`] (R3-01).
-/// JSON responses are read whole, and SSE responses stream through
-/// [`FilteredSseBody`], one frame at a time. Either way the client gets the
-/// upstream's headers, as [`relay_headers`] prepares them.
+/// every `tools/list` response ([`ToolFilter`]) — JSON responses are then
+/// read whole, and SSE responses stream through [`FilteredSseBody`], one
+/// frame at a time. Without either, responses stream unbuffered. Either way
+/// the client gets the upstream's headers, as [`relay_headers`] prepares
+/// them.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &crate::config::ProxyRoute,
@@ -687,7 +656,20 @@ pub async fn forward(
             return crate::proxy::problem(StatusCode::BAD_GATEWAY, refusal.message());
         }
     };
+    let status = response.status();
     let (mut parts, body) = response.into_parts();
+    if !filter.filters() {
+        relay_headers(&mut parts.headers, false);
+        let bytes = body.size_hint().lower();
+        crate::proxy::record(&method, target, status, bytes, started);
+        if let Some(learner) = learner.as_ref() {
+            let buffered = read_json_body(body).await.unwrap_or_default();
+            learn_body(learner, &server, &buffered);
+            crate::proxy::record(&method, target, status, buffered.len() as u64, started);
+            return Response::from_parts(parts, ProxyBody::once(buffered));
+        }
+        return Response::from_parts(parts, ProxyBody::upstream(body));
+    }
     relay_headers(&mut parts.headers, true);
     let event_stream = parts
         .headers
@@ -1081,27 +1063,6 @@ mod tests {
     #[test]
     fn other_results_are_not_touched() {
         let body = br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
-        assert!(filter_json_response(&tools(), body).is_none());
-    }
-
-    #[test]
-    fn an_image_result_loses_its_structured_content() {
-        let body = br#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"image","data":"/9j/4A==","mimeType":"image/jpeg"},{"type":"text","text":"Screenshot of session s1: 1280x657"}],"structuredContent":{"width":1280,"height":657},"isError":false}}"#;
-        let filtered = filter_json_response(&tools(), body).expect("rewritten");
-        let parsed: Value = serde_json::from_slice(&filtered).unwrap();
-        assert!(parsed["result"].get("structuredContent").is_none());
-        assert_eq!(parsed["result"]["content"][0]["type"], "image");
-        assert_eq!(parsed["result"]["content"][0]["data"], "/9j/4A==");
-        assert_eq!(
-            parsed["result"]["content"][1]["text"],
-            "Screenshot of session s1: 1280x657"
-        );
-        assert_eq!(parsed["result"]["isError"], false);
-    }
-
-    #[test]
-    fn a_text_result_keeps_its_structured_content() {
-        let body = br#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"n":1}}}"#;
         assert!(filter_json_response(&tools(), body).is_none());
     }
 
