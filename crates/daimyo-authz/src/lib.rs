@@ -21,8 +21,8 @@ pub use error::AuthzError;
 pub use resource::Resource;
 
 use cedar_policy::{
-    Authorizer as CedarAuthorizer, Decision as CedarDecision, Effect, Policy, PolicyId, PolicySet,
-    Schema, Validator,
+    Authorizer as CedarAuthorizer, Decision as CedarDecision, Policy, PolicyId, PolicySet, Schema,
+    Validator,
 };
 use daimyo_store::audit::{self, AuditRecord};
 use daimyo_store::{Store, StoreError};
@@ -36,21 +36,36 @@ const SCHEMA: &str = include_str!("../schema.cedarschema");
 const BASELINE: &str = include_str!("../baseline.cedar");
 /// The holder [`PolicyConflict`] names for a baseline policy id.
 const BASELINE_HOLDER: &str = "baseline";
-/// Stack kept free before Cedar evaluates a request; below it Cedar errors.
-const EVAL_RED_ZONE: usize = 256 * 1024;
-/// The stack a deep caller's evaluation grows into when it is short.
-const EVAL_STACK_SEGMENT: usize = 4 * 1024 * 1024;
+/// Minimum stack budget for entity construction and policy evaluation.
+const EVAL_STACK: usize = 4 * 1024 * 1024;
+
+static POLICY_ERRORS: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_authz_policy_errors_total",
+                "Cedar policy evaluation errors",
+            ),
+            &["policy"],
+        )
+        .expect("policy error metric is valid")
+    });
+
+/// Registers authorization policy evaluation errors with the process registry.
+pub fn register_metrics(registry: &prometheus::Registry) -> Result<(), prometheus::Error> {
+    registry.register(Box::new(POLICY_ERRORS.clone()))
+}
 
 /// The outcome of one authorization request.
 ///
-/// `policy_ids` names the policies that determined the decision: the forbids
-/// that denied it, or the permits that allowed it. It is empty when nothing
-/// applied and Cedar's default deny stood.
+/// `policy_ids` includes Cedar's determining policies and every erroring policy
+/// that forced a fail-closed denial. It is empty when nothing applied and
+/// Cedar's default deny stood.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
     /// Whether the request is permitted.
     pub allowed: bool,
-    /// The ids of the policies that determined `allowed`, in Cedar's order.
+    /// Cedar's determining ids followed by any additional erroring policy ids.
     pub policy_ids: Vec<String>,
 }
 
@@ -208,6 +223,12 @@ impl Authorizer {
     /// does not apply to the resource's type — is denied with no determining
     /// policy, since no policy could permit it.
     pub fn evaluate(&self, req: &AuthzRequest) -> Decision {
+        // A small red zone leaves Cedar in-place with an insufficient budget
+        // just above it. Require the full segment, including entity evaluation.
+        stacker::maybe_grow(EVAL_STACK, EVAL_STACK, || self.evaluate_on_stack(req))
+    }
+
+    fn evaluate_on_stack(&self, req: &AuthzRequest) -> Decision {
         let compiled = match entities::compile(&self.schema, req) {
             Ok(compiled) => compiled,
             Err(_) => {
@@ -217,28 +238,30 @@ impl Authorizer {
                 };
             }
         };
-        // Cedar runs on the calling thread's stack and reports a shallow stack
-        // as a policy error. The admission path is deep, so grow the stack for
-        // the evaluation: a shallow stack must not change the decision.
-        let response = stacker::maybe_grow(EVAL_RED_ZONE, EVAL_STACK_SEGMENT, || {
+        let response =
             self.cedar
-                .is_authorized(&compiled.request, &self.policies, &compiled.entities)
-        });
-        // Cedar skips a policy that errors. A forbid that errors would then let
-        // the request through, so an erroring forbid denies it (§7.4: fail closed).
-        let forbid_errored = response.diagnostics().errors().any(|error| {
+                .is_authorized(&compiled.request, &self.policies, &compiled.entities);
+        // Cedar skips policies that error. Neither a broken forbid nor a broken
+        // permit may release a request; audit every erroring policy id (§7.4).
+        let mut policy_ids: Vec<String> = response
+            .diagnostics()
+            .reason()
+            .map(ToString::to_string)
+            .collect();
+        let mut policy_errored = false;
+        for error in response.diagnostics().errors() {
             let cedar_policy::AuthorizationError::PolicyEvaluationError(error) = error;
-            self.policies
-                .policy(error.policy_id())
-                .is_some_and(|policy| policy.effect() == Effect::Forbid)
-        });
+            let policy = error.policy_id().to_string();
+            tracing::error!(policy = %policy, error = %error, "Cedar policy evaluation failed");
+            POLICY_ERRORS.with_label_values(&[policy.as_str()]).inc();
+            if !policy_ids.contains(&policy) {
+                policy_ids.push(policy);
+            }
+            policy_errored = true;
+        }
         Decision {
-            allowed: response.decision() == CedarDecision::Allow && !forbid_errored,
-            policy_ids: response
-                .diagnostics()
-                .reason()
-                .map(ToString::to_string)
-                .collect(),
+            allowed: response.decision() == CedarDecision::Allow && !policy_errored,
+            policy_ids,
         }
     }
 

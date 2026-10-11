@@ -27,7 +27,12 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 23] = [
+const INSTRUMENTS: [(&str, &str, &str); 24] = [
+    (
+        "daimyo_authz_policy_errors_total",
+        "Cedar policy evaluation errors",
+        "counter",
+    ),
     (
         "daimyo_tasks_total",
         "Tasks by org, project, agent, state and reason.",
@@ -181,6 +186,7 @@ impl Metrics {
     /// Registers every §15.4 instrument on a fresh registry.
     pub fn new() -> Self {
         let registry = Registry::new();
+        daimyo_authz::register_metrics(&registry).expect("authz metric names are valid");
         let tasks_total = IntCounterVec::new(
             prometheus::Opts::new(
                 "daimyo_tasks_total",

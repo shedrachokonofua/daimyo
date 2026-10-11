@@ -1026,6 +1026,46 @@ fn an_erroring_forbid_denies_the_request() {
         !decision.allowed,
         "an erroring forbid allowed: {decision:?}"
     );
+    assert!(
+        decision
+            .policy_ids
+            .iter()
+            .any(|id| id == "org-broken-forbid#0")
+    );
+}
+
+#[test]
+fn an_erroring_permit_denies_and_names_the_policy() {
+    let authz = authorizer(&[(
+        "org-broken-permit",
+        r#"permit(principal, action, resource) when { 9223372036854775807 + 1 == 0 };"#,
+    )]);
+    let decision = authz.evaluate(&request(
+        user("seven30", "shdrch", &[]),
+        Action::AgentInvoke,
+        operation_resource("seven30", "say"),
+    ));
+    assert!(!decision.allowed, "{decision:?}");
+    assert!(
+        decision
+            .policy_ids
+            .iter()
+            .any(|id| id == "org-broken-permit#0")
+    );
+    let registry = prometheus::Registry::new();
+    crate::register_metrics(&registry).expect("metric registers");
+    let metrics = registry.gather();
+    let family = metrics
+        .iter()
+        .find(|family| family.name() == "daimyo_authz_policy_errors_total")
+        .expect("counter is exposed");
+    assert!(family.get_metric().iter().any(|metric| {
+        metric
+            .get_label()
+            .iter()
+            .any(|label| label.name() == "policy" && label.value() == "org-broken-permit#0")
+            && metric.get_counter().value() >= 1.0
+    }));
 }
 
 /// Regression (campaign 2 A-D1 follow-up): Cedar reports a shallow stack as a
@@ -1057,4 +1097,93 @@ fn a_shallow_caller_stack_does_not_change_the_decision() {
             .any(|id| id == "baseline-task-calls"),
         "{decision:?}"
     );
+}
+
+#[test]
+fn engine_principal_kinds_evaluate_baseline_without_errors() {
+    let authz = authorizer(&[(
+        "org-task-invoke",
+        r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#,
+    )]);
+    for principal in [
+        task_principal("seven30"),
+        service("seven30", "engine"),
+        user("seven30", "shdrch", &[]),
+    ] {
+        let mut req = request(
+            principal,
+            Action::AgentInvoke,
+            operation_resource("seven30", "say"),
+        );
+        req.context.calls = vec!["marrow.say".to_owned()];
+        let compiled = crate::entities::compile(authz.schema(), &req).expect("request compiles");
+        let response = stacker::grow(4 * 1024 * 1024, || {
+            authz
+                .cedar
+                .is_authorized(&compiled.request, &authz.policies, &compiled.entities)
+        });
+        assert_eq!(
+            response.diagnostics().errors().count(),
+            0,
+            "{:?}",
+            response.diagnostics()
+        );
+        assert!(authz.evaluate(&req).allowed);
+    }
+}
+
+#[test]
+fn a_deep_caller_on_a_small_stack_evaluates_cleanly() {
+    #[inline(never)]
+    fn deep(authz: &Authorizer, req: &AuthzRequest, depth: usize) -> crate::Decision {
+        let reserve = [0_u8; 8192];
+        std::hint::black_box(&reserve);
+        let decision = if depth == 0 {
+            authz.evaluate(req)
+        } else {
+            deep(authz, req, depth - 1)
+        };
+        std::hint::black_box(&reserve);
+        decision
+    }
+    let authz = authorizer(&[]);
+    let req = request(
+        service("seven30", "engine"),
+        Action::AgentInvoke,
+        operation_resource("seven30", "say"),
+    );
+    let decision = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || deep(&authz, &req, 12))
+        .expect("thread spawns")
+        .join()
+        .expect("deep evaluation completes");
+    assert!(decision.allowed, "{decision:?}");
+}
+
+#[test]
+fn caller_stack_above_the_old_red_zone_still_evaluates_cleanly() {
+    #[inline(never)]
+    fn deep(authz: &Authorizer, req: &AuthzRequest) -> crate::Decision {
+        let reserve = [0_u8; 8192];
+        std::hint::black_box(&reserve);
+        let remaining = stacker::remaining_stack().expect("thread stack known");
+        let decision = if remaining > 340 * 1024 {
+            deep(authz, req)
+        } else {
+            assert!(remaining > 256 * 1024, "former in-place band: {remaining}");
+            authz.evaluate(req)
+        };
+        std::hint::black_box(&reserve);
+        decision
+    }
+    std::thread::Builder::new().stack_size(1024 * 1024).spawn(|| {
+        let authz = authorizer(&[("org-task-invoke", r#"permit(principal is Task, action == Action::"agent::invoke", resource is Operation);"#)]);
+        for principal in [task_principal("seven30"), service("seven30", "engine"), user("seven30", "shdrch", &[])] {
+            let mut req = request(principal, Action::AgentInvoke, operation_resource("seven30", "say"));
+            req.context.calls = vec!["marrow.say".to_owned()];
+            let decision = deep(&authz, &req);
+            assert!(decision.allowed, "{decision:?}");
+        }
+    }).expect("thread spawns").join().expect("evaluation completes");
 }

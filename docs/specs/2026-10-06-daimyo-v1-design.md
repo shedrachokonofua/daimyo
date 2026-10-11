@@ -372,6 +372,8 @@ Built-in baseline policies (always on):
 
 Org and project `Policy` resources add permits and forbids on top. Each resource's `spec.text` is parsed as a Cedar policy set: it may hold several `permit` / `forbid` statements and may carry annotations. A statement annotated `@id("...")` keeps that id; any other statement is named `<name>#<n>` where `<name>` is the `Policy` resource's name and `<n>` is the statement's 0-based index in the text. Every admission decision is written to the audit log with the policy IDs that determined it.
 
+Authorization is deny-by-default and fail-closed: an evaluation error in any permit or forbid denies the request, even if another permit applies. Every erroring policy ID is included in the denied decision's audit row and increments `daimyo_authz_policy_errors_total{policy}`. Evaluation grows its stack independently of the caller's available thread stack; stack exhaustion must never silently disable a policy. Attribute access that may be absent for a principal or resource kind is guarded with Cedar `has` checks.
+
 ### 7.5 Org isolation layers
 
 | Layer | Mechanism |
@@ -434,14 +436,15 @@ Rejections return RFC 9457 problems (§16) and are audited; no task row is creat
 
 ### 8.3 Launch (KataPodBackend)
 
-1. Broker mints grants (§9) and writes them to a per-task Kubernetes Secret `task-<id>-grants` in `<org>-tasks`.
+1. Before a fresh launch without a recorded backend handle, remove any deterministic pod, grants Secret and config ConfigMap left by an interrupted start. Broker then mints grants (§9) and writes them to a per-task Kubernetes Secret `task-<id>-grants` in `<org>-tasks`.
 2. Launcher creates the task pod:
    - `runtimeClassName: kata`, `restartPolicy: Never`, `automountServiceAccountToken: false`, `activeDeadlineSeconds` = deadline + 300.
    - Native sidecar `daimyo-sidecar` (init container with `restartPolicy: Always`) mounting the grants Secret; the agent container does not mount it.
    - Agent container: revision image by digest, non-secret environment (§13.3), `/workspace` emptyDir sized by `resources.workspace`, `/run/config/bundle.json` from a per-revision ConfigMap, restricted security context, no privilege escalation.
    - Labels `daimyo.shdr.ch/org`, `/project`, `/agent`, `/task`; no owner reference, so tasks survive Daimyo restarts.
-   - A pod the cluster has no capacity for (a namespace `ResourceQuota` rejects it, "exceeded quota") is transient: the task moves to `starting` with the rejection on its state event (`message`), and the launch is retried with backoff (1 s doubling to 15 s) until the task's deadline, then fails `start` with the rejection as its message.
-3. Wait for sidecar and agent readiness (`/readyz`) with a 120-second start timeout; failure → `failed` with reason `start`.
+   - A pod the cluster has no capacity for (a namespace `ResourceQuota` rejects it, "exceeded quota", or it remains unplaced and `Pending` at the end of the readiness wait) is transient: the task moves to `starting` with the capacity refusal on its state event (`message`), and the launch is retried with backoff (1 s doubling to 15 s) until the task's deadline, then fails `start` with the refusal as its message. Capacity retries reuse the grants minted for this launch.
+3. Wait for sidecar and agent readiness (`/readyz`) with a 300-second start timeout, bounded by the task deadline. An unplaced capacity-pending pod is retried as above; a scheduled pod, an image-pull error (including a sidecar image), or another non-capacity failure still fails readiness and ends `failed` with reason `start`.
+   - Failed starts remove all three objects before returning. Pod deletion uses zero grace because scheduling can race a Pending-capacity timeout; the next attempt must not adopt a terminating pod or an old Secret. Cleanup failure is non-capacity and stops the launch instead of retrying over stale objects.
 4. Open the A2A stream (`message/stream`) with the task input (§13.2); state → `running`.
 
 ### 8.4 Streaming and completion
@@ -521,6 +524,8 @@ The agent container never has the grants Secret mounted, never receives credenti
 ### 9.3 Revocation
 
 On every terminal state: delete the LiteLLM key, delete the grants Secret, delete the pod, and record `revoked_at` in `grants_issued`. A periodic sweep (every 5 minutes) revokes any grant whose task is terminal or whose expiry has passed. The sweep holds its own advisory lock (D17), shared with no other loop; a replica that finds it held retries every interval, and the holder sweeps as soon as it takes the lock, so grants a crashed replica left behind are revoked within one interval.
+
+The task supervisor renews its lease while `backend.start` is in flight as well as during capacity-retry backoff, so a slow launch cannot cause another replica to adopt it and mint duplicate grants. If a replica adopts an unlaunched task, its previous grants file is unreachable: first remove any unrecorded pod and Secret, then mint the replacement set and immediately revoke every superseded set before starting the backend. Cleanup or revocation failure stops the launch rather than letting a replacement pod reuse stale or revoked credentials.
 
 ### 9.4 Tool permission policies (M7)
 

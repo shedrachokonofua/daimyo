@@ -13,7 +13,7 @@ forbid (
   resource
 )
 unless {
-  resource.org == principal.org
+  resource has org && principal has org && resource.org == principal.org
 };
 
 // Rule 2: a Task principal may invoke only operations listed in its revision's
@@ -25,7 +25,7 @@ forbid (
   resource is Operation
 )
 unless {
-  context.calls.contains(resource.call)
+  context has calls && resource has call && context.calls.contains(resource.call)
 };
 
 // Rule 2: a Task principal may create only sandbox classes listed in its
@@ -37,7 +37,7 @@ forbid (
   resource is SandboxClass
 )
 unless {
-  context.sandboxes.contains(resource.name)
+  context has sandboxes && resource has name && context.sandboxes.contains(resource.name)
 };
 
 // Rule 2: a Task principal may use and delete only sandboxes it owns. A
@@ -51,7 +51,7 @@ forbid (
   resource is Sandbox
 )
 unless {
-  resource.owner == principal.name
+  resource has owner && principal has name && resource.owner == principal.name
 };
 
 // Rule 2: a Task principal may write artifacts only for itself.
@@ -62,7 +62,7 @@ forbid (
   resource is Artifact
 )
 unless {
-  resource.task == principal.name
+  resource has task && principal has name && resource.task == principal.name
 };
 
 // Users and services that may read a task may attach artifacts to it (the
@@ -204,11 +204,13 @@ forbid (
   resource is Approval
 )
 when {
-  !resource.assignees.isEmpty()
+  !(resource has assignees) || !resource.assignees.isEmpty()
 }
 unless {
-  (principal is User && resource.assignees.contains(principal.name))
-  || (principal is User && principal.groups.containsAny(resource.assignees))
+  resource has assignees && (
+    (principal is User && principal has name && resource.assignees.contains(principal.name))
+    || (principal is User && principal has groups && principal.groups.containsAny(resource.assignees))
+  )
 };
 
 // Approvals (§11.4): a user reads an approval it is an assignee of, directly or
@@ -352,7 +354,7 @@ forbid (
   resource is Operation
 )
 unless {
-  context.calls.contains(resource.call)
+  context has calls && resource has call && context.calls.contains(resource.call)
 };
 
 @id("baseline-default-session-create")
@@ -379,7 +381,7 @@ permit (
   resource is Session
 )
 when {
-  resource.owner == principal.sub
+  resource has owner && principal has sub && resource.owner == principal.sub
 };
 
 // Schedules (section 12.6): org users and services may read, pause, resume
@@ -548,7 +550,7 @@ forbid (
   action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
   resource is MemoryStore
 )
-unless { resource.owner == "" || resource.owner == principal.sub };
+unless { resource has owner && principal has sub && (resource.owner == "" || resource.owner == principal.sub) };
 
 @id("baseline-memory-namespace-service")
 forbid (
@@ -556,4 +558,4 @@ forbid (
   action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
   resource is MemoryStore
 )
-unless { resource.owner == "" || resource.owner == principal.sub };
+unless { resource has owner && principal has sub && (resource.owner == "" || resource.owner == principal.sub) };
