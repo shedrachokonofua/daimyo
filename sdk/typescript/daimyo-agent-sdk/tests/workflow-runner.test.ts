@@ -1,7 +1,7 @@
-/** workflow-runner tests: the call poll keeps the step path one segment (§11.5). */
+/** workflow-runner tests: call polls keep the step path one segment, and a script returns an object (§11.5). */
 
 import { describe, expect, test } from "bun:test";
-import { durableCall } from "../src/workflow-runner.ts";
+import { durableCall, scriptOutput } from "../src/workflow-runner.ts";
 
 type Seen = { method: string; path: string; body: unknown };
 
@@ -86,6 +86,52 @@ describe("durableCall", () => {
     } finally {
       delete process.env.DAIMYO_API_URL;
       stub.close();
+    }
+  });
+});
+
+describe("scriptOutput", () => {
+  test("passes a JSON object through", () => {
+    expect(scriptOutput({ echo: 1 })).toEqual({ echo: 1 });
+  });
+
+  test("names the rule for any other return value", () => {
+    expect(() => scriptOutput(1)).toThrow("the script must return a JSON object, not number");
+    expect(() => scriptOutput(undefined)).toThrow("not undefined");
+    expect(() => scriptOutput(null)).toThrow("not null");
+    expect(() => scriptOutput([1])).toThrow("not an array");
+  });
+});
+
+describe("rejected script calls", () => {
+  test("a key reused by another call fails the run with its class and reason", async () => {
+    // The key-collision answer the engine gives (§11.5): invalid-input with the
+    // `script-key-reused` reason and the call's step path.
+    const problem = {
+      type: "https://daimyo.home.shdr.ch/errors/invalid-input",
+      title: "Invalid input",
+      status: 422,
+      detail: "the call key was already used by a different call",
+      errors: ["script-key-reused: ./1"],
+    };
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(JSON.stringify(problem), {
+          status: 422,
+          headers: { "content-type": "application/problem+json" },
+        }),
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      await expect(
+        durableCall(SCOPE, "01JRUN", { phase: ".", index: 1 }, { kind: "sleep", duration: "1s" }),
+      ).rejects.toThrow(
+        "invalid-input: script-key-reused: the call key was already used by a different call",
+      );
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
     }
   });
 });

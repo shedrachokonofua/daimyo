@@ -13,7 +13,6 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 use daimyo_types::task::{TaskState, TriggerInfo};
 use daimyo_workflow::{CreateTaskRequest, ScheduleDeps, TaskLauncher, TaskRef, WorkflowAdmission};
-use serde_json::Value;
 
 const ORG: &str = "seven30";
 
@@ -84,8 +83,12 @@ impl TaskLauncher for RecordingLauncher {
     async fn task_state(
         &self,
         _task: &daimyo_types::ids::TaskId,
-    ) -> Result<(TaskState, Option<Value>), Problem> {
-        Ok((TaskState::Succeeded, None))
+    ) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: TaskState::Succeeded,
+            value: None,
+            failure_message: None,
+        })
     }
 
     async fn cancel_task(

@@ -934,10 +934,12 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             json!({
                 "type": "object",
                 "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
                     "workflowRunId": { "type": "string" },
                     "name": { "type": "string" },
                 },
-                "required": ["workflowRunId", "name"],
+                "required": ["org", "project", "workflowRunId", "name"],
             }),
         ),
         "workflow_run_get" => (
@@ -1855,7 +1857,7 @@ struct WorkflowRunScriptArgs {
     language: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default = "crate::routes::scripts::empty_object")]
     input: Value,
     #[serde(default)]
     idempotency_key: Option<String>,
@@ -1908,18 +1910,26 @@ async fn workflow_run_script(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 struct WorkflowSaveArgs {
+    org: daimyo_types::ids::OrgName,
+    project: daimyo_types::ids::ProjectName,
     workflow_run_id: String,
     name: String,
 }
 
-/// `workflow_save {workflow_run_id, name}` (§11.5).
+/// `workflow_save {org, project, workflowRunId, name}` (§11.5).
 async fn workflow_save(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: WorkflowSaveArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     match state.workflow_admission() {
         Some(admission) => {
             let view = admission
-                .save_script(principal, &args.workflow_run_id, &args.name)
+                .save_script(
+                    principal,
+                    &args.org,
+                    &args.project,
+                    &args.workflow_run_id,
+                    &args.name,
+                )
                 .await?;
             Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
         }

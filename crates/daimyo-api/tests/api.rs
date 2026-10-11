@@ -87,10 +87,7 @@ impl daimyo_workflow::TaskLauncher for RefusingLauncher {
     async fn task_state(
         &self,
         _run: &daimyo_types::ids::TaskId,
-    ) -> Result<
-        (daimyo_types::task::TaskState, Option<serde_json::Value>),
-        daimyo_types::problem::Problem,
-    > {
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_store::workflow_runs::WorkflowRunState;
 use daimyo_store::workflow_steps::WorkflowStepState;
-use daimyo_store::{Store, workflow_runs, workflow_steps, workflows};
+use daimyo_store::{Store, outbox, workflow_runs, workflow_steps, workflows};
 use daimyo_types::ids::{AgentName, OrgName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -91,6 +91,8 @@ struct FakeInner {
 struct FakeTask {
     state: TaskState,
     output: Value,
+    /// The failure message a failed task carries (§14.1).
+    failure: Option<String>,
 }
 
 impl FakeLauncher {
@@ -131,6 +133,15 @@ impl FakeLauncher {
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.tasks.get_mut(task) {
             existing.state = TaskState::Failed;
+        }
+    }
+
+    /// Fails the task with `message` as its failure message (§14.1).
+    fn fail_with(&self, task: &str, message: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Failed;
+            existing.failure = Some(message.to_owned());
         }
     }
 
@@ -206,6 +217,7 @@ impl TaskLauncher for FakeLauncher {
                     TaskState::Succeeded
                 },
                 output,
+                failure: None,
             },
         );
         inner
@@ -217,7 +229,7 @@ impl TaskLauncher for FakeLauncher {
         Ok(TaskRef { id })
     }
 
-    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
             .tasks
@@ -227,7 +239,11 @@ impl TaskLauncher for FakeLauncher {
             .state
             .is_terminal()
             .then(|| existing.output.clone());
-        Ok((existing.state, value))
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: existing.state,
+            value,
+            failure_message: existing.failure.clone(),
+        })
     }
 
     async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {
@@ -712,7 +728,11 @@ async fn a_deterministic_key_collision_is_an_error() {
     .expect_err("the reused key is an error");
     assert_eq!(err.kind, ProblemKind::InvalidInput);
 
-    // The same call reporting again is a replay, not a collision.
+    assert_eq!(
+        err.extra.get("errors"),
+        Some(&json!(["script-key-reused: ./same"])),
+        "the reason rides with the class"
+    );
     let replay = report(
         &world,
         &run,
@@ -835,5 +855,38 @@ async fn a_runner_the_engine_cannot_start_fails_the_run() {
     assert_eq!(
         row.failure.as_deref(),
         Some("input does not match the schema of job")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_script_run_carries_the_script_reason() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("workflow-runner/job");
+    world.mirror("audit", script_spec("fail('h2 boom')")).await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    world.launcher.fail_with(&task, "h2 boom");
+    assert_eq!(world.drain(&run, 4).await, WorkflowRunState::Failed);
+    assert_eq!(
+        world.run_row(&run).await.failure.as_deref(),
+        Some("h2 boom"),
+        "the run fails with the script's reason, not a generic one"
+    );
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let rows = outbox::fetch_unpublished(&mut tx, 1000)
+        .await
+        .expect("outbox");
+    let reasons: Vec<Value> = rows
+        .iter()
+        .filter(|row| {
+            row.event["type"] == "daimyo.workflow.run.v1" && row.event["data"]["state"] == "failed"
+        })
+        .map(|row| row.event["data"]["failure"].clone())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![json!("h2 boom")],
+        "the run event names it too"
     );
 }

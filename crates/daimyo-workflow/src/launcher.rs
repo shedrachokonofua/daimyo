@@ -41,6 +41,18 @@ pub struct TaskRef {
     pub id: TaskId,
 }
 
+/// A task as a workflow step reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskSnapshot {
+    /// The task's state.
+    pub state: TaskState,
+    /// `Succeeded` carries the result and `NeedsReview` the blocked payload.
+    /// Other states carry no value.
+    pub value: Option<Value>,
+    /// The failure message the task recorded (§14.1 `failureMessage`).
+    pub failure_message: Option<String>,
+}
+
 /// Creates agent tasks for workflow steps and reports their state.
 ///
 /// `start_task` is idempotent on `idempotency_key`: a repeated key returns the
@@ -54,11 +66,11 @@ pub trait TaskLauncher: Send + Sync {
         req: CreateTaskRequest,
     ) -> Result<TaskRef, Problem>;
 
-    /// The task's state and, once terminal, its result.
+    /// The task's state, with its result once terminal.
     ///
-    /// `Succeeded` carries the result. `NeedsReview` carries the blocked
-    /// payload. Failure states carry no value; the workflow step fails.
-    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem>;
+    /// See [`TaskSnapshot`] for what each state carries. A failed task's
+    /// message is the reason a workflow step or script run fails with.
+    async fn task_state(&self, task: &TaskId) -> Result<TaskSnapshot, Problem>;
 
     /// Cancels a task through the task engine's cancel (§8.5), as
     /// `principal`. A task that is already terminal is not an error: the

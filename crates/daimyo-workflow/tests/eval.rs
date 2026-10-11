@@ -190,14 +190,18 @@ impl TaskLauncher for EvalLauncher {
         Ok(TaskRef { id })
     }
 
-    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
             .tasks
             .get(task.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
         let value = existing.0.is_terminal().then(|| existing.1.clone());
-        Ok((existing.0, value))
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: existing.0,
+            value,
+            failure_message: None,
+        })
     }
 
     async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {

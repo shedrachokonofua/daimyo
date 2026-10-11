@@ -352,7 +352,7 @@ pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Prob
             continue;
         };
         let id = task.parse().map_err(into_problem)?;
-        let (state, _) = deps.tasks.task_state(&id).await?;
+        let state = deps.tasks.task_state(&id).await?.state;
         if state.is_terminal() {
             flagged.insert(row.workflow_run_id.clone());
         }
@@ -568,7 +568,8 @@ async fn drive_script(
         return Ok(true);
     };
     let id = task_id.parse().map_err(into_problem)?;
-    let (state, value) = deps.tasks.task_state(&id).await?;
+    let task = deps.tasks.task_state(&id).await?;
+    let state = task.state;
     if !state.is_terminal() {
         return Ok(false);
     }
@@ -582,7 +583,7 @@ async fn drive_script(
         }
         return Ok(true);
     }
-    script::finish_from_runner(conn, run, runner, state, value.as_ref()).await?;
+    script::finish_from_runner(conn, run, runner, &task).await?;
     // The run ending cancels nothing of its own: child tasks belong to the
     // script's call steps, which finish_run stops.
     let _ = orphans;
@@ -721,12 +722,13 @@ async fn reconcile(
             StepKind::Agent(_) => {
                 if let Some(task_id) = &row.task_id {
                     let id = task_id.parse().map_err(into_problem)?;
-                    let (state, value) = deps.tasks.task_state(&id).await?;
+                    let task = deps.tasks.task_state(&id).await?;
+                    let state = task.state;
                     if !state.is_terminal() {
                         continue;
                     }
                     if state == TaskState::Succeeded {
-                        let output = value.unwrap_or(Value::Null);
+                        let output = task.value.unwrap_or(Value::Null);
                         complete_step(conn, run, row, &output).await?;
                     } else {
                         let error = format!("agent task {task_id} {state}");

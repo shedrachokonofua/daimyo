@@ -768,10 +768,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
     async fn task_state(
         &self,
         task: &daimyo_types::ids::TaskId,
-    ) -> Result<
-        (daimyo_types::task::TaskState, Option<serde_json::Value>),
-        daimyo_types::problem::Problem,
-    > {
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
         use daimyo_types::problem::{Problem, ProblemKind};
         let mut tx = self.deps.store.engine_tx().await.map_err(|err| {
             Problem::new(ProblemKind::Unavailable)
@@ -788,13 +785,18 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     .with_detail(format!("task {task} does not exist"))
             })?;
         // `Succeeded` carries the result, `NeedsReview` the blocked payload;
-        // failure states carry no value (§11.1).
+        // failure states carry no value (§11.1). A failed task's message is
+        // the reason its workflow step or script run fails with.
         let value = match row.state {
             daimyo_types::task::TaskState::Succeeded => row.result.clone(),
             daimyo_types::task::TaskState::NeedsReview => row.blocked.clone(),
             _ => None,
         };
-        Ok((row.state, value))
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: row.state,
+            value,
+            failure_message: row.failure_message.clone(),
+        })
     }
 
     async fn cancel_task(

@@ -45,6 +45,22 @@ fn is_slug(value: &str, min: usize, max: usize) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// Returns whether `value` is a DNS label: 1 to 63 characters, starting with a
+/// lowercase letter, then lowercase letters, digits or hyphens, not ending in a hyphen.
+///
+/// Workflow and schedule names must be DNS labels, so they are valid resource
+/// names and usable on the command line (§11.5, §12.6).
+pub fn is_dns_label(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !value.ends_with('-')
+}
+
 /// Organization name: `^[a-z][a-z0-9-]{1,30}$`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]

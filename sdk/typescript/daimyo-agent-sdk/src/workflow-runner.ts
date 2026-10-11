@@ -91,14 +91,15 @@ agent.operation("job", {
   Date.now = () => startedAt + (clock() - origin);
   const globals = globalsFor(scope, input);
   if (input.language === "python") {
-    return runPythonScript(scope, input);
+    return scriptOutput(await runPythonScript(scope, input));
   }
   const names = Object.keys(globals);
   const compiled = new Function(
     ...names,
     `"use strict"; return (async () => {\n${input.source}\n})();`,
   ) as (...args: unknown[]) => Promise<unknown>;
-  return compiled(...names.map((name) => globals[name as keyof ScriptGlobals]));
+  const result = await compiled(...names.map((name) => globals[name as keyof ScriptGlobals]));
+  return scriptOutput(result);
 });
 
 /** Executes the Python workflow runtime. */
@@ -136,6 +137,20 @@ export async function runPythonScript(
     }
   }
   throw new Error(`python workflow runner returned no valid envelope (exit code ${exitCode}): ${stderr.trim().split("\n").slice(-10).join("\n")}`);
+}
+
+/**
+ * The run's output: what the script returns, which must be a JSON object (§11.5).
+ *
+ * Anything else fails the run with this reason, rather than the operation's
+ * output-schema check that would otherwise report only "result does not match".
+ */
+export function scriptOutput(value: unknown): Record<string, unknown> {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  const kind = value === null ? "null" : Array.isArray(value) ? "an array" : typeof value;
+  throw new Error(`the script must return a JSON object, not ${kind}`);
 }
 
 /**
@@ -201,7 +216,7 @@ function globalsFor(scope: { org: string; project: string }, input: RunnerInput)
     },
     phase: async (name, fn) => {
       if (input.phases && !input.phases.includes(name)) {
-        throw new Error(`phase ${JSON.stringify(name)} is not declared`);
+        throw new Error(`phase-not-allowed: phase ${JSON.stringify(name)} is not declared`);
       }
       phaseStack.push(name);
       try {
@@ -262,9 +277,23 @@ async function postCall(
     },
   );
   if (!response.ok) {
-    throw new Error(`script call failed: ${response.status} ${await response.text()}`);
+    const problem = (await response.json().catch(() => ({}))) as ProblemBody;
+    throw rejection(response.status, problem);
   }
   return (await response.json()) as CallOutcome;
+}
+
+/** The problem a rejected call answers with (RFC 9457, §16). */
+type ProblemBody = { type?: string; detail?: string; errors?: string[] };
+
+/**
+ * The run failure of a rejected call: its class, its reason and its detail, as
+ * `invalid-input: script-key-reused: <detail>` (§11.5).
+ */
+function rejection(status: number, problem: ProblemBody): Error {
+  const kind = problem.type?.split("/").pop() ?? `http-${status}`;
+  const reason = problem.errors?.[0]?.split(":")[0];
+  return new Error([kind, reason, problem.detail].filter(Boolean).join(": "));
 }
 
 /** FNV-1a, the seed for the replay's `Math.random` (§11.5). */

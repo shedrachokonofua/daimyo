@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use daimyo_cron::{CronError, MAX_JITTER_SECS, Schedule as Cron};
 use daimyo_store::schedules::NewSchedule;
 use daimyo_types::crd::{Condition, ScheduleOverlap, ScheduleSpec};
+use daimyo_types::ids::is_dns_label;
 
 /// Reason of the `Ready=False` condition for a malformed schedule (§12.6).
 pub const SCHEDULE_INVALID: &str = "ScheduleInvalid";
@@ -54,7 +55,7 @@ fn problems(specs: &[ScheduleSpec], agent: bool) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen = Vec::new();
     for spec in specs {
-        if !valid_name(&spec.name) {
+        if !is_dns_label(&spec.name) {
             problems.push(format!("schedule name {:?} is not a DNS label", spec.name));
         } else if seen.contains(&spec.name.as_str()) {
             problems.push(format!("schedule name {:?} is duplicated", spec.name));
@@ -79,16 +80,4 @@ fn problems(specs: &[ScheduleSpec], agent: bool) -> Vec<String> {
         }
     }
     problems
-}
-
-/// A schedule name: a DNS label of 1 to 63 characters.
-fn valid_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 63
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-        && !name.ends_with('-')
 }

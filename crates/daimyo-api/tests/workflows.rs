@@ -222,13 +222,17 @@ impl daimyo_workflow::TaskLauncher for ScriptedLauncher {
         Ok(daimyo_workflow::TaskRef { id })
     }
 
-    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
             .tasks
             .get(task.as_str())
             .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
-        Ok((existing.0, Some(existing.1.clone())))
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: existing.0,
+            value: Some(existing.1.clone()),
+            failure_message: None,
+        })
     }
 
     async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {
@@ -1065,4 +1069,133 @@ async fn gitlab_token_webhooks_verify_by_header() {
         StatusCode::UNAUTHORIZED,
         "a bad token is rejected"
     );
+}
+
+/// Script names are DNS labels, `:save` never replaces a workflow, and a run
+/// without a name gets a lowercase generated one (§11.5).
+#[tokio::test]
+async fn script_names_are_dns_labels_and_saves_never_replace() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("shdrch", &["group:seven30-developer"]);
+    let run_path = format!(
+        "/v1/orgs/{}/projects/{PROJECT}/workflow-scripts:run",
+        fixture.org
+    );
+    let save_path = format!(
+        "/v1/orgs/{}/projects/{PROJECT}/workflow-scripts:save",
+        fixture.org
+    );
+    let run = |name: Option<&str>, source: &str| {
+        let mut body = json!({"source": source});
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        request("POST", &run_path, Some(&token), Some(body))
+    };
+    let save = |run_id: &str, name: &str| {
+        request(
+            "POST",
+            &save_path,
+            Some(&token),
+            Some(json!({"workflowRunId": run_id, "name": name})),
+        )
+    };
+    let org = fixture.org.clone();
+    let stored = |name: &'static str| {
+        let store = fixture.store.share();
+        let org = org.clone();
+        async move {
+            let mut tx = store.engine_tx().await.expect("tx");
+            daimyo_store::workflows::get(&mut tx, org.as_str(), name)
+                .await
+                .expect("read")
+        }
+    };
+
+    // H2-09: an invalid name is refused, and no workflow is created.
+    let bad = fixture.call(run(Some("Bad Name"), "return 1;")).await;
+    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        stored("Bad Name").await.is_none(),
+        "no workflow was created"
+    );
+
+    let first = fixture.call(run(Some("h2-echo"), "fail('h2 boom');")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = json_body(first).await;
+    let first_run = first["id"].as_str().expect("the run has an id").to_owned();
+
+    // H2-09: a save to an invalid name is refused as well.
+    let bad_save = fixture.call(save(&first_run, "Bad Name")).await;
+    assert_eq!(bad_save.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // H2-01: a save onto a name in use is a conflict, and the workflow stays put.
+    let saved = fixture.call(save(&first_run, "h2-saved")).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let other = json_body(
+        fixture
+            .call(run(Some("h2-other"), "return {other: true};"))
+            .await,
+    )
+    .await;
+    let other_run = other["id"].as_str().expect("the run has an id").to_owned();
+    let clash = fixture.call(save(&other_run, "h2-saved")).await;
+    assert_eq!(clash.status(), StatusCode::CONFLICT);
+    let clash = fixture.call(run(Some("h2-saved"), "return 2;")).await;
+    assert_eq!(clash.status(), StatusCode::CONFLICT);
+    let kept = stored("h2-saved").await.expect("the saved workflow exists");
+    assert_eq!(kept.generation, 1);
+    assert_eq!(
+        kept.spec["script"]["source"]["code"],
+        json!("fail('h2 boom');"),
+        "the first save's script is still there"
+    );
+
+    // A run without a name gets a lowercase generated name.
+    let generated = json_body(fixture.call(run(None, "return {};")).await).await;
+    let generated = generated["workflow"].as_str().expect("a workflow name");
+    assert!(generated.starts_with("script-"), "{generated}");
+    assert_eq!(generated, generated.to_ascii_lowercase());
+}
+
+/// `:save` names the project in the URL, and a run from another project is
+/// refused as `invalid-input` (§11.5).
+#[tokio::test]
+async fn script_save_is_scoped_to_the_url_project() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("shdrch", &["group:seven30-developer"]);
+    let run_path = format!(
+        "/v1/orgs/{}/projects/{PROJECT}/workflow-scripts:run",
+        fixture.org
+    );
+    let started = json_body(
+        fixture
+            .call(request(
+                "POST",
+                &run_path,
+                Some(&token),
+                Some(json!({"source": "return {};", "name": "h2-scoped"})),
+            ))
+            .await,
+    )
+    .await;
+    let run_id = started["id"]
+        .as_str()
+        .expect("the run has an id")
+        .to_owned();
+    let save = |project: &str, name: &str| {
+        request(
+            "POST",
+            &format!(
+                "/v1/orgs/{}/projects/{project}/workflow-scripts:save",
+                fixture.org
+            ),
+            Some(&token),
+            Some(json!({"workflowRunId": run_id, "name": name})),
+        )
+    };
+    let elsewhere = fixture.call(save("elsewhere", "h2-elsewhere")).await;
+    assert_eq!(elsewhere.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let own = fixture.call(save(PROJECT, "h2-own")).await;
+    assert_eq!(own.status(), StatusCode::OK);
 }

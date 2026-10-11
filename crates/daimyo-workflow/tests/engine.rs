@@ -208,7 +208,7 @@ impl TaskLauncher for FakeLauncher {
         Ok(TaskRef { id })
     }
 
-    async fn task_state(&self, task: &TaskId) -> Result<(TaskState, Option<Value>), Problem> {
+    async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
         let inner = self.inner.lock().expect("lock");
         let existing = inner
             .tasks
@@ -218,7 +218,11 @@ impl TaskLauncher for FakeLauncher {
             .state
             .is_terminal()
             .then(|| existing.output.clone());
-        Ok((existing.state, value))
+        Ok(daimyo_workflow::TaskSnapshot {
+            state: existing.state,
+            value,
+            failure_message: None,
+        })
     }
 
     async fn cancel_task(&self, _principal: &Principal, task: &TaskId) -> Result<(), Problem> {

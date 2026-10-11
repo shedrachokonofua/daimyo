@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use daimyo_api::{ApiState, BaselineAuthz, WorkflowSetup, router};
+use daimyo_api::{ApiState, BaselineAuthz, StoreAuthz, WorkflowSetup, router};
 use daimyo_broker::{Broker, BrokerConfig, LiteLlm, StaticSecrets};
 use daimyo_engine::Engine as EngineLoop;
 use daimyo_engine::{EngineConfig, EngineDeps};
@@ -219,10 +219,7 @@ impl daimyo_workflow::TaskLauncher for RefusingLauncher {
     async fn task_state(
         &self,
         _run: &daimyo_types::ids::TaskId,
-    ) -> Result<
-        (daimyo_types::task::TaskState, Option<serde_json::Value>),
-        daimyo_types::problem::Problem,
-    > {
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
         Err(daimyo_types::problem::Problem::new(
             daimyo_types::problem::ProblemKind::Unavailable,
         ))
@@ -352,7 +349,7 @@ impl Fixture {
                 sandbox.clone(),
                 WorkflowSetup {
                     deps: workflow_deps.clone(),
-                    authz: Arc::new(BaselineAuthz),
+                    authz: Arc::new(StoreAuthz::new(store.share())),
                     secrets: Arc::new(StaticSecrets::new()),
                 },
             )
@@ -408,6 +405,17 @@ async fn seed(store: &Store, issuer: &Url) {
     )
     .await
     .expect("the org is written");
+    // The workflow start grant the script tools need (as in workflows.rs).
+    daimyo_store::policies::upsert(
+        &mut tx,
+        ORG,
+        "workflow-start",
+        None,
+        r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+        1,
+    )
+    .await
+    .expect("the policy is written");
     daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
         .await
         .expect("the project is written");
@@ -811,3 +819,22 @@ async fn mcp_resolves_the_org_without_the_header() {
 }
 
 use std::str::FromStr;
+
+/// `workflow_run_script` without `input` runs with `{}`, as REST does (§11.5).
+#[tokio::test]
+async fn workflow_run_script_defaults_its_input_to_an_empty_object() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    let run = call_tool(
+        &client,
+        "workflow_run_script",
+        json!({
+            "org": ORG, "project": PROJECT, "source": "return {};",
+            "name": "h2-mcp-noinput",
+        }),
+    )
+    .await;
+    assert_eq!(run.get("input"), Some(&json!({})));
+    client.cancel().await.expect("the client closes");
+}

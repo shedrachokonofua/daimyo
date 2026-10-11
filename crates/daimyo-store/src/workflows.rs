@@ -59,6 +59,35 @@ pub async fn upsert(
     Ok(done.rows_affected() == 1)
 }
 
+/// Inserts a workflow row under a name no row has yet (§11.5 `:run`, `:save`).
+///
+/// Unlike [`upsert`], an existing row is left alone. Returns whether the row was
+/// written; `false` means the name is taken.
+pub async fn insert_new(
+    conn: &mut PgConnection,
+    org_id: &str,
+    project: &str,
+    name: &str,
+    spec: &Value,
+    generation: i64,
+) -> Result<bool> {
+    let done = sqlx::query!(
+        r#"
+        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at)
+        VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (org_id, name) DO NOTHING
+        "#,
+        org_id,
+        project,
+        name,
+        spec,
+        generation
+    )
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// Reads one workflow row.
 pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Option<WorkflowRow>> {
     let row = sqlx::query!(

@@ -28,7 +28,7 @@ use sqlx::PgConnection;
 
 use crate::engine::{self, WorkflowDeps};
 use crate::error::{conflict, into_problem, invalid_input};
-use crate::launcher::{self, CreateTaskRequest};
+use crate::launcher::{self, CreateTaskRequest, TaskSnapshot};
 
 /// The agent the engine starts to execute a script (§11.5).
 pub const RUNNER_AGENT: &str = "workflow-runner";
@@ -263,17 +263,18 @@ pub async fn restart_runner(
 /// Completes a script run from the runner's result (§11.5).
 ///
 /// The engine calls this when the runner task of attempt `runner` reaches a
-/// terminal state. A succeeded runner's `result` becomes the workflow run's
-/// output; anything else fails the run.
+/// terminal state. A succeeded runner's result becomes the workflow run's
+/// output. Any other end fails the run with the runner task's failure message,
+/// which carries the script's own reason (`fail(reason)` or a thrown error),
+/// or with the task's state when it recorded none.
 pub async fn finish_from_runner(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     runner: &WorkflowStepRow,
-    state: TaskState,
-    value: Option<&Value>,
+    task: &TaskSnapshot,
 ) -> Result<(), Problem> {
-    if state == TaskState::Succeeded {
-        let output = value.cloned().unwrap_or(Value::Null);
+    if task.state == TaskState::Succeeded {
+        let output = task.value.clone().unwrap_or(Value::Null);
         engine::complete_step(conn, run, runner, &output).await?;
         engine::finish_run(
             conn,
@@ -285,7 +286,11 @@ pub async fn finish_from_runner(
         )
         .await?;
     } else {
-        let error = format!("workflow-runner {state}");
+        let error = task
+            .failure_message
+            .clone()
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| format!("workflow-runner {}", task.state));
         engine::fail_step(conn, run, runner, &error).await?;
         engine::finish_run(
             conn,
@@ -462,7 +467,8 @@ async fn start_agent(
             },
         )
         .await?;
-    let (state, value) = deps.tasks.task_state(&started.id).await?;
+    let task = deps.tasks.task_state(&started.id).await?;
+    let state = task.state;
     engine::insert_step(
         conn,
         run,
@@ -480,7 +486,7 @@ async fn start_agent(
     )
     .await?;
     if state == TaskState::Succeeded {
-        let output = value.unwrap_or(Value::Null);
+        let output = task.value.unwrap_or(Value::Null);
         let row = fresh_row(conn, &run.id, path).await?;
         engine::complete_step(conn, run, &row, &output).await?;
         return Ok(done_now(path, output));
@@ -726,12 +732,13 @@ async fn settle_agent(
         return Ok(outcome_of(row));
     };
     let id = task_id.parse().map_err(into_problem)?;
-    let (state, value) = deps.tasks.task_state(&id).await?;
+    let task = deps.tasks.task_state(&id).await?;
+    let state = task.state;
     if !state.is_terminal() {
         return Ok(outcome_of(row));
     }
     if state == TaskState::Succeeded {
-        let output = value.unwrap_or(Value::Null);
+        let output = task.value.unwrap_or(Value::Null);
         engine::complete_step(conn, run, row, &output).await?;
         return Ok(done(row, output));
     }

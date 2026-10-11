@@ -120,19 +120,26 @@ pub async fn run_script(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such workflow run.", body = crate::dto::ProblemDoc),
-        (status = 422, description = "The run is not a script.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The name is already a workflow.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The run is not a script, or the name is not a DNS label.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
 pub async fn save_script(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
-    axum::extract::Path(_path): axum::extract::Path<ScriptPath>,
+    axum::extract::Path(path): axum::extract::Path<ScriptPath>,
     Json(body): Json<SaveScriptRequest>,
 ) -> Response {
     match state
         .workflows
-        .save_script(&principal, &body.workflow_run_id, &body.name)
+        .save_script(
+            &principal,
+            &path.org,
+            &path.project,
+            &body.workflow_run_id,
+            &body.name,
+        )
         .await
     {
         Ok(view) => Json(workflow_doc(&view)).into_response(),
@@ -153,8 +160,8 @@ fn language(value: &Option<String>) -> Result<Option<ScriptLanguage>, Problem> {
     }
 }
 
-/// An empty object, the default script input.
-fn empty_object() -> Value {
+/// An empty object, the default script input (also the MCP default, §11.5).
+pub(crate) fn empty_object() -> Value {
     Value::Object(Default::default())
 }
 
