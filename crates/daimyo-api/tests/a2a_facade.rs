@@ -869,9 +869,29 @@ async fn a_uuid_context_id_creates_a_session_and_the_next_message_reuses_it() {
     )
     .await;
     assert!(first.get("error").is_none(), "{first}");
-    assert_eq!(first["result"]["contextId"], context.as_str(), "{first}");
     let created = sessions(&fixture, &http, &token).await;
     assert_eq!(created.len(), 1, "the first message creates a session");
+    // The task echoes the session id, which the client can then address.
+    let session = created[0]["id"]
+        .as_str()
+        .expect("the session id")
+        .to_owned();
+    assert_eq!(first["result"]["contextId"], session.as_str(), "{first}");
+    assert_ne!(session, context, "the session id is not the client's id");
+    let addressed = http
+        .get(format!(
+            "{}/v1/sessions/{session}",
+            fixture.base.as_str().trim_end_matches('/')
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("the session is read");
+    assert_eq!(
+        addressed.status(),
+        StatusCode::OK,
+        "GET /v1/sessions/<contextId>"
+    );
 
     let second = rpc(
         &http,
@@ -883,7 +903,7 @@ async fn a_uuid_context_id_creates_a_session_and_the_next_message_reuses_it() {
     )
     .await;
     assert!(second.get("error").is_none(), "{second}");
-    assert_eq!(second["result"]["contextId"], context.as_str(), "{second}");
+    assert_eq!(second["result"]["contextId"], session.as_str(), "{second}");
     assert_ne!(
         first["result"]["id"], second["result"]["id"],
         "each message is its own turn"
@@ -893,7 +913,7 @@ async fn a_uuid_context_id_creates_a_session_and_the_next_message_reuses_it() {
     assert_eq!(reused[0]["id"], created[0]["id"]);
     assert_eq!(reused[0]["nextTurn"], 3, "two turns were queued");
 
-    // tasks/get on a turn echoes the client's context id, not the session id.
+    // tasks/get on a turn echoes the session id, as message/send does.
     let got = rpc(
         &http,
         &chat,
@@ -903,7 +923,7 @@ async fn a_uuid_context_id_creates_a_session_and_the_next_message_reuses_it() {
         "3",
     )
     .await;
-    assert_eq!(got["result"]["contextId"], context.as_str(), "{got}");
+    assert_eq!(got["result"]["contextId"], session.as_str(), "{got}");
 
     // The same context id from another principal is another conversation.
     let bob = fixture.token("bob");
@@ -917,14 +937,12 @@ async fn a_uuid_context_id_creates_a_session_and_the_next_message_reuses_it() {
     )
     .await;
     assert!(other.get("error").is_none(), "{other}");
-    assert_eq!(other["result"]["contextId"], context.as_str(), "{other}");
     let theirs = sessions(&fixture, &http, &bob).await;
-    assert!(
-        theirs
-            .iter()
-            .any(|session| session["id"] != created[0]["id"]),
-        "bob's message opened his own session, not alice's: {theirs:?}"
-    );
+    let bobs = theirs
+        .iter()
+        .find(|session| session["id"] != created[0]["id"])
+        .unwrap_or_else(|| panic!("bob's message opened his own session: {theirs:?}"));
+    assert_eq!(other["result"]["contextId"], bobs["id"], "{other}");
 }
 
 #[tokio::test]
@@ -969,17 +987,17 @@ async fn message_stream_on_a_session_streams_the_turn_to_its_terminal_event() {
     assert_eq!(frames[0]["result"]["kind"], "task", "{text}");
     for frame in &frames {
         assert_eq!(frame["id"], "s-1", "{frame}");
-        assert_eq!(frame["result"]["contextId"], context.as_str(), "{frame}");
     }
     let last = frames.last().unwrap();
     assert_eq!(last["result"]["kind"], "status-update", "{text}");
     assert_eq!(last["result"]["final"], true, "{text}");
     assert_eq!(last["result"]["status"]["state"], "completed", "{text}");
-    assert_eq!(
-        sessions(&fixture, &http, &token).await.len(),
-        1,
-        "the streamed message opened a session"
-    );
+    let opened = sessions(&fixture, &http, &token).await;
+    assert_eq!(opened.len(), 1, "the streamed message opened a session");
+    let session = opened[0]["id"].as_str().expect("the session id");
+    for frame in &frames {
+        assert_eq!(frame["result"]["contextId"], session, "{frame}");
+    }
 }
 
 #[tokio::test]

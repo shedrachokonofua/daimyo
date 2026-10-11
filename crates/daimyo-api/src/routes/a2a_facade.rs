@@ -15,8 +15,10 @@
 //! session against the operation the data part names, and the same context id
 //! queues another turn (§14.2). A context id that is a session id (a ULID)
 //! names that session; any other client-chosen id (a2a-sdk mints a uuid4)
-//! maps to the session the facade created for it, per principal and agent,
-//! and the task echoes the client's id. `message/stream` on a turn streams
+//! maps to the session the facade created for it, per principal and agent.
+//! The task echoes the session id as its `contextId` (§14.2), so the session
+//! is addressable as `GET /v1/sessions/{id}`; a later message may send either
+//! id and reaches the same session. `message/stream` on a turn streams
 //! the turn's events. Agents without sessions ignore the context id, so a
 //! client that always sends one keeps working.
 
@@ -791,9 +793,8 @@ fn task_for(
     }
 }
 
-/// The A2A context of a task (§14.2): for a session turn, the client context
-/// id the session was created for, else the session id; for a one-shot task,
-/// the task id.
+/// The A2A context of a task (§14.2): the session id for a session turn, so a
+/// client-chosen context id is never echoed; the task id for a one-shot task.
 async fn task_context(state: &ApiState, view: &daimyo_engine::TaskView) -> String {
     let session = {
         let Ok(mut tx) = state.store().engine_tx().await else {
@@ -804,25 +805,17 @@ async fn task_context(state: &ApiState, view: &daimyo_engine::TaskView) -> Strin
             _ => None,
         }
     };
-    let Some(session) = session else {
-        return view.id.to_string();
-    };
-    let Ok(mut tx) = state.store().org_tx(&view.org).await else {
-        return session;
-    };
-    match a2a_contexts::context_for(&mut tx, view.org.as_str(), &session).await {
-        Ok(Some(context)) => context,
-        _ => session,
-    }
+    session.unwrap_or_else(|| view.id.to_string())
 }
 
 /// Routes a message onto a session when the agent has sessions enabled and
 /// the message carries a context id (§14.2).
 ///
-/// Returns the turn and the context id the task echoes when the message
-/// became one, or `None` when the agent does not serve sessions (the caller
-/// creates an ordinary task then). A context id that names no session yet
-/// creates the session; the same context id queues the next turn.
+/// Returns the turn and the session id the task echoes as its `contextId`
+/// when the message became one, or `None` when the agent does not serve
+/// sessions (the caller creates an ordinary task then). A context id that
+/// names no session yet creates the session; the same context id, or the
+/// session id itself, queues the next turn.
 async fn session_turn(
     state: &ApiState,
     principal: &Principal,
@@ -875,7 +868,7 @@ async fn session_turn(
         }
         Err(problem) => return Err(problem),
     };
-    Ok(Some((turn, context_id.to_owned())))
+    Ok(Some((turn, session.as_str().to_owned())))
 }
 
 /// Queues one more turn on an existing session.

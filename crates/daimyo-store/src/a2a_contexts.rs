@@ -3,8 +3,8 @@
 //! An A2A client picks its own `contextId`; the facade maps a context id that
 //! is not a session id onto the session it created for it, per org, agent and
 //! principal. [`claim`] records the mapping on first use and returns the
-//! session that won when two first messages race; [`context_for`] is the
-//! reverse lookup that echoes the client's context id.
+//! session that won when two first messages race. The facade echoes the
+//! session id, not the client's id, so no reverse lookup is kept.
 
 use sqlx::postgres::PgConnection;
 
@@ -74,26 +74,6 @@ pub async fn claim(
         context_id
     )
     .fetch_one(conn)
-    .await?;
-    Ok(row)
-}
-
-/// The client context id a session was created for, if a mapping made it.
-pub async fn context_for(
-    conn: &mut PgConnection,
-    org_id: &str,
-    session_id: &str,
-) -> Result<Option<String>> {
-    let row = sqlx::query_scalar!(
-        r#"
-        SELECT context_id
-        FROM a2a_contexts
-        WHERE org_id = $1 AND session_id = $2
-        "#,
-        org_id,
-        session_id
-    )
-    .fetch_optional(conn)
     .await?;
     Ok(row)
 }
