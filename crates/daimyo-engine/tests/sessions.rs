@@ -3221,30 +3221,14 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
     assert!(parent_row.forked_from.is_none());
 }
 
-/// A session on an agent whose `s3` grant names `<owner>` starts, and the
-/// grant is minted for the session's owner: the pod's prefix is that owner's
-/// `users/<sub>/` (§11c.2). Before the owner reached the mint, the session's
-/// grants failed with "the task has no user owner" and no pod started.
-#[tokio::test]
-async fn a_session_with_an_owner_prefix_grant_starts_under_the_owners_prefix() {
-    let owner_grant = GrantSpec {
-        name: "objects".into(),
-        model: None,
-        git: None,
-        http: None,
-        mcp: None,
-        s3: Some(S3Grant {
-            prefixes: vec![S3Prefix {
-                prefix: "<owner>".into(),
-                access: S3Access::Read,
-            }],
-        }),
-    };
+/// Runs a session on an agent whose revision carries `grant`, until its pod
+/// launches. Returns the session's id and the prefixes of the pod's s3 grant.
+async fn launched_s3_prefixes(grant: GrantSpec) -> (SessionId, Vec<String>) {
     let harness = Harness::with_grants(
         Duration::from_secs(600),
         Duration::from_secs(86_400),
         5,
-        vec![owner_grant],
+        vec![grant],
     )
     .await;
     let backend = RecordingBackend::new();
@@ -3268,7 +3252,7 @@ async fn a_session_with_an_owner_prefix_grant_starts_under_the_owners_prefix() {
     until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
     shutdown.cancel();
     engine.await.expect("stops");
-    let prefixes: Vec<String> = backend
+    let prefixes = backend
         .specs()
         .iter()
         .flat_map(|spec| spec.grants.grants.iter())
@@ -3279,5 +3263,47 @@ async fn a_session_with_an_owner_prefix_grant_starts_under_the_owners_prefix() {
             _ => None,
         })
         .expect("the pod was launched with the s3 grant");
+    (created.id, prefixes)
+}
+
+/// An agent grant with one `s3` prefix.
+fn s3_grant(prefix: &str, access: S3Access) -> GrantSpec {
+    GrantSpec {
+        name: "objects".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: Some(S3Grant {
+            prefixes: vec![S3Prefix {
+                prefix: prefix.into(),
+                access,
+            }],
+        }),
+    }
+}
+
+/// A session on an agent whose `s3` grant names `<owner>` starts, and the
+/// grant is minted for the session's owner: the pod's prefix is that owner's
+/// `users/<sub>/` (§11c.2). Before the owner reached the mint, the session's
+/// grants failed with "the task has no user owner" and no pod started.
+#[tokio::test]
+async fn a_session_with_an_owner_prefix_grant_starts_under_the_owners_prefix() {
+    let (_, prefixes) = launched_s3_prefixes(s3_grant("<owner>", S3Access::Read)).await;
     assert_eq!(prefixes, vec!["users/shdrch/".to_owned()]);
+}
+
+/// A session's `<self>` names its own `sessions/<id>/` as a turn's does
+/// (§11c.2), so the pod's grant covers the session workspace.
+#[tokio::test]
+async fn a_session_grant_self_prefix_covers_the_sessions_workspace() {
+    let (id, prefixes) = launched_s3_prefixes(s3_grant("<self>", S3Access::Write)).await;
+    assert!(
+        prefixes.contains(&format!("sessions/{id}/")),
+        "{prefixes:?}"
+    );
+    assert!(
+        prefixes.contains(&format!("agents/{AGENT}/")),
+        "{prefixes:?}"
+    );
 }

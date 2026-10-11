@@ -1628,7 +1628,10 @@ impl Guard {
         })
     }
 
-    /// A task context naming the session, which is what the grants are minted for.
+    /// A task context naming the session, which is what the grants are minted
+    /// for. The pod serves the session rather than one turn, so the session
+    /// object carries turn 0, which no turn has (turns start at 1). Its `<self>`
+    /// is the session's `sessions/<id>/` too (§11c.2).
     fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<TaskContext, String> {
         let session = self.session()?;
         Ok(TaskContext {
@@ -1643,7 +1646,13 @@ impl Guard {
                 daimyo_types::task::TriggerKind::Api,
                 self.row.owner.clone(),
             ),
-            session: None,
+            session: Some(SessionContext {
+                id: session.clone(),
+                turn: 0,
+                resumed: false,
+                checkpoint: None,
+                history: None,
+            }),
             resume: None,
         })
     }
