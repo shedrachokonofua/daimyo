@@ -2,15 +2,15 @@
 //!
 //! A script workflow is an ordinary workflow run whose graph is one step: the
 //! built-in `workflow-runner` job. The runner executes the script and reports
-//! every `agent`, `approval` and `sleep` call here. Each call becomes a
-//! workflow-step row through the same insert, completion, approval and timer
+//! every `agent`, `approval`, `waitEvent` and `sleep` call here. Each call becomes a
+//! workflow-step row through the same insert, completion, approval, event wait and timer
 //! paths the graph engine uses (§11.3), keyed
 //! `<workflow_run_id>/<phase path>/<call index>` — the call index is the
 //! position of the call in a deterministic replay, or the caller's own `key`.
 //!
 //! A runner that dies is started again. A call whose step already succeeded
 //! returns its stored output; a call still running re-attaches to its task,
-//! approval or timer. Nothing is created twice.
+//! approval, event subscription or timer. Nothing is created twice.
 
 use chrono::{DateTime, Utc};
 use daimyo_store::approvals::{self, ApprovalState, NewApproval};
@@ -75,6 +75,20 @@ pub enum ScriptCall {
         form: Value,
         /// Decisions the resolver may choose.
         decisions: Vec<String>,
+    },
+    /// Wait for a matching CloudEvent, returning the event as output.
+    WaitEvent {
+        /// CloudEvent type to match.
+        #[serde(rename = "type")]
+        event_type: String,
+        /// Event bus subject to subscribe to.
+        subject: String,
+        /// Optional CEL predicate over `event`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        /// Optional Kubernetes-style deadline duration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<String>,
     },
     /// Wait for a duration.
     Sleep {
@@ -165,6 +179,7 @@ pub async fn report_call(
         ScriptCall::Agent { .. } => start_agent(&mut tx, deps, &run, &path, call).await?,
         ScriptCall::Approval { .. } => start_approval(&mut tx, &run, &path, call).await?,
         ScriptCall::Sleep { .. } => start_sleep(&mut tx, &run, &path, call).await?,
+        ScriptCall::WaitEvent { .. } => start_event_wait(&mut tx, &run, &path, call).await?,
     };
     tx.commit().await.map_err(into_problem)?;
     Ok(outcome)
@@ -656,6 +671,50 @@ async fn start_approval(
     })
 }
 
+/// Creates the same durable subscription graph event waits use.
+async fn start_event_wait(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    call: &ScriptCall,
+) -> Result<ScriptCallOutcome, Problem> {
+    let ScriptCall::WaitEvent {
+        event_type,
+        subject,
+        filter,
+        timeout,
+    } = call
+    else {
+        return Err(into_problem("not an event wait call"));
+    };
+    let deadline = timeout
+        .as_deref()
+        .map(daimyo_types::crd::Duration::parse)
+        .transpose()
+        .map_err(|_| invalid_input("the event wait timeout is not a duration", vec![]))?
+        .map(|duration| Utc::now() + duration.to_time_delta());
+    let event_type = serde_json::to_string(event_type).map_err(into_problem)?;
+    let predicate = match filter {
+        Some(filter) => format!("event.type == {event_type} && ({filter})"),
+        None => format!("event.type == {event_type}"),
+    };
+    engine::insert_event_wait(conn, run, path, subject, Some(&predicate), deadline).await?;
+    engine::insert_step(
+        conn,
+        run,
+        path,
+        &leaf(path),
+        "waitEvent",
+        1,
+        Some(call_fingerprint(call)),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    Ok(outcome_of(&fresh_row(conn, &run.id, path).await?))
+}
+
 /// Arms the timer a `sleep` waits on, completing it at once when already due.
 async fn start_sleep(
     conn: &mut PgConnection,
@@ -777,6 +836,29 @@ pub async fn poll_call(
         .await
         .map_err(into_problem)?
         .ok_or_else(|| crate::error::not_found("script call", step_path))?;
+    if row.step_type == "waitEvent" {
+        if row.state == WorkflowStepState::Failed {
+            return Err(invalid_input(
+                "the event wait call failed",
+                vec!["step timeout".to_owned()],
+            ));
+        }
+        if let Some(wait) = daimyo_store::event_waits::get_open_for_step(&mut tx, run_id, step_path)
+            .await
+            .map_err(into_problem)?
+            && wait.deadline.is_some_and(|deadline| deadline <= Utc::now())
+        {
+            engine::fail_step(&mut tx, &run, &row, "step timeout").await?;
+            daimyo_store::event_waits::delete(&mut tx, &wait.id)
+                .await
+                .map_err(into_problem)?;
+            tx.commit().await.map_err(into_problem)?;
+            return Err(invalid_input(
+                "the event wait call failed",
+                vec!["step timeout".to_owned()],
+            ));
+        }
+    }
     if row.state.is_terminal() {
         return Ok(outcome_of(&row));
     }
@@ -909,6 +991,7 @@ fn same_call(row: &WorkflowStepRow, call: &ScriptCall) -> bool {
         "agent" => row.input.as_ref(),
         "approval" => row.input.as_ref(),
         "timer" => row.input.as_ref(),
+        "waitEvent" => row.input.as_ref(),
         _ => None,
     };
     recorded.is_some_and(|recorded| recorded == &call_fingerprint(call))
@@ -939,5 +1022,6 @@ fn call_fingerprint(call: &ScriptCall) -> Value {
             "assignees": assignees, "form": form, "decisions": decisions,
         }),
         ScriptCall::Sleep { duration } => json!({"kind": "timer", "duration": duration}),
+        ScriptCall::WaitEvent { .. } => serde_json::to_value(call).expect("script call serializes"),
     }
 }

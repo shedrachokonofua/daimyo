@@ -676,6 +676,100 @@ async fn an_approval_inside_a_script_resolves_to_its_decision() {
 }
 
 #[tokio::test]
+async fn a_script_event_wait_timeout_fails_the_call() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("workflow-runner/job");
+    world.mirror("event-timeout", script_spec("...")).await;
+    let run = world.start("event-timeout", json!({})).await;
+    world.drain(&run, 4).await;
+    let call = serde_json::from_value(
+        json!({"kind": "waitEvent", "type": "deploy", "subject": "deploy", "timeout": "0s"}),
+    )
+    .unwrap();
+    let pending = report(&world, &run, ".", 0, None, call).await;
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let error = poll_call(&world.deps, &runner(&task), &run, &pending.step_path)
+        .await
+        .expect_err("timeout");
+    assert!(error.detail.unwrap().contains("event wait call failed"));
+    assert!(
+        poll_call(&world.deps, &runner(&task), &run, &pending.step_path)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_script_event_wait_returns_the_matching_event_and_replays() {
+    let world = World::new(&[]).await;
+    world.launcher.hold("workflow-runner/job");
+    world
+        .mirror(
+            "event-wait",
+            script_spec("await waitEvent({type: 'deploy', subject: 'deploy'})"),
+        )
+        .await;
+    let run = world.start("event-wait", json!({})).await;
+    world.drain(&run, 4).await;
+    let call: ScriptCall = serde_json::from_value(json!({
+        "kind": "waitEvent", "type": "deploy", "subject": "deploy",
+        "filter": "event.data.ready == true", "timeout": "1m"
+    }))
+    .expect("script event wait call kind");
+    let pending = report(&world, &run, ".", 0, Some("deployed"), call.clone()).await;
+    assert!(!pending.done);
+    assert_eq!(pending.step_path, "./deployed");
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    assert!(
+        !poll_call(&world.deps, &runner(&task), &run, "./deployed")
+            .await
+            .expect("pending poll")
+            .done
+    );
+    let wrong_type =
+        daimyo_types::events::CloudEvent::new("test", "deploy", "other", 1, json!({"ready": true}));
+    let wrong_data = daimyo_types::events::CloudEvent::new(
+        "test",
+        "deploy",
+        "deploy",
+        2,
+        json!({"ready": false}),
+    );
+    for event in [wrong_type, wrong_data] {
+        assert_eq!(
+            world
+                .engine()
+                .on_event(&ORG.parse().unwrap(), "deploy", &event)
+                .await
+                .expect("no match"),
+            0
+        );
+    }
+    let event = daimyo_types::events::CloudEvent::new(
+        "test",
+        "deploy",
+        "deploy",
+        3,
+        json!({"ready": true}),
+    );
+    assert_eq!(
+        world
+            .engine()
+            .on_event(&ORG.parse().unwrap(), "deploy", &event)
+            .await
+            .expect("match"),
+        1
+    );
+    let done = poll_call(&world.deps, &runner(&task), &run, "./deployed")
+        .await
+        .expect("poll");
+    assert!(done.done);
+    assert_eq!(done.output, Some(serde_json::to_value(&event).unwrap()));
+    let replay = report(&world, &run, ".", 0, Some("deployed"), call).await;
+    assert_eq!(replay, done);
+}
+
+#[tokio::test]
 async fn a_timer_inside_a_script_waits_until_it_is_due() {
     let world = World::new(&[]).await;
     world.launcher.hold("workflow-runner/job");

@@ -194,6 +194,30 @@ impl WorkflowEngine {
     }
 }
 
+/// Registers a durable event subscription for either a graph step or script call.
+pub(crate) async fn insert_event_wait(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    subject: &str,
+    filter: Option<&str>,
+    deadline: Option<DateTime<Utc>>,
+) -> Result<(), Problem> {
+    event_waits::insert(
+        conn,
+        &ulid::Ulid::generate().to_string(),
+        &run.org_id,
+        subject,
+        filter,
+        &run.id,
+        path,
+        deadline,
+    )
+    .await
+    .map_err(into_problem)?;
+    Ok(())
+}
+
 /// Whether `event` passes the wait's CEL filter; `Err` says why the filter
 /// could not be evaluated.
 fn filter_matches(wait: &EventWaitRow, event: &Value) -> Result<bool, String> {
@@ -1393,22 +1417,18 @@ async fn start_step(
             emit_approval_state(conn, run, &id, path, "open", None).await?;
         }
         StepKind::WaitEvent(wait) => {
-            let id = ulid::Ulid::generate().to_string();
             let deadline = step
                 .timeout
                 .map(|timeout| Utc::now() + timeout.to_time_delta());
-            event_waits::insert(
+            insert_event_wait(
                 conn,
-                &id,
-                &run.org_id,
+                run,
+                path,
                 &wait.subject,
                 wait.filter.as_deref(),
-                &run.id,
-                path,
                 deadline,
             )
-            .await
-            .map_err(into_problem)?;
+            .await?;
             insert_step(
                 conn,
                 run,

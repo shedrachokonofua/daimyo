@@ -38,6 +38,34 @@ function serveScriptCalls(outcomes: unknown[]): {
 const SCOPE = { org: "seven30", project: "marrow" };
 const CALLS = "/v1/orgs/seven30/projects/marrow/workflow-runs/script-calls";
 
+test("waitEvent reports a keyed event subscription and polls for its event", async () => {
+  const event = { type: "deploy", data: { ready: true } };
+  const stub = serveScriptCalls([
+    { stepPath: "./deployed", done: false, dueAt: "2020-01-01T00:00:00Z" },
+    { stepPath: "./deployed", done: false, dueAt: "2020-01-01T00:00:00Z" },
+    { stepPath: "./deployed", done: true, output: event },
+  ]);
+  process.env.DAIMYO_API_URL = stub.baseUrl;
+  try {
+    expect(await runScript(SCOPE, {
+      workflowRunId: "01JRUN", language: "typescript", concurrency: 2,
+      input: {}, seed: "seed", startedAt: "2026-10-11T00:00:00Z",
+      source: `return await waitEvent({type: "deploy", subject: "deploy", filter: "event.data.ready == true", timeout: "1m", key: "deployed"});`,
+    })).toEqual(event);
+    expect(stub.seen[0]!.body).toEqual({
+      workflowRunId: "01JRUN", site: {phase: ".", index: 0, key: "deployed"},
+      call: {kind: "waitEvent", type: "deploy", subject: "deploy", filter: "event.data.ready == true", timeout: "1m"},
+    });
+    expect(stub.seen.slice(1).map(({path, body}) => ({path, body}))).toEqual([
+      {path: `${CALLS}/.%2Fdeployed`, body: {workflowRunId: "01JRUN"}},
+      {path: `${CALLS}/.%2Fdeployed`, body: {workflowRunId: "01JRUN"}},
+    ]);
+  } finally {
+    delete process.env.DAIMYO_API_URL;
+    stub.close();
+  }
+});
+
 describe("durableCall", () => {
   test("polls a root-phase step path as one encoded segment", async () => {
     // A past `dueAt` makes the poll immediate; the first answer is the

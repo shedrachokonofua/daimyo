@@ -12,6 +12,32 @@ function run(source: string, phases?: string[]) {
 }
 
 describe("Python workflows", () => {
+  test("wait_event reports its subscription and polls until the event arrives", async () => {
+    const seen: {path: string; body: unknown}[] = [];
+    const event = {type: "deploy", data: {ready: true}};
+    const outcomes = [
+      {stepPath: "./deployed", done: false, dueAt: "2020-01-01T00:00:00Z"},
+      {stepPath: "./deployed", done: false, dueAt: "2020-01-01T00:00:00Z"},
+      {stepPath: "./deployed", done: true, output: event},
+    ];
+    const server = Bun.serve({port: 0, async fetch(req) {
+      seen.push({path: new URL(req.url).pathname, body: await req.json()});
+      return Response.json(outcomes[seen.length - 1]);
+    }});
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      expect(await run('return await wait_event({"type": "deploy", "subject": "deploy", "filter": "event.data.ready == true", "timeout": "1m", "key": "deployed"})')).toEqual(event);
+      expect(seen).toEqual([
+        {path: calls, body: {workflowRunId: "run", site: {phase: ".", index: 0, key: "deployed"}, call: {kind: "waitEvent", type: "deploy", subject: "deploy", filter: "event.data.ready == true", timeout: "1m"}}},
+        {path: `${calls}/.%2Fdeployed`, body: {workflowRunId: "run"}},
+        {path: `${calls}/.%2Fdeployed`, body: {workflowRunId: "run"}},
+      ]);
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
+
   test("reports keyed agent and approval calls and polls encoded paths", async () => {
     const seen: { path: string; body: unknown }[] = [];
     const outcomes = [

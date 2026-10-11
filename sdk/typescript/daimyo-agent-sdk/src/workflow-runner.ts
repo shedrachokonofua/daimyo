@@ -3,7 +3,7 @@
  *
  * Daimyo starts this as the one step of a script workflow. The task input
  * carries the script, the workflow input and the seed; this process installs
- * the SDK globals and runs the script. Every `agent`, `approval` and `sleep`
+ * the SDK globals and runs the script. Every `agent`, `approval`, `waitEvent` and `sleep`
  * call is reported to the engine, which stores it as a workflow step keyed by
  * its place in the script, so a restarted runner replays finished calls and
  * re-attaches to the ones still running.
@@ -15,6 +15,7 @@ import type { TaskContext } from "../src/index.ts";
 type ScriptCall =
   | { kind: "agent"; agent: string; operation: string; input: unknown; endpoint?: string; timeout?: string }
   | { kind: "approval"; title: string; assignees: string[]; description?: string; form?: unknown; decisions: string[] }
+  | { kind: "waitEvent"; type: string; subject: string; filter?: string; timeout?: string }
   | { kind: "sleep"; duration: string };
 
 /** Where a call sits: the phase path plus its index, or the caller's key. */
@@ -62,6 +63,7 @@ type ScriptGlobals = {
     form?: unknown;
     decisions: string[];
   }) => Promise<unknown>;
+  waitEvent: (opts: { type: string; subject: string; filter?: string; timeout?: string; key?: string }) => Promise<unknown>;
   sleep: (duration: string) => Promise<void>;
   phase: <T>(name: string, fn: () => Promise<T>) => Promise<T>;
   log: (event: unknown) => void;
@@ -270,6 +272,10 @@ function globalsFor(
         form: req.form ?? {},
         decisions: req.decisions,
       }),
+    waitEvent: (opts) => report(opts.key, {
+      kind: "waitEvent", type: opts.type, subject: opts.subject,
+      filter: opts.filter, timeout: opts.timeout,
+    }),
     sleep: async (duration) => {
       await report(undefined, { kind: "sleep", duration });
     },

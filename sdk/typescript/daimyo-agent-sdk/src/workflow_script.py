@@ -150,6 +150,13 @@ async def execute(payload):
             call["description"] = req["description"]
         return report(None, call)
 
+    def wait_event(opts):
+        call = {"kind": "waitEvent", "type": opts["type"], "subject": opts["subject"]}
+        for name in ("filter", "timeout"):
+            if name in opts:
+                call[name] = opts[name]
+        return report(opts.get("key"), call)
+
     async def sleep(duration):
         await report(None, {"kind": "sleep", "duration": duration})
 
@@ -174,7 +181,7 @@ async def execute(payload):
     seeded = seeded_datetime(lambda: clock["now"])
     sys.modules["datetime"] = seeded
     namespace = {"input": payload["input"], "agent": agent, "parallel": parallel,
-                 "approval": approval, "sleep": sleep, "phase": phase, "log": log, "fail": fail,
+                 "approval": approval, "wait_event": wait_event, "sleep": sleep, "phase": phase, "log": log, "fail": fail,
                  "datetime": seeded}
     source = "async def __daimyo_main__():\n" + textwrap.indent(payload["source"], "    ") + "\n    pass\n"
     exec(compile(source, "<workflow>", "exec"), namespace)
