@@ -239,13 +239,13 @@ async fn month_total_sums_by_scope() {
                 task_id: task.to_owned(),
                 month,
                 usd: Decimal::from_str_exact(usd).unwrap(),
-                provisional: false,
+                provisional: task == "task-1",
             },
         )
         .await
         .expect("record");
     }
-    // A rerun replaces the row instead of adding to it.
+    // A rerun replaces a provisional row instead of adding to it.
     ledger::record(
         &mut conn,
         &LedgerRow {
@@ -255,6 +255,21 @@ async fn month_total_sums_by_scope() {
             task_id: "task-1".to_owned(),
             month,
             usd: Decimal::from_str_exact("1.750000").unwrap(),
+            provisional: true,
+        },
+    )
+    .await
+    .expect("upsert");
+    // A final row is never replaced: a write for it is ignored.
+    ledger::record(
+        &mut conn,
+        &LedgerRow {
+            org: org.clone(),
+            project: siege.clone(),
+            agent: "siege".to_owned(),
+            task_id: "task-3".to_owned(),
+            month,
+            usd: Decimal::from_str_exact("9.000000").unwrap(),
             provisional: true,
         },
     )
@@ -284,8 +299,9 @@ async fn month_total_sums_by_scope() {
         .await
         .expect("provisional");
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].task_id, "task-1");
-    assert!(pending[0].provisional);
+    assert_eq!(pending[0].row.task_id, "task-1");
+    assert!(pending[0].row.provisional);
+    assert!(pending[0].recorded_at <= Utc::now());
 
     let none = ledger::provisional(
         &mut conn,

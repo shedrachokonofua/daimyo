@@ -433,6 +433,19 @@ impl Broker {
         self.revoke_where(conn, task, |_| true).await
     }
 
+    /// Marks every unrevoked grant of the task revoked except its model
+    /// grants, whose LiteLLM keys stay live (§8.4).
+    ///
+    /// The engine uses this while the task's spend is still provisional: the
+    /// sweeper reads those keys to settle the ledger row, then revokes them.
+    pub async fn revoke_except_models(&self, conn: &mut PgConnection, task: &TaskId) -> Result<()> {
+        let rows = grants::list_unrevoked_for_task(conn, task).await?;
+        for row in rows.iter().filter(|row| row.kind != KIND_MODEL) {
+            grants::mark_revoked(conn, &row.id).await?;
+        }
+        Ok(())
+    }
+
     /// Revokes the one set [`Self::mint_set`] returned as `set`.
     pub async fn revoke_set(
         &self,

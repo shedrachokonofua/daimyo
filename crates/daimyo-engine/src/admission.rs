@@ -148,7 +148,13 @@ impl Admission {
         )
         .await?;
         if !decision.allowed {
-            return Err(denied(decision));
+            return Err(denied_invocation(
+                principal,
+                &caller,
+                &req.agent,
+                &req.operation,
+                decision,
+            ));
         }
 
         // 3. Validate the input against the operation's input schema.
@@ -776,6 +782,27 @@ fn denied(decision: Decision) -> Problem {
     Problem::new(ProblemKind::PolicyDenied)
         .with_detail("the request is not permitted")
         .with_extra("policies", json!(decision.policy_ids))
+}
+
+/// The refusal of an invocation Cedar denied (§6.4, §7.4).
+///
+/// A `Task` principal whose revision does not list the callee in `calls` is
+/// told which entry is missing: that is the cause an operator can fix by
+/// editing the agent, and an outcome's grader or follow-up hits it first.
+fn denied_invocation(
+    principal: &Principal,
+    caller: &AuthzContext,
+    agent: &AgentName,
+    operation: &OperationName,
+    decision: Decision,
+) -> Problem {
+    let entry = format!("{}.{}", agent.as_str(), operation.as_str());
+    if matches!(principal, Principal::Task { .. }) && !caller.calls.contains(&entry) {
+        return Problem::new(ProblemKind::PolicyDenied)
+            .with_detail(format!("{entry} is not in this agent's calls"))
+            .with_extra("policies", json!(decision.policy_ids));
+    }
+    denied(decision)
 }
 
 /// The deadline a task is subject to: the shorter of the requested deadline

@@ -83,6 +83,9 @@ struct RecordingKeys {
     created: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
     next: AtomicU64,
+    /// What the gateway reports as every key's spend, or `None` for no
+    /// figure at all. A test changes it to model LiteLLM's flush lag.
+    spend: Mutex<Option<f64>>,
 }
 
 impl RecordingKeys {
@@ -91,6 +94,7 @@ impl RecordingKeys {
             created: Mutex::new(Vec::new()),
             deleted: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
+            spend: Mutex::new(Some(0.01)),
         })
     }
 
@@ -100,6 +104,10 @@ impl RecordingKeys {
 
     fn deleted(&self) -> Vec<String> {
         self.deleted.lock().expect("lock").clone()
+    }
+
+    fn set_spend(&self, usd: Option<f64>) {
+        *self.spend.lock().expect("lock") = usd;
     }
 }
 
@@ -117,7 +125,7 @@ impl ModelKeys for RecordingKeys {
     }
 
     async fn spend(&self, _key_id: &str) -> daimyo_broker::Result<Option<f64>> {
-        Ok(Some(0.01))
+        Ok(*self.spend.lock().expect("lock"))
     }
 }
 
@@ -668,6 +676,33 @@ impl Harness {
         }
     }
 
+    /// Like [`Harness::terminal`], but waits for the task's ledger row rather
+    /// than its grants: a provisional row holds its model keys until the sweep
+    /// settles it (§8.4).
+    async fn terminal_recorded(&self, task: &TaskId) -> TaskRow {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let row = self.row(task).await;
+            if row.state.is_terminal() && self.ledgered(task).await {
+                return row;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("task {task} never settled: state={:?}", row.state);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Whether the task's spend has been ledgered.
+    async fn ledgered(&self, task: &TaskId) -> bool {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        let found = daimyo_store::ledger::recorded(&mut tx, task.as_str())
+            .await
+            .expect("ledger");
+        let _ = tx.commit().await;
+        found
+    }
+
     /// Whether every grant the task was issued has been revoked.
     async fn cleaned_up(&self, task: &TaskId) -> bool {
         let mut tx = match self.store.engine_tx().await {
@@ -952,6 +987,140 @@ async fn completed_task_records_a_ledger_row() {
     let _ = tx.commit().await;
     assert!(!provisional, "spend was known, so the row is final");
     assert_eq!(usd.to_string(), "0.010000");
+}
+
+/// The `(usd, provisional)` of a task's ledger row.
+async fn ledger_row(harness: &Harness, task: &str) -> (String, bool) {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let (usd, provisional): (rust_decimal::Decimal, bool) =
+        sqlx::query_as("SELECT usd, provisional FROM ledger WHERE task_id = $1")
+            .bind(task)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("ledger row");
+    let _ = tx.commit().await;
+    (format!("{usd:.6}"), provisional)
+}
+
+/// Runs one task of `agent` to its terminal state and returns the row. The
+/// engine is stopped before this returns, so the task's settle has landed.
+async fn run_to_terminal(
+    harness: &Harness,
+    deps: Arc<daimyo_engine::EngineDeps>,
+    agent: &str,
+) -> TaskRow {
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(agent, json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal_recorded(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    row
+}
+
+/// A model key the gateway has not flushed reads as zero spend. The task's row
+/// is then provisional and its key stays live, so the sweep can read it. The
+/// sweep settles the row and only then releases the key (§8.4).
+#[tokio::test]
+async fn a_zero_reading_stays_provisional_until_the_sweep_settles_it() {
+    let harness = Harness::new(None).await;
+    harness.keys.set_spend(Some(0.0));
+    let deps = harness.deps(Duration::from_secs(30));
+    let row = run_to_terminal(&harness, deps.clone(), AGENT).await;
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(
+        ledger_row(&harness, &row.id).await,
+        ("0.000000".to_owned(), true)
+    );
+    assert!(harness.keys.deleted().is_empty(), "the key is held");
+    assert!(
+        !deps.metrics.render().contains("daimyo_spend_usd_total{"),
+        "a provisional row is not metered"
+    );
+
+    harness.keys.set_spend(Some(0.004));
+    daimyo_engine::reconcile_provisional(&deps, 0).await;
+    assert_eq!(
+        ledger_row(&harness, &row.id).await,
+        ("0.004000".to_owned(), false)
+    );
+    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+    assert!(
+        deps.metrics.render().contains(
+            "daimyo_spend_usd_total{agent=\"marrow\",org=\"seven30\",project=\"marrow\"} 0.004"
+        ),
+        "the settled spend is metered once"
+    );
+}
+
+/// A task that never held a model key spent nothing, so its row is final at
+/// zero rather than waiting on a sweep that could never read a figure (§8.4).
+#[tokio::test]
+async fn a_task_without_a_model_key_settles_final_at_zero() {
+    let harness = Harness::new(None).await;
+    seed_keyless_agent(&harness).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let row = run_to_terminal(&harness, deps, KEYLESS_AGENT).await;
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert!(harness.keys.created().is_empty(), "no key was minted");
+    assert_eq!(
+        ledger_row(&harness, &row.id).await,
+        ("0.000000".to_owned(), false)
+    );
+}
+
+/// A zero row that an earlier build left provisional, with no key to read, is
+/// settled by the sweep at its recorded zero (§8.4).
+#[tokio::test]
+async fn the_sweep_settles_a_legacy_zero_row_of_a_keyless_task() {
+    let harness = Harness::new(None).await;
+    seed_keyless_agent(&harness).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let row = run_to_terminal(&harness, deps.clone(), KEYLESS_AGENT).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE ledger SET provisional = true, recorded_at = now() - interval '10 minutes' \
+         WHERE task_id = $1",
+    )
+    .bind(row.id.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("age the row");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        ledger_row(&harness, &row.id).await,
+        ("0.000000".to_owned(), true)
+    );
+
+    daimyo_engine::reconcile_provisional(&deps, 5).await;
+    assert_eq!(
+        ledger_row(&harness, &row.id).await,
+        ("0.000000".to_owned(), false)
+    );
+}
+
+/// The agent of a task that holds no model grant.
+const KEYLESS_AGENT: &str = "marrow-keyless";
+
+/// Seeds [`KEYLESS_AGENT`], an agent whose only revision grants nothing.
+async fn seed_keyless_agent(harness: &Harness) {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    seed_agent_with_grants(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        KEYLESS_AGENT,
+        json!({"type": "object", "required": ["echo"]}),
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    tx.commit().await.expect("seed");
 }
 
 #[tokio::test]
@@ -3203,6 +3372,37 @@ async fn an_agent_reported_budget_failure_fails_budget() {
         row.failure_message.as_deref(),
         Some("Budget has been exceeded")
     );
+}
+
+/// A gateway's refusal names the virtual key it belongs to, and an agent
+/// passes that message through as its failure. The stored failure keeps the
+/// budget reason and the words, never the key (§9.1).
+#[tokio::test]
+async fn a_gateway_key_in_an_agent_failure_is_not_stored() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::BudgetKey).await);
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "budget-key"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Budget));
+    let message = row.failure_message.expect("a failure message");
+    assert_eq!(
+        message,
+        "claude-code: model budget exceeded: Budget has been exceeded! Key=key ([redacted key])"
+    );
+    assert!(!message.contains("sk-"), "{message}");
 }
 
 /// A backend whose first `rejections` starts find no cluster capacity, as a

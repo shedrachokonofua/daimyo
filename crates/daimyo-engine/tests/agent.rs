@@ -41,6 +41,9 @@ pub enum Mode {
     Refuse,
     /// End the task in state `failed` with reason `budget`.
     Budget,
+    /// End the task in state `failed` with reason `budget`, the message a
+    /// gateway's refusal carries: it names the virtual key by its tail.
+    BudgetKey,
     /// Grade the input's `result`: pass unless it contains `draft`.
     Grade,
     /// Draft on the first attempt; final once the input carries feedback.
@@ -155,6 +158,7 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
         Some("blocked") => Mode::Blocked,
         Some("failed") => Mode::Failed,
         Some("budget") => Mode::Budget,
+        Some("budget-key") => Mode::BudgetKey,
         Some("stubborn") => Mode::Stubborn,
         Some("refuse") => Mode::Refuse,
         Some("grade") => Mode::Grade,
@@ -215,6 +219,15 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
             &task_id,
             TaskState::Failed,
             json!({"message": "Budget has been exceeded", "reason": "budget"}),
+            true,
+        ),
+        Mode::BudgetKey => status_event(
+            &task_id,
+            TaskState::Failed,
+            json!({
+                "message": "claude-code: model budget exceeded: Budget has been exceeded! Key=key (sk-...cwaA)",
+                "reason": "budget"
+            }),
             true,
         ),
         Mode::Grade => {

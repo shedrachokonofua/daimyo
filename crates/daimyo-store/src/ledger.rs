@@ -1,7 +1,9 @@
 //! Queries over the `ledger` table (Q3).
 //!
 //! One row per task records what the task spent. A budget's remainder for a month
-//! is its `monthlyUsd` minus [`month_total`] over that scope.
+//! is its `monthlyUsd` minus [`month_total`] over that scope. A row is final
+//! once LiteLLM's figure is in; a provisional row is the sweeper's to settle
+//! and is replaced by the final figure, never the other way round.
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -31,7 +33,9 @@ pub struct LedgerRow {
     pub provisional: bool,
 }
 
-/// Records a task's spend, replacing the row when the task was recorded before.
+/// Records a task's spend. A row replaces an earlier provisional row for the
+/// task; a final row is never changed, so a settle that runs again cannot
+/// overwrite the figure the gateway gave.
 pub async fn record(conn: &mut PgConnection, row: &LedgerRow) -> Result<()> {
     sqlx::query!(
         r#"
@@ -45,6 +49,7 @@ pub async fn record(conn: &mut PgConnection, row: &LedgerRow) -> Result<()> {
             usd = EXCLUDED.usd,
             provisional = EXCLUDED.provisional,
             recorded_at = now()
+        WHERE ledger.provisional
         "#,
         row.org.as_str(),
         row.project.as_str(),
@@ -89,14 +94,23 @@ pub async fn month_total(
     Ok(total.unwrap_or_default())
 }
 
+/// A provisional row and when it was recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvisionalRow {
+    /// The row as recorded.
+    pub row: LedgerRow,
+    /// When the row was last written; the sweeper waits on it.
+    pub recorded_at: DateTime<Utc>,
+}
+
 /// Lists provisional rows recorded before `older_than`, oldest first.
 pub async fn provisional(
     conn: &mut PgConnection,
     older_than: DateTime<Utc>,
-) -> Result<Vec<LedgerRow>> {
+) -> Result<Vec<ProvisionalRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT org_id, project, agent, task_id, month, usd, provisional
+        SELECT org_id, project, agent, task_id, month, usd, provisional, recorded_at
         FROM ledger
         WHERE provisional AND recorded_at < $1
         ORDER BY recorded_at
@@ -107,17 +121,33 @@ pub async fn provisional(
     .await?;
     rows.into_iter()
         .map(|row| {
-            Ok(LedgerRow {
-                org: crate::store::parse_id("org", row.org_id)?,
-                project: crate::store::parse_id("project", row.project)?,
-                agent: row.agent,
-                task_id: row.task_id,
-                month: row.month,
-                usd: row.usd,
-                provisional: row.provisional,
+            Ok(ProvisionalRow {
+                row: LedgerRow {
+                    org: crate::store::parse_id("org", row.org_id)?,
+                    project: crate::store::parse_id("project", row.project)?,
+                    agent: row.agent,
+                    task_id: row.task_id,
+                    month: row.month,
+                    usd: row.usd,
+                    provisional: row.provisional,
+                },
+                recorded_at: row.recorded_at,
             })
         })
         .collect()
+}
+
+/// Whether the task's row is still provisional. A task with no row is not.
+pub async fn is_provisional(conn: &mut PgConnection, task_id: &str) -> Result<bool> {
+    let provisional = sqlx::query_scalar!(
+        r#"
+        SELECT provisional FROM ledger WHERE task_id = $1
+        "#,
+        task_id
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(provisional.unwrap_or(false))
 }
 
 /// The first day of the month after `month`.

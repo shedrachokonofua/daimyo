@@ -102,7 +102,11 @@ impl TaskView {
             agent: parse("agent", &row.agent)?,
             operation: parse("operation", &row.operation)?,
             revision: parse("revision", &row.revision)?,
-            failure_message: row.failure_message.clone(),
+            // Rows written before the store was redacted may still name a key.
+            failure_message: row
+                .failure_message
+                .as_deref()
+                .map(crate::redact::failure_message),
             state: row.state,
             failure_reason: row.failure_reason,
             result: row.result.clone(),

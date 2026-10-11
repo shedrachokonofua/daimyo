@@ -427,8 +427,16 @@ impl Metrics {
         self.task_duration_seconds
             .with_label_values(&[org, project, agent])
             .observe(duration_secs);
-        // A counter only grows: negative or non-finite spend is never added.
-        if let Some(usd) = spend_usd.filter(|usd| usd.is_finite() && *usd > 0.0) {
+        if let Some(usd) = spend_usd {
+            self.observe_spend(org, project, agent, usd);
+        }
+    }
+
+    /// Adds one task's final spend to `daimyo_spend_usd_total` (§15.4).
+    ///
+    /// A counter only grows: negative or non-finite spend is never added.
+    pub fn observe_spend(&self, org: &str, project: &str, agent: &str, usd: f64) {
+        if usd.is_finite() && usd > 0.0 {
             self.spend_usd_total
                 .with_label_values(&[org, project, agent])
                 .inc_by(usd);

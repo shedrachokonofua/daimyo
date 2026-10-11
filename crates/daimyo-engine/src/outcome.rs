@@ -17,6 +17,7 @@ use daimyo_types::events::{TASK_ARTIFACT_V1, TASK_GRADED_V1};
 use daimyo_types::ids::{SessionId, TaskId};
 use daimyo_types::outcome::{self, Grade, ResolvedOutcome};
 use daimyo_types::principal::{Actor, Principal};
+use daimyo_types::problem::ProblemKind;
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use serde_json::Value;
 use tracing::warn;
@@ -24,7 +25,7 @@ use tracing::warn;
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
 use crate::machine::TaskInput;
-use crate::view::CreateTask;
+use crate::view::{CreateTask, TaskView};
 
 /// How often a wait checks whether the child ended.
 const POLL: Duration = Duration::from_millis(50);
@@ -32,6 +33,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// on its ledger row (§6.4). A settle that never lands (a failed ledger write)
 /// must not hold the caller forever.
 pub(crate) const SETTLE_GRACE: Duration = Duration::from_secs(10);
+/// The first wait after a child is refused by a transient quota (§6.4).
+const ADMIT_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between two admission attempts (§6.4).
+const ADMIT_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// What the loop decided for an agent attempt that returned a result.
 #[derive(Debug)]
@@ -127,7 +132,7 @@ pub(crate) async fn judge(
     if same_pod(deps, row).await {
         Verdict::RetrySamePod { feedback }
     } else {
-        match start_follow_up(deps, row, &resolved, feedback).await {
+        match start_follow_up(deps, row, &resolved, feedback, heart).await {
             Ok(task) => Verdict::RetryFollowUp { task },
             Err(message) => Verdict::Fail(message),
         }
@@ -173,16 +178,11 @@ async fn run_grader(
     heart: &Heart,
 ) -> Result<Grade, String> {
     let artifacts = stored_artifacts(deps, task).await;
-    let request = grader_request(row, resolved, result, &artifacts)?;
-    let grader = crate::Admission::new(deps.clone())
-        .create_task(&task_principal(row)?, &request)
-        .await
-        .map_err(|err| {
-            format!(
-                "the grader was not admitted: {}",
-                err.detail.unwrap_or_else(|| err.title.clone())
-            )
-        })?;
+    let grader = admit_child(deps, row, heart, || {
+        grader_request(row, resolved, result, &artifacts)
+    })
+    .await
+    .map_err(|detail| format!("the grader was not admitted: {detail}"))?;
     let graded = wait_for_terminal(deps, &grader.id, heart).await?;
     if graded.state != TaskState::Succeeded {
         let reason = graded
@@ -366,6 +366,7 @@ async fn start_follow_up(
     row: &TaskRow,
     resolved: &ResolvedOutcome,
     feedback: Value,
+    heart: &Heart,
 ) -> Result<TaskId, String> {
     let mut input = row.input.clone();
     input
@@ -377,30 +378,99 @@ async fn start_follow_up(
     if carried.caller.is_none() {
         carried.caller = Some(row.task_id().map_err(|err| err.to_string())?);
     }
-    let request = CreateTask {
-        org: parse(&row.org_id)?,
-        project: parse(&row.project)?,
-        agent: parse(&row.agent)?,
-        operation: parse(&row.operation)?,
-        input,
-        endpoint: Some("stable".to_owned()),
-        idempotency_key: format!("outcome-retry:{}:{}", row.id, carried.iteration),
-        trigger: TriggerInfo::new(TriggerKind::Api, task_sub(row)),
-        deadline: Some(remaining(row)),
-        request_id: None,
-        files: serde_json::from_value(row.files.clone()).unwrap_or_default(),
-        outcome: Some(carried),
-    };
-    let view = crate::Admission::new(deps.clone())
-        .create_task(&task_principal(row)?, &request)
-        .await
-        .map_err(|err| {
-            format!(
-                "the follow-up was not admitted: {}",
-                err.detail.unwrap_or_else(|| err.title.clone())
-            )
-        })?;
+    let view = admit_child(deps, row, heart, || {
+        Ok(CreateTask {
+            org: parse(&row.org_id)?,
+            project: parse(&row.project)?,
+            agent: parse(&row.agent)?,
+            operation: parse(&row.operation)?,
+            input: input.clone(),
+            endpoint: Some("stable".to_owned()),
+            idempotency_key: format!("outcome-retry:{}:{}", row.id, carried.iteration),
+            trigger: TriggerInfo::new(TriggerKind::Api, task_sub(row)),
+            deadline: Some(remaining(row)),
+            request_id: None,
+            files: serde_json::from_value(row.files.clone()).unwrap_or_default(),
+            outcome: Some(carried.clone()),
+        })
+    })
+    .await
+    .map_err(|detail| format!("the follow-up was not admitted: {detail}"))?;
     Ok(view.id)
+}
+
+/// Admits a child task of `caller`, waiting out a transient quota refusal
+/// (§6.4).
+///
+/// A `quota-exceeded` refusal clears when a task holding a slot ends, so the
+/// admission is retried with backoff while the caller's deadline has room for
+/// another try. The caller's lease is kept warm meanwhile, and the wait ends
+/// as soon as the caller stops running. Any other refusal fails at once, and
+/// so does the last refusal once the deadline is reached. `build` makes the
+/// request afresh for each try, so the child's deadline is what remains then.
+async fn admit_child(
+    deps: &Arc<EngineDeps>,
+    caller: &TaskRow,
+    heart: &Heart,
+    build: impl Fn() -> Result<CreateTask, String>,
+) -> Result<TaskView, String> {
+    let principal = task_principal(caller)?;
+    let admission = crate::Admission::new(deps.clone());
+    let mut wait = ADMIT_RETRY_FIRST;
+    loop {
+        let request = build()?;
+        let problem = match admission.create_task(&principal, &request).await {
+            Ok(view) => return Ok(view),
+            Err(problem) => problem,
+        };
+        let detail = problem
+            .detail
+            .clone()
+            .unwrap_or_else(|| problem.title.clone());
+        if problem.kind != ProblemKind::QuotaExceeded {
+            return Err(detail);
+        }
+        let left = (caller.deadline - Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        if left.is_zero() || !caller_running(deps, caller).await {
+            return Err(detail);
+        }
+        pause(deps, heart, wait.min(left)).await;
+        wait = (wait * 2).min(ADMIT_RETRY_MAX);
+    }
+}
+
+/// Sleeps for `wait`, renewing the caller's lease meanwhile.
+async fn pause(deps: &EngineDeps, heart: &Heart, wait: Duration) {
+    let until = tokio::time::sleep(wait);
+    tokio::pin!(until);
+    let mut heartbeat = tokio::time::interval(deps.cfg.lease_renew);
+    loop {
+        tokio::select! {
+            () = &mut until => return,
+            _ = heartbeat.tick() => heart.beat(deps).await,
+        }
+    }
+}
+
+/// Whether the caller is still running: neither ended nor being cancelled.
+///
+/// A caller that cannot be read counts as running, so a store failure does
+/// not fail the child by itself.
+async fn caller_running(deps: &EngineDeps, caller: &TaskRow) -> bool {
+    let Ok(task) = caller.task_id() else {
+        return true;
+    };
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return true;
+    };
+    let row = tasks::get(&mut tx, &task).await;
+    let _ = tx.commit().await;
+    match row {
+        Ok(Some(row)) => !row.state.is_terminal() && row.state != TaskState::Canceling,
+        _ => true,
+    }
 }
 
 /// Writes the feedback into a `running` task's input and spends one attempt.

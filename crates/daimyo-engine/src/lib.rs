@@ -23,6 +23,7 @@ pub mod memory_dream;
 pub mod memory_index;
 mod metrics;
 mod outcome;
+mod redact;
 pub mod session;
 mod store_rows;
 mod supervisor;

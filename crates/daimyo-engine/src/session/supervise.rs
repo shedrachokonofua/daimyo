@@ -647,7 +647,8 @@ impl Guard {
                         TurnGrade::Edge(edge) => {
                             let (input, patch, message) = *edge;
                             let patch = TaskPatch {
-                                failure_message: message,
+                                failure_message: message
+                                    .map(|message| crate::redact::failure_message(&message)),
                                 ended: true,
                                 ..patch
                             };
@@ -685,7 +686,8 @@ impl Guard {
                     _ => TaskInput::AgentFailed,
                 },
                 TaskPatch {
-                    failure_message: (!message.is_empty()).then(|| message.clone()),
+                    failure_message: (!message.is_empty())
+                        .then(|| crate::redact::failure_message(message)),
                     ended: true,
                     ..TaskPatch::default()
                 },

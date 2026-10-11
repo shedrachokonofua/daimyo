@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT g.id, g.org_id, g.task_id, g.name, g.kind, g.external_ref,\n               g.expires_at, g.revoked_at\n        FROM grants_issued g\n        LEFT JOIN tasks r ON r.id = g.task_id\n        LEFT JOIN sessions s ON s.id = g.task_id\n        WHERE g.revoked_at IS NULL\n          AND (g.expires_at <= now() OR r.state = ANY($1::text[])\n               OR s.state = 'closed' OR (r.id IS NULL AND s.id IS NULL))\n        ORDER BY g.id\n        ",
+  "query": "\n        SELECT g.id, g.org_id, g.task_id, g.name, g.kind, g.external_ref,\n               g.expires_at, g.revoked_at\n        FROM grants_issued g\n        LEFT JOIN tasks r ON r.id = g.task_id\n        LEFT JOIN sessions s ON s.id = g.task_id\n        WHERE g.revoked_at IS NULL\n          AND (g.expires_at <= now() OR r.state = ANY($1::text[])\n               OR s.state = 'closed' OR (r.id IS NULL AND s.id IS NULL))\n          AND NOT EXISTS (\n              SELECT 1 FROM ledger l WHERE l.task_id = g.task_id AND l.provisional\n          )\n        ORDER BY g.id\n        ",
   "describe": {
     "columns": [
       {
@@ -108,5 +108,5 @@
       true
     ]
   },
-  "hash": "fc0ba31654e385159a53d34cf7c002ac8d14ab91f51ab65bde3b2184fa1c9e1b"
+  "hash": "1f1d8fd9f337729eed8c11cbf724f068e73334e187487601692351fd10be8581"
 }

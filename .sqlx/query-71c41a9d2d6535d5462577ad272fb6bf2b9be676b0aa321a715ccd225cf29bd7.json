@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT org_id, project, agent, task_id, month, usd, provisional\n        FROM ledger\n        WHERE provisional AND recorded_at < $1\n        ORDER BY recorded_at\n        ",
+  "query": "\n        SELECT org_id, project, agent, task_id, month, usd, provisional, recorded_at\n        FROM ledger\n        WHERE provisional AND recorded_at < $1\n        ORDER BY recorded_at\n        ",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,17 @@
             "name": "provisional"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "recorded_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "ledger",
+            "name": "recorded_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -93,8 +104,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "7998e03ca4de7fa4ccc4da0c5365b65499de6823e36c92507d01556223e8e78b"
+  "hash": "71c41a9d2d6535d5462577ad272fb6bf2b9be676b0aa321a715ccd225cf29bd7"
 }

@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO ledger (org_id, project, agent, task_id, month, usd, provisional)\n        VALUES ($1, $2, $3, $4, $5, $6, $7)\n        ON CONFLICT (task_id) DO UPDATE\n        SET org_id = EXCLUDED.org_id,\n            project = EXCLUDED.project,\n            agent = EXCLUDED.agent,\n            month = EXCLUDED.month,\n            usd = EXCLUDED.usd,\n            provisional = EXCLUDED.provisional,\n            recorded_at = now()\n        WHERE ledger.provisional\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Date",
+        "Numeric",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "516eb5c51b73aeda227fa44c2991fd49c6b19c07d1426552e69924ab22463ed9"
+}

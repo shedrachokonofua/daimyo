@@ -25,6 +25,13 @@ use crate::agent::ScriptedAgent;
 const AGENT: &str = "writer";
 /// The grader agent.
 const GRADER: &str = "grader";
+/// An agent that lists no grader in `calls`, so its grader is refused.
+const UNLISTED: &str = "writer-unlisted";
+/// An agent that lists its grader but not its own operation, so its follow-up
+/// is refused.
+const NO_SELF: &str = "writer-noself";
+/// An agent whose launches the quota tests hold, so it keeps a quota slot.
+const BLOCKER: &str = "blocker";
 
 /// A backend that serves one scripted agent and records every launch.
 struct RoutingBackend {
@@ -85,6 +92,50 @@ impl Backend for RoutingBackend {
     }
 }
 
+/// Holds every launch of [`BLOCKER`] until the gate opens, so the blocker keeps
+/// its slot in the org's quota for as long as the test needs it.
+struct Gated {
+    inner: Arc<RoutingBackend>,
+    gate: tokio::sync::watch::Receiver<bool>,
+}
+
+#[async_trait]
+impl Backend for Gated {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if spec.task.agent.as_str() == BLOCKER {
+            let mut gate = self.gate.clone();
+            // A closed gate reads as open: the test ends either way.
+            let _ = gate.wait_for(|open| *open).await;
+        }
+        self.inner.start(spec).await
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
 /// Permits a task principal's `agent::invoke` on top of the baseline, so the
 /// grader and the follow-up are admitted as the caller's calls (§7.3, §6.4).
 struct Permitting(Arc<Authorizer>);
@@ -125,16 +176,49 @@ fn outcome(max_iterations: u32) -> ResolvedOutcome {
 
 /// Seeds the writer and the grader and returns an admission over them.
 async fn world() -> (super::Harness, Arc<RoutingBackend>) {
-    let harness = super::Harness::new(None).await;
+    world_with(None).await
+}
+
+/// [`world`] in an org whose concurrent-task quota is `concurrent_tasks`.
+async fn world_with(concurrent_tasks: Option<u32>) -> (super::Harness, Arc<RoutingBackend>) {
+    let harness = super::Harness::new(concurrent_tasks).await;
     let backend = RoutingBackend::new().await;
     let mut tx = harness.store.engine_tx().await.expect("tx");
+    let output = json!({"type": "object"});
     super::seed_agent(
         &mut tx,
         &harness.org,
         &harness.project,
         AGENT,
-        json!({"type": "object"}),
+        output.clone(),
         vec![format!("{GRADER}.grade"), format!("{AGENT}.say")],
+    )
+    .await;
+    super::seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        UNLISTED,
+        output.clone(),
+        vec![format!("{UNLISTED}.say")],
+    )
+    .await;
+    super::seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        NO_SELF,
+        output.clone(),
+        vec![format!("{GRADER}.grade")],
+    )
+    .await;
+    super::seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        BLOCKER,
+        output,
+        Vec::new(),
     )
     .await;
     super::seed_operation(
@@ -165,19 +249,58 @@ async fn run(
     input: serde_json::Value,
     iterations: u32,
 ) -> daimyo_store::tasks::TaskRow {
+    run_request(harness, backend, request(harness, input, iterations)).await
+}
+
+/// Admits `create` and runs the engine until the task is terminal, then stops
+/// the engine, so the task's settle has landed when this returns.
+async fn run_request(
+    harness: &super::Harness,
+    backend: Arc<RoutingBackend>,
+    create: CreateTask,
+) -> daimyo_store::tasks::TaskRow {
     let deps = harness.deps_with_backend_and_authz(Duration::from_secs(30), backend, permitting());
     let admission = Admission::new(deps.clone());
     let created = admission
-        .create_task(&harness.principal(), &request(harness, input, iterations))
+        .create_task(&harness.principal(), &create)
         .await
         .expect("admitted");
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let engine = tokio::spawn(async move { Engine::new(deps).run(token).await });
-    let row = harness.terminal(&created.id).await;
+    let row = harness.terminal_recorded(&created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
     row
+}
+
+/// Every ledger row of the harness's project as `(task, usd, provisional)`.
+async fn ledger_rows(harness: &super::Harness) -> Vec<(String, String, bool)> {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let rows: Vec<(String, rust_decimal::Decimal, bool)> = sqlx::query_as(
+        "SELECT task_id, usd, provisional FROM ledger \
+         WHERE org_id = $1 AND project = $2 ORDER BY recorded_at",
+    )
+    .bind(harness.org.as_str())
+    .bind(harness.project.as_str())
+    .fetch_all(&mut *tx)
+    .await
+    .expect("ledger rows");
+    let _ = tx.commit().await;
+    rows.into_iter()
+        .map(|(task, usd, provisional)| (task, format!("{usd:.6}"), provisional))
+        .collect()
+}
+
+/// How many tasks the org's quota has refused so far.
+async fn quota_refusals(harness: &super::Harness) -> i64 {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE state = 'rejected'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count refusals");
+    let _ = tx.commit().await;
+    count
 }
 
 #[tokio::test]
@@ -288,6 +411,42 @@ async fn the_graders_spend_counts_against_the_callers_budget() {
     );
 }
 
+/// The grader's spend lands on the grader's own ledger row. A gateway that has
+/// not flushed yet leaves that row provisional, and the sweep settles it with
+/// the final figure once the gateway reports it (§6.4, §8.4).
+#[tokio::test]
+async fn the_graders_spend_is_ledgered_on_its_own_row_and_settles_when_flushed() {
+    let (harness, backend) = world().await;
+    harness.keys.set_spend(Some(0.0));
+    let row = run(
+        &harness,
+        backend,
+        json!({"mode": "echo", "text": "the final report"}),
+        3,
+    )
+    .await;
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+
+    let rows = ledger_rows(&harness).await;
+    assert_eq!(rows.len(), 2, "the writer's row and the grader's: {rows:?}");
+    let grader = rows
+        .iter()
+        .find(|(task, _, _)| *task != row.id)
+        .expect("the grader's own row");
+    assert_eq!(grader.1, "0.000000", "{rows:?}");
+    assert!(grader.2, "the zero reading is provisional: {rows:?}");
+
+    harness.keys.set_spend(Some(0.01));
+    let deps = harness.deps(Duration::from_secs(30));
+    daimyo_engine::reconcile_provisional(&deps, 0).await;
+    let rows = ledger_rows(&harness).await;
+    assert!(
+        rows.iter()
+            .all(|(_, usd, provisional)| usd == "0.010000" && !provisional),
+        "both rows settle to the gateway's figure: {rows:?}"
+    );
+}
+
 /// The archived record of a graded task carries its grades, and the grader's
 /// spend is summed into the caller's cost (§6.4).
 #[tokio::test]
@@ -339,4 +498,102 @@ async fn the_archive_record_carries_the_grades_and_the_graders_spend() {
         (cost - 0.02).abs() < 1e-9,
         "the grader's spend is summed: {cost}"
     );
+}
+
+/// A grader the caller's revision does not list in `calls` is refused, and the
+/// refusal names the missing entry (§6.4, §7.4 rule 2).
+#[tokio::test]
+async fn a_grader_missing_from_the_callers_calls_is_refused_by_name() {
+    let (harness, backend) = world().await;
+    let create = CreateTask {
+        outcome: Some(outcome(3)),
+        ..harness.request(
+            UNLISTED,
+            json!({"mode": "echo", "text": "the final report"}),
+        )
+    };
+    let row = run_request(&harness, backend, create).await;
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Outcome));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the grader was not admitted: grader.grade is not in this agent's calls")
+    );
+}
+
+/// A follow-up whose agent does not list its own operation in `calls` is
+/// refused, and the refusal names the missing entry (§6.4, §7.4 rule 2).
+#[tokio::test]
+async fn a_follow_up_missing_from_its_own_calls_is_refused_by_name() {
+    let (harness, backend) = world().await;
+    let create = CreateTask {
+        outcome: Some(outcome(3)),
+        ..harness.request(NO_SELF, json!({"mode": "draft"}))
+    };
+    let row = run_request(&harness, backend, create).await;
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Outcome));
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the follow-up was not admitted: writer-noself.say is not in this agent's calls")
+    );
+}
+
+/// The org's quota refuses the grader while another task holds the last slot.
+/// That refusal clears when the slot frees, so the grader is admitted then and
+/// the caller succeeds; the refusal is not the caller's failure (§6.4).
+#[tokio::test]
+async fn a_grader_refused_by_the_org_quota_is_admitted_once_a_slot_frees() {
+    let (harness, backend) = world_with(Some(2)).await;
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let gated = Arc::new(Gated {
+        inner: backend,
+        gate,
+    });
+    let deps = harness.deps_with_backend_and_authz(Duration::from_secs(30), gated, permitting());
+    let admission = Admission::new(deps.clone());
+    let blocker = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(BLOCKER, json!({"mode": "echo", "text": "hold"})),
+        )
+        .await
+        .expect("the blocker is admitted");
+    let caller = admission
+        .create_task(
+            &harness.principal(),
+            &request(
+                &harness,
+                json!({"mode": "echo", "text": "the final report"}),
+                3,
+            ),
+        )
+        .await
+        .expect("the caller is admitted");
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let engine = tokio::spawn(async move { Engine::new(deps).run(token).await });
+
+    // The grader is refused while the blocker, held at its launch, keeps the
+    // last slot.
+    let mut refused = 0;
+    for _ in 0..400 {
+        refused = quota_refusals(&harness).await;
+        if refused > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(refused > 0, "the grader was refused by the quota");
+    open.send(true).expect("the gate is open");
+
+    let row = harness.terminal(&caller.id).await;
+    let blocked = harness.terminal(&blocker.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(blocked.state, TaskState::Succeeded);
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    let grades = harness.grades(&row.id).await;
+    assert_eq!(grades.len(), 1, "one grade, once admitted");
+    assert!(grades[0].passed);
 }

@@ -140,7 +140,9 @@ pub struct SweepCandidate {
 /// A grant whose owner row is gone counts as terminal: nothing will finish
 /// it. A live session's grants are keyed by the session id and have no task
 /// row; they stay until the session closes or they expire. A superseded set
-/// is revoked by the session supervisor's handoff, not here.
+/// is revoked by the session supervisor's handoff, not here. A task whose
+/// ledger row is provisional keeps its model keys until the row settles: the
+/// sweeper would delete the keys the settle still has to read (§8.4).
 pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepCandidate>> {
     let rows = sqlx::query!(
         r#"
@@ -152,6 +154,9 @@ pub async fn list_sweep_candidates(conn: &mut PgConnection) -> Result<Vec<SweepC
         WHERE g.revoked_at IS NULL
           AND (g.expires_at <= now() OR r.state = ANY($1::text[])
                OR s.state = 'closed' OR (r.id IS NULL AND s.id IS NULL))
+          AND NOT EXISTS (
+              SELECT 1 FROM ledger l WHERE l.task_id = g.task_id AND l.provisional
+          )
         ORDER BY g.id
         "#,
         &terminal_states()

@@ -1442,6 +1442,9 @@ impl Supervisor {
             ) => self.cancel_message().await?,
             (message, _) => message,
         };
+        // What the agent or the gateway said may name a key; the stored
+        // message never does (§9.1).
+        let message = message.map(|message| crate::redact::failure_message(&message));
         let (to, mut reason) = next_state(from, input)
             .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
         // A failing grade rides the agent-failure edge, which names

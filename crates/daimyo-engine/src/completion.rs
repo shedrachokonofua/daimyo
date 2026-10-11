@@ -1,9 +1,13 @@
 //! Terminal settlement: spend, ledger, revocation, archive (§8.4).
 //!
 //! [`settle_terminal`] runs after the terminal transition commits: it reads
-//! the final spend for the task's model keys from LiteLLM, records the `ledger`
-//! row (provisional when LiteLLM reports no spend yet), syncs the task's memory
-//! mounts and runs the dream hook (§11c.3), revokes the grants, finishes the
+//! the spend of the task's model keys from LiteLLM and records the `ledger`
+//! row. A row is final when LiteLLM reports a positive figure for every key
+//! the task held, and provisional otherwise: LiteLLM flushes a key's spend
+//! after the fact, so a zero reading may be stale (§8.4). A provisional row
+//! keeps its model keys live until [`reconcile_provisional`] settles it, so
+//! the sweeper can still read them. The step also syncs the task's memory
+//! mounts, runs the dream hook (§11c.3), revokes the grants, finishes the
 //! backend instance, clears `tasks.backend_handle`, and writes the
 //! [`TaskArchive`] record. Every step is idempotent, and the broker sweeper
 //! retries whatever did not complete: ledger reconciliation for provisional
@@ -12,14 +16,16 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use daimyo_archive::{ArchivedGrant, ArchivedRevision, Cost, TaskRecord, Timings};
 use daimyo_config::CompiledRevision;
-use daimyo_store::ledger::LedgerRow;
+use daimyo_store::ledger::{LedgerRow, ProvisionalRow};
 use daimyo_store::tasks::{self, TaskRow};
 use daimyo_types::contract::TaskContext;
 use daimyo_types::ids::TaskId;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use sqlx::postgres::PgConnection;
 use tracing::warn;
 
 use crate::deps::EngineDeps;
@@ -37,7 +43,7 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
     if !row.state.is_terminal() {
         return;
     }
-    let spend = record_spend(deps, &row).await;
+    let recorded = record_spend(deps, &row).await;
     let compiled = compiled_revision(deps, &row).await;
     // The task's last memory writes reach the store before anything is
     // revoked (§11c.3), and the dream hook fires at that same point, after
@@ -46,11 +52,20 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
     if let Some(context) = terminal_context(&row, compiled.as_ref()) {
         crate::memory_dream::on_terminal(deps, &context, row.state).await;
     }
+    // A provisional row holds its model keys (see `revoke`).
     revoke(deps, task).await;
     finish_backend(deps, &row).await;
     cleanup_task_sandboxes(deps, task).await;
-    write_archive(deps, &row, spend).await;
-    observe(deps, &row, spend);
+    write_archive(deps, &row, recorded.and_then(|recorded| recorded.usd)).await;
+    // Only a final figure is metered now; a provisional one is metered when
+    // the sweeper settles it.
+    observe(
+        deps,
+        &row,
+        recorded
+            .filter(|recorded| recorded.settled)
+            .and_then(|recorded| recorded.usd),
+    );
 }
 
 /// Finishes a task that just reached a terminal state (§8.4, §11.3).
@@ -233,12 +248,42 @@ async fn owner_is_done(deps: &Arc<EngineDeps>, id: &str) -> bool {
             .is_some_and(|deadline| deadline < Utc::now())
 }
 
-/// Records the task's spend in `ledger`, returning the USD figure when known.
+/// How long a provisional row waits for LiteLLM to report a figure before the
+/// sweeper settles it with what it has (§8.4). LiteLLM flushes a key's spend
+/// within seconds of its calls, so a figure still missing after this long is
+/// not coming. Settling releases the task's model keys.
+const PROVISIONAL_HOLD: chrono::Duration = chrono::Duration::minutes(30);
+
+/// What the gateway said about one model key of a task (§9.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeySpend {
+    /// The key's spend in USD.
+    Reported(f64),
+    /// The gateway reports no spend for the key: not flushed yet, or gone.
+    Unknown,
+    /// The read failed; a later read may still answer.
+    Failed,
+}
+
+/// What settling a task wrote to `ledger` (§8.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Recorded {
+    /// The row's USD figure. `None` when no reading was possible at all: a
+    /// session turn's model key belongs to its session, not to the turn.
+    usd: Option<f64>,
+    /// Whether the figure is final. A provisional row waits for the sweeper.
+    settled: bool,
+}
+
+/// Records the task's spend in `ledger` and reports what it wrote (§8.4).
 ///
-/// The spend is the sum of `ModelKeys::spend` over the task's unrevoked model
-/// grants. When LiteLLM reports no spend yet the row is recorded provisional
-/// with `0 USD`; [`reconcile_provisional`] replaces it once the gateway knows.
-async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<f64> {
+/// The figure is the sum of the gateway's reading for each model key the task
+/// holds. A task that never held a model key spent nothing, so its row is
+/// final at zero. Otherwise the row is final only when every key reports a
+/// positive spend: a zero reading is what LiteLLM shows before it flushes a
+/// key's last calls, so it is provisional until [`reconcile_provisional`]
+/// reads the key again.
+async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded> {
     let task = match row.task_id() {
         Ok(task) => task,
         Err(err) => {
@@ -253,33 +298,28 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<f64> {
             return None;
         }
     };
-    let grants = match daimyo_store::grants::list_unrevoked_for_task(&mut tx, &task).await {
-        Ok(grants) => grants,
+    let keys = match model_keys(&mut tx, &task).await {
+        Ok(keys) => keys,
         Err(err) => {
             warn!(task_id = %task, error = %err, "ledger record skipped: grants unreadable");
             return None;
         }
     };
-    let mut total = 0.0;
-    let mut known = false;
-    for grant in &grants {
-        if grant.kind != "model" {
-            continue;
+    let recorded = if !keys.is_empty() {
+        let (usd, settled) = figure(&read_keys(deps, &task, &keys).await);
+        Recorded { usd, settled }
+    } else if row.session_id.is_some() {
+        Recorded {
+            usd: None,
+            settled: false,
         }
-        let Some(key_id) = grant.external_ref.as_deref() else {
-            continue;
-        };
-        match deps.broker.models().spend(key_id).await {
-            Ok(Some(usd)) => {
-                total += usd.max(0.0);
-                known = true;
-            }
-            Ok(None) => {}
-            Err(err) => warn!(task_id = %task, key = %grant.id, error = %err, "spend read failed"),
+    } else {
+        Recorded {
+            usd: Some(0.0),
+            settled: true,
         }
-    }
-    let (usd, provisional) = if known { (total, false) } else { (0.0, true) };
-    let ledger_row = match ledger_row(row, usd, provisional) {
+    };
+    let ledger_row = match ledger_row(row, recorded.usd.unwrap_or(0.0), !recorded.settled) {
         Ok(ledger_row) => ledger_row,
         Err(err) => {
             warn!(task_id = %task, error = %err, "ledger record skipped: bad row");
@@ -294,16 +334,22 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<f64> {
         warn!(task_id = %task, error = %err, "ledger record did not commit");
         return None;
     }
-    if known { Some(total) } else { None }
+    Some(recorded)
 }
 
-/// Reconciles provisional ledger rows older than `older_than_minutes` (§8.4).
+/// Settles provisional ledger rows recorded more than `older_than_minutes`
+/// ago (§8.4).
 ///
-/// For each provisional row the current spend is read again; a gateway figure
-/// replaces the row as final. Rows the gateway still does not know stay
-/// provisional for the next sweep.
+/// A row whose task held model keys takes the gateway's reading of each key,
+/// and is final once every key reports a figure, zero included: by now LiteLLM
+/// has flushed whatever the task spent. A key the gateway no longer knows was
+/// deleted or expired, so the row settles with the figure it already has. A
+/// failed read waits for the next sweep, unless the row has waited past
+/// [`PROVISIONAL_HOLD`]. A row whose task held no key is final at its recorded
+/// figure. Settling releases the task's model keys.
 pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i64) {
-    let older_than = Utc::now() - chrono::Duration::minutes(older_than_minutes);
+    let now = Utc::now();
+    let older_than = now - chrono::Duration::minutes(older_than_minutes);
     let mut conn = match deps.store.engine_conn().await {
         Ok(conn) => conn,
         Err(err) => {
@@ -320,74 +366,153 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
     };
     drop(conn);
     for stale in rows {
-        let mut tx = match deps.store.engine_tx().await {
-            Ok(tx) => tx,
-            Err(err) => {
-                warn!(error = %err, "provisional reconciliation skipped a row");
-                continue;
-            }
-        };
-        let task: TaskId = match stale.task_id.parse() {
-            Ok(task) => task,
-            Err(_) => continue,
-        };
-        let grants = match daimyo_store::grants::list_unrevoked_for_task(&mut tx, &task).await {
-            Ok(grants) => grants,
-            Err(_) => continue,
-        };
-        // Revoked grants deleted their LiteLLM keys: fall back to the task row
-        // so a finished task's figure is still found.
-        let grants = if grants.is_empty() {
-            match daimyo_store::grants::list_for_task(&mut tx, &task).await {
-                Ok(grants) => grants,
-                Err(_) => continue,
-            }
-        } else {
-            grants
-        };
-        let mut total = 0.0;
-        let mut known = false;
-        for grant in &grants {
-            if grant.kind != "model" {
-                continue;
-            }
-            let Some(key_id) = grant.external_ref.as_deref() else {
-                continue;
-            };
-            match deps.broker.models().spend(key_id).await {
-                Ok(Some(usd)) => {
-                    total += usd.max(0.0);
-                    known = true;
-                }
-                Ok(None) => {}
-                Err(err) => warn!(task_id = %stale.task_id, error = %err, "spend re-read failed"),
-            }
-        }
-        if !known {
-            continue;
-        }
-        let updated = LedgerRow {
-            usd: usd_decimal(total),
-            provisional: false,
-            ..stale.clone()
-        };
-        if let Err(err) = daimyo_store::ledger::record(&mut tx, &updated).await {
-            warn!(task_id = %updated.task_id, error = %err, "provisional reconciliation failed");
-            continue;
-        }
-        if let Err(err) = tx.commit().await {
-            warn!(task_id = %updated.task_id, error = %err, "provisional reconciliation did not commit");
-        }
+        settle_provisional(deps, stale, now).await;
     }
 }
 
+/// Settles one provisional row; see [`reconcile_provisional`].
+async fn settle_provisional(deps: &Arc<EngineDeps>, stale: ProvisionalRow, now: DateTime<Utc>) {
+    let row = stale.row;
+    let task: TaskId = match row.task_id.parse() {
+        Ok(task) => task,
+        Err(err) => {
+            warn!(task_id = %row.task_id, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    // A session turn's key belongs to its session: there is no per-turn
+    // figure to read, so its row stays as recorded.
+    if load_row(deps, &task)
+        .await
+        .is_some_and(|task_row| task_row.session_id.is_some())
+    {
+        return;
+    }
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    let keys = match model_keys(&mut tx, &task).await {
+        Ok(keys) => keys,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    let _ = tx.commit().await;
+    let usd = if keys.is_empty() {
+        row.usd.to_f64().unwrap_or(0.0)
+    } else {
+        let readings = read_keys(deps, &task, &keys).await;
+        let overdue = now - stale.recorded_at >= PROVISIONAL_HOLD;
+        if !overdue && readings.contains(&KeySpend::Failed) {
+            return;
+        }
+        figure(&readings)
+            .0
+            .unwrap_or_else(|| row.usd.to_f64().unwrap_or(0.0))
+    };
+    let settled = LedgerRow {
+        usd: usd_decimal(usd),
+        provisional: false,
+        ..row.clone()
+    };
+    let mut tx = match deps.store.engine_tx().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
+            return;
+        }
+    };
+    if let Err(err) = daimyo_store::ledger::record(&mut tx, &settled).await {
+        warn!(task_id = %task, error = %err, "provisional reconciliation failed");
+        return;
+    }
+    if let Err(err) = tx.commit().await {
+        warn!(task_id = %task, error = %err, "provisional reconciliation did not commit");
+        return;
+    }
+    deps.metrics.observe_spend(
+        settled.org.as_str(),
+        settled.project.as_str(),
+        &settled.agent,
+        usd,
+    );
+    revoke(deps, &task).await;
+}
+
+/// The LiteLLM key ids of the task's model grants, revoked or not (§9.1).
+async fn model_keys(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<String>, String> {
+    let grants = daimyo_store::grants::list_for_task(conn, task)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(grants
+        .into_iter()
+        .filter(|grant| grant.kind == "model")
+        .filter_map(|grant| grant.external_ref)
+        .collect())
+}
+
+/// The gateway's reading of each key, in the order given (§8.4).
+async fn read_keys(deps: &Arc<EngineDeps>, task: &TaskId, keys: &[String]) -> Vec<KeySpend> {
+    let mut readings = Vec::with_capacity(keys.len());
+    for key in keys {
+        readings.push(match deps.broker.models().spend(key).await {
+            Ok(Some(usd)) => KeySpend::Reported(usd),
+            Ok(None) => KeySpend::Unknown,
+            Err(err) => {
+                warn!(task_id = %task, error = %err, "spend read failed");
+                KeySpend::Failed
+            }
+        });
+    }
+    readings
+}
+
+/// The figure the readings sum to, and whether every key reported a positive
+/// spend, which makes the figure final (§8.4).
+///
+/// The figure is `None` when no key reported at all.
+fn figure(readings: &[KeySpend]) -> (Option<f64>, bool) {
+    let mut total = None;
+    for reading in readings {
+        if let KeySpend::Reported(usd) = reading {
+            *total.get_or_insert(0.0) += usd.max(0.0);
+        }
+    }
+    let settled = !readings.is_empty()
+        && readings
+            .iter()
+            .all(|reading| matches!(reading, KeySpend::Reported(usd) if *usd > 0.0));
+    (total, settled)
+}
+
 /// Revokes the task's grants, idempotently.
+///
+/// A provisional row holds its model keys: the sweeper must still read them to
+/// settle the row ([`reconcile_provisional`]). Every other grant is revoked
+/// at once.
 async fn revoke(deps: &Arc<EngineDeps>, task: &TaskId) {
     let Ok(mut tx) = deps.store.engine_tx().await else {
         warn!(task_id = %task, "grant revocation could not start");
         return;
     };
-    if let Err(err) = deps.broker.revoke(&mut tx, task).await {
+    let held = match daimyo_store::ledger::is_provisional(&mut tx, task.as_str()).await {
+        Ok(held) => held,
+        Err(err) => {
+            warn!(task_id = %task, error = %err, "grant revocation could not read the ledger");
+            return;
+        }
+    };
+    let revoked = if held {
+        deps.broker.revoke_except_models(&mut tx, task).await
+    } else {
+        deps.broker.revoke(&mut tx, task).await
+    };
+    if let Err(err) = revoked {
         warn!(task_id = %task, error = %err, "grant revocation failed");
         return;
     }

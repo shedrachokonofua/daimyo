@@ -9,9 +9,10 @@ Implements exactly the three endpoints the broker's `ModelKeys` client uses
 - `POST /key/delete` with `{keys: [...]}` -> `{deleted_keys: [...]}`.
   Unknown keys are tolerated (the broker treats a second revoke as success,
   but LiteLLM answers 200 with whatever it deleted).
-- `GET /key/info?key=<id>` -> `{info: {spend: 0}}`, so the completion path
-  can read final spend into `ledger`. Unknown keys 404 (the broker records
-  a provisional row the sweeper reconciles).
+- `GET /key/info?key=<id>` -> `{info: {spend: 0}}`. A zero reading is what
+  LiteLLM shows before it flushes, so the broker records the task's ledger row
+  provisional and the 5-minute sweep settles it at 0 (§8.4). Unknown keys 404
+  (the sweep settles the row with the figure it has).
 
 Plus an OpenAI-compatible stub the echo agent never calls in M1 (model
 grants exist but the echo operation returns its input without calling a
