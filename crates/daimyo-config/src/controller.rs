@@ -2007,8 +2007,8 @@ pub async fn apply_sandbox_class(
 /// `Ready=False` with reason `CelInvalid` (naming the expression path) or
 /// `WorkflowInvalid`.
 ///
-/// A form whose ConfigMap is missing settles [`Settled::Waiting`], so the
-/// watch retries it until the ConfigMap appears.
+/// A form or script source whose ConfigMap is missing settles
+/// [`Settled::Waiting`], so the watch retries it until the ConfigMap appears.
 pub async fn apply_workflow(
     store: &Store,
     client: kube::Client,
@@ -2018,11 +2018,26 @@ pub async fn apply_workflow(
     let org = org_from_namespace(&namespace)?;
     let name = workflow.name_any();
     let generation = workflow.metadata.generation.unwrap_or(1);
-    // Approval forms may reference ConfigMaps (P3); the stored row carries
-    // the resolved schemas because the workflow engine has no kube access.
+    // Resolve ConfigMap-backed forms and script source into the stored spec;
+    // the workflow engine has no kube access.
     let schemas = KubeConfigMapSchemas::new(client.clone(), &namespace);
-    let (stored, mut failures) =
+    let (mut stored, mut failures) =
         crate::forms::resolve_workflow_forms(&workflow.spec, &schemas).await;
+    if let Some(script) = stored.script.as_mut()
+        && let daimyo_types::crd::ScriptSource::ConfigMap(reference) = &script.source
+    {
+        let name = &reference.config_map;
+        let key = &reference.key;
+        match schemas.resolve_text(name, key).await {
+            Ok(Some(code)) => script.source = daimyo_types::crd::ScriptSource::Code { code },
+            Ok(None) | Err(_) => failures.push(Condition::new(
+                "Ready",
+                "False",
+                compile::reason::SCHEMA_REF_MISSING,
+                format!("script source configmap://{name}/{key} does not exist"),
+            )),
+        }
+    }
     let mut tx = store.engine_tx().await?;
     daimyo_store::schedules::replace_owner(
         &mut tx,
@@ -2043,7 +2058,8 @@ pub async fn apply_workflow(
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-    failures.extend(crate::cel::validate_workflow(&workflow.spec));
+    // Report unresolved references rather than the empty-source shape error.
+    failures.splice(0..0, crate::cel::validate_workflow(&stored));
     failures.extend(crate::schedules::conditions(
         &workflow.spec.schedules,
         false,
@@ -2539,7 +2555,13 @@ mod tests {
                 let body = request.into_body().collect_bytes().await.unwrap();
                 let _ = tx.send(format!("{line} {}", String::from_utf8_lossy(&body)));
                 let (status, body) = match responses.next() {
-                    Some(body) => (StatusCode::OK, body),
+                    Some(body) => (
+                        body.get("code")
+                            .and_then(Value::as_u64)
+                            .and_then(|code| StatusCode::from_u16(code as u16).ok())
+                            .unwrap_or(StatusCode::OK),
+                        body,
+                    ),
                     None => (
                         StatusCode::NOT_FOUND,
                         json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}),
@@ -2554,6 +2576,116 @@ mod tests {
             }
         });
         (kube::Client::new(service, "default"), rx)
+    }
+
+    async fn reconcile_configmap_script(map: Value, resolved: bool) {
+        let url =
+            std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL is set");
+        let owner = daimyo_store::create_test_database(&url).await.unwrap();
+        daimyo_store::Store::migrate(&owner).await.unwrap();
+        let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
+        let mut workflow = daimyo_types::crd::Workflow::new(
+            "script-cm",
+            serde_json::from_value(json!({
+                "project": "marrow",
+                "input": {"schema": {"type": "object"}},
+                "script": {
+                    "language": "python",
+                    "source": {"configMap": "workflow-source", "key": "script.py"},
+                    "phases": ["plan"],
+                    "concurrency": 3
+                }
+            }))
+            .unwrap(),
+        );
+        workflow.metadata.namespace = Some("org-seven30".to_owned());
+        workflow.metadata.generation = Some(2);
+        let original = serde_json::to_value(&workflow.spec).unwrap();
+        let (client, mut requests) = scripted(vec![map, serde_json::to_value(&workflow).unwrap()]);
+        let settled = super::apply_workflow(&store, client, &workflow)
+            .await
+            .unwrap();
+        assert_eq!(
+            settled,
+            if resolved {
+                Settled::Done
+            } else {
+                Settled::Waiting
+            }
+        );
+        let get = requests.recv().await.unwrap();
+        assert!(
+            get.starts_with("GET /api/v1/namespaces/org-seven30/configmaps/workflow-source "),
+            "{get}"
+        );
+        let patch = requests.recv().await.unwrap();
+        let body: Value = serde_json::from_str(patch.splitn(3, ' ').nth(2).unwrap()).unwrap();
+        let ready = &body["status"]["conditions"][0];
+        assert_eq!(ready["type"], "Ready");
+        assert_eq!(ready["status"], if resolved { "True" } else { "False" });
+        assert_eq!(
+            ready["reason"],
+            if resolved {
+                "Valid"
+            } else {
+                "SchemaRefMissing"
+            }
+        );
+        if !resolved {
+            assert_eq!(
+                ready["message"],
+                "script source configmap://workflow-source/script.py does not exist"
+            );
+        }
+        let mut tx = store.engine_tx().await.unwrap();
+        let mirrored = daimyo_store::workflows::get(&mut tx, "seven30", "script-cm")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mirrored.generation, 2);
+        let mut expected = original;
+        if resolved {
+            expected["script"]["source"] = json!({"code": "return input\n"});
+        }
+        assert_eq!(mirrored.spec, expected);
+    }
+
+    #[tokio::test]
+    async fn configmap_script_source_is_mirrored_inline_and_ready() {
+        reconcile_configmap_script(
+            json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "workflow-source"},
+                "data": {"script.py": "return input\n"}
+            }),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_script_configmap_is_not_ready_and_names_reference() {
+        reconcile_configmap_script(
+            json!({
+                "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                "reason": "NotFound", "code": 404
+            }),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn missing_script_configmap_key_is_not_ready_and_names_reference() {
+        reconcile_configmap_script(
+            json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "workflow-source"},
+                "data": {"other.py": "return input\n"}
+            }),
+            false,
+        )
+        .await;
     }
 
     /// An agent of instance `daimyo-test` routing `stable` to `revision`.
