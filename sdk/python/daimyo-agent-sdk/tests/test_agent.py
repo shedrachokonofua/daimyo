@@ -204,6 +204,7 @@ async def test_cancel_ends_with_canceled() -> None:
     assert final["status"]["state"] == "canceled"
     assert fetched.json()["result"]["status"]["state"] == "canceled"
     assert all(frame["result"]["kind"] != "artifact-update" for frame in frames)
+    assert_no_null_data(frames)
 
 
 async def _cancel_long_task(agent: Agent, started: asyncio.Event, ids: list[str]) -> tuple[list[dict[str, Any]], float]:
@@ -226,6 +227,21 @@ async def _cancel_long_task(agent: Agent, started: asyncio.Event, ids: list[str]
         assert "error" not in cancel.json()
         frames = await asyncio.wait_for(streaming, 5)
         return frames, loop.time() - begun
+
+
+def data_parts(node: Any) -> list[dict[str, Any]]:
+    """Every JSON object with ``kind: "data"`` anywhere under ``node``."""
+    if isinstance(node, list):
+        return [part for item in node for part in data_parts(item)]
+    if not isinstance(node, dict):
+        return []
+    found = [node] if node.get("kind") == "data" else []
+    return found + [part for value in node.values() for part in data_parts(value)]
+
+
+def assert_no_null_data(frames: list[dict[str, Any]]) -> None:
+    """A canceled stream never carries a data part without an object (campaign 2 I-D1)."""
+    assert all(isinstance(part.get("data"), dict) for part in data_parts(frames))
 
 
 async def test_cancel_interrupts_a_long_handler() -> None:
@@ -253,6 +269,7 @@ async def test_cancel_interrupts_a_long_handler() -> None:
     assert final["status"]["state"] == "canceled"
     assert "message" not in final["status"]
     assert all(frame["result"]["kind"] != "artifact-update" for frame in frames)
+    assert_no_null_data(frames)
 
 
 async def test_a_handler_that_swallows_cancel_is_abandoned_after_the_grace() -> None:
@@ -274,6 +291,7 @@ async def test_a_handler_that_swallows_cancel_is_abandoned_after_the_grace() -> 
     assert elapsed < 2
     assert frames[-1]["result"]["status"]["state"] == "canceled"
     assert all(frame["result"]["kind"] != "artifact-update" for frame in frames)
+    assert_no_null_data(frames)
 
 
 async def test_blocked_maps_to_blocked_data_part(client: httpx.AsyncClient) -> None:

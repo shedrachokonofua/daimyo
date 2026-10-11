@@ -990,7 +990,7 @@ fn task_status(
         kind: KIND_MESSAGE.to_owned(),
         role: Role::Agent,
         parts: vec![Part::Data {
-            data,
+            data: Some(data),
             metadata: None,
         }],
         message_id: format!("{}-final", view.id),
@@ -1184,7 +1184,7 @@ fn agent_data_message(task_id: &str, context_id: &str, data: Map<String, Value>)
         kind: KIND_MESSAGE.to_owned(),
         role: Role::Agent,
         parts: vec![Part::Data {
-            data,
+            data: Some(data),
             metadata: None,
         }],
         message_id: format!("{task_id}-status"),

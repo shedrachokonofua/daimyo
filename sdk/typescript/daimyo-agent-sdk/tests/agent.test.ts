@@ -70,6 +70,15 @@ function last(frames: Frame[]): Frame {
   return frame;
 }
 
+/** Every `{kind: "data"}` part anywhere under `node`. */
+function dataPartsOf(node: unknown): Record<string, unknown>[] {
+  if (Array.isArray(node)) return node.flatMap(dataPartsOf);
+  if (node === null || typeof node !== "object") return [];
+  const record = node as Record<string, unknown>;
+  const own = record["kind"] === "data" ? [record] : [];
+  return [...own, ...Object.values(record).flatMap(dataPartsOf)];
+}
+
 async function collect(res: Response): Promise<Frame[]> {
   const text = await res.text();
   const frames: Frame[] = [];
@@ -244,6 +253,8 @@ describe("cancel", () => {
     expect(statusOf(final)["state"]).toBe("canceled");
     expect(statusOf(final)["message"]).toBeUndefined();
     expect(frames.some((frame) => frame.result["kind"] === "artifact-update")).toBe(false);
+    // No data part on the canceled stream is null (campaign 2 I-D1).
+    expect(frames.every((frame) => dataPartsOf(frame.result).every((part) => part["data"] !== null))).toBe(true);
   }, 5000);
 
   test("a handler that ignores cancel is forced after the grace period", async () => {

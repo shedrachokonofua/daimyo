@@ -62,10 +62,11 @@ pub enum Part {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<BTreeMap<String, Value>>,
     },
-    /// Structured JSON.
+    /// Structured JSON. A `null` `data` is a part with no data, not a malformed one.
     Data {
-        /// The JSON object.
-        data: Map<String, Value>,
+        /// The JSON object; `None` when the part's `data` is `null` or absent.
+        #[serde(default)]
+        data: Option<Map<String, Value>>,
         /// Part-specific metadata.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<BTreeMap<String, Value>>,
@@ -85,7 +86,7 @@ impl Part {
     pub fn data(data: impl Serialize) -> Result<Self, serde_json::Error> {
         match serde_json::to_value(data)? {
             Value::Object(data) => Ok(Self::Data {
-                data,
+                data: Some(data),
                 metadata: None,
             }),
             other => Err(serde::de::Error::custom(format!(
@@ -94,10 +95,10 @@ impl Part {
         }
     }
 
-    /// The JSON object of a data part, if this is one.
+    /// The JSON object of a data part, when it carries one.
     pub fn data_value(&self) -> Option<&Map<String, Value>> {
         match self {
-            Self::Data { data, .. } => Some(data),
+            Self::Data { data, .. } => data.as_ref(),
             _ => None,
         }
     }
@@ -601,6 +602,38 @@ mod tests {
         let json = serde_json::to_value(&part).unwrap();
         assert_eq!(json["kind"], "data");
         assert_eq!(json["data"]["operation"], "say");
+    }
+
+    #[test]
+    fn a_null_data_part_is_a_part_without_data() {
+        let part: Part =
+            serde_json::from_value(serde_json::json!({"kind": "data", "data": null})).unwrap();
+        assert_eq!(part.data_value(), None);
+    }
+
+    #[test]
+    fn a_canceled_artifact_with_a_null_data_part_still_parses() {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "result": {
+                "kind": "artifact-update",
+                "taskId": "t-1",
+                "contextId": "c-1",
+                "artifact": {
+                    "artifactId": "t-1-result",
+                    "name": "result",
+                    "parts": [{"kind": "data", "data": null}]
+                },
+                "append": false,
+                "lastChunk": true
+            }
+        });
+        let response: JsonRpcResponse<StreamResult> = serde_json::from_value(frame).unwrap();
+        assert!(matches!(
+            response.result,
+            Some(StreamResult::ArtifactUpdate(_))
+        ));
     }
 
     #[test]

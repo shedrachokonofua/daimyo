@@ -469,3 +469,73 @@ fn failure_message(event: &TaskStatusUpdateEvent, data: Option<&Map<String, Valu
         })
         .unwrap_or_default()
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frame(result: Value) -> Result<JsonRpcResponse<StreamResult>, A2aError> {
+        serde_json::from_value(json!({"jsonrpc": "2.0", "id": "1", "result": result}))
+            .map_err(|error| A2aError::Malformed(error.to_string()))
+    }
+
+    /// Regression (campaign 2 I-D1): a canceled terminal whose artifact carries
+    /// a `null` data part is a stream with no malformed item, ending canceled.
+    #[tokio::test]
+    async fn a_null_data_part_on_a_canceled_stream_is_no_data() {
+        let frames = vec![
+            frame(json!({
+                "kind": "task",
+                "id": "a2a-1",
+                "contextId": "c-1",
+                "status": {"state": "submitted"}
+            })),
+            frame(json!({
+                "kind": "status-update",
+                "taskId": "a2a-1",
+                "contextId": "c-1",
+                "status": {
+                    "state": "working",
+                    "message": {
+                        "kind": "message",
+                        "role": "agent",
+                        "parts": [{"kind": "data", "data": {"type": "text", "text": "echo"}}],
+                        "messageId": "m-1"
+                    }
+                },
+                "final": false
+            })),
+            frame(json!({
+                "kind": "artifact-update",
+                "taskId": "a2a-1",
+                "contextId": "c-1",
+                "artifact": {
+                    "artifactId": "a2a-1-result",
+                    "name": "result",
+                    "parts": [{"kind": "data", "data": null}]
+                },
+                "append": false,
+                "lastChunk": true
+            })),
+            frame(json!({
+                "kind": "status-update",
+                "taskId": "a2a-1",
+                "contextId": "c-1",
+                "status": {"state": "canceled"},
+                "final": true
+            })),
+        ];
+        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames))
+            .map(|item| item.expect("no malformed item"))
+            .collect()
+            .await;
+        assert!(matches!(
+            items.as_slice(),
+            [
+                StreamItem::Started { .. },
+                StreamItem::Event(_),
+                StreamItem::Terminal(Terminal::Canceled)
+            ]
+        ));
+    }
+}
