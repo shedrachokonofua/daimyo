@@ -1091,7 +1091,7 @@ async fn a_message_naming_a_file_the_caller_cannot_read_queues_no_turn() {
         Some(&token),
         Some(json!({
             "input": { "text": "read the brief" },
-            "files": [{ "key": format!("users/alice/{}", ulid::Ulid::generate()), "path": "brief.txt" }],
+            "files": [{ "key": format!("users/bob/{}", ulid::Ulid::generate()), "path": "brief.txt" }],
         })),
     );
     sent.headers_mut()
@@ -1103,6 +1103,41 @@ async fn a_message_naming_a_file_the_caller_cannot_read_queues_no_turn() {
         problem["type"]
             .as_str()
             .is_some_and(|kind| kind.ends_with("/policy-denied")),
+        "{problem}"
+    );
+    assert!(
+        turns_of(&fixture, &session).await.is_empty(),
+        "no turn was queued"
+    );
+}
+
+/// A file the caller may read but that does not exist fails the message with
+/// not-found, naming the key (§11c.2, campaign 2 E-D7): a 403 is for a real
+/// policy denial only.
+#[tokio::test]
+async fn a_message_naming_a_missing_file_says_which_key_is_missing() {
+    let fixture = Fixture::with_archive().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "key-absent-file").await;
+    let key = format!("users/alice/{}", ulid::Ulid::generate());
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({
+            "input": { "text": "read the brief" },
+            "files": [{ "key": key, "path": "brief.txt" }],
+        })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "turn-absent-file".parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let problem = json_body(response).await;
+    assert!(
+        problem["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(&key)),
         "{problem}"
     );
     assert!(
