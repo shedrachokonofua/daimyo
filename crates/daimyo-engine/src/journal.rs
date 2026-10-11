@@ -57,37 +57,68 @@ pub(crate) async fn read_manifest(
         .ok()
 }
 
+/// How many times a journal segment is read before the resume gives up (§8.7).
+const SEGMENT_READ_ATTEMPTS: u32 = 3;
+
+/// The pause between two reads of a journal segment (§8.7).
+const SEGMENT_READ_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Runs `attempt` until it succeeds: at most `attempts` tries, pausing
+/// `backoff` between them. The error of the last try is returned.
+async fn retried<T, E, F, Fut>(attempts: u32, backoff: Duration, mut attempt: F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut tries = 1;
+    loop {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) if tries >= attempts => return Err(error),
+            Err(error) => {
+                warn!(%error, tries, "a journal read failed; retrying");
+                tokio::time::sleep(backoff).await;
+                tries += 1;
+            }
+        }
+    }
+}
+
 /// The tool calls the journal leaves open, when any were in flight at the
 /// crash (§8.7): every `tool_call` of the kept segments with no `tool_result`
 /// after it, in call order. A call a later `tool_result` answers is closed,
 /// whichever segment holds it. `turn` restricts the search to one session
 /// turn's events.
 ///
-/// A segment that cannot be read is skipped with a warning: its calls are
-/// then unknown to the replay guard, which is the same tolerance a journal
-/// that cannot be read gets everywhere else in the relaunch.
+/// A segment that cannot be read, or is missing, fails the call: the calls it
+/// holds are unknown to the replay guard, so the task must not run them again.
+/// Each read is retried first (see [`retried`]) (§8.7).
 pub(crate) async fn interrupted_calls(
     deps: &Arc<EngineDeps>,
     bucket: &str,
     manifest: &Manifest,
     turn: Option<u32>,
-) -> Vec<InterruptedToolCall> {
+) -> Result<Vec<InterruptedToolCall>, String> {
     let Some(archive) = deps.archive.as_ref() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut open: Vec<InterruptedToolCall> = Vec::new();
     for segment in &manifest.segments {
-        let bytes = match journal::read_object(archive.stores(), bucket, &segment.key).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                warn!(key = %segment.key, "a journal segment the manifest names is missing");
-                continue;
+        let bytes = retried(SEGMENT_READ_ATTEMPTS, SEGMENT_READ_BACKOFF, || async {
+            match journal::read_object(archive.stores(), bucket, &segment.key).await {
+                Ok(Some(bytes)) => Ok(bytes),
+                Ok(None) => Err("the segment is missing".to_owned()),
+                Err(error) => Err(error.to_string()),
             }
-            Err(error) => {
-                warn!(%error, key = %segment.key, "reading a journal segment failed");
-                continue;
-            }
-        };
+        })
+        .await
+        .map_err(|reason| {
+            format!(
+                "journal segment {} could not be read: {reason}",
+                segment.key
+            )
+        })?;
         for line in String::from_utf8_lossy(&bytes).lines() {
             let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
                 continue;
@@ -117,7 +148,7 @@ pub(crate) async fn interrupted_calls(
             }
         }
     }
-    open
+    Ok(open)
 }
 
 /// The presigned restore of a journal chain: a GET of the manifest and one of
@@ -151,4 +182,39 @@ pub(crate) async fn restore(
         manifest: manifest_url,
         objects,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_read_that_fails_twice_is_retried_until_it_succeeds() {
+        let calls = Cell::new(0_u32);
+        let read = retried(3, Duration::from_millis(1), || async {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err("unavailable".to_owned())
+            } else {
+                Ok(calls.get())
+            }
+        })
+        .await;
+        assert_eq!(read, Ok(3));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_keeps_failing_gives_up_after_its_last_try() {
+        let calls = Cell::new(0_u32);
+        let read: Result<(), String> = retried(3, Duration::from_millis(1), || async {
+            calls.set(calls.get() + 1);
+            Err(format!("try {}", calls.get()))
+        })
+        .await;
+        assert_eq!(read, Err("try 3".to_owned()));
+        assert_eq!(calls.get(), 3);
+    }
 }

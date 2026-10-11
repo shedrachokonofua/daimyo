@@ -1269,8 +1269,29 @@ impl Supervisor {
         if let Some(bucket) = bucket.as_deref() {
             if let Some(manifest) = crate::journal::read_manifest(&self.deps, bucket, &prefix).await
             {
-                let interrupted =
-                    crate::journal::interrupted_calls(&self.deps, bucket, &manifest, None).await;
+                // A journal that cannot be read leaves its open calls unknown, so
+                // the task ends lost rather than running them again (§8.7).
+                let interrupted = match crate::journal::interrupted_calls(
+                    &self.deps, bucket, &manifest, None,
+                )
+                .await
+                {
+                    Ok(calls) => calls,
+                    Err(reason) => {
+                        const UNRESUMABLE: &str =
+                            "the journal could not be read to guard interrupted calls; not resumed";
+                        warn!(task_id = %task, error = %reason, "the journal could not be read; not resumed");
+                        self.transition(
+                            TaskInput::PodGone,
+                            TaskPatch {
+                                failure_message: Some(UNRESUMABLE.to_owned()),
+                                ..TaskPatch::default()
+                            },
+                        )
+                        .await?;
+                        return Ok(SuperviseOutcome::Terminal(self.row.state));
+                    }
+                };
                 restore = crate::journal::restore(&self.deps, bucket, &prefix, &manifest).await;
                 start_sequence = manifest.last_sequence + 1;
                 resume_ctx = Some(TaskResume {
