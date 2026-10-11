@@ -1633,6 +1633,37 @@ struct PresignedFile {
     key: String,
     url: String,
 }
+/// PUTs `bytes` to the presigned URL, then records their size (§11c.2).
+///
+/// The `:complete` suffix follows the encoded key directly: a slash before it
+/// would make the key end in an empty segment, which the API refuses.
+async fn upload_and_complete(
+    client: &Client,
+    bucket_http: &reqwest::Client,
+    org: &str,
+    presigned: &PresignedFile,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let size = bytes.len();
+    bucket_http
+        .put(&presigned.url)
+        .body(bytes)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .with_context(|| format!("uploading {}", presigned.key))?;
+    client
+        .post_empty(
+            &format!(
+                "/v1/orgs/{org}/files/{}:complete",
+                url_encode(&presigned.key)
+            ),
+            Some(&json!({ "sizeBytes": size })),
+        )
+        .await
+        .with_context(|| format!("completing {}", presigned.key))?;
+    Ok(())
+}
 
 /// `daimyoctl files` — list, upload, download and delete org files (§11c.2).
 ///
@@ -1694,7 +1725,8 @@ pub async fn files(
         } => {
             let org = crate::resolve_org(action_org, org)?;
             let bytes = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
-            let mut body = json!({});
+            let size = bytes.len();
+            let mut body = json!({ "sizeBytes": size });
             if let Some(key) = &key {
                 body["key"] = json!(key);
             }
@@ -1707,28 +1739,30 @@ pub async fn files(
             let presigned: PresignedFile = client
                 .post(&format!("/v1/orgs/{org}/files"), Some(&body))
                 .await?;
-            bucket_http
-                .put(&presigned.url)
-                .body(bytes.clone())
-                .send()
-                .await
-                .and_then(|response| response.error_for_status())
-                .with_context(|| format!("uploading {}", presigned.key))?;
-            // The size is recorded only once the bytes are in the bucket, so a
-            // row never claims an object that is not there.
-            client
-                .post_empty(
-                    &format!(
-                        "/v1/orgs/{org}/files/{}/:complete",
+            // The API has registered the row. If the bytes or the completion
+            // fail, the row is removed again, so it never claims an object
+            // that is not there (§11c.2).
+            if let Err(error) =
+                upload_and_complete(client, &bucket_http, &org, &presigned, bytes).await
+            {
+                return Err(match client
+                    .delete(&format!(
+                        "/v1/orgs/{org}/files/{}",
                         url_encode(&presigned.key)
-                    ),
-                    Some(&json!({ "sizeBytes": bytes.len() })),
-                )
-                .await?;
-            print_json(
-                &json!({ "key": presigned.key, "sizeBytes": bytes.len() }),
-                format,
-            );
+                    ))
+                    .await
+                {
+                    Ok(()) => error.context(format!(
+                        "the registration of {} was removed",
+                        presigned.key
+                    )),
+                    Err(cleanup) => error.context(format!(
+                        "the registration of {} could not be removed ({cleanup:#}); remove it with `files rm`",
+                        presigned.key
+                    )),
+                });
+            }
+            print_json(&json!({ "key": presigned.key, "sizeBytes": size }), format);
         }
         FilesAction::Get {
             org: action_org,
