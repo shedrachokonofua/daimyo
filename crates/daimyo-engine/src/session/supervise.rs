@@ -260,6 +260,8 @@ struct Guard {
     revoke_superseded_at: Option<Instant>,
     /// No renewal is tried before this, after one failed.
     renew_after: Option<Instant>,
+    /// Policies are polled on the lease heartbeat, also while a turn streams.
+    policy_refresh_after: Option<Instant>,
     /// The `files` of the turn whose inputs the live pod fetched, so a later
     /// turn carrying different inputs restarts it instead of losing them.
     inputs_loaded: Option<Value>,
@@ -292,6 +294,7 @@ impl Guard {
             grants_set: None,
             revoke_superseded_at: None,
             renew_after: None,
+            policy_refresh_after: None,
             inputs_loaded: None,
         })
     }
@@ -579,6 +582,7 @@ impl Guard {
                 // it here would race that replica's transition.
                 _ = lost.cancelled() => return self.check_lease().map(|_| TurnFlow::Ended),
                 _ = cancel_poll.tick() => {
+                    self.refresh_tool_policies().await;
                     if self.turn_canceled(task).await? {
                         self.cancel_turn(client, task, turn, events, false).await?;
                         return Ok(TurnFlow::Ended);
@@ -590,7 +594,15 @@ impl Guard {
                 }
                 item = stream.next() => {
                     let Some(item) = item else { return Ok(TurnFlow::Ended) };
-                    match item.map_err(|err| err.to_string())? {
+                    let item = match item {
+                        Ok(item) => item,
+                        Err(daimyo_a2a::A2aError::Malformed(err)) => {
+                            warn!(error = %err, "skipping malformed agent event");
+                            continue;
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    };
+                    match item {
                         StreamItem::Started { task_id: a2a_task_id } => {
                             self.note_a2a_task(task, &a2a_task_id).await?;
                             // An outcome retry (§6.4) opens a second stream on
@@ -1456,10 +1468,32 @@ impl Guard {
         Ok((set, expires))
     }
 
+    /// Applies mirrored Org policies to idle sessions and active turns alike.
+    async fn refresh_tool_policies(&mut self) {
+        if !self
+            .policy_refresh_after
+            .is_some_and(|at| Instant::now() < at)
+            && let Some(handle) = self.row.pod_handle.clone().map(Handle)
+        {
+            self.policy_refresh_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+            match self.grant_context(self.row.expires_at) {
+                Ok(context) => {
+                    if let Err(err) = self.deps.refresh_tool_policies(&handle, &context).await {
+                        warn!(session = %self.row.id, error = %err, "refreshing the session's tool policies failed");
+                    }
+                }
+                Err(err) => {
+                    warn!(session = %self.row.id, error = %err, "building the session's policy context failed")
+                }
+            }
+        }
+    }
+
     /// Keeps the pod's grants current (X5): revokes the sets a renewal
     /// replaced once their handoff has passed, and renews when
     /// [`renewal_due`] says so. A failed renewal waits [`RENEW_RETRY`].
     async fn maintain_grants(&mut self) {
+        self.refresh_tool_policies().await;
         if self
             .revoke_superseded_at
             .is_some_and(|at| Instant::now() >= at)

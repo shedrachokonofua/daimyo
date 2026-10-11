@@ -31,6 +31,8 @@ use url::Url;
 pub enum Mode {
     /// Emit one text event, then complete with the input echoed back.
     Echo,
+    /// Emit one malformed SSE payload before valid progress and completion.
+    Malformed,
     /// Complete with `{"blocked": {reason, details}}`.
     Blocked,
     /// End the task in state `failed`.
@@ -163,6 +165,7 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
         Some("refuse") => Mode::Refuse,
         Some("grade") => Mode::Grade,
         Some("draft") => Mode::Draft,
+        Some("malformed") => Mode::Malformed,
         // A grader's input carries the rubric (§6.4), so the test grader
         // scores it without the caller naming a mode.
         _ if message.input.get("rubric").is_some() => Mode::Grade,
@@ -171,7 +174,11 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     if mode == Mode::Refuse {
         return failure(request.id.clone(), -32601, "unknown operation explode");
     }
-    sse(request.id, events(mode, message.input))
+    sse(
+        request.id,
+        events(mode, message.input),
+        mode == Mode::Malformed,
+    )
 }
 
 /// The stream one mode produces: the opening task, one event, one terminal.
@@ -197,7 +204,7 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
         false,
     );
     let terminal = match mode {
-        Mode::Echo | Mode::Refuse => status_event(
+        Mode::Echo | Mode::Malformed | Mode::Refuse => status_event(
             &task_id,
             TaskState::Completed,
             json!({"result": {"echo": input}}),
@@ -315,7 +322,11 @@ fn failure(id: Value, code: i64, message: &str) -> Response {
         .into_response()
 }
 
-fn sse(id: Value, events: impl futures::Stream<Item = StreamResult> + Send + 'static) -> Response {
+fn sse(
+    id: Value,
+    events: impl futures::Stream<Item = StreamResult> + Send + 'static,
+    malformed: bool,
+) -> Response {
     let stream = events.enumerate().flat_map(move |(index, item)| {
         let payload = serde_json::to_string(&JsonRpcResponse::success(id.clone(), item))
             .expect("stream result serializes");
@@ -323,7 +334,14 @@ fn sse(id: Value, events: impl futures::Stream<Item = StreamResult> + Send + 'st
             .event("message")
             .id(index.to_string())
             .data(payload);
-        futures::stream::iter(vec![Ok::<_, Infallible>(chunk)])
+        let mut chunks = Vec::new();
+        if malformed && index == 1 {
+            chunks.push(Ok::<_, Infallible>(
+                Event::default().event("message").data("{not-json"),
+            ));
+        }
+        chunks.push(Ok(chunk));
+        futures::stream::iter(chunks)
     });
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))

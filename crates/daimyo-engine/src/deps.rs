@@ -87,3 +87,32 @@ pub struct EngineDeps {
     /// the port, never returned.
     pub workflow: Option<Arc<dyn TaskTerminal>>,
 }
+
+impl EngineDeps {
+    /// Refreshes policies without rotating credentials or the journal/memory sinks.
+    pub(crate) async fn refresh_tool_policies(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        context: &daimyo_types::contract::TaskContext,
+    ) -> Result<(), String> {
+        let mut file = self
+            .backend
+            .read_grants(handle)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+        let policies = self
+            .broker
+            .tool_policies(&mut conn, context, &file.grants)
+            .await
+            .map_err(|e| e.to_string())?;
+        if file.tool_policies != policies {
+            file.tool_policies = policies;
+            self.backend
+                .replace_grants(handle, &file)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}

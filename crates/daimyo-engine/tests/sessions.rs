@@ -3307,3 +3307,76 @@ async fn a_session_grant_self_prefix_covers_the_sessions_workspace() {
         "{prefixes:?}"
     );
 }
+
+#[tokio::test]
+async fn org_tool_policies_refresh_idle_sessions_and_active_turns() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    let before = backend.grants(created.id.as_str()).unwrap();
+    assert!(before.tool_policies.is_none());
+    for (index, policy) in ["deny", "allow"].into_iter().enumerate() {
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        let mut spec = daimyo_store::orgs::get(&mut conn, ORG)
+            .await
+            .unwrap()
+            .unwrap()
+            .spec;
+        spec["toolPolicies"] = json!([{"name": "*", "policy": policy}]);
+        daimyo_store::orgs::upsert(&mut conn, ORG, &spec, index as i64 + 2)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        eventually("session policy refreshed", || {
+            backend
+                .grants(created.id.as_str())
+                .and_then(|file| file.tool_policies)
+                .is_some_and(|policies| {
+                    serde_json::to_value(policies.org).unwrap() == spec["toolPolicies"]
+                })
+        })
+        .await;
+        if index == 0 {
+            sessions
+                .send(
+                    &harness.principal(),
+                    &created.id,
+                    &SendMessage {
+                        input: json!({"sleepMs": 60000}),
+                        interrupt: false,
+                        idempotency_key: "policy-turn".to_owned(),
+                        trigger: daimyo_types::task::TriggerKind::Api,
+                        files: Vec::new(),
+                        outcome: None,
+                    },
+                )
+                .await
+                .unwrap();
+            until_turn(&harness, &created.id, |turn| {
+                turn.state == TaskState::Running
+            })
+            .await;
+        }
+    }
+    let mut after = backend.grants(created.id.as_str()).unwrap();
+    after.tool_policies = before.tool_policies.clone();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(before).unwrap(),
+        "policy refresh preserves the session's credentials and sinks"
+    );
+    assert_eq!(
+        harness.keys.created(),
+        1,
+        "policy refresh does not remint grants"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
+}

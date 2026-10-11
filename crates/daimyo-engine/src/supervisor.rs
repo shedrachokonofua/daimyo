@@ -624,6 +624,9 @@ impl Supervisor {
                                 return Ok(outcome);
                             }
                         }
+                        Some(Err(daimyo_a2a::A2aError::Malformed(err))) => {
+                            warn!(error = %err, "skipping malformed agent event");
+                        }
                         Some(Err(err)) => {
                             return self.stream_severed(err).await;
                         }
@@ -1644,6 +1647,16 @@ impl Supervisor {
             let _ = tasks::renew_lease(&mut tx, &task, &owner, expires).await;
         }
         let _ = tx.commit().await;
+        if held
+            && self.row.state == TaskState::Running
+            && let Some(handle) = self.row.backend_handle.clone().map(Handle)
+            && let Err(err) = self
+                .deps
+                .refresh_tool_policies(&handle, &self.context)
+                .await
+        {
+            warn!(task_id = %task, error = %err, "refreshing the task's tool policies failed");
+        }
     }
 
     /// Clears the lease by owner, so the row can never read as supervised

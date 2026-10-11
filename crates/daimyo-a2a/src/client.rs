@@ -295,9 +295,9 @@ fn rpc_error(body: &str) -> Option<A2aError> {
 /// The stream yields `Started` from the first `Task`, `Event`s from
 /// non-final status updates, and exactly one `Terminal` from the final event,
 /// after which it ends. A `done` event is the terminal payload, so it is not
-/// also yielded as an `Event`. Anything the contract cannot decode — bad JSON
-/// is already an error from the framer, and a data part that is not an
-/// [`AgentEvent`] here — fails that item and ends the stream.
+/// also yielded as an `Event`. A malformed frame fails only that item;
+/// consumers may log it and continue. Contract violations, such as a data
+/// part that is not an [`AgentEvent`], still end the stream.
 fn map_stream<S>(responses: S) -> impl Stream<Item = Result<StreamItem, A2aError>>
 where
     S: Stream<Item = Result<JsonRpcResponse<StreamResult>, A2aError>> + Unpin,
@@ -320,6 +320,9 @@ where
                 };
                 let response = match response {
                     Ok(response) => response,
+                    Err(error @ A2aError::Malformed(_)) => {
+                        return Some((Err(error), (responses, started, finished)));
+                    }
                     Err(error) => return Some((Err(error), (responses, started, true))),
                 };
                 if let Some(error) = &response.error {
@@ -330,7 +333,7 @@ where
                         Err(A2aError::Malformed(
                             "response has neither result nor error".to_owned(),
                         )),
-                        (responses, started, true),
+                        (responses, started, finished),
                     ));
                 };
                 match result {

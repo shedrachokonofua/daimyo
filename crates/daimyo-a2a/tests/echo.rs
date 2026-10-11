@@ -176,6 +176,65 @@ async fn malformed_event_is_an_error() {
     );
 }
 
+#[tokio::test]
+async fn malformed_event_preserves_following_progress_and_terminal() {
+    use axum::Router;
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::post;
+    use futures::stream;
+
+    let app = Router::new().route(
+        "/",
+        post(|| async {
+            let opening = json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "kind": "task", "id": "task-1", "contextId": "ctx",
+                "status": {"state": "submitted"}
+            }});
+            let status = |state: &str, data: serde_json::Value, terminal: bool| {
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "result": {
+                        "kind": "status-update", "taskId": "task-1", "contextId": "ctx",
+                        "final": terminal, "status": {"state": state, "message": {
+                            "kind": "message", "messageId": "msg-1", "role": "agent",
+                            "parts": [{"kind": "data", "data": data}]
+                        }}
+                    }
+                })
+            };
+            let frames = [
+                opening.to_string(),
+                "{not-json".to_owned(),
+                status("working", json!({"type": "text", "text": "after"}), false).to_string(),
+                json!({"jsonrpc": "2.0", "id": 1}).to_string(),
+                status("completed", json!({"result": {"ok": true}}), true).to_string(),
+            ];
+            Sse::new(stream::iter(frames.map(|data| {
+                Ok::<_, std::convert::Infallible>(Event::default().data(data))
+            })))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let agent = client(&format!("http://127.0.0.1:{port}").parse().unwrap());
+    let items: Vec<_> = agent
+        .message_stream(&message(json!({})))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(items.len(), 5);
+    assert!(matches!(&items[0], Ok(StreamItem::Started { task_id }) if task_id == "task-1"));
+    assert!(matches!(&items[1], Err(A2aError::Malformed(_))));
+    assert!(matches!(&items[2], Ok(StreamItem::Event(_))));
+    assert!(matches!(&items[3], Err(A2aError::Malformed(_))));
+    assert!(
+        matches!(&items[4], Ok(StreamItem::Terminal(Terminal::Result(result))) if result == &json!({"ok": true}))
+    );
+}
+
 /// An agent that refuses `message/stream` with a plain JSON-RPC error (an
 /// operation it does not implement) reports its own verdict: the client
 /// surfaces it as [`A2aError::Rpc`] with the agent's message, not as a

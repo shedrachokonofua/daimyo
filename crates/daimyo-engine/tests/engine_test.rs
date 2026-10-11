@@ -133,6 +133,7 @@ impl ModelKeys for RecordingKeys {
 struct RecordingBackend {
     inner: daimyo_launcher::FakeBackend,
     calls: Mutex<Vec<String>>,
+    replacements: parking_lot::Mutex<Vec<daimyo_types::grants::GrantsFile>>,
     gone: std::sync::atomic::AtomicBool,
 }
 
@@ -141,6 +142,7 @@ impl RecordingBackend {
         Arc::new(Self {
             inner: daimyo_launcher::FakeBackend::new(),
             calls: Mutex::new(Vec::new()),
+            replacements: parking_lot::Mutex::new(Vec::new()),
             gone: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -167,6 +169,13 @@ impl Backend for RecordingBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.calls.lock().expect("lock").push("start".to_owned());
         self.inner.start(spec).await
+    }
+
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
     }
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
@@ -197,7 +206,9 @@ impl Backend for RecordingBackend {
         handle: &Handle,
         grants: &daimyo_types::grants::GrantsFile,
     ) -> Result<(), LaunchError> {
-        self.inner.replace_grants(handle, grants).await
+        self.inner.replace_grants(handle, grants).await?;
+        self.replacements.lock().push(grants.clone());
+        Ok(())
     }
 }
 
@@ -436,7 +447,10 @@ impl Harness {
         backend: Arc<dyn Backend>,
         archive: Option<Arc<daimyo_archive::TaskArchive>>,
     ) -> Arc<daimyo_engine::EngineDeps> {
-        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([self.org.clone()]));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([
+            self.org.clone(),
+            OrgName::new("beta").unwrap(),
+        ]));
         let issuer = Arc::new(TaskTokenIssuer::new(
             Url::parse("https://daimyo.test").expect("url"),
             signer,
@@ -4479,5 +4493,143 @@ async fn a_script_runner_without_a_configured_image_is_refused() {
     assert_eq!(
         problem.detail.as_deref(),
         Some("the workflow-runner image is not configured")
+    );
+}
+
+#[tokio::test]
+async fn org_tool_policy_changes_rewrite_only_its_running_tasks() {
+    let harness = Harness::new(None).await;
+    let beta = OrgName::new("beta").unwrap();
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let mut spec = daimyo_store::orgs::get(&mut tx, ORG)
+        .await
+        .unwrap()
+        .unwrap()
+        .spec;
+    daimyo_store::orgs::upsert(&mut tx, beta.as_str(), &spec, 1)
+        .await
+        .unwrap();
+    seed_agent(
+        &mut tx,
+        &beta,
+        &harness.project,
+        AGENT,
+        json!({"type": "object", "required": ["echo"]}),
+        Vec::new(),
+    )
+    .await;
+    tx.commit().await.unwrap();
+    let deps = harness.deps(LEASE_TTL);
+    let admission = Admission::new(deps.clone());
+    let task = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 60000})),
+        )
+        .await
+        .unwrap();
+    let mut other_request = harness.request(AGENT, json!({"sleepMs": 60000}));
+    other_request.org = beta.clone();
+    let other = admission
+        .create_task(
+            &Principal::User {
+                org: beta,
+                id: "shdrch".to_owned(),
+                groups: Vec::new(),
+            },
+            &other_request,
+        )
+        .await
+        .unwrap();
+    let (engine, shutdown) = start_engine(deps);
+    harness.wait_for_state(&task.id, TaskState::Running).await;
+    harness.wait_for_state(&other.id, TaskState::Running).await;
+    let before = harness.backend.inner.grants(task.id.as_str()).unwrap();
+    assert!(before.tool_policies.is_none());
+    let other_before =
+        serde_json::to_value(harness.backend.inner.grants(other.id.as_str()).unwrap()).unwrap();
+
+    for (index, entries) in [
+        json!([{"name": "*", "policy": "deny"}]),
+        json!([{"name": "*", "policy": "allow"}]),
+        json!([]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spec["toolPolicies"] = entries.clone();
+        let mut tx = harness.store.engine_tx().await.unwrap();
+        daimyo_store::orgs::upsert(&mut tx, ORG, &spec, index as i64 + 2)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rewritten = harness.backend.replacements.lock().last().cloned();
+                if let Some(file) = rewritten {
+                    let actual = file
+                        .tool_policies
+                        .as_ref()
+                        .map(|policies| serde_json::to_value(&policies.org).unwrap())
+                        .unwrap_or_else(|| json!([]));
+                    if actual == entries && harness.backend.replacements.lock().len() > index {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("org policy reached the running task");
+        assert_eq!(
+            serde_json::to_value(harness.backend.inner.grants(other.id.as_str()).unwrap()).unwrap(),
+            other_before
+        );
+    }
+    let replacements = harness.backend.replacements.lock().clone();
+    assert_eq!(
+        replacements.len(),
+        3,
+        "unchanged policies do not rewrite grants"
+    );
+    for mut file in replacements {
+        assert_eq!(file.task, task.id);
+        file.tool_policies = before.tool_policies.clone();
+        assert_eq!(
+            serde_json::to_value(file).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "credentials and sinks are preserved"
+        );
+    }
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+}
+
+#[tokio::test]
+async fn one_malformed_agent_event_does_not_lose_the_task() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Malformed).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "malformed"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.result, Some(json!({"echo": {"mode": "malformed"}})));
+    assert_eq!(
+        backend.count("locate"),
+        0,
+        "a malformed event does not reattach"
+    );
+    assert!(
+        !harness.progress(&created.id).await.is_empty(),
+        "valid events after the malformed event are relayed"
     );
 }
