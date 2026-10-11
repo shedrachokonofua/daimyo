@@ -146,6 +146,11 @@ renamed="$(render --set cnpg.enabled=true --set secrets.postgresApi=x-api \
 printf '%s\n' "$renamed" | grep -Fqx '  name: x-api' \
   && printf '%s\n' "$renamed" | grep -Fqx '  name: x-engine' \
   || fail "cnpg enabled: role Secrets ignore secrets.postgresApi / postgresEngine"
+# CNPG's CRD does not declare postInitSQL at spec root (only under bootstrap.initdb);
+# a server-side apply of the Cluster is rejected if it is there.
+if render --set cnpg.enabled=true --show-only templates/cnpg.yaml | grep -q 'postInitSQL'; then
+  fail "cnpg: the Cluster renders postInitSQL, which the CNPG CRD rejects at spec root"
+fi
 # The Cluster's managed roles reference the same Secrets.
 cluster="$(render --set cnpg.enabled=true --show-only templates/cnpg.yaml)"
 printf '%s\n' "$cluster" | grep -Fq 'name: daimyo-postgres-api' \

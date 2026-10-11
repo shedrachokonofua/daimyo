@@ -1,11 +1,12 @@
 {{- /* Optional CNPG Cluster daimyo-pg (spec §18.1: 2 instances, S3 backup).
-       Requires the CloudNativePG operator. Role/password management uses
-       `managed.roles`: the operator creates the `daimyo_api` / `daimyo_engine`
-       roles and generates their passwords into the Secrets named in
-       `secrets.postgresApi` / `secrets.postgresEngine` (key `password`),
-       which the server mounts via the config-render initContainer.
-       `postInitSQLRefs` re-applies deploy/dev/initdb.sql semantics
-       idempotently for clusters adopted from an existing database. */ -}}
+       Requires the CloudNativePG operator. `managed.roles` creates the
+       `daimyo_api` / `daimyo_engine` roles. CNPG takes each role's login from
+       a `kubernetes.io/basic-auth` Secret with a `username` (the role name)
+       and a `password`. Those Secrets are `secrets.postgresApi` /
+       `secrets.postgresEngine`: cnpg-role-secrets.yaml renders them with a
+       generated password (kept across upgrades). CNPG does not generate them.
+       The server reads their `password` key via the config-render initContainer.
+       BYPASSRLS for the engine role comes from `managed.roles` (`bypassrls`). */ -}}
 {{- if .Values.cnpg.enabled }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -44,12 +45,6 @@ spec:
         bypassrls: true
         passwordSecret:
           name: {{ .Values.secrets.postgresEngine }}
-  # Idempotent re-application of deploy/dev/initdb.sql semantics (BYPASSRLS
-  # plus the grants migrations expect) for clusters adopted from an existing
-  # database. Inline `postInitSQL`, not `postInitSQLRefs`: the field the
-  # installed CNPG version validates.
-  postInitSQL:
-    - ALTER ROLE daimyo_engine BYPASSRLS;
   {{- if .Values.cnpg.backup.enabled }}
   backup:
     retentionPolicy: {{ .Values.cnpg.backup.retentionPolicy | quote }}
