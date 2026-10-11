@@ -28,7 +28,7 @@ use sqlx::PgConnection;
 
 use crate::engine::{self, WorkflowDeps};
 use crate::error::{conflict, into_problem, invalid_input};
-use crate::launcher::{self, CreateTaskRequest, TaskSnapshot};
+use crate::launcher::{self, CreateTaskRequest, TaskRef, TaskSnapshot};
 
 /// The agent the engine starts to execute a script (§11.5).
 pub const RUNNER_AGENT: &str = "workflow-runner";
@@ -203,9 +203,59 @@ async fn start_runner_attempt(
         .as_ref()
         .ok_or_else(|| into_problem("the workflow is not a script"))?;
     let input = runner_input(run, script);
+    match start_runner_task(deps, run, spec, attempt).await {
+        Ok(started) => {
+            engine::insert_step(
+                conn,
+                run,
+                RUNNER_STEP,
+                RUNNER_STEP,
+                "script",
+                attempt,
+                Some(input),
+                Some(engine::StepTask {
+                    id: started.id.to_string(),
+                    endpoint: "stable".to_owned(),
+                }),
+                None,
+                None,
+            )
+            .await
+        }
+        // A quota refusal waits for the runner's admission timer (§8.2, D-Q1).
+        Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
+            engine::defer_admission(
+                conn,
+                run,
+                RUNNER_STEP,
+                RUNNER_STEP,
+                "script",
+                attempt,
+                &input,
+                None,
+                &problem,
+                None,
+            )
+            .await
+        }
+        Err(problem) => Err(problem),
+    }
+}
+
+/// The runner's task request for attempt `attempt`, carrying the script's input.
+async fn start_runner_task(
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    attempt: i32,
+) -> Result<TaskRef, Problem> {
+    let script = spec
+        .script
+        .as_ref()
+        .ok_or_else(|| into_problem("the workflow is not a script"))?;
+    let input = runner_input(run, script);
     let principal = engine::workflow_principal(run)?;
-    let started = deps
-        .tasks
+    deps.tasks
         .start_task(
             &principal,
             CreateTaskRequest {
@@ -213,29 +263,55 @@ async fn start_runner_attempt(
                 project: run.project.parse().map_err(into_problem)?,
                 agent: AgentName::new(RUNNER_AGENT).map_err(into_problem)?,
                 operation: OperationName::new(RUNNER_OPERATION).map_err(into_problem)?,
-                input: input.clone(),
+                input,
                 endpoint: None,
                 idempotency_key: launcher::idempotency_key(&run.id, RUNNER_STEP, attempt),
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
             },
         )
-        .await?;
-    engine::insert_step(
-        conn,
-        run,
-        RUNNER_STEP,
-        RUNNER_STEP,
-        "script",
-        attempt,
-        Some(input),
-        Some(engine::StepTask {
-            id: started.id.to_string(),
-            endpoint: "stable".to_owned(),
-        }),
-        None,
-        None,
-    )
-    .await
+        .await
+}
+
+/// Retries a pending runner whose admission timer is due (D-Q1). A refusal
+/// that is not a quota is returned, so the run fails with its reason.
+pub(crate) async fn retry_runner(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    spec: &WorkflowSpec,
+    row: &WorkflowStepRow,
+) -> Result<bool, Problem> {
+    if !engine::admission_due(conn, row).await? {
+        return Ok(false);
+    }
+    let script = spec
+        .script
+        .as_ref()
+        .ok_or_else(|| into_problem("the workflow is not a script"))?;
+    let input = runner_input(run, script);
+    match start_runner_task(deps, run, spec, row.attempt).await {
+        Ok(started) => {
+            engine::admit_pending(conn, run, row, started.id.as_str(), "stable").await?;
+            Ok(true)
+        }
+        Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
+            engine::defer_admission(
+                conn,
+                run,
+                RUNNER_STEP,
+                RUNNER_STEP,
+                "script",
+                row.attempt,
+                &input,
+                None,
+                &problem,
+                Some(row),
+            )
+            .await?;
+            Ok(false)
+        }
+        Err(problem) => Err(problem),
+    }
 }
 
 /// Restarts the script after the runner VM died (§11.5 Durability).

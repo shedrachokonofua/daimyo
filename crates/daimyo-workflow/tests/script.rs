@@ -86,6 +86,10 @@ struct FakeInner {
     refused: Vec<String>,
     /// Tasks canceled through [`TaskLauncher::cancel_task`].
     canceled: Vec<String>,
+    /// While set, task admission refuses every new start as over the org's quota (429).
+    quota_full: bool,
+    /// How many starts quota admission refused.
+    quota_refusals: usize,
 }
 
 struct FakeTask {
@@ -109,6 +113,8 @@ impl FakeLauncher {
                 starts: Vec::new(),
                 refused: Vec::new(),
                 canceled: Vec::new(),
+                quota_full: false,
+                quota_refusals: 0,
             }),
         })
     }
@@ -163,6 +169,16 @@ impl FakeLauncher {
             .insert(key.to_owned(), false);
     }
 
+    /// Makes task admission refuse every new start as over the org's quota.
+    fn set_quota_full(&self, full: bool) {
+        self.inner.lock().expect("lock").quota_full = full;
+    }
+
+    /// How many starts quota admission has refused.
+    fn quota_refusals(&self) -> usize {
+        self.inner.lock().expect("lock").quota_refusals
+    }
+
     fn starts(&self) -> Vec<String> {
         self.inner.lock().expect("lock").starts.clone()
     }
@@ -200,6 +216,14 @@ impl TaskLauncher for FakeLauncher {
         }
         let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
+        if inner.quota_full {
+            inner.quota_refusals += 1;
+            return Err(Problem::new(ProblemKind::QuotaExceeded)
+                .with_detail("10 org tasks are active, the limit is 10")
+                .with_extra("limit", json!(10))
+                .with_extra("scope", json!("org"))
+                .with_extra("retry_after", json!(30)));
+        }
         if inner.refused.contains(&key) {
             return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
                 "input does not match the schema of {}",
@@ -897,4 +921,36 @@ async fn a_failed_script_run_carries_the_script_reason() {
         vec![json!("h2 boom")],
         "the run event names it too"
     );
+}
+
+#[tokio::test]
+async fn a_runner_refused_for_quota_starts_when_capacity_frees() {
+    let world = World::new(&[("workflow-runner/job", json!({"done": true}))]).await;
+    world.launcher.set_quota_full(true);
+    world
+        .mirror("quota-run", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("quota-run", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run)
+        .await
+        .expect("first advance");
+    // The refused runner waits as a pending step; the run keeps running.
+    assert_eq!(
+        step_state(&world.store, &run, "script").await,
+        Some(WorkflowStepState::Pending)
+    );
+    assert_eq!(world.launcher.quota_refusals(), 1);
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let row = workflow_runs::get(&mut tx, &run)
+        .await
+        .expect("get")
+        .expect("row");
+    drop(tx);
+    assert_eq!(row.state, WorkflowRunState::Running);
+
+    // Capacity frees and the backoff passes: the runner starts and the script finishes.
+    world.launcher.set_quota_full(false);
+    elapse(&world.store, &run).await;
+    assert_eq!(world.drain(&run, 6).await, WorkflowRunState::Succeeded);
+    assert_eq!(world.launcher.starts().len(), 1);
 }

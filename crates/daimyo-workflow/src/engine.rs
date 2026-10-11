@@ -571,6 +571,13 @@ async fn drive_script(
     if runner.state.is_terminal() {
         return Ok(false);
     }
+    if runner.state == WorkflowStepState::Pending {
+        // A runner the quota refused waits for its admission timer (§8.2).
+        return match script::retry_runner(conn, deps, run, spec, runner).await {
+            Ok(moved) => Ok(moved),
+            Err(problem) => refuse_runner(conn, run, problem).await,
+        };
+    }
     let Some(task_id) = &runner.task_id else {
         return Ok(true);
     };
@@ -771,13 +778,15 @@ fn next_admission_at(
 /// admission again. `pending` is the row a refused retry already holds, or
 /// `None` for the first refusal, which inserts it.
 #[allow(clippy::too_many_arguments)]
-async fn defer_agent(
+pub(crate) async fn defer_admission(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     path: &str,
     step_id: &str,
+    step_type: &str,
     attempt: i32,
-    call: &AgentCall,
+    input: &Value,
+    endpoint: Option<&str>,
     problem: &Problem,
     pending: Option<&WorkflowStepRow>,
 ) -> Result<(), Problem> {
@@ -814,12 +823,12 @@ async fn defer_agent(
             org: run.org_id.clone(),
             step_path: path.to_owned(),
             step_id: step_id.to_owned(),
-            step_type: "agent".to_owned(),
-            input: Some(call.input.clone()),
+            step_type: step_type.to_owned(),
+            input: Some(input.clone()),
             task_id: None,
             approval_id: None,
             timer_id: Some(timer_id),
-            endpoint: call.endpoint.clone(),
+            endpoint: endpoint.map(str::to_owned),
         },
         attempt,
         &error,
@@ -835,13 +844,77 @@ async fn defer_agent(
         &run.workflow,
         &run.id,
         path,
-        "agent",
+        step_type,
         "pending",
         attempt,
         None,
         Some(&error),
     )
     .await
+}
+
+/// Keeps an `agent` step attempt pending after admission refused it for the
+/// org's quota (§8.2); see [`defer_admission`].
+#[allow(clippy::too_many_arguments)]
+async fn defer_agent(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    step_id: &str,
+    attempt: i32,
+    call: &AgentCall,
+    problem: &Problem,
+    pending: Option<&WorkflowStepRow>,
+) -> Result<(), Problem> {
+    defer_admission(
+        conn,
+        run,
+        path,
+        step_id,
+        "agent",
+        attempt,
+        &call.input,
+        call.endpoint.as_deref(),
+        problem,
+        pending,
+    )
+    .await
+}
+
+/// Whether a pending attempt's admission timer has fired or come due.
+pub(crate) async fn admission_due(
+    conn: &mut PgConnection,
+    row: &WorkflowStepRow,
+) -> Result<bool, Problem> {
+    let Some(timer_id) = row.timer_id.as_deref() else {
+        return Ok(false);
+    };
+    let Some(timer) = timers::get(conn, timer_id).await.map_err(into_problem)? else {
+        return Ok(false);
+    };
+    Ok(timer.fired_at.is_some() || timer.due_at <= Utc::now())
+}
+
+/// Starts a pending attempt on `task_id`, which admission accepted on
+/// `endpoint` (§8.2).
+pub(crate) async fn admit_pending(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRow,
+    task_id: &str,
+    endpoint: &str,
+) -> Result<(), Problem> {
+    workflow_steps::admit(
+        conn,
+        &run.id,
+        &row.step_path,
+        row.attempt,
+        task_id,
+        endpoint,
+    )
+    .await
+    .map_err(into_problem)?;
+    emit_step_state(conn, run, row, "running", None, None).await
 }
 
 /// Asks admission again for a `pending` `agent` step once its timer is due
@@ -857,13 +930,7 @@ async fn retry_deferred_agent(
     rows: &[WorkflowStepRow],
     row: &WorkflowStepRow,
 ) -> Result<bool, Problem> {
-    let Some(timer_id) = row.timer_id.as_deref() else {
-        return Ok(false);
-    };
-    let Some(timer) = timers::get(conn, timer_id).await.map_err(into_problem)? else {
-        return Ok(false);
-    };
-    if timer.fired_at.is_none() && timer.due_at > Utc::now() {
+    if !admission_due(conn, row).await? {
         return Ok(false);
     }
     let Some(step) = graph::find_step(spec, &row.step_path) else {
@@ -883,17 +950,7 @@ async fn retry_deferred_agent(
     match start_agent(deps, run, &row.step_path, &call, row.attempt).await {
         Ok(started) => {
             let endpoint = call.endpoint.clone().unwrap_or_else(|| "stable".to_owned());
-            workflow_steps::admit(
-                conn,
-                &run.id,
-                &row.step_path,
-                row.attempt,
-                started.id.as_str(),
-                &endpoint,
-            )
-            .await
-            .map_err(into_problem)?;
-            emit_step_state(conn, run, row, "running", None, None).await?;
+            admit_pending(conn, run, row, started.id.as_str(), &endpoint).await?;
             Ok(true)
         }
         Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
