@@ -1,4 +1,4 @@
-//! Durable task acceptance (§8.7): a pod deleted mid-task resumes from the
+//! Durable task and session acceptance (§8.7, §11a): a pod deleted mid-task resumes from the
 //! journal within `maxResumes` and completes; `onLost: fail` keeps today's
 //! `lost`; an exhausted budget ends `lost`.
 //!
@@ -28,6 +28,7 @@ use daimyo_archive::journal::{MANIFEST_KEY, Manifest};
 use daimyo_authz::Authorizer;
 use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys, S3Upstream, StaticSecrets};
 use daimyo_config::{CompiledOperation, CompiledRevision};
+use daimyo_engine::session::{CreateSession, SendMessage, SessionEngine, Sessions};
 use daimyo_engine::{Admission, AuthzSource, CreateTask, Engine, EngineConfig};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
@@ -36,11 +37,13 @@ use daimyo_store::{Store, task_events};
 use daimyo_types::contract::TaskMessage;
 use daimyo_types::crd::{
     ConfigRef, DurabilitySpec, GrantSpec, ModelGrant, OnLost, OrgSpec, Quotas, Resources,
+    SessionsSpec,
 };
 use daimyo_types::events::TASK_RESUMED_V1;
 use daimyo_types::grants::{GrantsFile, SecretString};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
+use daimyo_types::session::SessionState;
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -196,9 +199,25 @@ async fn rpc(
     seen.lock().expect("lock").push(message.clone());
     let resumed = message.task.resume.is_some();
     let always_crash = message.input.get("mode").and_then(Value::as_str) == Some("always-crash");
+    let grading = message.operation.as_str() == "grade";
+    let feedback = message.input.get("feedback").is_some();
+    let grade = grading.then(|| {
+        let passed = message.input["result"]["echo"].get("feedback").is_some();
+        json!({"passed": passed, "criteria": [{"name": "feedback applied", "passed": passed}]})
+    });
     sse(
         request.id,
-        events(resumed && !always_crash, message.input, stop),
+        events(
+            (resumed
+                || feedback
+                || grading
+                || message.input.get("mode").and_then(Value::as_str) == Some("echo"))
+                && !always_crash,
+            message.input,
+            message.task.session.map(|session| session.turn),
+            grade,
+            stop,
+        ),
     )
 }
 
@@ -210,9 +229,15 @@ async fn rpc(
 fn events(
     completes: bool,
     input: Value,
+    turn: Option<u32>,
+    result: Option<Value>,
     stop: CancellationToken,
 ) -> futures::stream::BoxStream<'static, StreamResult> {
-    let task_id = format!("task-durable-{}", ulid::Ulid::generate());
+    let task_id = format!(
+        "task-durable-{}-{}",
+        turn.unwrap_or(0),
+        ulid::Ulid::generate()
+    );
     let opening = StreamResult::Task(Task {
         kind: KIND_TASK.to_owned(),
         id: task_id.clone(),
@@ -249,7 +274,7 @@ fn events(
     let terminal = status_event(
         &task_id,
         A2aTaskState::Completed,
-        json!({"result": {"echo": input, "resumed": true}}),
+        json!({"result": result.unwrap_or_else(|| json!({"echo": input, "resumed": true}))}),
         true,
     );
     futures::stream::iter([opening, working, terminal]).boxed()
@@ -323,6 +348,14 @@ struct DurableBackend {
     specs: Mutex<std::collections::HashMap<String, Vec<LaunchSpec>>>,
     /// Killed instances a deleted pod still answers for: the URL and the checks left.
     dying: Mutex<std::collections::HashMap<String, (Url, u32)>>,
+    fail_starts: AtomicU64,
+    failed_starts: AtomicU64,
+    hold_starts: AtomicU64,
+    start_entered: tokio::sync::Notify,
+    start_release: tokio::sync::Notify,
+    hold_registered_starts: AtomicU64,
+    start_registered: tokio::sync::Notify,
+    registered_release: tokio::sync::Notify,
 }
 
 impl DurableBackend {
@@ -384,6 +417,26 @@ fn task_of(handle: &Handle) -> Result<String, LaunchError> {
 #[async_trait]
 impl Backend for DurableBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if self
+            .fail_starts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.failed_starts.fetch_add(1, Ordering::SeqCst);
+            return Err(LaunchError::Handle("scripted relaunch failure".to_owned()));
+        }
+        if self
+            .hold_starts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.start_entered.notify_one();
+            self.start_release.notified().await;
+        }
         let seen = Arc::clone(&self.seen);
         let instance = spawn_agent(seen).await;
         let task = spec.task.id.to_string();
@@ -402,6 +455,16 @@ impl Backend for DurableBackend {
             .entry(task.clone())
             .or_default()
             .push(spec.clone());
+        if self
+            .hold_registered_starts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.start_registered.notify_one();
+            self.registered_release.notified().await;
+        }
         Ok((Handle(serde_json::json!({ "task": task, "url": url })), url))
     }
 
@@ -698,7 +761,7 @@ async fn seed_agent(
             s3: None,
         }],
         sandboxes: Vec::new(),
-        calls: Vec::new(),
+        calls: vec!["grader.grade".to_owned()],
         durability,
         tool_policies: None,
         config: Some(ConfigRef {
@@ -709,21 +772,50 @@ async fn seed_agent(
         content_hash: format!("hash-{AGENT}"),
         memory: Vec::new(),
     };
-    let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
     daimyo_store::agents::upsert(
         conn,
         org.as_str(),
         project.as_str(),
         AGENT,
-        &json!({}),
+        &serde_json::to_value(daimyo_types::crd::AgentSpec {
+            project: project.clone(),
+            description: None,
+            contract: compiled.contract.clone(),
+            image: Some(compiled.image.clone()),
+            harness: None,
+            resources: compiled.resources.clone(),
+            operations: Vec::new(),
+            config: compiled.config.clone(),
+            grants: Vec::new(),
+            sandboxes: Vec::new(),
+            calls: Vec::new(),
+            durability: compiled.durability,
+            triggers: Vec::new(),
+            schedules: Vec::new(),
+            endpoints: Default::default(),
+            sessions: Some(SessionsSpec {
+                enabled: true,
+                idle_ttl: Some(daimyo_types::crd::Duration::parse("600s").unwrap()),
+                max_lifetime: Some(daimyo_types::crd::Duration::parse("86400s").unwrap()),
+            }),
+            memory: Vec::new(),
+        })
+        .expect("session-enabled agent spec"),
         1,
         daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("agent");
-    daimyo_store::revisions::insert(conn, org.as_str(), AGENT, "r-1", "hash-marrow", &compiled)
-        .await
-        .expect("revision");
+    daimyo_store::revisions::insert(
+        conn,
+        org.as_str(),
+        AGENT,
+        "r-1",
+        "hash-marrow",
+        &serde_json::to_value(&compiled).expect("compiled revision serializes"),
+    )
+    .await
+    .expect("revision");
     daimyo_store::revisions::set_ready(conn, org.as_str(), AGENT, "r-1", true, &json!([]))
         .await
         .expect("ready");
@@ -1276,4 +1368,919 @@ async fn a_transient_journal_read_failure_is_retried_then_resumes() {
         .map(|call| call.id.as_str())
         .collect();
     assert_eq!(named, ["t1"], "the call the crash interrupted is named");
+}
+
+impl Rig {
+    fn session_request(&self, message: Option<Value>) -> CreateSession {
+        CreateSession {
+            org: self.org.clone(),
+            project: self.project.clone(),
+            agent: AgentName::new(AGENT).unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            endpoint: None,
+            idle_ttl: None,
+            max_lifetime: None,
+            message,
+            idempotency_key: ulid::Ulid::generate().to_string(),
+            trigger: TriggerKind::Api,
+            outcome: None,
+        }
+    }
+
+    async fn session_row(&self, id: &SessionId) -> daimyo_store::sessions::SessionRow {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        let row = daimyo_store::sessions::get(&mut tx, id)
+            .await
+            .expect("session")
+            .expect("session row");
+        tx.commit().await.expect("commit");
+        row
+    }
+
+    async fn wait_session(&self, id: &SessionId, state: SessionState) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let row = self.session_row(id).await;
+            if row.state == state {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session stuck in {:?}",
+                row.state
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_delivery(&self, id: &TaskId, count: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if self
+                .seen()
+                .iter()
+                .filter(|message| &message.task.id == id)
+                .count()
+                >= count
+            {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "turn not delivered");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn send_turn(&self, service: &Sessions, id: &SessionId, input: Value) -> TaskId {
+        service
+            .send(
+                &self.principal(),
+                id,
+                &SendMessage {
+                    input,
+                    interrupt: false,
+                    idempotency_key: ulid::Ulid::generate().to_string(),
+                    trigger: TriggerKind::Api,
+                    files: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .await
+            .expect("queued turn")
+            .task
+            .id
+    }
+}
+
+fn start_session_engine(
+    deps: Arc<daimyo_engine::EngineDeps>,
+) -> (JoinHandle<()>, CancellationToken) {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    (
+        tokio::spawn(async move { SessionEngine::new(deps).run(token).await }),
+        shutdown,
+    )
+}
+
+/// Prior-turn open calls must not become replay guards for the interrupted turn.
+async fn plant_session_journal(id: &SessionId, current_turn: u32) -> String {
+    let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, id.as_str());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let segments = [
+        (
+            1,
+            vec![
+                json!({"sequence": 1, "event": {"type": "tool_call", "id": "earlier", "name": "shell", "args": {}, "server": "tools"}}),
+            ],
+        ),
+        (
+            current_turn,
+            vec![
+                json!({"sequence": 2, "event": {"type": "tool_call", "id": "current-a", "name": "shell", "args": {"command": "true"}, "server": "tools"}}),
+                json!({"sequence": 3, "event": {"type": "tool_call", "id": "closed", "name": "deploy", "args": {}, "server": "tools"}}),
+            ],
+        ),
+        (
+            current_turn,
+            vec![
+                json!({"sequence": 4, "event": {"type": "tool_result", "id": "closed", "ok": true, "summary": "done"}}),
+                json!({"sequence": 5, "event": {"type": "tool_call", "id": "current-b", "name": "deploy", "args": {"target": "prod"}, "server": "tools"}}),
+            ],
+        ),
+    ];
+    let mut planted = Vec::new();
+    for (turn, mut lines) in segments {
+        for line in &mut lines {
+            line["turn"] = json!(turn);
+        }
+        let first = lines[0]["sequence"].as_u64().unwrap();
+        let last = lines.last().unwrap()["sequence"].as_u64().unwrap();
+        let key = format!("{prefix}events-{first:012}.jsonl");
+        let body = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        daimyo_archive::journal::write_object(&stores, BUCKET, &key, bytes::Bytes::from(body))
+            .await
+            .expect("session segment");
+        planted.push(daimyo_archive::journal::Segment {
+            key,
+            first_sequence: first,
+            last_sequence: last,
+            turn: Some(turn),
+        });
+    }
+    let manifest = Manifest {
+        version: 1,
+        last_sequence: 5,
+        segments: planted,
+        chains: vec![daimyo_archive::journal::Chain {
+            generation: 1,
+            base: daimyo_archive::journal::StateObject {
+                key: format!("{prefix}state/base-1.tar.zst"),
+                bytes: 1,
+                sha256: "00".to_owned(),
+                turn: Some(1),
+                deleted: Vec::new(),
+            },
+            increments: vec![daimyo_archive::journal::StateObject {
+                key: format!("{prefix}state/increment-2.tar.zst"),
+                bytes: 1,
+                sha256: "01".to_owned(),
+                turn: Some(current_turn),
+                deleted: Vec::new(),
+            }],
+        }],
+        updated: Utc::now().to_rfc3339(),
+    };
+    daimyo_archive::journal::write_object(
+        &stores,
+        BUCKET,
+        &format!("{prefix}{MANIFEST_KEY}"),
+        bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+    )
+    .await
+    .expect("session manifest");
+    prefix
+}
+
+async fn session_resume_completes(fail_relaunch_once: bool) {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let first = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    assert_eq!(rig.terminal(&first).await.state, TaskState::Succeeded);
+    let interrupted = rig
+        .send_turn(&service, &created.id, json!({"turn": 2}))
+        .await;
+    rig.wait_for_state(&interrupted, TaskState::Running).await;
+    rig.wait_delivery(&interrupted, 1).await;
+    let prefix = plant_session_journal(&created.id, 2).await;
+    let next = rig
+        .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 3}))
+        .await;
+    assert_eq!(
+        rig.row(&next).await.state,
+        TaskState::Pending,
+        "next turn cannot run concurrently"
+    );
+    if fail_relaunch_once {
+        rig.backend.fail_starts.store(1, Ordering::SeqCst);
+    }
+    rig.backend.kill(created.id.as_str());
+    let finished = rig.terminal(&interrupted).await;
+    assert_eq!(finished.state, TaskState::Succeeded);
+    assert_eq!(finished.resumes_used, 1);
+    assert_eq!(
+        finished.result.as_ref().unwrap()["echo"],
+        json!({"turn": 2})
+    );
+    assert_eq!(rig.terminal(&next).await.state, TaskState::Succeeded);
+    rig.wait_session(&created.id, SessionState::Hot).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+
+    let seen = rig.seen();
+    assert_eq!(
+        seen.len(),
+        4,
+        "first, interrupted, resumed and next deliveries only"
+    );
+    let turns: Vec<_> = seen
+        .iter()
+        .map(|message| message.task.session.as_ref().unwrap().turn)
+        .collect();
+    assert_eq!(turns, [1, 2, 2, 3]);
+    assert!(
+        seen[2].task.session.as_ref().unwrap().resumed,
+        "the interrupted same turn carries the resumed session context"
+    );
+    assert!(
+        !seen[3].task.session.as_ref().unwrap().resumed,
+        "the queued next turn starts normally on the now-hot pod"
+    );
+    assert_eq!(seen[1].task.id, interrupted);
+    assert_eq!(
+        seen[2].task.id, interrupted,
+        "resume does not create a new task"
+    );
+    assert_eq!(seen[3].task.id, next);
+    assert!(seen[0].task.resume.is_none());
+    assert!(seen[1].task.resume.is_none());
+    assert!(
+        seen[3].task.resume.is_none(),
+        "resume context is not leaked into the next turn"
+    );
+    let resume = seen[2].task.resume.as_ref().expect("resume context");
+    assert_eq!(resume.last_event, 5);
+    assert_eq!(resume.journal, prefix);
+    assert_eq!(
+        resume
+            .interrupted
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect::<Vec<_>>(),
+        ["current-a", "current-b"]
+    );
+    assert_eq!(resume.interrupted[0].args, json!({"command": "true"}));
+    assert_eq!(resume.interrupted[1].args, json!({"target": "prod"}));
+    assert!(
+        resume
+            .interrupted
+            .iter()
+            .all(|call| call.server.as_deref() == Some("tools"))
+    );
+    let events = rig.events(&interrupted).await;
+    let resumed: Vec<_> = events
+        .iter()
+        .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+        .collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].event.data["attempt"], json!(1));
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 2, "next turn reuses the hot resumed pod");
+    let restore = specs[1].journal_restore.as_ref().expect("restore chain");
+    assert_eq!(restore.objects.len(), 2);
+    assert!(
+        restore
+            .manifest
+            .path()
+            .ends_with(&format!("{prefix}{MANIFEST_KEY}")),
+        "restore manifest belongs to this session journal"
+    );
+    assert!(
+        restore.objects[0]
+            .path()
+            .ends_with(&format!("{prefix}state/base-1.tar.zst")),
+        "the restore chain starts with the session base"
+    );
+    assert!(
+        restore.objects[1]
+            .path()
+            .ends_with(&format!("{prefix}state/increment-2.tar.zst")),
+        "the restore chain applies the increment after the base"
+    );
+    assert!(specs[1].workspace_readonly_in_sidecar);
+    let sink = specs[1].grants.journal.as_ref().expect("journal sink");
+    assert_eq!(sink.prefix, prefix);
+    assert_eq!(sink.start_sequence, 6);
+    assert_eq!(sink.resume_guard, resume.interrupted);
+    assert_eq!(
+        rig.backend.failed_starts.load(Ordering::SeqCst),
+        u64::from(fail_relaunch_once)
+    );
+}
+
+#[tokio::test]
+async fn a_session_pod_deleted_mid_turn_resumes_same_task_and_serializes_next_turn() {
+    session_resume_completes(false).await;
+}
+
+#[tokio::test]
+async fn a_session_relaunch_failure_retries_the_persisted_resume_intent_once() {
+    session_resume_completes(true).await;
+}
+
+#[tokio::test]
+async fn a_session_resume_budget_exhausted_ends_lost_and_cold_without_a_third_pod() {
+    let rig = Rig::new(resume_durable(Some(1))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let task = rig
+        .send_turn(&service, &created.id, json!({"mode": "always-crash"}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    plant_session_journal(&created.id, 1).await;
+    rig.backend.kill(created.id.as_str());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while rig.seen().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "resumed turn was not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&task).await;
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.resumes_used, 1);
+    rig.wait_session(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    assert_eq!(rig.backend.specs(created.id.as_str()).len(), 2);
+    assert_eq!(rig.seen().len(), 2);
+    assert_eq!(
+        rig.events(&task)
+            .await
+            .iter()
+            .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+            .count(),
+        1
+    );
+    assert!(rig.session_row(&created.id).await.pod_handle.is_none());
+}
+
+#[tokio::test]
+async fn session_on_lost_fail_and_no_durability_leave_the_turn_lost_and_session_cold() {
+    for durability in [
+        Some(DurabilitySpec {
+            on_lost: OnLost::Fail,
+            max_resumes: Some(3),
+        }),
+        None,
+    ] {
+        let rig = Rig::new(durability).await;
+        let deps = rig.deps(Duration::from_secs(30));
+        let service = Sessions::new(deps.clone());
+        let created = service
+            .create(&rig.principal(), &rig.session_request(None))
+            .await
+            .expect("session");
+        let task = rig
+            .send_turn(&service, &created.id, json!({"turn": 1}))
+            .await;
+        let (engine, shutdown) = start_session_engine(deps);
+        rig.wait_for_state(&task, TaskState::Running).await;
+        rig.wait_delivery(&task, 1).await;
+        rig.backend.kill(created.id.as_str());
+        let row = rig.terminal(&task).await;
+        assert_eq!(row.state, TaskState::Lost);
+        assert_eq!(row.resumes_used, 0);
+        rig.wait_session(&created.id, SessionState::Cold).await;
+        shutdown.cancel();
+        engine.await.expect("session engine stops");
+        assert_eq!(rig.backend.specs(created.id.as_str()).len(), 1);
+        assert_eq!(rig.seen().len(), 1);
+        assert!(
+            !rig.events(&task)
+                .await
+                .iter()
+                .any(|event| event.event.r#type == TASK_RESUMED_V1)
+        );
+        assert!(rig.session_row(&created.id).await.pod_handle.is_none());
+    }
+}
+
+/// A replica can die after committing the recovery intent but before creating
+/// its replacement pod. Adoption must finish that same intent, not spend twice.
+#[tokio::test]
+async fn a_session_replica_crash_during_relaunch_adopts_the_same_resume_intent() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(2));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let task = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    let prefix = plant_session_journal(&created.id, 1).await;
+    rig.backend.hold_starts.store(1, Ordering::SeqCst);
+    rig.backend.kill(created.id.as_str());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.backend.start_entered.notified(),
+    )
+    .await
+    .expect("replacement start reached the barrier");
+    let intent = rig.row(&task).await;
+    assert_eq!(intent.state, TaskState::Running);
+    assert_eq!(intent.resumes_used, 1);
+    assert!(
+        intent.a2a_task_id.is_none(),
+        "old A2A task id is cleared before relaunch"
+    );
+    assert!(rig.session_row(&created.id).await.pod_handle.is_none());
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        1,
+        "no replacement pod started yet"
+    );
+    assert_eq!(
+        rig.events(&task)
+            .await
+            .iter()
+            .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+            .count(),
+        1
+    );
+
+    // Dropping the replica's JoinSet aborts the blocked supervisor as a crash
+    // would. The replacement replica has a distinct id and adopts its lease.
+    engine.abort();
+    assert!(
+        engine
+            .await
+            .expect_err("replica was aborted")
+            .is_cancelled()
+    );
+    shutdown.cancel();
+    rig.backend.start_release.notify_one();
+    let (replacement, replacement_shutdown) =
+        start_session_engine(rig.deps(Duration::from_secs(2)));
+    let row = rig.terminal(&task).await;
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.resumes_used, 1);
+    rig.wait_session(&created.id, SessionState::Hot).await;
+    replacement_shutdown.cancel();
+    replacement.await.expect("replacement engine stops");
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].task.id, task);
+    assert_eq!(seen[1].task.id, task);
+    let resume = seen[1]
+        .task
+        .resume
+        .as_ref()
+        .expect("adopted resume context");
+    assert_eq!(resume.journal, prefix);
+    assert_eq!(resume.last_event, 5);
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        2,
+        "only one replacement pod launched"
+    );
+    let resumed = rig
+        .events(&task)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+        .collect::<Vec<_>>();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].event.data["attempt"], json!(1));
+}
+
+/// A newly opened turn can lose its pod before the sidecar's first journal
+/// flush; recovery still continues the turn with an empty recovery point.
+#[tokio::test]
+async fn a_session_pod_lost_before_its_first_journal_flush_resumes_the_same_task() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let task = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    // Deliberately do not plant a manifest or saved workspace.
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&task).await;
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(row.resumes_used, 1);
+    rig.wait_session(&created.id, SessionState::Hot).await;
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].task.id, task);
+    assert_eq!(seen[1].task.id, task);
+    assert!(seen[0].task.resume.is_none());
+    let resume = seen[1]
+        .task
+        .resume
+        .as_ref()
+        .expect("empty recovery context");
+    assert_eq!(resume.last_event, 0);
+    assert!(resume.interrupted.is_empty());
+    let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, created.id.as_str());
+    assert_eq!(resume.journal, prefix);
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 2);
+    assert!(specs[1].journal_restore.is_none());
+    assert!(specs[1].restore.is_none());
+    let sink = specs[1].grants.journal.as_ref().expect("new journal sink");
+    assert_eq!(sink.prefix, prefix);
+    assert_eq!(sink.start_sequence, 1);
+    assert!(sink.resume_guard.is_empty());
+    let resumed = rig
+        .events(&task)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+        .collect::<Vec<_>>();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].event.data["attempt"], json!(1));
+}
+
+/// Closing a session while its replacement pod starts must not resurrect the
+/// canceled turn or retain the newly launched pod.
+#[tokio::test]
+async fn closing_a_session_during_resume_launch_does_not_redeliver_the_canceled_turn() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let task = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    plant_session_journal(&created.id, 1).await;
+    rig.backend.hold_starts.store(1, Ordering::SeqCst);
+    rig.backend.kill(created.id.as_str());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.backend.start_entered.notified(),
+    )
+    .await
+    .expect("replacement start reached the barrier");
+    assert_eq!(rig.row(&task).await.resumes_used, 1);
+    let closed = service
+        .close(&rig.principal(), &created.id)
+        .await
+        .expect("closed while starting");
+    assert_eq!(closed.state, SessionState::Closed);
+    assert_eq!(rig.terminal(&task).await.state, TaskState::Canceled);
+    rig.backend.start_release.notify_one();
+    // Wait for both the actual replacement launch and its disposal, so an
+    // assertion cannot pass just because the blocked launch has not run yet.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let launched = rig.backend.specs(created.id.as_str()).len() == 2;
+        let gone = !rig
+            .backend
+            .agents
+            .lock()
+            .expect("backend lock")
+            .contains_key(created.id.as_str());
+        if launched && gone {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "closed session retained its replacement pod"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
+    let row = rig.row(&task).await;
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.resumes_used, 1);
+    let session = rig.session_row(&created.id).await;
+    assert_eq!(session.state, SessionState::Closed);
+    assert!(session.pod_handle.is_none());
+    assert_eq!(rig.seen().len(), 1, "the canceled turn was never resent");
+    assert_eq!(rig.backend.specs(created.id.as_str()).len(), 2);
+    assert_eq!(
+        rig.events(&task)
+            .await
+            .iter()
+            .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+            .count(),
+        1
+    );
+}
+
+async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &ProjectName) {
+    let compiled = daimyo_config::CompiledRevision {
+        image: "registry.example/grader@sha256:4f".to_owned(),
+        harness: None,
+        contract: "v1".to_owned(),
+        operations: vec![CompiledOperation {
+            name: OperationName::new("grade").unwrap(),
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object", "required": ["passed", "criteria"]}),
+            deadline: None,
+        }],
+        resources: Resources {
+            cpu: "1".into(),
+            memory: "2Gi".into(),
+            workspace: "4Gi".into(),
+        },
+        grants: Vec::new(),
+        sandboxes: Vec::new(),
+        calls: Vec::new(),
+        tool_policies: None,
+        durability: None,
+        config: Some(ConfigRef {
+            bundle: "marrow".into(),
+            version: 7,
+        }),
+        config_contents: json!({}),
+        content_hash: "hash-grader".into(),
+        memory: Vec::new(),
+    };
+    daimyo_store::agents::upsert(
+        conn,
+        org.as_str(),
+        project.as_str(),
+        "grader",
+        &json!({}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("grader agent");
+    daimyo_store::revisions::insert(
+        conn,
+        org.as_str(),
+        "grader",
+        "r-1",
+        "hash-grader",
+        &serde_json::to_value(&compiled).unwrap(),
+    )
+    .await
+    .expect("grader revision");
+    daimyo_store::revisions::set_ready(conn, org.as_str(), "grader", "r-1", true, &json!([]))
+        .await
+        .expect("grader ready");
+    daimyo_store::endpoints::upsert(conn, org.as_str(), "grader", "stable", "r-1", None, None)
+        .await
+        .expect("grader endpoint");
+}
+
+#[tokio::test]
+async fn a_resumed_session_turn_outcome_retry_does_not_repeat_task_resume() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    seed_grader(&mut tx, &rig.org, &rig.project).await;
+    tx.commit().await.expect("grader seeded");
+    let mut deps = rig.deps(Duration::from_secs(30));
+    Arc::get_mut(&mut deps).expect("unshared deps").authz = Arc::new(BaselineAuthz(Arc::new(
+        Authorizer::new(&[("org-task-invoke".to_owned(),
+            "permit(principal is Task, action == Action::\"agent::invoke\", resource is Operation);".to_owned())])
+            .expect("grader invocation policy"),
+    )));
+    let service = Sessions::new(deps.clone());
+    let mut request = rig.session_request(None);
+    request.max_lifetime = Some(Duration::from_secs(3600));
+    let created = service
+        .create(&rig.principal(), &request)
+        .await
+        .expect("session");
+    let task = service
+        .send(
+            &rig.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"turn": 1}),
+                interrupt: false,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: TriggerKind::Api,
+                files: Vec::new(),
+                outcome: Some(daimyo_types::outcome::ResolvedOutcome {
+                    rubric: "apply grader feedback".to_owned(),
+                    grader: daimyo_types::outcome::GraderRef {
+                        project: rig.project.clone(),
+                        agent: AgentName::new("grader").unwrap(),
+                        operation: OperationName::new("grade").unwrap(),
+                    },
+                    max_iterations: 3,
+                    iteration: 0,
+                    caller: None,
+                    progress_before: 0,
+                }),
+            },
+        )
+        .await
+        .expect("outcome turn queued")
+        .task
+        .id;
+    let (session_engine, shutdown) = start_session_engine(deps.clone());
+    let task_shutdown = CancellationToken::new();
+    let task_token = task_shutdown.clone();
+    let task_engine = tokio::spawn(async move { Engine::new(deps).run(task_token).await });
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    plant_session_journal(&created.id, 1).await;
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&task).await;
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    assert_eq!(row.resumes_used, 1);
+    rig.wait_session(&created.id, SessionState::Hot).await;
+    shutdown.cancel();
+    task_shutdown.cancel();
+    session_engine.await.expect("session engine stops");
+    task_engine.await.expect("task engine stops");
+    let messages = rig
+        .seen()
+        .into_iter()
+        .filter(|message| message.task.id == task)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages.len(),
+        3,
+        "fresh delivery, recovery and outcome feedback delivery"
+    );
+    assert!(messages[0].task.resume.is_none());
+    assert!(messages[1].task.resume.is_some());
+    assert!(
+        messages[2].task.resume.is_none(),
+        "ACK consumed the durable recovery context"
+    );
+    assert!(
+        messages[2].input.get("feedback").is_some(),
+        "the third delivery is an outcome retry"
+    );
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        2,
+        "outcome retry stays in recovered pod"
+    );
+    let resumed = rig
+        .events(&task)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+        .collect::<Vec<_>>();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].event.data["attempt"], json!(1));
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    let grades = daimyo_store::grades::list(&mut tx, &task)
+        .await
+        .expect("grades");
+    tx.commit().await.expect("commit");
+    assert_eq!(grades.len(), 2);
+    assert!(!grades[0].passed);
+    assert!(grades[1].passed);
+}
+
+/// Models the crash window after pod registration but before saving the exact
+/// delivery message: the next replica rebuilds recovery context on the live pod.
+#[tokio::test]
+async fn a_live_session_replacement_before_message_save_rebuilds_resume_on_adoption() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(2));
+    let service = Sessions::new(deps.clone());
+    let created = service
+        .create(&rig.principal(), &rig.session_request(None))
+        .await
+        .expect("session");
+    let task = rig
+        .send_turn(&service, &created.id, json!({"turn": 1}))
+        .await;
+    let (engine, shutdown) = start_session_engine(deps);
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.wait_delivery(&task, 1).await;
+    let prefix = plant_session_journal(&created.id, 1).await;
+    rig.backend
+        .hold_registered_starts
+        .store(1, Ordering::SeqCst);
+    rig.backend.kill(created.id.as_str());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.backend.start_registered.notified(),
+    )
+    .await
+    .expect("replacement pod is live at the registration barrier");
+    let specs = rig.backend.specs(created.id.as_str());
+    assert_eq!(specs.len(), 2);
+    let url = rig
+        .backend
+        .agents
+        .lock()
+        .expect("backend lock")
+        .get(created.id.as_str())
+        .expect("live replacement")
+        .url
+        .clone();
+    let handle = json!({"task": created.id.as_str(), "url": url});
+    // The backend barrier precedes returning the handle. Persist its captured
+    // handle explicitly to model the supervisor's committed registration,
+    // leaving its exact-message save and acknowledgement unexecuted.
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    daimyo_store::sessions::set_pod_handle(&mut tx, &created.id, Some(&handle))
+        .await
+        .expect("register live replacement");
+    daimyo_store::sessions::set_grants_expires_at(
+        &mut tx,
+        &created.id,
+        Some(Utc::now() + chrono::Duration::hours(1)),
+    )
+    .await
+    .expect("registered grants expiry");
+    tx.commit().await.expect("registration committed");
+    let intent = rig.row(&task).await;
+    assert_eq!(intent.state, TaskState::Running);
+    assert_eq!(intent.resumes_used, 1);
+    assert!(intent.a2a_task_id.is_none());
+    assert_eq!(
+        rig.seen().len(),
+        1,
+        "no delivery reached the live replacement yet"
+    );
+    engine.abort();
+    assert!(
+        engine
+            .await
+            .expect_err("replica was aborted")
+            .is_cancelled()
+    );
+    shutdown.cancel();
+    rig.backend.registered_release.notify_one();
+    assert!(
+        rig.backend
+            .locate(&Handle(handle))
+            .await
+            .expect("locate")
+            .is_some()
+    );
+    let (replacement, replacement_shutdown) =
+        start_session_engine(rig.deps(Duration::from_secs(2)));
+    let row = rig.terminal(&task).await;
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    assert_eq!(row.resumes_used, 1);
+    rig.wait_session(&created.id, SessionState::Hot).await;
+    replacement_shutdown.cancel();
+    replacement.await.expect("replacement replica stops");
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].task.id, task);
+    let resume = seen[1]
+        .task
+        .resume
+        .as_ref()
+        .expect("rebuilt recovery context");
+    assert_eq!(resume.last_event, 5);
+    assert_eq!(resume.journal, prefix);
+    assert_eq!(
+        resume.interrupted,
+        specs[1]
+            .grants
+            .journal
+            .as_ref()
+            .expect("recovery sink")
+            .resume_guard,
+        "adoption preserves the entire interrupted call list"
+    );
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        2,
+        "adoption reuses the live replacement"
+    );
+    let resumed = rig
+        .events(&task)
+        .await
+        .into_iter()
+        .filter(|event| event.event.r#type == TASK_RESUMED_V1)
+        .collect::<Vec<_>>();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].event.data["attempt"], json!(1));
 }

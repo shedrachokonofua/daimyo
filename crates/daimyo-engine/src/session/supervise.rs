@@ -20,7 +20,7 @@ use daimyo_launcher::Handle;
 use daimyo_store::{revisions, sessions, tasks};
 use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
-    env, ports,
+    TaskResume, env, ports,
 };
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::ids::{
@@ -58,6 +58,8 @@ enum Delivery {
 struct SessionDelivery {
     resumed: bool,
     message: Option<TaskMessage>,
+    #[serde(default)]
+    durable_resume_pending: bool,
 }
 
 /// Whether a turn ended or keeps running on its pod (§6.4).
@@ -288,6 +290,9 @@ struct Guard {
     adopt: Vec<tasks::TaskRow>,
     /// Replayed agent events a reattach skips, those already stored (§8.5).
     replay_skip: u64,
+    /// Persisted resume intent awaiting a replacement pod.
+    resume_turn: Option<tasks::TaskRow>,
+    resume: Option<TaskResume>,
 }
 
 impl Guard {
@@ -321,6 +326,8 @@ impl Guard {
             inputs_loaded: None,
             adopt: Vec::new(),
             replay_skip: 0,
+            resume_turn: None,
+            resume: None,
         })
     }
 
@@ -399,6 +406,7 @@ impl Guard {
     /// `None` when the pod could not start: the session is cold then (see
     /// [`Self::fail_start`]) and this supervisor is done.
     async fn ensure_pod(&mut self) -> Result<Option<url::Url>, String> {
+        self.resume = None;
         if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
             match self.deps.backend.locate(&handle).await {
                 Ok(Some(url)) => {
@@ -408,11 +416,14 @@ impl Guard {
                     return Ok(Some(url));
                 }
                 Ok(None) => {
-                    // A vanished pod ends its turns lost. With nothing queued
-                    // behind them the session goes cold instead of relaunching
-                    // a pod no turn needs (D-K2-4, §11a.2); the next message
-                    // warms it from its last saved state.
-                    let cold = self.lose_inflight().await?;
+                    // Durable turns resume first (§8.7); otherwise apply the
+                    // established lost/cold behavior (D-K2-4).
+                    let resuming = self.prepare_resume().await?;
+                    let cold = if resuming {
+                        false
+                    } else {
+                        self.lose_inflight().await?
+                    };
                     // What is left of a failed pod (the pod object, its
                     // grants Secret) goes before the relaunch reuses the
                     // names; its grants are revoked once the new pod is up.
@@ -428,19 +439,8 @@ impl Guard {
                 Err(err) => return Err(err.to_string()),
             }
         }
-        let (set, grants_expire) = match self.mint_set().await {
-            Ok(minted) => minted,
-            // The broker rolled back what it minted; a mint failure is a
-            // start failure, retried like one and then failing the turns.
-            Err(err) if self.failed + 1 < START_ATTEMPTS => {
-                return Err(format!("minting the session's grants failed: {err}"));
-            }
-            Err(err) => {
-                self.fail_start(&format!("minting the session's grants failed: {err}"))
-                    .await?;
-                return Ok(None);
-            }
-        };
+        // A missing handle with pending intent is not another pod loss.
+        self.recover_resume().await?;
         let journal_manifest = self.journal_manifest().await;
         let journal_restore = match &journal_manifest {
             Some(manifest) => {
@@ -454,6 +454,9 @@ impl Guard {
             }
             None => None,
         };
+        if let Some(turn) = &self.resume_turn {
+            self.resume = Some(self.resume_context(turn, journal_manifest.as_ref()).await?);
+        }
         // A fork restores its copied journal chain; otherwise the saved
         // workspace snapshot remains the cold path (§11a.2, §8.7).
         let restore = if journal_restore.is_some() {
@@ -463,7 +466,34 @@ impl Guard {
         };
         let resumed = restore.is_some() || journal_restore.is_some();
         let (inputs, presigned) = self.next_turn_inputs().await?;
+        let (set, grants_expire) = match self.mint_set().await {
+            Ok(minted) => minted,
+            // The broker rolled back what it minted; a mint failure is a
+            // start failure, retried like one and then failing the turns.
+            Err(err) if self.failed + 1 < START_ATTEMPTS => {
+                return Err(format!("minting the session's grants failed: {err}"));
+            }
+            Err(err) => {
+                self.fail_start(&format!("minting the session's grants failed: {err}"))
+                    .await?;
+                return Ok(None);
+            }
+        };
         let set = self.with_journal_sink(set, &journal_manifest).await;
+        if set.file.journal.is_none()
+            && self
+                .resume
+                .as_ref()
+                .is_some_and(|resume| !resume.interrupted.is_empty())
+        {
+            let error = "session resume replay guard cannot be armed";
+            if self.failed + 1 >= START_ATTEMPTS {
+                self.fail_start(error).await?;
+                return Ok(None);
+            }
+            self.tear_down().await;
+            return Err(error.to_owned());
+        }
         // The memory mounts are resolved here for the same reason as they are
         // for a task: a store may have gained documents since the session was
         // opened, and a relaunch fetches the versions current now (§11c.3).
@@ -510,19 +540,39 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
+        let (state, owner): (String, Option<String>) =
+            sqlx::query_as("SELECT state, lease_owner FROM sessions WHERE id = $1 FOR UPDATE")
+                .bind(session.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        if state != "hot" || owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
+            drop(tx);
+            if state == "closed" {
+                self.row.pod_handle = Some(handle.0);
+                self.tear_down().await;
+                return Ok(None);
+            }
+            return Err("session lost its hot lease during pod launch".to_owned());
+        }
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
             .await
             .map_err(|e| e.to_string())?;
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(turn) = sessions::next_pending_turn(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        let queued = if self.resume_turn.is_none() {
+            sessions::next_pending_turn(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        if let Some(turn) = queued {
             let context = serde_json::to_value(SessionDelivery {
                 resumed,
                 message: None,
+                durable_resume_pending: false,
             })
             .map_err(|e| e.to_string())?;
             sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
@@ -537,6 +587,7 @@ impl Guard {
         self.row.grants_expires_at = Some(grants_expire);
         self.inputs_loaded = inputs;
         self.resumed = resumed;
+        self.adopt.extend(self.resume_turn.take());
         // The pod read its grants at start: whatever an earlier pod of this
         // session held is superseded now.
         self.grants_set = Some(set.id);
@@ -558,6 +609,28 @@ impl Guard {
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
         let task = turn.task_id().map_err(|e| e.to_string())?;
+        if delivery == Delivery::Adopt {
+            // Readiness and grant maintenance can outlive a close or cancel.
+            // Do not deliver the stale pre-launch turn snapshot.
+            self.reload().await?;
+            if self.row.state != SessionState::Hot {
+                return Ok(());
+            }
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            turn = tasks::get(&mut tx, &task)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("turn {task} disappeared"))?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            if turn.state.is_terminal() {
+                return Ok(());
+            }
+        }
         let events = turn_events(&turn)?;
         let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
         if delivery == Delivery::Adopt && turn.state == TaskState::Canceling {
@@ -659,13 +732,18 @@ impl Guard {
             .transpose()
             .map_err(|e| e.to_string())?;
         let resumed = resumed || saved.as_ref().is_some_and(|saved| saved.resumed);
+        let durable_resume_pending = saved
+            .as_ref()
+            .is_some_and(|saved| saved.durable_resume_pending);
         let message = match saved.and_then(|saved| saved.message) {
             Some(message) => message,
             None => self.turn_message(turn, resumed).await?,
         };
+        self.resume = None;
         let context = serde_json::to_value(SessionDelivery {
             resumed,
             message: Some(message.clone()),
+            durable_resume_pending,
         })
         .map_err(|e| e.to_string())?;
         let mut tx = self
@@ -717,8 +795,11 @@ impl Guard {
             None => return Err("the resubscribe ended before its opening".to_owned()),
         };
         let stored = self.stored_progress(&task).await?;
-        let baseline =
+        let mut baseline =
             crate::outcome::resolved_of(turn).map_or(0, |outcome| outcome.progress_before);
+        if turn.resumes_used > 0 {
+            baseline = baseline.max(self.progress_before_resume(&task).await?);
+        }
         self.replay_skip = stored.saturating_sub(baseline);
         let reattached: A2aStream =
             Box::pin(futures::stream::iter(vec![Ok(opening)]).chain(stream));
@@ -742,6 +823,29 @@ impl Guard {
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         u64::try_from(stored).map_err(|e| e.to_string())
+    }
+
+    /// Old-pod events do not appear in the replacement pod's A2A replay.
+    async fn progress_before_resume(&self, task: &TaskId) -> Result<u64, String> {
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task_events WHERE task_id = $1 AND event->>'type' = $2 \
+             AND sequence < COALESCE((SELECT max(sequence) FROM task_events \
+             WHERE task_id = $1 AND event->>'type' = $3), 0)",
+        )
+        .bind(task.as_str())
+        .bind(daimyo_types::events::TASK_EVENT_V1)
+        .bind(daimyo_types::events::TASK_RESUMED_V1)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        u64::try_from(count).map_err(|e| e.to_string())
     }
 
     /// Finishes a cancel the dead supervisor left under way (§11a.3): the agent
@@ -1096,9 +1200,16 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        tasks::set_a2a_task_id(&mut tx, task, a2a_task_id)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE tasks SET a2a_task_id = $2, \
+             backend_handle = jsonb_set(backend_handle, '{durable_resume_pending}', 'false'::jsonb), \
+             updated_at = now() WHERE id = $1",
+        )
+        .bind(task.as_str())
+        .bind(a2a_task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1205,6 +1316,18 @@ impl Guard {
         resumed: bool,
     ) -> Result<TaskMessage, String> {
         let session = self.session()?;
+        let resume = if turn.state == TaskState::Running && resume_pending(turn) {
+            match &self.resume {
+                Some(resume) => Some(resume.clone()),
+                None => {
+                    let manifest = self.journal_manifest().await;
+                    Some(self.resume_context(turn, manifest.as_ref()).await?)
+                }
+            }
+        } else {
+            None
+        };
+        let resumed = resumed || resume.is_some();
         let context = TaskContext {
             id: turn.task_id().map_err(|e| e.to_string())?,
             org: self.org()?,
@@ -1230,7 +1353,7 @@ impl Guard {
                     None
                 },
             }),
-            resume: None,
+            resume,
         };
         Ok(TaskMessage {
             operation: turn
@@ -1396,7 +1519,9 @@ impl Guard {
                 self.journal_prefix(),
                 crate::supervisor::JOURNAL_INTERVAL_SECS,
                 start_sequence,
-                Vec::new(),
+                self.resume
+                    .as_ref()
+                    .map_or_else(Vec::new, |resume| resume.interrupted.clone()),
             )
             .await
         {
@@ -1485,6 +1610,108 @@ impl Guard {
         // Every set of the session is revoked now; none is left to supersede.
         self.grants_set = None;
         self.revoke_superseded_at = None;
+    }
+
+    /// Commit the attempt, event and obsolete delivery/pod removal together.
+    /// Recovery of this intent never spends the same pod loss twice.
+    async fn prepare_resume(&mut self) -> Result<bool, String> {
+        let Some(durability) = self.compiled.durability.as_ref().filter(|d| d.resumes()) else {
+            return Ok(false);
+        };
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT lease_owner FROM sessions WHERE id = $1 AND state = 'hot' FOR UPDATE",
+        )
+        .bind(self.session()?.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
+            return Err("session resume lease was lost".to_owned());
+        }
+        let turns = sessions::turns(&mut tx, &self.session()?)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(turn) = turns
+            .into_iter()
+            .find(|turn| turn.state == TaskState::Running)
+        else {
+            return Ok(false);
+        };
+        if turn.deadline <= Utc::now()
+            || turn.resumes_used >= i32::from(durability.max_resumes_or_default())
+        {
+            return Ok(false);
+        }
+        let task = turn.task_id().map_err(|e| e.to_string())?;
+        let events = turn_events(&turn)?;
+        let used = tasks::bump_resumes(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?;
+        let context = serde_json::to_value(SessionDelivery {
+            resumed: true,
+            message: None,
+            durable_resume_pending: true,
+        })
+        .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE tasks SET a2a_task_id = NULL, backend_handle = $2 WHERE id = $1")
+            .bind(task.as_str())
+            .bind(context)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        daimyo_store::task_events::append_progress(
+            &mut tx,
+            &task,
+            events.resumed(used),
+            &events.event_subject(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        sessions::set_pod_handle(&mut tx, &self.session()?, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        self.row.pod_handle = None;
+        Ok(true)
+    }
+
+    async fn recover_resume(&mut self) -> Result<(), String> {
+        self.resume_turn = self
+            .in_flight_turns()
+            .await?
+            .into_iter()
+            .find(|turn| turn.state == TaskState::Running && resume_pending(turn));
+        Ok(())
+    }
+
+    async fn resume_context(
+        &self,
+        turn: &tasks::TaskRow,
+        manifest: Option<&daimyo_archive::journal::Manifest>,
+    ) -> Result<TaskResume, String> {
+        let interrupted = match manifest {
+            Some(manifest) => {
+                crate::journal::interrupted_calls(
+                    &self.deps,
+                    &self.bucket().await?,
+                    manifest,
+                    Some(self.turn_number(turn).await?),
+                )
+                .await
+            }
+            None => Vec::new(),
+        };
+        Ok(TaskResume {
+            last_event: manifest.map_or(0, |manifest| manifest.last_sequence),
+            interrupted,
+            journal: self.journal_prefix(),
+        })
     }
 
     /// Ends the turns a vanished pod left in flight and clears the handle (X3).
@@ -1622,6 +1849,7 @@ impl Guard {
     async fn fail_start(&mut self, error: &str) -> Result<(), String> {
         let session = self.session()?;
         warn!(%session, %error, "session pod did not start");
+        self.lose_turns(&self.in_flight_turns().await?).await?;
         self.tear_down().await;
         let mut tx = self
             .deps
@@ -1908,25 +2136,30 @@ impl Guard {
     /// at admission because a presigned GET outlives neither a queued turn nor
     /// a relaunch.
     async fn next_turn_inputs(&self) -> Result<(Option<Value>, Option<String>), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let turn = sessions::next_pending_turn(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        let Some(turn) = turn else {
-            return Ok((None, None));
+        let files = match &self.resume_turn {
+            Some(turn) => turn.files.clone(),
+            None => {
+                let mut tx = self
+                    .deps
+                    .store
+                    .engine_tx()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let turn = sessions::next_pending_turn(&mut tx, &self.session()?)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tx.commit().await.map_err(|e| e.to_string())?;
+                let Some(turn) = turn else {
+                    return Ok((None, None));
+                };
+                turn.files
+            }
         };
-        if turn.files.as_array().map(Vec::is_empty).unwrap_or(true) {
+        if files.as_array().map(Vec::is_empty).unwrap_or(true) {
             return Ok((None, None));
         }
-        let presigned = crate::files::presign_inputs(&self.deps, &self.org()?, &turn.files).await?;
-        Ok((Some(turn.files.clone()), presigned))
+        let presigned = crate::files::presign_inputs(&self.deps, &self.org()?, &files).await?;
+        Ok((Some(files), presigned))
     }
 
     /// The launch spec: the session id is the pod's task id (X2).
@@ -2479,18 +2712,29 @@ fn turn_events(row: &tasks::TaskRow) -> Result<TaskEvents, String> {
     ))
 }
 
-/// The message id a turn's messages are sent under: its task id, and with an
-/// outcome retry the attempt's number after it. A resend of an attempt carries
-/// the same id, so an agent that already took the message can recognise it
-/// (§8.5).
+/// Only an explicit intent resumes; outcome feedback also clears its A2A id.
+fn resume_pending(turn: &tasks::TaskRow) -> bool {
+    turn.backend_handle
+        .as_ref()
+        .and_then(|value| value.get("durable_resume_pending"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// A turn's task id plus its outcome and durable-resume attempt numbers.
+/// Resends within that attempt keep the id; a replacement pod starts a new
+/// delivery without confusing it with the lost pod's message (§8.5, §8.7).
 fn delivery_id(turn: &tasks::TaskRow) -> Result<String, String> {
     let task = turn.task_id().map_err(|e| e.to_string())?;
-    Ok(
-        match crate::outcome::resolved_of(turn).map_or(0, |outcome| outcome.iteration) {
-            0 => task.to_string(),
-            attempt => format!("{task}:{attempt}"),
-        },
-    )
+    let delivery = match crate::outcome::resolved_of(turn).map_or(0, |outcome| outcome.iteration) {
+        0 => task.to_string(),
+        attempt => format!("{task}:{attempt}"),
+    };
+    Ok(if turn.resumes_used > 0 {
+        format!("{delivery}:resume:{}", turn.resumes_used)
+    } else {
+        delivery
+    })
 }
 
 /// Loads the revision the session pins.
