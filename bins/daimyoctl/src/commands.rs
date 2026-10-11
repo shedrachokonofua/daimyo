@@ -1531,6 +1531,16 @@ struct ScheduleDoc {
     next_fire_at: String,
 }
 
+/// The schedule document `get` prints: the API's own document, with every
+/// field the API returns, such as its project and timezone (§12.6).
+fn find_schedule<'a>(items: &'a [Value], kind: &str, owner: &str, name: &str) -> Option<&'a Value> {
+    items.iter().find(|row| {
+        row.get("kind").and_then(Value::as_str) == Some(kind)
+            && row.get("owner").and_then(Value::as_str) == Some(owner)
+            && row.get("name").and_then(Value::as_str) == Some(name)
+    })
+}
+
 /// Lists, reads, pauses, resumes or runs schedules (§12.6).
 pub async fn schedules(
     client: &Client,
@@ -1569,12 +1579,8 @@ pub async fn schedules(
             name,
         } => {
             let org = crate::resolve_org(action, org)?;
-            let page: Page<ScheduleDoc> = client.get(&format!("/v1/orgs/{org}/schedules")).await?;
-            let Some(found) = page
-                .items
-                .iter()
-                .find(|row| row.kind == kind && row.owner == owner && row.name == name)
-            else {
+            let page: Page<Value> = client.get(&format!("/v1/orgs/{org}/schedules")).await?;
+            let Some(found) = find_schedule(&page.items, &kind, &owner, &name) else {
                 bail!("schedule {kind}/{owner}/{name} not found");
             };
             print_json(found, format);

@@ -861,3 +861,64 @@ fn help_does_not_print_the_token_from_the_environment() {
         assert!(!text.contains(SECRET), "help prints the token:\n{text}");
     }
 }
+
+/// `schedules get` prints the whole schedule document the API returns, its
+/// project and timezone included (§12.6). The binary runs against a mock that
+/// serves the org's schedules.
+#[tokio::test]
+async fn schedules_get_prints_the_whole_document() {
+    let document = json!({
+        "kind": "agent",
+        "owner": "marrow",
+        "name": "nightly",
+        "cron": "0 3 * * *",
+        "paused": false,
+        "nextFireAt": "2026-10-12T03:00:00Z",
+        "project": "marrow",
+        "timezone": "Europe/Zurich",
+    });
+    let listed = document.clone();
+    let app = Router::new().route(
+        "/v1/orgs/{org}/schedules",
+        axum::routing::get(move || {
+            let listed = listed.clone();
+            async move { Json(json!({ "items": [listed] })) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the mock binds");
+    let address: SocketAddr = listener.local_addr().expect("local address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let server = format!("http://{address}");
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_daimyoctl"))
+        .args([
+            "--server",
+            server.as_str(),
+            "--token",
+            "token",
+            "--org",
+            "seven30",
+            "-o",
+            "json",
+            "schedules",
+            "get",
+            "--kind",
+            "agent",
+            "--owner",
+            "marrow",
+            "nightly",
+        ])
+        .output()
+        .await
+        .expect("daimyoctl runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("the document is JSON");
+    assert_eq!(printed, document);
+}
