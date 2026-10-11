@@ -71,6 +71,16 @@ impl ReconcileOutcome {
 /// cluster-scoped CRDs without mirroring each other's resources.
 pub const INSTANCE_LABEL: &str = "daimyo.shdr.ch/instance";
 
+/// The finalizer the controller holds on every served `Org` (§6.1): an `Org`
+/// deletion waits until the operator confirms it with
+/// [`CONFIRM_DELETE_ANNOTATION`].
+pub const ORG_FINALIZER: &str = "daimyo.shdr.ch/org";
+
+/// The annotation an operator sets to the org's own name before deleting the
+/// `Org` (§6.1). Without it the delete stays `Terminating` with `DeleteBlocked`
+/// and the org keeps serving.
+pub const CONFIRM_DELETE_ANNOTATION: &str = "daimyo.shdr.ch/confirm-delete";
+
 /// The controller instance when the server config names none.
 pub const DEFAULT_INSTANCE: &str = "daimyo";
 
@@ -1054,6 +1064,10 @@ fn apply_org_owned(
     config: ControllerConfig,
 ) -> WatchFut {
     Box::pin(async move {
+        if org.metadata.deletion_timestamp.is_some() {
+            return finish_org_deletion(client, &org).await;
+        }
+        ensure_org_finalizer(client.clone(), &org).await?;
         apply_org(&store, client, &org, &config).await?;
         Ok(Settled::Done)
     })
@@ -1164,6 +1178,57 @@ fn in_org_namespace<K: Resource>(object: &K) -> bool {
         .is_none_or(|namespace| namespace.starts_with("org-"))
 }
 
+/// Whether `org` is an `Org` this install serves: it exists and carries this
+/// install's instance label (§6.1, §18.1).
+pub async fn org_served(
+    client: &kube::Client,
+    org: &OrgName,
+    instance: &str,
+) -> Result<bool, ControllerError> {
+    let api: Api<Org> = Api::all(client.clone());
+    Ok(api
+        .get_opt(org.as_str())
+        .await?
+        .is_some_and(|org| has_instance(&org.metadata, instance)))
+}
+
+/// Runs `apply` for a CR of this install only when its org is one this
+/// install serves (§6.1, §18.1). Otherwise `apply` never runs, so nothing is
+/// written to the store: the CR's status reads `Ready=False` with reason
+/// `OrgNotServed`, and the reconcile waits and is retried until the org
+/// appears. Cluster-scoped objects (the `Org` itself) are not gated.
+pub async fn gate_org<K, F>(
+    client: kube::Client,
+    object: K,
+    instance: String,
+    apply: F,
+) -> Result<Settled, ControllerError>
+where
+    K: Mirrored + Clone + DeserializeOwned + std::fmt::Debug + Send + 'static,
+    F: Future<Output = Result<Settled, ControllerError>> + Send,
+{
+    let Some(namespace) = object.namespace() else {
+        return apply.await;
+    };
+    let org = org_from_namespace(&namespace)?;
+    if org_served(&client, &org, &instance).await? {
+        return apply.await;
+    }
+    let name = object.name_any();
+    let current = object.current_status().cloned();
+    let status = status_from(&[Condition::new(
+        "Ready",
+        "False",
+        compile::reason::ORG_NOT_SERVED,
+        format!(
+            "org `{org}` is not served by this install: its Org is absent or carries another instance's label"
+        ),
+    )]);
+    let api: Api<Watched<K>> = Api::namespaced_with(client, &namespace, &());
+    patch_status(&api, &name, current.as_ref(), status).await?;
+    Ok(Settled::Waiting)
+}
+
 /// Identifies one watched object across events: `(namespace, name)`.
 pub type ObjectKey = (Option<String>, String);
 
@@ -1183,30 +1248,54 @@ pub trait Mirrored: Resource<DynamicType = ()> {
     /// in its namespace (a policy id conflict, §7.4). A created, changed or
     /// removed object then also reconciles its namespace's siblings.
     const SIBLINGS_DEPEND: bool = false;
+    /// The object's status as last observed, to keep condition transition
+    /// times stable.
+    fn current_status(&self) -> Option<&Status>;
 }
 
 impl Mirrored for Org {
     const KIND: MirroredKind = MirroredKind::Org;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 impl Mirrored for Project {
     const KIND: MirroredKind = MirroredKind::Project;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 impl Mirrored for Agent {
     const KIND: MirroredKind = MirroredKind::Agent;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 impl Mirrored for ConfigBundle {
     const KIND: MirroredKind = MirroredKind::ConfigBundle;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 impl Mirrored for SandboxClass {
     const KIND: MirroredKind = MirroredKind::SandboxClass;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 impl Mirrored for Workflow {
     const KIND: MirroredKind = MirroredKind::Workflow;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 impl Mirrored for Policy {
     const KIND: MirroredKind = MirroredKind::Policy;
     /// A policy id conflict depends on the org's other policies (§7.4).
     const SIBLINGS_DEPEND: bool = true;
+    fn current_status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
 }
 
 /// The `(org, name)` the store mirrors the object `key` under: a
@@ -1296,12 +1385,18 @@ fn retry_delay(attempt: u32) -> StdDuration {
         .min(RETRY_MAX)
 }
 
-/// The `(uid, generation)` a reconcile is about.
-type Revision = (Option<String>, Option<i64>);
+/// The `(uid, generation, being deleted)` a reconcile is about. Deletion is
+/// part of the revision: a delete request that leaves the generation alone
+/// (a finalizer holds it) still reconciles the object.
+type Revision = (Option<String>, Option<i64>, bool);
 
 fn revision_of<K: Resource>(object: &K) -> Revision {
     let meta = object.meta();
-    (meta.uid.clone(), meta.generation)
+    (
+        meta.uid.clone(),
+        meta.generation,
+        meta.deletion_timestamp.is_some(),
+    )
 }
 
 /// One object waiting for its next attempt.
@@ -1648,6 +1743,13 @@ where
                     let metadata = valid.meta().clone();
                     let apply =
                         on_apply(store.share(), client.clone(), valid.clone(), config.clone());
+                    // Only an org this install serves reaches `on_apply` (§6.1).
+                    let apply = gate_org(
+                        client.clone(),
+                        valid.clone(),
+                        config.instance.clone(),
+                        apply,
+                    );
                     // A panic reconciling one object marks that object, like
                     // one that does not decode, and the others keep going.
                     match std::panic::AssertUnwindSafe(apply).catch_unwind().await {
@@ -1693,7 +1795,7 @@ where
                             kind = %K::kind(&()),
                             namespace = object.namespace().unwrap_or_default(),
                             name = %object.name_any(),
-                            "reconcile waits on a missing dependency; retrying"
+                            "reconcile waits on a dependency (a missing dependency or an org this install does not serve, or a deletion awaiting confirmation); retrying"
                         );
                     }
                     Some(settled)
@@ -1741,6 +1843,89 @@ where
     let name = invalid.metadata.name.as_deref().unwrap_or_default();
     patch_status(&api, name, invalid.status.as_ref(), status).await?;
     Ok(())
+}
+
+/// Whether `org` carries the confirmation annotation naming it (§6.1).
+fn org_delete_confirmed(org: &Org) -> bool {
+    org.annotations()
+        .get(CONFIRM_DELETE_ANNOTATION)
+        .is_some_and(|value| *value == org.name_any())
+}
+
+/// Whether `org` carries this controller's finalizer.
+fn holds_org_finalizer(org: &Org) -> bool {
+    org.finalizers()
+        .iter()
+        .any(|finalizer| finalizer == ORG_FINALIZER)
+}
+
+/// Adds the finalizer to a live `Org` that lacks it, so that a delete waits
+/// for the confirmation (§6.1). The patch carries the object's
+/// resourceVersion: a concurrent change fails it and the reconcile retries.
+pub async fn ensure_org_finalizer(client: kube::Client, org: &Org) -> Result<(), ControllerError> {
+    if holds_org_finalizer(org) {
+        return Ok(());
+    }
+    let mut finalizers = org.finalizers().to_vec();
+    finalizers.push(ORG_FINALIZER.to_owned());
+    patch_org_finalizers(client, org, finalizers).await
+}
+
+/// Replaces the finalizers of `org`, guarded by its resourceVersion.
+async fn patch_org_finalizers(
+    client: kube::Client,
+    org: &Org,
+    finalizers: Vec<String>,
+) -> Result<(), ControllerError> {
+    let mut metadata = serde_json::json!({"finalizers": finalizers});
+    if let Some(version) = &org.metadata.resource_version {
+        metadata["resourceVersion"] = Value::String(version.clone());
+    }
+    let api: Api<Org> = Api::all(client);
+    api.patch(
+        &org.name_any(),
+        &PatchParams::default(),
+        &Patch::Merge(serde_json::json!({ "metadata": metadata })),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Settles an `Org` that is being deleted (§6.1). Without the confirmation
+/// annotation the finalizer holds the delete: the org's condition is
+/// `Ready=False` with reason `DeleteBlocked`, its store rows stay, the org
+/// keeps serving, and the reconcile waits and is retried. With the annotation
+/// the finalizer is dropped and the delete completes; the watch's delete event
+/// then removes the org's rows, as any delete does.
+pub async fn finish_org_deletion(
+    client: kube::Client,
+    org: &Org,
+) -> Result<Settled, ControllerError> {
+    if !holds_org_finalizer(org) {
+        return Ok(Settled::Done);
+    }
+    if org_delete_confirmed(org) {
+        let finalizers = org
+            .finalizers()
+            .iter()
+            .filter(|finalizer| finalizer.as_str() != ORG_FINALIZER)
+            .cloned()
+            .collect();
+        patch_org_finalizers(client, org, finalizers).await?;
+        return Ok(Settled::Done);
+    }
+    let name = org.name_any();
+    let status = status_from(&[Condition::new(
+        "Ready",
+        "False",
+        compile::reason::DELETE_BLOCKED,
+        format!(
+            "org `{name}` is being deleted but not confirmed: set the annotation `{CONFIRM_DELETE_ANNOTATION}={name}` for the delete to proceed; the org keeps serving until then"
+        ),
+    )]);
+    let api: Api<Org> = Api::all(client);
+    patch_status(&api, &name, org.status.as_ref(), status).await?;
+    Ok(Settled::Waiting)
 }
 
 /// Mirrors one org into the store, then recompiles every live `Agent` of
@@ -2332,19 +2517,22 @@ mod tests {
     use std::collections::BTreeMap;
 
     use chrono::{Duration, Utc};
-    use daimyo_types::crd::{Agent, AgentSpec, Condition, RevisionRef, Status};
+    use daimyo_types::crd::{Agent, AgentSpec, Condition, Org, RevisionRef, Status};
     use futures::StreamExt;
     use http::{Request, Response, StatusCode};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use kube::client::Body;
     use kube::runtime::watcher::Event;
     use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc;
 
     use super::{
-        INSTANCE_LABEL, Instant, RETRY_INITIAL, RETRY_MAX, Settled, WatchQueue, compile,
-        instance_selector, report_invalid, retry_delay, status_update, waits_on_dependency,
-        watch_events, watcher_config,
+        INSTANCE_LABEL, Instant, ORG_FINALIZER, RETRY_INITIAL, RETRY_MAX, Settled, WatchQueue,
+        compile, ensure_org_finalizer, finish_org_deletion, gate_org, instance_selector,
+        report_invalid, retry_delay, status_update, waits_on_dependency, watch_events,
+        watcher_config,
     };
     use crate::watched::Watched;
 
@@ -2620,6 +2808,251 @@ mod tests {
             }
         });
         (kube::Client::new(service, "default"), rx)
+    }
+
+    /// An `Org` as the cluster holds it: labelled with `instance` when given,
+    /// with `finalizers`, the confirm annotation `confirm` when given, and
+    /// deleting when `deleting`.
+    fn org_json(
+        name: &str,
+        instance: Option<&str>,
+        finalizers: &[&str],
+        confirm: Option<&str>,
+        deleting: bool,
+    ) -> Value {
+        let mut metadata = json!({
+            "name": name,
+            "uid": "org-uid",
+            "generation": 3,
+            "resourceVersion": "7",
+            "finalizers": finalizers,
+        });
+        if let Some(instance) = instance {
+            metadata["labels"] = json!({"daimyo.shdr.ch/instance": instance});
+        }
+        if let Some(confirm) = confirm {
+            metadata["annotations"] = json!({"daimyo.shdr.ch/confirm-delete": confirm});
+        }
+        if deleting {
+            metadata["deletionTimestamp"] = json!("2026-10-11T08:00:00Z");
+        }
+        json!({
+            "apiVersion": "daimyo.shdr.ch/v1alpha1",
+            "kind": "Org",
+            "metadata": metadata,
+            "spec": {
+                "issuers": [],
+                "namespaces": {"config": "org-seven30", "tasks": "seven30-tasks"},
+                "storage": {"bucket": "daimyo"},
+                "secrets": {"openbaoPath": "orgs/seven30"},
+            },
+        })
+    }
+
+    fn org_at(json: Value) -> Org {
+        serde_json::from_value(json).expect("org")
+    }
+
+    /// A `Policy` CR of org seven30's namespace.
+    fn namespaced_policy() -> daimyo_types::crd::Policy {
+        let mut policy = policy_at("baseline", 0, "permit(principal, action, resource);");
+        policy.metadata.namespace = Some("org-seven30".to_owned());
+        policy
+    }
+
+    fn not_found() -> Value {
+        json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404})
+    }
+
+    #[tokio::test]
+    async fn a_cr_of_an_org_another_install_serves_is_refused_and_never_applied() {
+        let other = org_json(
+            "seven30",
+            Some("daimyo-e2e-6a2e0b51"),
+            &[ORG_FINALIZER],
+            None,
+            false,
+        );
+        let policy = namespaced_policy();
+        let (client, mut requests) = scripted(vec![other, serde_json::to_value(&policy).unwrap()]);
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        let apply = async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Settled::Done)
+        };
+        let settled = gate_org(client, policy, "daimyo".to_owned(), apply)
+            .await
+            .expect("refused, not failed");
+        assert_eq!(settled, Settled::Waiting);
+        assert!(!applied.load(Ordering::SeqCst), "nothing is mirrored");
+        let get = requests.recv().await.unwrap();
+        assert!(
+            get.starts_with("GET /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30"),
+            "{get}"
+        );
+        let patch = requests.recv().await.unwrap();
+        assert!(
+            patch.starts_with(
+                "PATCH /apis/daimyo.shdr.ch/v1alpha1/namespaces/org-seven30/policies/baseline/status?"
+            ),
+            "{patch}"
+        );
+        assert!(patch.contains(r#""reason":"OrgNotServed""#), "{patch}");
+    }
+
+    #[tokio::test]
+    async fn a_cr_of_an_absent_org_is_refused_and_never_applied() {
+        let policy = namespaced_policy();
+        let (client, mut requests) =
+            scripted(vec![not_found(), serde_json::to_value(&policy).unwrap()]);
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        let apply = async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Settled::Done)
+        };
+        let settled = gate_org(client, policy, "daimyo".to_owned(), apply)
+            .await
+            .expect("refused, not failed");
+        assert_eq!(settled, Settled::Waiting);
+        assert!(!applied.load(Ordering::SeqCst), "nothing is mirrored");
+        let _get = requests.recv().await.unwrap();
+        let patch = requests.recv().await.unwrap();
+        assert!(patch.contains(r#""reason":"OrgNotServed""#), "{patch}");
+    }
+
+    #[tokio::test]
+    async fn a_cr_of_an_org_this_install_serves_is_applied() {
+        let served = org_json(
+            "seven30",
+            Some("daimyo-test"),
+            &[ORG_FINALIZER],
+            None,
+            false,
+        );
+        let policy = namespaced_policy();
+        let (client, mut requests) = scripted(vec![served]);
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        let apply = async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(Settled::Done)
+        };
+        let settled = gate_org(client, policy, "daimyo-test".to_owned(), apply)
+            .await
+            .expect("applied");
+        assert_eq!(settled, Settled::Done);
+        assert!(applied.load(Ordering::SeqCst));
+        let _get = requests.recv().await.unwrap();
+        assert!(requests.try_recv().is_err(), "only the org is read");
+    }
+
+    #[tokio::test]
+    async fn a_deleting_org_without_the_confirmation_is_blocked_and_keeps_its_finalizer() {
+        for confirm in [None, Some("seven3O")] {
+            let deleting = org_json(
+                "seven30",
+                Some("daimyo-test"),
+                &[ORG_FINALIZER],
+                confirm,
+                true,
+            );
+            let (client, mut requests) = scripted(vec![deleting.clone()]);
+            let settled = finish_org_deletion(client, &org_at(deleting))
+                .await
+                .expect("blocked, not failed");
+            assert_eq!(settled, Settled::Waiting);
+            let patch = requests.recv().await.unwrap();
+            assert!(
+                patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30/status?"),
+                "{patch}"
+            );
+            assert!(patch.contains(r#""reason":"DeleteBlocked""#), "{patch}");
+            assert!(
+                patch.contains("daimyo.shdr.ch/confirm-delete=seven30"),
+                "the message names the annotation: {patch}"
+            );
+            assert!(requests.try_recv().is_err(), "the finalizer is not dropped");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deleting_org_with_the_confirmation_drops_its_finalizer() {
+        let deleting = org_json(
+            "seven30",
+            Some("daimyo-test"),
+            &[ORG_FINALIZER, "other.example/keep"],
+            Some("seven30"),
+            true,
+        );
+        let (client, mut requests) = scripted(vec![deleting.clone()]);
+        let settled = finish_org_deletion(client, &org_at(deleting))
+            .await
+            .expect("the delete proceeds");
+        assert_eq!(settled, Settled::Done);
+        let patch = requests.recv().await.unwrap();
+        assert!(
+            patch.starts_with("PATCH /apis/daimyo.shdr.ch/v1alpha1/orgs/seven30?"),
+            "{patch}"
+        );
+        assert!(
+            patch.contains(r#""finalizers":["other.example/keep"]"#),
+            "only the controller's finalizer goes: {patch}"
+        );
+        assert!(patch.contains(r#""resourceVersion":"7""#), "{patch}");
+    }
+
+    #[tokio::test]
+    async fn an_org_gets_the_finalizer_once() {
+        let bare = org_json("seven30", Some("daimyo-test"), &[], None, false);
+        let (client, mut requests) = scripted(vec![bare.clone()]);
+        ensure_org_finalizer(client, &org_at(bare))
+            .await
+            .expect("the finalizer is added");
+        let patch = requests.recv().await.unwrap();
+        assert!(
+            patch.contains(r#""finalizers":["daimyo.shdr.ch/org"]"#),
+            "{patch}"
+        );
+
+        let held = org_json(
+            "seven30",
+            Some("daimyo-test"),
+            &[ORG_FINALIZER],
+            None,
+            false,
+        );
+        let (client, mut requests) = scripted(vec![]);
+        ensure_org_finalizer(client, &org_at(held))
+            .await
+            .expect("already held");
+        assert!(requests.try_recv().is_err(), "no patch when it is held");
+    }
+
+    #[test]
+    fn a_delete_request_that_keeps_the_generation_is_reconciled() {
+        let live = org_at(org_json(
+            "seven30",
+            Some("daimyo-test"),
+            &[ORG_FINALIZER],
+            None,
+            false,
+        ));
+        let deleting = org_at(org_json(
+            "seven30",
+            Some("daimyo-test"),
+            &[ORG_FINALIZER],
+            None,
+            true,
+        ));
+        let mut queue = WatchQueue::new("daimyo-test");
+        assert!(queue.observe(live.clone()).is_some());
+        queue.settle(live, Some(Settled::Done), Instant::now());
+        assert!(
+            queue.observe(deleting).is_some(),
+            "a deletion at the same generation must reconcile"
+        );
     }
 
     async fn reconcile_configmap_script(map: Value, resolved: bool) {

@@ -142,6 +142,8 @@ Org configuration lives in host namespace `org-<org>`, applied by each org's own
 | `Policy` | `org-<org>` | Cedar policy text applied to the org or one project |
 | `Workflow` | `org-<org>` | A workflow graph, its input schema, and triggers (§11) |
 
+**Served orgs and deletion.** An org-scoped CR is mirrored only when its `Org` exists and carries this install's instance label (§18.1); otherwise it is `Ready=False` with reason `OrgNotServed` and nothing is written. The controller holds the finalizer `daimyo.shdr.ch/org` on every `Org` it serves. Deleting an `Org` without the annotation `daimyo.shdr.ch/confirm-delete: "<org name>"` leaves it `Terminating` with `Ready=False` and reason `DeleteBlocked`, whose message names the annotation; the org's store rows stay and the org keeps serving. With the annotation the finalizer is removed, the delete completes, and the org's store rows are removed as on any delete. The finalizer is in `metadata.finalizers`: an applied manifest that omits that field leaves it in place.
+
 Example `Org`:
 
 ```yaml
@@ -1065,9 +1067,11 @@ API exposure: cluster DNS `daimyo-api.daimyo-system.svc` for in-cluster callers 
 
 Multiple installs per cluster (production in `daimyo-system` beside disposable e2e releases) are supported through instance labels. Each install's config controller has an instance name (server config `controller.instance`, Helm value `config.controller.instance`, defaulting to the release fullname) and watches only Daimyo CRs labelled `daimyo.shdr.ch/instance: <instance>`; CRs without its label are ignored, never mirrored, status-patched or deleted from its store. The CRDs stay cluster-scoped and shared by every install, so CRD upgrades must stay compatible with every install on the cluster.
 
+An org-scoped CR (every kind but `Org`) is refused unless its org is one this install serves: the `Org` exists and carries this install's instance label. A refused CR is `Ready=False` with reason `OrgNotServed`, nothing is written to the store, and its reconcile waits and is retried until the org appears. So a disposable install's `Policy` in its own `org-*` namespace cannot reach another install's store.
+
 ### 18.2 RBAC for `daimyo-server`
 
-- Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status.
+- Read/watch the Daimyo CRDs in `org-*` namespaces; patch their status; patch the metadata of `Org`s (the deletion finalizer, §6.1).
 - In each `org-<org>` config namespace: `configmaps` get/list/watch, so `systemPrompt.configMap` and `configmap://` schema refs resolve.
 - In `*-tasks` namespaces only: `pods` create/get/list/watch/delete, `pods/exec` create/get (exec runs over a WebSocket, an HTTP GET), `pods/log` get, `secrets` create/get/delete, `configmaps` create/get/delete.
 - No cluster-admin; no access to other namespaces.

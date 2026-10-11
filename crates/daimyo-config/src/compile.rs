@@ -71,6 +71,12 @@ pub mod reason {
     pub const MEMORY_MOUNT_INVALID: &str = "MemoryMountInvalid";
     /// An `Agent` takes the name of a built-in platform agent (§11.5).
     pub const RESERVED_AGENT_NAME: &str = "ReservedAgentName";
+    /// The CR's org is not an `Org` this install serves: the `Org` is absent
+    /// or lacks this install's instance label (§6.1, §18.1). Nothing is mirrored.
+    pub const ORG_NOT_SERVED: &str = "OrgNotServed";
+    /// An `Org` is being deleted without the `daimyo.shdr.ch/confirm-delete`
+    /// annotation naming it, so its finalizer holds the delete (§6.1).
+    pub const DELETE_BLOCKED: &str = "DeleteBlocked";
     /// A `SandboxClass` exceeds a §17 maximum (TTL 24 h, workspace 20 GiB) or
     /// its `defaultTtl` exceeds its `maxTtl`.
     pub const LIMIT_EXCEEDED: &str = "LimitExceeded";

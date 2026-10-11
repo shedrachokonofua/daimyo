@@ -19,6 +19,10 @@ rules:
   - apiGroups: ["daimyo.shdr.ch"]
     resources: ["orgs", "projects", "agents", "configbundles", "sandboxclasses", "workflows", "policies"]
     verbs: ["get", "list", "watch"]
+  # The controller holds a finalizer on each Org (§6.1): it patches the Org's metadata.
+  - apiGroups: ["daimyo.shdr.ch"]
+    resources: ["orgs"]
+    verbs: ["patch"]
   - apiGroups: ["daimyo.shdr.ch"]
     resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status"]
     verbs: ["get", "patch", "update"]
