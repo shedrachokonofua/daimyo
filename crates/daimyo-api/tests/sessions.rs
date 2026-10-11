@@ -189,6 +189,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::build(false).await
+    }
+
+    /// A fixture whose engine deps carry the archive, so a turn's file inputs
+    /// are checked against the object store (§11c.2).
+    async fn with_archive() -> Self {
+        Self::build(true).await
+    }
+
+    async fn build(archive: bool) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -234,7 +244,11 @@ impl Fixture {
             store: store.share(),
             backend: Arc::new(daimyo_launcher::FakeBackend::new()),
             broker,
-            archive: None,
+            archive: archive.then(|| {
+                let stores =
+                    daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+                Arc::new(daimyo_archive::TaskArchive::new(stores))
+            }),
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             // Org `Policy` rows apply, so a test can add a `forbid`.
@@ -1024,4 +1038,137 @@ async fn mcp_tool(
         .unwrap_or_else(|err| panic!("tool {name} failed: {err}"));
     assert!(!result.is_error.unwrap_or(false), "{name}: {result:?}");
     result.structured_content.unwrap_or(Value::Null)
+}
+
+/// An org file `owner` created: its row, and its object in the org bucket.
+async fn upload_owned(fixture: &Fixture, owner: &str, key: &str, bytes: &'static [u8]) {
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    daimyo_store::files::insert(
+        &mut tx,
+        ORG,
+        &daimyo_store::files::NewFile {
+            key: key.to_owned(),
+            owner: format!("user:{owner}"),
+            project: None,
+            content_type: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("the row is inserted");
+    tx.commit().await.expect("committed");
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    daimyo_archive::journal::write_object(
+        &stores,
+        "daimyo-dev",
+        key,
+        bytes::Bytes::from_static(bytes),
+    )
+    .await
+    .expect("the object is written");
+}
+
+/// The turns of a session, oldest first.
+async fn turns_of(fixture: &Fixture, session: &str) -> Vec<daimyo_store::tasks::TaskRow> {
+    let mut tx = fixture.store.engine_tx().await.expect("a transaction");
+    let id: daimyo_types::ids::SessionId = session.parse().expect("a session id");
+    daimyo_store::sessions::turns(&mut tx, &id)
+        .await
+        .expect("the turns")
+}
+
+/// A message whose file input the caller cannot read is refused, and no turn
+/// is queued: the REST route passes `files` to the engine's input check
+/// (§11c.2). Before it did, the same body was accepted and the turn ran.
+#[tokio::test]
+async fn a_message_naming_a_file_the_caller_cannot_read_queues_no_turn() {
+    let fixture = Fixture::with_archive().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "key-missing-file").await;
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({
+            "input": { "text": "read the brief" },
+            "files": [{ "key": format!("users/alice/{}", ulid::Ulid::generate()), "path": "brief.txt" }],
+        })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "turn-missing-file".parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let problem = json_body(response).await;
+    assert!(
+        problem["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("/policy-denied")),
+        "{problem}"
+    );
+    assert!(
+        turns_of(&fixture, &session).await.is_empty(),
+        "no turn was queued"
+    );
+}
+
+/// A file the caller owns rides on the turn it queues: the turn's task
+/// carries the input the launch presigns (§11c.2).
+#[tokio::test]
+async fn a_message_naming_a_readable_file_queues_a_turn_that_carries_it() {
+    let fixture = Fixture::with_archive().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "key-readable-file").await;
+    let key = format!("users/alice/{}", ulid::Ulid::generate());
+    upload_owned(&fixture, "alice", &key, b"for the turn").await;
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({
+            "input": { "text": "read it" },
+            "files": [{ "key": key, "path": "notes/brief.txt" }],
+        })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "turn-readable-file".parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let task = json_body(response).await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let turns = turns_of(&fixture, &session).await;
+    let turn = turns
+        .iter()
+        .find(|turn| turn.id == task)
+        .expect("the turn is queued");
+    assert_eq!(
+        turn.files,
+        json!([{ "key": key, "path": "notes/brief.txt" }])
+    );
+}
+
+/// A file input naming neither a key nor a prefix is invalid input.
+#[tokio::test]
+async fn a_file_input_without_a_key_or_prefix_is_invalid_input() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "key-bad-file").await;
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({
+            "input": { "text": "read it" },
+            "files": [{ "path": "brief.txt" }],
+        })),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "turn-bad-file".parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        turns_of(&fixture, &session).await.is_empty(),
+        "no turn was queued"
+    );
 }

@@ -67,6 +67,12 @@ pub struct SendMessageRequest {
     /// Cancels the running turn and runs this message next (§11a.3).
     #[serde(default)]
     pub interrupt: bool,
+    /// Objects copied into `/workspace/inputs` before the turn's agent runs
+    /// (§11c.2): at most 32 entries. Each must name a key or prefix the caller
+    /// may read; an unreadable or missing object refuses the message.
+    #[serde(default)]
+    #[schema(value_type = Array<Object>)]
+    pub files: Vec<daimyo_types::files::FileInput>,
     /// Grade this turn's result against a rubric (§6.4).
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
@@ -288,8 +294,9 @@ pub async fn get_session(
 
 /// `POST /v1/sessions/{id}/messages`.
 ///
-/// Queues `{input, interrupt?}` as the session's next turn and returns the
-/// turn's task (§14.1). A repeated `Idempotency-Key` returns the same turn.
+/// Queues `{input, interrupt?, files?, outcome?}` as the session's next turn
+/// and returns the turn's task (§14.1). A repeated `Idempotency-Key` returns
+/// the same turn.
 #[utoipa::path(
     post,
     path = "/v1/sessions/{id}/messages",
@@ -337,7 +344,7 @@ pub async fn send_message(
         interrupt: body.interrupt,
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
-        files: Vec::new(),
+        files: body.files,
         outcome,
     };
     match state.sessions().send(&principal, &session, &message).await {
