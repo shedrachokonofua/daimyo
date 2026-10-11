@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use sqlx::PgConnection;
 
-use daimyo_store::mirror::MirroredKind;
+use daimyo_store::mirror::{MirroredKind, Origin};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{
     Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, Org, Policy,
@@ -175,7 +175,15 @@ pub async fn reconcile_agent(
         ));
     }
     mirror_agent(
-        store, schemas, org, agent_name, generation, agent, bundle, config,
+        store,
+        schemas,
+        org,
+        agent_name,
+        generation,
+        agent,
+        bundle,
+        config,
+        Origin::Crd,
     )
     .await
 }
@@ -192,6 +200,7 @@ async fn mirror_agent(
     agent: &AgentSpec,
     bundle: Option<&ConfigBundleSpec>,
     config: &ControllerConfig,
+    origin: Origin,
 ) -> Result<(ReconcileOutcome, Vec<Condition>), ControllerError> {
     let mut tx = store.engine_tx().await?;
     let written = daimyo_store::agents::upsert(
@@ -201,6 +210,7 @@ async fn mirror_agent(
         agent_name.as_str(),
         &serde_json::to_value(agent).expect("agent spec is JSON"),
         generation,
+        origin,
     )
     .await?;
     if !written {
@@ -476,6 +486,7 @@ pub async fn ensure_runner(
         &platform::runner_spec(image),
         None,
         &ControllerConfig::default(),
+        Origin::Platform,
     )
     .await?;
     if outcome == ReconcileOutcome::Superseded {

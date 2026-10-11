@@ -710,9 +710,17 @@ async fn seed_agent(
         memory: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
-    daimyo_store::agents::upsert(conn, org.as_str(), project.as_str(), AGENT, &json!({}), 1)
-        .await
-        .expect("agent");
+    daimyo_store::agents::upsert(
+        conn,
+        org.as_str(),
+        project.as_str(),
+        AGENT,
+        &json!({}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("agent");
     daimyo_store::revisions::insert(conn, org.as_str(), AGENT, "r-1", "hash-marrow", &compiled)
         .await
         .expect("revision");

@@ -498,6 +498,7 @@ async fn seed_agent(
         agent,
         &serde_json::to_value(agent_spec(project, operation, mounts)).unwrap(),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("the agent is written");

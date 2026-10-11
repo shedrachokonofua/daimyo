@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT org_id, name FROM workflows",
+  "query": "SELECT org_id, name FROM workflows WHERE origin = $1",
   "describe": {
     "columns": [
       {
@@ -27,12 +27,14 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Text"
+      ]
     },
     "nullable": [
       false,
       false
     ]
   },
-  "hash": "1f957b828919882f1567978b70c8417cd8b0ae19448bae4dafed3a306e10b3b4"
+  "hash": "4b3c073a2384491e493bc4720ff20be5754c1c6862eee2f98da0c2c7a2371ec5"
 }

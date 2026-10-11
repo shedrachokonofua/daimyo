@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT org_id AS \"org_id!\", name AS \"name!\" FROM agents WHERE origin = $1\n            UNION\n            SELECT e.org_id, e.agent FROM agent_endpoints e\n            WHERE NOT EXISTS (\n                SELECT 1 FROM agents a\n                WHERE a.org_id = e.org_id AND a.name = e.agent AND a.origin = $2\n            )\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "org_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "fb376f13eca78f510f592c87223fb4f25b6dc8bff5e1c6a8565d7e183a64fe2f"
+}

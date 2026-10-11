@@ -297,6 +297,7 @@ impl World {
                 "triggers": triggers,
             }),
             1,
+            daimyo_store::mirror::Origin::Crd,
         )
         .await
         .expect("upsert");

@@ -38,13 +38,29 @@ async fn older_generation_agent_upsert_does_not_overwrite_newer_row() {
     let older = json!({"image": "old"});
 
     assert!(
-        agents::upsert(&mut conn, "seven30", "marrow", "echo", &newer, 3)
-            .await
-            .expect("insert")
-    );
-    let written = agents::upsert(&mut conn, "seven30", "marrow", "echo", &older, 2)
+        agents::upsert(
+            &mut conn,
+            "seven30",
+            "marrow",
+            "echo",
+            &newer,
+            3,
+            daimyo_store::mirror::Origin::Crd
+        )
         .await
-        .expect("stale upsert");
+        .expect("insert")
+    );
+    let written = agents::upsert(
+        &mut conn,
+        "seven30",
+        "marrow",
+        "echo",
+        &older,
+        2,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("stale upsert");
     assert!(!written, "an older generation must not be written");
     let row = agents::get(&mut conn, "seven30", "echo")
         .await
@@ -55,15 +71,31 @@ async fn older_generation_agent_upsert_does_not_overwrite_newer_row() {
     // The same generation rewrites (a reconcile of the stored spec), and a
     // newer one replaces it.
     assert!(
-        agents::upsert(&mut conn, "seven30", "marrow", "echo", &newer, 3)
-            .await
-            .expect("same generation")
+        agents::upsert(
+            &mut conn,
+            "seven30",
+            "marrow",
+            "echo",
+            &newer,
+            3,
+            daimyo_store::mirror::Origin::Crd
+        )
+        .await
+        .expect("same generation")
     );
     let newest = json!({"image": "newest"});
     assert!(
-        agents::upsert(&mut conn, "seven30", "marrow", "echo", &newest, 4)
-            .await
-            .expect("newer generation")
+        agents::upsert(
+            &mut conn,
+            "seven30",
+            "marrow",
+            "echo",
+            &newest,
+            4,
+            daimyo_store::mirror::Origin::Crd
+        )
+        .await
+        .expect("newer generation")
     );
     let row = agents::get(&mut conn, "seven30", "echo")
         .await

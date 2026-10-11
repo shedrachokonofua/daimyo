@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO agents (org_id, project, name, spec, generation, next_revision, origin)\n        VALUES (\n            $1, $2, $3, $4, $5,\n            COALESCE(\n                (SELECT max(substring(id FROM 3)::int) FROM revisions\n                 WHERE org_id = $1 AND agent = $3),\n                0\n            ) + 1,\n            $6\n        )\n        ON CONFLICT (org_id, name) DO UPDATE\n            SET project = EXCLUDED.project,\n                spec = EXCLUDED.spec,\n                generation = EXCLUDED.generation,\n                origin = EXCLUDED.origin\n            WHERE agents.generation <= EXCLUDED.generation\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fdfeb1a11d2b95ecf9556b6a97d5b1d27bbba6a623edd9f2e27837fde23614cb"
+}

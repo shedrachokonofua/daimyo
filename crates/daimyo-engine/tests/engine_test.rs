@@ -884,9 +884,17 @@ async fn seed_operation(
         memory: Vec::new(),
     };
     let compiled = serde_json::to_value(&compiled).expect("compiled revision serializes");
-    daimyo_store::agents::upsert(conn, org.as_str(), project.as_str(), agent, &json!({}), 1)
-        .await
-        .expect("agent");
+    daimyo_store::agents::upsert(
+        conn,
+        org.as_str(),
+        project.as_str(),
+        agent,
+        &json!({}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("agent");
     daimyo_store::revisions::insert(
         conn,
         org.as_str(),
@@ -1905,9 +1913,17 @@ async fn a_recreated_agent_pinning_a_retired_revision_refuses_new_tasks() {
     )
     .await
     .expect("agent rows removed");
-    daimyo_store::agents::upsert(&mut tx, ORG, PROJECT, AGENT, &json!({}), 1)
-        .await
-        .expect("agent created again");
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        AGENT,
+        &json!({}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("agent created again");
     daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
         .await
         .expect("endpoint pins r-1");

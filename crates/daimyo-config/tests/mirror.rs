@@ -13,12 +13,14 @@ use serde_json::json;
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Resource};
 use daimyo_config::{ObjectKey, ResolveError, remove_deleted, resolve_endpoint, resync_deleted};
 use daimyo_store::Store;
-use daimyo_types::crd::{Agent, Org, Policy};
+use daimyo_types::crd::{Agent, Org, Policy, Workflow};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
 
 const ORG: &str = "seven30";
 const NAMESPACE: &str = "org-seven30";
+/// The built-in runner's name (§11.5): no `Agent` CR can use it.
+const RUNNER: &str = "workflow-runner";
 
 fn base_url() -> String {
     std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
@@ -74,6 +76,7 @@ async fn put_agent(store: &Store, name: &str, revision: u32) {
         name,
         &json!({"project": "marrow"}),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .unwrap();
@@ -269,6 +272,7 @@ async fn a_deleted_agent_is_not_found_and_a_recreated_one_numbers_on() {
         "echo",
         &json!({"project": "marrow"}),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .unwrap();
@@ -341,4 +345,81 @@ async fn resync_removes_objects_deleted_while_unwatched() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn resync_keeps_the_rows_no_cr_owns() {
+    let store = fresh_store().await;
+    let mut tx = store.engine_tx().await.unwrap();
+    // Mirrored Workflow CRs: one still declared, one deleted while unwatched.
+    daimyo_store::workflows::upsert(&mut tx, ORG, "marrow", "kept", &json!({}), 1)
+        .await
+        .unwrap();
+    daimyo_store::workflows::upsert(&mut tx, ORG, "marrow", "missed", &json!({}), 1)
+        .await
+        .unwrap();
+    // A script run's ad-hoc workflow: no CR names it (§11.5).
+    daimyo_store::workflows::insert_new(&mut tx, ORG, "marrow", "adhoc", &json!({}), 1)
+        .await
+        .unwrap();
+    // The built-in runner: no Agent CR names it (§11.5).
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        "platform",
+        RUNNER,
+        &json!({"project": "platform"}),
+        1,
+        daimyo_store::mirror::Origin::Platform,
+    )
+    .await
+    .unwrap();
+    // A mirrored Agent whose CR is gone.
+    daimyo_store::agents::upsert(
+        &mut tx,
+        ORG,
+        "marrow",
+        "missed-agent",
+        &json!({"project": "marrow"}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let live: HashSet<ObjectKey> = [key(Some(NAMESPACE), "kept")].into();
+    let removed = resync_deleted::<Workflow>(&store, &live).await.unwrap();
+    assert_eq!(removed, [(ORG.to_owned(), "missed".to_owned())]);
+    // A deleted CR's event names the ad-hoc row's name too: it removes nothing
+    // the API wrote.
+    remove_deleted::<Workflow>(&store, &key(Some(NAMESPACE), "adhoc"))
+        .await
+        .unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    let left: Vec<String> = daimyo_store::workflows::list_by_org(&mut tx, ORG)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(left, ["adhoc", "kept"]);
+    tx.commit().await.unwrap();
+
+    let removed = resync_deleted::<Agent>(&store, &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(removed, [(ORG.to_owned(), "missed-agent".to_owned())]);
+    remove_deleted::<Agent>(&store, &key(Some(NAMESPACE), RUNNER))
+        .await
+        .unwrap();
+    let mut tx = store.engine_tx().await.unwrap();
+    assert!(
+        daimyo_store::agents::get(&mut tx, ORG, RUNNER)
+            .await
+            .unwrap()
+            .is_some(),
+        "the built-in runner's row survives a relist and a CR delete"
+    );
+    tx.commit().await.unwrap();
 }

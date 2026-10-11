@@ -9,6 +9,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::mirror::Origin;
 
 /// A mirrored `Workflow` row.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,20 +40,22 @@ pub async fn upsert(
 ) -> Result<bool> {
     let done = sqlx::query!(
         r#"
-        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at)
-        VALUES ($1, $2, $3, $4, $5, now())
+        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at, origin)
+        VALUES ($1, $2, $3, $4, $5, now(), $6)
         ON CONFLICT (org_id, name) DO UPDATE
             SET project = EXCLUDED.project,
                 spec = EXCLUDED.spec,
                 generation = EXCLUDED.generation,
-                updated_at = now()
+                updated_at = now(),
+                origin = EXCLUDED.origin
             WHERE workflows.generation <= EXCLUDED.generation
         "#,
         org_id,
         project,
         name,
         spec,
-        generation
+        generation,
+        Origin::Crd.as_str()
     )
     .execute(conn)
     .await?;
@@ -73,15 +76,16 @@ pub async fn insert_new(
 ) -> Result<bool> {
     let done = sqlx::query!(
         r#"
-        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at)
-        VALUES ($1, $2, $3, $4, $5, now())
+        INSERT INTO workflows (org_id, project, name, spec, generation, updated_at, origin)
+        VALUES ($1, $2, $3, $4, $5, now(), $6)
         ON CONFLICT (org_id, name) DO NOTHING
         "#,
         org_id,
         project,
         name,
         spec,
-        generation
+        generation,
+        Origin::Api.as_str()
     )
     .execute(conn)
     .await?;

@@ -246,9 +246,17 @@ impl Harness {
 /// The two revisions differ only in their config bundle contents, which is
 /// what an evaluation compares (§15.3); their content hashes are distinct.
 async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
-    daimyo_store::agents::upsert(conn, org.as_str(), PROJECT, AGENT, &json!({}), 1)
-        .await
-        .expect("agent");
+    daimyo_store::agents::upsert(
+        conn,
+        org.as_str(),
+        PROJECT,
+        AGENT,
+        &json!({}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("agent");
     for (id, config_contents, hash) in [
         ("r-1", json!({"prompt": "be useful"}), "hash-stable"),
         ("r-2", json!({"prompt": "be sharper"}), "hash-canary"),

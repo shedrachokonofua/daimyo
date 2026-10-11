@@ -376,6 +376,7 @@ async fn seed(
         })
         .unwrap(),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("agent");
@@ -434,6 +435,7 @@ async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectNa
         "grader",
         &json!({}),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("grader agent");

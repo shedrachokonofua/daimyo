@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::mirror::Origin;
 
 /// A mirrored `Agent` row.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +32,9 @@ pub struct AgentRow {
 ///
 /// A new row numbers its revisions after the newest stored one, so an agent
 /// deleted and created again (its revisions are kept) never reuses an id.
+///
+/// `origin` records who owns the row. The controller's resync removes only
+/// `Origin::Crd` rows, so the built-in runner's row survives a relist.
 pub async fn upsert(
     conn: &mut PgConnection,
     org_id: &str,
@@ -38,29 +42,33 @@ pub async fn upsert(
     name: &str,
     spec: &Value,
     generation: i64,
+    origin: Origin,
 ) -> Result<bool> {
     let done = sqlx::query!(
         r#"
-        INSERT INTO agents (org_id, project, name, spec, generation, next_revision)
+        INSERT INTO agents (org_id, project, name, spec, generation, next_revision, origin)
         VALUES (
             $1, $2, $3, $4, $5,
             COALESCE(
                 (SELECT max(substring(id FROM 3)::int) FROM revisions
                  WHERE org_id = $1 AND agent = $3),
                 0
-            ) + 1
+            ) + 1,
+            $6
         )
         ON CONFLICT (org_id, name) DO UPDATE
             SET project = EXCLUDED.project,
                 spec = EXCLUDED.spec,
-                generation = EXCLUDED.generation
+                generation = EXCLUDED.generation,
+                origin = EXCLUDED.origin
             WHERE agents.generation <= EXCLUDED.generation
         "#,
         org_id,
         project,
         name,
         spec,
-        generation
+        generation,
+        origin.as_str()
     )
     .execute(conn)
     .await?;

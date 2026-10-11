@@ -11,6 +11,44 @@ use crate::error::Result;
 /// (§6.5).
 pub const AGENT_DELETED: &str = "AgentDeleted";
 
+/// Where a row came from. The controller's resync removes a mirrored row only
+/// when its CR is gone; rows the API or the server writes are no CR's and
+/// must outlive a relist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A mirrored CR (the `origin` column's `crd`).
+    Crd,
+    /// A workflow script admission wrote on `:run` or `:save` (`api`).
+    Api,
+    /// The built-in `workflow-runner` agent (§11.5, `platform`).
+    Platform,
+}
+
+impl Origin {
+    /// The value the `origin` column stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::Crd => "crd",
+            Origin::Api => "api",
+            Origin::Platform => "platform",
+        }
+    }
+}
+
+/// Whether the agent `name` of `org_id` is the built-in platform agent's row.
+async fn is_platform_row(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<bool> {
+    let platform = Origin::Platform.as_str();
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM agents WHERE org_id = $1 AND name = $2 AND origin = $3) AS "exists!""#,
+        org_id,
+        name,
+        platform
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(exists)
+}
+
 /// A CR kind the config controller mirrors into the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MirroredKind {
@@ -59,6 +97,10 @@ pub async fn delete(
             .await?;
         }
         MirroredKind::Agent => {
+            if is_platform_row(&mut *conn, org_id, name).await? {
+                // The built-in runner is no CR's, so no CR deletion removes it.
+                return Ok(());
+            }
             sqlx::query!(
                 "DELETE FROM schedules WHERE org_id = $1 AND kind = 'agent' AND owner = $2",
                 org_id,
@@ -116,9 +158,10 @@ pub async fn delete(
             .execute(&mut *conn)
             .await?;
             sqlx::query!(
-                "DELETE FROM workflows WHERE org_id = $1 AND name = $2",
+                "DELETE FROM workflows WHERE org_id = $1 AND name = $2 AND origin = $3",
                 org_id,
-                name
+                name,
+                Origin::Crd.as_str()
             )
             .execute(conn)
             .await?;
@@ -138,9 +181,11 @@ pub async fn delete(
 
 /// Every `(org_id, name)` the store mirrors for `kind`, across orgs.
 ///
-/// Org rows list as `(org_id, org_id)`. Agents include endpoint rows left
-/// without an agent row. Cross-org by nature, so callers pass an
-/// engine-pool connection.
+/// Org rows list as `(org_id, org_id)`. Agents list the CR-mirrored rows and
+/// the endpoint rows left without one, but not the built-in runner's: no CR
+/// owns those. Workflows list only the CR-mirrored rows, not the ones script
+/// admission wrote. Cross-org by nature, so callers pass an engine-pool
+/// connection.
 pub async fn list_keys(
     conn: &mut PgConnection,
     kind: MirroredKind,
@@ -162,10 +207,16 @@ pub async fn list_keys(
             .collect(),
         MirroredKind::Agent => sqlx::query!(
             r#"
-            SELECT org_id AS "org_id!", name AS "name!" FROM agents
+            SELECT org_id AS "org_id!", name AS "name!" FROM agents WHERE origin = $1
             UNION
-            SELECT org_id, agent FROM agent_endpoints
-            "#
+            SELECT e.org_id, e.agent FROM agent_endpoints e
+            WHERE NOT EXISTS (
+                SELECT 1 FROM agents a
+                WHERE a.org_id = e.org_id AND a.name = e.agent AND a.origin = $2
+            )
+            "#,
+            Origin::Crd.as_str(),
+            Origin::Platform.as_str()
         )
         .fetch_all(conn)
         .await?
@@ -186,12 +237,15 @@ pub async fn list_keys(
             .into_iter()
             .map(|row| (row.org_id, row.name))
             .collect(),
-        MirroredKind::Workflow => sqlx::query!("SELECT org_id, name FROM workflows")
-            .fetch_all(conn)
-            .await?
-            .into_iter()
-            .map(|row| (row.org_id, row.name))
-            .collect(),
+        MirroredKind::Workflow => sqlx::query!(
+            "SELECT org_id, name FROM workflows WHERE origin = $1",
+            Origin::Crd.as_str()
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| (row.org_id, row.name))
+        .collect(),
         MirroredKind::Policy => sqlx::query!("SELECT org_id, name FROM policies")
             .fetch_all(conn)
             .await?

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM workflows WHERE org_id = $1 AND name = $2 AND origin = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8d91d440de36ecfe17825c32e1b443e37e97c81f34dbe0832e6442381d8e6bcb"
+}

@@ -473,6 +473,7 @@ async fn seed(store: &Store, issuer: &Url) {
         AGENT,
         &serde_json::to_value(agent_spec()).unwrap(),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("the agent is written");
@@ -901,6 +902,7 @@ async fn the_agent_view_lists_a_deleted_agents_revisions_as_retired() {
         AGENT,
         &serde_json::to_value(agent_spec()).unwrap(),
         1,
+        daimyo_store::mirror::Origin::Crd,
     )
     .await
     .expect("the agent is written again");
@@ -2543,9 +2545,17 @@ async fn seed_grader_in(tx: &mut sqlx::PgConnection) {
         "configContents": {},
         "contentHash": "hash-grader",
     });
-    daimyo_store::agents::upsert(&mut *tx, ORG, PROJECT, "grader", &json!({}), 1)
-        .await
-        .expect("the grader agent is written");
+    daimyo_store::agents::upsert(
+        &mut *tx,
+        ORG,
+        PROJECT,
+        "grader",
+        &json!({}),
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .expect("the grader agent is written");
     daimyo_store::revisions::insert(&mut *tx, ORG, "grader", "r-1", "hash-grader", &compiled)
         .await
         .expect("the grader revision is written");
