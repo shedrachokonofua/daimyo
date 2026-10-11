@@ -321,6 +321,8 @@ struct DurableBackend {
     agents: Mutex<std::collections::HashMap<String, Instance>>,
     grants: Mutex<std::collections::HashMap<String, GrantsFile>>,
     specs: Mutex<std::collections::HashMap<String, Vec<LaunchSpec>>>,
+    /// Killed instances a deleted pod still answers for: the URL and the checks left.
+    dying: Mutex<std::collections::HashMap<String, (Url, u32)>>,
 }
 
 impl DurableBackend {
@@ -338,6 +340,25 @@ impl DurableBackend {
             instance.stop.cancel();
             instance.server.abort();
         }
+    }
+
+    /// Kills `task`'s instance as a deleted pod dies: the stream drops at once, but
+    /// `locate` keeps reporting the instance for the next `polls` checks, as a
+    /// terminating pod does until its containers exit.
+    fn kill_terminating(&self, task: &str, polls: u32) {
+        let url = self
+            .agents
+            .lock()
+            .expect("backend lock")
+            .get(task)
+            .map(|instance| instance.url.clone());
+        if let Some(url) = url {
+            self.dying
+                .lock()
+                .expect("backend lock")
+                .insert(task.to_owned(), (url, polls));
+        }
+        self.kill(task);
     }
 
     /// Every launch spec `task` was started with, oldest first.
@@ -396,12 +417,17 @@ impl Backend for DurableBackend {
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let task = task_of(handle)?;
-        Ok(self
-            .agents
-            .lock()
-            .expect("backend lock")
-            .get(&task)
-            .map(|instance| instance.url.clone()))
+        if let Some(instance) = self.agents.lock().expect("backend lock").get(&task) {
+            return Ok(Some(instance.url.clone()));
+        }
+        // A killed pod that is still terminating answers until its checks run out.
+        match self.dying.lock().expect("backend lock").get_mut(&task) {
+            Some((url, polls)) if *polls > 0 => {
+                *polls -= 1;
+                Ok(Some(url.clone()))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
@@ -860,6 +886,49 @@ async fn a_pod_deleted_mid_task_resumes_and_completes() {
         .as_ref()
         .expect("a durable task journals from its first launch");
     assert_eq!(first_sink.start_sequence, 1);
+}
+
+/// A pod still terminating when its stream drops is waited for: the engine
+/// resumes the task once the instance is gone, rather than ending it `lost` on
+/// the first check that still finds the pod (§8.7).
+#[tokio::test]
+async fn a_terminating_pod_is_waited_for_before_the_resume() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let row = rig.row(&created.id).await;
+    plant_journal(&row).await;
+    let shutdown = CancellationToken::new();
+    let engine = {
+        let deps = deps.clone();
+        let token = shutdown.clone();
+        tokio::spawn(async move { Engine::new(deps).run(token).await })
+    };
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    // The stream drops, and the pod answers the backend for six more checks: far
+    // more than the engine makes without waiting for the pod to exit.
+    rig.backend.kill_terminating(created.id.as_str(), 6);
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(
+        row.state,
+        TaskState::Succeeded,
+        "the resumed task completes"
+    );
+    assert_eq!(row.resumes_used, 1, "one resume was spent");
+    assert_eq!(
+        rig.backend.specs(created.id.as_str()).len(),
+        2,
+        "exactly two instances ran"
+    );
 }
 
 /// `onLost: fail` — the default — keeps today's `lost` (§8.5, §8.7).

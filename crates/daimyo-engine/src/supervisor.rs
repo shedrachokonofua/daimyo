@@ -38,6 +38,14 @@ const LAUNCH_RETRY_FIRST: Duration = Duration::from_secs(1);
 
 /// The longest wait between two launch attempts the cluster had no capacity for.
 const LAUNCH_RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// How long a lost instance may still be terminating before its task is declared
+/// lost (§8.7): a deleted pod answers the backend until its containers exit.
+const GONE_WAIT: Duration = Duration::from_secs(90);
+
+/// How often that wait re-checks the instance.
+const GONE_POLL: Duration = Duration::from_secs(2);
+
 /// How often a durable task's sidecar archives its journal (§8.7).
 pub(crate) const JOURNAL_INTERVAL_SECS: u64 = 5;
 
@@ -1113,18 +1121,34 @@ impl Supervisor {
                 .is_some_and(|durability| durability.resumes())
             && !self.past_deadline()
             && self.row.resumes_used < self.resume_budget()
+            && self.instance_gone().await
         {
-            let gone = match self.row.backend_handle.clone().map(Handle) {
-                Some(handle) => matches!(self.deps.backend.locate(&handle).await, Ok(None)),
-                None => true,
-            };
-            if gone {
-                // Boxed: resume() ends in consume_stream(), which is where a
-                // severed stream starts this path — an async cycle.
-                return Box::pin(self.resume(shutdown)).await;
-            }
+            // Boxed: resume() ends in consume_stream(), which is where a
+            // severed stream starts this path — an async cycle.
+            return Box::pin(self.resume(shutdown)).await;
         }
         self.lost().await
+    }
+
+    /// Whether the task's instance is gone, waiting out a pod still terminating
+    /// (§8.7). A deleted pod keeps answering `locate` until its containers exit,
+    /// so a severed stream can outrun the loss: the first answer that still finds
+    /// the instance is re-checked for up to `GONE_WAIT`. Any error, or an instance
+    /// still present at the end of the wait, counts as not gone.
+    async fn instance_gone(&self) -> bool {
+        let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
+            return true;
+        };
+        let deadline = tokio::time::Instant::now() + GONE_WAIT;
+        loop {
+            match self.deps.backend.locate(&handle).await {
+                Ok(None) => return true,
+                Ok(Some(_)) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(GONE_POLL).await;
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// The resumes the task's revision allows (§8.7).
