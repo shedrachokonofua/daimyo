@@ -44,9 +44,27 @@ The run also surfaced a deployment requirement, now in §6.4: the graded agent's
 
 ## Task D — Durable tasks (§8.7)
 
-**Owns:** `daimyo-types` (`AgentSpec.durability {onLost, maxResumes}`, `TaskContext.resume` + `InterruptedToolCall`, `tool_call.server`, `daimyo.task.resumed.v1`, the `GrantsFile.journal` sink), migration 0025 (`tasks.resumes_used`, `sessions.forked_from`/`forked_at_turn`), `daimyo-archive::journal` (the manifest/chain/segment layout, prefixes, fork filtering), the sidecar journal (`journal.rs`: `POST /journal/events|sync` + `GET /journal/manifest` on 15000, the interval sync, incremental workspace archives with compaction and deletions, SigV4 to the org bucket, the `restore-journal` init-container command, the MCP replay guard), `daimyo-engine` resume (the supervisor's `lost_or_resume`: budget, `daimyo.task.resumed.v1`, grants reuse through `Backend::read_grants`, journal restore and the `task.resume` message) and session fork (`POST /v1/sessions/{id}:fork {atTurn?}`), the launcher (`journal_restore` on `LaunchSpec`, the `restore-journal` init container, `read_grants`), the broker's `journal_sink`, both SDKs (journal posting, `ctx.resumed`, harness one-shot session persistence + native resume + the interrupted-call notice), and `daimyoctl sessions fork`.
-**Tests:** the sidecar journal round-trips against dev S3 (events flush on a tool result, the incremental chain carries changes and deletions, a restore replays base + increments, a resumed journal continues the sequence); the replay guard (an unsafe retry is answered `tool_interrupted` once, a read-only retry is forwarded, a different call passes); engine `tests/durable.rs` (a pod deleted mid-task is resumed within `maxResumes` and completes, `onLost: fail` keeps `lost`, an exhausted budget ends `lost`, the resume message carries the interrupted call); session fork (an independent session with the parent's context up to `atTurn`).
-**Spec:** the §8.7 decisions block (journal layout, the sink in the grants file, `restore-journal`, the replay guard), `DAIMYO_JOURNAL` in §13.3, `tool_call.server` in §13.4.
+**Built (§8.7, migration `0025_durable_tasks`):**
+- `daimyo-types`: `AgentSpec.durability {onLost, maxResumes}`, `TaskContext.resume` + `InterruptedToolCall`, `tool_call.server`, `daimyo.task.resumed.v1`, the `GrantsFile.journal` sink, `DAIMYO_JOURNAL`. Migration: `tasks.resumes_used`, `sessions.forked_from` / `forked_at_turn`.
+- `daimyo-archive::journal`: manifest, chains, segments and prefixes; `Manifest::forked(turn)` keeps the newest chain at or before `turn` and the increments tagged at or before it.
+- sidecar `journal.rs`: `POST /journal/events`, `POST /journal/turn`, `POST /journal/sync`, `GET /journal/manifest` on 15000; interval sync; incremental workspace archives with compaction and deletions; `restore-journal`; the MCP replay guard (`mcp__<server>__<tool>` and `<server>/<tool>` names, an unsafe retry answered `tool_interrupted` once, unsafe batches refused whole).
+- `daimyo-engine`: `lost_or_resume` (budget, `daimyo.task.resumed.v1`, waits out a terminating pod before it resumes or ends `lost`, c768273); session fork `POST /v1/sessions/{id}:fork`; `daimyoctl sessions fork`.
+- SDKs: TS and Python journal events; `ctx.resumed` / `ctx.interrupted`; the harness runner resumes a durable one-shot CLI natively with the interrupted-call notice.
+- Fork leak fixed (3434faa). Root cause: session pods never got `DAIMYO_JOURNAL=1`, so the SDK posted no events, the sidecar never tagged a turn, every state archive was untagged, and `forked()` kept every increment, including the parent's turn 2 transcript. Fix: the env var on journalling session pods; `POST /journal/turn` archives what the previous turn left before its CLI or handler runs, then tags later archives with the new turn; the SDKs call it at turn start and `/journal/sync` at turn end.
+
+**Not built / open:**
+- A journal written before 3434faa has no turn tags. A fork of such a session restores the parent's latest state, not `atTurn` (the §8.7 bound is not met for those sessions).
+- The SDKs drop a failed event post silently (by design, §8.7). That is how the untagged-journal defect stayed hidden; a failed turn-start post does fail the turn.
+- Verified on claude-code only. Codex and omp durable resume and fork are untested on aether.
+- Ruff is not installed in the Coder Python env, so the Python lint gate was not run; pytest and the other gates were.
+
+**Verified on aether** (install `a1b2c3d4`, org `e2ea1b2c`, server, sidecar, daimyoctl and claude-code harness at `3434faa3ab94df966bf809692f5b515387348fac`, `--real-litellm`):
+- Base gate: task succeeded, kata, no grant secret in the agent, server-kill adoption.
+- Kill probe: `durable-probe` task `01M4MFPSE1T5RMF5NJJVD4552Z` was running with `fake_slow_write` in flight; its pod was deleted mid-call. `daimyo.task.resumed.v1` (attempt 1) was recorded, the task `succeeded`, `tasks.resumes_used = 1`, and the fake server's count went 0 → 1.
+- Fork probe: parent `01M4MFPKK4JK03V4YJRW3W75C9` answered `OK`, `BETA`. Fork `01M4MFQS5EEN082Z3FKFMH5SGS` at `atTurn: 1` lists `["OK"]` and recalls `ALPHA-7`; the parent lists `["OK", "BETA"]`.
+
+**Tests:** sidecar `journal_tests` (11, incl. `a_turn_tags_the_state_it_wrote_and_no_later_state`) and the replay-guard tests; engine `sessions` (41, incl. `forking_a_session_at_a_turn_copies_its_context`, which asserts the forked pod's `DAIMYO_JOURNAL`) and `durable.rs`; TS SDK (122); Python SDK (48).
+**Spec:** the §8.7 decisions block (journal layout, the sink in the grants file, `restore-journal`, the replay guard, the fork, turn tags); `DAIMYO_JOURNAL` in §13.3; `tool_call.server` in §13.4.
 
 ## Task E — Tool permission policies and approvals (§9.4)
 
