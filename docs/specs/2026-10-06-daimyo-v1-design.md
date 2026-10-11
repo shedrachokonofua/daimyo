@@ -326,6 +326,8 @@ Every request carries a bearer JWT. The API accepts a token only if its `iss` is
 
 There are no API keys.
 
+JWKS refresh rules (decided where §7.1 was open): a token whose `kid` is absent refetches the issuer's keys; a token whose `kid` is present but whose signature fails refetches once, so an issuer that reuses a `kid` for a new key recovers without a restart; a key set older than 15 minutes is refetched on the next token, so a retired key stops validating. Once keys are held, an issuer is asked at most once per 30 seconds, successful or not, so forged tokens cannot hammer it; a failed refetch keeps the last keys. An issuer with no keys yet is asked on every token, so an org provisioned after boot verifies on its first token. Refreshes are driven by traffic; there is no background timer.
+
 ### 7.2 Task identity: Daimyo as an OIDC issuer
 
 Each org has an issuer `https://daimyo.home.shdr.ch/orgs/<org>` with discovery at `/.well-known/openid-configuration` and keys at `/jwks.json`. Signing keys live in OpenBao Transit (`transit/keys/daimyo-<org>`, ES256), rotate every 30 days, and old keys stay in JWKS for 7 days after rotation.

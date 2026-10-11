@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
@@ -18,8 +19,8 @@ use url::Url;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::authenticator::{Authenticator, IssuerConfig, TaskTokenVerifier};
-use crate::error::AuthError;
+use crate::authenticator::{Authenticator, Clock, IssuerConfig, JWKS_MAX_AGE, TaskTokenVerifier};
+use crate::error::{AuthError, SignerError};
 use crate::issuer::{TaskClaims, TaskTokenIssuer};
 use crate::jwk::{Es256PublicJwk, Jwks};
 use crate::jwt;
@@ -887,4 +888,374 @@ async fn unknown_task_kid_refreshes_an_orgs_keys_at_most_every_interval() {
         ));
     }
     assert_eq!(signer.jwks_reads(), 1);
+}
+
+/// A clock the test moves by hand; the authenticator it builds reads it.
+#[derive(Clone)]
+struct TestClock(Arc<parking_lot::Mutex<chrono::DateTime<Utc>>>);
+
+impl TestClock {
+    fn start() -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(Utc::now())))
+    }
+
+    fn advance(&self, by: TimeDelta) {
+        *self.0.lock() += by;
+    }
+
+    fn clock(&self) -> Clock {
+        let now = self.0.clone();
+        Arc::new(move || *now.lock())
+    }
+}
+
+fn authenticator_at(clock: &TestClock) -> Authenticator {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let verifier = TaskTokenVerifier::new(
+        Url::parse("https://daimyo.example").unwrap(),
+        Arc::new(LocalSigner::generate([])),
+    );
+    Authenticator::with_clock(http, verifier, clock.clock())
+}
+
+/// A user token minted under `kid` by `key`, valid for an hour.
+fn user_token(key: &SigningKey, kid: &str, issuer: &IssuerConfig) -> String {
+    compact(
+        key,
+        kid,
+        &user_claims(issuer.issuer.as_str(), Utc::now().timestamp() + 3600, None),
+    )
+}
+
+/// Keycloak-style rotation that reuses a `kid`: the cached key fails the
+/// signature, so the verifier refetches once and the new key validates.
+#[tokio::test]
+async fn rotated_key_under_a_reused_kid_validates_after_one_refetch() {
+    let before = mint_key("rotating");
+    let after = mint_key("rotating");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![before.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = user_issuer(&server);
+    let clock = TestClock::start();
+    let auth = authenticator_at(&clock);
+    auth.authenticate(
+        &org(),
+        std::slice::from_ref(&issuer),
+        &user_token(&before.key, "rotating", &issuer),
+    )
+    .await
+    .unwrap();
+
+    server.reset().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![after.jwk.clone()],
+        },
+    )
+    .await;
+    clock.advance(TimeDelta::seconds(31));
+    let principal = auth
+        .authenticate(
+            &org(),
+            std::slice::from_ref(&issuer),
+            &user_token(&after.key, "rotating", &issuer),
+        )
+        .await
+        .unwrap();
+    assert_eq!(principal.sub(), "user:shdrch");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "exactly one refetch after the rotation"
+    );
+}
+
+#[tokio::test]
+async fn unknown_kid_refetches_once_the_minimum_interval_has_passed() {
+    let first = mint_key("first");
+    let second = mint_key("second");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![first.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = user_issuer(&server);
+    let clock = TestClock::start();
+    let auth = authenticator_at(&clock);
+    auth.authenticate(
+        &org(),
+        std::slice::from_ref(&issuer),
+        &user_token(&first.key, "first", &issuer),
+    )
+    .await
+    .unwrap();
+
+    server.reset().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![second.jwk.clone()],
+        },
+    )
+    .await;
+    clock.advance(TimeDelta::seconds(31));
+    auth.authenticate(
+        &org(),
+        std::slice::from_ref(&issuer),
+        &user_token(&second.key, "second", &issuer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// Bad tokens under a known `kid` and under an unknown one share one refetch
+/// per interval: a flood of forgeries cannot hammer the issuer.
+#[tokio::test]
+async fn repeated_bad_tokens_refetch_at_most_once_per_interval() {
+    let trusted = mint_key("shared");
+    let forger = mint_key("shared");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![trusted.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = user_issuer(&server);
+    let clock = TestClock::start();
+    let auth = authenticator_at(&clock);
+    let issuers = std::slice::from_ref(&issuer);
+    auth.authenticate(
+        &org(),
+        issuers,
+        &user_token(&trusted.key, "shared", &issuer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    clock.advance(TimeDelta::seconds(31));
+    for _ in 0..20 {
+        let forged = user_token(&forger.key, "shared", &issuer);
+        assert!(matches!(
+            auth.authenticate(&org(), issuers, &forged).await,
+            Err(AuthError::BadSignature)
+        ));
+    }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        2,
+        "one refetch for the forgeries, the rest suppressed"
+    );
+
+    for _ in 0..20 {
+        let ghost = user_token(&forger.key, "ghost", &issuer);
+        assert!(matches!(
+            auth.authenticate(&org(), issuers, &ghost).await,
+            Err(AuthError::UnknownKey)
+        ));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    clock.advance(TimeDelta::seconds(31));
+    assert!(matches!(
+        auth.authenticate(&org(), issuers, &user_token(&forger.key, "shared", &issuer))
+            .await,
+        Err(AuthError::BadSignature)
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// A failing JWKS endpoint is asked at most once per interval, not once per token.
+#[tokio::test]
+async fn failed_refetches_are_rate_limited_too() {
+    let trusted = mint_key("shared");
+    let ghost = mint_key("ghost");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![trusted.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = user_issuer(&server);
+    let clock = TestClock::start();
+    let auth = authenticator_at(&clock);
+    let issuers = std::slice::from_ref(&issuer);
+    auth.authenticate(
+        &org(),
+        issuers,
+        &user_token(&trusted.key, "shared", &issuer),
+    )
+    .await
+    .unwrap();
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/jwks.json"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    clock.advance(TimeDelta::seconds(31));
+    for _ in 0..20 {
+        let token = user_token(&ghost.key, "ghost", &issuer);
+        assert!(matches!(
+            auth.authenticate(&org(), issuers, &token).await,
+            Err(AuthError::JwksUnavailable(_) | AuthError::UnknownKey)
+        ));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// Keys older than `JWKS_MAX_AGE` are refetched without any bad token, so a key
+/// the issuer removed stops validating.
+#[tokio::test]
+async fn keys_older_than_the_max_age_are_refetched_so_removed_keys_stop_validating() {
+    let retired = mint_key("retired");
+    let current = mint_key("current");
+    let server = MockServer::start().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![retired.jwk.clone()],
+        },
+    )
+    .await;
+    let issuer = user_issuer(&server);
+    let clock = TestClock::start();
+    let auth = authenticator_at(&clock);
+    let issuers = std::slice::from_ref(&issuer);
+    auth.authenticate(
+        &org(),
+        issuers,
+        &user_token(&retired.key, "retired", &issuer),
+    )
+    .await
+    .unwrap();
+
+    server.reset().await;
+    mount_jwks(
+        &server,
+        "/jwks.json",
+        &Jwks {
+            keys: vec![current.jwk.clone()],
+        },
+    )
+    .await;
+    clock.advance(TimeDelta::from_std(JWKS_MAX_AGE).unwrap() + TimeDelta::seconds(1));
+    assert!(matches!(
+        auth.authenticate(
+            &org(),
+            issuers,
+            &user_token(&retired.key, "retired", &issuer)
+        )
+        .await,
+        Err(AuthError::UnknownKey)
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// An issuer that restarts with a new key under the same `kid`: the signer
+/// publishes whichever key it currently holds.
+struct RotatingSigner(parking_lot::Mutex<SigningKey>);
+
+impl RotatingSigner {
+    fn current(&self) -> SigningKey {
+        self.0.lock().clone()
+    }
+
+    fn rotate(&self, key: SigningKey) {
+        *self.0.lock() = key;
+    }
+}
+
+#[async_trait]
+impl Signer for RotatingSigner {
+    async fn kid(&self, _org: &OrgName) -> Result<String, SignerError> {
+        Ok("rotating".to_owned())
+    }
+
+    async fn sign_es256(
+        &self,
+        _org: &OrgName,
+        signing_input: &[u8],
+    ) -> Result<(String, Vec<u8>), SignerError> {
+        let signature: p256::ecdsa::Signature = self.current().sign(signing_input);
+        Ok(("rotating".to_owned(), signature.to_bytes().to_vec()))
+    }
+
+    async fn jwks(&self, _org: &OrgName) -> Result<Value, SignerError> {
+        let key = self.current();
+        Ok(Jwks {
+            keys: vec![Es256PublicJwk::from_verifying_key(
+                "rotating",
+                key.verifying_key(),
+            )],
+        }
+        .to_value())
+    }
+}
+
+async fn issue_rotating_token(issuer: &TaskTokenIssuer) -> String {
+    issuer
+        .issue(TaskClaims {
+            org: org(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            task: TaskId::generate(),
+            revision: RevisionId::new("r-1").unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            aud: "daimyo".into(),
+            exp: Utc::now() + TimeDelta::minutes(30),
+            act: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// A task token signed after the issuer rotated to a new key under the same
+/// `kid` verifies after one refetch of the org's keys.
+#[tokio::test]
+async fn task_token_under_a_reused_kid_verifies_after_one_refetch() {
+    let signer = Arc::new(RotatingSigner(parking_lot::Mutex::new(
+        SigningKey::generate(),
+    )));
+    let base = Url::parse("https://daimyo.example").unwrap();
+    let issuer = TaskTokenIssuer::new(base.clone(), signer.clone());
+    let clock = TestClock::start();
+    let verifier = TaskTokenVerifier::new(base, signer.clone());
+    let auth = Authenticator::with_clock(reqwest::Client::new(), verifier, clock.clock());
+
+    let before = issue_rotating_token(&issuer).await;
+    auth.authenticate(&org(), &[], &before).await.unwrap();
+
+    signer.rotate(SigningKey::generate());
+    clock.advance(TimeDelta::seconds(31));
+    let after = issue_rotating_token(&issuer).await;
+    let principal = auth.authenticate(&org(), &[], &after).await.unwrap();
+    assert!(matches!(principal, Principal::Task { .. }));
 }

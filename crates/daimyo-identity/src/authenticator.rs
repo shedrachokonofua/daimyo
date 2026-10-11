@@ -1,13 +1,14 @@
 //! Inbound bearer authentication (§7.1, P1).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
@@ -18,15 +19,23 @@ use crate::jwt;
 use crate::jwt::issuer_eq;
 use crate::signer::Signer;
 
-/// Minimum time between JWKS refreshes for one issuer (§7.1).
+/// Minimum time between two requests for one issuer's keys, whatever their
+/// outcome (§7.1).
 pub const MIN_JWKS_REFRESH: Duration = Duration::from_secs(30);
+
+/// Longest an issuer's key set is trusted without a refetch, so a key the
+/// issuer retires or revokes stops validating within this window.
+pub const JWKS_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+
+/// The clock JWKS ages are measured on; `Utc::now` outside tests.
+pub(crate) type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
 /// One trusted OIDC issuer from `Org.spec.issuers` (P1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuerConfig {
     /// Issuer URL; matched against the token `iss` claim.
     pub issuer: Url,
-    /// JWKS document for this issuer. Unknown `kid`s refresh it, at most every 30 seconds.
+    /// JWKS document for this issuer. Keys are refetched under the rules of [`KeyCache`].
     pub jwks_uri: Url,
     /// Accepted `aud` values. A token is accepted when `aud` contains any of them.
     pub audiences: Vec<String>,
@@ -52,21 +61,12 @@ impl IssuerConfig {
 /// Every org has its own issuer and signing key (§7.2), and OpenBao Transit
 /// numbers key versions per key, so two orgs routinely publish the same `kid`
 /// (`"1"`). Keys are therefore held per org and a token is only ever checked
-/// against the keys of the org it is presented for. An org seen for the first
-/// time, e.g. one created after boot, is loaded on demand; an unknown `kid`
-/// reloads the org's keys, but never more often than [`MIN_JWKS_REFRESH`].
+/// against the keys of the org it is presented for.
 pub struct TaskTokenVerifier {
     /// Issuer base URL; an org's issuer is `<base>/orgs/<org>`.
     pub base_url: Url,
     signer: Arc<dyn Signer>,
-    keys: Mutex<HashMap<OrgName, CachedOrgKeys>>,
-}
-
-/// One org's task-token keys and when the signer last published them.
-#[derive(Clone)]
-struct CachedOrgKeys {
-    keys: Arc<Jwks>,
-    fetched_at: DateTime<Utc>,
+    keys: KeyCache<Jwks>,
 }
 
 impl TaskTokenVerifier {
@@ -75,7 +75,7 @@ impl TaskTokenVerifier {
         Self {
             base_url,
             signer,
-            keys: Mutex::new(HashMap::new()),
+            keys: KeyCache::new(),
         }
     }
 
@@ -86,56 +86,48 @@ impl TaskTokenVerifier {
 
     /// Loads `org`'s keys from the signer now, replacing any cached set.
     pub async fn load(&self, org: &OrgName) -> Result<(), AuthError> {
-        self.fetch(org, Utc::now()).await.map(drop)
+        self.keys
+            .keys_for(org.as_str(), Need::Reload, Utc::now(), || self.fetch(org))
+            .await
+            .map(drop)
     }
 
-    /// `org`'s keys, reloaded from the signer when the org is not cached yet,
-    /// or when `kid` is unknown and the last load is at least
-    /// [`MIN_JWKS_REFRESH`] old.
+    /// `org`'s keys for a token that needs `need`.
     async fn keys_for(
         &self,
         org: &OrgName,
-        kid: &str,
+        need: Need<'_>,
         now: DateTime<Utc>,
     ) -> Result<Arc<Jwks>, AuthError> {
-        if let Some(cached) = self.cached(org)
-            && (cached.keys.find(kid).is_some()
-                || !jwt::elapsed_at_least(cached.fetched_at, now, MIN_JWKS_REFRESH))
-        {
-            return Ok(cached.keys);
-        }
-        self.fetch(org, now).await
+        self.keys
+            .keys_for(org.as_str(), need, now, || self.fetch(org))
+            .await
     }
 
-    async fn fetch(&self, org: &OrgName, now: DateTime<Utc>) -> Result<Arc<Jwks>, AuthError> {
+    async fn fetch(&self, org: &OrgName) -> Result<Jwks, AuthError> {
         let document = self
             .signer
             .jwks(org)
             .await
             .map_err(|err| AuthError::JwksUnavailable(err.to_string()))?;
-        let keys = Arc::new(
-            Jwks::from_value(&document)
-                .map_err(|err| AuthError::JwksUnavailable(err.to_string()))?,
-        );
-        self.keys
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                org.clone(),
-                CachedOrgKeys {
-                    keys: keys.clone(),
-                    fetched_at: now,
-                },
-            );
-        Ok(keys)
+        Jwks::from_value(&document).map_err(|err| AuthError::JwksUnavailable(err.to_string()))
     }
 
-    fn cached(&self, org: &OrgName) -> Option<CachedOrgKeys> {
-        self.keys
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(org)
-            .cloned()
+    /// Verifies `bearer` with `org`'s key `kid` from `keys`.
+    fn verify_claims(
+        &self,
+        org: &OrgName,
+        keys: &Jwks,
+        kid: &str,
+        bearer: &str,
+    ) -> Result<Value, AuthError> {
+        let key = keys.find(kid).ok_or(AuthError::UnknownKey)?;
+        jwt::verify_es256(
+            bearer,
+            key,
+            &["daimyo".to_owned()],
+            Some(self.issuer_url(org).as_str()),
+        )
     }
 }
 
@@ -147,23 +139,152 @@ impl std::fmt::Debug for TaskTokenVerifier {
     }
 }
 
+/// What a token needs from its issuer's key set.
+#[derive(Clone, Copy)]
+enum Need<'a> {
+    /// The key with this `kid` must be present.
+    Kid(&'a str),
+    /// The key behind a known `kid` failed its signature. The issuer may have
+    /// replaced that key under the same `kid`, so the set is refetched when the
+    /// rate limit allows.
+    Refresh,
+    /// The set is loaded whatever the rate limit says (startup).
+    Reload,
+}
+
+/// A key set the cache can search by `kid`.
+trait KeySet {
+    fn has_kid(&self, kid: &str) -> bool;
+}
+
+impl KeySet for JwkSet {
+    fn has_kid(&self, kid: &str) -> bool {
+        self.find(kid).is_some()
+    }
+}
+
+impl KeySet for Jwks {
+    fn has_kid(&self, kid: &str) -> bool {
+        self.find(kid).is_some()
+    }
+}
+
+/// One issuer's cache entry.
+struct Slot<K> {
+    /// The last set the issuer published, and when it was fetched. `None`
+    /// until a fetch succeeds.
+    keys: Option<(Arc<K>, DateTime<Utc>)>,
+    /// When the issuer was last asked, successful or not. `None` before the first ask.
+    asked_at: Option<DateTime<Utc>>,
+}
+
+/// The cache's verdict on one token.
+enum Claim<K> {
+    /// Verify with these keys; the issuer is not asked.
+    Held(Arc<K>),
+    /// The caller asks the issuer now. Carries the last set, if any, to fall back on.
+    Ask(Option<Arc<K>>),
+}
+
+/// Per-issuer key sets with the refresh rules of §7.1:
+///
+/// - a `kid` the set lacks, or a set older than [`JWKS_MAX_AGE`], triggers a refetch;
+/// - a key that fails its signature triggers one refetch ([`Need::Refresh`]);
+/// - once a set is held, the issuer is asked at most once per [`MIN_JWKS_REFRESH`],
+///   successful or not, so a flood of bad tokens cannot hammer it; an issuer with
+///   no set yet is asked on every token, so an org provisioned after boot verifies
+///   on its first token;
+/// - when a refetch fails, the last set keeps verifying.
+struct KeyCache<K> {
+    slots: Mutex<HashMap<String, Slot<K>>>,
+}
+
+impl<K: KeySet> KeyCache<K> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The keys `need` is checked against, asking the issuer through `fetch`
+    /// when the rules allow it.
+    async fn keys_for<F, Fut>(
+        &self,
+        id: &str,
+        need: Need<'_>,
+        now: DateTime<Utc>,
+        fetch: F,
+    ) -> Result<Arc<K>, AuthError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<K, AuthError>>,
+    {
+        let previous = match self.claim(id, need, now) {
+            Claim::Held(keys) => return Ok(keys),
+            Claim::Ask(previous) => previous,
+        };
+        match fetch().await {
+            Ok(keys) => {
+                let keys = Arc::new(keys);
+                self.with_slot(id, |slot| slot.keys = Some((keys.clone(), now)));
+                Ok(keys)
+            }
+            Err(err) => match previous {
+                Some(keys) => {
+                    tracing::warn!(issuer = id, error = %err, "JWKS refetch failed; keeping the last keys");
+                    Ok(keys)
+                }
+                None => Err(err),
+            },
+        }
+    }
+
+    /// Decides whether `need` can be met from the cache, and otherwise records
+    /// the ask before the caller makes it, so concurrent tokens do not all ask.
+    fn claim(&self, id: &str, need: Need<'_>, now: DateTime<Utc>) -> Claim<K> {
+        self.with_slot(id, |slot| {
+            let limited = slot
+                .asked_at
+                .is_some_and(|asked| !jwt::elapsed_at_least(asked, now, MIN_JWKS_REFRESH));
+            // Nothing held yet: ask, so a provisioning race cannot block a valid token.
+            if let Some((keys, fetched_at)) = &slot.keys {
+                let usable = match need {
+                    Need::Kid(kid) => {
+                        limited
+                            || (keys.has_kid(kid)
+                                && !jwt::elapsed_at_least(*fetched_at, now, JWKS_MAX_AGE))
+                    }
+                    Need::Refresh => limited,
+                    Need::Reload => false,
+                };
+                if usable {
+                    return Claim::Held(keys.clone());
+                }
+            }
+            let previous = slot.keys.as_ref().map(|(keys, _)| keys.clone());
+            slot.asked_at = Some(now);
+            Claim::Ask(previous)
+        })
+    }
+
+    fn with_slot<R>(&self, id: &str, f: impl FnOnce(&mut Slot<K>) -> R) -> R {
+        let mut slots = self.slots.lock();
+        f(slots.entry(id.to_owned()).or_insert(Slot {
+            keys: None,
+            asked_at: None,
+        }))
+    }
+}
+
 /// JWKS cache plus task-token verification (§7.1).
 ///
 /// Each external issuer keeps one JWKS document, and each org its own task
-/// key set. An unknown `kid` refreshes the set, but never more often than
-/// [`MIN_JWKS_REFRESH`].
+/// key set; both follow the rules of [`KeyCache`].
 pub struct Authenticator {
     http: reqwest::Client,
     task_issuer: TaskTokenVerifier,
-    cache: Mutex<HashMap<String, CachedJwks>>,
-    now: fn() -> DateTime<Utc>,
-}
-
-/// An external issuer's signing keys, parsed by `jsonwebtoken` so any
-/// asymmetric key type (RSA, EC, OKP) verifies.
-struct CachedJwks {
-    keys: JwkSet,
-    fetched_at: DateTime<Utc>,
+    external: KeyCache<JwkSet>,
+    clock: Clock,
 }
 
 impl Authenticator {
@@ -172,8 +293,23 @@ impl Authenticator {
         Self {
             http,
             task_issuer,
-            cache: Mutex::new(HashMap::new()),
-            now: Utc::now,
+            external: KeyCache::new(),
+            clock: Arc::new(Utc::now),
+        }
+    }
+
+    /// Builds an authenticator whose clock the caller controls.
+    #[cfg(test)]
+    pub(crate) fn with_clock(
+        http: reqwest::Client,
+        task_issuer: TaskTokenVerifier,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            http,
+            task_issuer,
+            external: KeyCache::new(),
+            clock,
         }
     }
 
@@ -228,10 +364,16 @@ impl Authenticator {
         bearer: &str,
     ) -> Result<Principal, AuthError> {
         let kid = jwt::unverified_kid(bearer)?.ok_or(AuthError::UnknownKey)?;
-        let keys = self.keys_for(issuer, &kid).await?;
-        let key = keys.find(&kid).ok_or(AuthError::UnknownKey)?;
-        let claims: Value =
-            jwt::verify_jwk(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))?;
+        let keys = self.external_keys(issuer, Need::Kid(&kid)).await?;
+        let claims = match verify_external_claims(&keys, &kid, bearer, issuer) {
+            // The key behind a known `kid` no longer verifies: the issuer may
+            // have replaced it under the same `kid`. One rate-limited refetch decides.
+            Err(AuthError::BadSignature) => {
+                let keys = self.external_keys(issuer, Need::Refresh).await?;
+                verify_external_claims(&keys, &kid, bearer, issuer)?
+            }
+            verdict => verdict?,
+        };
         check_required_claims(&claims, &issuer.required_claims)?;
         map_external(org, issuer, &claims)
     }
@@ -240,51 +382,35 @@ impl Authenticator {
     /// publishes never matches, even when the two orgs share the same `kid`.
     async fn verify_task(&self, org: &OrgName, bearer: &str) -> Result<Principal, AuthError> {
         let kid = jwt::unverified_kid(bearer)?.ok_or(AuthError::UnknownKey)?;
-        let keys = self.task_issuer.keys_for(org, &kid, (self.now)()).await?;
-        let key = keys.find(&kid).ok_or(AuthError::UnknownKey)?;
-        let claims: Value = jwt::verify_es256(
-            bearer,
-            key,
-            &["daimyo".to_owned()],
-            Some(self.task_issuer.issuer_url(org).as_str()),
-        )?;
+        let keys = self
+            .task_issuer
+            .keys_for(org, Need::Kid(&kid), (self.clock)())
+            .await?;
+        let claims = match self.task_issuer.verify_claims(org, &keys, &kid, bearer) {
+            Err(AuthError::BadSignature) => {
+                let keys = self
+                    .task_issuer
+                    .keys_for(org, Need::Refresh, (self.clock)())
+                    .await?;
+                self.task_issuer.verify_claims(org, &keys, &kid, bearer)?
+            }
+            verdict => verdict?,
+        };
         let claims: TaskTokenClaims =
             serde_json::from_value(claims).map_err(|_| AuthError::InvalidTaskToken)?;
         map_task(org, claims)
     }
 
-    async fn keys_for(&self, issuer: &IssuerConfig, kid: &str) -> Result<JwkSet, AuthError> {
-        let now = (self.now)();
-        if let Some(cached) = self.cached(&issuer.jwks_uri)
-            && (cached.keys.find(kid).is_some()
-                || !jwt::elapsed_at_least(cached.fetched_at, now, MIN_JWKS_REFRESH))
-        {
-            return Ok(cached.keys);
-        }
-        let keys = fetch_jwks(&self.http, &issuer.jwks_uri).await?;
-        self.store(
-            issuer.jwks_uri.clone(),
-            CachedJwks {
-                keys: keys.clone(),
-                fetched_at: now,
-            },
-        );
-        Ok(keys)
-    }
-
-    fn cached(&self, issuer: &Url) -> Option<CachedJwks> {
-        self.cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(issuer.as_str())
-            .cloned()
-    }
-
-    fn store(&self, issuer: Url, cached: CachedJwks) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(issuer.to_string(), cached);
+    async fn external_keys(
+        &self,
+        issuer: &IssuerConfig,
+        need: Need<'_>,
+    ) -> Result<Arc<JwkSet>, AuthError> {
+        self.external
+            .keys_for(issuer.jwks_uri.as_str(), need, (self.clock)(), || {
+                fetch_jwks(&self.http, &issuer.jwks_uri)
+            })
+            .await
     }
 }
 
@@ -294,6 +420,17 @@ impl std::fmt::Debug for Authenticator {
             .field("task_issuer", &self.task_issuer.base_url.as_str())
             .finish()
     }
+}
+
+/// Verifies `bearer` against the key `kid` of `keys` and the issuer's checks.
+fn verify_external_claims(
+    keys: &JwkSet,
+    kid: &str,
+    bearer: &str,
+    issuer: &IssuerConfig,
+) -> Result<Value, AuthError> {
+    let key = keys.find(kid).ok_or(AuthError::UnknownKey)?;
+    jwt::verify_jwk(bearer, key, &issuer.audiences, Some(issuer.issuer.as_str()))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -465,13 +602,4 @@ async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &Url) -> Result<JwkSet, Au
         .filter(|key| !matches!(key.common.public_key_use, Some(PublicKeyUse::Encryption)))
         .collect();
     Ok(JwkSet { keys })
-}
-
-impl Clone for CachedJwks {
-    fn clone(&self) -> Self {
-        Self {
-            keys: self.keys.clone(),
-            fetched_at: self.fetched_at,
-        }
-    }
 }
