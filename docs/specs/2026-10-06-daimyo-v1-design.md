@@ -543,21 +543,21 @@ A sandbox is a Kata pod for executing commands and transferring files on behalf 
 
 | Owner | Example | Lifetime rule |
 |---|---|---|
-| Task | Siege running a reproduction script | Deleted when the owning task ends; TTL ≤ task deadline |
+| Task | Siege running a reproduction script | Deleted when the owning task ends; TTL ≤ task deadline + the cancel grace (§8.5), so the deadline cancels the task before its sandbox expires |
 | External principal | Colony (later) | Its own TTL; survives the owner's restarts; reattached by ID |
 
 ### 10.1 API
 
 | Method | Path | Behavior |
 |---|---|---|
-| `POST` | `/v1/orgs/{org}/sandboxes` | Body `{class, ttl, labels}`; returns `{id, state}`; idempotent on `Idempotency-Key`. The TTL is clamped to min(class `maxTtl`, 24 h) and, for a task owner, the task's deadline. A `SandboxClass` whose `maxTtl` exceeds 24 h, whose `workspace` exceeds 20 GiB, or whose `defaultTtl` exceeds its `maxTtl` is not Ready (reason `LimitExceeded`, §17) and cannot be created from |
-| `GET` | `/v1/sandboxes/{id}` | State, class, owner, expiry; answers in every state, so a deleted sandbox reads back with state `deleted` |
+| `POST` | `/v1/orgs/{org}/sandboxes` | Body `{class, ttl, labels}`; returns `{id, state}`; idempotent on `Idempotency-Key`: a repeat with the same body returns the existing sandbox, a repeat with a different body is refused with `idempotency-key-reused` (422, §8.2). The TTL is clamped to min(class `maxTtl`, 24 h) and, for a task owner, to the task's deadline plus the cancel grace (§8.5). A class that does not exist answers `not-found` (404, `sandbox class <class> does not exist`); a `SandboxClass` whose `maxTtl` exceeds 24 h, whose `workspace` exceeds 20 GiB, or whose `defaultTtl` exceeds its `maxTtl` is not Ready (reason `LimitExceeded`, §17), answers `not-found` (404, `sandbox class <class> is not ready`) and cannot be created from |
+| `GET` | `/v1/sandboxes/{id}` | State, class, owner, expiry, and `message` once a sandbox has failed; answers in every state, so a deleted sandbox reads back with state `deleted` |
 | `POST` | `/v1/sandboxes/{id}/exec` | Body `{command: [..], cwd, env, timeoutSeconds, stdin: bool}`; response is an SSE stream of `stdout`, `stderr`, `exit` events whose data also names the kind (`{"type": "stdout", "data": …}`; `exit` carries `exitCode` and `timedOut`). With `Content-Type: application/octet-stream` the body streams as the command's stdin and the command comes from the query: `command` repeated once per argument, in order (`?command=wc&command=-l`), plus optional `cwd` and `timeoutSeconds` |
 | `GET`/`PUT` | `/v1/sandboxes/{id}/files/{path}` | Read or write one file, paths relative to `/workspace`, `..` rejected |
 | `PUT`/`GET` | `/v1/sandboxes/{id}/archive?path=` | Upload or download a tar stream into or from a directory; an upload `tar` cannot extract is `invalid-input` (422) |
-| `DELETE` | `/v1/sandboxes/{id}` | Delete |
+| `DELETE` | `/v1/sandboxes/{id}` | Deletes a `ready` or `failed` sandbox: its pod, if one is left, is removed and the sandbox moves to `deleted`. Any other state is `conflict` (409) |
 
-Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives). The pod name derives from the sandbox id and is recorded with the row before the pod is created. A reaper under its own advisory lock (D17) deletes expired sandboxes and every pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or `deleted`, so a replica dying mid-create leaks no pod.
+Implementation: pods in `<org>-tasks` with `runtimeClassName: kata`, the class image, command `sleep infinity`, no credentials, no service-account token, `activeDeadlineSeconds` = TTL. Exec and archive transfer use the Kubernetes `pods/exec` API with stdin streaming (`tar -x`/`tar -c` for archives). The pod name derives from the sandbox id and is recorded with the row before the pod is created. A reaper under its own advisory lock (D17) deletes expired sandboxes and every pod labelled `daimyo.shdr.ch/sandbox=<id>` whose row is missing or `deleted`, so a replica dying mid-create leaks no pod. The same pass checks each `ready` sandbox's pod, and each `creating` one older than twice the 120 s start timeout, in one listing per org. A pod that is gone, or has finished (a preempted or evicted pod ends `Failed`), moves its sandbox to `failed` with the message `the sandbox pod was lost (<reason>)`, where `<reason>` is `pod not found` or the pod's status reason (such as `Evicted`), and what is left of the pod is removed. An exec, file or archive call that fails is checked the same way and answers `conflict` (409) with that message. A `failed` sandbox holds no `concurrentSandboxes` slot; `creating`, `ready` and `deleting` sandboxes hold one. A sandbox that fails when its pod cannot start has its pod removed too, so a failed sandbox keeps only its row until it expires or is deleted.
 
 Quota refusals return `quota-exceeded` with `retry_after` so callers can wait (the pattern Colony's `SANDBOX_QUOTA_EXHAUSTED` marker uses today).
 

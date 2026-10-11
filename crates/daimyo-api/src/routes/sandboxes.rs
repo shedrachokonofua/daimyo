@@ -167,6 +167,9 @@ pub struct SandboxDoc {
     /// Caller-supplied labels.
     #[schema(value_type = Object)]
     pub labels: serde_json::Value,
+    /// Why the sandbox failed, when its pod was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// The exec request shape the OpenAPI document describes.
@@ -629,6 +632,7 @@ fn sandbox_doc(view: &SandboxView) -> SandboxDoc {
         owner: view.owner.clone(),
         expires_at: view.expires_at,
         labels: view.labels.clone(),
+        message: view.message.clone(),
     }
 }
 

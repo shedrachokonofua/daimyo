@@ -213,6 +213,7 @@ fn a_view_round_trips_through_json() {
         owner: "user:shdrch".to_owned(),
         expires_at: "2026-10-08T12:00:00Z".parse().unwrap(),
         labels: json!({"purpose": "repro"}),
+        message: None,
     };
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["state"], "ready");
@@ -252,6 +253,7 @@ fn problems_carry_the_status_and_extra_fields_of_the_spec() {
     let conflict = SandboxError::Conflict {
         id: SANDBOX.to_owned(),
         state: "creating".to_owned(),
+        message: None,
     };
     assert_eq!(conflict.problem().status(), 409);
 }

@@ -26,7 +26,14 @@ pub enum SandboxError {
         /// The workspace-relative path.
         path: String,
     },
-    /// No such sandbox class, or one whose image is not a digest.
+    /// No sandbox class of that name in the org.
+    #[error("sandbox class {class} does not exist")]
+    ClassNotFound {
+        /// The class name.
+        class: String,
+    },
+    /// A sandbox class that exists but whose image is not a digest, or whose
+    /// limits are out of bounds (§17).
     #[error("sandbox class {class} is not ready")]
     ClassNotReady {
         /// The class name.
@@ -44,6 +51,9 @@ pub enum SandboxError {
         /// Seconds a caller should wait before retrying.
         retry_after: u64,
     },
+    /// The `Idempotency-Key` was already used for a different request (§8.2).
+    #[error("idempotency key reused for a different request")]
+    KeyReused,
     /// The sandbox is not in a state that accepts the operation.
     #[error("sandbox {id} is {state}, not usable")]
     Conflict {
@@ -51,6 +61,8 @@ pub enum SandboxError {
         id: String,
         /// The state it is in.
         state: String,
+        /// Why the sandbox failed, when its pod was lost (G2-D1).
+        message: Option<String>,
     },
     /// The store rejected a query.
     #[error("store: {0}")]
@@ -75,14 +87,23 @@ impl SandboxError {
                 .with_detail(format!("path {path} not found in the sandbox")),
             SandboxError::ClassNotReady { class } => Problem::new(ProblemKind::NotFound)
                 .with_detail(format!("sandbox class {class} is not ready")),
+            SandboxError::ClassNotFound { class } => Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("sandbox class {class} does not exist")),
+            SandboxError::KeyReused => Problem::new(ProblemKind::IdempotencyKeyReused).with_detail(
+                "this Idempotency-Key was already used for a different request; send a new key",
+            ),
             SandboxError::Invalid { detail } => {
                 Problem::new(ProblemKind::InvalidInput).with_detail(detail.clone())
             }
             SandboxError::Quota { retry_after } => Problem::new(ProblemKind::QuotaExceeded)
                 .with_extra("limit", json!("sandboxes"))
                 .with_extra("retry_after", json!(retry_after)),
-            SandboxError::Conflict { id, state } => {
-                Problem::new(ProblemKind::Conflict).with_detail(format!("sandbox {id} is {state}"))
+            SandboxError::Conflict { id, state, message } => {
+                let detail = format!("sandbox {id} is {state}");
+                Problem::new(ProblemKind::Conflict).with_detail(match message {
+                    Some(message) => format!("{detail}: {message}"),
+                    None => detail,
+                })
             }
             SandboxError::Store(_) => Problem::new(ProblemKind::Unavailable)
                 .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER)),

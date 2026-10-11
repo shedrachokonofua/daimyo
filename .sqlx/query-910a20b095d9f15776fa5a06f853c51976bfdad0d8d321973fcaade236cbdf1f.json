@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,\n               created_at, updated_at\n        FROM sandboxes\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,\n               expires_at, labels, created_at, updated_at\n        FROM sandboxes\n        WHERE owner_kind = 'task' AND owner = $1 AND state <> 'deleted'\n        ",
   "describe": {
     "columns": [
       {
@@ -82,6 +82,17 @@
       },
       {
         "ordinal": 7,
+        "name": "failure_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sandboxes",
+            "name": "failure_message"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "labels",
         "type_info": "Jsonb",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -138,11 +149,12 @@
       false,
       false,
       true,
+      true,
       false,
       false,
       false,
       false
     ]
   },
-  "hash": "8c7d47ea9c14eb5aa1f410c49602eff884e05340231a7199f9d889b9c87d9f39"
+  "hash": "910a20b095d9f15776fa5a06f853c51976bfdad0d8d321973fcaade236cbdf1f"
 }

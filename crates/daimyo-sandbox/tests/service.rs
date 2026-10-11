@@ -12,7 +12,8 @@ use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 
 use daimyo_sandbox::{
-    CreateSandbox, PolicySource, SandboxConfig, SandboxError, SandboxService, StaticPolicies,
+    CreateSandbox, ExecRequest, PolicySource, SandboxConfig, SandboxError, SandboxService,
+    StaticPolicies,
 };
 use daimyo_store::Store;
 use daimyo_store::sandboxes::{self, SandboxState};
@@ -288,6 +289,39 @@ async fn a_repeated_idempotency_key_returns_the_same_sandbox() {
     assert_eq!(rows[0].labels, json!({}));
 }
 
+/// §8.2: a key repeated with a different body is refused, not answered with
+/// the sandbox the first body created.
+#[tokio::test]
+async fn a_reused_idempotency_key_with_another_body_is_refused() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let _ = service
+        .create(&user(), request(Some("key-reuse")))
+        .await
+        .expect_err("no cluster: the pod never starts");
+    let problem = service
+        .create(
+            &user(),
+            CreateSandbox {
+                labels: json!({"other": "body"}),
+                ..request(Some("key-reuse"))
+            },
+        )
+        .await
+        .expect_err("the same key with another body must be refused");
+    assert_eq!(problem.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(problem.status(), 422);
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    let rows = sandboxes::list_expired(&mut tx, Utc::now() + TimeDelta::days(1))
+        .await
+        .expect("list");
+    drop(tx);
+    assert_eq!(rows.len(), 1, "the refused repeat created no sandbox");
+}
+
 #[tokio::test]
 async fn the_quota_refuses_the_eleventh_sandbox() {
     let store = store().await;
@@ -554,6 +588,35 @@ async fn a_class_that_is_not_ready_is_refused() {
         .await
         .expect_err("a class with no digest image is not usable");
     assert_eq!(problem.kind, ProblemKind::NotFound);
+    assert_eq!(
+        problem.detail.as_deref(),
+        Some("sandbox class shell is not ready"),
+        "a class that exists but is not ready says so"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_class_is_reported_as_missing() {
+    let store = store().await;
+    seed(&store, true).await;
+    let service = permitting_service(store.share());
+
+    let problem = service
+        .create(
+            &user(),
+            CreateSandbox {
+                class: "g2-nope".to_owned(),
+                ..request(None)
+            },
+        )
+        .await
+        .expect_err("a class that does not exist cannot be created from");
+    assert_eq!(problem.kind, ProblemKind::NotFound);
+    assert_eq!(
+        problem.detail.as_deref(),
+        Some("sandbox class g2-nope does not exist"),
+        "an unknown class is not the same as a not-ready one"
+    );
 }
 
 #[tokio::test]
@@ -793,4 +856,326 @@ async fn a_policy_source_failure_surfaces_as_a_problem() {
         .await
         .expect_err("a broken policy source fails the request");
     assert_eq!(problem.kind, ProblemKind::InvalidInput);
+}
+
+/// Inserts a sandbox row owned by the test user and walks it from `creating`
+/// to `state`, recording its pod name as the service does.
+async fn insert_sandbox(store: &Store, id: &str, state: SandboxState) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::insert(
+        &mut tx,
+        &sandboxes::NewSandbox {
+            id: id.to_owned(),
+            org: OrgName::new(ORG).unwrap(),
+            class: CLASS.to_owned(),
+            owner_kind: sandboxes::OwnerKind::Principal,
+            owner: "user:shdrch".to_owned(),
+            expires_at: Utc::now() + TimeDelta::hours(1),
+            labels: json!({}),
+            pod: daimyo_sandbox::pod_name(id),
+        },
+    )
+    .await
+    .expect("insert");
+    if state != SandboxState::Creating {
+        sandboxes::transition(&mut tx, id, SandboxState::Creating, state, None)
+            .await
+            .expect("transition");
+    }
+    tx.commit().await.expect("commit");
+}
+
+/// The ids of `count` sandboxes, which fill a quota of ten when there are ten.
+fn sandbox_ids(count: u8) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("01J9Z8GYB2M3N4P5Q6R7S8T{index:02X}"))
+        .collect()
+}
+
+/// A pod as the mock API lists it: its name, its sandbox label and, when given, its status.
+fn pod_json(id: &str, status: Option<Value>) -> Value {
+    let mut pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": daimyo_sandbox::pod_name(id),
+            "namespace": "seven30-tasks",
+            "labels": {"daimyo.shdr.ch/sandbox": id}
+        }
+    });
+    if let Some(status) = status {
+        pod["status"] = status;
+    }
+    pod
+}
+
+/// Answers the org's labelled pod listing with `pods`.
+async fn list_pods(cluster: &wiremock::MockServer, pods: Vec<Value>) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(PODS))
+        .and(wiremock::matchers::query_param(
+            "labelSelector",
+            "daimyo.shdr.ch/sandbox",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {"resourceVersion": "1"},
+            "items": pods
+        })))
+        .mount(cluster)
+        .await;
+}
+
+/// The sandbox's `failed` event, whose data must carry the failure message.
+async fn failed_event(store: &Store, id: &str) -> Value {
+    events(store, id)
+        .await
+        .into_iter()
+        .find(|event| event["data"]["state"] == "failed")
+        .expect("the failure is published")
+}
+
+/// G2-D1: a `ready` sandbox whose pod is gone (preempted) fails with the lost
+/// pod message, its quota slot frees, and its event says why.
+#[tokio::test]
+async fn a_sandbox_whose_pod_vanished_fails_and_frees_its_quota_slot() {
+    let store = store().await;
+    seed(&store, true).await;
+    let ids = sandbox_ids(10);
+    for id in &ids {
+        insert_sandbox(&store, id, SandboxState::Ready).await;
+    }
+    let (cluster, client) = mock_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    // The last sandbox's pod is gone; the other nine are listed.
+    let lost = &ids[9];
+    list_pods(
+        &cluster,
+        ids[..9].iter().map(|id| pod_json(id, None)).collect(),
+    )
+    .await;
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("ten ready sandboxes fill the quota");
+    assert_eq!(problem.kind, ProblemKind::QuotaExceeded);
+
+    assert_eq!(service.reconcile_lost().await.expect("reconcile"), 1);
+    let view = service.get(&user(), lost).await.expect("reads");
+    assert_eq!(view.state, "failed");
+    assert_eq!(
+        view.message.as_deref(),
+        Some("the sandbox pod was lost (pod not found)")
+    );
+    assert_eq!(
+        failed_event(&store, lost).await["data"]["message"],
+        "the sandbox pod was lost (pod not found)"
+    );
+    assert_eq!(
+        service.get(&user(), &ids[0]).await.expect("reads").state,
+        "ready",
+        "a sandbox whose pod is listed is left alone"
+    );
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("no cluster answers the launch");
+    assert_eq!(
+        problem.kind,
+        ProblemKind::Unavailable,
+        "the freed slot admits the create, which then fails to launch"
+    );
+}
+
+/// G2-D1: a pod that finished (evicted) names its reason; a running one does not.
+#[tokio::test]
+async fn a_finished_pod_fails_its_sandbox_with_the_pods_reason() {
+    let store = store().await;
+    seed(&store, true).await;
+    let ids = sandbox_ids(2);
+    insert_sandbox(&store, &ids[0], SandboxState::Ready).await;
+    insert_sandbox(&store, &ids[1], SandboxState::Ready).await;
+    let (cluster, client) = mock_cluster().await;
+    list_pods(
+        &cluster,
+        vec![
+            pod_json(&ids[0], Some(json!({"phase": "Running"}))),
+            pod_json(
+                &ids[1],
+                Some(json!({"phase": "Failed", "reason": "Evicted"})),
+            ),
+        ],
+    )
+    .await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+
+    assert_eq!(service.reconcile_lost().await.expect("reconcile"), 1);
+    let evicted = service.get(&user(), &ids[1]).await.expect("reads");
+    assert_eq!(evicted.state, "failed");
+    assert_eq!(
+        evicted.message.as_deref(),
+        Some("the sandbox pod was lost (Evicted)")
+    );
+    assert_eq!(
+        service.get(&user(), &ids[0]).await.expect("reads").state,
+        "ready"
+    );
+}
+
+/// G2-D1: a launch left `creating` with no pod, past any launch's start
+/// timeout, fails; a fresh one is left to its launch.
+#[tokio::test]
+async fn a_stale_launch_with_no_pod_fails_and_a_fresh_one_is_left_alone() {
+    let store = store().await;
+    seed(&store, true).await;
+    let ids = sandbox_ids(2);
+    insert_sandbox(&store, &ids[0], SandboxState::Creating).await;
+    insert_sandbox(&store, &ids[1], SandboxState::Creating).await;
+    let mut tx = store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE sandboxes SET created_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(&ids[0])
+        .execute(&mut *tx)
+        .await
+        .expect("age the row");
+    tx.commit().await.expect("commit");
+    let (cluster, client) = mock_cluster().await;
+    list_pods(&cluster, vec![]).await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+
+    assert_eq!(service.reconcile_lost().await.expect("reconcile"), 1);
+    assert_eq!(
+        service.get(&user(), &ids[0]).await.expect("reads").state,
+        "failed"
+    );
+    assert_eq!(
+        service.get(&user(), &ids[1]).await.expect("reads").state,
+        "creating"
+    );
+}
+
+/// G2-D1: an exec whose pod is gone fails the sandbox and answers with the
+/// lost message; so does every later call, from the row.
+#[tokio::test]
+async fn an_exec_into_a_vanished_pod_fails_the_sandbox() {
+    let store = store().await;
+    seed(&store, true).await;
+    insert_sandbox(&store, TASK, SandboxState::Ready).await;
+    let (cluster, client) = mock_cluster().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "{PODS}/{}",
+            daimyo_sandbox::pod_name(TASK)
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "reason": "NotFound",
+            "code": 404
+        })))
+        .mount(&cluster)
+        .await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    let exec = || ExecRequest {
+        command: vec!["true".to_owned()],
+        cwd: None,
+        env: vec![],
+        timeout_seconds: None,
+    };
+
+    let Err(problem) = service.exec(&user(), TASK, exec(), None).await else {
+        panic!("an exec into a vanished pod must fail");
+    };
+    assert_eq!(problem.kind, ProblemKind::Conflict);
+    let lost =
+        "sandbox 01J9Z8GYB2M3N4P5Q6R7S8T9V0 is failed: the sandbox pod was lost (pod not found)";
+    assert_eq!(problem.detail.as_deref(), Some(lost));
+
+    let Err(again) = service.exec(&user(), TASK, exec(), None).await else {
+        panic!("the failed sandbox refuses exec");
+    };
+    assert_eq!(again.detail.as_deref(), Some(lost));
+    assert_eq!(
+        service
+            .get(&user(), TASK)
+            .await
+            .expect("reads")
+            .message
+            .as_deref(),
+        Some("the sandbox pod was lost (pod not found)")
+    );
+}
+
+/// G2-D2: a failed sandbox is deleted: its leftover pod is removed and the row
+/// ends `deleted`.
+#[tokio::test]
+async fn a_failed_sandbox_can_be_deleted() {
+    let store = store().await;
+    seed(&store, true).await;
+    insert_sandbox(&store, TASK, SandboxState::Failed).await;
+    let (cluster, client) = mock_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+
+    service
+        .delete(&user(), TASK)
+        .await
+        .expect("a failed sandbox can be deleted");
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        vec![daimyo_sandbox::pod_name(TASK)],
+        "the failed sandbox's leftover pod is removed"
+    );
+    assert_eq!(
+        service.get(&user(), TASK).await.expect("reads").state,
+        "deleted"
+    );
+}
+
+/// G2-D2: a failed sandbox holds no concurrency slot.
+#[tokio::test]
+async fn a_failed_sandbox_stops_counting_against_the_quota() {
+    let store = store().await;
+    seed(&store, true).await;
+    for id in sandbox_ids(10) {
+        insert_sandbox(&store, &id, SandboxState::Failed).await;
+    }
+    let service = permitting_service(store.share());
+
+    let problem = service
+        .create(&user(), request(None))
+        .await
+        .expect_err("still no cluster to launch in");
+    assert_eq!(
+        problem.kind,
+        ProblemKind::Unavailable,
+        "failed sandboxes free the quota, so admission passes"
+    );
 }

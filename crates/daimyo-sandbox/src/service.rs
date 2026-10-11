@@ -1,5 +1,6 @@
 //! The sandbox service: create, exec, transfer, delete and reap (§10).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,6 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Decision, Resource};
+use daimyo_store::idempotency::{self, Claim, KeyRef};
 use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{Quotas, SandboxClassSpec};
@@ -138,6 +140,9 @@ pub struct SandboxView {
     pub expires_at: DateTime<Utc>,
     /// Caller-supplied labels.
     pub labels: Value,
+    /// Why the sandbox failed, when its pod was lost (§10.1, G2-D1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// A request to run a command (S3).
@@ -320,16 +325,22 @@ impl SandboxService {
             .map_err(Into::into)
     }
 
-    /// Deletes a sandbox after authorizing `sandbox::delete`.
+    /// Deletes a sandbox after authorizing `sandbox::delete` (§10.1).
+    ///
+    /// A ready sandbox is torn down, and so is a failed one (G2-D2): whatever
+    /// pod it left behind is removed and the row moves to `deleted`.
     pub async fn delete(
         &self,
         principal: &Principal,
         id: &str,
     ) -> std::result::Result<(), Problem> {
         let row = self
-            .usable(principal, id, Action::SandboxDelete)
+            .visible(principal, id, Action::SandboxDelete)
             .await
             .map_err(Problem::from)?;
+        if !matches!(row.state, SandboxState::Ready | SandboxState::Failed) {
+            return Err(conflict(&row).into());
+        }
         self.destroy(&row).await.map_err(Into::into)
     }
 
@@ -446,22 +457,39 @@ impl SandboxService {
         .await?;
 
         let mut tx = self.store.org_tx(org).await?;
-        if let Some(key) = &req.idempotency_key
-            && let Some(existing) =
-                daimyo_store::idempotency::get(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key)
-                    .await?
-        {
-            let row = sandboxes::get(&mut tx, &existing)
-                .await?
-                .ok_or(SandboxError::NotFound { id: existing })?;
-            return Ok(view(&row));
+        let id = ulid::Ulid::generate().to_string();
+        if let Some(key) = &req.idempotency_key {
+            // Claimed before the row exists, as task admission claims its key
+            // (§8.2): a concurrent repeat waits on this claim and gets this
+            // sandbox back, and a repeat of a different request is refused.
+            let hash = request_hash(&req);
+            let key_ref = KeyRef {
+                org_id: org.as_str(),
+                scope: IDEMPOTENCY_SCOPE,
+                principal: "",
+                key: key.as_str(),
+            };
+            match idempotency::claim(&mut tx, key_ref, &id, &hash).await? {
+                Claim::Owned => {}
+                Claim::Held {
+                    resource_id,
+                    request_hash: held,
+                } => {
+                    if held.is_some_and(|held| held != hash) {
+                        return Err(SandboxError::KeyReused);
+                    }
+                    let row = sandboxes::get(&mut tx, &resource_id)
+                        .await?
+                        .ok_or(SandboxError::NotFound { id: resource_id })?;
+                    return Ok(view(&row));
+                }
+            }
         }
 
         let class = self.class_of(&mut tx, org, &req.class).await?;
         let ttl = self.clamp_ttl(principal, req.ttl, &class, &mut tx).await?;
         self.enforce_quota(&mut tx, org).await?;
 
-        let id = ulid::Ulid::generate().to_string();
         let expires_at = Utc::now() + ttl;
         let (owner_kind, owner) = owner_of(principal);
         sandboxes::insert(
@@ -478,11 +506,8 @@ impl SandboxService {
             },
         )
         .await?;
-        if let Some(key) = &req.idempotency_key {
-            daimyo_store::idempotency::insert(&mut tx, org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
-                .await?;
-        }
-        self.emit(&mut tx, org, &id, SandboxState::Creating).await?;
+        self.emit(&mut tx, org, &id, SandboxState::Creating, None)
+            .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
         let pod = manifest::sandbox_pod(
@@ -511,10 +536,7 @@ impl SandboxService {
     async fn usable(&self, principal: &Principal, id: &str, action: Action) -> Result<SandboxRow> {
         let row = self.visible(principal, id, action).await?;
         if row.state != SandboxState::Ready {
-            return Err(SandboxError::Conflict {
-                id: row.id.clone(),
-                state: row.state.to_string(),
-            });
+            return Err(conflict(&row));
         }
         Ok(row)
     }
@@ -559,10 +581,12 @@ impl SandboxService {
         .ok_or_else(|| SandboxError::Conflict {
             id: row.id.clone(),
             state: "expired".to_owned(),
+            message: None,
         })?;
         req.timeout_seconds = Some(timeout.as_secs());
         let pods = self.pods(principal.org());
-        crate::exec::exec(target(&pods, &row), &req, stdin, timeout).await
+        let result = crate::exec::exec(target(&pods, &row), &req, stdin, timeout).await;
+        self.on_pod(&row, result).await
     }
 
     /// The `read_file` body: authorize, then `cat` the path.
@@ -575,7 +599,8 @@ impl SandboxService {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = crate::path::normalize(path)?;
         let pods = self.pods(principal.org());
-        crate::exec::read_file(target(&pods, &row), &relative).await
+        let result = crate::exec::read_file(target(&pods, &row), &relative).await;
+        self.on_pod(&row, result).await
     }
 
     /// The `write_file` body: authorize, then `tee` the path.
@@ -589,7 +614,8 @@ impl SandboxService {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = crate::path::normalize(path)?;
         let pods = self.pods(principal.org());
-        crate::exec::write_file(target(&pods, &row), &relative, contents).await
+        let result = crate::exec::write_file(target(&pods, &row), &relative, contents).await;
+        self.on_pod(&row, result).await
     }
 
     /// The `get_archive` body: authorize, then `tar -c` the directory.
@@ -602,7 +628,8 @@ impl SandboxService {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = path.map(crate::path::normalize).transpose()?;
         let pods = self.pods(principal.org());
-        crate::exec::get_archive(target(&pods, &row), relative.as_deref()).await
+        let result = crate::exec::get_archive(target(&pods, &row), relative.as_deref()).await;
+        self.on_pod(&row, result).await
     }
 
     /// The `put_archive` body: authorize, then `tar -x` into the directory.
@@ -616,7 +643,9 @@ impl SandboxService {
         let row = self.usable(principal, id, Action::SandboxUse).await?;
         let relative = path.map(crate::path::normalize).transpose()?;
         let pods = self.pods(principal.org());
-        crate::exec::put_archive(target(&pods, &row), relative.as_deref(), archive).await
+        let result =
+            crate::exec::put_archive(target(&pods, &row), relative.as_deref(), archive).await;
+        self.on_pod(&row, result).await
     }
 
     /// Evaluates and audits `action` through Cedar and refuses with the
@@ -678,7 +707,9 @@ impl SandboxService {
         })
     }
 
-    /// The class spec, refusing one that is missing or not ready.
+    /// The class spec. An unknown class is `does not exist`; a known one that
+    /// is not ready (its image is not a digest, or its limits are out of
+    /// bounds) is `not ready`.
     async fn class_of(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -687,10 +718,14 @@ impl SandboxService {
     ) -> Result<SandboxClassSpec> {
         let row = sandboxes::get_class(conn, org.as_str(), name)
             .await?
-            .filter(|row| row.ready)
-            .ok_or_else(|| SandboxError::ClassNotReady {
+            .ok_or_else(|| SandboxError::ClassNotFound {
                 class: name.to_owned(),
             })?;
+        if !row.ready {
+            return Err(SandboxError::ClassNotReady {
+                class: name.to_owned(),
+            });
+        }
         serde_json::from_value(row.spec).map_err(|err| SandboxError::Invalid {
             detail: format!("sandbox class {name} has an unreadable spec: {err}"),
         })
@@ -776,14 +811,18 @@ impl SandboxService {
         )
         .await?;
         if changed {
-            self.emit(&mut tx, org, id, SandboxState::Ready).await?;
+            self.emit(&mut tx, org, id, SandboxState::Ready, None)
+                .await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         Ok(())
     }
 
-    /// Records `failed` when a pod could not be started.
+    /// Records `failed` when a pod could not be started. The pod it may have
+    /// left behind goes first: a failed sandbox holds no quota slot, so nothing
+    /// may keep running for it (G2-D2).
     async fn fail(&self, id: &str, org: &OrgName) {
+        self.remove_pod(org, &manifest::pod_name(id)).await;
         let Ok(mut tx) = self.store.org_tx(org).await else {
             return;
         };
@@ -796,7 +835,11 @@ impl SandboxService {
         )
         .await
         .unwrap_or(false);
-        if changed && let Err(err) = self.emit(&mut tx, org, id, SandboxState::Failed).await {
+        if changed
+            && let Err(err) = self
+                .emit(&mut tx, org, id, SandboxState::Failed, None)
+                .await
+        {
             tracing::warn!(sandbox = %id, error = %err, "could not record the failure event");
             return;
         }
@@ -818,7 +861,7 @@ impl SandboxService {
             sandboxes::transition(&mut tx, &row.id, row.state, SandboxState::Deleting, None).await?
         };
         if changed {
-            self.emit(&mut tx, &org, &row.id, SandboxState::Deleting)
+            self.emit(&mut tx, &org, &row.id, SandboxState::Deleting, None)
                 .await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
@@ -841,7 +884,7 @@ impl SandboxService {
         )
         .await?;
         if changed {
-            self.emit(&mut tx, &org, &row.id, SandboxState::Deleted)
+            self.emit(&mut tx, &org, &row.id, SandboxState::Deleted, None)
                 .await?;
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
@@ -854,6 +897,9 @@ impl SandboxService {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep(REAPER_INTERVAL) => {}
+            }
+            if let Err(err) = self.reconcile_lost().await {
+                tracing::warn!(error = %err, "sandbox pod reconciliation failed");
             }
             if let Err(err) = self.reap_once().await {
                 tracing::warn!(error = %err, "sandbox reap pass failed");
@@ -920,23 +966,158 @@ impl SandboxService {
         org: &OrgName,
         id: &str,
         state: SandboxState,
+        message: Option<&str>,
     ) -> Result<()> {
         let head = sandboxes::next_event(conn, id).await?;
+        let mut data = json!({ "id": id, "state": state.as_str(), "class": head.class });
+        if let Some(message) = message {
+            data["message"] = json!(message);
+        }
         let event = CloudEvent::new(
             format!("/orgs/{org}"),
             format!("sandboxes/{id}"),
             SANDBOX_V1,
             head.sequence,
-            json!({ "id": id, "state": state.as_str(), "class": head.class }),
+            data,
         );
         daimyo_store::outbox::insert(conn, org.as_str(), &sandbox_subject(org, id), &json!(event))
             .await?;
         Ok(())
     }
 
+    /// Deletes a sandbox pod, tolerating one already gone. A failure is logged:
+    /// the reaper removes what this misses when the row expires.
+    async fn remove_pod(&self, org: &OrgName, name: &str) {
+        match self.pods(org).delete(name, &DeleteParams::default()).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.code == 404 => {}
+            Err(err) => {
+                tracing::warn!(%org, pod = %name, error = %err, "deleting a sandbox pod failed");
+            }
+        }
+    }
+
+    /// Marks each sandbox whose pod is gone, or has finished, as `failed`, and
+    /// returns how many (G2-D1).
+    ///
+    /// Checked for every `ready` sandbox, and for each `creating` one older than
+    /// twice a launch's start timeout (its replica died mid-create; a live launch
+    /// is never that old). Each org's pods are listed once.
+    /// [`SandboxService::task_reaper`] runs this on every pass.
+    pub async fn reconcile_lost(&self) -> Result<usize> {
+        let creating_before = Utc::now() - TimeDelta::seconds(2 * READY_TIMEOUT.as_secs() as i64);
+        let mut tx = self.store.engine_tx().await?;
+        let candidates = sandboxes::list_unreconciled(&mut tx, creating_before).await?;
+        drop(tx);
+        let mut by_org: BTreeMap<String, Vec<SandboxRow>> = BTreeMap::new();
+        for row in candidates {
+            by_org.entry(row.org_id.clone()).or_default().push(row);
+        }
+        let mut lost = 0;
+        for (org_id, rows) in by_org {
+            let Ok(org) = OrgName::new(&org_id) else {
+                continue;
+            };
+            match self.reconcile_org(&org, &rows).await {
+                Ok(count) => lost += count,
+                Err(err) => tracing::warn!(%org, error = %err, "checking sandbox pods failed"),
+            }
+        }
+        Ok(lost)
+    }
+
+    /// The lost sandboxes of one org, judged against one listing of its pods.
+    async fn reconcile_org(&self, org: &OrgName, rows: &[SandboxRow]) -> Result<usize> {
+        let listed = self
+            .pods(org)
+            .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
+            .await?;
+        let pods: BTreeMap<String, Pod> = listed
+            .items
+            .into_iter()
+            .map(|pod| (pod.name_any(), pod))
+            .collect();
+        let mut lost = 0;
+        for row in rows {
+            let Some(reason) = lost_reason(pods.get(&pod_of(row))) else {
+                continue;
+            };
+            if self.mark_lost(row, org, &reason).await? {
+                lost += 1;
+            }
+        }
+        Ok(lost)
+    }
+
+    /// Records `failed` on a sandbox whose pod was lost, emits the change and
+    /// removes what is left of the pod. Returns `false` when the sandbox had
+    /// already moved on.
+    async fn mark_lost(&self, row: &SandboxRow, org: &OrgName, reason: &str) -> Result<bool> {
+        let message = lost_message(reason);
+        let mut tx = self.store.org_tx(org).await?;
+        let changed = sandboxes::fail_lost(&mut tx, &row.id, row.state, &message).await?;
+        if changed {
+            self.emit(
+                &mut tx,
+                org,
+                &row.id,
+                SandboxState::Failed,
+                Some(message.as_str()),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        if changed {
+            tracing::warn!(%org, sandbox = %row.id, reason, "a sandbox pod was lost");
+            self.remove_pod(org, &pod_of(row)).await;
+        }
+        Ok(changed)
+    }
+
+    /// Explains a failed pod call. When the pod is gone or has finished, the
+    /// sandbox is recorded as lost and the caller gets the `failed` conflict;
+    /// otherwise the original failure stands (G2-D1).
+    async fn pod_failure(&self, row: &SandboxRow, err: SandboxError) -> SandboxError {
+        let Ok(org) = OrgName::new(&row.org_id) else {
+            return err;
+        };
+        let Ok(pod) = self.pods(&org).get_opt(&pod_of(row)).await else {
+            return err;
+        };
+        let Some(reason) = lost_reason(pod.as_ref()) else {
+            return err;
+        };
+        match self.mark_lost(row, &org, &reason).await {
+            Ok(true) => SandboxError::Conflict {
+                id: row.id.clone(),
+                state: SandboxState::Failed.to_string(),
+                message: Some(lost_message(&reason)),
+            },
+            _ => err,
+        }
+    }
+
+    /// Passes a pod call's result through, checking a failure against the pod.
+    async fn on_pod<T>(&self, row: &SandboxRow, result: Result<T>) -> Result<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(self.pod_failure(row, err).await),
+        }
+    }
+
     fn pods(&self, org: &OrgName) -> Api<Pod> {
         Api::namespaced(self.kube.clone(), &daimyo_types::crd::tasks_namespace(org))
     }
+}
+
+/// The hash an `Idempotency-Key` is bound to: the class, TTL and labels the
+/// create names, so a repeat of the key with another body is refused (§8.2).
+fn request_hash(req: &CreateSandbox) -> String {
+    daimyo_store::idempotency::request_hash(&json!({
+        "class": req.class,
+        "ttl": req.ttl.map(|ttl| ttl.num_milliseconds()),
+        "labels": req.labels,
+    }))
 }
 
 /// The row's owner: a task owns as itself, anyone else as their `sub`.
@@ -964,6 +1145,7 @@ fn view(row: &SandboxRow) -> SandboxView {
         owner: row.owner.clone(),
         expires_at: row.expires_at,
         labels: row.labels.clone(),
+        message: row.failure_message.clone(),
     }
 }
 
@@ -981,4 +1163,41 @@ fn pod_failed(pod: &Pod) -> bool {
             .and_then(|status| status.phase.as_deref()),
         Some("Failed" | "Succeeded")
     )
+}
+
+/// The pod a sandbox row names, or the name its id derives for a row that
+/// predates recording it.
+fn pod_of(row: &SandboxRow) -> String {
+    row.pod
+        .clone()
+        .unwrap_or_else(|| manifest::pod_name(&row.id))
+}
+
+/// Why a sandbox pod can no longer serve, or `None` while it can: the pod is
+/// gone, or it has finished (a preempted or evicted pod ends `Failed`).
+fn lost_reason(pod: Option<&Pod>) -> Option<String> {
+    let Some(pod) = pod else {
+        return Some("pod not found".to_owned());
+    };
+    let status = pod.status.as_ref()?;
+    match status.phase.as_deref() {
+        Some(phase @ ("Failed" | "Succeeded")) => {
+            Some(status.reason.clone().unwrap_or_else(|| phase.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// The failure message of a sandbox whose pod was lost (G2-D1).
+fn lost_message(reason: &str) -> String {
+    format!("the sandbox pod was lost ({reason})")
+}
+
+/// The conflict a sandbox in the wrong state answers an operation with.
+fn conflict(row: &SandboxRow) -> SandboxError {
+    SandboxError::Conflict {
+        id: row.id.clone(),
+        state: row.state.to_string(),
+        message: row.failure_message.clone(),
+    }
 }

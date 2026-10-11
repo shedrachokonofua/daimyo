@@ -73,12 +73,16 @@ impl SandboxState {
         }
     }
 
-    /// Whether the sandbox still occupies a pod and counts against the quota.
+    /// Whether the sandbox holds the org's concurrency slot (S6).
     ///
-    /// Only `deleted` is excluded (S6): a failed sandbox keeps its pod until it
-    /// is deleted, so it still consumes the org's concurrency.
+    /// `creating`, `ready` and `deleting` do. `failed` does not: a failed
+    /// sandbox has no working pod, and its leftover pod is torn down when it
+    /// fails or is deleted (G2-D2). `deleted` does not either.
     pub fn counts_against_quota(self) -> bool {
-        self != SandboxState::Deleted
+        matches!(
+            self,
+            SandboxState::Creating | SandboxState::Ready | SandboxState::Deleting
+        )
     }
 }
 
@@ -121,6 +125,8 @@ pub struct SandboxRow {
     /// The pod name, recorded with the row before the pod is created; absent
     /// only on rows written before the name was recorded up front.
     pub pod: Option<String>,
+    /// Why the sandbox failed after it was created, when a pod was lost (G2-D1).
+    pub failure_message: Option<String>,
     /// When the sandbox must be reaped.
     pub expires_at: DateTime<Utc>,
     /// Caller-supplied labels.
@@ -143,6 +149,7 @@ macro_rules! sandbox_row {
             owner: row.owner,
             state: parse_enum("sandbox state", &row.state)?,
             pod: row.pod,
+            failure_message: row.failure_message,
             expires_at: row.expires_at,
             labels: row.labels,
             created_at: row.created_at,
@@ -198,8 +205,8 @@ pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()>
 pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<SandboxRow>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
-               created_at, updated_at
+        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+               expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE id = $1
         "#,
@@ -239,13 +246,14 @@ pub async fn transition(
     Ok(result.rows_affected() > 0)
 }
 
-/// Counts an org's sandboxes that are not `deleted` (S6).
+/// Counts an org's sandboxes that hold a concurrency slot (S6; see
+/// [`SandboxState::counts_against_quota`]).
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
     let count = sqlx::query_scalar!(
         r#"
         SELECT count(*) AS "count!"
         FROM sandboxes
-        WHERE org_id = $1 AND state <> 'deleted'
+        WHERE org_id = $1 AND state IN ('creating', 'ready', 'deleting')
         "#,
         org.as_str()
     )
@@ -258,8 +266,8 @@ pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Resu
 pub async fn list_owned_by_task(conn: &mut PgConnection, task: &str) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
-               created_at, updated_at
+        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+               expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE owner_kind = 'task' AND owner = $1 AND state <> 'deleted'
         "#,
@@ -277,8 +285,8 @@ pub async fn list_owned_by_task(conn: &mut PgConnection, task: &str) -> Result<V
 pub async fn list_expired(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SandboxRow>> {
     let rows = sqlx::query!(
         r#"
-        SELECT id, org_id, class, owner_kind, owner, state, pod, expires_at, labels,
-               created_at, updated_at
+        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+               expires_at, labels, created_at, updated_at
         FROM sandboxes
         WHERE expires_at <= $1 AND state <> 'deleted'
         ORDER BY expires_at
@@ -288,6 +296,55 @@ pub async fn list_expired(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
     .fetch_all(conn)
     .await?;
     rows.into_iter().map(|row| sandbox_row!(row)).collect()
+}
+
+/// Lists the sandboxes whose pod is checked for loss (G2-D1): every `ready`
+/// one, and each `creating` one created at or before `creating_before`, so a
+/// launch still in flight is left to finish.
+pub async fn list_unreconciled(
+    conn: &mut PgConnection,
+    creating_before: DateTime<Utc>,
+) -> Result<Vec<SandboxRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, class, owner_kind, owner, state, pod, failure_message,
+               expires_at, labels, created_at, updated_at
+        FROM sandboxes
+        WHERE state = 'ready' OR (state = 'creating' AND created_at <= $1)
+        ORDER BY created_at
+        "#,
+        creating_before
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(|row| sandbox_row!(row)).collect()
+}
+
+/// Moves a sandbox from `from` to `failed` because its pod was lost, recording
+/// `message` as its failure message (G2-D1).
+///
+/// Returns `false` when the sandbox is no longer in `from`.
+pub async fn fail_lost(
+    conn: &mut PgConnection,
+    id: &str,
+    from: SandboxState,
+    message: &str,
+) -> Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE sandboxes
+        SET state = 'failed',
+            failure_message = $3::text,
+            updated_at = now()
+        WHERE id = $1 AND state = $2::text
+        "#,
+        id,
+        from.as_str(),
+        message
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// A mirrored `SandboxClass` row (S1).
