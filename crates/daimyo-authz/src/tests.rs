@@ -922,3 +922,86 @@ fn an_assignee_reads_its_approval_with_no_org_policy() {
     ));
     assert!(!other_org.allowed, "rule 1 confines the read to its org");
 }
+
+fn user_workflow_resource(workflow: &str) -> Resource {
+    Resource::Workflow {
+        org: org("seven30"),
+        project: project("marrow"),
+        workflow: workflow.to_owned(),
+    }
+}
+
+fn user_run_resource(owner: &str) -> Resource {
+    Resource::WorkflowRun {
+        org: org("seven30"),
+        workflow: "nightly".to_owned(),
+        id: "01J00000000000000000000002".to_owned(),
+        owner: owner.to_owned(),
+    }
+}
+
+#[test]
+fn a_user_starts_and_reads_workflows_with_no_org_policy() {
+    let authz = authorizer(&[]);
+    let starter = user("seven30", "shdrch", &[]);
+    for (action, policy) in [
+        (Action::WorkflowStart, "baseline-default-workflow-start"),
+        (Action::WorkflowRead, "baseline-default-workflow-read"),
+    ] {
+        let decision = authz.evaluate(&request(
+            starter.clone(),
+            action,
+            user_workflow_resource("nightly"),
+        ));
+        assert!(decision.allowed, "a user may {action}, got {decision:?}");
+        assert!(
+            decision.policy_ids.iter().any(|id| id == policy),
+            "{policy} must determine {action}, got {:?}",
+            decision.policy_ids
+        );
+        let other_org = authz.evaluate(&request(
+            user("attaining", "shdrch", &[]),
+            action,
+            user_workflow_resource("nightly"),
+        ));
+        assert!(!other_org.allowed, "rule 1 confines {action} to the org");
+    }
+}
+
+#[test]
+fn a_user_reads_and_cancels_only_the_runs_it_started() {
+    let authz = authorizer(&[]);
+    let starter = user("seven30", "shdrch", &[]);
+    for action in [Action::WorkflowRead, Action::WorkflowCancel] {
+        let own = authz.evaluate(&request(
+            starter.clone(),
+            action,
+            user_run_resource("user:shdrch"),
+        ));
+        assert!(own.allowed, "a user may {action} its own run, got {own:?}");
+        assert!(
+            own.policy_ids
+                .iter()
+                .any(|id| id.starts_with("baseline-workflow-run-owner")),
+            "the owner permit must determine {action}, got {:?}",
+            own.policy_ids
+        );
+        for owner in ["user:other", "", "schedule:seven30/workflow/nightly/tick"] {
+            let stranger =
+                authz.evaluate(&request(starter.clone(), action, user_run_resource(owner)));
+            assert!(
+                !stranger.allowed,
+                "a user may not {action} a run owned by {owner:?}, got {stranger:?}"
+            );
+        }
+        let other_user = authz.evaluate(&request(
+            user("seven30", "other", &[]),
+            action,
+            user_run_resource("user:shdrch"),
+        ));
+        assert!(
+            !other_user.allowed,
+            "another user may not {action} shdrch's run, got {other_user:?}"
+        );
+    }
+}

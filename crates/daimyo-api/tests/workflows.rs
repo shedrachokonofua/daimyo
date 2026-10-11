@@ -270,7 +270,18 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The fixture the workflow tests run against: the org carries the
+    /// workflow and approval permits as policies.
     async fn new() -> Self {
+        Self::seeded(true).await
+    }
+
+    /// The fixture with no org `Policy`: the baseline alone answers.
+    async fn plain() -> Self {
+        Self::seeded(false).await
+    }
+
+    async fn seeded(org_policies: bool) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -287,7 +298,7 @@ impl Fixture {
             Url::parse(BASE_URL).unwrap(),
             signer.clone(),
         ));
-        seed(&store, issuer.url(), &org).await;
+        seed(&store, issuer.url(), &org, org_policies).await;
 
         let nats = NatsRouter::connect(&NatsConfig {
             default: NatsConn {
@@ -439,9 +450,10 @@ impl Fixture {
     }
 }
 
-/// Seeds the org (with a `ci` HMAC webhook), the workflow permits, and the
-/// staging-attack workflow with its form inlined.
-async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
+/// Seeds the org (with a `ci` HMAC webhook), the workflow and approval permits
+/// when `org_policies` is set, and the staging-attack workflow with its form
+/// inlined.
+async fn seed(store: &Store, issuer: &Url, org: &OrgName, org_policies: bool) {
     let mut tx = store.org_tx(org).await.expect("an org transaction");
     daimyo_store::orgs::upsert(
         &mut tx,
@@ -467,29 +479,35 @@ async fn seed(store: &Store, issuer: &Url, org: &OrgName) {
     .await
     .expect("the org is written");
     // One row per permit: a policy text holds a single Cedar policy, the way
-    // the controller mirrors one `Policy` resource per row (§7.4).
-    for (name, text) in [
-        (
-            "workflow-start",
-            r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
-        ),
-        (
-            "workflow-read",
-            r#"permit(principal, action == Action::"workflow::read", resource is WorkflowRun);"#,
-        ),
-        (
-            "workflow-cancel",
-            r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
-        ),
-        (
-            "approval-read",
-            r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
-        ),
-        (
-            "approval-resolve",
-            r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
-        ),
-    ] {
+    // the controller mirrors one `Policy` resource per row (§7.4). The plain
+    // fixture seeds none, so the baseline alone answers.
+    let policies: &[(&str, &str)] = if org_policies {
+        &[
+            (
+                "workflow-start",
+                r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
+            ),
+            (
+                "workflow-read",
+                r#"permit(principal, action == Action::"workflow::read", resource is WorkflowRun);"#,
+            ),
+            (
+                "workflow-cancel",
+                r#"permit(principal, action == Action::"workflow::cancel", resource is WorkflowRun);"#,
+            ),
+            (
+                "approval-read",
+                r#"permit(principal, action == Action::"approval::read", resource is Approval);"#,
+            ),
+            (
+                "approval-resolve",
+                r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#,
+            ),
+        ]
+    } else {
+        &[]
+    };
+    for &(name, text) in policies {
         daimyo_store::policies::upsert(
             &mut tx,
             org.as_str(),
@@ -1262,4 +1280,92 @@ async fn script_save_is_scoped_to_the_url_project() {
     assert_eq!(elsewhere.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let own = fixture.call(save(PROJECT, "h2-own")).await;
     assert_eq!(own.status(), StatusCode::OK);
+}
+
+/// A plain user with no org `Policy` starts a workflow, reads its run and
+/// cancels it, and another user reads and cancels none of it. The baseline
+/// lets users start and read workflows, and only a run's starter reads and
+/// cancels it (§7.4). An ad-hoc script starts under the same rule.
+#[tokio::test]
+async fn a_plain_user_starts_and_cancels_only_its_own_run() {
+    let fixture = Fixture::plain().await;
+    let token = fixture.token("shdrch", &[]);
+    let other = fixture.token("other", &[]);
+    let input = json!({"product": "marrow", "stagingUrl": "https://staging", "sha": "abc"});
+    let started = fixture
+        .call(request(
+            "POST",
+            &format!(
+                "/v1/orgs/{}/projects/{PROJECT}/workflows/{WORKFLOW}/runs",
+                fixture.org
+            ),
+            Some(&token),
+            Some(json!({"input": input})),
+        ))
+        .await;
+    assert!(
+        started.status().is_success(),
+        "a plain user starts a workflow, got {}",
+        started.status()
+    );
+    let id = json_body(started).await["id"]
+        .as_str()
+        .expect("the run has an id")
+        .to_owned();
+    let path = format!("/v1/workflow-runs/{id}");
+    let own = fixture
+        .call(request("GET", &path, Some(&token), None))
+        .await;
+    assert_eq!(own.status(), StatusCode::OK, "the starter reads its run");
+    let stranger = fixture
+        .call(request("GET", &path, Some(&other), None))
+        .await;
+    assert_eq!(
+        stranger.status(),
+        StatusCode::FORBIDDEN,
+        "another user reads no run of it"
+    );
+    let refused = fixture
+        .call(request(
+            "POST",
+            &format!("{path}:cancel"),
+            Some(&other),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "another user cancels no run of it"
+    );
+    let cancelled = fixture
+        .call(request(
+            "POST",
+            &format!("{path}:cancel"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(
+        cancelled.status(),
+        StatusCode::OK,
+        "the starter cancels its run"
+    );
+    assert_eq!(json_body(cancelled).await["state"], json!("canceled"));
+    let script = fixture
+        .call(request(
+            "POST",
+            &format!(
+                "/v1/orgs/{}/projects/{PROJECT}/workflow-scripts:run",
+                fixture.org
+            ),
+            Some(&token),
+            Some(json!({"source": "return {};", "name": "plain-script"})),
+        ))
+        .await;
+    assert!(
+        script.status().is_success(),
+        "a plain user runs an ad-hoc script, got {}",
+        script.status()
+    );
 }

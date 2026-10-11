@@ -284,6 +284,46 @@ permit (
   resource is Task
 );
 
+// Workflows (§11.5, §7.4): org users may read and start the workflows of their
+// org, as they invoke agents. A run belongs to the principal that started it
+// (`WorkflowRun.owner`), so its starter reads and cancels it. Rule 1 confines
+// users to their org, and any org `forbid` overrides these permits. Ad-hoc
+// `workflow-scripts:run` and `:save` authorize `workflow::start`, so they follow
+// the same rule.
+@id("baseline-default-workflow-start")
+permit (
+  principal is User,
+  action == Action::"workflow::start",
+  resource is Workflow
+);
+
+@id("baseline-default-workflow-read")
+permit (
+  principal is User,
+  action == Action::"workflow::read",
+  resource is Workflow
+);
+
+@id("baseline-workflow-run-owner-read")
+permit (
+  principal is User,
+  action == Action::"workflow::read",
+  resource is WorkflowRun
+)
+when {
+  resource.owner == principal.sub
+};
+
+@id("baseline-workflow-run-owner-cancel")
+permit (
+  principal is User,
+  action == Action::"workflow::cancel",
+  resource is WorkflowRun
+)
+when {
+  resource.owner == principal.sub
+};
+
 // Attestations (M5): org users and services (CI) may post them; rule 1 still
 // confines them to their own org, and any org `forbid` overrides these permits.
 @id("baseline-default-attestation-write")

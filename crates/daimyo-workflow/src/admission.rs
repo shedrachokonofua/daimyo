@@ -323,6 +323,7 @@ impl WorkflowAdmission {
     pub async fn get(&self, principal: &Principal, id: &str) -> Result<WorkflowRunView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
         let view = load_view(&mut tx, id).await?;
+        let owner = run_owner(&mut tx, id).await?;
         self.authorize(
             principal,
             Action::WorkflowRead,
@@ -330,7 +331,7 @@ impl WorkflowAdmission {
                 org: view.org.clone(),
                 workflow: view.workflow.clone(),
                 id: view.id.clone(),
-                owner: String::new(),
+                owner,
             },
         )
         .await?;
@@ -345,6 +346,7 @@ impl WorkflowAdmission {
     ) -> Result<WorkflowRunView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
         let view = load_view(&mut tx, id).await?;
+        let owner = run_owner(&mut tx, id).await?;
         drop(tx);
         self.authorize(
             principal,
@@ -353,7 +355,7 @@ impl WorkflowAdmission {
                 org: view.org.clone(),
                 workflow: view.workflow.clone(),
                 id: view.id.clone(),
-                owner: String::new(),
+                owner,
             },
         )
         .await?;
@@ -421,6 +423,16 @@ fn validate_input(spec: &WorkflowSpec, input: &serde_json::Value) -> Result<(), 
             errors,
         ))
     }
+}
+
+/// The `sub` of the principal that started run `id`. A run's Cedar resource
+/// carries it as `owner`, so the starter reads and cancels its own run (§7.4).
+async fn run_owner(conn: &mut PgConnection, id: &str) -> Result<String, Problem> {
+    workflow_runs::get(conn, id)
+        .await
+        .map_err(into_problem)?
+        .map(|row| row.principal)
+        .ok_or_else(|| not_found("workflow run", id))
 }
 
 async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView, Problem> {

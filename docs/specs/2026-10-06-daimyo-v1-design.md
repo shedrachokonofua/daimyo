@@ -368,6 +368,7 @@ Built-in baseline policies (always on):
 3. `approval::resolve` requires the principal to match the task's assignees.
 4. A workflow schedule's principal `schedule:<org>/workflow/<wf>/<name>` (§12.6) may `workflow::start` and `workflow::read` the workflow `<wf>` it names, and `workflow::read` the runs it owns (`WorkflowRun.owner == principal.sub`). It reaches no other workflow and no other schedule's runs.
 5. A user may `approval::read` an approval it is an assignee of, directly or through one of its groups: the same test rule 3 applies to `approval::resolve`. An approval list shows the rows the principal may read, withholds the rest, and writes one audit row for the list (§15.2).
+6. A user may `workflow::start` and `workflow::read` the workflows of its org, and `workflow::read` and `workflow::cancel` the runs it started (`WorkflowRun.owner == principal.sub`). Ad-hoc `workflow-scripts:run` and `:save` authorize `workflow::start`, so they follow the same rule. Rule 1 confines these to the org, and an org `Policy` `forbid` overrides them.
 
 Org and project `Policy` resources add permits and forbids on top. Each resource's `spec.text` is parsed as a Cedar policy set: it may hold several `permit` / `forbid` statements and may carry annotations. A statement annotated `@id("...")` keeps that id; any other statement is named `<name>#<n>` where `<name>` is the `Policy` resource's name and `<n>` is the statement's 0-based index in the text. Every admission decision is written to the audit log with the policy IDs that determined it.
 
