@@ -81,6 +81,12 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
                 if indexed > 0 {
                     tracing::debug!(indexed, "indexed memory documents");
                 }
+                // The round also settles dreams a crashed apply left behind,
+                // under the same lock (§11c.3).
+                let settled = crate::memory_dream::reconcile_applying(&deps).await;
+                if settled > 0 {
+                    tracing::info!(settled, "settled interrupted memory applies");
+                }
             }
         }
         if guard.release().await.is_err() {

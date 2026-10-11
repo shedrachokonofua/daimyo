@@ -777,3 +777,111 @@ async fn row_level_security_keeps_a_stores_memories_in_its_org() {
         .expect("list");
     assert_eq!(documents.len(), 1);
 }
+
+/// A crashed apply is listed as stale only once it has run past the bound, and
+/// settling it back to `candidate` takes it off the list. A live apply inside
+/// the bound is not listed.
+#[tokio::test]
+async fn a_stale_applying_dream_is_listed_and_returns_to_candidate() {
+    let owner_url = fresh_database().await;
+    let store = Store::connect(&owner_url, &owner_url)
+        .await
+        .expect("connect");
+    let mut tx = store.engine_tx().await.expect("tx");
+    memory::insert_dream(
+        &mut tx,
+        &NewDream {
+            id: "dream-3".to_owned(),
+            org_id: "seven30".to_owned(),
+            store: "notes".to_owned(),
+            project: "marrow".to_owned(),
+            namespace: String::new(),
+            since: None,
+            instructions: None,
+            auto_apply: true,
+            created_by: "user:ada".to_owned(),
+        },
+    )
+    .await
+    .expect("insert");
+    memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        "dream-3",
+        "pending",
+        "running",
+        None,
+        Some("task-11"),
+        None,
+    )
+    .await
+    .expect("running");
+    memory::set_dream_candidate(
+        &mut tx,
+        "seven30",
+        "dream-3",
+        &json!([{ "path": "a.md", "action": "write", "sizeBytes": 1, "content": "x" }]),
+        None,
+        "candidate",
+    )
+    .await
+    .expect("candidate");
+    assert!(
+        memory::set_dream_state(
+            &mut tx,
+            "seven30",
+            "dream-3",
+            "candidate",
+            "applying",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("claim")
+    );
+    tx.commit().await.expect("commit");
+
+    let mut tx = store.engine_tx().await.expect("tx");
+    let live = memory::list_stale_applying(&mut tx, Utc::now() - ChronoDuration::hours(1), 10)
+        .await
+        .expect("list");
+    assert!(live.is_empty(), "a claim inside the bound is not stale");
+    let stale = memory::list_stale_applying(&mut tx, Utc::now() + ChronoDuration::hours(1), 10)
+        .await
+        .expect("list");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].id, "dream-3");
+    assert!(stale[0].auto_apply);
+
+    let reverted = memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        "dream-3",
+        "applying",
+        "candidate",
+        None,
+        None,
+        Some("the apply was interrupted"),
+    )
+    .await
+    .expect("revert");
+    assert!(reverted);
+    let again = memory::set_dream_state(
+        &mut tx,
+        "seven30",
+        "dream-3",
+        "applying",
+        "candidate",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("second revert");
+    assert!(!again, "a dream already reverted is not moved again");
+    let stale = memory::list_stale_applying(&mut tx, Utc::now() + ChronoDuration::hours(1), 10)
+        .await
+        .expect("list");
+    assert!(stale.is_empty());
+}

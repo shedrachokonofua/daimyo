@@ -1214,3 +1214,29 @@ pub async fn list_running_dreams(conn: &mut PgConnection, limit: i64) -> Result<
     .await?;
     Ok(rows.into_iter().map(|row| dream_row!(row)).collect())
 }
+
+/// The dreams a crashed apply left in `applying` since before `before`,
+/// oldest first. The claim stamps `updated_at`, so a live apply that is still
+/// writing is not listed until it has run longer than the bound.
+pub async fn list_stale_applying(
+    conn: &mut PgConnection,
+    before: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<DreamRow>> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, org_id, store, project, namespace, state, agent, task_id, approval_id,
+               since, instructions, auto_apply, candidate, applied, error, created_by,
+               created_at, updated_at
+        FROM memory_dreams
+        WHERE state = 'applying' AND updated_at < $1
+        ORDER BY updated_at
+        LIMIT $2
+        "#,
+        before,
+        limit,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| dream_row!(row)).collect())
+}

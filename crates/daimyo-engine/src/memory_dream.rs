@@ -280,9 +280,7 @@ pub async fn approve(
                 .await
                 .map(|_| ())
             }
-            _ => delete_memory(deps, principal, &dream.store, path, None, None)
-                .await
-                .map(|_| ()),
+            _ => delete_entry(deps, principal, &dream.store, path).await,
         };
         match done {
             Ok(()) => applied += 1,
@@ -354,6 +352,102 @@ pub async fn read(
     let store = load_store(deps, &org, &dream.store).await?;
     authorize_dream(deps, principal, &org, &store, &dream.namespace).await?;
     Ok(view_of(&dream))
+}
+
+/// How long a dream may stay in `applying` before the sweep treats its apply
+/// as crashed. An apply writes a handful of entries, so a live one finishes
+/// far sooner.
+fn stale_apply_after() -> ChronoDuration {
+    ChronoDuration::minutes(15)
+}
+
+/// Deletes one candidate path as an ordinary delete under the approver, unless
+/// the document is already absent or deleted. A re-run of an interrupted apply
+/// must not record a second tombstone (§11c.3).
+async fn delete_entry(
+    deps: &EngineDeps,
+    principal: &Principal,
+    store: &str,
+    path: &str,
+) -> Result<(), Problem> {
+    let org = principal.org().clone();
+    let live = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        rows::get_document(&mut tx, org.as_str(), store, "", path)
+            .await
+            .map_err(unavailable)?
+    };
+    match live {
+        Some(doc) if !doc.deleted => delete_memory(deps, principal, store, path, None, None)
+            .await
+            .map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// Settles the dreams a crashed apply left in `applying` (§11c.3).
+///
+/// Each one that is still stale is moved back to `candidate` by compare-and-set,
+/// so an apply that finished meanwhile is not touched. A dream started with
+/// `auto_apply` is then applied again as its requester. The apply is safe to
+/// repeat: an unchanged write records nothing and an absent delete is skipped,
+/// so a re-run finishes only what was missing. Returns how many it moved.
+pub(crate) async fn reconcile_applying(deps: &EngineDeps) -> u64 {
+    let before = Utc::now() - stale_apply_after();
+    let stale = {
+        let mut tx = match deps.store.engine_tx().await {
+            Ok(tx) => tx,
+            Err(err) => {
+                warn!(error = %err, "the stale memory applies could not be read");
+                return 0;
+            }
+        };
+        match rows::list_stale_applying(&mut tx, before, 20).await {
+            Ok(stale) => stale,
+            Err(err) => {
+                warn!(error = %err, "the stale memory applies could not be listed");
+                return 0;
+            }
+        }
+    };
+    let mut moved = 0;
+    for dream in stale {
+        let Ok(org) = OrgName::new(dream.org_id.as_str()) else {
+            continue;
+        };
+        let message = "the apply was interrupted; the candidate set awaits approval";
+        match move_state(
+            deps,
+            &org,
+            &dream.id,
+            "applying",
+            "candidate",
+            None,
+            None,
+            Some(message),
+        )
+        .await
+        {
+            Ok(true) => {
+                moved += 1;
+                if dream.auto_apply {
+                    let task = rows::DreamTask {
+                        org_id: dream.org_id.clone(),
+                        id: dream.id.clone(),
+                        auto_apply: true,
+                        created_by: dream.created_by.clone(),
+                    };
+                    apply_on_record(deps, &task).await;
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let error = problem_text(&err);
+                warn!(dream = %dream.id, error, "a stale memory apply was not settled");
+            }
+        }
+    }
+    moved
 }
 
 /// Applies a candidate set of a dream started with `auto_apply`, as the
