@@ -1533,7 +1533,14 @@ impl Supervisor {
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
         broker
-            .mint(&self.deps.store, &context, &grants, &operation, act)
+            .mint(
+                &self.deps.store,
+                &context,
+                Some(self.row.principal.as_str()),
+                &grants,
+                &operation,
+                act,
+            )
             .await
             .map_err(|err| StepError::Failed(err.to_string()))
     }

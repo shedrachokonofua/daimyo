@@ -274,6 +274,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
         .mint(
             &store,
             &task,
+            None,
             &[model_grant(), git_grant()],
             &operation(),
             None,
@@ -388,7 +389,7 @@ async fn revoke_deletes_the_key_and_a_second_revoke_is_a_no_op() {
     let task = context();
     let (store, mut conn) = fresh_db().await;
     fix.broker
-        .mint(&store, &task, &[model_grant()], &operation(), None)
+        .mint(&store, &task, None, &[model_grant()], &operation(), None)
         .await
         .expect("mint");
 
@@ -445,7 +446,7 @@ async fn mint_rejects_a_grant_that_sets_two_kinds() {
 
     let err = fix
         .broker
-        .mint(&store, &task, &[grant], &operation(), None)
+        .mint(&store, &task, None, &[grant], &operation(), None)
         .await
         .expect_err("ambiguous grant");
     assert!(err.to_string().contains("models"), "{err}");
@@ -498,6 +499,7 @@ async fn a_failed_mint_deletes_the_key_it_minted() {
         .mint(
             &store,
             &task,
+            None,
             &[model_grant(), http_grant("orgs/seven30/missing")],
             &operation(),
             None,
@@ -548,6 +550,7 @@ async fn mint_refuses_a_secret_outside_the_org_path() {
             .mint(
                 &store,
                 &task,
+                None,
                 &[model_grant(), http_grant(path)],
                 &operation(),
                 None,
@@ -576,7 +579,7 @@ async fn a_second_mint_for_the_same_task_records_its_own_key() {
     let (store, mut conn) = fresh_db().await;
     for _ in 0..2 {
         fix.broker
-            .mint(&store, &task, &[model_grant()], &operation(), None)
+            .mint(&store, &task, None, &[model_grant()], &operation(), None)
             .await
             .expect("mint");
     }
@@ -607,7 +610,7 @@ async fn revoking_superseded_sets_keeps_the_current_one() {
     for _ in 0..3 {
         sets.push(
             fix.broker
-                .mint_set(&store, &task, &[model_grant()], &operation(), None)
+                .mint_set(&store, &task, None, &[model_grant()], &operation(), None)
                 .await
                 .expect("mint"),
         );

@@ -16,10 +16,11 @@ use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::{Backend, FakeBackend, Handle, LaunchError, LaunchSpec};
 use daimyo_store::Store;
 use daimyo_types::crd::{
-    ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, SessionsSpec,
+    ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, S3Access, S3Grant, S3Prefix,
+    SessionsSpec,
 };
 use daimyo_types::events::CloudEvent;
-use daimyo_types::grants::SecretString;
+use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
@@ -128,6 +129,17 @@ struct Harness {
 
 impl Harness {
     async fn new(idle: Duration, lifetime: Duration, quota: u32) -> Self {
+        Self::with_grants(idle, lifetime, quota, Vec::new()).await
+    }
+
+    /// A harness whose agent's revision carries `extra` grants after its
+    /// model grant.
+    async fn with_grants(
+        idle: Duration,
+        lifetime: Duration,
+        quota: u32,
+        extra: Vec<GrantSpec>,
+    ) -> Self {
         let owner_url = fresh_database().await;
         Store::migrate(&owner_url).await.expect("migrate");
         let store = Store::connect(
@@ -173,7 +185,7 @@ impl Harness {
         daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 1)
             .await
             .expect("org");
-        seed(&mut conn, &org, &project, idle, lifetime).await;
+        seed(&mut conn, &org, &project, idle, lifetime, extra).await;
         conn.close().await.expect("close");
 
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
@@ -283,6 +295,7 @@ async fn seed(
     project: &ProjectName,
     idle: Duration,
     lifetime: Duration,
+    extra: Vec<GrantSpec>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/marrow@sha256:4f".to_owned(),
@@ -300,17 +313,21 @@ async fn seed(
             memory: "2Gi".into(),
             workspace: "4Gi".into(),
         },
-        grants: vec![GrantSpec {
-            name: "models".into(),
-            model: Some(ModelGrant {
-                models: vec!["marrow-author".into()],
-                budget_usd: Some(5.0),
-            }),
-            git: None,
-            http: None,
-            mcp: None,
-            s3: None,
-        }],
+        grants: [
+            vec![GrantSpec {
+                name: "models".into(),
+                model: Some(ModelGrant {
+                    models: vec!["marrow-author".into()],
+                    budget_usd: Some(5.0),
+                }),
+                git: None,
+                http: None,
+                mcp: None,
+                s3: None,
+            }],
+            extra,
+        ]
+        .concat(),
         sandboxes: Vec::new(),
         // A turn's outcome grades through the grader as the turn's call
         // (§6.4, §7.3 rule 2).
@@ -2948,20 +2965,16 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
     assert!(backend.specs().is_empty(), "no pod was started");
 }
 
-#[tokio::test]
-async fn forking_a_session_at_a_turn_copies_its_context() {
-    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
-    let backend = RecordingBackend::new();
-    // deps_with sets the org bucket; the broker is rebuilt with the server
-    // storage credential so the journal sink can be minted.
-    let deps0 = deps_with(&harness, backend.clone(), true).await;
+/// A broker holding the server's S3 credential, so `s3` grants mint and the
+/// journal sink can be minted (§9.1, §8.7).
+fn storage_broker(harness: &Harness) -> Arc<Broker> {
     let storage = daimyo_archive::StorageConfig::from_env();
     let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
     let issuer = Arc::new(TaskTokenIssuer::new(
         Url::parse("https://daimyo.test").unwrap(),
         signer,
     ));
-    let broker = Arc::new(Broker::new(
+    Arc::new(Broker::new(
         harness.keys.clone(),
         issuer,
         BrokerConfig {
@@ -2977,7 +2990,17 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
             }),
         },
         Arc::new(StaticSecrets::new()),
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn forking_a_session_at_a_turn_copies_its_context() {
+    let harness = Harness::new(Duration::from_secs(60), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    // deps_with sets the org bucket; the broker is rebuilt with the server
+    // storage credential so the journal sink can be minted.
+    let deps0 = deps_with(&harness, backend.clone(), true).await;
+    let broker = storage_broker(&harness);
     let deps = Arc::new(EngineDeps {
         store: harness.deps.store.share(),
         backend: backend.clone(),
@@ -3196,4 +3219,65 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
     let parent_row = harness.row(&created.id).await;
     assert_eq!(parent_row.next_turn, 3, "the parent's numbering is its own");
     assert!(parent_row.forked_from.is_none());
+}
+
+/// A session on an agent whose `s3` grant names `<owner>` starts, and the
+/// grant is minted for the session's owner: the pod's prefix is that owner's
+/// `users/<sub>/` (§11c.2). Before the owner reached the mint, the session's
+/// grants failed with "the task has no user owner" and no pod started.
+#[tokio::test]
+async fn a_session_with_an_owner_prefix_grant_starts_under_the_owners_prefix() {
+    let owner_grant = GrantSpec {
+        name: "objects".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: Some(S3Grant {
+            prefixes: vec![S3Prefix {
+                prefix: "<owner>".into(),
+                access: S3Access::Read,
+            }],
+        }),
+    };
+    let harness = Harness::with_grants(
+        Duration::from_secs(600),
+        Duration::from_secs(86_400),
+        5,
+        vec![owner_grant],
+    )
+    .await;
+    let backend = RecordingBackend::new();
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: backend.clone(),
+        broker: storage_broker(&harness),
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: harness.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let prefixes: Vec<String> = backend
+        .specs()
+        .iter()
+        .flat_map(|spec| spec.grants.grants.iter())
+        .find_map(|grant| match grant {
+            IssuedGrant::S3 { prefixes, .. } => {
+                Some(prefixes.iter().map(|one| one.prefix.clone()).collect())
+            }
+            _ => None,
+        })
+        .expect("the pod was launched with the s3 grant");
+    assert_eq!(prefixes, vec!["users/shdrch/".to_owned()]);
 }

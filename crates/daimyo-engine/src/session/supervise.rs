@@ -1441,7 +1441,14 @@ impl Guard {
         let set = self
             .deps
             .broker
-            .mint_set(&self.deps.store, &context, &grants, &operation, Some(act))
+            .mint_set(
+                &self.deps.store,
+                &context,
+                Some(self.row.owner.as_str()),
+                &grants,
+                &operation,
+                Some(act),
+            )
             .await
             .map_err(|e| e.to_string())?;
         Ok((set, expires))

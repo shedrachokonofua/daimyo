@@ -183,16 +183,20 @@ impl Broker {
     /// renewal) never collapses onto the first one's rows. When a grant
     /// fails, what this call minted is revoked before the error is returned;
     /// a key the rollback cannot delete stays recorded for the sweep. `act`
-    /// is the delegation chain carried into the task token (§7.3).
+    /// is the delegation chain carried into the task token (§7.3). `owner` is
+    /// the principal that created the work item: a task's row principal, or a
+    /// session's owner for a session's mints. An `s3` grant's `<owner>` names
+    /// that principal's `users/<sub>` (§11c.2), and it is refused when absent.
     pub async fn mint(
         &self,
         store: &Store,
         task: &TaskContext,
+        owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
     ) -> Result<GrantsFile> {
-        self.mint_set(store, task, grants, operation, act)
+        self.mint_set(store, task, owner, grants, operation, act)
             .await
             .map(|set| set.file)
     }
@@ -205,6 +209,7 @@ impl Broker {
         &self,
         store: &Store,
         task: &TaskContext,
+        owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
@@ -213,7 +218,15 @@ impl Broker {
         check_grants(&mut conn, &task.org, grants).await?;
         let mut recorder = Recorder::new(task);
         match self
-            .mint_recorded(&mut conn, task, grants, operation, act, &mut recorder)
+            .mint_recorded(
+                &mut conn,
+                task,
+                owner,
+                grants,
+                operation,
+                act,
+                &mut recorder,
+            )
             .await
         {
             Ok(issued) => {
@@ -273,10 +286,12 @@ impl Broker {
 
     /// Mints every grant, recording each credential through `recorder` the
     /// moment it exists.
+    #[allow(clippy::too_many_arguments)]
     async fn mint_recorded(
         &self,
         conn: &mut PgConnection,
         task: &TaskContext,
+        owner: Option<&str>,
         grants: &[GrantSpec],
         operation: &OperationName,
         act: Option<Actor>,
@@ -345,7 +360,7 @@ impl Broker {
                     });
                 }
                 (None, None, None, None, Some(s3)) => {
-                    let grant = self.s3_grant(conn, task, spec, s3).await?;
+                    let grant = self.s3_grant(conn, task, owner, spec, s3).await?;
                     recorder.record(conn, &spec.name, KIND_S3, None).await?;
                     issued.push(grant);
                 }
@@ -604,12 +619,13 @@ impl Broker {
     /// Resolves an `s3` grant into the concrete grant the sidecar holds (§9.1).
     ///
     /// `<self>` and `<owner>` are replaced here, so the sidecar only ever
-    /// sees prefixes it can compare literally. `<owner>` is the `sub` of the
-    /// principal that created the task.
+    /// sees prefixes it can compare literally. `<owner>` is the `sub` of
+    /// `owner`, the principal that created the work item (see [`Self::mint`]).
     async fn s3_grant(
         &self,
         conn: &mut PgConnection,
         task: &TaskContext,
+        owner: Option<&str>,
         spec: &GrantSpec,
         s3: &daimyo_types::crd::S3Grant,
     ) -> Result<IssuedGrant> {
@@ -625,8 +641,7 @@ impl Broker {
                 spec.name, task.org
             ))
         })?;
-        let owner = task_owner(conn, &task.id).await?;
-        let prefixes = resolve_s3_prefixes(&s3.prefixes, task, owner.as_deref())
+        let prefixes = resolve_s3_prefixes(&s3.prefixes, task, owner)
             .map_err(|reason| BrokerError::Model(format!("grant {}: {reason}", spec.name)))?;
         Ok(IssuedGrant::S3 {
             name: spec.name.clone(),
@@ -684,14 +699,6 @@ async fn org_bucket(conn: &mut PgConnection, org: &OrgName) -> Result<Option<Str
                 .map(str::to_owned)
         });
     Ok(bucket)
-}
-
-/// The `sub` of the principal that created the task, when the row exists.
-async fn task_owner(conn: &mut PgConnection, task: &TaskId) -> Result<Option<String>> {
-    let owner = daimyo_store::tasks::get(conn, task)
-        .await?
-        .map(|row| row.principal);
-    Ok(owner)
 }
 
 /// Replaces `<self>` and `<owner>` in an `s3` grant's prefixes (§11c.2).
