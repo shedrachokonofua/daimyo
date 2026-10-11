@@ -195,11 +195,12 @@ impl Broker {
             .await
         {
             Ok(issued) => {
+                let policies = self.tool_policies(&mut conn, task, &issued).await?;
                 let file = GrantsFile::new(task.id.clone(), issued);
                 // The policy block is what makes the sidecar enforce tool
-                // permissions at all: without it, only the per-grant
-                // allowlists apply (§9.4).
-                let file = match self.tool_policies(&mut conn, task).await? {
+                // permissions at all: without it, only the bare allowlists
+                // apply and no `ask` or `deny` is honoured (§9.4).
+                let file = match policies {
                     Some(policies) => file.with_tool_policies(policies),
                     None => file,
                 };
@@ -216,19 +217,22 @@ impl Broker {
     }
 
     /// The tool permission policies of one task's grants file (§9.4): the
-    /// org's entries and the pinned revision's harness entries, with the
-    /// timeout an `ask` approval waits and the call context CEL rules see.
+    /// org's entries, the pinned revision's harness entries and the `mcp`
+    /// grants' tool lists, with the timeout an `ask` approval waits and the
+    /// call context CEL rules see.
     ///
-    /// `None` when neither level sets any, so an agent without policies
-    /// carries no block and its sidecar binds no decision port.
+    /// `None` when [`carries_policy_block`] is false, so an agent with
+    /// nothing to enforce carries no block and its sidecar binds no decision
+    /// port.
     async fn tool_policies(
         &self,
         conn: &mut PgConnection,
         task: &TaskContext,
+        issued: &[IssuedGrant],
     ) -> Result<Option<ToolPolicies>> {
         let org = org_tool_policies(conn, &task.org).await?;
         let harness = revision_tool_policies(conn, task).await?;
-        if org.is_empty() && harness.is_empty() {
+        if !carries_policy_block(&org, &harness, issued) {
             return Ok(None);
         }
         Ok(Some(ToolPolicies {
@@ -859,5 +863,71 @@ impl Recorder {
         self.minted.push(row.clone());
         grants::insert(conn, self.org.as_str(), &row).await?;
         Ok(())
+    }
+}
+
+/// Whether a grants file needs the policy block (§9.4): an org or harness
+/// level sets an entry, or an `mcp` grant lists its tools. The block's gate
+/// is the only thing that enforces an `mcp` tool list's per-tool policies
+/// and its allowlist decision, so a listed tool needs it even when no level
+/// sets a policy.
+fn carries_policy_block(
+    org: &[ToolPolicyEntry],
+    harness: &[ToolPolicyEntry],
+    issued: &[IssuedGrant],
+) -> bool {
+    !org.is_empty()
+        || !harness.is_empty()
+        || issued
+            .iter()
+            .any(|grant| matches!(grant, IssuedGrant::Mcp { tools: Some(_), .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimyo_types::tool_policy::{McpTool, ToolPolicy};
+
+    fn entry(name: &str) -> ToolPolicyEntry {
+        ToolPolicyEntry {
+            name: name.to_owned(),
+            policy: ToolPolicy::Ask,
+            when: None,
+        }
+    }
+
+    fn mcp(tools: Option<Vec<McpTool>>) -> IssuedGrant {
+        IssuedGrant::Mcp {
+            name: "fake".to_owned(),
+            upstream: Url::parse("http://fake-mcp.example.svc:8080/mcp").expect("url"),
+            credential: None,
+            tools,
+        }
+    }
+
+    /// An agent with an `mcp` grant listing `ask`/`deny` tools and no org or
+    /// harness level still needs the block: without it the gate never runs
+    /// and the tools are forwarded unchecked (regression: the aether run
+    /// forwarded a `policy: ask` tool with no approval).
+    #[test]
+    fn an_mcp_tool_list_alone_carries_the_block() {
+        let listed = [mcp(Some(vec![McpTool::from("fake_lookup")]))];
+        assert!(carries_policy_block(&[], &[], &listed));
+    }
+
+    #[test]
+    fn an_mcp_grant_without_a_tool_list_carries_no_block() {
+        assert!(!carries_policy_block(&[], &[], &[mcp(None)]));
+    }
+
+    #[test]
+    fn nothing_to_enforce_carries_no_block() {
+        assert!(!carries_policy_block(&[], &[], &[]));
+    }
+
+    #[test]
+    fn an_org_or_harness_entry_carries_the_block() {
+        assert!(carries_policy_block(&[entry("bash")], &[], &[]));
+        assert!(carries_policy_block(&[], &[entry("web")], &[]));
     }
 }
