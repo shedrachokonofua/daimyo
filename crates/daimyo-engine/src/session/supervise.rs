@@ -77,6 +77,9 @@ enum TurnGrade {
     None,
     /// The feedback went into the turn's input; it retries in its pod.
     Retry,
+    /// The caller's cancel landed while the result was graded: the turn ends
+    /// `canceled` (§6.4, §8.5).
+    Canceled,
     /// The turn ends with this edge.
     Edge(Box<(TaskInput, TaskPatch, Option<String>)>),
 }
@@ -958,7 +961,7 @@ impl Guard {
                             self.relay(task, events, &serde_json::to_value(&event).unwrap_or(Value::Null)).await?;
                         }
                         StreamItem::Terminal(terminal) => {
-                            return self.finish_turn(task, turn, events, terminal).await;
+                            return self.finish_turn(client, task, turn, events, terminal).await;
                         }
                     }
                 }
@@ -974,6 +977,7 @@ impl Guard {
     /// `Self::drive_turn` to send the feedback as the next message.
     async fn finish_turn(
         &self,
+        client: &A2aClient,
         task: &TaskId,
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
@@ -994,6 +998,12 @@ impl Guard {
                 if valid {
                     match self.grade_turn(task, turn, result).await? {
                         TurnGrade::Retry => return Ok(TurnFlow::Retry),
+                        TurnGrade::Canceled => {
+                            return self
+                                .cancel_turn(client, task, turn, events, false)
+                                .await
+                                .map(|()| TurnFlow::Ended);
+                        }
                         TurnGrade::Edge(edge) => {
                             let (input, patch, message) = *edge;
                             let patch = TaskPatch {
@@ -1088,6 +1098,9 @@ impl Guard {
             owner: self.row.lease_owner.clone().unwrap_or_default(),
         };
         let verdict = crate::outcome::judge(&self.deps, turn, result, &heart).await;
+        if matches!(verdict, crate::outcome::Verdict::Canceled) {
+            return Ok(TurnGrade::Canceled);
+        }
         if let crate::outcome::Verdict::RetrySamePod { feedback } = &verdict {
             crate::outcome::store_feedback(&self.deps, task, feedback).await?;
             return Ok(TurnGrade::Retry);
@@ -1125,6 +1138,13 @@ impl Guard {
             .map_err(|e| e.to_string())?
             .0
             .is_terminal();
+        // A user's or a cascade's cancel names its reason on the turn, as it
+        // does on a task (§8.5).
+        let failure_message = if deadline {
+            None
+        } else {
+            self.turn_cancel_message(task).await?
+        };
         self.transition_turn(
             task,
             turn,
@@ -1132,6 +1152,7 @@ impl Guard {
             TaskInput::Cancel { deadline },
             TaskPatch {
                 ended: ends,
+                failure_message: failure_message.clone(),
                 ..TaskPatch::default()
             },
         )
@@ -1144,6 +1165,7 @@ impl Guard {
                 TaskInput::CancelDone { deadline },
                 TaskPatch {
                     ended: true,
+                    failure_message,
                     ..TaskPatch::default()
                 },
             )
@@ -1151,6 +1173,22 @@ impl Guard {
         }
         crate::completion::settle_terminal(&self.deps, task).await;
         Ok(())
+    }
+
+    /// The reason a cancel of this turn recorded, when a caller or a cascade
+    /// asked for it (§8.5).
+    async fn turn_cancel_message(&self, task: &TaskId) -> Result<Option<String>, String> {
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let message = tasks::cancel_message(&mut tx, task)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(message)
     }
 
     /// Applies one edge of the task state machine to a turn.

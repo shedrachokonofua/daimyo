@@ -89,6 +89,26 @@ impl ScriptedAgent {
         (Self { base }, out)
     }
 
+    /// Starts an agent that answers every message in [`Mode::Stubborn`]: its
+    /// stream never ends, and `tasks/cancel` is ignored.
+    pub async fn spawn_stubborn() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let base: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
+        let router = Router::new()
+            .route("/readyz", get(|| async { StatusCode::OK }))
+            .route(
+                "/",
+                post(|headers: HeaderMap, body: String| rpc(headers, body, Some(Mode::Stubborn))),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+        Self { base }
+    }
+
     /// The base URL, with no trailing slash.
     pub fn url(&self) -> &Url {
         &self.base
@@ -130,17 +150,22 @@ async fn rpc_recorded(
             .push((message.task.id.to_string(), params.message.message_id));
         seen.lock().expect("lock").push(message);
     }
-    rpc(headers, body).await
+    rpc(headers, body, None).await
 }
 
 #[allow(dead_code)]
 fn router() -> Router {
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
-        .route("/", post(rpc))
+        .route(
+            "/",
+            post(|headers: HeaderMap, body: String| rpc(headers, body, None)),
+        )
 }
 
-async fn rpc(headers: HeaderMap, body: String) -> Response {
+/// Answers one A2A request. `pinned` answers every message in that mode
+/// instead of the one its input selects.
+async fn rpc(headers: HeaderMap, body: String, pinned: Option<Mode>) -> Response {
     if !headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -172,7 +197,7 @@ async fn rpc(headers: HeaderMap, body: String) -> Response {
     let Ok(message) = serde_json::from_value::<TaskMessage>(Value::Object(data)) else {
         return failure(request.id.clone(), -32602, "task message did not decode");
     };
-    let mode = mode_of(&message.input);
+    let mode = pinned.unwrap_or_else(|| mode_of(&message.input));
     if mode == Mode::Refuse {
         return failure(request.id.clone(), -32601, "unknown operation explode");
     }

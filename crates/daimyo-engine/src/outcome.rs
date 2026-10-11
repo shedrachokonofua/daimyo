@@ -52,6 +52,18 @@ pub(crate) enum Verdict {
     RetrySamePod { feedback: Value },
     /// An image agent's follow-up task was admitted; this task waits for it.
     RetryFollowUp { task: TaskId },
+    /// The caller was asked to cancel while its result was graded: the
+    /// attempt is over, so the caller ends `canceled` and nothing is fed back
+    /// (§6.4, §8.5).
+    Canceled,
+}
+
+/// What a grader's run came to (§6.4).
+enum Grading {
+    /// The grader ended and its grade was read.
+    Graded(Grade),
+    /// The caller was asked to cancel while the grader was admitted or running.
+    Canceled,
 }
 
 /// The lease a wait keeps warm while the grader or the follow-up runs (§6.4).
@@ -115,11 +127,16 @@ pub(crate) async fn judge(
         Err(err) => return Verdict::Fail(format!("task id: {err}")),
     };
     let grade = match run_grader(deps, row, &task, &resolved, result, heart).await {
-        Ok(grade) => grade,
+        Ok(Grading::Graded(grade)) => grade,
+        Ok(Grading::Canceled) => return Verdict::Canceled,
         Err(message) => return Verdict::Fail(message),
     };
     if let Err(err) = record_grade(deps, row, &task, &resolved, &grade).await {
         warn!(task_id = %task, error = %err, "recording a grade failed");
+    }
+    // A cancel that landed while the grade came in ends the caller too (§6.4).
+    if caller_canceled(deps, &task).await {
+        return Verdict::Canceled;
     }
     if grade.passed {
         return Verdict::Accept;
@@ -182,19 +199,24 @@ async fn run_grader(
     resolved: &ResolvedOutcome,
     result: &Value,
     heart: &Heart,
-) -> Result<Grade, String> {
+) -> Result<Grading, String> {
     let artifacts = stored_artifacts(deps, task).await;
     let build = || grader_request(row, resolved, result, &artifacts);
     let grader = match attached_grader(deps, row, &build()?).await? {
         Some(grader) => grader,
-        None => {
-            admit_child(deps, row, heart, build)
-                .await
-                .map_err(|detail| format!("the grader was not admitted: {detail}"))?
-                .id
-        }
+        None => match admit_child(deps, row, heart, build).await {
+            Ok(view) => view.id,
+            Err(detail) => {
+                if caller_canceled(deps, task).await {
+                    return Ok(Grading::Canceled);
+                }
+                return Err(format!("the grader was not admitted: {detail}"));
+            }
+        },
     };
-    let graded = wait_for_terminal(deps, &grader, heart).await?;
+    let Some(graded) = wait_for_terminal(deps, &grader, task, heart).await? else {
+        return Ok(Grading::Canceled);
+    };
     if graded.state != TaskState::Succeeded {
         let reason = graded
             .failure_reason
@@ -208,12 +230,12 @@ async fn run_grader(
     if jsonschema::validate(&outcome::grade_schema(), &output).is_err() {
         return Err("grader output did not match its schema".to_owned());
     }
-    Ok(Grade {
+    Ok(Grading::Graded(Grade {
         iteration: resolved.iteration + 1,
         passed: output["passed"].as_bool().unwrap_or(false),
         criteria: serde_json::from_value(output["criteria"].clone()).unwrap_or_default(),
         grader_task: grader.to_string(),
-    })
+    }))
 }
 
 /// The grader's task request: fresh context, the rubric, the result and the
@@ -323,14 +345,15 @@ fn task_sub(row: &TaskRow) -> String {
 
 /// Polls until `task` is terminal, heartbeating the caller's lease meanwhile.
 ///
-/// The engine supervises the child like any other task, so this only waits. A
-/// child that outlives the caller is cancelled by the call cascade once the
-/// caller itself ends.
+/// The engine supervises the child like any other task, so this only waits.
+/// `None` when `caller` was asked to cancel meanwhile: the caller then ends,
+/// and the call cascade cancels `task` (§6.4, §7.3).
 pub(crate) async fn wait_for_terminal(
     deps: &EngineDeps,
     task: &TaskId,
+    caller: &TaskId,
     heart: &Heart,
-) -> Result<TaskRow, String> {
+) -> Result<Option<TaskRow>, String> {
     let mut poll = tokio::time::interval(POLL);
     let mut heartbeat = tokio::time::interval(deps.cfg.lease_renew);
     let mut ended: Option<(TaskRow, tokio::time::Instant)> = None;
@@ -338,11 +361,14 @@ pub(crate) async fn wait_for_terminal(
         tokio::select! {
             _ = heartbeat.tick() => heart.beat(deps).await,
             _ = poll.tick() => {
+                if caller_canceled(deps, caller).await {
+                    return Ok(None);
+                }
                 if let Some((row, at)) = &ended {
                     // The child's settle writes its ledger row, which the
                     // caller's archive cost sums (§6.4): wait for it, bounded.
                     if settled(deps, task).await || at.elapsed() > SETTLE_GRACE {
-                        return Ok(row.clone());
+                        return Ok(Some(row.clone()));
                     }
                     continue;
                 }
@@ -524,11 +550,27 @@ async fn caller_running(deps: &EngineDeps, caller: &TaskRow) -> bool {
         return true;
     };
     let row = tasks::get(&mut tx, &task).await;
+    let requested = tasks::cancel_requested(&mut tx, &task).await;
     let _ = tx.commit().await;
     match row {
-        Ok(Some(row)) => !row.state.is_terminal() && row.state != TaskState::Canceling,
+        Ok(Some(row)) => {
+            !row.state.is_terminal()
+                && row.state != TaskState::Canceling
+                && !matches!(requested, Ok(true))
+        }
         _ => true,
     }
+}
+
+/// Whether the caller was asked to cancel (§8.5). A caller that cannot be read
+/// counts as not canceled, so a store failure does not end a task by itself.
+async fn caller_canceled(deps: &EngineDeps, caller: &TaskId) -> bool {
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return false;
+    };
+    let requested = tasks::cancel_requested(&mut tx, caller).await;
+    let _ = tx.commit().await;
+    matches!(requested, Ok(true))
 }
 
 /// Writes the feedback into a `running` task's input and spends one attempt.
@@ -623,7 +665,8 @@ pub(crate) async fn stored_artifacts(deps: &EngineDeps, task: &TaskId) -> Vec<St
 }
 
 /// The edge a verdict asks the supervisor to apply, when the verdict ends the
-/// task. A retry has no edge: the task stays `running`.
+/// task. A retry has no edge: the task stays `running`. A cancel is applied by
+/// its caller, which ends the task itself.
 pub(crate) fn terminal_edge(
     verdict: &Verdict,
     result: Value,
@@ -647,7 +690,7 @@ pub(crate) fn terminal_edge(
             },
             Some(message.clone()),
         )),
-        Verdict::RetrySamePod { .. } | Verdict::RetryFollowUp { .. } => None,
+        Verdict::RetrySamePod { .. } | Verdict::RetryFollowUp { .. } | Verdict::Canceled => None,
     }
 }
 

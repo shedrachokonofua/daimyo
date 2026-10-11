@@ -915,6 +915,19 @@ impl Supervisor {
         };
         let verdict = crate::outcome::judge(&self.deps, &self.row, &result, &heart).await;
         match &verdict {
+            crate::outcome::Verdict::Canceled => {
+                // The caller's cancel landed while the result was graded (§6.4):
+                // the attempt is over, so the task only settles, with nothing
+                // left to stop.
+                self.transition(TaskInput::Cancel { deadline: false }, TaskPatch::default())
+                    .await?;
+                self.transition(
+                    TaskInput::CancelDone { deadline: false },
+                    TaskPatch::default(),
+                )
+                .await?;
+                return Ok(Graded::Ended(SuperviseOutcome::Terminal(self.row.state)));
+            }
             crate::outcome::Verdict::RetrySamePod { feedback } => {
                 let task = self.task_id()?;
                 crate::outcome::store_feedback(&self.deps, &task, feedback)

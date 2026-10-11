@@ -3121,6 +3121,199 @@ async fn a_turn_outcome_retries_in_the_same_pod_until_the_grade_passes() {
     );
 }
 
+/// Serves every grader launch from a stubborn agent: its stream never ends
+/// and it ignores `tasks/cancel`, so a running grader lasts until its cancel
+/// grace runs out. Every other launch goes to `inner`.
+struct BlockingGrader {
+    inner: Arc<RecordingBackend>,
+    stubborn: agent::ScriptedAgent,
+}
+
+#[async_trait]
+impl Backend for BlockingGrader {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if spec.task.agent.as_str() != "grader" {
+            return self.inner.start(spec).await;
+        }
+        self.inner.specs.lock().expect("lock").push(spec.clone());
+        let handle = Handle(json!({"task": spec.task.id.to_string(), "stubborn": true}));
+        Ok((handle, self.stubborn.url().clone()))
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if handle.0.get("stubborn").is_some() {
+            return Ok(Some(self.stubborn.url().clone()));
+        }
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// Cancelling a session turn whose grader is running ends the turn `canceled`
+/// as the cancel lands, the call cascade cancels the grader, and no second
+/// iteration starts (§6.4, §7.3, §8.6).
+#[tokio::test]
+async fn cancelling_a_turn_while_its_grader_runs_cancels_both() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3_600), 5).await;
+    let backend = Arc::new(BlockingGrader {
+        inner: RecordingBackend::new(),
+        stubborn: agent::ScriptedAgent::spawn_stubborn().await,
+    });
+    // The grader ignores its cancel, so the cancel grace is what ends it: the
+    // test takes the 500 ms grace the task tests use, not the 60 s default.
+    let base = deps_with_authz(&harness, backend, false, permitting()).await;
+    let deps = Arc::new(EngineDeps {
+        store: base.store.share(),
+        backend: base.backend.clone(),
+        broker: base.broker.clone(),
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: base.authz.clone(),
+        cfg: EngineConfig {
+            cancel_grace: Duration::from_millis(500),
+            ..base.cfg.clone()
+        },
+        sandbox: None,
+        workflow: None,
+    });
+    let principal = harness.principal();
+    let created = Sessions::new(deps.clone())
+        .create(
+            &principal,
+            &CreateSession {
+                message: Some(json!({"mode": "echo", "text": "the final report"})),
+                outcome: Some(graded_outcome(3)),
+                ..harness.create(None)
+            },
+        )
+        .await
+        .expect("created");
+    let (session_engine, shutdown) = start(deps.clone());
+    let task_shutdown = CancellationToken::new();
+    let task_token = task_shutdown.clone();
+    let task_deps = deps.clone();
+    let task_engine =
+        tokio::spawn(async move { daimyo_engine::Engine::new(task_deps).run(task_token).await });
+
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let (turn_id, grader_id) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let turn: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE session_id = $1 AND state = 'running' LIMIT 1",
+            )
+            .bind(created.id.as_str())
+            .fetch_optional(&mut conn)
+            .await
+            .expect("turn");
+            let grader: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE agent = 'grader' AND state = 'running' LIMIT 1",
+            )
+            .fetch_optional(&mut conn)
+            .await
+            .expect("grader");
+            if let (Some(turn), Some(grader)) = (turn, grader) {
+                return (turn, grader);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the turn's grader runs");
+
+    let asked = tokio::time::Instant::now();
+    daimyo_engine::Admission::new(deps.clone())
+        .cancel(
+            &principal,
+            &turn_id.parse::<TaskId>().expect("task id"),
+            None,
+        )
+        .await
+        .expect("the cancel is accepted");
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(30), |turn| {
+        turn.state.is_terminal()
+    })
+    .await;
+    let grader_state = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")
+                .bind(&grader_id)
+                .fetch_one(&mut conn)
+                .await
+                .expect("grader state");
+            if !matches!(
+                state.as_str(),
+                "pending" | "admitted" | "starting" | "running" | "canceling"
+            ) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let grader_state = match grader_state {
+        Ok(state) => state,
+        Err(_) => {
+            let row: (String, bool, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT state, cancel_requested, cancel_message, lease_owner FROM tasks WHERE id = $1",
+            )
+            .bind(&grader_id)
+            .fetch_one(&mut conn)
+            .await
+            .expect("grader row");
+            panic!("the grader never ended: {row:?}");
+        }
+    };
+    let ended_in = asked.elapsed();
+    shutdown.cancel();
+    task_shutdown.cancel();
+    session_engine.await.expect("session engine stops");
+    task_engine.await.expect("task engine stops");
+
+    let turn = turns.last().expect("a turn");
+    assert_eq!(
+        turn.state,
+        TaskState::Canceled,
+        "{:?}",
+        turn.failure_message
+    );
+    assert!(
+        turn.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("shdrch")),
+        "the message names who canceled: {:?}",
+        turn.failure_message
+    );
+    assert_eq!(grader_state, "canceled", "the grader is canceled");
+    assert!(
+        ended_in < Duration::from_secs(10),
+        "both ended within seconds, took {ended_in:?}"
+    );
+    let graders: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE agent = 'grader'")
+        .fetch_one(&mut conn)
+        .await
+        .expect("count graders");
+    assert_eq!(graders, 1, "no grader for a second iteration");
+}
+
 /// Points the harness org at the `daimyo-dev` bucket and uploads `bytes` to
 /// `key` with a row the caller owns, so the Cedar owner rule allows the read.
 async fn upload_owned(harness: &Harness, key: &str, bytes: &'static [u8]) {

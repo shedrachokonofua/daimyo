@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_engine::{Admission, AuthzSource, CreateTask, Engine};
 use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
 use daimyo_types::outcome::{GraderRef, ResolvedOutcome};
 use daimyo_types::problem::Problem;
 use daimyo_types::task::{FailureReason, TaskState};
@@ -704,4 +704,142 @@ async fn a_server_that_dies_mid_grade_re_attaches_to_its_grader() {
         grades[0].grader_task, first_grader,
         "the recovered grade is the first replica's grader"
     );
+}
+
+/// Serves every grader launch from a stubborn agent: its stream never ends
+/// and it ignores `tasks/cancel`, so a running grader lasts until its cancel
+/// grace runs out.
+struct BlockingGrader {
+    inner: Arc<RoutingBackend>,
+    stubborn: ScriptedAgent,
+}
+
+#[async_trait]
+impl Backend for BlockingGrader {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if spec.task.agent.as_str() != GRADER {
+            return self.inner.start(spec).await;
+        }
+        self.inner.calls.lock().expect("lock").push(spec.clone());
+        let handle = Handle(json!({"task": spec.task.id.to_string(), "stubborn": true}));
+        Ok((handle, self.stubborn.url().clone()))
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if handle.0.get("stubborn").is_some() {
+            return Ok(Some(self.stubborn.url().clone()));
+        }
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// The grader task that is running now, once the caller is waiting on it.
+async fn running_grader(harness: &super::Harness) -> TaskId {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut tx = harness.store.engine_tx().await.expect("tx");
+            let id: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM tasks WHERE org_id = $1 AND agent = $2 AND state = 'running' \
+                 ORDER BY created_at LIMIT 1",
+            )
+            .bind(harness.org.as_str())
+            .bind(GRADER)
+            .fetch_optional(&mut *tx)
+            .await
+            .expect("running grader");
+            let _ = tx.commit().await;
+            if let Some(id) = id {
+                return id.parse().expect("task id");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the grader runs")
+}
+
+/// Cancelling a task whose grader is running ends both at once: the caller is
+/// `canceled` as the cancel lands, the grader is canceled through the call
+/// cascade, and no second iteration starts (§6.4, §7.3, §8.6).
+#[tokio::test]
+async fn cancelling_a_task_while_its_grader_runs_cancels_both() {
+    let (harness, backend) = world().await;
+    let blocking = Arc::new(BlockingGrader {
+        inner: backend,
+        stubborn: ScriptedAgent::spawn_stubborn().await,
+    });
+    let deps = harness.deps_with_backend_and_authz(Duration::from_secs(30), blocking, permitting());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &request(
+                &harness,
+                json!({"mode": "echo", "text": "the final report"}),
+                3,
+            ),
+        )
+        .await
+        .expect("admitted");
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let engine = tokio::spawn(async move { Engine::new(deps).run(token).await });
+
+    let grader = running_grader(&harness).await;
+    let asked = tokio::time::Instant::now();
+    admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect("the cancel is accepted");
+    let row = harness.terminal(&created.id).await;
+    let graded = harness.terminal(&grader).await;
+    let ended_in = asked.elapsed();
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Canceled, "{:?}", row.failure_message);
+    assert!(
+        row.failure_message
+            .as_deref()
+            .is_some_and(|message| message.contains("shdrch")),
+        "the message names who canceled: {:?}",
+        row.failure_message
+    );
+    assert_eq!(
+        graded.state,
+        TaskState::Canceled,
+        "{:?}",
+        graded.failure_message
+    );
+    assert!(
+        ended_in < Duration::from_secs(10),
+        "both ended within seconds, took {ended_in:?}"
+    );
+    assert_eq!(
+        graders(&harness).await,
+        vec![grader.to_string()],
+        "no grader for a second iteration"
+    );
+    assert!(harness.grades(created.id.as_str()).await.is_empty());
 }
