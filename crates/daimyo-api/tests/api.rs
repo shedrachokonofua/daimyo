@@ -338,8 +338,7 @@ impl Fixture {
             sandbox: None,
             workflow: None,
         });
-        let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
-            .expect("a client that is never used for pod work");
+        let kube = kube::Client::new(NoPods, "default");
         let sandbox = Arc::new(daimyo_sandbox::SandboxService::with_policies(
             kube,
             store.share(),
@@ -598,6 +597,35 @@ fn sandbox_policies() -> daimyo_sandbox::StaticPolicies {
             "test-sandbox-use",
             r#"permit (principal, action in [Action::"sandbox::use", Action::"sandbox::delete"], resource is Sandbox);"#,
         )
+}
+
+/// A cluster that holds no pods: every request answers 404, so the launch
+/// fails and a later delete finds its pod already gone (§10.1).
+#[derive(Clone)]
+struct NoPods;
+
+impl tower_service::Service<Request<kube::client::Body>> for NoPods {
+    type Response = axum::http::Response<http_body_util::Full<bytes::Bytes>>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<kube::client::Body>) -> Self::Future {
+        const NOT_FOUND: &str = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#;
+        std::future::ready(Ok(axum::http::Response::builder()
+            .status(404)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                NOT_FOUND.as_bytes(),
+            )))
+            .expect("a 404 response")))
+    }
 }
 
 /// The sandbox class spec the fixture seeds.
@@ -1886,9 +1914,8 @@ async fn sandbox_get_and_delete_round_trip() {
             None,
         ))
         .await;
-    // A read answers in every state (§10.1). The sandbox never became ready
-    // (no cluster): the launch failed and the row is `failed`, which reads
-    // back as such but is not usable, so the delete reports the conflict.
+    // A read answers in every state (§10.1). The launch failed (no cluster),
+    // so the row is `failed`: a failed sandbox reads back as such and deletes.
     assert_eq!(get.status(), StatusCode::OK);
     let body = json_body(get).await;
     assert_eq!(
@@ -1905,7 +1932,34 @@ async fn sandbox_get_and_delete_round_trip() {
             None,
         ))
         .await;
-    assert_eq!(delete.status(), StatusCode::CONFLICT);
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+
+    let gone = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sandboxes/{id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(gone.status(), StatusCode::OK);
+    let body = json_body(gone).await;
+    assert_eq!(
+        body.get("state").and_then(Value::as_str),
+        Some("deleted"),
+        "{body}"
+    );
+
+    // A deleted sandbox is neither ready nor failed, so it cannot be deleted again.
+    let again = fixture
+        .call(request(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
