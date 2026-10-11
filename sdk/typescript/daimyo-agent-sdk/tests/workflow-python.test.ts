@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { runPythonScript } from "../src/workflow-runner.ts";
+import { TaskCanceled } from "../src/events.ts";
 
 const scope = { org: "qa", project: "qa" };
 const calls = "/v1/orgs/qa/projects/qa/workflow-runs/script-calls";
@@ -106,5 +107,99 @@ return await phase("fan", fan)`, ["fan", "nested"])).toEqual([0, 1, 2]);
 
   test("script printing and log do not corrupt the final envelope", async () => {
     expect(await run('print("debug")\nlog({"event": "done"})\nreturn {"ok": True}')).toEqual({ ok: true });
+  });
+});
+
+/** Runs `source` as a Python script that starts at `startedAt`, against the stub engine at `url`. */
+function runAt(url: string, source: string, startedAt: string) {
+  const previous = process.env.DAIMYO_API_URL;
+  process.env.DAIMYO_API_URL = url;
+  return runPythonScript(scope, {
+    workflowRunId: "run", language: "python", source, concurrency: 2,
+    input: {}, seed: "seed", startedAt,
+  }).finally(() => {
+    if (previous === undefined) delete process.env.DAIMYO_API_URL;
+    else process.env.DAIMYO_API_URL = previous;
+  });
+}
+
+describe("Python script clock", () => {
+  const START = "2026-10-11T00:00:00Z";
+
+  test("a restarted script reads the same time and random values for the same calls", async () => {
+    // A stub engine that records each call's completion and answers a repeated call from the record (§11.5).
+    const recorded = new Map<string, Record<string, unknown>>();
+    let ticks = 0;
+    const server = Bun.serve({ port: 0, async fetch(req) {
+      const body = (await req.json()) as { site: { phase: string; index: number; key?: string } };
+      const id = JSON.stringify(body.site);
+      if (!recorded.has(id)) {
+        ticks += 1;
+        recorded.set(id, {
+          stepPath: `${body.site.phase}/${body.site.key ?? body.site.index}`,
+          done: true, output: {},
+          completedAt: new Date(Date.parse(START) + ticks * 2000).toISOString(),
+        });
+      }
+      return Response.json(recorded.get(id));
+    } });
+    const source = `import random
+import time
+before = time.time()
+await agent("echo/say", {"text": str(before)}, {"key": "clock"})
+after = time.time()
+await sleep("1s")
+return {"before": before, "after": after, "later": time.time(), "random": random.random()}`;
+    try {
+      const first = await runAt(`http://127.0.0.1:${server.port}`, source, START);
+      const startSeconds = Date.parse(START) / 1000;
+      expect(first).toEqual({
+        before: startSeconds, after: startSeconds + 2, later: startSeconds + 4, random: expect.any(Number),
+      });
+      // A restart replays the same calls from the record; the wall clock plays no part.
+      expect(await runAt(`http://127.0.0.1:${server.port}`, source, START)).toEqual(first);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a sleep is paced by the host clock, not the seeded script clock", async () => {
+    // The run started ten seconds before this runner. Real timers on purpose:
+    // the pacing of the wait is the behavior under test, and a fake clock would hide the lag (D-Q3).
+    const due = new Date(Date.now() + 300).toISOString();
+    const outcomes = [
+      { stepPath: "./0", done: false, dueAt: due },
+      { stepPath: "./0", done: true, output: {}, completedAt: due },
+    ];
+    let seen = 0;
+    const server = Bun.serve({ port: 0, async fetch() {
+      seen += 1;
+      return Response.json(outcomes[Math.min(seen, outcomes.length) - 1]);
+    } });
+    const began = Date.now();
+    try {
+      await runAt(`http://127.0.0.1:${server.port}`, 'await sleep("300ms")\nreturn {}',
+        new Date(Date.now() - 10_000).toISOString());
+      const waited = Date.now() - began;
+      expect(waited).toBeGreaterThanOrEqual(250);
+      expect(waited).toBeLessThan(2000);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a run canceled under the runner ends the script canceled, not failed", async () => {
+    // The engine answers 409 once the run is terminal (D-Q6).
+    const server = Bun.serve({ port: 0, fetch: () => new Response(
+      JSON.stringify({ type: "https://daimyo.home.shdr.ch/errors/conflict", status: 409,
+        detail: "workflow run run is canceled, which is terminal" }),
+      { status: 409, headers: { "content-type": "application/problem+json" } },
+    ) });
+    try {
+      await expect(runAt(`http://127.0.0.1:${server.port}`, 'await sleep("1s")', "2026-10-11T00:00:00Z"))
+        .rejects.toBeInstanceOf(TaskCanceled);
+    } finally {
+      server.stop(true);
+    }
   });
 });

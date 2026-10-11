@@ -55,6 +55,7 @@ export {
   Done,
   FileChange,
   Reasoning,
+  TaskCanceled,
   TaskFailure,
   Text,
   ToolCall,

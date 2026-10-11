@@ -96,6 +96,18 @@ export class TaskFailure extends Error {
   }
 }
 
+/**
+ * Ends the task as canceled rather than failed: the handler found that the
+ * work it serves was canceled under it (the workflow runner, §11.5). The SDK
+ * sends the canceled terminal, as it does for an aborted handler.
+ */
+export class TaskCanceled extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TaskCanceled";
+  }
+}
+
 export function terminalData(result?: unknown, blocked?: Blocked): Record<string, unknown> {
   if (blocked) return { blocked: blocked.payload() };
   return { result };

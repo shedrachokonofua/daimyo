@@ -573,6 +573,10 @@ async fn replay_after_a_crash_does_not_repeat_a_completed_step() {
     .await;
     assert!(first.done, "a finished call returns its output");
     assert_eq!(first.output, Some(json!({"echoed": true})));
+    assert!(
+        first.completed_at.is_some(),
+        "a finished call says when the engine recorded its completion"
+    );
     assert_eq!(world.launcher.starts().len(), 2, "runner plus one call");
 
     // The runner died and the engine restarted it. Re-reporting the same
@@ -677,6 +681,10 @@ async fn a_timer_inside_a_script_waits_until_it_is_due() {
         .await
         .expect("poll");
     assert!(done.done, "a due timer completes the call");
+    assert!(
+        done.completed_at.is_some(),
+        "a due timer says when the engine recorded its completion"
+    );
     assert!(done.output.unwrap().get("firedAt").is_some());
 }
 

@@ -8,7 +8,7 @@
  * its place in the script, so a restarted runner replays finished calls and
  * re-attaches to the ones still running.
  */
-import { Agent, apiUrl } from "../src/index.ts";
+import { Agent, TaskCanceled, apiUrl } from "../src/index.ts";
 import type { TaskContext } from "../src/index.ts";
 
 /** One call the engine records (§11.5). */
@@ -28,6 +28,7 @@ type CallOutcome = {
   taskId?: string;
   approvalId?: string;
   dueAt?: string;
+  completedAt?: string;
 };
 
 /** The runner task's input. */
@@ -80,27 +81,69 @@ agent.operation("job", {
   const input = raw as RunnerInput;
   const task = ctx.task as { org?: string; project?: string };
   const scope = { org: task.org ?? "", project: task.project ?? "" };
-  let randomState = hash(input.seed);
-  Math.random = () => {
-    randomState = (randomState * 1664525 + 1013904223) >>> 0;
-    return randomState / 0x100000000;
-  };
-  const startedAt = Date.parse(input.startedAt);
-  const clock = Date.now;
-  const origin = clock();
-  Date.now = () => startedAt + (clock() - origin);
-  const globals = globalsFor(scope, input);
-  if (input.language === "python") {
-    return scriptOutput(await runPythonScript(scope, input));
-  }
-  const names = Object.keys(globals);
-  const compiled = new Function(
-    ...names,
-    `"use strict"; return (async () => {\n${input.source}\n})();`,
-  ) as (...args: unknown[]) => Promise<unknown>;
-  const result = await compiled(...names.map((name) => globals[name as keyof ScriptGlobals]));
-  return scriptOutput(result);
+  return scriptOutput(await runScript(scope, input));
 });
+
+/** The host's wall clock: waits pace on it, the script never sees it (D-Q3). */
+const wallNow = Date.now;
+
+/**
+ * Runs one attempt of a script with the script clock and `Math.random` seeded
+ * from the run, restoring the host's afterwards (§11.5). A replay of the same
+ * calls reads the same values. A Python script seeds its own runtime.
+ */
+export async function runScript(
+  scope: { org: string; project: string },
+  input: RunnerInput,
+): Promise<unknown> {
+  if (input.language === "python") return await runPythonScript(scope, input);
+  const clock = new ScriptClock(input.startedAt);
+  const hostNow = Date.now;
+  const hostRandom = Math.random;
+  Date.now = () => clock.current;
+  Math.random = seededRandom(input.seed);
+  try {
+    const globals = globalsFor(scope, input, clock);
+    const names = Object.keys(globals);
+    const compiled = new Function(
+      ...names,
+      `"use strict"; return (async () => {\n${input.source}\n})();`,
+    ) as (...args: unknown[]) => Promise<unknown>;
+    return await compiled(...names.map((name) => globals[name as keyof ScriptGlobals]));
+  } finally {
+    Date.now = hostNow;
+    Math.random = hostRandom;
+  }
+}
+
+/**
+ * The script-visible clock (§11.5). It starts at the run's start time and moves
+ * only to the completion times the engine recorded for finished calls, never
+ * with the host's wall clock, so a replay reads the same values.
+ */
+export class ScriptClock {
+  /** The script's current time, in epoch milliseconds. */
+  current: number;
+
+  constructor(startedAt: string) {
+    this.current = Date.parse(startedAt);
+  }
+
+  /** Moves to a finished call's completion time; the clock never runs backwards. */
+  observe(completedAt: string | undefined): void {
+    if (completedAt === undefined) return;
+    this.current = Math.max(this.current, Date.parse(completedAt));
+  }
+}
+
+/** A `Math.random` that repeats the same sequence for the same seed (§11.5). */
+function seededRandom(seed: string): () => number {
+  let state = hash(seed);
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
 
 /** Executes the Python workflow runtime. */
 export async function runPythonScript(
@@ -132,6 +175,9 @@ export async function runPythonScript(
   }
   if (envelope && typeof envelope === "object" && "status" in envelope) {
     if (envelope.status === "succeeded" && "output" in envelope) return envelope.output;
+    if (envelope.status === "canceled" && "error" in envelope && typeof envelope.error === "string") {
+      throw new TaskCanceled(envelope.error);
+    }
     if (envelope.status === "failed" && "error" in envelope && typeof envelope.error === "string") {
       throw new Error(envelope.error);
     }
@@ -159,14 +205,18 @@ export function scriptOutput(value: unknown): Record<string, unknown> {
  * Call indexes count per phase in source order, so a replay reports the same
  * site and the engine returns the stored result.
  */
-function globalsFor(scope: { org: string; project: string }, input: RunnerInput): ScriptGlobals {
+function globalsFor(
+  scope: { org: string; project: string },
+  input: RunnerInput,
+  clock: ScriptClock,
+): ScriptGlobals {
   const callCounts: Record<string, number> = {};
   const phaseStack: string[] = [];
   const report = (key: string | undefined, body: ScriptCall): Promise<unknown> => {
     const current = phaseStack.length === 0 ? "." : phaseStack.join(".");
     const index = callCounts[current] ?? 0;
     callCounts[current] = index + 1;
-    return durableCall(scope, input.workflowRunId, { phase: current, index, key }, body);
+    return durableCall(scope, input.workflowRunId, { phase: current, index, key }, body, clock);
   };
   return {
     input: input.input,
@@ -234,17 +284,24 @@ function globalsFor(scope: { org: string; project: string }, input: RunnerInput)
   };
 }
 
-/** Reports one call and waits until the engine says it is done (§11.5). */
+/**
+ * Reports one call and waits until the engine says it is done (§11.5). A
+ * finished call moves the script clock, when one is given, to the completion
+ * time the engine recorded.
+ */
 export async function durableCall(
   scope: { org: string; project: string },
   workflowRunId: string,
   site: CallSite,
   body: ScriptCall,
+  clock?: ScriptClock,
 ): Promise<unknown> {
   let outcome = await postCall(scope, "script-calls", { workflowRunId, site, call: body });
   while (!outcome.done) {
-    const target = outcome.dueAt ? Date.parse(outcome.dueAt) : Date.now() + 1000;
-    const wait = Math.max(0, Math.min(target - Date.now(), 15_000));
+    // Waits pace on the host clock. The script clock is replayed, not paced,
+    // so reading it here would stretch every wait by the runner's start lag (D-Q3).
+    const target = outcome.dueAt ? Date.parse(outcome.dueAt) : wallNow() + 1000;
+    const wait = Math.max(0, Math.min(target - wallNow(), 15_000));
     const { promise, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, wait);
     await promise;
@@ -257,6 +314,7 @@ export async function durableCall(
       { workflowRunId },
     );
   }
+  clock?.observe(outcome.completedAt);
   return outcome.output;
 }
 
@@ -278,6 +336,11 @@ async function postCall(
   );
   if (!response.ok) {
     const problem = (await response.json().catch(() => ({}))) as ProblemBody;
+    // The engine answers 409 once the run is terminal: it was canceled under
+    // this runner, which then ends canceled rather than failed (§11.5).
+    if (response.status === 409) {
+      throw new TaskCanceled(rejection(response.status, problem).message);
+    }
     throw rejection(response.status, problem);
   }
   return (await response.json()) as CallOutcome;

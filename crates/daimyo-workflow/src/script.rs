@@ -116,6 +116,10 @@ pub struct ScriptCallOutcome {
     /// When a pending `sleep` ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<DateTime<Utc>>,
+    /// When the engine recorded the call's completion; the runner's script
+    /// clock moves to it (§11.5). Set once `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// Reports one script call and returns its stored or newly created outcome.
@@ -489,7 +493,8 @@ async fn start_agent(
         let output = task.value.unwrap_or(Value::Null);
         let row = fresh_row(conn, &run.id, path).await?;
         engine::complete_step(conn, run, &row, &output).await?;
-        return Ok(done_now(path, output));
+        let row = fresh_row(conn, &run.id, path).await?;
+        return Ok(done(&row, output));
     }
     if state.is_terminal() {
         let error = format!("agent task {} {state}", started.id);
@@ -504,6 +509,7 @@ async fn start_agent(
         task_id: Some(started.id.to_string()),
         approval_id: None,
         due_at: None,
+        completed_at: None,
     })
 }
 
@@ -570,6 +576,7 @@ async fn start_approval(
         task_id: None,
         approval_id: Some(id),
         due_at: None,
+        completed_at: None,
     })
 }
 
@@ -619,14 +626,8 @@ async fn start_sleep(
         let row = fresh_row(conn, &run.id, path).await?;
         let output = json!({"firedAt": due_at});
         engine::complete_step(conn, run, &row, &output).await?;
-        return Ok(ScriptCallOutcome {
-            step_path: path.to_owned(),
-            done: true,
-            output: Some(output),
-            task_id: None,
-            approval_id: None,
-            due_at: None,
-        });
+        let row = fresh_row(conn, &run.id, path).await?;
+        return Ok(done(&row, output));
     }
     Ok(ScriptCallOutcome {
         step_path: path.to_owned(),
@@ -635,6 +636,7 @@ async fn start_sleep(
         task_id: None,
         approval_id: None,
         due_at: Some(due_at),
+        completed_at: None,
     })
 }
 
@@ -648,6 +650,7 @@ fn outcome_of(row: &WorkflowStepRow) -> ScriptCallOutcome {
         task_id: if done { None } else { row.task_id.clone() },
         approval_id: if done { None } else { row.approval_id.clone() },
         due_at: None,
+        completed_at: if done { row.ended_at } else { None },
     }
 }
 
@@ -740,7 +743,8 @@ async fn settle_agent(
     if state == TaskState::Succeeded {
         let output = task.value.unwrap_or(Value::Null);
         engine::complete_step(conn, run, row, &output).await?;
-        return Ok(done(row, output));
+        let row = fresh_row(conn, &run.id, &row.step_path).await?;
+        return Ok(done(&row, output));
     }
     let error = format!("agent task {task_id} {state}");
     engine::fail_step(conn, run, row, &error).await?;
@@ -770,7 +774,8 @@ async fn settle_approval(
                 "resolvedBy": approval.resolved_by,
             });
             engine::complete_step(conn, run, row, &output).await?;
-            Ok(done(row, output))
+            let row = fresh_row(conn, &run.id, &row.step_path).await?;
+            Ok(done(&row, output))
         }
         ApprovalState::Expired | ApprovalState::Canceled => {
             let error = format!("approval {approval_id} {}", approval.state);
@@ -804,7 +809,8 @@ async fn settle_timer(
     }
     let output = json!({"firedAt": timer.due_at});
     engine::complete_step(conn, run, row, &output).await?;
-    Ok(done(row, output))
+    let row = fresh_row(conn, &run.id, &row.step_path).await?;
+    Ok(done(&row, output))
 }
 
 /// A completed call's outcome.
@@ -816,18 +822,7 @@ fn done(row: &WorkflowStepRow, output: Value) -> ScriptCallOutcome {
         task_id: None,
         approval_id: None,
         due_at: None,
-    }
-}
-
-/// A call that finished in the same transaction that started it.
-fn done_now(path: &str, output: Value) -> ScriptCallOutcome {
-    ScriptCallOutcome {
-        step_path: path.to_owned(),
-        done: true,
-        output: Some(output),
-        task_id: None,
-        approval_id: None,
-        due_at: None,
+        completed_at: row.ended_at,
     }
 }
 

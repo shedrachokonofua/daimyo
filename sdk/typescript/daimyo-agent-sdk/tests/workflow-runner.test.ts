@@ -1,7 +1,8 @@
-/** workflow-runner tests: call polls keep the step path one segment, and a script returns an object (§11.5). */
+/** workflow-runner tests: call polls keep the step path one segment, a script returns an object, the script clock replays, and a run ended under the runner ends it canceled (§11.5). */
 
 import { describe, expect, test } from "bun:test";
-import { durableCall, scriptOutput } from "../src/workflow-runner.ts";
+import { TaskCanceled } from "../src/events.ts";
+import { durableCall, runScript, scriptOutput } from "../src/workflow-runner.ts";
 
 type Seen = { method: string; path: string; body: unknown };
 
@@ -129,6 +130,142 @@ describe("rejected script calls", () => {
       ).rejects.toThrow(
         "invalid-input: script-key-reused: the call key was already used by a different call",
       );
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
+});
+
+/** A stub engine that records each call's completion and answers a repeated call from the record (§11.5). */
+function serveRecordingEngine(): { baseUrl: string; close: () => void } {
+  const recorded = new Map<string, Record<string, unknown>>();
+  let ticks = 0;
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = (await req.json()) as { site: { phase: string; index: number; key?: string } };
+      const id = JSON.stringify(body.site);
+      if (!recorded.has(id)) {
+        ticks += 1;
+        recorded.set(id, {
+          stepPath: `${body.site.phase}/${body.site.key ?? body.site.index}`,
+          done: true,
+          output: {},
+          completedAt: new Date(Date.parse(START) + ticks * 2000).toISOString(),
+        });
+      }
+      return Response.json(recorded.get(id));
+    },
+  });
+  return { baseUrl: `http://127.0.0.1:${server.port}`, close: () => server.stop(true) };
+}
+
+const START = "2026-10-11T00:00:00.000Z";
+
+describe("script clock", () => {
+  test("a restarted runner reads the same Date.now and Math.random for the same calls", async () => {
+    const engine = serveRecordingEngine();
+    process.env.DAIMYO_API_URL = engine.baseUrl;
+    const hostBefore = Date.now();
+    const input = {
+      workflowRunId: "01JRUN",
+      language: "typescript" as const,
+      source: [
+        "const before = Date.now();",
+        "await agent('echo/say', { text: 'stamp ' + before }, { key: 'clock' });",
+        "const after = Date.now();",
+        "await sleep('1s');",
+        "return { before, after, later: Date.now(), random: Math.random() };",
+      ].join("\n"),
+      concurrency: 2,
+      input: {},
+      seed: "01JRUN",
+      startedAt: START,
+    };
+    try {
+      const first = await runScript(SCOPE, input);
+      expect(first).toEqual({
+        before: Date.parse(START),
+        after: Date.parse(START) + 2000,
+        later: Date.parse(START) + 4000,
+        random: expect.any(Number),
+      });
+      // The runner restarts later on the host clock. The replay must read the
+      // same values, and the host clock must be back in place afterwards.
+      const realNow = Date.now;
+      Date.now = () => realNow() + 60_000;
+      try {
+        expect(await runScript(SCOPE, input)).toEqual(first);
+      } finally {
+        Date.now = realNow;
+      }
+      expect(Math.abs(Date.now() - hostBefore)).toBeLessThan(5000);
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      engine.close();
+    }
+  });
+
+  test("a sleep is paced by the host clock, not the seeded script clock", async () => {
+    // The run started ten seconds before this runner. A wait paced on the
+    // script clock would run that lag over again (D-Q3). Real timers on
+    // purpose: the pacing of the wait is the behavior under test, and a fake
+    // clock would hide the lag.
+    const due = new Date(Date.now() + 300).toISOString();
+    const stub = serveScriptCalls([
+      { stepPath: "./0", done: false, dueAt: due },
+      { stepPath: "./0", done: true, output: {}, completedAt: due },
+    ]);
+    process.env.DAIMYO_API_URL = stub.baseUrl;
+    const began = Date.now();
+    try {
+      await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "typescript",
+        source: "await sleep('300ms');\nreturn {};",
+        concurrency: 2,
+        input: {},
+        seed: "01JRUN",
+        startedAt: new Date(Date.now() - 10_000).toISOString(),
+      });
+      const waited = Date.now() - began;
+      expect(waited).toBeGreaterThanOrEqual(250);
+      expect(waited).toBeLessThan(2000);
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      stub.close();
+    }
+  });
+
+  test("a run canceled under the runner ends the script canceled, not failed", async () => {
+    // The engine answers 409 once the run is terminal (D-Q6).
+    const problem = {
+      type: "https://daimyo.home.shdr.ch/errors/conflict",
+      title: "Conflict",
+      status: 409,
+      detail: "workflow run 01JRUN is canceled, which is terminal",
+    };
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(JSON.stringify(problem), {
+          status: 409,
+          headers: { "content-type": "application/problem+json" },
+        }),
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const failure = await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "typescript",
+        source: "await sleep('1s');",
+        concurrency: 2,
+        input: {},
+        seed: "01JRUN",
+        startedAt: START,
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(TaskCanceled);
     } finally {
       delete process.env.DAIMYO_API_URL;
       server.stop(true);

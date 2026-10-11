@@ -12,9 +12,29 @@ import urllib.parse
 import urllib.request
 
 
+# The host clock, read only to pace waits (D-Q3). Scripts read time.time, the
+# seeded script clock installed in execute().
+wall_time = time.time
+
+
+def parse_time(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+class RunEnded(RuntimeError):
+    """The run ended while the script was still calling; it ends canceled (§11.5)."""
+
+
 async def execute(payload):
     counts = {}
     phases = []
+    # The script-visible clock (§11.5): starts at the run's start and moves only
+    # to the completion times the engine recorded for finished calls.
+    clock = {"now": parse_time(payload["startedAt"])}
+
+    def observe(outcome):
+        if outcome.get("completedAt"):
+            clock["now"] = max(clock["now"], parse_time(outcome["completedAt"]))
 
     def post(suffix, body):
         base = payload.get("apiUrl")
@@ -28,7 +48,8 @@ async def execute(payload):
             with urllib.request.urlopen(request) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            raise RuntimeError(f"script call failed: {error.code} {error.read().decode()}") from error
+            message = f"script call failed: {error.code} {error.read().decode()}"
+            raise (RunEnded(message) if error.code == 409 else RuntimeError(message)) from error
 
     async def durable(site, call):
         outcome = await asyncio.to_thread(post, "script-calls", {
@@ -36,10 +57,12 @@ async def execute(payload):
         })
         while not outcome["done"]:
             due = outcome.get("dueAt")
-            target = datetime.datetime.fromisoformat(due.replace("Z", "+00:00")).timestamp() if due else time.time() + 1
-            await asyncio.sleep(max(0, min(target - time.time(), 15)))
+            # Waits pace on the host clock; the script clock is replayed, not paced (D-Q3).
+            target = parse_time(due) if due else wall_time() + 1
+            await asyncio.sleep(max(0, min(target - wall_time(), 15)))
             suffix = "script-calls/" + urllib.parse.quote(outcome["stepPath"], safe="~()*!.'-")
             outcome = await asyncio.to_thread(post, suffix, {"workflowRunId": payload["workflowRunId"]})
+        observe(outcome)
         return outcome.get("output")
 
     def report(key, call):
@@ -103,6 +126,7 @@ async def execute(payload):
         raise RuntimeError(reason)
 
     random.seed(payload["seed"])
+    time.time = lambda: clock["now"]
     namespace = {"input": payload["input"], "agent": agent, "parallel": parallel,
                  "approval": approval, "sleep": sleep, "phase": phase, "log": log, "fail": fail}
     source = "async def __daimyo_main__():\n" + textwrap.indent(payload["source"], "    ") + "\n    pass\n"
@@ -117,6 +141,8 @@ def main():
         with contextlib.redirect_stdout(sys.stderr):
             output = asyncio.run(execute(payload))
         envelope = json.dumps({"status": "succeeded", "output": output}, allow_nan=False)
+    except RunEnded as error:
+        envelope = json.dumps({"status": "canceled", "error": str(error)})
     except BaseException as error:
         envelope = json.dumps({"status": "failed", "error": str(error)})
     print(envelope, flush=True)

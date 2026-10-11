@@ -9,7 +9,7 @@ import type { Json } from "./a2a.ts";
 import { parseTaskScope, TaskContext, type TaskScope } from "./context.ts";
 import type { SessionCheckpoint, SessionHistoryEntry } from "./context.ts";
 import { CONFIG, journalEnabled, journalUrl } from "./env.ts";
-import { Blocked, TaskFailure } from "./events.ts";
+import { Blocked, TaskCanceled, TaskFailure } from "./events.ts";
 
 /** An operation handler receives `(ctx, input)` and returns the result. */
 export type Handler = (ctx: TaskContext, input: unknown) => Promise<unknown>;
@@ -534,7 +534,7 @@ export class Agent {
         } else outcome = { kind: "result", result };
       } catch (err) {
         if (err instanceof Blocked) outcome = { kind: "blocked", blocked: err };
-        else if (signal.aborted) outcome = { kind: "canceled" };
+        else if (signal.aborted || err instanceof TaskCanceled) outcome = { kind: "canceled" };
         else if (err instanceof TaskFailure) outcome = { kind: "failed", message: err.message, reason: err.reason };
         else outcome = { kind: "failed", message: err instanceof Error ? err.message || err.name : String(err) };
       } finally {
