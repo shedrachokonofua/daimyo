@@ -84,7 +84,7 @@ impl Default for EngineConfig {
             replica_id: default_replica_id(),
             lease_ttl: Duration::from_secs(30),
             lease_renew: Duration::from_secs(10),
-            cancel_grace: Duration::from_secs(60),
+            cancel_grace: daimyo_types::task::CANCEL_GRACE,
             deadline_default: Duration::from_secs(60 * 60),
             deadline_max: Duration::from_secs(8 * 60 * 60),
             caps: Caps::default(),

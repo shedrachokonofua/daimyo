@@ -5,6 +5,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// How long a cancelled task's agent has to end before its pod is deleted, and
+/// so how far past a task's deadline its sandboxes may live (§8.5, §10.1).
+pub const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// State of a task (§8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

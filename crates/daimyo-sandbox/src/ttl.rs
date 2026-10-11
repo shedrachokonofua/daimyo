@@ -5,9 +5,12 @@ use daimyo_types::principal::Principal;
 
 /// Clamps `requested` for a principal creating a sandbox of `class`.
 ///
-/// The class default fills in an absent request; the class maximum, the §17
-/// ceiling of 24 h (whatever the class says) and — for a task owner — the time
-/// left until the task's deadline cap it. `None` means the task has no time
+/// The class default fills in an absent request; the class maximum and the §17
+/// ceiling of 24 h (whatever the class says) cap it. For a task owner the TTL
+/// is capped at the time left until the task's deadline plus the cancel grace
+/// (§8.5): the deadline cancels the task first, and the agent gets the grace
+/// to end, so the sandbox must outlive the deadline by exactly that much. The
+/// task's own deadline must still lie ahead; `None` means the task has no time
 /// left, so no sandbox can be created for it.
 pub fn clamp_ttl(
     requested: Option<chrono::TimeDelta>,
@@ -25,7 +28,9 @@ pub fn clamp_ttl(
         if remaining <= TimeDelta::zero() {
             return None;
         }
-        ttl = ttl.min(remaining);
+        let grace = TimeDelta::from_std(daimyo_types::task::CANCEL_GRACE)
+            .expect("the cancel grace fits a TimeDelta");
+        ttl = ttl.min(remaining + grace);
     }
     Some(ttl)
 }
@@ -125,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn a_task_owner_is_capped_by_its_deadline() {
+    fn a_task_owner_is_capped_by_its_deadline_plus_the_cancel_grace() {
         let now = Utc::now();
         let ttl = clamp_ttl(
             Some(TimeDelta::hours(48)),
@@ -135,7 +140,13 @@ mod tests {
             Some(now + TimeDelta::minutes(30)),
         )
         .expect("ttl");
-        assert_eq!(ttl, TimeDelta::minutes(30));
+        // The engine's deadline cancels the task first; the agent then has the
+        // grace to end, so the sandbox must not expire before that does.
+        assert_eq!(
+            ttl,
+            TimeDelta::minutes(30) + TimeDelta::from_std(daimyo_types::task::CANCEL_GRACE).unwrap()
+        );
+        assert!(ttl > TimeDelta::minutes(30));
     }
 
     #[test]
