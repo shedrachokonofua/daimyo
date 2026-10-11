@@ -142,9 +142,11 @@ impl Backend for KataPodBackend {
             .await
             .map_err(LaunchError::Kubernetes)?
         {
-            // Gone, or gone for good: adoption treats both as `lost`.
+            // Gone, or gone for good: adoption treats both as `lost`. An agent
+            // that exited cannot be reattached, even while the sidecar beside
+            // it runs, so its pod is gone too (§8.5).
             None => Ok(None),
-            Some(pod) if pod_failed(&pod) => Ok(None),
+            Some(pod) if pod_failed(&pod) || agent_exited(&pod) => Ok(None),
             Some(pod) => Ok(pod_ip(&pod)
                 .map(|ip| agent_url(ip, handle.agent_port))
                 .transpose()?),
@@ -616,6 +618,12 @@ fn pod_failed(pod: &Pod) -> bool {
     terminated(pod).is_some_and(|state| state.exit_code != 0)
 }
 
+/// Whether the agent container has terminated, whatever its exit code. Its
+/// sidecar may still run; the agent is what a session's turns need.
+fn agent_exited(pod: &Pod) -> bool {
+    terminated(pod).is_some()
+}
+
 fn terminated(pod: &Pod) -> Option<&ContainerStateTerminated> {
     pod.status
         .as_ref()
@@ -655,5 +663,59 @@ fn failure_detail(pod: &Pod) -> String {
 impl From<String> for LaunchError {
     fn from(detail: String) -> Self {
         LaunchError::Handle(detail)
+    }
+}
+
+#[cfg(test)]
+mod pod_state_tests {
+    use super::*;
+    use k8s_openapi::api::core::v1::{ContainerState, ContainerStatus, PodStatus};
+
+    /// A pod in `phase` whose agent container is in `state`.
+    fn pod_in(phase: &str, state: ContainerState) -> Pod {
+        Pod {
+            status: Some(PodStatus {
+                phase: Some(phase.to_owned()),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: AGENT_CONTAINER.to_owned(),
+                    image: "agent".to_owned(),
+                    image_id: String::new(),
+                    ready: true,
+                    restart_count: 0,
+                    state: Some(state),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn exited(exit_code: i32) -> ContainerState {
+        ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                exit_code,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_clean_agent_exit_is_gone_while_its_sidecar_still_runs() {
+        // The pod stays Running: only the agent container has exited, which
+        // `pod_failed` alone never counted as gone.
+        let pod = pod_in("Running", exited(0));
+        assert!(agent_exited(&pod));
+        assert!(!pod_failed(&pod));
+    }
+
+    #[test]
+    fn a_running_agent_is_not_gone() {
+        let running = ContainerState {
+            running: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(!agent_exited(&pod_in("Running", running)));
     }
 }

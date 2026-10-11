@@ -843,6 +843,73 @@ async fn a_turn_running_when_its_replica_dies_ends_lost_on_adoption() {
 }
 
 #[tokio::test]
+async fn a_turn_whose_pod_is_gone_is_lost_and_the_session_goes_cold() {
+    let harness = Harness::new(Duration::from_secs(2), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let first = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(first.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"sleepMs": 60_000, "n": 1}))),
+        )
+        .await
+        .expect("created");
+    let (engine, _shutdown) = start(first);
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running
+    })
+    .await;
+    // The replica dies mid-turn, and the turn runs past the idle window
+    // measured from its queueing.
+    engine.abort();
+    let _ = engine.await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let pod = harness
+        .row(&created.id)
+        .await
+        .pod_handle
+        .clone()
+        .expect("the session has a pod");
+    backend
+        .finish(&Handle(pod))
+        .await
+        .expect("the pod is removed");
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let second = deps_with(&harness, backend, false).await;
+    let (engine, shutdown) = start(second);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let lost = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(lost.state, TaskState::Lost, "{lost:?}");
+    assert_eq!(lost.failure_reason, Some(FailureReason::Lost), "{lost:?}");
+    let row = harness.row(&created.id).await;
+    assert_eq!(
+        row.state,
+        SessionState::Cold,
+        "a gone pod leaves nothing to use: the session goes cold, not hot until its idle window"
+    );
+    let ended = lost.ended_at.expect("the lost turn ended");
+    assert!(
+        row.last_activity_at >= ended,
+        "the turn's end restarted the idle timer: {} < {ended}",
+        row.last_activity_at
+    );
+}
+
+#[tokio::test]
 async fn a_crashed_engine_is_adopted() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let created = harness

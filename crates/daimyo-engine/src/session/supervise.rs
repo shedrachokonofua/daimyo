@@ -379,12 +379,21 @@ impl Guard {
                     return Ok(Some(url));
                 }
                 Ok(None) => {
-                    self.lose_inflight().await?;
+                    // A vanished pod ends its turns lost. With nothing queued
+                    // behind them the session goes cold instead of relaunching
+                    // a pod no turn needs (D-K2-4, §11a.2); the next message
+                    // warms it from its last saved state.
+                    let cold = self.lose_inflight().await?;
                     // What is left of a failed pod (the pod object, its
                     // grants Secret) goes before the relaunch reuses the
                     // names; its grants are revoked once the new pod is up.
                     if let Err(err) = self.deps.backend.finish(&handle).await {
                         warn!(session = %self.row.id, error = %err, "cleaning up the gone session pod failed");
+                    }
+                    if cold {
+                        tear_down_pod(&self.deps, &self.session()?, None).await;
+                        self.go_cold_after_loss().await?;
+                        return Ok(None);
                     }
                 }
                 Err(err) => return Err(err.to_string()),
@@ -811,6 +820,7 @@ impl Guard {
         patch: TaskPatch,
     ) -> Result<(), String> {
         let (to, reason) = next_state(turn.state, input).map_err(|err| err.to_string())?;
+        let ends = patch.ended;
         let mut tx = self
             .deps
             .store
@@ -829,6 +839,11 @@ impl Guard {
         )
         .await
         .map_err(|e| e.to_string())?;
+        if ends {
+            sessions::touch(&mut tx, &self.session()?)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         tx.commit().await.map_err(|e| e.to_string())?;
         turn.state = to;
         Ok(())
@@ -1239,7 +1254,9 @@ impl Guard {
     }
 
     /// Ends the turns a vanished pod left running and clears the handle (X3).
-    async fn lose_inflight(&mut self) -> Result<(), String> {
+    /// `true` when no turn is queued behind them: the session has nothing to
+    /// relaunch a pod for (D-K2-4).
+    async fn lose_inflight(&mut self) -> Result<bool, String> {
         self.end_inflight(None).await?;
         let session = self.session()?;
         let mut tx = self
@@ -1251,8 +1268,36 @@ impl Guard {
         sessions::set_pod_handle(&mut tx, &session, None)
             .await
             .map_err(|e| e.to_string())?;
+        let queued = sessions::next_pending_turn(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some();
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.pod_handle = None;
+        Ok(!queued)
+    }
+
+    /// Takes a session whose pod is gone to `cold` without a snapshot: there
+    /// is no pod to save, so the last saved workspace and journal are what the
+    /// next turn restores (§11a.2). Releases the lease, as going cold does.
+    async fn go_cold_after_loss(&mut self) -> Result<(), String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit(&mut tx, SessionState::Cold).await?;
+        sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        self.grants_set = None;
+        self.revoke_superseded_at = None;
         Ok(())
     }
 
@@ -1307,6 +1352,14 @@ impl Guard {
             if ended.is_ok() {
                 lost.push((task, turn.a2a_task_id));
             }
+        }
+        // The lost turns' end restarts the idle timer, as every turn's end
+        // does: the session was in use until now, not since the turn was
+        // queued (§11a.2).
+        if !lost.is_empty() {
+            sessions::touch(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         for (task, a2a_task) in &lost {
