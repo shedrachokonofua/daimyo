@@ -91,7 +91,7 @@ agent.operation("job", {
   Date.now = () => startedAt + (clock() - origin);
   const globals = globalsFor(scope, input);
   if (input.language === "python") {
-    throw new Error("python scripts are executed by the python runner");
+    return runPythonScript(scope, input);
   }
   const names = Object.keys(globals);
   const compiled = new Function(
@@ -100,6 +100,43 @@ agent.operation("job", {
   ) as (...args: unknown[]) => Promise<unknown>;
   return compiled(...names.map((name) => globals[name as keyof ScriptGlobals]));
 });
+
+/** Executes the Python workflow runtime. */
+export async function runPythonScript(
+  scope: { org: string; project: string },
+  input: RunnerInput,
+): Promise<unknown> {
+  const child = Bun.spawn(["python3", `${import.meta.dir}/workflow_script.py`], {
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  child.stdin.write(JSON.stringify({ ...input, ...scope, apiUrl: apiUrl() }));
+  child.stdin.end();
+  let stderr = "";
+  const forwardStderr = async () => {
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stderr) {
+      process.stderr.write(chunk);
+      stderr = (stderr + decoder.decode(chunk, { stream: true })).slice(-8192);
+    }
+    stderr += decoder.decode();
+  };
+  const [stdout, exitCode] = await Promise.all([
+    new Response(child.stdout).text(), child.exited, forwardStderr(),
+  ]);
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(stdout);
+  } catch {
+    envelope = null;
+  }
+  if (envelope && typeof envelope === "object" && "status" in envelope) {
+    if (envelope.status === "succeeded" && "output" in envelope) return envelope.output;
+    if (envelope.status === "failed" && "error" in envelope && typeof envelope.error === "string") {
+      throw new Error(envelope.error);
+    }
+  }
+  throw new Error(`python workflow runner returned no valid envelope (exit code ${exitCode}): ${stderr.trim().split("\n").slice(-10).join("\n")}`);
+}
 
 /**
  * The SDK globals bound to one workflow run (§11.5).
