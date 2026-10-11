@@ -2321,6 +2321,55 @@ async fn cancelling_a_running_task_ends_in_canceled() {
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
 
+/// Regression (campaign 2 D-F1, D-R3): a cancel reaches the agent at once.
+///
+/// The agent is given a cancel grace it could never wait out, so the task can
+/// only end `canceled` in seconds if the engine sent `tasks/cancel` and the
+/// agent answered it with its canceled terminal.
+#[tokio::test]
+async fn a_cancel_of_a_running_task_reaches_the_agent_within_seconds() {
+    let harness = Harness::new(None).await;
+    let mut deps = harness.deps(Duration::from_secs(30));
+    Arc::get_mut(&mut deps)
+        .expect("the dependencies are not shared yet")
+        .cfg
+        .cancel_grace = Duration::from_secs(30);
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"sleepMs": 60_000})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps.clone());
+    harness
+        .wait_for_state(&created.id, TaskState::Running)
+        .await;
+    admission
+        .cancel(&harness.principal(), &created.id, None)
+        .await
+        .expect("cancel");
+    let requested = tokio::time::Instant::now();
+    let row = loop {
+        let row = harness.row(&created.id).await;
+        if row.state.is_terminal() {
+            break row;
+        }
+        assert!(
+            requested.elapsed() < Duration::from_secs(10),
+            "the cancel was not answered within 10s: state={:?}",
+            row.state
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+    poll_backend(&harness.backend, "finish", 1).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+}
+
 /// Regression: a task that never launched cancels straight to `canceled`.
 ///
 /// Before, the cancel was only flagged on the row, and no supervisor reads
