@@ -52,6 +52,17 @@ enum Delivery {
     Adopt,
 }
 
+/// How an idle session leaves its hot period (§11a.2, see [`Guard::go_cold`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleExit {
+    /// The session is cold and its supervisor is done.
+    Cold,
+    /// A turn was queued during the snapshot: it runs on the pod still up.
+    Pod,
+    /// A turn was queued during the pod's teardown: a relaunched pod runs it.
+    Relaunch,
+}
+
 /// Session turns keep delivery context in their otherwise-unused task handle.
 /// The launch marker and pod handle commit together; the message is saved
 /// before network delivery so an ambiguous resend keeps its original context.
@@ -396,10 +407,17 @@ impl Guard {
                     }
                     self.drive_turn(&url, turn, delivery, shutdown).await?
                 }
-                None if self.idle() => {
-                    self.go_cold().await?;
-                    return Ok(());
-                }
+                None if self.idle() => match self.go_cold().await? {
+                    IdleExit::Cold => return Ok(()),
+                    IdleExit::Pod => {}
+                    IdleExit::Relaunch => {
+                        self.inputs_loaded = None;
+                        let Some(relaunched) = self.ensure_pod().await? else {
+                            return Ok(());
+                        };
+                        url = relaunched;
+                    }
+                },
                 None => tokio::time::sleep(self.deps.cfg.poll_interval).await,
             }
         }
@@ -439,7 +457,7 @@ impl Guard {
                     // and this pod is relaunched for it.
                     if cold {
                         tear_down_pod(&self.deps, &self.session()?, None).await;
-                        if self.go_cold_after_loss().await? {
+                        if self.go_cold_unless_queued().await? {
                             return Ok(None);
                         }
                     }
@@ -475,7 +493,7 @@ impl Guard {
                     self.resume_turn = None;
                     if !self.has_queued_turn().await? {
                         tear_down_pod(&self.deps, &self.session()?, None).await;
-                        self.go_cold_after_loss().await?;
+                        self.go_cold_unless_queued().await?;
                         return Ok(None);
                     }
                 }
@@ -1609,28 +1627,22 @@ impl Guard {
             .map_err(|err| err.to_string())
     }
 
-    /// Snapshots the workspace, finishes the pod and revokes the grants (§11a.2).
-    async fn go_cold(&mut self) -> Result<(), String> {
+    /// Snapshots the workspace, finishes the pod and revokes the grants, then
+    /// takes the session cold (§11a.2). A turn queued meanwhile keeps the
+    /// session hot: one queued before the pod is finished runs on that pod,
+    /// one queued after it on a relaunched pod. Neither is stranded in a cold
+    /// session.
+    async fn go_cold(&mut self) -> Result<IdleExit, String> {
         self.snapshot().await?;
+        if self.has_queued_turn().await? {
+            return Ok(IdleExit::Pod);
+        }
         self.tear_down().await;
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.emit(&mut tx, SessionState::Cold).await?;
-        sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        self.row.state = SessionState::Cold;
-        self.row.pod_handle = None;
-        Ok(())
+        if self.go_cold_unless_queued().await? {
+            Ok(IdleExit::Cold)
+        } else {
+            Ok(IdleExit::Relaunch)
+        }
     }
 
     /// Packs `/workspace` through the sidecar and records the new object (§11a.2).
@@ -1814,13 +1826,18 @@ impl Guard {
         Ok(!queued)
     }
 
-    /// Whether a turn is queued for the session's next pod.
+    /// Whether a turn is queued for the session's next pod, read under the
+    /// session's lock: a `send` queues its turn under the same lock (see
+    /// `queue_turn`).
     async fn has_queued_turn(&self) -> Result<bool, String> {
         let session = self.session()?;
         let mut tx = self
             .deps
             .store
             .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?;
         let queued = sessions::next_pending_turn(&mut tx, &session)
@@ -1831,15 +1848,16 @@ impl Guard {
         Ok(queued)
     }
 
-    /// Takes a session whose pod is gone to `cold` without a snapshot: there
-    /// is no pod to save, so the last saved workspace and journal are what the
-    /// next turn restores (§11a.2). Releases the lease, as going cold does.
+    /// Takes a session whose pod is finished to `cold` unless a turn is queued
+    /// (§11a.2). A pod loss goes cold without a snapshot: the last saved
+    /// workspace and journal are what the next turn restores. An idle session
+    /// has just saved its workspace. Releases the lease, as going cold does.
     ///
     /// `false`, with the session left hot, when a turn is queued by now: the
-    /// turn is run on a relaunched pod instead. The check holds the session's
-    /// lock until the transition commits, so a turn `send` queues meanwhile
-    /// either shows here or finds the session cold and warms it.
-    async fn go_cold_after_loss(&mut self) -> Result<bool, String> {
+    /// caller runs it on a relaunched pod. The check holds the session's lock
+    /// until the transition commits, so a turn `send` queues meanwhile either
+    /// shows here or finds the session cold and warms it.
+    async fn go_cold_unless_queued(&mut self) -> Result<bool, String> {
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1867,6 +1885,8 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.grants_set = None;
         self.revoke_superseded_at = None;
+        self.row.state = SessionState::Cold;
+        self.row.pod_handle = None;
         Ok(true)
     }
 

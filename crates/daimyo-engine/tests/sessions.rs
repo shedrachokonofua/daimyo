@@ -2676,30 +2676,28 @@ async fn a_relaunch_after_the_pod_failed_mints_once_and_revokes_the_old_set() {
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
 }
 
-/// A [`FakeBackend`] whose next pod `finish` first has the engine's own `send`
-/// queue a turn. `finish` of a lost pod runs after the supervisor found no turn
-/// queued behind it and before it goes cold, the window a send can race.
-struct SendOnFinish {
+/// Where a [`SendDuring`] backend has the engine's own `send` queue a turn.
+#[derive(Clone, Copy)]
+enum Window {
+    /// The workspace snapshot an idle session takes before it goes cold.
+    Snapshot,
+    /// The pod `finish`: a lost pod's, or an idle session's teardown.
+    Finish,
+}
+
+/// A [`FakeBackend`] whose first [`Window`] has the engine's own `send` queue a
+/// turn. Both windows fall in a supervisor's going cold, before the session is
+/// cold, the window a send can race.
+struct SendDuring {
     inner: Arc<FakeBackend>,
     deps: std::sync::OnceLock<Arc<EngineDeps>>,
+    window: Window,
     pending_turn: std::sync::Mutex<Option<(Principal, SessionId)>>,
 }
 
-#[async_trait]
-impl Backend for SendOnFinish {
-    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        self.inner.start(spec).await
-    }
-    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
-        self.inner.locate(handle).await
-    }
-    async fn read_grants(
-        &self,
-        handle: &Handle,
-    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
-        self.inner.read_grants(handle).await
-    }
-    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+impl SendDuring {
+    /// Queues the pending turn, once.
+    async fn send_pending(&self) {
         let pending = self.pending_turn.lock().expect("lock").take();
         if let Some((principal, id)) = pending {
             let deps = self.deps.get().expect("the deps are set").clone();
@@ -2717,7 +2715,28 @@ impl Backend for SendOnFinish {
                     },
                 )
                 .await
-                .expect("the turn sent during the pod loss is queued");
+                .expect("the turn sent during the go-cold is queued");
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for SendDuring {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        if matches!(self.window, Window::Finish) {
+            self.send_pending().await;
         }
         self.inner.finish(handle).await
     }
@@ -2727,6 +2746,11 @@ impl Backend for SendOnFinish {
         argv: &[String],
         timeout: Duration,
     ) -> Result<std::process::Output, LaunchError> {
+        if matches!(self.window, Window::Snapshot)
+            && argv.first().is_some_and(|arg| arg == "snapshot")
+        {
+            self.send_pending().await;
+        }
         self.inner.exec_in_sidecar(handle, argv, timeout).await
     }
     async fn replace_grants(
@@ -2745,9 +2769,10 @@ impl Backend for SendOnFinish {
 async fn a_turn_sent_while_a_lost_pod_is_given_up_runs_on_the_relaunch() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = Arc::new(FakeBackend::new());
-    let racing = Arc::new(SendOnFinish {
+    let racing = Arc::new(SendDuring {
         inner: backend.clone(),
         deps: std::sync::OnceLock::new(),
+        window: Window::Finish,
         pending_turn: std::sync::Mutex::new(None),
     });
     let deps = deps_with(&harness, racing.clone(), false).await;
@@ -2796,6 +2821,78 @@ async fn a_turn_sent_while_a_lost_pod_is_given_up_runs_on_the_relaunch() {
         Some("sk-test-2")
     );
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
+}
+
+/// A turn sent while an idle session's workspace is snapshotted is not
+/// stranded in the cold session the supervisor makes of it: the session stays
+/// hot and the turn runs on the pod it still has.
+#[tokio::test]
+async fn a_turn_sent_while_an_idle_session_is_snapshotted_runs_on_its_pod() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendDuring {
+        inner: backend.clone(),
+        deps: std::sync::OnceLock::new(),
+        window: Window::Snapshot,
+        pending_turn: std::sync::Mutex::new(None),
+    });
+    let deps = deps_with(&harness, racing.clone(), true).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    *racing.pending_turn.lock().expect("lock") = Some((harness.principal(), created.id.clone()));
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(harness.keys.created(), 1, "the turn ran on the first pod");
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+}
+
+/// A turn sent while an idle session's pod is finished is not stranded
+/// either: the session stays hot and the turn runs on a relaunched pod, which
+/// mints one set and revokes the finished pod's.
+#[tokio::test]
+async fn a_turn_sent_while_an_idle_session_is_torn_down_runs_on_a_relaunch() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendDuring {
+        inner: backend.clone(),
+        deps: std::sync::OnceLock::new(),
+        window: Window::Finish,
+        pending_turn: std::sync::Mutex::new(None),
+    });
+    let deps = deps_with(&harness, racing.clone(), true).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    *racing.pending_turn.lock().expect("lock") = Some((harness.principal(), created.id.clone()));
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    harness.until(&created.id, SessionState::Cold).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(harness.keys.created(), 2, "one set per pod launch");
+    assert_eq!(harness.keys.deleted(), vec!["key-1", "key-2"]);
 }
 
 /// The qa lost turn (`01M4JW1TJGMDVBHS1P986RGFEE`, lost 37 s into a turn
