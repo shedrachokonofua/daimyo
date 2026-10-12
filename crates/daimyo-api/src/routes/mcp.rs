@@ -497,13 +497,54 @@ impl ServerHandler for DaimyoMcp {
 }
 
 /// Parses tool arguments from the context, or a caller-visible problem.
+/// Arguments are first coerced to the tool's advertised schema (see
+/// [`coerce_args`]).
 fn parse_args<T: serde::de::DeserializeOwned>(
     ctx: &mut ToolCallContext<'_, DaimyoMcp>,
 ) -> Result<T, Problem> {
-    parse_json_object(ctx.arguments.take().unwrap_or_default()).map_err(|err| {
+    let mut args = ctx.arguments.take().unwrap_or_default();
+    coerce_args(&tool_shape(&ctx.name).1, &mut args);
+    parse_json_object(args).map_err(|err| {
         Problem::new(ProblemKind::InvalidInput)
             .with_detail(format!("the tool arguments do not match the schema: {err}"))
     })
+}
+
+/// Repairs top-level arguments some MCP clients send in the wrong JSON type.
+/// An `object` argument sent as a JSON-encoded string (Open WebUI does this)
+/// is parsed, and an integral float sent for an `integer` argument (`10.0`)
+/// becomes that integer. Anything else is left as sent, for the schema check
+/// to refuse.
+fn coerce_args(schema: &Value, args: &mut serde_json::Map<String, Value>) {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    for (name, value) in args.iter_mut() {
+        let Some(kind) = properties
+            .get(name)
+            .and_then(|property| property.get("type"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        match (kind, &*value) {
+            ("object", Value::String(text)) => {
+                if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+                    *value = parsed;
+                }
+            }
+            ("integer", Value::Number(number)) if number.is_f64() => {
+                if let Some(float) = number.as_f64()
+                    && float.fract() == 0.0
+                    && float.abs() <= 9_007_199_254_740_992.0
+                {
+                    // Exact: an integral float within 2^53 converts losslessly.
+                    *value = json!(float as i64);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Dispatches a tool name to its handler.
@@ -735,7 +776,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "project": { "type": "string" },
                     "agent": { "type": "string" },
                     "operation": { "type": "string" },
-                    "input": {},
+                    "input": { "type": "object", "description": "the operation's input object, matching its inputSchema (agent_get lists it)" },
                     "endpoint": { "type": "string" },
                     "idempotencyKey": { "type": "string" },
                     "outcome": {
@@ -744,7 +785,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         "properties": {
                             "rubric": {},
                             "grader": { "type": "string" },
-                            "maxIterations": { "type": "number" },
+                            "maxIterations": { "type": "integer" },
                         },
                         "required": ["rubric"],
                     },
@@ -787,8 +828,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": {
                     "taskId": { "type": "string" },
-                    "after": { "type": "number" },
-                    "waitSeconds": { "type": "number" },
+                    "after": { "type": "integer" },
+                    "waitSeconds": { "type": "integer" },
                 },
                 "required": ["taskId"],
             }),
@@ -805,7 +846,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "endpoint": { "type": "string" },
                     "idleTtl": { "type": "string" },
                     "maxLifetime": { "type": "string" },
-                    "message": {},
+                    "message": { "type": "object", "description": "the first turn's input object, matching the operation's inputSchema" },
                     "idempotencyKey": { "type": "string" },
                     "outcome": {
                         "type": "object",
@@ -813,7 +854,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         "properties": {
                             "rubric": {},
                             "grader": { "type": "string" },
-                            "maxIterations": { "type": "number" },
+                            "maxIterations": { "type": "integer" },
                         },
                         "required": ["rubric"],
                     },
@@ -827,7 +868,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": {
                     "sessionId": { "type": "string" },
-                    "input": {},
+                    "input": { "type": "object", "description": "the turn's input object, matching the session operation's inputSchema" },
                     "interrupt": { "type": "boolean" },
                     "wait": { "type": "boolean" },
                     "idempotencyKey": { "type": "string" },
@@ -837,7 +878,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         "properties": {
                             "rubric": {},
                             "grader": { "type": "string" },
-                            "maxIterations": { "type": "number" },
+                            "maxIterations": { "type": "integer" },
                         },
                         "required": ["rubric"],
                     },
@@ -864,8 +905,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": {
                     "sessionId": { "type": "string" },
-                    "after": { "type": "number" },
-                    "waitSeconds": { "type": "number" },
+                    "after": { "type": "integer" },
+                    "waitSeconds": { "type": "integer" },
                 },
                 "required": ["sessionId"],
             }),
@@ -878,7 +919,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "org": { "type": "string" },
                     "agent": { "type": "string" },
                     "state": { "type": "string", "enum": ["hot", "cold", "closed"] },
-                    "limit": { "type": "number" },
+                    "limit": { "type": "integer" },
                     "cursor": { "type": "string" },
                 },
             }),
@@ -899,7 +940,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "org": { "type": "string" },
                     "project": { "type": "string" },
                     "workflow": { "type": "string" },
-                    "input": {},
+                    "input": { "type": "object" },
                     "idempotencyKey": { "type": "string" },
                 },
                 "required": ["org", "project", "workflow", "input"],
@@ -915,7 +956,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "source": { "type": "string" },
                     "language": { "type": "string", "enum": ["typescript", "python"] },
                     "name": { "type": "string" },
-                    "input": {},
+                    "input": { "type": "object" },
                     "idempotencyKey": { "type": "string" },
                 },
                 "required": ["org", "project", "source"],
@@ -948,7 +989,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": {
                     "assignee": { "type": "string" },
-                    "limit": { "type": "number" },
+                    "limit": { "type": "integer" },
                     "cursor": { "type": "string" },
                 },
             }),
@@ -972,7 +1013,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "properties": {
                     "approvalId": { "type": "string" },
                     "decision": { "type": "string" },
-                    "values": {},
+                    "values": { "type": "object" },
                     "note": { "type": "string" },
                 },
                 "required": ["approvalId", "decision"],
@@ -986,7 +1027,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "org": { "type": "string" },
                     "class": { "type": "string" },
                     "ttl": { "type": "string" },
-                    "labels": {},
+                    "labels": { "type": "object" },
                     "idempotencyKey": { "type": "string" },
                 },
                 "required": ["org", "class"],
@@ -1001,7 +1042,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "command": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string" },
                     "env": { "type": "object" },
-                    "timeoutSeconds": { "type": "number" },
+                    "timeoutSeconds": { "type": "integer" },
                 },
                 "required": ["sandboxId", "command"],
             }),
@@ -2453,6 +2494,34 @@ mod tests {
             fit(Value::Object(minimal))
                 .unwrap_or_else(|err| panic!("{tool}: the required arguments suffice: {err}"));
         }
+    }
+
+    /// Open WebUI sends object arguments as JSON-encoded strings and integers
+    /// as `10.0`: both reach the handler as the schema's type. A string that
+    /// is not a JSON object, a fractional float and an untyped or unknown
+    /// argument are left as sent, so the schema check still refuses them.
+    #[test]
+    fn arguments_are_coerced_to_the_advertised_types_only_when_lossless() {
+        let (_, schema) = tool_shape("task_create");
+        let mut args = serde_json::Map::new();
+        args.insert("input".into(), json!("{\"prompt\": \"hi\"}"));
+        args.insert("operation".into(), json!("{\"not\": \"an operation\"}"));
+        coerce_args(&schema, &mut args);
+        assert_eq!(args["input"], json!({"prompt": "hi"}));
+        assert_eq!(args["operation"], json!("{\"not\": \"an operation\"}"));
+        for unchanged in [json!("not json"), json!("[1, 2]"), json!(7)] {
+            let mut args = serde_json::Map::from_iter([("input".to_owned(), unchanged.clone())]);
+            coerce_args(&schema, &mut args);
+            assert_eq!(args["input"], unchanged);
+        }
+        let (_, schema) = tool_shape("sessions_list");
+        let mut args = serde_json::Map::from_iter([("limit".to_owned(), json!(10.0))]);
+        coerce_args(&schema, &mut args);
+        assert_eq!(args["limit"], json!(10));
+        assert!(args["limit"].is_u64());
+        let mut args = serde_json::Map::from_iter([("limit".to_owned(), json!(10.5))]);
+        coerce_args(&schema, &mut args);
+        assert_eq!(args["limit"], json!(10.5));
     }
 }
 

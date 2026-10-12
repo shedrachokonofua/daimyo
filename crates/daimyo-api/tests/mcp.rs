@@ -626,6 +626,39 @@ async fn task_create_and_tail_drive_a_task_to_succeeded() {
     client.cancel().await.expect("the client closes");
 }
 
+/// Open WebUI's calls: `input` as a JSON-encoded string and `limit` as `10.0`.
+/// The task is created with the object input, and the list answers, instead
+/// of "input does not match the schema" and "expected u32".
+#[tokio::test]
+async fn arguments_sent_as_json_strings_and_integral_floats_land_as_meant() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    let created = call_tool(
+        &client,
+        "task_create",
+        json!({
+            "org": ORG, "project": PROJECT, "agent": AGENT,
+            "operation": OPERATION, "input": "{\"text\": \"hi\"}",
+            "idempotencyKey": "mcp-coerce-1",
+        }),
+    )
+    .await;
+    let task_id = created
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("the task has an id");
+    // Admission validated the input against the operation's schema: the
+    // string became the object (as sent, it was refused with "input does not
+    // match the schema of say").
+    let view = call_tool(&client, "task_get", json!({"taskId": task_id})).await;
+    assert_eq!(view["operation"], json!(OPERATION), "{view}");
+    assert!(view["failureReason"].is_null(), "{view}");
+    let listed = call_tool(&client, "sessions_list", json!({"org": ORG, "limit": 10.0})).await;
+    assert!(listed.get("items").is_some(), "{listed}");
+    client.cancel().await.expect("the client closes");
+}
+
 #[tokio::test]
 async fn unauthenticated_mcp_gets_the_resource_metadata_challenge() {
     let fixture = Fixture::new().await;
