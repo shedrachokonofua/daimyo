@@ -1021,6 +1021,125 @@ async fn memories_list_filters_and_pages() {
     assert_eq!(items[1]["path"], json!("todo.md"), "{body}");
 }
 
+/// The document route of `path` in `store`, written for the person `user`.
+fn user_memory_url(store: &str, path: &str, user: &str) -> String {
+    format!("/v1/memory-stores/{store}/memories/{path}?org={ORG}&user={user}")
+}
+/// A per-user document is written under the person's bare namespace, the one
+/// `users/<person>/` files use, whichever spelling of the person the request
+/// names (§11c.3). Another person is refused that directory, and the listing
+/// carries who wrote each document, as its versions do.
+#[tokio::test]
+async fn a_per_user_write_lands_under_the_persons_namespace() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("alice");
+    let bob = fixture.token("bob");
+    create_store(&fixture, &alice, "notes").await;
+    // The sub spelling and the bare person name address one directory.
+    let written = fixture
+        .call(raw_request(
+            "PUT",
+            &user_memory_url("notes", "todo.md", "user:alice"),
+            &alice,
+            b"mine".to_vec(),
+        ))
+        .await;
+    assert_eq!(written.status(), StatusCode::OK);
+    let body = json_body(written).await;
+    assert_eq!(body["namespace"], json!("users/alice"), "{body}");
+    assert_eq!(body["author"], json!("user:alice"), "{body}");
+    let edited = fixture
+        .call(raw_request(
+            "PUT",
+            &user_memory_url("notes", "todo.md", "alice"),
+            &alice,
+            b"mine again".to_vec(),
+        ))
+        .await;
+    let body = json_body(edited).await;
+    assert_eq!(body["version"], json!(2), "{body}");
+    assert_eq!(body["namespace"], json!("users/alice"), "{body}");
+    // The listing of her directory carries the attribution the versions do.
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&user=alice"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    let body = json_body(listed).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["path"], json!("todo.md"), "{body}");
+    assert_eq!(items[0]["namespace"], json!("users/alice"), "{body}");
+    assert_eq!(items[0]["author"], json!("user:alice"), "{body}");
+    assert_eq!(items[0]["taskId"], Value::Null, "{body}");
+    assert_eq!(items[0]["sessionId"], Value::Null, "{body}");
+    // The shared directory holds none of it.
+    let shared = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    assert_eq!(json_body(shared).await["items"], json!([]));
+    // Bob may neither read, list nor write alice's directory, by either spelling.
+    let read = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories/todo.md?org={ORG}&user=user:alice"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_problem(read, StatusCode::FORBIDDEN, "policy-denied").await;
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&user=alice"),
+            Some(&bob),
+            None,
+        ))
+        .await;
+    assert_problem(listed, StatusCode::FORBIDDEN, "policy-denied").await;
+    let theirs = fixture
+        .call(raw_request(
+            "PUT",
+            &user_memory_url("notes", "todo.md", "alice"),
+            &bob,
+            b"theirs".to_vec(),
+        ))
+        .await;
+    assert_problem(theirs, StatusCode::FORBIDDEN, "policy-denied").await;
+    // Bob's own directory is his, and alice's is untouched by it.
+    let own = fixture
+        .call(raw_request(
+            "PUT",
+            &user_memory_url("notes", "todo.md", "bob"),
+            &bob,
+            b"bob's".to_vec(),
+        ))
+        .await;
+    let body = json_body(own).await;
+    assert_eq!(body["namespace"], json!("users/bob"), "{body}");
+    assert_eq!(body["version"], json!(1), "{body}");
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/notes/memories?org={ORG}&user=alice"),
+            Some(&alice),
+            None,
+        ))
+        .await;
+    let body = json_body(listed).await;
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["version"], json!(2), "{body}");
+}
+
 /// Narrows memory to one project, the way an org `Policy` does (§7.4).
 struct MemoryProjectBoundary;
 

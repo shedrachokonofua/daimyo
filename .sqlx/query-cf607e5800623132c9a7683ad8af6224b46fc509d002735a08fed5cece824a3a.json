@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT path, namespace, current_version, sha256, size_bytes, deleted,\n               indexed_version, updated_at, created_at\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND NOT deleted\n          AND ($5::text IS NULL OR path > $5)\n        ORDER BY path\n        LIMIT $6\n        ",
+  "query": "\n        SELECT path, namespace, current_version, sha256, size_bytes, deleted,\n               indexed_version, updated_at, created_at, author, task_id, session_id\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4\n          AND NOT deleted\n          AND ($5::text IS NULL OR path > $5)\n        ORDER BY path\n        LIMIT $6\n        ",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,39 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "author",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "author"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "session_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "session_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -122,8 +155,11 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true,
+      true
     ]
   },
-  "hash": "5e4effcc386caf1c1f15727c488a6816359ac838fccf6f56451829cb2fa5124d"
+  "hash": "cf607e5800623132c9a7683ad8af6224b46fc509d002735a08fed5cece824a3a"
 }

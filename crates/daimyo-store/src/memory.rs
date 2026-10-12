@@ -9,8 +9,8 @@
 //! `memory/.versions/<store>/<sha256>`.
 //!
 //! A document's identity includes its namespace: empty for a `shared` mount,
-//! `users/<caller sub>` for a `perUser` one, so one store keeps several
-//! people's memories apart.
+//! `users/<person>` for a `perUser` one, the bare name `users/<person>/` files
+//! use (§11c.2), so one store keeps several people's memories apart.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -268,6 +268,12 @@ pub struct DocumentRow {
     pub size_bytes: i64,
     /// Whether the document is deleted.
     pub deleted: bool,
+    /// The principal that wrote the newest version.
+    pub author: String,
+    /// The task that wrote the newest version, when a task did.
+    pub task_id: Option<String>,
+    /// The session turn that wrote the newest version, when a session did.
+    pub session_id: Option<String>,
     /// The version the search index covers.
     pub indexed_version: i64,
     /// When the newest version was written.
@@ -287,7 +293,7 @@ pub async fn get_document(
     let row = sqlx::query!(
         r#"
         SELECT path, namespace, current_version, sha256, size_bytes, deleted,
-               indexed_version, updated_at, created_at
+               indexed_version, updated_at, created_at, author, task_id, session_id
         FROM memory_documents
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4
         "#,
@@ -305,6 +311,9 @@ pub async fn get_document(
         sha256: row.sha256,
         size_bytes: row.size_bytes,
         deleted: row.deleted,
+        author: row.author,
+        task_id: row.task_id,
+        session_id: row.session_id,
         indexed_version: row.indexed_version,
         updated_at: row.updated_at,
         created_at: row.created_at,
@@ -330,7 +339,7 @@ pub async fn list_documents(
     let rows = sqlx::query!(
         r#"
         SELECT path, namespace, current_version, sha256, size_bytes, deleted,
-               indexed_version, updated_at, created_at
+               indexed_version, updated_at, created_at, author, task_id, session_id
         FROM memory_documents
         WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path LIKE $4
           AND NOT deleted
@@ -356,6 +365,9 @@ pub async fn list_documents(
             sha256: row.sha256,
             size_bytes: row.size_bytes,
             deleted: row.deleted,
+            author: row.author,
+            task_id: row.task_id,
+            session_id: row.session_id,
             indexed_version: row.indexed_version,
             updated_at: row.updated_at,
             created_at: row.created_at,
@@ -468,13 +480,17 @@ pub async fn put_version(
         r#"
         WITH document AS (
             INSERT INTO memory_documents
-                (org_id, store, namespace, path, current_version, sha256, size_bytes, deleted)
-            VALUES ($1, $2, $3, $4, 1, $5, $6, $7)
+                (org_id, store, namespace, path, current_version, sha256, size_bytes, deleted,
+                 author, task_id, session_id)
+            VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $10, $8, $9)
             ON CONFLICT (org_id, store, namespace, path) DO UPDATE
             SET current_version = memory_documents.current_version + 1,
                 sha256 = EXCLUDED.sha256,
                 size_bytes = EXCLUDED.size_bytes,
                 deleted = EXCLUDED.deleted,
+                author = EXCLUDED.author,
+                task_id = EXCLUDED.task_id,
+                session_id = EXCLUDED.session_id,
                 updated_at = now()
             RETURNING current_version
         )

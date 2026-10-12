@@ -305,7 +305,7 @@ async fn a_per_user_namespace_is_its_own_document() {
         "notes",
         &NewVersion {
             path: "a.md".to_owned(),
-            namespace: "users/user:ada".to_owned(),
+            namespace: "users/ada".to_owned(),
             sha256: Some("private".to_owned()),
             size_bytes: 7,
             deleted: false,
@@ -322,11 +322,74 @@ async fn a_per_user_namespace_is_its_own_document() {
         .expect("manifest");
     assert_eq!(shared.len(), 1);
     assert_eq!(shared[0].sha256, "shared");
-    let private = memory::manifest(&mut tx, "seven30", "notes", "users/user:ada")
+    let private = memory::manifest(&mut tx, "seven30", "notes", "users/ada")
         .await
         .expect("manifest");
     assert_eq!(private[0].sha256, "private");
     assert_eq!(private[0].size_bytes, 7);
+}
+
+/// A document reads back the attribution of its current version, and a later
+/// version by someone else replaces it.
+#[tokio::test]
+async fn a_document_carries_the_attribution_of_its_current_version() {
+    let owner_url = fresh_database().await;
+    let store = Store::connect(&owner_url, &owner_url)
+        .await
+        .expect("connect");
+    let mut tx = store.engine_tx().await.expect("tx");
+    memory::ensure_store(&mut tx, "seven30", "notes", "marrow", "user:ada")
+        .await
+        .expect("store");
+    memory::put_version(
+        &mut tx,
+        "seven30",
+        "notes",
+        &NewVersion {
+            path: "a.md".to_owned(),
+            namespace: "users/ada".to_owned(),
+            sha256: Some("first".to_owned()),
+            size_bytes: 5,
+            deleted: false,
+            task_id: Some("task-1".to_owned()),
+            session_id: None,
+            author: "user:ada".to_owned(),
+        },
+    )
+    .await
+    .expect("first");
+    let first = memory::get_document(&mut tx, "seven30", "notes", "users/ada", "a.md")
+        .await
+        .expect("document")
+        .expect("present");
+    assert_eq!(first.author, "user:ada");
+    assert_eq!(first.task_id.as_deref(), Some("task-1"));
+    assert_eq!(first.session_id, None);
+    memory::put_version(
+        &mut tx,
+        "seven30",
+        "notes",
+        &NewVersion {
+            path: "a.md".to_owned(),
+            namespace: "users/ada".to_owned(),
+            sha256: Some("second".to_owned()),
+            size_bytes: 6,
+            deleted: false,
+            task_id: None,
+            session_id: Some("session-2".to_owned()),
+            author: "user:marrow".to_owned(),
+        },
+    )
+    .await
+    .expect("second");
+    let listed = memory::list_documents(&mut tx, "seven30", "notes", "users/ada", "", None, 10)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].current_version, 2);
+    assert_eq!(listed[0].author, "user:marrow");
+    assert_eq!(listed[0].task_id, None);
+    assert_eq!(listed[0].session_id.as_deref(), Some("session-2"));
 }
 
 /// Full text and cosine each rank the note that matches, and a chunk without

@@ -660,10 +660,10 @@ async fn a_report_that_never_answers_does_not_stop_the_sync_loop() {
 
 #[tokio::test]
 async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
-    // A per-user namespace is `users/<sub>` and a sub carries a `:`. The key
-    // is signed and sent with the `:` spelled `%3A`, which is what the bucket
-    // computes its signature over; unencoded, the upload is refused and the
-    // document is never recorded (§11c.3).
+    // A per-user namespace is `users/<person>`, and a service's person carries
+    // a `:` (`ci:marrow`). The key is signed and sent with the `:` spelled
+    // `%3A`, which is what the bucket computes its signature over; unencoded,
+    // the upload is refused and the document is never recorded (§11c.3).
     let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("profile.md"), "# ada").unwrap();
     let mut syncer = Syncer::new(MemorySync {
@@ -674,7 +674,7 @@ async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
             store: STORE.into(),
             dir: rig.mount.path().display().to_string(),
             access: MemoryAccess::Write,
-            prefix: "memory/notes/users/user:ada/".into(),
+            prefix: "memory/notes/users/ci:marrow/".into(),
             baseline: Vec::new(),
         }],
     });
@@ -685,7 +685,7 @@ async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
     let seen = rig.s3.requests.all();
     assert_eq!(
         seen[0].path,
-        format!("/{BUCKET}/memory/notes/users/user%3Aada/profile.md")
+        format!("/{BUCKET}/memory/notes/users/ci%3Amarrow/profile.md")
     );
     let syncs = rig.api.requests.ending_with(":sync");
     assert_eq!(syncs.len(), 1);

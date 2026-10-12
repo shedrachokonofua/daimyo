@@ -543,17 +543,19 @@ permit (
 )
 when { context.memory_write.contains(resource.name) };
 
-// A per-user namespace is that user's alone: the shared namespace (the empty
-// string) is everyone's, `users/<sub>` only the principal whose sub it names.
-// A task is not covered — the engine resolves its namespace from the caller it
-// acts for (§7.3), so a task never addresses one it was not mounted with.
+// A per-user namespace is that person's alone: the shared namespace (the empty
+// string) is everyone's, `users/<person>` only the principal whose bare name
+// (`person`, the `user:` prefix stripped) it names. This is the same name the
+// files and the `users/<person>/` prefix use (§11c.2). A task is not covered:
+// the engine resolves its namespace from the caller it acts for (§7.3), so a
+// task never addresses one it was not mounted with.
 @id("baseline-memory-namespace")
 forbid (
   principal is User,
   action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
   resource is MemoryStore
 )
-unless { resource has owner && principal has sub && (resource.owner == "" || resource.owner == principal.sub) };
+unless { resource has owner && principal has person && (resource.owner == "" || resource.owner == principal.person) };
 
 @id("baseline-memory-namespace-service")
 forbid (
@@ -561,4 +563,4 @@ forbid (
   action in [Action::"memory::read", Action::"memory::write", Action::"memory::delete", Action::"memory::dream"],
   resource is MemoryStore
 )
-unless { resource has owner && principal has sub && (resource.owner == "" || resource.owner == principal.sub) };
+unless { resource has owner && principal has person && (resource.owner == "" || resource.owner == principal.person) };

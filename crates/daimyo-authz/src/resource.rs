@@ -144,7 +144,7 @@ pub enum Resource {
         /// The store's name.
         name: String,
         /// The namespace the request addresses: empty for a shared store,
-        /// `users/<caller sub>` for a per-user one.
+        /// `users/<person>` for a per-user one.
         namespace: String,
     },
     /// A conversation session owned by a principal (§11a.5).

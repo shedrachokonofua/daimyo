@@ -141,7 +141,7 @@ pub struct ListMemories {
     pub path_prefix: Option<String>,
     /// Fold deeper paths into their directory at this many segments.
     pub depth: Option<u32>,
-    /// The per-user namespace to address, as the caller's `sub`.
+    /// The per-user namespace to address: the caller's `sub`, or its bare person name.
     pub user: Option<String>,
     /// The page cursor: the last path returned.
     pub cursor: Option<String>,
@@ -156,7 +156,7 @@ pub struct ListVersions {
     pub path: Option<String>,
     /// Only paths under this prefix.
     pub path_prefix: Option<String>,
-    /// The per-user namespace to address, as the caller's `sub`.
+    /// The per-user namespace to address: the caller's `sub`, or its bare person name.
     pub user: Option<String>,
     /// The page cursor.
     pub cursor: Option<String>,
@@ -173,7 +173,7 @@ pub struct SearchQuery {
     pub limit: i64,
     /// Only paths under this prefix.
     pub path_prefix: Option<String>,
-    /// The per-user namespace to address, as the caller's `sub`.
+    /// The per-user namespace to address: the caller's `sub`, or its bare person name.
     pub user: Option<String>,
 }
 
@@ -1838,18 +1838,19 @@ fn audit_resource(org: &OrgName, store: &str, namespace: &str, path: Option<&str
 /// The namespace a request addresses, and the one Cedar sees (§11c.3).
 ///
 /// A caller names a per-user namespace by the `sub` of the person whose
-/// memories it wants; the baseline `forbid` keeps it out of anyone else's, so
-/// the namespace is checked by policy rather than by this function.
+/// memories it wants, or by that person's bare name: both address the same
+/// `users/<person>` directory, the one `users/<person>/` files use (§11c.2).
+/// The baseline `forbid` keeps it out of anyone else's, so the namespace is
+/// checked by policy rather than by this function.
 fn requested_namespace(user: Option<&str>) -> Result<String, Problem> {
-    match user {
-        None => Ok(String::new()),
-        Some(sub) => {
-            if sub.is_empty() || sub.len() > 256 || sub.contains('/') || sub.contains('%') {
-                return Err(invalid(format!("{sub:?} is not a principal sub")));
-            }
-            Ok(format!("users/{sub}"))
-        }
+    let Some(sub) = user else {
+        return Ok(String::new());
+    };
+    if sub.is_empty() || sub.len() > 256 || sub.contains('/') || sub.contains('%') {
+        return Err(invalid(format!("{sub:?} is not a principal sub")));
     }
+    memory::namespace_of(memory::MemoryScope::PerUser, Some(sub))
+        .ok_or_else(|| invalid(format!("{sub:?} is not a principal sub")))
 }
 
 /// The principal a task acts for: the outermost link of its `act` chain, or
@@ -1994,9 +1995,9 @@ fn view_of_document(row: &rows::DocumentRow) -> MemoryView {
         sha256: row.sha256.clone(),
         size_bytes: row.size_bytes,
         deleted: row.deleted,
-        author: None,
-        task_id: None,
-        session_id: None,
+        author: Some(row.author.clone()),
+        task_id: row.task_id.clone(),
+        session_id: row.session_id.clone(),
         updated_at: row.updated_at,
         created_at: row.created_at,
     }

@@ -74,8 +74,9 @@ pub enum MemoryScope {
     /// One directory for the store: `memory/<store>/`.
     #[default]
     Shared,
-    /// A directory per caller: `memory/<store>/users/<caller sub>/`, so an
-    /// agent used by several people keeps their memories apart.
+    /// A directory per caller: `memory/<store>/users/<person>/`, where the
+    /// person is the caller's bare name as files spell it (§11c.2), so an agent
+    /// used by several people keeps their memories apart.
     PerUser,
 }
 
@@ -235,7 +236,9 @@ pub fn validate_prefix(prefix: &str) -> Result<String, MemoryError> {
 pub fn live_prefix(store: &str, scope: MemoryScope, caller: Option<&str>) -> Option<String> {
     match scope {
         MemoryScope::Shared => Some(format!("memory/{store}/")),
-        MemoryScope::PerUser => caller.map(|sub| format!("memory/{store}/users/{sub}/")),
+        MemoryScope::PerUser => {
+            namespace_of(MemoryScope::PerUser, caller).map(|ns| format!("memory/{store}/{ns}/"))
+        }
     }
 }
 
@@ -264,15 +267,25 @@ pub fn live_key(store: &str, namespace: &str, path: &str) -> String {
     }
 }
 
+/// The bare person a caller's `sub` names (§11c.2): a user's `user:` prefix is
+/// stripped, and a service's id is its person as it stands.
+fn person_of(sub: &str) -> &str {
+    sub.strip_prefix("user:").unwrap_or(sub)
+}
 /// The document namespace a mount addresses: empty when the store is shared,
-/// `users/<caller sub>` when it is per user and the caller is known.
+/// `users/<person>` when it is per user and the caller is known.
 ///
-/// The namespace is part of every document's identity, so one path in a
-/// shared and in a per-user mount of the same store are two documents.
+/// `<person>` is the same bare name `users/<person>/` files use (§11c.2), so
+/// `user:ada` and `ada` address one namespace. The namespace is part of every
+/// document's identity, so one path in a shared and in a per-user mount of the
+/// same store are two documents.
 pub fn namespace_of(scope: MemoryScope, caller: Option<&str>) -> Option<String> {
     match scope {
         MemoryScope::Shared => Some(String::new()),
-        MemoryScope::PerUser => caller.map(|sub| format!("users/{sub}")),
+        MemoryScope::PerUser => caller
+            .map(person_of)
+            .filter(|person| !person.is_empty())
+            .map(|person| format!("users/{person}")),
     }
 }
 
@@ -535,19 +548,35 @@ mod tests {
     fn a_per_user_mount_is_the_callers_directory() {
         assert_eq!(
             live_prefix("notes", MemoryScope::PerUser, Some("user:ada")).as_deref(),
-            Some("memory/notes/users/user:ada/")
+            Some("memory/notes/users/ada/")
         );
         assert_eq!(
             namespace_of(MemoryScope::PerUser, Some("user:ada")).as_deref(),
-            Some("users/user:ada")
+            Some("users/ada")
+        );
+        // The bare person and the user's sub name one directory.
+        assert_eq!(
+            namespace_of(MemoryScope::PerUser, Some("ada")).as_deref(),
+            Some("users/ada")
+        );
+        // A service keeps its id, colon and all.
+        assert_eq!(
+            namespace_of(MemoryScope::PerUser, Some("ci:marrow")).as_deref(),
+            Some("users/ci:marrow")
         );
         assert_eq!(
-            live_key("notes", "users/user:ada", "a.md"),
-            "memory/notes/users/user:ada/a.md"
+            live_key("notes", "users/ada", "a.md"),
+            "memory/notes/users/ada/a.md"
         );
         // Nobody started the task, so there is no directory to keep apart.
         assert_eq!(live_prefix("notes", MemoryScope::PerUser, None), None);
         assert_eq!(namespace_of(MemoryScope::PerUser, None), None);
+        // A bare `user:` names no person; `users/` would be everyone's namespace.
+        assert_eq!(namespace_of(MemoryScope::PerUser, Some("user:")), None);
+        assert_eq!(
+            live_prefix("notes", MemoryScope::PerUser, Some("user:")),
+            None
+        );
     }
 
     #[test]

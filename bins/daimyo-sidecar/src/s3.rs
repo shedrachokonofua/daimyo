@@ -1174,8 +1174,8 @@ mod tests {
     #[test]
     fn a_key_is_signed_with_each_segment_uri_encoded() {
         assert_eq!(
-            canonical_path("daimyo-test", "memory/notes/users/user:ada/a.md"),
-            "/daimyo-test/memory/notes/users/user%3Aada/a.md"
+            canonical_path("daimyo-test", "memory/notes/users/ci:marrow/a.md"),
+            "/daimyo-test/memory/notes/users/ci%3Amarrow/a.md"
         );
         assert_eq!(canonical_path("daimyo-test", ""), "/daimyo-test");
         assert_eq!(

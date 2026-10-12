@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT path, namespace, current_version, sha256, size_bytes, deleted,\n               indexed_version, updated_at, created_at\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4\n        ",
+  "query": "\n        SELECT path, namespace, current_version, sha256, size_bytes, deleted,\n               indexed_version, updated_at, created_at, author, task_id, session_id\n        FROM memory_documents\n        WHERE org_id = $1 AND store = $2 AND namespace = $3 AND path = $4\n        ",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,39 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "author",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "author"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "session_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_documents",
+            "name": "session_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -120,8 +153,11 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true,
+      true
     ]
   },
-  "hash": "1047395f40288e3027bb376af0623395e2c5592a3c16331a47ca95fc7cfaa162"
+  "hash": "a1c0e050f2b80d4e3bdbbd1c46547adee0556a30ec3d9d78ac4d3f28cf234c09"
 }
