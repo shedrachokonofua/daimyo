@@ -112,6 +112,7 @@ operations:
         agent: Some(path.clone()),
         sample_input: vec![r#"ask={"prompt":"from-flag"}"#.to_owned()],
         cancel_input: vec![r#"ask={"prompt":"wait"}"#.to_owned()],
+        call_result: Vec::new(),
     });
     std::fs::remove_file(&path).ok();
     let spec = spec.expect("the spec file loads");
@@ -128,4 +129,24 @@ operations:
         ..Default::default()
     });
     assert!(bad.is_err());
+}
+
+#[test]
+fn call_result_flags_answer_child_calls_and_need_a_name() {
+    let spec = daimyoctl::conformance::load_spec(&daimyoctl::conformance::SpecSource {
+        call_result: vec![r#"echo.say={"echo":{"text":"x"}}"#.to_owned()],
+        ..Default::default()
+    })
+    .expect("the built-in spec loads with a call result");
+    assert_eq!(
+        spec.call_answers()["echo.say"],
+        serde_json::json!({"echo": {"text": "x"}})
+    );
+    for bad in ["echo.say", "echo=1"] {
+        let refused = daimyoctl::conformance::load_spec(&daimyoctl::conformance::SpecSource {
+            call_result: vec![bad.to_owned()],
+            ..Default::default()
+        });
+        assert!(refused.is_err(), "{bad} is refused");
+    }
 }

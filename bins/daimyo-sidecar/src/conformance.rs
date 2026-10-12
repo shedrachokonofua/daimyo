@@ -34,20 +34,26 @@ const MODEL_GRANT: &str = "conformance-model";
 /// Grant name of the canary Daimyo API grant.
 const API_GRANT: &str = "conformance-api";
 
-/// Reads the canaries from the environment, starts the fake upstreams, and
-/// returns the in-memory grants proxying to them.
+/// Reads the canaries and the child-call answers from the environment, starts
+/// the fake upstreams, and returns the in-memory grants proxying to them.
 pub async fn from_env() -> Result<SidecarConfig, Error> {
     let model = canary(env::CONFORMANCE_MODEL_TOKEN)?;
     let api = canary(env::CONFORMANCE_API_TOKEN)?;
-    start(model, api).await
+    let calls = call_results(std::env::var(env::CONFORMANCE_CALL_RESULTS).ok().as_deref())?;
+    start(model, api, calls).await
 }
 
 /// Starts the fake upstreams on ephemeral loopback ports and returns fixed
-/// grants holding `model` and `api` as their credentials. No grants file is
-/// read or written. The fakes run until the process exits.
-pub async fn start(model: SecretString, api: SecretString) -> Result<SidecarConfig, Error> {
+/// grants holding `model` and `api` as their credentials. The API answers the
+/// agent's child calls from `calls`, keyed `<agent>.<operation>`. No grants
+/// file is read or written. The fakes run until the process exits.
+pub async fn start(
+    model: SecretString,
+    api: SecretString,
+    calls: BTreeMap<String, Value>,
+) -> Result<SidecarConfig, Error> {
     let model_upstream = serve(model_router(), model.clone()).await?;
-    let api_upstream = serve(api_router(), api.clone()).await?;
+    let api_upstream = serve(api_router(calls), api.clone()).await?;
     SidecarConfig::fixed(GrantsFile::new(
         TaskId::generate(),
         vec![
@@ -72,6 +78,15 @@ fn canary(name: &'static str) -> Result<SecretString, Error> {
         .filter(|value| !value.trim().is_empty())
         .map(SecretString::new)
         .ok_or(Error::MissingCanary { name })
+}
+
+/// The child-call answers the kit passed as a JSON object keyed
+/// `<agent>.<operation>`; none when the variable is absent.
+fn call_results(text: Option<&str>) -> Result<BTreeMap<String, Value>, Error> {
+    match text {
+        None => Ok(BTreeMap::new()),
+        Some(text) => serde_json::from_str(text).map_err(|source| Error::CallResults { source }),
+    }
 }
 
 /// Serves `router` on an ephemeral loopback port behind the `token` bearer
@@ -127,8 +142,9 @@ fn model_router() -> Router {
         .route("/v1/chat/completions", post(chat_completions))
 }
 
-/// The Daimyo API subset an agent may call: task creation and artifacts.
-fn api_router() -> Router {
+/// The Daimyo API subset an agent may call: task creation and artifacts. Child
+/// calls are answered from `calls`.
+fn api_router(calls: BTreeMap<String, Value>) -> Router {
     Router::new()
         .route(
             "/v1/orgs/{org}/projects/{project}/agents/{agent}/operations/{op}/tasks",
@@ -139,7 +155,10 @@ fn api_router() -> Router {
             "/v1/tasks/{task}/artifacts/{name}",
             put(put_artifact).get(get_artifact),
         )
-        .with_state(ApiState::default())
+        .with_state(ApiState {
+            calls: Arc::new(calls),
+            ..ApiState::default()
+        })
 }
 
 /// The canned model list.
@@ -179,14 +198,26 @@ async fn chat_completions(Json(body): Json<Value>) -> Response {
 struct ApiState {
     tasks: Arc<Mutex<BTreeMap<String, Value>>>,
     artifacts: Arc<Mutex<BTreeMap<String, Bytes>>>,
+    /// The child-call answers, keyed `<agent>.<operation>`.
+    calls: Arc<BTreeMap<String, Value>>,
 }
 
-/// Creates a task that succeeds immediately, so SDK agent-call clients finish.
+/// Creates a task that succeeds immediately with the callee's result, so SDK
+/// agent-call clients finish. A callee with no result is refused with 422: the
+/// kit never answers a child call with a made-up value.
 async fn create_task(
     State(state): State<ApiState>,
     Path((org, project, agent, op)): Path<(String, String, String, String)>,
     body: Option<Json<Value>>,
 ) -> Response {
+    let callee = format!("{agent}.{op}");
+    let Some(result) = state.calls.get(&callee).cloned() else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": missing_result(&callee)})),
+        )
+            .into_response();
+    };
     let id = TaskId::generate().to_string();
     let doc = json!({
         "id": id,
@@ -196,7 +227,7 @@ async fn create_task(
         "operation": op,
         "state": "succeeded",
         "input": body.map(|body| body.0).unwrap_or(Value::Null),
-        "result": {"ok": true},
+        "result": result,
         "blocked": Value::Null,
         "failureReason": Value::Null,
         "deadline": (chrono::Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339(),
@@ -208,6 +239,13 @@ async fn create_task(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id, doc.clone());
     (StatusCode::CREATED, Json(doc)).into_response()
+}
+
+/// The refusal naming the `--call-result` a child call needs.
+fn missing_result(callee: &str) -> String {
+    format!(
+        "the conformance kit has no result for the child call {callee}: pass --call-result {callee}=<json>"
+    )
 }
 
 /// Returns a created task, or 404.
@@ -303,9 +341,13 @@ mod tests {
 
     #[tokio::test]
     async fn conformance_mode_needs_no_grants_file() {
-        let config = start(SecretString::new(MODEL), SecretString::new(API))
-            .await
-            .expect("the conformance grants build");
+        let config = start(
+            SecretString::new(MODEL),
+            SecretString::new(API),
+            BTreeMap::new(),
+        )
+        .await
+        .expect("the conformance grants build");
         assert!(config.grants_path.is_none(), "the grants are in memory");
         let ports: Vec<u16> = config.routes().map(|route| route.bind.port()).collect();
         assert_eq!(ports, vec![ports::MODEL, ports::API]);
@@ -313,9 +355,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_fakes_answer_only_the_canary_bearer() {
-        let config = start(SecretString::new(MODEL), SecretString::new(API))
-            .await
-            .unwrap();
+        let config = start(
+            SecretString::new(MODEL),
+            SecretString::new(API),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         let http = reqwest::Client::new();
         let models = format!("{}v1/models", upstream_of(&config, ports::MODEL));
         let bare = http.get(&models).send().await.unwrap();
@@ -326,10 +372,19 @@ mod tests {
         assert_eq!(right.status(), StatusCode::OK);
     }
 
+    #[test]
+    fn call_results_come_from_the_environment_or_none() {
+        assert!(call_results(None).unwrap().is_empty());
+        let calls = call_results(Some(r#"{"echo.say": {"echo": {}}}"#)).unwrap();
+        assert_eq!(calls["echo.say"], json!({"echo": {}}));
+        assert!(call_results(Some("[1]")).is_err());
+    }
+
     #[tokio::test]
     async fn the_proxy_reaches_the_fakes_with_the_injected_canaries() {
         let _guard = SERVER.lock().await;
-        let config = start(SecretString::new(MODEL), SecretString::new(API))
+        let calls = BTreeMap::from([("a.say".to_owned(), json!({"ok": true}))]);
+        let config = start(SecretString::new(MODEL), SecretString::new(API), calls)
             .await
             .unwrap();
         let shutdown = CancellationToken::new();

@@ -94,6 +94,12 @@ pub enum Error {
     /// A `memory-sync` invocation was not valid.
     #[error("invalid memory-sync invocation: {0}")]
     MemoryRequest(String),
+    /// The conformance kit's canned call results were not a JSON object.
+    #[error("the conformance call results are not a JSON object: {source}")]
+    CallResults {
+        /// The underlying JSON error.
+        source: serde_json::Error,
+    },
     /// `daimyo-sidecar conformance` started without one of its canary tokens.
     #[error("conformance mode needs a non-empty {name}")]
     MissingCanary {

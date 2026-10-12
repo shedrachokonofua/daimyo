@@ -19,7 +19,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use daimyo_types::contract::env::{CONFORMANCE_API_TOKEN, CONFORMANCE_MODEL_TOKEN};
+use daimyo_types::contract::env::{
+    CONFORMANCE_API_TOKEN, CONFORMANCE_CALL_RESULTS, CONFORMANCE_MODEL_TOKEN,
+};
 use daimyo_types::contract::ports;
 use daimyo_types::crd::Resources;
 use k8s_openapi::api::core::v1::{
@@ -186,6 +188,7 @@ pub struct KubernetesRuntime {
     client: Client,
     cfg: KubeConformanceConfig,
     canary: std::sync::Mutex<Option<Canary>>,
+    calls: std::sync::Mutex<BTreeMap<String, serde_json::Value>>,
 }
 
 impl KubernetesRuntime {
@@ -195,17 +198,23 @@ impl KubernetesRuntime {
             client,
             cfg,
             canary: std::sync::Mutex::new(None),
+            calls: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl AgentRuntime for KubernetesRuntime {
-    /// Stores the canary for the sidecar container and reports the in-pod
-    /// contract endpoints at `127.0.0.1`, where `daimyo-sidecar conformance`
-    /// binds them.
-    async fn prepare(&self, canary: Canary) -> Result<SidecarEndpoints> {
+    /// Stores the canary and the child-call answers for the sidecar container,
+    /// and reports the in-pod contract endpoints at `127.0.0.1`, where
+    /// `daimyo-sidecar conformance` binds them.
+    async fn prepare(
+        &self,
+        canary: Canary,
+        calls: BTreeMap<String, serde_json::Value>,
+    ) -> Result<SidecarEndpoints> {
         *self.canary.lock().expect("kube locks are clean") = Some(canary);
+        *self.calls.lock().expect("kube locks are clean") = calls;
         Ok(SidecarEndpoints {
             host: "127.0.0.1".to_owned(),
             model_port: ports::MODEL,
@@ -238,6 +247,7 @@ impl AgentRuntime for KubernetesRuntime {
             .ok_or_else(|| {
                 Error::Runtime("KubernetesRuntime::prepare was not called first".to_owned())
             })?;
+        let calls = self.calls.lock().expect("kube locks are clean").clone();
         self.cfg.validate()?;
         let (kube_mounts, config_maps) = self.materialize_mounts(&name, &mounts)?;
         let owned: Vec<String> = config_maps
@@ -252,7 +262,7 @@ impl AgentRuntime for KubernetesRuntime {
                     .map_err(Error::Kubernetes)?;
             }
             let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.cfg.namespace);
-            let pod = pod_manifest(image, &env, &self.cfg, &name, &canary, &kube_mounts);
+            let pod = pod_manifest(image, &env, &self.cfg, &name, &canary, &calls, &kube_mounts);
             pods.create(&PostParams::default(), &pod)
                 .await
                 .map_err(Error::Kubernetes)?;
@@ -357,12 +367,15 @@ impl KubernetesRuntime {
 ///
 /// The canary tokens land only in the sidecar container's environment; the
 /// agent container receives no secret, and no grants file is mounted.
+/// The child-call answers `calls` ride the same container's environment, as
+/// `DAIMYO_FAKE_CALL_RESULTS`, when there are any.
 pub fn pod_manifest(
     image: &str,
     env: &BTreeMap<String, String>,
     cfg: &KubeConformanceConfig,
     name: &str,
     canary: &Canary,
+    calls: &BTreeMap<String, serde_json::Value>,
     mounts: &[KubeMount],
 ) -> Pod {
     let labels = BTreeMap::from([
@@ -425,7 +438,7 @@ pub fn pod_manifest(
         })
         .collect();
     let [model_token, api_token] = canary.tokens();
-    let sidecar_env = vec![
+    let mut sidecar_env = vec![
         EnvVar {
             name: CONFORMANCE_MODEL_TOKEN.to_owned(),
             value: Some(model_token.to_owned()),
@@ -437,6 +450,13 @@ pub fn pod_manifest(
             ..Default::default()
         },
     ];
+    if !calls.is_empty() {
+        sidecar_env.push(EnvVar {
+            name: CONFORMANCE_CALL_RESULTS.to_owned(),
+            value: Some(serde_json::to_string(calls).expect("call answers are JSON")),
+            ..Default::default()
+        });
+    }
     Pod {
         metadata: ObjectMeta {
             name: Some(name.to_owned()),
@@ -873,7 +893,7 @@ mod tests {
         let (client, deleted) = rejecting_api().await;
         let runtime = KubernetesRuntime::new(client, KubeConformanceConfig::default());
         runtime
-            .prepare(Canary::generate())
+            .prepare(Canary::generate(), BTreeMap::new())
             .await
             .expect("prepare succeeds");
         let file = std::env::temp_dir().join(format!("kube-leak-{}.json", ulid::Ulid::generate()));
@@ -926,6 +946,7 @@ mod tests {
             &test_config(),
             "daimyo-conformance-01j9z8",
             &canary,
+            &BTreeMap::new(),
             &[KubeMount {
                 volume: "daimyo-conformance-01j9z8-m0".to_owned(),
                 key: "bundle.json".to_owned(),
@@ -943,6 +964,7 @@ mod tests {
             &test_config(),
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[],
         );
         let labels = pod.metadata.labels.expect("the pod is labelled");
@@ -979,6 +1001,7 @@ mod tests {
             &test_config(),
             "daimyo-conformance-01j9z8",
             &canary,
+            &BTreeMap::new(),
             &[],
         );
         let spec = pod.spec.as_ref().unwrap();
@@ -1037,6 +1060,7 @@ mod tests {
             &test_config(),
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[],
         );
         let spec = pod.spec.as_ref().unwrap();
@@ -1081,9 +1105,45 @@ mod tests {
             &cfg,
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[],
         );
         assert_eq!(pod.spec.unwrap().runtime_class_name, None);
+    }
+
+    #[test]
+    fn the_sidecar_carries_the_call_answers_only_when_there_are_some() {
+        let sidecar_env = |calls: &BTreeMap<String, serde_json::Value>| {
+            let pod = pod_manifest(
+                "registry.example/echo@sha256:0123",
+                &test_env(),
+                &test_config(),
+                "daimyo-conformance-x",
+                &Canary::generate(),
+                calls,
+                &[],
+            );
+            pod.spec.unwrap().init_containers.unwrap()[0]
+                .env
+                .clone()
+                .unwrap()
+        };
+        let answers = BTreeMap::from([("echo.say".to_owned(), serde_json::json!({"echo": {}}))]);
+        let with = sidecar_env(&answers);
+        let value = with
+            .iter()
+            .find(|var| var.name == CONFORMANCE_CALL_RESULTS)
+            .and_then(|var| var.value.as_deref())
+            .expect("the answers ride the sidecar's environment");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(value).unwrap(),
+            serde_json::json!({"echo.say": {"echo": {}}})
+        );
+        assert!(
+            !sidecar_env(&BTreeMap::new())
+                .iter()
+                .any(|var| var.name == CONFORMANCE_CALL_RESULTS)
+        );
     }
 
     #[test]
@@ -1102,6 +1162,7 @@ mod tests {
             &cfg,
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[],
         );
         let spec = pod.spec.as_ref().unwrap();
@@ -1161,6 +1222,7 @@ mod tests {
             &test_config(),
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[],
         );
         let spec = pod.spec.as_ref().unwrap();
@@ -1202,6 +1264,7 @@ mod tests {
             &cfg,
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[],
         );
         let spec = pod.spec.as_ref().unwrap();
@@ -1340,7 +1403,10 @@ mod tests {
                 ..KubeConformanceConfig::default()
             },
         );
-        runtime.prepare(Canary::generate()).await.unwrap();
+        runtime
+            .prepare(Canary::generate(), BTreeMap::new())
+            .await
+            .unwrap();
         let agent = runtime
             .start("agent:latest", BTreeMap::new(), Vec::new())
             .await
@@ -1364,6 +1430,7 @@ mod tests {
             &test_config(),
             "daimyo-conformance-x",
             &Canary::generate(),
+            &BTreeMap::new(),
             &[KubeMount {
                 volume: "daimyo-conformance-x-m0".to_owned(),
                 key: "bundle.json".to_owned(),

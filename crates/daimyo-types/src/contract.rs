@@ -290,6 +290,10 @@ pub mod env {
     /// The conformance kit's Daimyo API canary, on the `daimyo-sidecar
     /// conformance` container only (§13.7).
     pub const CONFORMANCE_API_TOKEN: &str = "DAIMYO_FAKE_API_TOKEN";
+    /// The conformance kit's canned results for the agent's child calls, a JSON
+    /// object keyed `<agent>.<operation>`, on the `daimyo-sidecar conformance`
+    /// container only (§13.7). Absent when the kit has none.
+    pub const CONFORMANCE_CALL_RESULTS: &str = "DAIMYO_FAKE_CALL_RESULTS";
 
     /// Environment variable name for an `http` grant (`DAIMYO_HTTP_<GRANT>_URL`).
     pub fn http_grant_url(name: &str) -> String {

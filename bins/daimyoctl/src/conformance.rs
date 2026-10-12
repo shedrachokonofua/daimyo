@@ -38,6 +38,8 @@ pub struct SpecSource {
     pub sample_input: Vec<String>,
     /// `--cancel-input <operation>=<json>` overrides.
     pub cancel_input: Vec<String>,
+    /// `--call-result <agent.operation>=<json>` answers, for the agent's child calls.
+    pub call_result: Vec<String>,
 }
 
 /// Placement of the conformance pod under `--runtime kubernetes`.
@@ -131,8 +133,8 @@ pub fn report_exit_code(report: &daimyo_conformance::Report) -> ExitCode {
 }
 
 /// Loads the conformance spec: a spec file or Agent CR (`--agent`), else the
-/// operations the echo agents share, then applies `--sample-input` and
-/// `--cancel-input`.
+/// operations the echo agents share, then applies `--sample-input`,
+/// `--cancel-input` and `--call-result`.
 pub fn load_spec(source: &SpecSource) -> Result<ConformanceSpec> {
     let mut spec = match &source.agent {
         Some(path) => {
@@ -168,6 +170,15 @@ configBundle: {}
             spec.set_input(operation, input, sample)
                 .map_err(|error| anyhow::anyhow!("{flag}: {error}"))?;
         }
+    }
+    for value in &source.call_result {
+        let (callee, json) = value.split_once('=').with_context(|| {
+            format!("--call-result {value:?} is not <agent>.<operation>=<json>")
+        })?;
+        let result: serde_json::Value = serde_json::from_str(json)
+            .with_context(|| format!("--call-result for {callee} is not JSON"))?;
+        spec.set_call_result(callee, result)
+            .map_err(|error| anyhow::anyhow!("--call-result: {error}"))?;
     }
     Ok(spec)
 }

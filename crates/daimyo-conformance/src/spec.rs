@@ -4,10 +4,12 @@
 //! operation per entry. [`spec_from_agent_yaml`] builds that skeleton from an
 //! Agent CR document instead; its schemas must be inline.
 
+use std::collections::BTreeMap;
+
 use daimyo_types::crd::{Agent, Resources, SchemaRef};
 use daimyo_types::ids::OperationName;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 
@@ -46,6 +48,16 @@ pub struct ConformanceSpec {
     /// task-pod defaults (1 CPU, 2Gi memory, 2Gi workspace).
     #[serde(default)]
     pub resources: Resources,
+    /// Results the fake Daimyo API answers the agent's child calls with,
+    /// keyed `<agent>.<operation>` (§13.7). A result here wins over a sample.
+    #[serde(default)]
+    pub call_results: BTreeMap<String, Value>,
+    /// The operations the agent may call (its `calls`, §6.1), keyed
+    /// `<agent>.<operation>`, each with the callee's output schema. `null`
+    /// when the kit does not know the schema, so the call needs a
+    /// `callResults` entry.
+    #[serde(default)]
+    pub calls: BTreeMap<String, Value>,
 }
 
 /// An empty JSON object: the bundle default.
@@ -119,6 +131,48 @@ impl ConformanceSpec {
         }
         Ok(())
     }
+
+    /// Sets the result the fake Daimyo API answers `callee` with, replacing an
+    /// earlier one. `callee` names `<agent>.<operation>`.
+    pub fn set_call_result(&mut self, callee: &str, result: Value) -> Result<()> {
+        match callee.split_once('.') {
+            Some((agent, operation)) if !agent.is_empty() && !operation.is_empty() => {
+                self.call_results.insert(callee.to_owned(), result);
+                Ok(())
+            }
+            _ => Err(Error::Spec(format!(
+                "a call result names <agent>.<operation>, not {callee:?}"
+            ))),
+        }
+    }
+
+    /// The answers the fake Daimyo API serves to the agent's child calls,
+    /// keyed `<agent>.<operation>`: each `callResults` entry, then a sample for
+    /// each declared callee whose output schema the kit can sample. A callee
+    /// with neither is absent, and the fake refuses its calls.
+    pub fn call_answers(&self) -> BTreeMap<String, Value> {
+        let mut answers = self.call_results.clone();
+        for (callee, schema) in &self.calls {
+            if answers.contains_key(callee) {
+                continue;
+            }
+            if let Some(sample) = sample_for(schema) {
+                answers.insert(callee.clone(), sample);
+            }
+        }
+        answers
+    }
+
+    /// The declared callees the kit cannot answer: no `callResults` entry and
+    /// no schema it can sample.
+    pub fn unanswered_calls(&self) -> Vec<String> {
+        let answers = self.call_answers();
+        self.calls
+            .keys()
+            .filter(|callee| !answers.contains_key(*callee))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Reads a conformance spec file or an Agent CR (YAML or JSON).
@@ -135,6 +189,8 @@ impl ConformanceSpec {
 ///     cancelInput: { prompt: wait }   # optional long-running input
 /// configBundle: {}                 # optional, mounted at /run/config/bundle.json
 /// resources: { cpu: "1", memory: 2Gi, workspace: 2Gi }  # optional; task-pod defaults
+/// calls: { echo.say: { type: object, required: [echo] } }  # optional: callees and output schemas
+/// callResults: { echo.say: { echo: { text: x } } }          # optional: canned child-call results
 /// ```
 pub fn spec_from_yaml(text: &str) -> Result<ConformanceSpec> {
     let document: serde_yaml::Value =
@@ -181,6 +237,99 @@ pub fn spec_from_agent_yaml(yaml: &str) -> Result<ConformanceSpec> {
         operations,
         config_bundle: empty_object(),
         resources: agent.spec.resources,
+        call_results: BTreeMap::new(),
+        calls: agent
+            .spec
+            .calls
+            .iter()
+            .map(|callee| (callee.clone(), Value::Null))
+            .collect(),
+    })
+}
+
+/// A value the callee's output schema accepts, or `None` when the kit cannot
+/// sample one: the schema is unknown (`null`), uses a construct [`sample`]
+/// does not build, or its sample fails validation.
+fn sample_for(schema: &Value) -> Option<Value> {
+    if schema.is_null() {
+        return None;
+    }
+    let value = sample(schema)?;
+    let validator = jsonschema::validator_for(schema).ok()?;
+    validator.is_valid(&value).then_some(value)
+}
+
+/// A minimal value of `schema`: its `const` or `default`, its first `enum`
+/// entry, the first `oneOf`/`anyOf` branch that samples, or else the smallest
+/// value of its type. [`sample_for`] validates what this builds.
+fn sample(schema: &Value) -> Option<Value> {
+    let map = match schema {
+        Value::Bool(true) => return Some(Value::Null),
+        Value::Object(map) => map,
+        _ => return None,
+    };
+    for key in ["const", "default"] {
+        if let Some(value) = map.get(key) {
+            return Some(value.clone());
+        }
+    }
+    if let Some(Value::Array(options)) = map.get("enum") {
+        return options.first().cloned();
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(branches)) = map.get(key) {
+            return branches.iter().find_map(sample);
+        }
+    }
+    match map.get("type") {
+        Some(Value::String(kind)) => sample_of_type(kind, map),
+        Some(Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|kind| sample_of_type(kind, map)),
+        Some(_) => None,
+        None => Some(Value::Null),
+    }
+}
+
+/// The smallest value of JSON type `kind` that `map` describes.
+fn sample_of_type(kind: &str, map: &Map<String, Value>) -> Option<Value> {
+    Some(match kind {
+        "null" => Value::Null,
+        "boolean" => Value::Bool(false),
+        "integer" => Value::from(map.get("minimum").and_then(Value::as_i64).unwrap_or(0)),
+        "number" => Value::from(map.get("minimum").and_then(Value::as_f64).unwrap_or(0.0)),
+        "string" => {
+            let length = map.get("minLength").and_then(Value::as_u64).unwrap_or(0);
+            Value::String("x".repeat(usize::try_from(length).ok()?))
+        }
+        "array" => {
+            let count = map.get("minItems").and_then(Value::as_u64).unwrap_or(0);
+            let item = match map.get("items") {
+                Some(items) => sample(items)?,
+                None => Value::Null,
+            };
+            Value::Array(vec![item; usize::try_from(count).ok()?])
+        }
+        "object" => {
+            let properties = map.get("properties").and_then(Value::as_object);
+            let required = map
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let mut object = Map::new();
+            for name in required {
+                let value = match properties.and_then(|properties| properties.get(name)) {
+                    Some(schema) => sample(schema)?,
+                    None => Value::Null,
+                };
+                object.insert(name.to_owned(), value);
+            }
+            Value::Object(object)
+        }
+        _ => return None,
     })
 }
 
@@ -336,5 +485,111 @@ spec:
 "#;
         let error = spec_from_agent_yaml(yaml).unwrap_err();
         assert!(error.to_string().contains("configmap"));
+    }
+
+    const CALLER: &str = r#"
+operations: []
+calls:
+  echo.say:
+    type: object
+    required: [echo]
+    properties:
+      echo: { type: object }
+"#;
+
+    #[test]
+    fn a_callee_schema_yields_a_sample_that_a_call_result_overrides() {
+        let mut spec = ConformanceSpec::from_yaml_str(CALLER).unwrap();
+        assert_eq!(
+            spec.call_answers()["echo.say"],
+            serde_json::json!({"echo": {}})
+        );
+        assert!(spec.unanswered_calls().is_empty());
+        spec.set_call_result("echo.say", serde_json::json!({"echo": {"text": "x"}}))
+            .unwrap();
+        assert_eq!(
+            spec.call_answers()["echo.say"],
+            serde_json::json!({"echo": {"text": "x"}})
+        );
+    }
+
+    #[test]
+    fn a_declared_callee_without_a_schema_is_unanswered_until_given_a_result() {
+        let mut spec =
+            ConformanceSpec::from_yaml_str("operations: []\ncalls:\n  echo.say: null\n").unwrap();
+        assert_eq!(spec.unanswered_calls(), ["echo.say"]);
+        assert!(spec.call_answers().is_empty());
+        spec.set_call_result("echo.say", serde_json::json!({"echo": {}}))
+            .unwrap();
+        assert!(spec.unanswered_calls().is_empty());
+    }
+
+    #[test]
+    fn a_call_result_names_an_agent_and_an_operation() {
+        let mut spec = ConformanceSpec::from_yaml_str("operations: []\n").unwrap();
+        for callee in ["echo", ".say", "echo."] {
+            assert!(spec.set_call_result(callee, serde_json::json!({})).is_err());
+        }
+        spec.set_call_result("echo.say", serde_json::json!({}))
+            .unwrap();
+        assert!(spec.call_answers().contains_key("echo.say"));
+    }
+
+    #[test]
+    fn an_agent_cr_lists_its_callees_without_schemas() {
+        let yaml = r#"
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata: { name: caller }
+spec:
+  project: marrow
+  image: registry.example/caller@sha256:0123
+  calls: [echo.say]
+  operations:
+    - name: relay
+      inputSchema: { type: object }
+      outputSchema: { type: object }
+"#;
+        let spec = spec_from_agent_yaml(yaml).unwrap();
+        assert_eq!(spec.calls["echo.say"], Value::Null);
+        assert_eq!(spec.unanswered_calls(), ["echo.say"]);
+    }
+
+    #[test]
+    fn samples_follow_const_enum_bounds_and_required_properties() {
+        assert_eq!(
+            sample_for(&serde_json::json!({"const": 7})),
+            Some(serde_json::json!(7))
+        );
+        assert_eq!(
+            sample_for(&serde_json::json!({"enum": ["a", "b"]})),
+            Some(serde_json::json!("a"))
+        );
+        assert_eq!(
+            sample_for(&serde_json::json!({"type": "integer", "minimum": 3})),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(
+            sample_for(
+                &serde_json::json!({"type": "array", "items": {"type": "string"}, "minItems": 2})
+            ),
+            Some(serde_json::json!(["", ""]))
+        );
+        assert_eq!(
+            sample_for(&serde_json::json!({"type": "string", "minLength": 2})),
+            Some(serde_json::json!("xx"))
+        );
+        // Schemas the kit cannot sample are not answered.
+        assert_eq!(
+            sample_for(
+                &serde_json::json!({"type": "object", "required": ["a"], "properties": {"a": false}})
+            ),
+            None
+        );
+        assert_eq!(
+            sample_for(&serde_json::json!({"type": "string", "pattern": "^[0-9]+$"})),
+            None
+        );
+        assert_eq!(sample_for(&Value::Null), None);
     }
 }

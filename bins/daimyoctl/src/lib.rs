@@ -193,6 +193,12 @@ pub enum Command {
         /// `<operation>=<json>`, repeatable.
         #[arg(long, value_name = "OPERATION=JSON")]
         cancel_input: Vec<String>,
+        /// The result a child call of the agent answers with,
+        /// `<agent>.<operation>=<json>`, repeatable. Without one, a callee whose
+        /// output schema the spec gives is answered with a sample of it; any
+        /// other call is refused, and a failed check names this flag.
+        #[arg(long, value_name = "AGENT.OPERATION=JSON")]
+        call_result: Vec<String>,
         /// How the kit starts the image.
         #[arg(long, value_enum, default_value = "docker")]
         runtime: conformance::ConformanceRuntime,

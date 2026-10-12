@@ -31,13 +31,19 @@ pub struct FakeServices {
 
 impl FakeServices {
     /// Starts the model endpoint on 15001 and the API on 15003, falling back
-    /// to ephemeral ports when those are taken.
-    pub async fn start(canary: Canary) -> Result<Self> {
-        Self::start_on(ports::MODEL, ports::API, canary).await
+    /// to ephemeral ports when those are taken. The API answers the agent's
+    /// child calls from `calls`, keyed `<agent>.<operation>`.
+    pub async fn start(canary: Canary, calls: BTreeMap<String, Value>) -> Result<Self> {
+        Self::start_on(ports::MODEL, ports::API, canary, calls).await
     }
 
     /// Starts on the given ports; 0 picks an ephemeral port per service.
-    pub async fn start_on(model_port: u16, api_port: u16, canary: Canary) -> Result<Self> {
+    pub async fn start_on(
+        model_port: u16,
+        api_port: u16,
+        canary: Canary,
+        calls: BTreeMap<String, Value>,
+    ) -> Result<Self> {
         let model_listener = bind("127.0.0.1", model_port)
             .await
             .map_err(|error| Error::Runtime(format!("fake model endpoint: {error}")))?;
@@ -57,7 +63,7 @@ impl FakeServices {
                 axum::serve(model_listener, model_router()).await.ok();
             }),
             tokio::spawn(async move {
-                axum::serve(api_listener, api_router()).await.ok();
+                axum::serve(api_listener, api_router(calls)).await.ok();
             }),
         ]);
         Ok(Self {
@@ -118,7 +124,7 @@ fn model_router() -> Router {
 }
 
 /// The Daimyo API subset an agent may call: task creation and artifacts.
-fn api_router() -> Router {
+fn api_router(calls: BTreeMap<String, Value>) -> Router {
     Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
         .route(
@@ -130,7 +136,10 @@ fn api_router() -> Router {
             "/v1/tasks/{task}/artifacts/{name}",
             put(put_artifact).get(get_artifact),
         )
-        .with_state(ApiState::default())
+        .with_state(ApiState {
+            calls: std::sync::Arc::new(calls),
+            ..ApiState::default()
+        })
 }
 
 /// The canned model list.
@@ -170,14 +179,26 @@ async fn chat_completions(Json(body): Json<Value>) -> impl IntoResponse {
 struct ApiState {
     tasks: std::sync::Arc<Mutex<BTreeMap<String, Value>>>,
     artifacts: std::sync::Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// The child-call answers, keyed `<agent>.<operation>`.
+    calls: std::sync::Arc<BTreeMap<String, Value>>,
 }
 
-/// Creates a task that succeeds immediately, so SDK agent-call clients finish.
+/// Creates a task that succeeds immediately with the callee's result, so SDK
+/// agent-call clients finish. A callee with no result is refused with 422: the
+/// kit never answers a child call with a made-up value.
 async fn create_task(
     State(state): State<ApiState>,
     Path((org, project, agent, op)): Path<(String, String, String, String)>,
     body: Option<Json<Value>>,
 ) -> impl IntoResponse {
+    let callee = format!("{agent}.{op}");
+    let Some(result) = state.calls.get(&callee).cloned() else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": missing_result(&callee)})),
+        )
+            .into_response();
+    };
     let id = ulid::Ulid::generate().to_string();
     let doc = json!({
         "id": id,
@@ -187,7 +208,7 @@ async fn create_task(
         "operation": op,
         "state": "succeeded",
         "input": body.map(|body| body.0).unwrap_or(Value::Null),
-        "result": {"ok": true},
+        "result": result,
         "blocked": Value::Null,
         "failureReason": Value::Null,
         "deadline": (Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339(),
@@ -198,7 +219,14 @@ async fn create_task(
         .lock()
         .expect("fake locks are clean")
         .insert(id, doc.clone());
-    (StatusCode::CREATED, Json(doc))
+    (StatusCode::CREATED, Json(doc)).into_response()
+}
+
+/// The refusal naming the `--call-result` a child call needs.
+fn missing_result(callee: &str) -> String {
+    format!(
+        "the conformance kit has no result for the child call {callee}: pass --call-result {callee}=<json>"
+    )
 }
 
 /// Returns a created task, or 404.
@@ -281,7 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_fake_model_answers_like_openai() {
-        let fake = FakeServices::start_on(0, 0, Canary::generate())
+        let fake = FakeServices::start_on(0, 0, Canary::generate(), BTreeMap::new())
             .await
             .unwrap();
         let http = reqwest::Client::new();
@@ -315,8 +343,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_fake_api_answers_a_child_call_with_its_result_and_refuses_the_rest() {
+        let calls = BTreeMap::from([("echo.say".to_owned(), json!({"echo": {"text": "x"}}))]);
+        let fake = FakeServices::start_on(0, 0, Canary::generate(), calls)
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", fake.api_port());
+        let task: Value = http
+            .post(format!(
+                "{base}/v1/orgs/seven30/projects/kit/agents/echo/operations/say/tasks"
+            ))
+            .json(&json!({"input": {"text": "x"}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(task["result"], json!({"echo": {"text": "x"}}));
+        let refused = http
+            .post(format!(
+                "{base}/v1/orgs/seven30/projects/kit/agents/echo/operations/shout/tasks"
+            ))
+            .json(&json!({"input": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = refused.json().await.unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("--call-result echo.shout=<json>"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
     async fn the_fake_api_accepts_tasks_and_artifacts() {
-        let fake = FakeServices::start_on(0, 0, Canary::generate())
+        let calls = BTreeMap::from([("marrow.say".to_owned(), json!({"ok": true}))]);
+        let fake = FakeServices::start_on(0, 0, Canary::generate(), calls)
             .await
             .unwrap();
         let http = reqwest::Client::new();

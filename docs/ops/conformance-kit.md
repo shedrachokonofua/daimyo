@@ -73,3 +73,32 @@ renders the chart and asserts both policies in every tasks namespace.
   its token is not mounted; the kit uses the in-cluster config.
 - `forbidden` on pods or secrets: the RoleBinding names the wrong Role or the
   wrong ServiceAccount.
+
+## Agents that call other agents
+
+An agent with `calls` (§6.1) delegates to its children, and the kit's fake
+Daimyo API answers each child call. It answers with, in order:
+
+1. the result `--call-result <agent>.<operation>=<json>` gives (repeatable).
+   The spec file's `callResults` map is the same thing.
+2. a sample of the callee's output schema, when the spec lists the callee in
+   its `calls` with that schema (`calls: {echo.say: <output schema>}`). An
+   Agent CR's `calls` names carry no schema, so the CR alone gives none.
+3. nothing: the call is refused. The failed `stream:<operation>` check names
+   the `--call-result` the callee needs when the spec lists the callee in
+   `calls`, as an Agent CR does; list every callee the agent calls.
+
+The kit never answers a child call with a made-up `{"ok": true}`. An agent may
+still reject the result it is given; the check then fails on the agent's own
+message.
+
+```sh
+daimyoctl conformance registry.example/caller@sha256:… \
+  --agent caller.yaml \
+  --call-result 'echo.say={"echo":{"text":"x"}}' \
+  --runtime kubernetes --namespace seven30-tasks
+```
+
+In a Job (`deploy/conformance/kit-job.yaml`), pass the same flags in `args`.
+`--runtime url` checks an agent that is already running and makes its own
+child calls, so no call answer reaches it.

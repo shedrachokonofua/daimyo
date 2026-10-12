@@ -92,7 +92,10 @@ impl Conformance {
     /// failed check each, so the report always explains an early exit.
     pub async fn run(&self, runtime: &dyn AgentRuntime, image: &str) -> Report {
         let canary = Canary::generate();
-        let endpoints = match runtime.prepare(canary.clone()).await {
+        let endpoints = match runtime
+            .prepare(canary.clone(), self.spec.call_answers())
+            .await
+        {
             Ok(endpoints) => endpoints,
             Err(error) => {
                 return single(CheckResult::fail(
@@ -372,15 +375,19 @@ impl Conformance {
                     blocked.reason
                 ),
             ),
-            Some(Terminal::Failed { message, .. }) => {
-                CheckResult::fail(&name, format!("the agent failed: {message}"))
-            }
+            Some(Terminal::Failed { message, .. }) => CheckResult::fail(
+                &name,
+                format!("the agent failed: {message}{}", self.missing_call_note()),
+            ),
             Some(Terminal::Canceled) => CheckResult::fail(
                 &name,
                 "the task ended canceled instead of a result".to_owned(),
             ),
             None => match &record.error {
-                Some(error) => CheckResult::fail(&name, format!("the stream errored: {error}")),
+                Some(error) => CheckResult::fail(
+                    &name,
+                    format!("the stream errored: {error}{}", self.missing_call_note()),
+                ),
                 None => CheckResult::fail(
                     &name,
                     "the stream ended without a terminal event".to_owned(),
@@ -713,6 +720,25 @@ impl Conformance {
     /// How long the resubscribe collector may trail the main flow.
     fn resub_window(&self) -> Duration {
         self.timeouts.cancel + Duration::from_secs(2)
+    }
+
+    /// The note a failed sample carries when the spec declares child calls the
+    /// kit cannot answer: each names the `--call-result` it needs, so the
+    /// failure says what to supply instead of blaming the agent alone.
+    fn missing_call_note(&self) -> String {
+        let missing = self.spec.unanswered_calls();
+        if missing.is_empty() {
+            return String::new();
+        }
+        let flags: Vec<String> = missing
+            .iter()
+            .map(|callee| format!("--call-result {callee}=<json>"))
+            .collect();
+        format!(
+            "; the kit has no result for the child call {}: pass {}",
+            missing.join(", "),
+            flags.join(" ")
+        )
     }
 
     /// One task's A2A message (§13.2).

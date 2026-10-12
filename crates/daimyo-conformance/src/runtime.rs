@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use daimyo_types::contract::ports;
+use serde_json::Value;
 use tokio::process::Command;
 use url::Url;
 
@@ -64,9 +65,14 @@ pub trait AgentInstance: Send + Sync {
 /// Starts an agent image for one conformance run.
 #[async_trait::async_trait]
 pub trait AgentRuntime: Send + Sync {
-    /// Brings up the fake sidecar and reports the §13.3 endpoints a started
-    /// agent will use. Runs before [`AgentRuntime::start`].
-    async fn prepare(&self, canary: Canary) -> Result<SidecarEndpoints>;
+    /// Brings up the fake sidecar, which answers the agent's child calls with
+    /// `calls` (keyed `<agent>.<operation>`), and reports the §13.3 endpoints a
+    /// started agent will use. Runs before [`AgentRuntime::start`].
+    async fn prepare(
+        &self,
+        canary: Canary,
+        calls: BTreeMap<String, Value>,
+    ) -> Result<SidecarEndpoints>;
 
     /// Whether the kit can exec inside the started agent; false means the
     /// secret checks are reported as skipped ([`UrlRuntime`]).
@@ -126,8 +132,13 @@ impl UrlRuntime {
 #[async_trait::async_trait]
 impl AgentRuntime for UrlRuntime {
     /// Reports the contract ports without binding anything: the kit discards
-    /// the environment because it starts no container.
-    async fn prepare(&self, _canary: Canary) -> Result<SidecarEndpoints> {
+    /// the environment because it starts no container. The agent calls its own
+    /// services, so `calls` never reaches it.
+    async fn prepare(
+        &self,
+        _canary: Canary,
+        _calls: BTreeMap<String, Value>,
+    ) -> Result<SidecarEndpoints> {
         Ok(SidecarEndpoints {
             host: "127.0.0.1".to_owned(),
             model_port: ports::MODEL,
@@ -202,8 +213,12 @@ impl Default for DockerRuntime {
 impl AgentRuntime for DockerRuntime {
     /// Starts the in-process fake services and reports them at
     /// `host.docker.internal`, reachable from the container.
-    async fn prepare(&self, canary: Canary) -> Result<SidecarEndpoints> {
-        let fakes = FakeServices::start(canary).await?;
+    async fn prepare(
+        &self,
+        canary: Canary,
+        calls: BTreeMap<String, Value>,
+    ) -> Result<SidecarEndpoints> {
+        let fakes = FakeServices::start(canary, calls).await?;
         let endpoints = SidecarEndpoints {
             host: "host.docker.internal".to_owned(),
             model_port: fakes.model_port(),
