@@ -2290,6 +2290,53 @@ async fn attestations_round_trip_and_gate_revisions() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// J3-01: an attestation's audit rows name it in the spec resource form,
+/// `orgs/<org>/attestations/<id>` (§15.2), for the post and for the revoke.
+#[tokio::test]
+async fn attestation_audit_rows_name_the_spec_resource() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let digest = "sha256:1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/attestations"),
+            Some(&token),
+            Some(attestation_body(digest)),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = json_body(response).await["id"]
+        .as_str()
+        .expect("the attestation id")
+        .to_owned();
+    let response = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/attestations/{id}:revoke"),
+            Some(&token),
+            Some(json!({ "reason": "superseded by a rerun" })),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let resources: Vec<(String,)> = sqlx::query_as(
+        "SELECT resource FROM audit WHERE action = 'attestation::write' \
+         AND detail <> '{}'::jsonb ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("audit rows");
+    let _ = conn.commit().await;
+    let expected = format!("orgs/{ORG}/attestations/{id}");
+    assert_eq!(
+        resources,
+        vec![(expected.clone(),), (expected,)],
+        "the write and the revoke both audit the spec form"
+    );
+}
+
 #[tokio::test]
 async fn a_ci_service_token_may_post_attestations() {
     let fixture = Fixture::new().await;

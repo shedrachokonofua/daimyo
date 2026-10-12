@@ -230,7 +230,7 @@ pub async fn create_attestation(
             principal: principal.sub(),
             act: daimyo_authz::act_chain(&principal),
             action: Action::AttestationWrite.cedar_id().to_owned(),
-            resource: format!("attestations/{id}"),
+            resource: format!("orgs/{}/attestations/{id}", path.org),
             decision: daimyo_store::audit::Decision::Allow,
             policy_ids: Vec::new(),
             request_id: Some(request_id),
@@ -288,6 +288,7 @@ pub async fn create_attestation(
         (status = 200, description = "The org's attestations.", body = crate::dto::Page<AttestationDoc>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -326,6 +327,7 @@ pub async fn list_attestations(
         (status = 200, description = "The attestation.", body = AttestationDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such attestation.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -441,7 +443,7 @@ pub(crate) async fn revoke(
             principal: principal.sub(),
             act: daimyo_authz::act_chain(principal),
             action: Action::AttestationWrite.cedar_id().to_owned(),
-            resource: format!("attestations/{id}"),
+            resource: format!("orgs/{org}/attestations/{id}"),
             decision: daimyo_store::audit::Decision::Allow,
             policy_ids: Vec::new(),
             request_id: request_id.map(str::to_owned),
