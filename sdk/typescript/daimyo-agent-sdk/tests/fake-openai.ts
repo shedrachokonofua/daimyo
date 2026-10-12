@@ -11,7 +11,7 @@
 
 export type Reply =
   | { kind: "text"; text: string }
-  | { kind: "tool"; name: string; args: Record<string, unknown> }
+  | { kind: "tool"; name: string; args: Record<string, unknown>; namespace?: string }
   | { kind: "error"; status: number; message: string };
 
 /** One model call: which API, its 1-based index among model calls, the request body. */
@@ -39,7 +39,14 @@ function responses(n: number, reply: Exclude<Reply, { kind: "error" }>): string 
   const item =
     reply.kind === "text"
       ? { type: "message", role: "assistant", id: `msg_${n}`, content: [{ type: "output_text", text: reply.text }] }
-      : { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: reply.name, arguments: JSON.stringify(reply.args) };
+      : {
+          type: "function_call",
+          id: `fc_${n}`,
+          call_id: `call_${n}`,
+          name: reply.name,
+          ...(reply.namespace === undefined ? {} : { namespace: reply.namespace }),
+          arguments: JSON.stringify(reply.args),
+        };
   const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 5, output_tokens_details: null, total_tokens: 15 };
   return (
     sse({ type: "response.created", response: { id } }, "response.created") +

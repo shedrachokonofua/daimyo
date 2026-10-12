@@ -36,14 +36,16 @@ describe("claudeMcpConfig", () => {
 });
 
 describe("codexMcpToml", () => {
-  test("writes [mcp_servers.<name>] url entries", () => {
+  test("writes [mcp_servers.<name>] url entries and approves the server's tools", () => {
     expect(codexMcpToml(SERVERS)).toBe(
       [
         "[mcp_servers.web]",
         'url = "http://127.0.0.1:15006/web/mcp"',
+        'default_tools_approval_mode = "approve"',
         "",
         "[mcp_servers.second-one]",
         'url = "http://127.0.0.1:15006/second-one/mcp"',
+        'default_tools_approval_mode = "approve"',
         "",
       ].join("\n"),
     );
@@ -51,7 +53,7 @@ describe("codexMcpToml", () => {
 
   test("quotes names that are not bare TOML keys", () => {
     expect(codexMcpToml([{ name: "with space", url: "http://127.0.0.1:15006/x/mcp" }])).toBe(
-      ['[mcp_servers."with space"]', 'url = "http://127.0.0.1:15006/x/mcp"', ""].join("\n"),
+      ['[mcp_servers."with space"]', 'url = "http://127.0.0.1:15006/x/mcp"', 'default_tools_approval_mode = "approve"', ""].join("\n"),
     );
   });
 });

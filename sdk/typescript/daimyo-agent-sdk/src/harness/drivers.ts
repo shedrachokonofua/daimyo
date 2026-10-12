@@ -386,7 +386,8 @@ const CODEX_TOOL_ITEMS: Record<string, true> = { command_execution: true, file_c
  * (`include_apply_patch_tool`, feature `apply_patch_freeform`, and
  * {@link CODEX_NO_MATCH_CATALOG}). With `bash` or `files` Codex runs without
  * its own sandbox (the Kata VM is the sandbox), otherwise in its read-only
- * sandbox as well.
+ * sandbox as well. The granted MCP servers are approved in `config.toml`
+ * (`codexMcpToml`): Codex's approval gate would otherwise cancel their calls.
  *
  * Codex has no turn limit: the runner counts model calls (the first, then
  * one after each tool call) and stops it past `maxTurns`. `--output-schema`
