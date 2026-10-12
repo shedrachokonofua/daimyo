@@ -399,7 +399,7 @@ type Handler = Arc<
 impl DaimyoMcp {
     /// A server answering as `principal`.
     pub fn with_principal(state: Arc<ApiState>, principal: Principal) -> Self {
-        let router = Self::router();
+        let router = Self::router(principal.org());
         Self {
             state,
             principal,
@@ -407,25 +407,13 @@ impl DaimyoMcp {
         }
     }
 
-    /// The tool definitions, in [`TOOL_NAMES`] order.
-    pub fn tool_defs() -> Vec<Tool> {
-        TOOL_NAMES
-            .iter()
-            .map(|name| {
-                let (description, schema) = tool_shape(name);
-                let schema: rmcp::model::JsonObject =
-                    serde_json::from_value(schema).unwrap_or_default();
-                Tool::new(name.to_string(), description, std::sync::Arc::new(schema))
-            })
-            .collect()
-    }
-
-    /// The tool router: exactly the §14.3 tools.
-    fn router() -> ToolRouter<Self> {
+    /// The tool router: exactly the §14.3 tools, advertised for a caller of
+    /// `org` (see [`advertised_shape`]).
+    fn router(org: &OrgName) -> ToolRouter<Self> {
         let mut router = ToolRouter::new();
         for name in TOOL_NAMES {
             let handler = handler_for(name);
-            let (description, schema) = tool_shape(name);
+            let (description, schema) = advertised_shape(name, org);
             let schema: rmcp::model::JsonObject =
                 serde_json::from_value(schema).unwrap_or_default();
             let route = ToolRoute::new_dyn(
@@ -451,6 +439,26 @@ impl DaimyoMcp {
     }
 }
 
+/// The shape a connection of `org` advertises for tool `name`: the handler's
+/// own ([`tool_shape`]), except that `org` is optional and says it defaults
+/// to `org`. A token is verified against exactly one org, so a client never
+/// has to guess it; [`parse_args`] fills it in.
+fn advertised_shape(name: &str, org: &OrgName) -> (&'static str, Value) {
+    let (description, mut schema) = tool_shape(name);
+    if let Some(property) = schema.pointer_mut("/properties/org") {
+        *property = json!({
+            "type": "string",
+            "description": format!(
+                "the org; defaults to `{org}`, the org this connection is signed in to and the only one it can act in"
+            ),
+        });
+        if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+            required.retain(|property| property != "org");
+        }
+    }
+    (description, schema)
+}
+
 impl ServerHandler for DaimyoMcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
@@ -458,9 +466,13 @@ impl ServerHandler for DaimyoMcp {
                 .enable_tools()
                 .build(),
         )
-        .with_instructions(
-            "Daimyo agent control plane: start tasks, tail events, manage sandboxes.",
-        )
+        .with_instructions(format!(
+            "Daimyo agent control plane: start tasks, tail events, manage sandboxes. \
+             This connection is signed in as `{}` in org `{}`: every tool acts in that org, \
+             and each tool's `org` argument defaults to it.",
+            self.principal.sub(),
+            self.principal.org()
+        ))
     }
 
     fn list_tools(
@@ -498,17 +510,38 @@ impl ServerHandler for DaimyoMcp {
 }
 
 /// Parses tool arguments from the context, or a caller-visible problem.
-/// Arguments are first coerced to the tool's advertised schema (see
+/// A tool that takes an `org` gets the caller's own when it names none (or
+/// an empty one); arguments are then coerced to the tool's schema (see
 /// [`coerce_args`]).
 fn parse_args<T: serde::de::DeserializeOwned>(
     ctx: &mut ToolCallContext<'_, DaimyoMcp>,
 ) -> Result<T, Problem> {
     let mut args = ctx.arguments.take().unwrap_or_default();
-    coerce_args(&tool_shape(&ctx.name).1, &mut args);
+    let (_, schema) = tool_shape(&ctx.name);
+    default_org(&schema, ctx.service.principal.org(), &mut args);
+    coerce_args(&schema, &mut args);
     parse_json_object(args).map_err(|err| {
         Problem::new(ProblemKind::InvalidInput)
             .with_detail(format!("the tool arguments do not match the schema: {err}"))
     })
+}
+
+/// Names `org` in `args` when the tool takes an org and the caller left it
+/// out, null or empty. A named org is kept as sent, so a foreign one is still
+/// refused at the org boundary.
+fn default_org(schema: &Value, org: &OrgName, args: &mut serde_json::Map<String, Value>) {
+    if schema.pointer("/properties/org").is_none() {
+        return;
+    }
+    let named = match args.get("org") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(named)) => !named.trim().is_empty(),
+        // Any other type is left for the schema check to refuse.
+        Some(_) => true,
+    };
+    if !named {
+        args.insert("org".to_owned(), Value::String(org.to_string()));
+    }
 }
 
 /// Repairs top-level arguments some MCP clients send in the wrong JSON type.

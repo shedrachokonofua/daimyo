@@ -369,7 +369,7 @@ impl ApiState {
         };
         match authorizer.authorize(self.store(), &request, None).await {
             Ok(decision) => Problem::new(ProblemKind::PolicyDenied)
-                .with_detail("the request names an organization the caller is not in")
+                .with_detail(daimyo_authz::foreign_org_detail(principal))
                 .with_extra("policies", serde_json::json!(decision.policy_ids)),
             Err(err) => unavailable_store(err),
         }

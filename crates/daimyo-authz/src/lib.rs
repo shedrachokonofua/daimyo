@@ -408,8 +408,19 @@ pub async fn admit_list(
         })?;
     // Rule 1 is a forbid, so the decision is a deny; the refusal holds either way.
     Err(Problem::new(ProblemKind::PolicyDenied)
-        .with_detail("the request names an organization the caller is not in")
+        .with_detail(foreign_org_detail(principal))
         .with_extra("policies", json!(decision.policy_ids)))
+}
+
+/// The refusal detail for a request naming an org `principal` is not in. It
+/// names the caller's own org: a token is verified against exactly one, and a
+/// client (often a model) that guessed wrong learns the one it can use.
+#[must_use]
+pub fn foreign_org_detail(principal: &Principal) -> String {
+    format!(
+        "the request names an organization the caller is not in; the caller is in `{}`",
+        principal.org()
+    )
 }
 
 /// The `act` chain recorded for `principal`, on its audit records and on the

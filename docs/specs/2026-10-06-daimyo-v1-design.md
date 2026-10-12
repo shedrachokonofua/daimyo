@@ -997,6 +997,8 @@ The endpoint is stateless (no `Mcp-Session-Id`; every tool is request-scoped, so
 
 `/mcp` has no org in its path, so the server resolves the org the token is verified against, in order: the `X-Daimyo-Org` header, the `?org=` query parameter, the org a Daimyo task token's `iss` names, and otherwise the one org that trusts the token's issuer and accepts its claims. When none of these resolves an org (or several orgs accept the token), the answer is 401 with detail `no organization: send X-Daimyo-Org or ?org=`; a token that fails verification for the resolved org gets the usual 401 with the RFC 9728 challenge.
 
+The connection then acts in that one org and says so: the server instructions name the caller and its org, every tool's `org` argument is optional and documented as defaulting to it, and a call that leaves `org` out, null or empty acts in it. A call naming another org is refused (`policy-denied`), as REST refuses it, with detail ``the request names an organization the caller is not in; the caller is in `<org>` ``.
+
 ### 14.4 `daimyoctl`
 
 `daimyoctl login` (OIDC device flow against the org issuer), `daimyoctl agents ls|get`, `daimyoctl run <org>/<project>/<agent>.<op> -f input.json [--follow]`, `daimyoctl tasks ls|get|events|cancel`, `daimyoctl chat <org>/<project>/<agent>.<op>` (interactive session; `--session <id>` to continue one), `daimyoctl sessions ls|get|close|upgrade`, `daimyoctl workflows start|get|events|cancel`, `daimyoctl approvals ls|resolve`, `daimyoctl sandbox create|exec|cp|rm`, `daimyoctl conformance <image>`, `daimyoctl audit verify <org>`, `daimyoctl schedules ls|get|pause|resume|run-now`.

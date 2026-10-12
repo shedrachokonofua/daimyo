@@ -856,6 +856,65 @@ async fn mcp_resolves_the_org_without_the_header() {
     );
 }
 
+/// A connection is verified against one org and says which, so a client (often
+/// a model) never guesses: the instructions name it, no tool requires `org`, a
+/// call without one acts in the caller's org, and naming another org is
+/// refused with the caller's own in the detail.
+#[tokio::test]
+async fn a_connection_names_its_org_and_every_tool_defaults_to_it() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let client = mcp_client(&fixture, &token).await;
+    let instructions = client
+        .peer_info()
+        .and_then(|info| info.instructions.clone())
+        .unwrap_or_default();
+    assert!(
+        instructions.contains(&format!("org `{ORG}`")),
+        "the instructions name the org: {instructions}"
+    );
+    let tools = client.list_tools(None).await.expect("tools list");
+    for tool in &tools.tools {
+        let schema = serde_json::to_value(&*tool.input_schema).expect("schema json");
+        if schema.pointer("/properties/org").is_some() {
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(&json!("org"))),
+                "{}: org is optional",
+                tool.name
+            );
+        }
+    }
+    let named = call_tool(&client, "agents_list", json!({"org": ORG})).await;
+    assert!(
+        named["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "the fixture's agents are listed: {named}"
+    );
+    for unnamed in [json!({}), json!({"org": ""}), json!({"org": null})] {
+        let listed = call_tool(&client, "agents_list", unnamed.clone()).await;
+        assert_eq!(listed, named, "{unnamed} lists the caller's org");
+    }
+    let arguments: rmcp::model::JsonObject =
+        serde_json::from_value(json!({"org": "elsewhere"})).expect("object");
+    let refused = client
+        .call_tool(rmcp::model::CallToolRequestParams::new("agents_list").with_arguments(arguments))
+        .await
+        .expect("the tool answers");
+    let text = serde_json::to_string(&refused).unwrap_or_default();
+    assert!(
+        refused.is_error.unwrap_or(false),
+        "another org is refused: {text}"
+    );
+    assert!(
+        text.contains(&format!("the caller is in `{ORG}`")),
+        "the refusal names the caller's org: {text}"
+    );
+    client.cancel().await.expect("the client closes");
+}
+
 use std::str::FromStr;
 
 /// `workflow_run_script` without `input` runs with `{}`, as REST does (§11.5).
