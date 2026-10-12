@@ -287,6 +287,45 @@ spec:
                       required:
                       - prefixes
                       type: object
+                    tunnel:
+                      description: A workload tunnel connection dialed out by the sidecar.
+                      nullable: true
+                      properties:
+                        auth:
+                          description: How the sidecar authenticates to the tunnel server.
+                          oneOf:
+                          - required:
+                            - taskToken
+                          properties:
+                            taskToken:
+                              description: |-
+                                A task token with the configured `aud`, for tunnel servers that trust
+                                Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                              properties:
+                                audience:
+                                  description: Audience the task token is minted for.
+                                  type: string
+                              required:
+                              - audience
+                              type: object
+                          type: object
+                        ports:
+                          description: Optional allowlist of loopback ports the tunnel may reach.
+                          items:
+                            format: uint16
+                            maximum: 65535.0
+                            minimum: 0.0
+                            type: integer
+                          nullable: true
+                          type: array
+                        url:
+                          description: Upstream WebSocket URL of the tunnel server (`wss://...`).
+                          format: uri
+                          type: string
+                      required:
+                      - auth
+                      - url
+                      type: object
                   required:
                   - name
                   type: object
