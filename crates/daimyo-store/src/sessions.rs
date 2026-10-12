@@ -432,6 +432,21 @@ pub async fn bump_next_turn(conn: &mut PgConnection, id: &SessionId) -> Result<O
     Ok(turn)
 }
 
+/// Locks the session row until the transaction ends and returns its state, or
+/// `None` when there is no such session. A writer that decides on a session's
+/// state takes this lock first, so the decision and its write cannot interleave
+/// with a turn queued on the same session.
+pub async fn lock_state(conn: &mut PgConnection, id: &SessionId) -> Result<Option<SessionState>> {
+    let state =
+        sqlx::query_scalar::<_, String>("SELECT state FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(id.as_str())
+            .fetch_optional(conn)
+            .await?;
+    state
+        .map(|state| parse_enum("session state", &state))
+        .transpose()
+}
+
 /// Stamps `last_activity_at`, restarting the idle timer (§11a.2).
 pub async fn touch(conn: &mut PgConnection, id: &SessionId) -> Result<()> {
     sqlx::query!(

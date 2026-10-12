@@ -799,7 +799,17 @@ async fn queue_turn(
         });
     }
 
+    // The state is read under the session row's lock, which a supervisor that
+    // goes cold after a pod loss takes too: this turn is either seen by that
+    // supervisor's queued check, or the session is found cold here and warmed.
     let mut row = row.clone();
+    row.state = sessions::lock_state(conn, &session)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found(&session))?;
+    if row.state.is_terminal() {
+        return Err(closed(&session));
+    }
     if row.state == SessionState::Cold {
         warm(deps, conn, &mut row).await?;
     }

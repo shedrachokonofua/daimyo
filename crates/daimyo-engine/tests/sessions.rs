@@ -2676,6 +2676,128 @@ async fn a_relaunch_after_the_pod_failed_mints_once_and_revokes_the_old_set() {
     assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
 }
 
+/// A [`FakeBackend`] whose next pod `finish` first has the engine's own `send`
+/// queue a turn. `finish` of a lost pod runs after the supervisor found no turn
+/// queued behind it and before it goes cold, the window a send can race.
+struct SendOnFinish {
+    inner: Arc<FakeBackend>,
+    deps: std::sync::OnceLock<Arc<EngineDeps>>,
+    pending_turn: std::sync::Mutex<Option<(Principal, SessionId)>>,
+}
+
+#[async_trait]
+impl Backend for SendOnFinish {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        let pending = self.pending_turn.lock().expect("lock").take();
+        if let Some((principal, id)) = pending {
+            let deps = self.deps.get().expect("the deps are set").clone();
+            Sessions::new(deps)
+                .send(
+                    &principal,
+                    &id,
+                    &SendMessage {
+                        input: json!({"n": 2}),
+                        interrupt: false,
+                        idempotency_key: "turn-2".to_owned(),
+                        trigger: daimyo_types::task::TriggerKind::Api,
+                        files: Vec::new(),
+                        outcome: None,
+                    },
+                )
+                .await
+                .expect("the turn sent during the pod loss is queued");
+        }
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// A turn sent while the supervisor gives up a lost pod is not stranded in
+/// the session it goes cold with: the session stays hot and the turn runs on
+/// the relaunched pod, which mints one set and revokes the dead pod's.
+#[tokio::test]
+async fn a_turn_sent_while_a_lost_pod_is_given_up_runs_on_the_relaunch() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = Arc::new(FakeBackend::new());
+    let racing = Arc::new(SendOnFinish {
+        inner: backend.clone(),
+        deps: std::sync::OnceLock::new(),
+        pending_turn: std::sync::Mutex::new(None),
+    });
+    let deps = deps_with(&harness, racing.clone(), false).await;
+    assert!(racing.deps.set(deps.clone()).is_ok());
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let handle = harness.row(&created.id).await.pod_handle.expect("a pod");
+    backend.finish(&Handle(handle)).await.unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    *racing.pending_turn.lock().expect("lock") = Some((harness.principal(), created.id.clone()));
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    eventually("the dead pod's key is deleted", || {
+        harness.keys.deleted() == ["key-1"]
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(harness.keys.created(), 2, "one set per pod launch");
+    assert_eq!(harness.keys.deleted(), vec!["key-1"]);
+    assert_eq!(
+        pod_model_token(&backend, &created.id).as_deref(),
+        Some("sk-test-2")
+    );
+    assert_eq!(open_model_keys(&harness, &created.id).await, vec!["key-2"]);
+}
+
 /// The qa lost turn (`01M4JW1TJGMDVBHS1P986RGFEE`, lost 37 s into a turn
 /// under a 30 s lease): the supervisor renewed its lease only between
 /// turns, so the other replica adopted the session mid-turn and ended the

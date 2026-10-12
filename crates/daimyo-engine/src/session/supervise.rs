@@ -434,10 +434,14 @@ impl Guard {
                     if let Err(err) = self.deps.backend.finish(&handle).await {
                         warn!(session = %self.row.id, error = %err, "cleaning up the gone session pod failed");
                     }
+                    // Going cold is decided again under the session's lock: a
+                    // turn queued since `lose_inflight` keeps the session hot,
+                    // and this pod is relaunched for it.
                     if cold {
                         tear_down_pod(&self.deps, &self.session()?, None).await;
-                        self.go_cold_after_loss().await?;
-                        return Ok(None);
+                        if self.go_cold_after_loss().await? {
+                            return Ok(None);
+                        }
                     }
                 }
                 Err(err) => return Err(err.to_string()),
@@ -1830,7 +1834,12 @@ impl Guard {
     /// Takes a session whose pod is gone to `cold` without a snapshot: there
     /// is no pod to save, so the last saved workspace and journal are what the
     /// next turn restores (§11a.2). Releases the lease, as going cold does.
-    async fn go_cold_after_loss(&mut self) -> Result<(), String> {
+    ///
+    /// `false`, with the session left hot, when a turn is queued by now: the
+    /// turn is run on a relaunched pod instead. The check holds the session's
+    /// lock until the transition commits, so a turn `send` queues meanwhile
+    /// either shows here or finds the session cold and warms it.
+    async fn go_cold_after_loss(&mut self) -> Result<bool, String> {
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -1838,6 +1847,16 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        if sessions::next_pending_turn(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(false);
+        }
         sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
             .await
             .map_err(|e| e.to_string())?;
@@ -1848,7 +1867,7 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         self.grants_set = None;
         self.revoke_superseded_at = None;
-        Ok(())
+        Ok(true)
     }
 
     /// The session's turns a supervisor left in flight, oldest first (§11a.2).
