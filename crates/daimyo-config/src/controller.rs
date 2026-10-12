@@ -1046,7 +1046,9 @@ impl Controller {
 /// the loop wakes on that too, so the `Agent` status follows within moments
 /// rather than at the next tick. Agents whose status still says
 /// `AttestationMissing` are then reconciled again, so their `Ready` condition
-/// follows the store without a spec change.
+/// follows the store without a spec change. The agent a notification names is
+/// reconciled whatever its status, so a revocation that closes a ready
+/// revision's gate shows at once (I3-01).
 async fn attestation_recheck_loop(
     client: kube::Client,
     store: Store,
@@ -1055,10 +1057,14 @@ async fn attestation_recheck_loop(
 ) -> Result<(), ControllerError> {
     let mut listener = listen_for_gate_changes(&store).await;
     loop {
+        let mut moved: Option<String> = None;
         let ticked = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             () = tokio::time::sleep(config.attestation_recheck_interval) => true,
-            () = next_gate_change(&mut listener) => false,
+            payload = next_gate_change(&mut listener) => {
+                moved = payload;
+                false
+            }
         };
         if ticked && listener.is_none() {
             listener = listen_for_gate_changes(&store).await;
@@ -1076,6 +1082,11 @@ async fn attestation_recheck_loop(
         {
             tracing::warn!(error = %err, "attestation status refresh failed");
         }
+        if let Some(gate) = &moved
+            && let Err(err) = refresh_gated_agent(&store, &client, &config, gate).await
+        {
+            tracing::warn!(error = %err, "attestation gate status refresh failed");
+        }
     }
 }
 
@@ -1091,15 +1102,20 @@ async fn listen_for_gate_changes(store: &Store) -> Option<sqlx::postgres::PgList
     }
 }
 
-/// Resolves on the next gate notification, or never while there is no
-/// listener. A failed listener is dropped; the next tick starts another.
-async fn next_gate_change(listener: &mut Option<sqlx::postgres::PgListener>) {
+/// Resolves with the payload (`<org>/<agent>`) of the next gate notification,
+/// or never while there is no listener. A failed listener is dropped and
+/// resolves `None`; the next tick starts another.
+async fn next_gate_change(listener: &mut Option<sqlx::postgres::PgListener>) -> Option<String> {
     let Some(active) = listener else {
         return std::future::pending().await;
     };
-    if let Err(err) = active.recv().await {
-        tracing::warn!(error = %err, "attestation gate listener failed");
-        *listener = None;
+    match active.recv().await {
+        Ok(notification) => Some(notification.payload().to_owned()),
+        Err(err) => {
+            tracing::warn!(error = %err, "attestation gate listener failed");
+            *listener = None;
+            None
+        }
     }
 }
 
@@ -1135,6 +1151,42 @@ async fn refresh_unattested_agents(
         }
     }
     Ok(())
+}
+
+/// Reconciles the agent a gate notification names, whatever its `Ready`
+/// reason (I3-01). A revision revoked after it was ready still reads
+/// `Ready=True` in the `Agent` status, which the waiting-only refresh above
+/// never reconciles; the revocation would otherwise show only at the next
+/// interval tick.
+async fn refresh_gated_agent(
+    store: &Store,
+    client: &kube::Client,
+    config: &ControllerConfig,
+    gate: &str,
+) -> Result<(), ControllerError> {
+    let api: Api<Watched<Agent>> = Api::all(client.clone());
+    let agents = api
+        .list(&ListParams::default().labels(&instance_selector(&config.instance)?))
+        .await?;
+    for agent in agents {
+        let Watched::Valid(agent) = agent else {
+            continue;
+        };
+        if !in_org_namespace(&agent) || !gate_moved(&agent, gate) {
+            continue;
+        }
+        if let Err(err) = apply_agent(store, client.clone(), &agent, config).await {
+            tracing::warn!(agent = %agent.name_any(), error = %err, "gated agent status refresh failed");
+        }
+    }
+    Ok(())
+}
+
+/// Whether `gate`, a notification payload `<org>/<agent>`, names `agent` (I3-01).
+fn gate_moved(agent: &Agent, gate: &str) -> bool {
+    let namespace = agent.namespace().unwrap_or_default();
+    org_from_namespace(&namespace)
+        .is_ok_and(|org| gate == format!("{}/{}", org.as_str(), agent.name_any()))
 }
 
 type WatchFut = Pin<Box<dyn Future<Output = Result<Settled, ControllerError>> + Send>>;
@@ -2600,6 +2652,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::gate_moved;
     use std::collections::BTreeMap;
 
     use chrono::{Duration, Utc};
@@ -2858,6 +2911,25 @@ mod tests {
         };
         let patch = status_update(Some(&current), desired).expect("a condition was added");
         assert_eq!(patch.conditions[0].last_transition_time, then);
+    }
+
+    /// I3-01: the agent a gate notification names is selected whatever its
+    /// `Ready` reason. A revision revoked after it was ready still reads
+    /// `Ready=True`, so selection by the waiting reasons alone never reached it.
+    #[test]
+    fn a_gate_notification_selects_the_agent_it_names() {
+        let mut revoked = agent(Some("qa"), "uid-1", 1);
+        revoked.status = Some(Status {
+            conditions: vec![Condition::new(
+                "Ready",
+                "True",
+                "Valid",
+                "revision is ready",
+            )],
+        });
+        assert!(gate_moved(&revoked, "seven30/echo"));
+        assert!(!gate_moved(&revoked, "seven30/other"));
+        assert!(!gate_moved(&revoked, "other-org/echo"));
     }
 
     /// A kube client answering requests with `responses` in order (then
