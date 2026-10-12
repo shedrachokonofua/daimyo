@@ -11,7 +11,8 @@ use daimyo_identity::{Signer, SignerError};
 use daimyo_store::Store;
 use daimyo_types::contract::TaskContext;
 use daimyo_types::crd::{
-    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, SecretRef,
+    GitAccess, GitGrant, GrantSpec, HeaderRef, HttpGrant, McpAuth, McpGrant, SecretRef, TunnelAuth,
+    TunnelGrant,
 };
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
@@ -171,6 +172,7 @@ fn git_grant(access: GitAccess) -> GrantSpec {
         http: None,
         mcp: None,
         s3: None,
+        tunnel: None,
     }
 }
 
@@ -192,6 +194,7 @@ fn http_grant() -> GrantSpec {
         }),
         mcp: None,
         s3: None,
+        tunnel: None,
     }
 }
 
@@ -217,6 +220,7 @@ fn mcp_secret_grant() -> GrantSpec {
             tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
         }),
         s3: None,
+        tunnel: None,
     }
 }
 
@@ -235,6 +239,7 @@ fn mcp_task_token_grant() -> GrantSpec {
             tools: None,
         }),
         s3: None,
+        tunnel: None,
     }
 }
 
@@ -251,6 +256,25 @@ fn mcp_unauthenticated_grant() -> GrantSpec {
             tools: Some(vec!["scrape".into(), "search_web".into()]),
         }),
         s3: None,
+        tunnel: None,
+    }
+}
+
+fn tunnel_grant() -> GrantSpec {
+    GrantSpec {
+        name: "browser-tunnel".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: Some(TunnelGrant {
+            url: Url::parse("wss://desktop.home.shdr.ch/api/tunnel").unwrap(),
+            auth: TunnelAuth::TaskToken {
+                audience: "deskplane".into(),
+            },
+            ports: Some(vec![5173]),
+        }),
     }
 }
 
@@ -643,6 +667,54 @@ async fn mcp_grant_without_auth_mints_no_credential() {
         ("mcp".into(), None),
         "the grant is still recorded for revocation"
     );
+}
+
+#[tokio::test]
+async fn tunnel_grant_mints_task_token_with_audience_and_records_kind_tunnel() {
+    let broker = broker();
+    let task = context();
+    let db = TestDb::new().await;
+    let store = db.store().await;
+    let mut conn = db.connect().await;
+
+    let file = broker
+        .mint(&store, &task, None, &[tunnel_grant()], &parse("ask"), None)
+        .await
+        .expect("mint tunnel grant");
+
+    let (upstream, token, ports) = file
+        .grants
+        .iter()
+        .find_map(|grant| match grant {
+            IssuedGrant::Tunnel {
+                upstream,
+                token,
+                ports,
+                ..
+            } => Some((upstream, token, ports)),
+            _ => None,
+        })
+        .expect("a tunnel grant");
+
+    assert_eq!(upstream.as_str(), "wss://desktop.home.shdr.ch/api/tunnel");
+    assert_eq!(ports.as_deref(), Some(&[5173][..]));
+    let claims = token_claims(token.expose());
+    assert_eq!(claims["aud"], "deskplane");
+    assert_eq!(claims["org"], task.org.as_str());
+    // The task is the token's subject: Deskplane keys the session and tunnel on it.
+    assert_eq!(
+        claims["sub"],
+        format!("task:seven30/marrow/marrow/{}", task.id)
+    );
+
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT kind, external_ref FROM grants_issued WHERE task_id = $1 AND name = 'browser-tunnel'",
+    )
+    .bind(task.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("grants_issued row");
+    assert_eq!(row, ("tunnel".into(), None));
 }
 
 #[tokio::test]

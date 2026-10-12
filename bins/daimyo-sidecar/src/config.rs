@@ -469,6 +469,9 @@ impl SidecarConfig {
                     }),
                     None,
                 )?,
+                // A tunnel is an outbound client, not a loopback route; the
+                // server spawns it (§9.5).
+                IssuedGrant::Tunnel { .. } => continue,
                 IssuedGrant::Mcp {
                     name,
                     upstream,

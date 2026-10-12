@@ -194,6 +194,18 @@ pub enum IssuedGrant {
         /// Secret access key of the server-held credential.
         secret_access_key: SecretString,
     },
+    /// A tunnel grant: the sidecar's outbound client holds the token (§9.5).
+    Tunnel {
+        /// Grant name from the agent spec.
+        name: String,
+        /// Upstream WebSocket URL of the tunnel server.
+        upstream: url::Url,
+        /// Task token sent as Bearer authorization.
+        token: SecretString,
+        /// Optional allowlist of loopback ports the tunnel may reach.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ports: Option<Vec<u16>>,
+    },
 }
 
 /// The header an `mcp` grant's sidecar route sends to its server (§9.1).
@@ -285,6 +297,25 @@ mod tests {
             !debug.contains("task-token"),
             "Debug must mask secrets: {debug}"
         );
+    }
+    #[test]
+    fn tunnel_grant_round_trips_and_masks_token() {
+        let file = GrantsFile::new(
+            TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            vec![IssuedGrant::Tunnel {
+                name: "browser-tunnel".into(),
+                upstream: url::Url::parse("wss://desktop.home.shdr.ch/api/tunnel").unwrap(),
+                token: SecretString::new("jwt.bearer.token"),
+                ports: Some(vec![5173]),
+            }],
+        );
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("jwt.bearer.token"));
+        let back: GrantsFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, file);
+        let debug = format!("{back:?}");
+        assert!(debug.contains("***"));
+        assert!(!debug.contains("jwt.bearer.token"));
     }
 
     #[test]

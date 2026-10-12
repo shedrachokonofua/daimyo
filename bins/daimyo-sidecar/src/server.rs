@@ -77,6 +77,35 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         let memory_shutdown = shutdown.clone();
         local.spawn_local(memory::run(handle, memory_shutdown));
     }
+    // Tunnel grants: each runs an outbound client for the task's lifetime
+    // (§9.5), so the task's own browser session can reach its loopback ports.
+    let tunnels: Vec<_> = config
+        .grants
+        .grants
+        .iter()
+        .filter_map(|grant| match grant {
+            daimyo_types::grants::IssuedGrant::Tunnel {
+                name,
+                upstream,
+                token,
+                ports,
+            } => Some((name, upstream, token, ports)),
+            _ => None,
+        })
+        .collect();
+    if !tunnels.is_empty() {
+        let tls = Arc::new(proxy::tls_config(config.extra_ca.as_deref())?);
+        for (name, upstream, token, ports) in tunnels {
+            let client = crate::tunnel::TunnelClient {
+                name: name.clone(),
+                control: upstream.clone(),
+                token: token.expose().to_owned(),
+                ports: ports.as_ref().map(|ports| ports.iter().copied().collect()),
+                tls: Arc::clone(&tls),
+            };
+            tokio::spawn(crate::tunnel::run(client, shutdown.clone()));
+        }
+    }
     let readiness_flag = Arc::clone(&ready);
     let drain = drain_rx.clone();
 

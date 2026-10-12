@@ -25,6 +25,7 @@ pub mod proxy;
 pub mod s3;
 pub mod server;
 pub mod snapshot;
+pub mod tunnel;
 
 use config::SidecarConfig;
 use error::Error;
@@ -60,6 +61,9 @@ mod s3_tests;
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod snapshot_tests;
+#[cfg(test)]
+#[path = "tunnel_tests.rs"]
+mod tunnel_tests;
 
 #[tokio::main]
 async fn main() -> ExitCode {

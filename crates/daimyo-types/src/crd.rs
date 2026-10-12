@@ -661,6 +661,35 @@ pub struct S3Grant {
     /// The prefixes the grant may reach.
     pub prefixes: Vec<S3Prefix>,
 }
+/// How a tunnel grant authenticates to its upstream server.
+///
+/// Only task tokens are accepted; a tunnel never carries a static secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TunnelAuth {
+    /// A task token with the configured `aud`, for tunnel servers that trust
+    /// Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+    TaskToken {
+        /// Audience the task token is minted for.
+        audience: String,
+    },
+}
+
+/// A tunnel grant declaration.
+///
+/// Runs the client end of a workload tunnel in the sidecar, connecting to
+/// upstream `url` and allowing the peer to reverse-proxy into `localhost:<port>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelGrant {
+    /// Upstream WebSocket URL of the tunnel server (`wss://...`).
+    pub url: Url,
+    /// How the sidecar authenticates to the tunnel server.
+    pub auth: TunnelAuth,
+    /// Optional allowlist of loopback ports the tunnel may reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<u16>>,
+}
 
 /// A grant an agent declares; exactly one of the variants is set (§6.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -682,6 +711,9 @@ pub struct GrantSpec {
     /// A prefix-scoped credential for the org bucket (section 9.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3: Option<S3Grant>,
+    /// A workload tunnel connection dialed out by the sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<TunnelGrant>,
 }
 
 impl GrantSpec {
@@ -1500,6 +1532,40 @@ mod tests {
         assert_eq!(
             rendered["operations"][0]["inputSchema"]["$ref"],
             "configmap://marrow-schemas/shape.input.json"
+        );
+    }
+
+    /// The shape users write in an Agent: `tunnel: {url, auth: {taskToken:
+    /// {audience}}, ports}`.
+    #[test]
+    fn a_tunnel_grant_reads_and_writes_the_documented_shape() {
+        let grant = GrantSpec {
+            name: "browser-tunnel".to_owned(),
+            model: None,
+            git: None,
+            http: None,
+            mcp: None,
+            s3: None,
+            tunnel: Some(TunnelGrant {
+                url: Url::parse("wss://desktop.home.shdr.ch/api/tunnel").unwrap(),
+                auth: TunnelAuth::TaskToken {
+                    audience: "deskplane".to_owned(),
+                },
+                ports: Some(vec![5173, 3000]),
+            }),
+        };
+        let documented = json!({
+            "name": "browser-tunnel",
+            "tunnel": {
+                "url": "wss://desktop.home.shdr.ch/api/tunnel",
+                "auth": {"taskToken": {"audience": "deskplane"}},
+                "ports": [5173, 3000]
+            }
+        });
+        assert_eq!(serde_json::to_value(&grant).unwrap(), documented);
+        assert_eq!(
+            serde_json::from_value::<GrantSpec>(documented).unwrap(),
+            grant
         );
     }
 

@@ -86,6 +86,8 @@ pub mod reason {
     /// The object does not decode into the controller's types; the
     /// condition message is the decode error.
     pub const INVALID_SPEC: &str = "InvalidSpec";
+    /// A tunnel grant declaration is invalid (bad scheme, empty allowlist, or reserved port).
+    pub const TUNNEL_INVALID: &str = "TunnelInvalid";
     /// Validation passed.
     pub const VALID: &str = "Valid";
 }
@@ -140,6 +142,8 @@ pub enum ConditionReason {
     MemoryMountInvalid,
     /// An `Agent` takes the name of a built-in platform agent (§11.5).
     ReservedAgentName,
+    /// A tunnel grant declaration is invalid.
+    TunnelInvalid,
 }
 
 impl ConditionReason {
@@ -169,6 +173,7 @@ impl ConditionReason {
             Self::MemoryLimit => reason::MEMORY_LIMIT,
             Self::MemoryMountInvalid => reason::MEMORY_MOUNT_INVALID,
             Self::ReservedAgentName => reason::RESERVED_AGENT_NAME,
+            Self::TunnelInvalid => reason::TUNNEL_INVALID,
         }
     }
 }
@@ -529,6 +534,7 @@ pub async fn compile_revision(
             ));
         }
     }
+    conditions.extend(validate_tunnel_grants(agent));
 
     let mut operations = Vec::with_capacity(served.len());
     for operation in &served {
@@ -762,6 +768,79 @@ pub fn validate_grant_secrets(agent: &AgentSpec, org_prefix: &str) -> Vec<Condit
         .collect()
 }
 
+/// Validates tunnel grant declarations on `agent`.
+///
+/// Rejects URLs with invalid schemes (must be `wss`, or `ws` for loopback/in-cluster hosts),
+/// empty `ports` allowlists, port 0, and reserved platform ports (15000–15008, 8080).
+pub fn validate_tunnel_grants(agent: &AgentSpec) -> Vec<Condition> {
+    let mut conditions = Vec::new();
+    for grant in &agent.grants {
+        let Some(tunnel) = &grant.tunnel else {
+            continue;
+        };
+        let scheme_ok = match tunnel.url.scheme() {
+            "wss" => true,
+            "ws" => is_loopback_or_in_cluster(&tunnel.url),
+            _ => false,
+        };
+        if !scheme_ok {
+            conditions.push(not_ready(
+                ConditionReason::TunnelInvalid,
+                format!(
+                    "grant {}: tunnel URL scheme must be wss (ws allowed only for loopback or in-cluster hosts), got {:?}",
+                    grant.name,
+                    tunnel.url.as_str(),
+                ),
+            ));
+        }
+
+        if let Some(ports) = &tunnel.ports {
+            if ports.is_empty() {
+                conditions.push(not_ready(
+                    ConditionReason::TunnelInvalid,
+                    format!(
+                        "grant {}: tunnel ports allowlist must not be empty if present",
+                        grant.name
+                    ),
+                ));
+            }
+            for &port in ports {
+                if port == 0 {
+                    conditions.push(not_ready(
+                        ConditionReason::TunnelInvalid,
+                        format!(
+                            "grant {}: tunnel port {port} is invalid (must be 1–65535)",
+                            grant.name
+                        ),
+                    ));
+                } else if daimyo_types::contract::ports::is_reserved(port) {
+                    conditions.push(not_ready(
+                        ConditionReason::TunnelInvalid,
+                        format!(
+                            "grant {}: tunnel port {port} is reserved by the platform",
+                            grant.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    conditions
+}
+
+/// Whether `url` names this host or an in-cluster Service, the only places a
+/// tunnel may run without TLS.
+fn is_loopback_or_in_cluster(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host == "localhost" || host.ends_with(".svc") || host.ends_with(".cluster.local")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// The `Ready=False` condition of a `SandboxClass` the sandbox service must not
 /// create from (S1, §17), or `None` when the class is ready.
 ///
@@ -932,6 +1011,7 @@ mod tests {
             http: None,
             mcp: None,
             s3: None,
+            tunnel: None,
         }];
         spec
     }
@@ -1459,5 +1539,73 @@ mod tests {
         ] {
             assert!(condition.message.contains(part), "{}", condition.message);
         }
+    }
+    #[tokio::test]
+    async fn tunnel_grant_validation_rules() {
+        use daimyo_types::crd::{GrantSpec, TunnelAuth, TunnelGrant};
+        use url::Url;
+
+        let mut spec = agent(&format!("registry.example/echo@{DIGEST}"));
+        // Valid wss tunnel
+        spec.grants = vec![GrantSpec {
+            name: "deskplane-tunnel".to_owned(),
+            model: None,
+            git: None,
+            http: None,
+            mcp: None,
+            s3: None,
+            tunnel: Some(TunnelGrant {
+                url: Url::parse("wss://deskplane.example.com/api/tunnel").unwrap(),
+                auth: TunnelAuth::TaskToken {
+                    audience: "deskplane".to_owned(),
+                },
+                ports: Some(vec![5173, 3000]),
+            }),
+        }];
+        assert!(compile(&spec).await.is_ok());
+
+        // Valid ws tunnel on localhost
+        spec.grants[0].tunnel.as_mut().unwrap().url =
+            Url::parse("ws://127.0.0.1:8000/api/tunnel").unwrap();
+        assert!(compile(&spec).await.is_ok());
+
+        // Valid ws tunnel in-cluster
+        spec.grants[0].tunnel.as_mut().unwrap().url =
+            Url::parse("ws://deskplane.deskplane.svc.cluster.local/api/tunnel").unwrap();
+        assert!(compile(&spec).await.is_ok());
+
+        // Invalid ws tunnel to external host
+        spec.grants[0].tunnel.as_mut().unwrap().url =
+            Url::parse("ws://external.example.com/api/tunnel").unwrap();
+        let failure = compile(&spec).await.expect_err("ws external refused");
+        assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+
+        // Invalid scheme http
+        spec.grants[0].tunnel.as_mut().unwrap().url =
+            Url::parse("http://127.0.0.1/api/tunnel").unwrap();
+        let failure = compile(&spec).await.expect_err("http refused");
+        assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+
+        // Empty ports allowlist
+        spec.grants[0].tunnel.as_mut().unwrap().url =
+            Url::parse("wss://deskplane.example.com/api/tunnel").unwrap();
+        spec.grants[0].tunnel.as_mut().unwrap().ports = Some(vec![]);
+        let failure = compile(&spec).await.expect_err("empty ports refused");
+        assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+
+        // Port 0
+        spec.grants[0].tunnel.as_mut().unwrap().ports = Some(vec![0]);
+        let failure = compile(&spec).await.expect_err("port 0 refused");
+        assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+
+        // Reserved port 15006
+        spec.grants[0].tunnel.as_mut().unwrap().ports = Some(vec![15006]);
+        let failure = compile(&spec).await.expect_err("reserved 15006 refused");
+        assert!(has_reason(&failure, reason::TUNNEL_INVALID));
+
+        // Reserved port 8080
+        spec.grants[0].tunnel.as_mut().unwrap().ports = Some(vec![8080]);
+        let failure = compile(&spec).await.expect_err("reserved 8080 refused");
+        assert!(has_reason(&failure, reason::TUNNEL_INVALID));
     }
 }

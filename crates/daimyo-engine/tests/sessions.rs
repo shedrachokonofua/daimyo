@@ -338,6 +338,7 @@ async fn seed(
                 http: None,
                 mcp: None,
                 s3: None,
+                tunnel: None,
             }],
             extra,
         ]
@@ -4077,6 +4078,7 @@ fn s3_grant(prefix: &str, access: S3Access) -> GrantSpec {
         git: None,
         http: None,
         mcp: None,
+        tunnel: None,
         s3: Some(S3Grant {
             prefixes: vec![S3Prefix {
                 prefix: prefix.into(),

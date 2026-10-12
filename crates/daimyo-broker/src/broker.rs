@@ -42,6 +42,8 @@ const KIND_MCP: &str = "mcp";
 
 /// `grants_issued.kind` for an s3 grant (§9.1).
 const KIND_S3: &str = "s3";
+/// `grants_issued.kind` for a tunnel grant.
+const KIND_TUNNEL: &str = "tunnel";
 
 /// Key of the org's GitLab bot token inside `orgs/<org>/gitlab` (Q1).
 const GITLAB_TOKEN_KEY: &str = "token";
@@ -299,8 +301,15 @@ impl Broker {
     ) -> Result<Vec<IssuedGrant>> {
         let mut issued = Vec::with_capacity(grants.len() + 1);
         for spec in grants {
-            match (&spec.model, &spec.git, &spec.http, &spec.mcp, &spec.s3) {
-                (Some(model), None, None, None, None) => {
+            match (
+                &spec.model,
+                &spec.git,
+                &spec.http,
+                &spec.mcp,
+                &spec.s3,
+                &spec.tunnel,
+            ) {
+                (Some(model), None, None, None, None, None) => {
                     let (key_id, token) = self
                         .models
                         .create(ModelKeyRequest::new(
@@ -319,7 +328,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, Some(git_grant), None, None, None) => {
+                (None, Some(git_grant), None, None, None, None) => {
                     let token = self
                         .secrets
                         .read(&gitlab_secret_path(&task.org), GITLAB_TOKEN_KEY)
@@ -333,7 +342,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, None, Some(http), None, None) => {
+                (None, None, Some(http), None, None, None) => {
                     let token = self
                         .secrets
                         .read(&http.secret.path, &http.secret.key)
@@ -347,7 +356,7 @@ impl Broker {
                         token,
                     });
                 }
-                (None, None, None, Some(mcp), None) => {
+                (None, None, None, Some(mcp), None, None) => {
                     let credential = self
                         .mcp_credential(task, mcp, operation, act.clone())
                         .await?;
@@ -359,10 +368,23 @@ impl Broker {
                         tools: mcp.tools.clone(),
                     });
                 }
-                (None, None, None, None, Some(s3)) => {
+                (None, None, None, None, Some(s3), None) => {
                     let grant = self.s3_grant(conn, task, owner, spec, s3).await?;
                     recorder.record(conn, &spec.name, KIND_S3, None).await?;
                     issued.push(grant);
+                }
+                (None, None, None, None, None, Some(tunnel)) => {
+                    let (aud, upstream) = Self::tunnel_info(tunnel);
+                    let token = self
+                        .mint_task_token(task, aud, operation, act.clone())
+                        .await?;
+                    recorder.record(conn, &spec.name, KIND_TUNNEL, None).await?;
+                    issued.push(IssuedGrant::Tunnel {
+                        name: spec.name.clone(),
+                        upstream: upstream.clone(),
+                        token: SecretString::new(token),
+                        ports: tunnel.ports.clone(),
+                    });
                 }
                 _ => {
                     return Err(BrokerError::AmbiguousGrant {
@@ -521,27 +543,47 @@ impl Broker {
                 }))
             }
             McpAuth::TaskToken { audience } => {
-                let token = self
-                    .issuer
-                    .issue(TaskClaims {
-                        org: task.org.clone(),
-                        project: task.project.clone(),
-                        agent: task.agent.clone(),
-                        task: task.id.clone(),
-                        revision: task.revision.clone(),
-                        operation: operation.clone(),
-                        trigger: task.trigger.clone(),
-                        aud: audience.clone(),
-                        exp: task.deadline + GRACE,
-                        act,
-                    })
-                    .await?;
+                let token = self.mint_task_token(task, audience, operation, act).await?;
                 Ok(Some(McpCredential {
                     header: "Authorization".to_owned(),
                     token: SecretString::new(format!("Bearer {token}")),
                 }))
             }
         }
+    }
+
+    /// Mints a task token for `task` with `aud` = `audience`, expiring at `deadline + GRACE`.
+    async fn mint_task_token(
+        &self,
+        task: &TaskContext,
+        audience: &str,
+        operation: &OperationName,
+        act: Option<Actor>,
+    ) -> Result<String> {
+        let token = self
+            .issuer
+            .issue(TaskClaims {
+                org: task.org.clone(),
+                project: task.project.clone(),
+                agent: task.agent.clone(),
+                task: task.id.clone(),
+                revision: task.revision.clone(),
+                operation: operation.clone(),
+                trigger: task.trigger.clone(),
+                aud: audience.to_owned(),
+                exp: task.deadline + GRACE,
+                act,
+            })
+            .await?;
+        Ok(token)
+    }
+
+    /// Upstream WebSocket URL and audience of a tunnel grant.
+    fn tunnel_info(grant: &daimyo_types::crd::TunnelGrant) -> (&str, &url::Url) {
+        let aud = match &grant.auth {
+            daimyo_types::crd::TunnelAuth::TaskToken { audience } => audience.as_str(),
+        };
+        (aud, &grant.url)
     }
 }
 
@@ -833,6 +875,7 @@ async fn check_grants(conn: &mut PgConnection, org: &OrgName, grants: &[GrantSpe
             spec.http.is_some(),
             spec.mcp.is_some(),
             spec.s3.is_some(),
+            spec.tunnel.is_some(),
         ];
         if kinds.iter().filter(|set| **set).count() != 1 {
             return Err(BrokerError::AmbiguousGrant {

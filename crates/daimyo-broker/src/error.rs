@@ -23,7 +23,7 @@ pub enum BrokerError {
     Store(#[from] StoreError),
 
     /// A grant declaration names more than one kind, or none.
-    #[error("grant {name} must set exactly one of model, git, http, mcp, s3")]
+    #[error("grant {name} must set exactly one of model, git, http, mcp, s3, tunnel")]
     AmbiguousGrant {
         /// The grant's name.
         name: String,

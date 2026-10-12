@@ -383,6 +383,24 @@ pub mod ports {
     pub const READINESS: u16 = 15000;
     /// Agent A2A and readiness port.
     pub const AGENT: u16 = 8080;
+    /// Every loopback port the platform owns in a task pod: the sidecar's
+    /// 15000-15008 (15005 is held unassigned) and the agent's 8080. A tunnel
+    /// grant never relays to them (§9.5).
+    pub const RESERVED: [u16; 10] = [
+        READINESS, MODEL, GIT, API, HTTP, 15005, MCP, S3, DECISION, AGENT,
+    ];
+
+    /// Whether `port` is one of [`RESERVED`].
+    pub const fn is_reserved(port: u16) -> bool {
+        let mut i = 0;
+        while i < RESERVED.len() {
+            if RESERVED[i] == port {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
 }
 
 #[cfg(test)]

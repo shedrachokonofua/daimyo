@@ -26,6 +26,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 chrono.workspace = true
 rand.workspace = true
+url.workspace = true
 futures.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

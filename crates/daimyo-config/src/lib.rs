@@ -23,6 +23,7 @@ pub use cel::{CEL_INVALID, cel_invalid, validate_agent_cel, validate_policy, val
 pub use compile::{
     CompiledOperation, CompiledRevision, ConditionReason, InMemorySchemas, KubeConfigMapSchemas,
     SchemaResolveError, SchemaResolver, compile_revision, content_hash, reason,
+    validate_tunnel_grants,
 };
 pub use controller::{
     Controller, ControllerConfig, ControllerError, DEFAULT_INSTANCE, DEPENDENCY_REASONS,

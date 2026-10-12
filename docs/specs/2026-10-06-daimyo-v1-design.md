@@ -504,6 +504,7 @@ Decisions recorded while building M7, where §8.7 left the mechanism open:
 | `http` | A secret from OpenBao `orgs/<org>/…` | Reverse proxy `http://localhost:15004/<grant-name>/…` → the grant's `baseUrl`, adding the configured header; only the grant's `pathPrefixes` are forwarded |
 | `mcp` | Per server: a secret from OpenBao (`auth: {secret: {secret: {path, key}, header, prefix?}}`), a task token with the server as `aud` (`auth: {taskToken: {audience}}`) for MCP servers that trust Daimyo's org issuer (§7.2), or nothing when `auth` is omitted, for servers without client auth that only network policy lets the task namespaces reach; the `grants_issued` row is recorded either way | Reverse proxy `http://localhost:15006/<grant-name>/mcp` → the server's Streamable HTTP `url` exactly as given, stripping the client's `Authorization`/`x-api-key`, adding the credential (if any) and `Mcp-Session-Id` pass-through; optional `tools` allowlist enforced on `tools/list` (filtered) and `tools/call` (403 JSON-RPC error for others). Upstream redirects are never relayed: same-origin ones are followed by the sidecar (at most 5; 307/308 keep the method and body), anything else answers 502. The allowlist is enforced on the sidecar path only: for a server without client auth, an agent with shell or network tools can still reach the server directly if network policy allows it, so use `auth` (`secret` or `taskToken`) when the allowlist must be a hard boundary. The agent's env gets `DAIMYO_MCP_SERVERS` = JSON list `[{name, url}]` of its local endpoints |
 | `s3` | The org bucket's server-held S3 credential (never in the VM) | S3-compatible endpoint `http://localhost:15007` (agent env `AWS_ENDPOINT_URL`, dummy keys, `AWS_REGION`); the sidecar validates each request's bucket/key against the grant's `prefixes` (`read` or `write` per prefix, placeholders `self` = this agent/session/task, `owner` = the caller), re-signs with SigV4, and streams bodies; anything outside → 403 S3 `AccessDenied`. `memory/` is never granted on this endpoint, read or write (§11c.3): only the sidecar's own memory sync opens it, with an internal credential the agent process cannot use |
+| `tunnel` | A task token with `aud: <audience>` (`auth: {taskToken: {audience}}`), expiring at task deadline + 5 min | Outbound WebSocket client dialing the tunnel server; no agent-facing endpoint or env var. Reserved loopback ports (15000–15008, 8080) are always refused; optional `ports` allowlist enforced. On stream open, connects `127.0.0.1:<port>` over TCP and pumps data |
 | Daimyo API (implicit) | The task token with `aud: daimyo` | Reverse proxy `http://localhost:15003/` → Daimyo API, adding `Authorization: Bearer <task token>` |
 
 Example `http` grant (Siege filing issues):
@@ -533,6 +534,8 @@ On every terminal state: delete the LiteLLM key, delete the grants Secret, delet
 
 The task supervisor renews its lease while `backend.start` is in flight as well as during capacity-retry backoff, so a slow launch cannot cause another replica to adopt it and mint duplicate grants. If a replica adopts an unlaunched task, its previous grants file is unreachable: first remove any unrecorded pod and Secret, then mint the replacement set and immediately revoke every superseded set before starting the backend. Cleanup or revocation failure stops the launch rather than letting a replacement pod reuse stale or revoked credentials.
 
+Workload tunnel grants (`tunnel`) end when the sidecar exits with the pod (which terminates the outbound control WebSocket connection); task token `exp` bounds any credential leak.
+
 ### 9.4 Tool permission policies (M7)
 
 Every tool an agent can call through Daimyo has a policy: `allow` (tasks), `deny` (refused, and hidden from tool lists), `ask` (paused for a person), or `auto` (rules decide allow/deny/ask per call). Policies are set per tool name or glob on `mcp` grants (`tools: [{name, policy, when?}]`) and on harness built-ins (`harness.tools: {bash: {policy, when?}, …}`). Defaults: MCP tools `ask`, harness built-ins `allow`, unlisted tools on an allowlisted grant `deny`. `when` is CEL over `{tool, args, agent, task, session, principal}` and makes `auto` rules, e.g. `args.command.matches("rm -rf|curl .*\\| *sh") ? "deny" : "allow"`.
@@ -556,6 +559,18 @@ Decisions recorded while building M7, where §9.4 left the mechanism open:
 - **Org admission.** An Org's `toolPolicies` `when` expressions, and an `auto` entry without `when`, are checked at reconcile; an invalid entry makes the Org `Ready=False` with reason `ToolPolicyInvalid`.
 - **Resolution audit.** An `approval::resolve` audit row records the decision, the resolver's principal, and the deny note truncated to 256 Unicode characters.
 - **daimyoctl.** `daimyoctl approvals resolve` takes `--note`, and `--values` is optional.
+
+### 9.5 Workload tunnel client
+
+A `tunnel` grant lets a browser session the task owns in an upstream service (Deskplane) load the task's own `localhost:<port>`, so an agent building a web app can open and screenshot what it serves. Nothing connects into the pod: the per-task `daimyo-sidecar` dials out to the grant's `url` and relays connections back to loopback. The agent sees no endpoint or env var; it just serves on `localhost`. The wire protocol is shared with the server, whose side is specified in Deskplane's SPEC.md ("Workload Tokens and Tunnels").
+
+- **Control channel.** The sidecar opens a WebSocket to `url` with `Authorization: Bearer <task token>` and subprotocol `deskplane-tunnel.v1`, and reconnects with exponential backoff (0.5 s to 15 s plus jitter) until the sidecar stops or the token's `exp` passes.
+- **Opening a stream.** For each server frame `{"type":"open","id":"<id>","port":<port>}` the sidecar answers `{"type":"refused","id":"<id>","reason":…}` with:
+  - `denied` for a platform port (`contract::ports::RESERVED`: the sidecar's 15000–15008 and the agent's 8080), and for a port outside the grant's `ports` allowlist when one is set;
+  - `unreachable` when 64 streams are already open, or when a TCP connect to `127.0.0.1:<port>` fails or exceeds 2 s.
+
+  An `id` that is not 32 hex characters is ignored, so a server can never steer the data URL.
+- **Data channel.** Otherwise the sidecar dials `<url>/streams/<id>` (same bearer and subprotocol) and relays bytes between the TCP connection and binary WebSocket frames until either side closes, which closes the other.
 
 ## 10. Sandboxes
 
@@ -1217,6 +1232,7 @@ Crate choices: `tokio`, `axum`, `hyper`, `sqlx` (PostgreSQL, compile-time checke
 | `pods/exec` stdin streaming for archive upload at multi-hundred-MB sizes | M3 | Upload through an object-store presigned URL fetched inside the sandbox |
 | LiteLLM key spend reporting latency at task end | M2 | Reconcile spend in the 5-minute sweep and mark ledger rows provisional |
 | vcluster callers reaching `daimyo.home.shdr.ch` via the SNI allowlist | M1 | vcluster host-service replication |
+| Any process in the pod listening on loopback is reachable by the subject's browser | accepted for v1 | Intended for non-reserved ports; reserved sidecar and harness ports are unconditionally refused by the client |
 
 ## 23. Later versions
 

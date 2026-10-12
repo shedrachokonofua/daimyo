@@ -770,6 +770,7 @@ async fn seed_agent(
             http: None,
             mcp: None,
             s3: None,
+            tunnel: None,
         }],
         sandboxes: Vec::new(),
         calls: vec!["grader.grade".to_owned()],

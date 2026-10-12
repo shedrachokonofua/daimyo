@@ -76,6 +76,11 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 # provider keeps rustls's process-level `CryptoProvider` unambiguous; enabling
 # both `ring` and `aws-lc-rs` panics at the first TLS config build.
 rustls = { version = "0.23", default-features = false }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = [
+  "connect",
+  "handshake",
+  "__rustls-tls",
+] }
 tower-http = "0.7.1"
 
 # --- data ------------------------------------------------------------------

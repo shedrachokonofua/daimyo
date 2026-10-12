@@ -206,6 +206,7 @@ fn _model_grant_shape() -> GrantSpec {
         http: None,
         mcp: None,
         s3: None,
+        tunnel: None,
     }
 }
 

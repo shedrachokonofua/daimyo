@@ -156,6 +156,7 @@ fn model_grant() -> GrantSpec {
         http: None,
         mcp: None,
         s3: None,
+        tunnel: None,
     }
 }
 
@@ -170,6 +171,7 @@ fn git_grant() -> GrantSpec {
         http: None,
         mcp: None,
         s3: None,
+        tunnel: None,
     }
 }
 
@@ -471,6 +473,7 @@ fn http_grant(path: &str) -> GrantSpec {
         }),
         mcp: None,
         s3: None,
+        tunnel: None,
     }
 }
 
