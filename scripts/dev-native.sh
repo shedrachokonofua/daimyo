@@ -28,8 +28,13 @@ up() {
     rm -f "$STATE/pwfile"
   fi
   if ! in_nix pg_ctl -D "$STATE/pg" status >/dev/null 2>&1; then
+    # Dynamic shared memory lives in the data directory (mmap), not /dev/shm:
+    # a workspace's /dev/shm is small (64 MiB on Coder), and parallel test
+    # databases fill it until every query fails with 53100 "could not resize
+    # shared memory segment". Parallel query workers are off for the same
+    # reason; dev data is tiny.
     in_nix pg_ctl -D "$STATE/pg" -l "$STATE/logs/postgres.log" \
-      -o "-c listen_addresses=127.0.0.1 -p 5432 -k $STATE -c max_connections=400" start >/dev/null
+      -o "-c listen_addresses=127.0.0.1 -p 5432 -k $STATE -c max_connections=400 -c dynamic_shared_memory_type=mmap -c max_parallel_workers_per_gather=0" start >/dev/null
   fi
   wait_for postgres in_nix pg_isready -h 127.0.0.1 -p 5432
   PGPASSWORD=daimyo in_nix psql -h 127.0.0.1 -U daimyo -d postgres -tAc \
