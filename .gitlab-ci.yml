@@ -250,8 +250,12 @@ rust-test:
     # Postgres answers pg_isready once it accepts connections.
     - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done
     - pg_isready -h postgres -U daimyo -d daimyo
-    # NATS JetStream readiness, as scripts/dev-native.sh checks it.
-    - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://nats:8222/healthz?js-enabled-only=true" && break || sleep 2; done
+    # NATS JetStream readiness, as scripts/dev-native.sh checks it, then a
+    # client-port check that fails the job, as pg_isready does for Postgres:
+    # without it a NATS that never came up surfaced as "nats connects:
+    # Connection refused" in the first test binary (a2a_facade).
+    - for i in $(seq 1 60); do curl -fsS -o /dev/null "http://nats:8222/healthz?js-enabled-only=true" && (exec 3<>/dev/tcp/nats/4222) 2>/dev/null && break || sleep 2; done
+    - curl -fsS -o /dev/null "http://nats:8222/healthz?js-enabled-only=true" && (exec 3<>/dev/tcp/nats/4222)
     # The API and engine database roles, exactly as deploy/dev/initdb.sql does.
     - psql "$DAIMYO_TEST_DATABASE_URL" -f deploy/dev/initdb.sql
     # The dev object store bucket, exactly like deploy/dev/compose.yaml's
