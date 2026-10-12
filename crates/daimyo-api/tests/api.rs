@@ -3814,3 +3814,125 @@ async fn a_session_allowed_call_writes_one_audit_row_naming_session_allow() {
         "the row names session-allow"
     );
 }
+
+/// Walks a list route with `limit=2`, returning each item's `field` in order
+/// and the number of pages the walk took.
+async fn walk_pages(
+    fixture: &Fixture,
+    token: &str,
+    path: &str,
+    field: &str,
+) -> (Vec<String>, usize) {
+    let mut values = Vec::new();
+    let mut pages = 0;
+    let mut cursor: Option<String> = None;
+    loop {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let uri = match &cursor {
+            Some(cursor) => format!("{path}{separator}limit=2&cursor={cursor}"),
+            None => format!("{path}{separator}limit=2"),
+        };
+        let response = fixture.call(request("GET", &uri, Some(token), None)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let page = json_body(response).await;
+        let items = page["items"].as_array().expect("items");
+        assert!(items.len() <= 2, "a page holds at most the limit: {page}");
+        values.extend(
+            items
+                .iter()
+                .map(|item| item[field].as_str().expect("the field").to_owned()),
+        );
+        pages += 1;
+        assert!(pages <= 5, "the pages end: {page}");
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            return (values, pages);
+        }
+    }
+}
+
+/// The agent and attestation lists page on an opaque cursor like every other
+/// list: pages are disjoint, cover the whole list in order, end with no
+/// cursor, and a cursor no page returned is refused.
+#[tokio::test]
+async fn agent_and_attestation_lists_page_on_an_opaque_cursor() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture
+        .store
+        .org_tx(&org)
+        .await
+        .expect("an org transaction");
+    for agent in ["alpha", "zulu"] {
+        daimyo_store::agents::upsert(
+            &mut tx,
+            ORG,
+            PROJECT,
+            agent,
+            &serde_json::to_value(agent_spec()).unwrap(),
+            1,
+            daimyo_store::mirror::Origin::Crd,
+        )
+        .await
+        .expect("the agent is written");
+    }
+    tx.commit().await.expect("the agents commit");
+    let agents = format!("/v1/orgs/{ORG}/agents");
+    let (names, pages) = walk_pages(&fixture, &token, &agents, "name").await;
+    assert_eq!(
+        names,
+        ["alpha", AGENT, "zulu"],
+        "every agent once, in name order"
+    );
+    assert_eq!(pages, 2, "two agents a page, then the last one");
+
+    let attestations = format!("/v1/orgs/{ORG}/attestations");
+    let mut posted = Vec::new();
+    for n in 0..3 {
+        let digest = format!("sha256:{n:064x}");
+        let response = fixture
+            .call(request(
+                "POST",
+                &attestations,
+                Some(&token),
+                Some(attestation_body(&digest)),
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        posted.push(
+            json_body(response).await["id"]
+                .as_str()
+                .expect("an id")
+                .to_owned(),
+        );
+    }
+    let (ids, pages) = walk_pages(&fixture, &token, &attestations, "id").await;
+    posted.reverse();
+    assert_eq!(ids, posted, "every attestation once, newest first");
+    assert_eq!(pages, 2, "two attestations a page, then the last one");
+    let (filtered, _) = walk_pages(
+        &fixture,
+        &token,
+        &format!("{attestations}?image=sha256:{:064x}", 1),
+        "id",
+    )
+    .await;
+    assert_eq!(
+        filtered,
+        [posted[1].clone()],
+        "the image filter still applies"
+    );
+
+    for path in [&agents, &attestations] {
+        let garbage = fixture
+            .call(request(
+                "GET",
+                &format!("{path}?cursor=garbage"),
+                Some(&token),
+                None,
+            ))
+            .await;
+        assert_problem(garbage, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+}

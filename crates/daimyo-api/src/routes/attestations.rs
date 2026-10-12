@@ -51,6 +51,42 @@ pub struct AttestationQuery {
     #[param(value_type = Option<String>)]
     #[serde(default)]
     pub image: Option<String>,
+    /// Opaque cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Page size (1-100, default 100).
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+/// The default page size.
+fn default_limit() -> i64 {
+    100
+}
+
+/// The separator between an attestation's keyset parts; neither an RFC 3339
+/// time nor an attestation id can hold it.
+const KEY_SEPARATOR: char = '\u{1f}';
+
+/// The cursor position of an attestation: its `(created_at, id)` keyset.
+fn encode_position(row: &AttestationRow) -> String {
+    format!(
+        "{}{KEY_SEPARATOR}{}",
+        row.created_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        row.id
+    )
+}
+
+/// The keyset a cursor position names, or `invalid-input`.
+fn decode_position(position: &str) -> Result<(chrono::DateTime<chrono::Utc>, String), Problem> {
+    let invalid = || {
+        Problem::new(ProblemKind::InvalidInput)
+            .with_detail("cursor is not one a previous page returned")
+    };
+    let (at, id) = position.split_once(KEY_SEPARATOR).ok_or_else(invalid)?;
+    let at = chrono::DateTime::parse_from_rfc3339(at).map_err(|_| invalid())?;
+    Ok((at.with_timezone(&chrono::Utc), id.to_owned()))
 }
 
 /// The body `POST /v1/orgs/{org}/attestations` takes.
@@ -275,20 +311,22 @@ pub async fn create_attestation(
         .into_response()
 }
 
-/// `GET /v1/orgs/{org}/attestations?image=`.
+/// `GET /v1/orgs/{org}/attestations?image=&cursor=&limit=`.
 ///
-/// Lists the org's attestations newest-first, optionally filtered by image
-/// digest. Any authenticated principal of the org may read.
+/// One page of the org's attestations newest-first, optionally filtered by
+/// image digest; `nextCursor` pages on. Any authenticated principal of the
+/// org may read.
 #[utoipa::path(
     get,
     path = "/v1/orgs/{org}/attestations",
     tag = "attestations",
     params(AttestationPath, AttestationQuery),
     responses(
-        (status = 200, description = "The org's attestations.", body = crate::dto::Page<AttestationDoc>),
+        (status = 200, description = "One page of the org's attestations.", body = crate::dto::Page<AttestationDoc>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The cursor is not one a page returned.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -300,17 +338,40 @@ pub async fn list_attestations(
     if state.org_spec(&path.org).await.is_err() {
         return crate::problem_response(not_found("organization", &path.org));
     }
+    let after = match crate::dto::decode_cursor(query.cursor)
+        .and_then(|position| position.as_deref().map(decode_position).transpose())
+    {
+        Ok(after) => after,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let limit = query.limit.clamp(1, 100);
     let mut tx = match state.store().org_tx(&path.org).await {
         Ok(tx) => tx,
         Err(err) => return crate::problem_response(unavailable_store(err)),
     };
-    let rows = match attestations::list(&mut tx, path.org.as_str(), query.image.as_deref()).await {
+    // One row past the page says whether another page follows.
+    let mut rows = match attestations::list_page(
+        &mut tx,
+        path.org.as_str(),
+        query.image.as_deref(),
+        after.as_ref().map(|(at, id)| (*at, id.as_str())),
+        limit + 1,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(err) => return crate::problem_response(unavailable_store(err)),
     };
-    axum::Json(crate::dto::Page::last(
-        rows.into_iter().map(AttestationDoc::from_row).collect(),
-    ))
+    let next = if rows.len() as i64 > limit {
+        rows.truncate(limit as usize);
+        rows.last().map(encode_position)
+    } else {
+        None
+    };
+    axum::Json(crate::dto::Page {
+        items: rows.into_iter().map(AttestationDoc::from_row).collect(),
+        next_cursor: crate::dto::encode_cursor(next),
+    })
     .into_response()
 }
 

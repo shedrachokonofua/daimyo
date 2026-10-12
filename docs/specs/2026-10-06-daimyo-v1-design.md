@@ -970,10 +970,10 @@ The kit runs in-cluster as a Job in the org's `<org>-tasks` namespace. Its pod c
 | sandbox routes | §10.1 |
 | `POST` | `/v1/orgs/{org}/webhooks/{name}` |
 | `POST` | `/v1/orgs/{org}/attestations` |
-| `GET` | `/v1/orgs/{org}/attestations/{id}` |
+| `GET` | `/v1/orgs/{org}/attestations?image=&limit=&cursor=` (newest first), `/v1/orgs/{org}/attestations/{id}` |
 | `POST` | `/v1/orgs/{org}/attestations/{id}:revoke` |
 | `GET` | `/v1/orgs/{org}/audit:verify` (§15.2) |
-| `GET` | `/v1/orgs/{org}/agents`, `/v1/orgs/{org}/agents/{agent}` (with revisions, endpoints and operations: each operation's name and input and output schemas, from the `stable` revision) |
+| `GET` | `/v1/orgs/{org}/agents?limit=&cursor=` (name order), `/v1/orgs/{org}/agents/{agent}` (with revisions, endpoints and operations: each operation's name and input and output schemas, from the `stable` revision) |
 | `GET` | `/orgs/{org}/.well-known/openid-configuration`, `/orgs/{org}/jwks.json` |
 | `POST` | `/v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (body `{operation, endpoint?, idleTtl?, maxLifetime?, message?}`) |
 | `GET` | `/v1/sessions?org=&agent=&state=`, `/v1/sessions/{id}` |

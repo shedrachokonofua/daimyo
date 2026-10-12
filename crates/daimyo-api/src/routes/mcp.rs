@@ -782,10 +782,14 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "agents_list" => (
-            "Lists the agents of an org the caller may read.",
+            "Lists one page of the agents of an org the caller may read; `nextCursor` pages on.",
             json!({
                 "type": "object",
-                "properties": { "org": { "type": "string" } },
+                "properties": {
+                    "org": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer" },
+                },
                 "required": ["org"],
             }),
         ),
@@ -1297,10 +1301,14 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 struct AgentsListArgs {
+    /// The organization.
     org: OrgName,
+    /// Opaque cursor from the previous page.
+    cursor: Option<String>,
+    /// Page size, at most 100.
+    limit: Option<i64>,
 }
 
-/// `agents_list {org}`: every agent the caller may read, with revisions.
 /// Arguments of `schedules_list`.
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1330,86 +1338,25 @@ async fn schedules_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
     Ok(json!({ "items": items, "nextCursor": crate::dto::encode_cursor(next) }))
 }
 
+/// `agents_list {org, cursor?, limit?}`: one page of the agents the caller may
+/// read, as REST's `GET /v1/orgs/{org}/agents` (§14.1).
 async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: AgentsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    use daimyo_authz::{Action, AuthzContext, AuthzRequest, Resource};
-    let authorizer = state
-        .engine
-        .authz
-        .authorizer(&args.org)
-        .await
-        .map_err(|problem| {
-            Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
-        })?;
-    // A principal of another org is refused before any row is read (§7.4 rule 1).
-    daimyo_authz::admit_list(
-        &authorizer,
-        state.store(),
+    let cursor = crate::dto::decode_cursor(args.cursor)?;
+    let path = crate::routes::agents::AgentPath {
+        org: args.org,
+        agent: None,
+    };
+    let (items, next) = crate::routes::agents::agents_page(
+        state,
         principal,
-        Action::AgentRead,
-        &args.org,
+        &path,
+        cursor.as_deref(),
+        args.limit.unwrap_or(100),
     )
     .await?;
-    let mut tx = state
-        .store()
-        .org_tx(&args.org)
-        .await
-        .map_err(store_unavailable)?;
-    let rows = daimyo_store::agents::list(&mut tx, args.org.as_str())
-        .await
-        .map_err(store_unavailable)?;
-    drop(tx);
-    let mut items = Vec::new();
-    let mut withheld = 0;
-    for row in rows {
-        let Ok(project) = ProjectName::new(row.project.clone()) else {
-            continue;
-        };
-        let Ok(name) = AgentName::new(row.name.clone()) else {
-            continue;
-        };
-        let decision = authorizer.evaluate(&AuthzRequest {
-            principal: principal.clone(),
-            action: Action::AgentRead,
-            resource: Resource::Agent {
-                org: args.org.clone(),
-                project: project.clone(),
-                agent: name.clone(),
-            },
-            context: AuthzContext::default(),
-        });
-        if !decision.allowed {
-            withheld += 1;
-            continue;
-        }
-        let revisions = crate::state::agent_revisions(state.store(), &args.org, &row.name).await?;
-        let endpoints = crate::state::agent_endpoints(state.store(), &args.org, &row.name).await?;
-        let operations =
-            crate::state::agent_operations(state.store(), &args.org, &row.name, &endpoints).await?;
-        items.push(json!({
-            "name": name.as_str(),
-            "project": project.as_str(),
-            "description": row.spec.get("description"),
-            "revisions": revisions,
-            "endpoints": endpoints,
-            "operations": operations,
-        }));
-    }
-    daimyo_authz::audit_list(
-        state.store(),
-        principal,
-        &daimyo_authz::ListDecision {
-            action: Action::AgentRead,
-            collection: &format!("orgs/{}/agents", args.org),
-            shown: items.len(),
-            withheld,
-        },
-        None,
-    )
-    .await
-    .map_err(store_unavailable)?;
-    Ok(json!({"items": items}))
+    Ok(json!({ "items": items, "nextCursor": crate::dto::encode_cursor(next) }))
 }
 
 /// Arguments of `agent_get` (advertised by [`tool_shape`]).

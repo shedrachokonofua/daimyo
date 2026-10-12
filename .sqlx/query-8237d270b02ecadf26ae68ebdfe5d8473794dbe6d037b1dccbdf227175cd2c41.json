@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, image_digest, contract, result, kit_version, principal, report, created_at,\n               source, revoked_at, revoked_by, revocation_reason\n        FROM attestations\n        WHERE org_id = $1 AND ($2::text IS NULL OR image_digest = $2)\n        ORDER BY created_at DESC, id DESC\n        ",
+  "query": "\n        SELECT id, image_digest, contract, result, kit_version, principal, report, created_at,\n               source, revoked_at, revoked_by, revocation_reason\n        FROM attestations\n        WHERE org_id = $1 AND ($2::text IS NULL OR image_digest = $2)\n          AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4::text))\n        ORDER BY created_at DESC, id DESC\n        LIMIT $5\n        ",
   "describe": {
     "columns": [
       {
@@ -139,7 +139,10 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text"
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Int8"
       ]
     },
     "nullable": [
@@ -157,5 +160,5 @@
       true
     ]
   },
-  "hash": "c4c6bd1592b361d50098061e41462a8faf9227893c5f86ead475fa8fcaa96bc8"
+  "hash": "8237d270b02ecadf26ae68ebdfe5d8473794dbe6d037b1dccbdf227175cd2c41"
 }

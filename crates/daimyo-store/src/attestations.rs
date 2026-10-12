@@ -255,12 +255,17 @@ impl Record {
     }
 }
 
-/// Lists attestations of an org, newest first, optionally filtered by image digest.
-pub async fn list(
+/// One page of an org's attestations, newest first, optionally filtered by
+/// image digest: up to `limit` rows strictly after the keyset position
+/// `after` (`(created_at, id)` of the previous page's last row).
+pub async fn list_page(
     conn: &mut PgConnection,
     org_id: &str,
     image_digest: Option<&str>,
+    after: Option<(DateTime<Utc>, &str)>,
+    limit: i64,
 ) -> Result<Vec<AttestationRow>> {
+    let (after_at, after_id) = after.unzip();
     let rows = sqlx::query_as!(
         Record,
         r#"
@@ -268,10 +273,15 @@ pub async fn list(
                source, revoked_at, revoked_by, revocation_reason
         FROM attestations
         WHERE org_id = $1 AND ($2::text IS NULL OR image_digest = $2)
+          AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4::text))
         ORDER BY created_at DESC, id DESC
+        LIMIT $5
         "#,
         org_id,
-        image_digest
+        image_digest,
+        after_at,
+        after_id,
+        limit
     )
     .fetch_all(conn)
     .await?;
