@@ -115,6 +115,7 @@ pub async fn supervise(
         Ok(supervisor) => supervisor,
         Err(err) => {
             warn!(task_id = %task, error = %err, "supervision could not load the task");
+            release_claim(&deps, &task, &deps.cfg.replica_id).await;
             return SuperviseOutcome::LostLease;
         }
     };
@@ -131,6 +132,16 @@ pub async fn supervise(
         supervisor.context.agent.as_str(),
     );
     supervisor.run(&shutdown).instrument(span).await
+}
+
+/// Drops `owner`'s claim on `task`, so the adoption scan takes the task at
+/// once (§8.5). A failed supervision must not leave a lease that looks live.
+async fn release_claim(deps: &EngineDeps, task: &TaskId, owner: &str) {
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return;
+    };
+    let _ = tasks::release_lease(&mut tx, task, owner).await;
+    let _ = tx.commit().await;
 }
 
 /// One task's supervision state.
@@ -225,6 +236,7 @@ impl Supervisor {
             Err(StepError::Superseded(state)) => SuperviseOutcome::Terminal(state),
             Err(StepError::Failed(detail)) => {
                 warn!(error = %detail, "supervision failed");
+                self.release_lease().await;
                 SuperviseOutcome::LostLease
             }
         }
@@ -263,14 +275,18 @@ impl Supervisor {
     /// that waited for capacity passes through `canceling`, with no agent to
     /// wait for.
     async fn cancel_unlaunched(&mut self) -> Result<SuperviseOutcome, StepError> {
-        self.transition(TaskInput::Cancel { deadline: false }, TaskPatch::default())
+        self.end_without_agent(false).await
+    }
+
+    /// Ends a task whose instance is gone or never existed (§8.5): a cancel
+    /// settles `canceled`, a passed deadline `timed_out`. Nothing is left to
+    /// stop, so a `canceling` task finishes at once.
+    async fn end_without_agent(&mut self, deadline: bool) -> Result<SuperviseOutcome, StepError> {
+        self.transition(TaskInput::Cancel { deadline }, TaskPatch::default())
             .await?;
         if self.row.state == TaskState::Canceling {
-            self.transition(
-                TaskInput::CancelDone { deadline: false },
-                TaskPatch::default(),
-            )
-            .await?;
+            self.transition(TaskInput::CancelDone { deadline }, TaskPatch::default())
+                .await?;
         }
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
@@ -638,12 +654,15 @@ impl Supervisor {
                     self.touch_lease().await;
                 }
                 _ = &mut deadline_sleep, if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
-                    // Before the agent acknowledged the task there is no
-                    // one to stop: no grace (§8.5).
+                    // A cancel the caller requested settles `canceled` even
+                    // when the deadline ran out too (§8.5).
+                    let deadline = !self.cancel_requested().await?;
+                    // Before the agent acknowledged the task there is no one
+                    // to stop: no grace (§8.5).
                     if self.row.state == TaskState::Starting {
-                        return self.time_out_unstarted().await;
+                        return self.end_without_agent(deadline).await;
                     }
-                    return self.begin_cancel(&client, &mut stream, true, shutdown).await;
+                    return self.begin_cancel(&client, &mut stream, deadline, shutdown).await;
                 }
                 _ = cancel_poll.tick(), if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
                     if self.cancel_requested().await? {
@@ -1173,8 +1192,9 @@ impl Supervisor {
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
 
-    /// The instance is gone: resume a durable task with budget left, else end
-    /// it `lost` (§8.5, §8.7). A durable task with budget left answers
+    /// The instance is gone: a task a cancel or its deadline has ended settles
+    /// with it, a durable task with budget left resumes, else it ends `lost`
+    /// (§8.5, §8.7). A durable task with budget left answers
     /// [`SuperviseOutcome::Resume`] for `run` to relaunch.
     ///
     /// `relaunch` names the relaunch that failed, when the loss is one: a task
@@ -1186,6 +1206,17 @@ impl Supervisor {
         &mut self,
         relaunch: Option<String>,
     ) -> Result<SuperviseOutcome, StepError> {
+        // Nobody supervises the task's pod any more, so the requests that
+        // outlived the supervisor settle the task here (§8.5): a cancel ends it
+        // `canceled`, a passed deadline `timed_out`, whatever the budget says.
+        if matches!(self.row.state, TaskState::Running | TaskState::Starting) {
+            if self.cancel_requested().await? {
+                return self.end_without_agent(false).await;
+            }
+            if self.past_deadline() {
+                return self.end_without_agent(true).await;
+            }
+        }
         if self.row.state == TaskState::Running
             && self
                 .compiled

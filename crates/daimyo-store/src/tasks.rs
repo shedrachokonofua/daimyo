@@ -850,7 +850,6 @@ pub async fn claim_expired(
         SET lease_owner = $2, lease_expires_at = $3, updated_at = now()
         WHERE id = $1
           AND state = ANY($4::text[])
-          AND (lease_owner IS NULL OR lease_owner <> $2)
           AND (lease_expires_at IS NULL OR lease_expires_at < now())
         "#,
         task.as_str(),
@@ -868,7 +867,7 @@ pub async fn claim_expired(
 ///
 /// The second arm is what keeps a task from being stranded in `admitted` when
 /// every engine replica was down for longer than its deadline.
-pub async fn expired_unleased(conn: &mut PgConnection, owner: &str) -> Result<Vec<TaskRow>> {
+pub async fn expired_unleased(conn: &mut PgConnection) -> Result<Vec<TaskRow>> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
     let rows = sqlx::query!(
         r#"
@@ -882,11 +881,9 @@ pub async fn expired_unleased(conn: &mut PgConnection, owner: &str) -> Result<Ve
                 (lease_expires_at IS NOT NULL AND lease_expires_at < now())
              OR (lease_expires_at IS NULL AND deadline < now())
           )
-          AND (lease_owner IS NULL OR lease_owner <> $2)
         ORDER BY lease_expires_at NULLS LAST
         "#,
-        &states,
-        owner
+        &states
     )
     .fetch_all(conn)
     .await?;
@@ -1042,7 +1039,7 @@ pub async fn release_lease(conn: &mut PgConnection, task: &TaskId, owner: &str) 
     sqlx::query!(
         r#"
         UPDATE tasks
-        SET lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+        SET lease_owner = NULL, lease_expires_at = now(), updated_at = now()
         WHERE id = $1 AND lease_owner = $2
         "#,
         task.as_str(),

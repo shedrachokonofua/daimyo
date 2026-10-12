@@ -349,6 +349,8 @@ struct DurableBackend {
     /// Killed instances a deleted pod still answers for: the URL and the checks left.
     dying: Mutex<std::collections::HashMap<String, (Url, u32)>>,
     fail_starts: AtomicU64,
+    /// Locates that fail once each: a supervisor reading the instance errors.
+    fail_locates: AtomicU64,
     failed_starts: AtomicU64,
     hold_starts: AtomicU64,
     start_entered: tokio::sync::Notify,
@@ -480,6 +482,15 @@ impl Backend for DurableBackend {
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let task = task_of(handle)?;
+        if self
+            .fail_locates
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(LaunchError::Handle("scripted locate failure".to_owned()));
+        }
         if let Some(instance) = self.agents.lock().expect("backend lock").get(&task) {
             return Ok(Some(instance.url.clone()));
         }
@@ -2355,12 +2366,24 @@ async fn an_unreadable_session_journal_ends_the_turn_lost_and_the_session_cold()
     );
     assert!(rig.session_row(&created.id).await.pod_handle.is_none());
 }
+
 /// Starts an engine over `deps` on its own task.
 fn spawn_engine(deps: Arc<daimyo_engine::EngineDeps>) -> (JoinHandle<()>, CancellationToken) {
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let handle = tokio::spawn(async move { Engine::new(deps).run(token).await });
     (handle, shutdown)
+}
+
+/// Moves `task`'s deadline into the past, as if its time ran out unattended.
+async fn move_deadline_into_the_past(rig: &Rig, task: &TaskId) {
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE tasks SET deadline = now() - interval '1 minute' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("deadline moved");
+    tx.commit().await.expect("commit");
 }
 
 /// A relaunch that fails to start is a pod loss at once: the replacement pod
@@ -2432,4 +2455,118 @@ async fn a_replacement_pod_lost_before_ready_at_budget_ends_lost_naming_the_rela
         "{:?}",
         row.failure_message
     );
+}
+
+/// An adopter whose supervision errors ends its supervisor without a terminal
+/// state. Its lease is released at once, so the same replica adopts the task
+/// again and supervises it: the cancel sent afterwards settles it (§8.5).
+#[tokio::test]
+async fn a_supervisor_that_errors_releases_the_task_for_readoption() {
+    let rig = Rig::new(resume_durable(Some(1))).await;
+    let deps = rig.deps(Duration::from_millis(600));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let (first, _) = spawn_engine(deps.clone());
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    first.abort();
+    // The adopter's first look at the live instance fails.
+    rig.backend.fail_locates.store(1, Ordering::SeqCst);
+    let (second, second_shutdown) = spawn_engine(deps);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while rig.backend.fail_locates.load(Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the adopter never read the instance"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    admission
+        .cancel(&rig.principal(), &created.id, None)
+        .await
+        .expect("cancel");
+    let row = rig.terminal(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+    assert_eq!(
+        row.state,
+        TaskState::Canceled,
+        "the readopted task is supervised"
+    );
+}
+
+/// A durable task left `running` by a replica that died: nothing renews its
+/// lease, the lease runs out, and its deadline has passed. The same replica
+/// adopts it back. Returns the settled row.
+async fn settle_orphaned_task(cancel: bool, pod_gone: bool) -> TaskRow {
+    let rig = Rig::new(resume_durable(Some(1))).await;
+    let deps = rig.deps(Duration::from_millis(600));
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let (first, _) = spawn_engine(deps.clone());
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    first.abort();
+    if cancel {
+        admission
+            .cancel(&rig.principal(), &created.id, None)
+            .await
+            .expect("cancel requested");
+    }
+    move_deadline_into_the_past(&rig, &created.id).await;
+    if pod_gone {
+        rig.backend.kill(created.id.as_str());
+    }
+    let (second, second_shutdown) = spawn_engine(deps);
+    let row = rig.terminal(&created.id).await;
+    second_shutdown.cancel();
+    second.await.expect("engine stops");
+    row
+}
+
+/// The prod state: running, lease expired, cancel requested, deadline passed,
+/// pod gone. Adoption settles it `canceled`, since a cancel was requested.
+#[tokio::test]
+async fn an_expired_lease_with_a_cancel_and_a_passed_deadline_settles_canceled() {
+    let row = settle_orphaned_task(true, true).await;
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
+}
+
+/// Running, lease expired, deadline passed, no cancel, pod gone: nobody
+/// supervises it, so adoption ends it `timed_out`.
+#[tokio::test]
+async fn an_unsupervised_running_task_past_its_deadline_times_out() {
+    let row = settle_orphaned_task(false, true).await;
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+}
+
+/// The same with the instance still answering: the adopter's supervision
+/// reaches the passed deadline and ends the task `timed_out`.
+#[tokio::test]
+async fn an_unsupervised_running_task_with_a_live_pod_past_its_deadline_times_out() {
+    let row = settle_orphaned_task(false, false).await;
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+}
+
+/// The same prod state with the instance still answering: the adopter's
+/// supervision meets the passed deadline and the cancel requested, and the
+/// task settles `canceled`, since a cancel was requested (§8.5).
+#[tokio::test]
+async fn an_expired_lease_with_a_cancel_and_a_passed_deadline_settles_canceled_with_a_live_pod() {
+    let row = settle_orphaned_task(true, false).await;
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
 }

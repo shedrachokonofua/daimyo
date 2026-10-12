@@ -175,7 +175,7 @@ async fn adopt_while_held(
         };
         let replica = deps.cfg.replica_id.clone();
         let ttl = deps.cfg.lease_ttl;
-        match daimyo_store::tasks::expired_unleased(&mut tx, &replica).await {
+        match daimyo_store::tasks::expired_unleased(&mut tx).await {
             Ok(candidates) => {
                 // An empty scan runs every interval on the lock holder: only
                 // a scan that found something is worth INFO.
