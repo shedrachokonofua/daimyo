@@ -3714,3 +3714,103 @@ async fn a_scrape_reports_the_hot_sessions_the_store_holds() {
         "the store holds no hot session, whatever this replica last set"
     );
 }
+
+/// A session-allowed tool call is audited once, by the sidecar, as
+/// `session-allow`. The park that lets the call through writes no row of its
+/// own, so the one `tool::call` row for the call names its source (§9.4).
+#[tokio::test]
+async fn a_session_allowed_call_writes_one_audit_row_naming_session_allow() {
+    let fixture = Fixture::new().await;
+    let task = seeded_task(&fixture).await;
+    let token = fixture.task_token(ORG, &task).await;
+    let park = || {
+        request(
+            "POST",
+            &format!("/v1/tasks/{task}/tool-approvals"),
+            Some(&token),
+            Some(json!({
+                "server": "deskplane",
+                "tool": "close_session",
+                "args": {},
+                "policy": "agent:close_session=ask",
+                "timeoutSecs": 600,
+            })),
+        )
+    };
+    let parked = fixture.call(park()).await;
+    assert_eq!(parked.status(), StatusCode::OK);
+    let approval = json_body(parked).await["approvalId"]
+        .as_str()
+        .expect("the first call is parked")
+        .to_owned();
+
+    // A person allows the tool for the session.
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    assert!(
+        daimyo_store::approvals::resolve_tool(
+            &mut tx,
+            &approval,
+            "allow_session",
+            None,
+            "user:alice"
+        )
+        .await
+        .expect("the approval resolves"),
+        "the approval was open"
+    );
+    tx.commit().await.expect("the resolution commits");
+
+    let org = OrgName::new(ORG).unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let tool_call_policies = |rows: Vec<daimyo_store::audit::AuditRow>| -> Vec<Vec<String>> {
+        rows.into_iter()
+            .filter(|row| row.action == "tool::call")
+            .map(|row| row.policy_ids)
+            .collect()
+    };
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let before = tool_call_policies(
+        daimyo_store::audit::list_day(&mut conn, &org, today)
+            .await
+            .expect("audit rows"),
+    );
+    let _ = conn.commit().await;
+
+    // The second call is covered by the session scope, so the park allows it.
+    let allowed = fixture.call(park()).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(json_body(allowed).await["allowed"], json!(true));
+    // The sidecar then audits the call it let through.
+    let reported = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/tasks/{task}/tool-calls"),
+            Some(&token),
+            Some(json!({
+                "server": "deskplane",
+                "tool": "close_session",
+                "policy": "session-allow",
+                "decision": "allow",
+            })),
+        ))
+        .await;
+    assert_eq!(reported.status(), StatusCode::NO_CONTENT);
+
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let after = tool_call_policies(
+        daimyo_store::audit::list_day(&mut conn, &org, today)
+            .await
+            .expect("audit rows"),
+    );
+    let _ = conn.commit().await;
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the session-allowed call adds exactly one tool::call row: {after:?}"
+    );
+    assert_eq!(
+        after.last(),
+        Some(&vec!["session-allow".to_owned()]),
+        "the row names session-allow"
+    );
+}

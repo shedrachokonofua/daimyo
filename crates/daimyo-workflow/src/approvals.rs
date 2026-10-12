@@ -464,9 +464,11 @@ impl Approvals {
     ///
     /// Only the task's own token may park its calls. A prior `allow_session`
     /// resolution of the same tool (same session, or same task for a one-shot
-    /// task) allows the call without asking again; otherwise the approval is
-    /// created open, `daimyo.approval.v1` announces it, and the `ask`
-    /// decision is audited with the policy that made it.
+    /// task) allows the call without asking again. That allow writes no audit
+    /// row here: the sidecar audits it as `session-allow`, so the call has one
+    /// row. Otherwise the approval is created open, `daimyo.approval.v1`
+    /// announces it, and the `ask` decision is audited with the policy that
+    /// made it.
     ///
     /// `timeout` is the seconds the caller waits — the server's
     /// `[toolPolicies] approvalTimeoutSecs`, which the broker wrote into the
@@ -499,16 +501,6 @@ impl Approvals {
         .await
         .map_err(into_problem)?
         {
-            self.audit_tool_call(
-                &mut tx,
-                principal,
-                task,
-                &call,
-                ToolDecision::Allow,
-                Some(&prior.id),
-                None,
-            )
-            .await?;
             tx.commit().await.map_err(into_problem)?;
             return Ok(ToolCallOutcome::Allowed {
                 approval: Some(prior.id),
