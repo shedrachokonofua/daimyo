@@ -41,6 +41,7 @@ pub struct AgentPath {
         (status = 200, description = "A page of agents.", body = Page<AgentView>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -142,6 +143,7 @@ pub async fn list_agents(
         (status = 200, description = "A page holding the agent.", body = Page<AgentView>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such organization or agent.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

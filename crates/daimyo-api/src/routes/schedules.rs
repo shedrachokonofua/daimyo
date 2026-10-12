@@ -255,6 +255,8 @@ fn encode_position(kind: &str, owner: &str, name: &str) -> String {
     responses(
         (status = 200, description = "The schedule after the change.", body = ScheduleDoc),
         (status = 404, description = "No such schedule.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

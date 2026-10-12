@@ -179,6 +179,7 @@ pub(crate) fn empty_object() -> Value {
         (status = 200, description = "The call's outcome.", body = ScriptCallDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The key was reused by a different call.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -216,6 +217,8 @@ pub async fn report_script_call(
     responses(
         (status = 200, description = "The call's outcome.", body = ScriptCallDoc),
         (status = 404, description = "No such call.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

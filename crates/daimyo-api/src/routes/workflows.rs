@@ -141,6 +141,7 @@ pub async fn cancel_workflow_run(
         (status = 200, description = "The workflow run's events as server-sent events.", body = String, content_type = "text/event-stream"),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such workflow run.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

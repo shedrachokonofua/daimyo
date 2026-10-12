@@ -477,12 +477,14 @@ mod tests {
 
     /// Every operation documents at least one 4xx response whose body is a
     /// problem (§16): a client that reads only the document knows which
-    /// failures to expect, and no operation answers a bare status.
+    /// failures to expect, and no operation answers a bare status. Every
+    /// bearer-protected operation also documents 401 and 403 (H3-01).
     #[test]
     fn every_operation_documents_a_problem_response() {
         const METHODS: &[&str] = &["get", "put", "post", "delete", "patch", "options", "head"];
         let document = serde_json::to_value(super::openapi::document()).expect("document");
         let mut undocumented = Vec::new();
+        let mut unauthorized = Vec::new();
         // Self-describing probes take no input and answer no problem: the
         // document describes itself, and the probes answer a status body.
         const WITHOUT_PROBLEMS: &[&str] = &["/v1/openapi.json", "/healthz", "/readyz"];
@@ -516,11 +518,31 @@ mod tests {
                 if !documented {
                     undocumented.push(format!("{method} {path}"));
                 }
+                // A bearer-protected operation answers a missing or invalid
+                // token with 401 and a refused action with 403 (H3-01).
+                let bearer = operation["security"]
+                    .as_array()
+                    .is_some_and(|requirements| {
+                        requirements
+                            .iter()
+                            .any(|requirement| requirement.get("bearer").is_some())
+                    });
+                if bearer {
+                    for status in ["401", "403"] {
+                        if operation["responses"].get(status).is_none() {
+                            unauthorized.push(format!("{method} {path}: {status}"));
+                        }
+                    }
+                }
             }
         }
         assert!(
             undocumented.is_empty(),
             "operations without a documented problem response: {undocumented:?}"
+        );
+        assert!(
+            unauthorized.is_empty(),
+            "bearer-protected operations without a documented 401 or 403: {unauthorized:?}"
         );
     }
 }

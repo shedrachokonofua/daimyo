@@ -239,6 +239,7 @@ pub async fn create_session(
     responses(
         (status = 200, description = "A page of sessions.", body = Page<SessionDoc>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

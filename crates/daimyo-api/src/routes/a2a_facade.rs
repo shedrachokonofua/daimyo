@@ -109,6 +109,7 @@ pub struct A2aPath {
         (status = 200, description = "The A2A agent card.", body = crate::dto::JsonDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such agent or no stable revision.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -143,6 +144,7 @@ pub async fn agent_card(
     responses(
         (status = 200, description = "A JSON-RPC 2.0 response, or server-sent events for `message/stream` and `tasks/resubscribe`.", body = crate::dto::JsonDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

@@ -102,6 +102,7 @@ const TAIL_LIMIT: i64 = 200;
     responses(
         (status = 200, description = "The MCP JSON-RPC 2.0 response.", body = crate::dto::JsonDoc),
         (status = 401, description = "No valid bearer token; `WWW-Authenticate` names the RFC 9728 metadata.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

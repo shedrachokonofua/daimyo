@@ -51,6 +51,7 @@ pub struct DatasetListQuery {
         (status = 200, description = "One page of datasets.", body = Page<DatasetSummaryDoc>),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such organization.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

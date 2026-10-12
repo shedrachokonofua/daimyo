@@ -381,6 +381,7 @@ pub struct DreamDoc {
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 409, description = "That name is already taken.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The name or project is invalid.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -495,6 +496,7 @@ pub async fn get_store(
         (status = 204, description = "The store is gone."),
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -530,6 +532,8 @@ pub async fn delete_store(
     responses(
         (status = 200, description = "One page of documents.", body = Page<MemoryDoc>),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -581,6 +585,8 @@ pub async fn list_memories(
     responses(
         (status = 200, description = "The document's text.", body = String),
         (status = 404, description = "No such document or version.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -633,6 +639,7 @@ pub async fn read_memory(
         (status = 200, description = "The document as written.", body = MemoryDoc),
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The path is invalid or the document too large.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -682,6 +689,7 @@ pub async fn write_memory(
         (status = 204, description = "The document is deleted."),
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such document.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -725,6 +733,8 @@ pub async fn delete_memory(
     responses(
         (status = 200, description = "One page of versions, newest first.", body = Page<MemoryDoc>),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -780,6 +790,7 @@ pub async fn list_versions(
         (status = 200, description = "The new version that holds the restored body.", body = MemoryDoc),
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such document or version.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -852,6 +863,7 @@ pub async fn store_action(
         (status = 403, description = "The task holds no writable mount of that store.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The report is invalid.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -911,6 +923,7 @@ pub async fn sync_memory(
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The search is invalid or the store has no index.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -962,6 +975,7 @@ pub async fn search_memory(
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such store.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The request is invalid.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -1027,6 +1041,7 @@ pub struct DreamPath {
         (status = 200, description = "The dream, its candidate set included.", body = crate::dto::JsonDoc),
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -1074,6 +1089,7 @@ pub async fn dream_action(
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
         (status = 409, description = "The dream is not a candidate, or another approval claimed it.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -1100,6 +1116,7 @@ pub async fn approve_dream(
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such dream.", body = crate::dto::ProblemDoc),
         (status = 409, description = "The dream is not a candidate.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]

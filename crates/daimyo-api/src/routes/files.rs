@@ -113,6 +113,7 @@ pub struct CompleteDoc {
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The key or expiry is invalid.", body = crate::dto::ProblemDoc),
         (status = 429, description = "The org file quota is exhausted.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -213,6 +214,8 @@ impl FilePath {
     responses(
         (status = 200, description = "A presigned GET.", body = PresignedDoc),
         (status = 404, description = "No such file.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
