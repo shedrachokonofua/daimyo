@@ -78,10 +78,39 @@ impl MemoryPath {
 /// byte is refused as the invalid path it spells rather than decoded.
 fn document<'a>(uri: &axum::http::Uri, path: &'a MemoryPath) -> Result<&'a str, Problem> {
     if uri.path().contains('%') {
-        return Err(Problem::new(ProblemKind::InvalidInput)
-            .with_detail("a document path is not percent-encoded"));
+        return Err(percent_encoded());
     }
     Ok(path.doc())
+}
+
+/// The refusal a percent-encoded memory name or path gets (§11c.3).
+fn percent_encoded() -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail("a document path is not percent-encoded")
+}
+
+/// Refuses a percent-encoded document path in a query parameter, and a
+/// percent-encoded store name in the path, before axum decodes either (§11c.3).
+///
+/// axum percent-decodes query values, so `?path=a%2e%2e/x.md` would reach
+/// the engine decoded into `a../x.md`. The wire spelling is refused first,
+/// exactly as the wildcard capture is, so a document path is taken
+/// literally wherever the request carries it.
+fn literal_query(uri: &axum::http::Uri, names: &[&str]) -> Result<(), Problem> {
+    if uri.path().contains('%') {
+        return Err(percent_encoded());
+    }
+    let Some(query) = uri.query() else {
+        return Ok(());
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if names.contains(&key) && value.contains('%') {
+            return Err(percent_encoded());
+        }
+    }
+    Ok(())
 }
 
 /// Query parameters of the store listing.
@@ -509,7 +538,11 @@ pub async fn list_memories(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<StorePath>,
     Query(query): Query<MemoriesQuery>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> Response {
+    if let Err(problem) = literal_query(&uri, &["path_prefix"]) {
+        return crate::problem_response(problem);
+    }
     let cursor = match crate::dto::decode_cursor(query.cursor) {
         Ok(cursor) => cursor,
         Err(problem) => return crate::problem_response(problem),
@@ -700,7 +733,11 @@ pub async fn list_versions(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<StorePath>,
     Query(query): Query<VersionsQuery>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> Response {
+    if let Err(problem) = literal_query(&uri, &["path"]) {
+        return crate::problem_response(problem);
+    }
     let cursor = match crate::dto::decode_cursor(query.cursor) {
         Ok(cursor) => cursor,
         Err(problem) => return crate::problem_response(problem),

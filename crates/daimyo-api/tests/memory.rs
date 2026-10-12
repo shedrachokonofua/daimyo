@@ -1751,6 +1751,69 @@ async fn an_encoded_document_path_is_refused_not_decoded() {
     assert_eq!(body["items"], json!([]), "{body}");
 }
 
+/// A percent-encoded document path is refused on every REST surface that
+/// carries one, and a path that decodes to a `.` or `..` segment is refused
+/// wherever it arrives (§11c.3).
+#[tokio::test]
+async fn a_percent_encoded_query_path_is_refused_not_decoded() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    create_store(&fixture, &token, "notes").await;
+    // The listing routes carry a document path in the query: the wire
+    // spelling is refused before axum decodes the value into a path.
+    for path in [
+        format!("/v1/memory-stores/notes/memories?org={ORG}&path_prefix=a%2e%2e%2f"),
+        format!("/v1/memory-stores/notes/memories?org={ORG}&path_prefix=a%2fb%2f"),
+        format!("/v1/memory-stores/notes/versions?org={ORG}&path=a%2e%2e%2fx.md"),
+        format!("/v1/memory-stores/notes/versions?org={ORG}&path=a%2fb.md"),
+    ] {
+        let refused = fixture
+            .call(request("GET", &path, Some(&token), None))
+            .await;
+        assert_problem(refused, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+    // A percent-encoded store name is refused on the same rule.
+    let listed = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/memory-stores/n%6ftes/memories?org={ORG}"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_problem(listed, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    // A path that decodes to a `.` or `..` segment is refused wherever it
+    // arrives: a normalizing ingress may decode `%2E` before the API sees
+    // the target, and the decoded spelling still never lands.
+    for path in ["../x.md", "a/./b.md"] {
+        let written = fixture
+            .call(raw_request(
+                "PUT",
+                &memory_url("notes", path),
+                &token,
+                b"nope".to_vec(),
+            ))
+            .await;
+        assert_problem(written, StatusCode::UNPROCESSABLE_ENTITY, "invalid-input").await;
+    }
+    // The sync report refuses a percent-encoded path and records nothing.
+    let task = fixture.task_token(PROJECT, "scribe", OPERATION).await;
+    let report = fixture
+        .call(request(
+            "POST",
+            "/v1/memory-stores/notes:sync",
+            Some(&task),
+            Some(json!({
+                "changes": [{ "path": "a%2e%2e/x.md", "sha256": "ab", "sizeBytes": 3 }],
+            })),
+        ))
+        .await;
+    assert_eq!(report.status(), StatusCode::OK);
+    let body = json_body(report).await;
+    assert_eq!(body["versions"], json!(0), "{body}");
+    assert_eq!(body["refused"], json!(1), "{body}");
+}
+
 /// A task token whose task is `session`: a session pod's hot token names the
 /// session as its task (§11a.2).
 async fn session_token(fixture: &Fixture, session: &str, agent: &str, operation: &str) -> String {

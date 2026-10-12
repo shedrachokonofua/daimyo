@@ -171,7 +171,10 @@ pub fn validate_store(name: &str) -> Result<String, MemoryError> {
 /// no empty, `.` or `..` segment, none of `%`, `\`, `?`, `#`, whitespace or a
 /// control character, and at most [`MAX_PATH_BYTES`] bytes. These are the
 /// object key rules of §11c.2 applied to the remainder of the key, so a path
-/// can neither escape its store nor change meaning when it is decoded.
+/// can neither escape its store nor change meaning when it is decoded. A `%`
+/// is refused on every surface (§11c.3), so a percent-encoded path is never
+/// decoded — and a segment that decodes to `.` or `..` is refused by the
+/// segment rule wherever it arrives.
 pub fn validate_path(path: &str) -> Result<String, MemoryError> {
     if path.is_empty() {
         return Err(MemoryError::new("a document path is not empty"));
@@ -189,9 +192,12 @@ pub fn validate_path(path: &str) -> Result<String, MemoryError> {
             "a document path names a document, not a directory",
         ));
     }
+    if path.contains('%') {
+        return Err(MemoryError::new("a document path is not percent-encoded"));
+    }
     if path
         .chars()
-        .any(|c| matches!(c, '%' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+        .any(|c| matches!(c, '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
     {
         return Err(MemoryError::new(
             "a document path contains a character that is not allowed",
