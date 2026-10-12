@@ -46,8 +46,8 @@ expect() {
 config_rules='- apiGroups: [""] resources: ["configmaps"] verbs: ["get", "list", "watch"] '
 # The tasks Role's flat rules (comments share the `^ ` prefix, so they land
 # in the line too): pods, exec, log, then secrets and configmaps with `list`
-# for the orphan reaper.
-tasks_secrets='- apiGroups: [""] resources: ["secrets"] verbs: ["create", "get", "list", "delete"] '
+# for the orphan reaper, and secrets `patch` for the grants refresh (§9.4).
+tasks_secrets='- apiGroups: [""] resources: ["secrets"] verbs: ["create", "get", "list", "patch", "delete"] '
 tasks_configmaps='- apiGroups: [""] resources: ["configmaps"] verbs: ["create", "get", "list", "delete"] '
 
 # The default orgs, each with an `org-<org>` config namespace and an
