@@ -231,6 +231,9 @@ pub async fn list_files(
     } else {
         files::normalize(prefix).map_err(|err| invalid(err.to_string()))?
     };
+    // A principal of another org is refused before any row is read (§7.4 rule 1).
+    let authorizer = deps.authz.authorizer(principal.org()).await?;
+    daimyo_authz::admit_list(&authorizer, &deps.store, principal, Action::FileRead, org).await?;
     let mut page = Vec::new();
     let mut withheld = 0;
     let mut after = cursor.map(str::to_owned);

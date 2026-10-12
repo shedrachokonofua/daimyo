@@ -287,6 +287,9 @@ pub async fn list_stores(
     limit: i64,
 ) -> Result<(Vec<StoreView>, Option<String>), Problem> {
     let limit = limit.clamp(1, 100);
+    // A principal of another org is refused before any row is read (§7.4 rule 1).
+    let authorizer = deps.authz.authorizer(org).await?;
+    daimyo_authz::admit_list(&authorizer, &deps.store, principal, Action::MemoryRead, org).await?;
     let mut tx = deps
         .store
         .engine_tx()

@@ -26,7 +26,9 @@ use cedar_policy::{
 };
 use daimyo_store::audit::{self, AuditRecord};
 use daimyo_store::{Store, StoreError};
+use daimyo_types::ids::OrgName;
 use daimyo_types::principal::{Actor, Principal};
+use daimyo_types::problem::{Problem, ProblemKind};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -363,6 +365,51 @@ pub async fn audit_list(
         })
         .await
         .map(|_row| ())
+}
+
+/// Admits a collection read of `org`'s rows by `principal` (§7.4 rule 1).
+///
+/// A list is one admission decision, made before any row is read. A principal
+/// of another org is refused here by the org boundary, which Cedar decides:
+/// the refusal is audited as a deny naming the policy that refused it, and the
+/// list must not run. A principal of `org` is admitted without a Cedar check,
+/// since each row a list returns is judged on its own.
+///
+/// `authorizer` is the one the list would judge its rows with.
+///
+/// # Errors
+///
+/// Returns `policy-denied` for a principal of another org, and `unavailable`
+/// when the refusal cannot be audited.
+pub async fn admit_list(
+    authorizer: &Authorizer,
+    store: &Store,
+    principal: &Principal,
+    action: Action,
+    org: &OrgName,
+) -> Result<(), Problem> {
+    if principal.org() == org {
+        return Ok(());
+    }
+    let decision = authorizer
+        .authorize(
+            store,
+            &AuthzRequest {
+                principal: principal.clone(),
+                action,
+                resource: Resource::Org { org: org.clone() },
+                context: AuthzContext::default(),
+            },
+            None,
+        )
+        .await
+        .map_err(|err| {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!("database error: {err}"))
+        })?;
+    // Rule 1 is a forbid, so the decision is a deny; the refusal holds either way.
+    Err(Problem::new(ProblemKind::PolicyDenied)
+        .with_detail("the request names an organization the caller is not in")
+        .with_extra("policies", json!(decision.policy_ids)))
 }
 
 /// The `act` chain recorded for `principal`, on its audit records and on the

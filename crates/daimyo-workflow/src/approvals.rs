@@ -147,6 +147,15 @@ impl Approvals {
     ) -> Result<Page<ApprovalView>, Problem> {
         let org = query.org.unwrap_or_else(|| principal.org().clone());
         let authorizer = self.authz.authorizer(principal.org()).await?;
+        // A principal of another org is refused before any row is read (§7.4 rule 1).
+        daimyo_authz::admit_list(
+            &authorizer,
+            &self.deps.store,
+            principal,
+            Action::ApprovalRead,
+            &org,
+        )
+        .await?;
         let assignees: Vec<String> = match query.assignee.as_deref() {
             None | Some("me") => {
                 let mut all = vec![principal.sub()];

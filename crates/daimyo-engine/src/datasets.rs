@@ -154,6 +154,15 @@ pub async fn list_datasets(
         .map_or(DEFAULT_LIST_LIMIT, |limit| limit as usize)
         .clamp(1, MAX_LIST_LIMIT);
     let authorizer = deps.authz.authorizer(principal.org()).await?;
+    // A principal of another org is refused before any row is read (§7.4 rule 1).
+    daimyo_authz::admit_list(
+        &authorizer,
+        &deps.store,
+        principal,
+        Action::DatasetRead,
+        org,
+    )
+    .await?;
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let bucket = org_bucket(&mut tx, org.as_str()).await?;
     drop(tx);

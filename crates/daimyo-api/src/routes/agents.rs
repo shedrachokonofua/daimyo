@@ -5,7 +5,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use daimyo_authz::{Action, AuthzContext, AuthzRequest, ListDecision, Resource, audit_list};
+use daimyo_authz::{
+    Action, AuthzContext, AuthzRequest, ListDecision, Resource, admit_list, audit_list,
+};
 use daimyo_store::agents;
 use daimyo_types::ids::{AgentName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
@@ -31,7 +33,8 @@ pub struct AgentPath {
 /// `GET /v1/orgs/{org}/agents`.
 ///
 /// Every agent in the answer is one the caller may read; a policy that forbids
-/// one removes it from the list rather than failing the request.
+/// one removes it from the list rather than failing the request. A caller of
+/// another org is refused outright: the org boundary decides the list first.
 #[utoipa::path(
     get,
     path = "/v1/orgs/{org}/agents",
@@ -50,13 +53,23 @@ pub async fn list_agents(
     axum::Extension(principal): axum::Extension<Principal>,
     Path(path): Path<AgentPath>,
 ) -> Response {
-    let rows = match load_rows(&state, &path).await {
-        Ok(rows) => rows,
-        Err(problem) => return crate::problem_response(problem),
-    };
-
     let authorizer = match state.engine.authz.authorizer(&path.org).await {
         Ok(authorizer) => authorizer,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    if let Err(problem) = admit_list(
+        &authorizer,
+        state.store(),
+        &principal,
+        Action::AgentRead,
+        &path.org,
+    )
+    .await
+    {
+        return crate::problem_response(problem);
+    }
+    let rows = match load_rows(&state, &path).await {
+        Ok(rows) => rows,
         Err(problem) => return crate::problem_response(problem),
     };
 

@@ -916,6 +916,56 @@ async fn the_agents_route_lists_the_seeded_agent() {
     );
 }
 
+/// A task token of one org may not list another org's agents: the org
+/// boundary refuses the collection read before any row is listed, and the
+/// refusal is audited as a deny. The same token still lists its own org.
+#[tokio::test]
+async fn a_task_token_of_another_org_cannot_list_an_orgs_agents() {
+    let fixture = Fixture::new().await;
+    let token = fixture.task_token(OTHER, &TaskId::generate()).await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{ORG}/agents"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = json_body(response).await;
+    assert_eq!(
+        body.get("type").and_then(Value::as_str),
+        Some("https://daimyo.home.shdr.ch/errors/policy-denied")
+    );
+    assert_eq!(body["policies"], json!(["baseline-org-boundary"]));
+
+    // The refusal lands on the chain of the org that authenticated the caller.
+    let today = chrono::Utc::now().date_naive();
+    let mut conn = fixture.store.engine_tx().await.expect("engine tx");
+    let other = daimyo_store::audit::list_day(&mut conn, &OrgName::new(OTHER).unwrap(), today)
+        .await
+        .expect("other's audit rows");
+    let _ = conn.commit().await;
+    let deny = other
+        .iter()
+        .find(|row| row.action == "agent::read")
+        .expect("the refused list is audited");
+    assert_eq!(deny.decision, "deny");
+    assert_eq!(deny.resource, format!("orgs/{ORG}"));
+    assert_eq!(deny.policy_ids, vec!["baseline-org-boundary".to_owned()]);
+
+    let own = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/orgs/{OTHER}/agents"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(own.status(), StatusCode::OK);
+    assert_eq!(json_body(own).await["items"], json!([]));
+}
+
 #[tokio::test]
 async fn the_agent_view_lists_a_deleted_agents_revisions_as_retired() {
     let fixture = Fixture::new().await;

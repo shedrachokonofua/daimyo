@@ -10,7 +10,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use daimyo_authz::{Action, AuthzContext, AuthzRequest, ListDecision, Resource, audit_list};
+use daimyo_authz::{
+    Action, AuthzContext, AuthzRequest, ListDecision, Resource, admit_list, audit_list,
+};
 use daimyo_store::schedules::{self, KIND_AGENT, KIND_WORKFLOW, ScheduleRow};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
@@ -156,6 +158,14 @@ pub(crate) async fn schedules_page(
     let limit = limit.clamp(1, 100);
     let mut after = cursor.map(decode_position).transpose()?;
     let authorizer = state.engine.authz.authorizer(org).await?;
+    admit_list(
+        &authorizer,
+        state.store(),
+        principal,
+        Action::ScheduleRead,
+        org,
+    )
+    .await?;
     let mut tx = state
         .store()
         .engine_tx()

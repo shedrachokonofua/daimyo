@@ -1309,6 +1309,15 @@ async fn agents_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, 
         .map_err(|problem| {
             Problem::new(ProblemKind::Unavailable).with_detail(format!("{problem:?}"))
         })?;
+    // A principal of another org is refused before any row is read (§7.4 rule 1).
+    daimyo_authz::admit_list(
+        &authorizer,
+        state.store(),
+        principal,
+        Action::AgentRead,
+        &args.org,
+    )
+    .await?;
     let mut tx = state
         .store()
         .org_tx(&args.org)
