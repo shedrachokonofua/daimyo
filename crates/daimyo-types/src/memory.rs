@@ -4,13 +4,18 @@
 //! A **memory store** is a named, versioned directory of text documents. An
 //! agent attaches one with `Agent.spec.memory`; the engine copies it into
 //! `/memory/<store>/` before the agent starts and the sidecar writes the
-//! changes back through its `s3` grant while the task or session runs.
+//! changes back through its own S3 endpoint while the task or session runs.
+//! The agent-facing S3 endpoint never grants `memory/`, read or write: the
+//! mounted directory is an agent's only memory write path, and the sync is
+//! what turns its changes into versions. The sync signs with an internal
+//! credential of its own, held only in the grants file the agent process
+//! cannot read.
 //!
 //! Two prefixes of the org bucket are involved (§11c.1):
 //!
 //! | Prefix | Written by | Contents |
 //! |---|---|---|
-//! | `memory/<store>/` | the sidecar's `s3` grant, and the API on an edit | the store's live documents |
+//! | `memory/<store>/` | the sidecar's memory sync (internal credential), and the API on an edit | the store's live documents |
 //! | `memory/.versions/<store>/` | the engine alone | immutable version bodies, content-addressed by sha256 |
 //!
 //! The version prefix is deliberately outside every store prefix: a task's
@@ -20,6 +25,8 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::grants::SecretString;
 
 /// Longest accepted memory document body, in bytes (§17).
 ///
@@ -263,29 +270,6 @@ pub fn namespace_of(scope: MemoryScope, caller: Option<&str>) -> Option<String> 
     }
 }
 
-/// The `s3` grant prefixes a task's memory mounts need (§9.1, §11c.3).
-///
-/// One prefix per mount, at the access the mount declares, so the sidecar can
-/// write a changed document back through its own S3 endpoint and nothing else
-/// can. The version prefix is never granted: version bodies are the engine's
-/// alone. A `perUser` mount whose caller is unknown gets no prefix, since
-/// there is no directory to grant.
-pub fn s3_prefixes(mounts: &[MemoryMount], caller: Option<&str>) -> Vec<crate::crd::S3Prefix> {
-    mounts
-        .iter()
-        .filter_map(|mount| {
-            let prefix = live_prefix(&mount.store, mount.scope, caller)?;
-            Some(crate::crd::S3Prefix {
-                prefix,
-                access: match mount.access {
-                    MemoryAccess::Read => crate::crd::S3Access::Read,
-                    MemoryAccess::Write => crate::crd::S3Access::Write,
-                },
-            })
-        })
-        .collect()
-}
-
 /// Where a store's mount lands in the agent container (§11c.3).
 pub fn mount_dir(store: &str) -> String {
     format!("{MEMORY_ROOT}/{store}")
@@ -402,15 +386,20 @@ pub struct BaselineDoc {
 /// The memory section of a pod's grants file (§11c.3).
 ///
 /// Absent when the task or session attaches no store. The sidecar syncs every
-/// `write` mount through its own `s3` endpoint on port 15007 — the granted
-/// prefix is the mount's `prefix`, so no credential beyond the `s3` grant is
-/// involved — and reports what changed to the API through its port 15003
-/// proxy, which adds the task token.
+/// `write` mount through its own `s3` endpoint on port 15007 — writes the
+/// agent can never make there, since that endpoint never grants `memory/` and
+/// the sync alone holds [`MemorySync::token`] — and reports what changed to
+/// the API through its port 15003 proxy, which adds the task token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemorySync {
     /// The org bucket the live keys are written to.
     pub bucket: String,
+    /// The sync's internal credential (§11c.3): the sidecar's S3 proxy admits
+    /// `memory/` writes only on a request carrying it. It lives in the grants
+    /// file, which the agent container never has mounted, so the agent
+    /// process cannot use it.
+    pub token: SecretString,
     /// Longest time between syncs while the pod lives, in seconds (§11c.3:
     /// 60 s while a session is hot).
     pub interval_secs: u64,

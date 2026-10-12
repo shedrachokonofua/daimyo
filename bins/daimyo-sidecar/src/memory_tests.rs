@@ -37,6 +37,10 @@ const BUCKET: &str = "daimyo-test";
 const STORE: &str = "notes";
 /// That store's live prefix.
 const PREFIX: &str = "memory/notes/";
+/// The sync's internal credential: the grants file carries it, the agent
+/// process never learns it (§11c.3).
+const SYNC_TOKEN: &str = "sync-token";
+
 /// The task whose grants the rig serves.
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 /// The body the fake `:search` answers with.
@@ -258,6 +262,7 @@ impl Rig {
     fn memory(&self, access: MemoryAccess, baseline: Vec<BaselineDoc>) -> MemorySync {
         MemorySync {
             bucket: BUCKET.into(),
+            token: SecretString::new(SYNC_TOKEN),
             interval_secs: 60,
             mounts: vec![SyncMount {
                 store: STORE.into(),
@@ -265,6 +270,25 @@ impl Rig {
                 access,
                 prefix: PREFIX.into(),
                 baseline,
+            }],
+        }
+    }
+
+    /// A `memory` section the sidecar's grants carry, with a mount the test
+    /// host has no directory of: the sync loop's writes find nothing, while
+    /// a `Syncer` the test drives itself walks a real directory and reaches
+    /// the bucket through the endpoint's memory credential (§11c.3).
+    fn agent_memory() -> MemorySync {
+        MemorySync {
+            bucket: BUCKET.into(),
+            token: SecretString::new(SYNC_TOKEN),
+            interval_secs: 3600,
+            mounts: vec![SyncMount {
+                store: STORE.into(),
+                dir: "/memory/notes".to_owned(),
+                access: MemoryAccess::Write,
+                prefix: PREFIX.into(),
+                baseline: Vec::new(),
             }],
         }
     }
@@ -405,7 +429,7 @@ fn sha256_of(bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn a_changed_file_is_uploaded_and_reported() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
     let mut syncer = Syncer::new(rig.memory(MemoryAccess::Write, vec![]));
 
@@ -463,6 +487,53 @@ async fn a_changed_file_is_uploaded_and_reported() {
     assert_eq!(rig.api.requests.ending_with(":sync").len(), 1);
 }
 
+/// The agent-facing S3 endpoint never opens `memory/`, read or write: a
+/// direct PUT, DELETE, GET or LIST under the store is refused, while the
+/// mount's own sync — the only write-back path — records the same store
+/// (§11c.3).
+#[tokio::test]
+async fn a_direct_memory_write_is_refused_while_the_mount_still_syncs() {
+    let rig = rig(Some(Rig::agent_memory())).await;
+    std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
+    let mut syncer = Syncer::new(rig.memory(MemoryAccess::Write, vec![]));
+    let result = syncer.sync_once().await;
+    assert_eq!(result.uploaded, 1, "{result:?}");
+    assert_eq!(result.versions, 1, "{result:?}");
+    let seen = rig.s3.requests.all();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+
+    // The same keys, written from the agent's side of the endpoint: refused,
+    // because the mount's sync holds the credential and the agent does not.
+    let target = |path: String| format!("http://127.0.0.1:{}/{path}", ports::S3);
+    for (method, target) in [
+        ("PUT", target(format!("{BUCKET}/{PREFIX}x.md"))),
+        ("DELETE", target(format!("{BUCKET}/{PREFIX}x.md"))),
+        ("GET", target(format!("{BUCKET}/{PREFIX}x.md"))),
+        (
+            "GET",
+            target(format!("{BUCKET}?list-type=2&prefix={PREFIX}")),
+        ),
+    ] {
+        let response = client()
+            .request(
+                Request::builder()
+                    .method(method)
+                    .uri(&target)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .expect("the sidecar answers");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {target}"
+        );
+    }
+    // No refused request reached the bucket.
+    assert_eq!(rig.s3.requests.all().len(), 1, "no refused write landed");
+}
+
 #[tokio::test]
 async fn a_write_in_a_live_session_is_synced_without_an_exec_or_a_close() {
     // A session pod boots with an empty baseline and one `write` mount, and
@@ -472,6 +543,7 @@ async fn a_write_in_a_live_session_is_synced_without_an_exec_or_a_close() {
     let mount = TempDir::new("session-mount");
     let memory = MemorySync {
         bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
         interval_secs: 1,
         mounts: vec![SyncMount {
             store: STORE.into(),
@@ -512,6 +584,7 @@ async fn a_renewed_session_grants_file_keeps_the_sync_running() {
     let spool = TempDir::new("session-spool");
     let memory = MemorySync {
         bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
         interval_secs: 1,
         mounts: vec![SyncMount {
             store: STORE.into(),
@@ -556,6 +629,7 @@ async fn a_report_that_never_answers_does_not_stop_the_sync_loop() {
     let mount = TempDir::new("session-mount");
     let memory = MemorySync {
         bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
         interval_secs: 1,
         mounts: vec![SyncMount {
             store: STORE.into(),
@@ -590,10 +664,11 @@ async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
     // is signed and sent with the `:` spelled `%3A`, which is what the bucket
     // computes its signature over; unencoded, the upload is refused and the
     // document is never recorded (§11c.3).
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("profile.md"), "# ada").unwrap();
     let mut syncer = Syncer::new(MemorySync {
         bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
         interval_secs: 60,
         mounts: vec![SyncMount {
             store: STORE.into(),
@@ -620,7 +695,7 @@ async fn a_per_user_mount_is_uploaded_under_the_callers_namespace() {
 
 #[tokio::test]
 async fn an_unchanged_file_is_not_uploaded_or_reported() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
     let mut syncer =
         Syncer::new(rig.memory(MemoryAccess::Write, vec![baseline_doc("a.md", "# hello")]));
@@ -639,7 +714,7 @@ async fn an_unchanged_file_is_not_uploaded_or_reported() {
 
 #[tokio::test]
 async fn a_removed_baseline_file_is_deleted_and_reported() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     let mut syncer = Syncer::new(rig.memory(
         MemoryAccess::Write,
         vec![
@@ -678,7 +753,7 @@ async fn a_removed_baseline_file_is_deleted_and_reported() {
 
 #[tokio::test]
 async fn a_read_only_mount_is_never_synced() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "changed").unwrap();
     let mut syncer =
         Syncer::new(rig.memory(MemoryAccess::Read, vec![baseline_doc("gone.md", "bye")]));
@@ -692,7 +767,7 @@ async fn a_read_only_mount_is_never_synced() {
 
 #[tokio::test]
 async fn an_oversized_file_is_refused_and_not_uploaded() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(
         rig.mount.path().join("big.md"),
         vec![b'a'; MAX_DOC_BYTES + 1],
@@ -731,7 +806,7 @@ async fn an_oversized_file_is_refused_and_not_uploaded() {
 
 #[tokio::test]
 async fn a_failing_report_keeps_the_baseline_for_the_next_sync() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
     let mut syncer = Syncer::new(rig.memory(MemoryAccess::Write, vec![]));
 
@@ -801,7 +876,7 @@ async fn the_memory_sync_result_line_is_one_json_object() {
 
 #[tokio::test]
 async fn the_memory_sync_subcommand_syncs_once_through_the_proxies() {
-    let rig = rig(None).await;
+    let rig = rig(Some(Rig::agent_memory())).await;
     std::fs::write(rig.mount.path().join("a.md"), "# hello").unwrap();
     let file = rig.grants_file(&rig.grants(Some(rig.memory(MemoryAccess::Write, vec![]))));
 
@@ -830,6 +905,7 @@ async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
     // port 15006 must still answer the built-in endpoint (§11c.3).
     let rig = rig(Some(MemorySync {
         bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
         interval_secs: 3600,
         mounts: vec![SyncMount {
             store: STORE.into(),
@@ -916,6 +992,7 @@ async fn the_built_in_mcp_endpoint_searches_the_mounted_store() {
 async fn tools_list_advertises_exactly_memory_search() {
     let rig = rig(Some(MemorySync {
         bucket: BUCKET.into(),
+        token: SecretString::new(SYNC_TOKEN),
         interval_secs: 3600,
         mounts: vec![SyncMount {
             store: STORE.into(),

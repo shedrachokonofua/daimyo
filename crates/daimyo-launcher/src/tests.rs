@@ -512,6 +512,7 @@ fn memory_spec() -> LaunchSpec {
     );
     spec.grants = spec.grants.with_memory(MemorySync {
         bucket: "daimyo-seven30".to_owned(),
+        token: SecretString::new("sync-token"),
         interval_secs: 60,
         mounts: vec![
             SyncMount {

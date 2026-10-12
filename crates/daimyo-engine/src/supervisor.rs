@@ -1615,14 +1615,7 @@ impl Supervisor {
     /// transaction here, so a later failure cannot hide a live key.
     async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
         let context = self.context.clone();
-        // A memory mount is granted as an `s3` prefix, merged into the agent's
-        // own `s3` grant so the sidecar plans one S3 route (§9.1, §11c.3).
-        let caller = row_act(&self.row)?.and_then(|actor| actor.chain().pop());
-        let grants = crate::memory::with_memory_grants(
-            self.compiled.grants.clone(),
-            &self.compiled.memory,
-            caller.as_deref(),
-        );
+        let grants = self.compiled.grants.as_slice();
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
@@ -1631,7 +1624,7 @@ impl Supervisor {
                 &self.deps.store,
                 &context,
                 Some(self.row.principal.as_str()),
-                &grants,
+                grants,
                 &operation,
                 act,
             )

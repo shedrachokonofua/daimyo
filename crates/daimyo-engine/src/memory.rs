@@ -11,7 +11,8 @@
 //! * an API edit, restore or deletion ([`write_memory`], [`restore_memory`],
 //!   [`delete_memory`]), which writes the body itself;
 //! * a pod's sidecar, which uploads what changed in its mount to the store's
-//!   live prefix through its own `s3` grant and reports it here ([`sync`]).
+//!   live prefix through its own S3 endpoint under its internal sync
+//!   credential and reports it here ([`sync`]).
 //!   The engine reads the uploaded object back and hashes it, so the recorded
 //!   version is what the bucket holds, not what the report claimed.
 //!
@@ -34,7 +35,7 @@ use daimyo_config::CompiledRevision;
 use daimyo_launcher::Handle;
 use daimyo_store::memory as rows;
 use daimyo_store::sessions;
-use daimyo_types::crd::{GrantSpec, S3Grant};
+use daimyo_types::grants::SecretString;
 use daimyo_types::ids::{OrgName, ProjectName, SessionId};
 use daimyo_types::memory::{
     self, BaselineDoc, MemoryMount, PodMount, SyncChange, SyncMount, SyncRequest, SyncSummary,
@@ -1131,52 +1132,12 @@ pub async fn resolve_mounts(
             .then(|| serde_json::to_string(&fetch).expect("the fetch list serializes")),
         sync: (!sync_mounts.is_empty()).then(|| memory::MemorySync {
             bucket,
+            token: SecretString::new(hex::encode(rand::random::<[u8; 32]>())),
             interval_secs: deps.cfg.memory_sync_interval.as_secs().max(1),
             mounts: sync_mounts,
         }),
         pod,
     })
-}
-
-/// Extends a revision's grants with the prefixes its memory mounts need (§9.1).
-///
-/// The prefixes go into the agent's own `s3` grant when it declared one, and
-/// into a `daimyo-memory` grant otherwise: the sidecar plans one S3 route per
-/// grant and dispatches on the first match, so two `s3` grants would shadow
-/// each other. A `read` mount is granted read, a `write` mount write, and the
-/// version prefix is never granted — version bodies are the engine's alone.
-pub fn with_memory_grants(
-    grants: Vec<GrantSpec>,
-    mounts: &[MemoryMount],
-    caller: Option<&str>,
-) -> Vec<GrantSpec> {
-    let prefixes = memory::s3_prefixes(mounts, caller);
-    if prefixes.is_empty() {
-        return grants;
-    }
-    let mut grants = grants;
-    if let Some(declared) = grants.iter_mut().find(|grant| grant.s3.is_some()) {
-        let s3 = declared.s3.get_or_insert_with(|| S3Grant {
-            prefixes: Vec::new(),
-        });
-        for prefix in prefixes {
-            if !s3.prefixes.iter().any(|existing| {
-                existing.prefix == prefix.prefix && existing.access == prefix.access
-            }) {
-                s3.prefixes.push(prefix);
-            }
-        }
-        return grants;
-    }
-    grants.push(GrantSpec {
-        name: "daimyo-memory".to_owned(),
-        model: None,
-        git: None,
-        http: None,
-        mcp: None,
-        s3: Some(S3Grant { prefixes }),
-    });
-    grants
 }
 
 /// Records what a pod's sidecar synced back (§11c.3).

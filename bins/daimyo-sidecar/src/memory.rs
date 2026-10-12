@@ -13,12 +13,12 @@
 //!
 //! A sync walks every `write` mount, sha256s each regular file, `PUT`s
 //! changed and new bodies and `DELETE`s the live keys of removed documents —
-//! all through the sidecar's own S3 proxy on port [`ports::S3`], so the
-//! granted prefix is enforced on the sync path too and no credential beyond
-//! the `s3` grant is involved — then reports the changes as a [`SyncRequest`]
-//! to `POST /v1/memory-stores/<store>:sync` through the API proxy on port
-//! [`ports::API`], which adds the task token. Reports are split at
-//! [`MAX_SYNC_CHANGES`]; a successful report replaces the in-memory
+//! all through the sidecar's own S3 proxy on port [`ports::S3`], which never
+//! grants `memory/` to the agent and opens it for the sync alone under the
+//! internal credential the grants file carries — then reports the changes as
+//! a [`SyncRequest`] to `POST /v1/memory-stores/<store>:sync` through the API
+//! proxy on port [`ports::API`], which adds the task token. Reports are split
+//! at [`MAX_SYNC_CHANGES`]; a successful report replaces the in-memory
 //! baseline, so the next tick reports only new changes. Failures are per
 //! mount and never fatal: a failed upload or report leaves the baseline
 //! alone and the next sync retries it. A request that gets no answer within
@@ -232,16 +232,18 @@ impl Syncer {
         if changes.is_empty() {
             return Ok(());
         }
+        let token = self.config.token.expose();
+
         for change in &changes {
             let key = format!("{}{}", mount.prefix, change.path);
             let url = object_url(&self.config.bucket, &key)?;
             if change.deleted {
-                delete_object(url).await?;
+                delete_object(url, token).await?;
                 result.deleted += 1;
             } else {
                 let bytes = std::fs::read(dir.join(&change.path))
                     .map_err(|error| format!("reading {}: {error}", change.path))?;
-                put_object(url, bytes).await?;
+                put_object(url, bytes, token).await?;
                 result.uploaded += 1;
             }
         }
@@ -452,11 +454,13 @@ fn object_url(bucket: &str, key: &str) -> Result<url::Url, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `PUT`s one document body to its live key through the S3 proxy.
-async fn put_object(url: url::Url, bytes: Vec<u8>) -> Result<(), String> {
+/// `PUT`s one document body to its live key through the S3 proxy, presenting
+/// the sync's internal credential the agent process cannot use (§11c.3).
+async fn put_object(url: url::Url, bytes: Vec<u8>, token: &str) -> Result<(), String> {
     let response = sync_client()
         .put(url.clone())
         .header(header::CONTENT_TYPE, DOC_CONTENT_TYPE)
+        .header(crate::s3::SYNC_HEADER, token)
         .body(bytes)
         .send()
         .await
@@ -470,10 +474,12 @@ async fn put_object(url: url::Url, bytes: Vec<u8>) -> Result<(), String> {
     }
 }
 
-/// `DELETE`s one live key through the S3 proxy.
-async fn delete_object(url: url::Url) -> Result<(), String> {
+/// `DELETE`s one live key through the S3 proxy, presenting the sync's
+/// internal credential (§11c.3).
+async fn delete_object(url: url::Url, token: &str) -> Result<(), String> {
     let response = sync_client()
         .delete(url.clone())
+        .header(crate::s3::SYNC_HEADER, token)
         .send()
         .await
         .map_err(|error| format!("deleting {url}: {error}"))?;

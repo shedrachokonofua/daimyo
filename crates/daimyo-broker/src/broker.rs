@@ -719,7 +719,9 @@ async fn org_bucket(conn: &mut PgConnection, org: &OrgName) -> Result<Option<Str
 /// `<self>` expands to the task's own `agents/<agent>/`, `tasks/<id>/` and,
 /// for a session turn, `sessions/<id>/`. `<owner>` expands to the creating
 /// caller's `users/<sub>/`. A prefix that names an unknown placeholder, or
-/// that is not a §11c.1 prefix once resolved, is refused.
+/// that is not a §11c.1 prefix once resolved, is refused — and so is one
+/// under `memory/`, which the agent-facing S3 endpoint never grants (§11c.3):
+/// a mounted store is written back only by the sidecar's sync.
 fn resolve_s3_prefixes(
     prefixes: &[daimyo_types::crd::S3Prefix],
     task: &TaskContext,
@@ -739,6 +741,11 @@ fn resolve_s3_prefixes(
         for one in expand_prefix(&prefix.prefix, task, owner)? {
             daimyo_types::files::normalize(&one)
                 .map_err(|err| format!("prefix {one:?} is not a valid object prefix: {err}"))?;
+            if one.starts_with("memory/") {
+                return Err(format!(
+                    "prefix {one:?} is a memory store: the agent-facing s3 endpoint never grants memory (§11c.3)"
+                ));
+            }
             if !daimyo_types::files::PREFIXES
                 .iter()
                 .any(|root| one.starts_with(root))

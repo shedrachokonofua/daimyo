@@ -5,6 +5,11 @@
 //! is allowed, re-signs it with the server-held credential and streams it to
 //! the org bucket. A request outside the grant is a 403 S3 `AccessDenied`
 //! and is never forwarded.
+//!
+//! `memory/` is never one of those prefixes, read or write (§11c.3): the
+//! agent's only memory write path is its mounted `/memory/<store>/`, whose
+//! changes the sidecar's sync writes back on the same endpoint under an
+//! internal credential the agent process cannot use.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -13,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use daimyo_types::crd::{S3Access, S3Prefix};
 use daimyo_types::grants::SecretString;
+use daimyo_types::memory::MemorySync;
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use hyper::body::{Body, Incoming};
@@ -50,9 +56,13 @@ enum Denial {
 }
 
 /// Handles one request on the `s3` port: authorize, re-sign, forward.
+///
+/// `memory` is the pod's sync section when it mounts stores (§11c.3): it is
+/// the only key that opens `memory/` on this endpoint.
 pub async fn forward(
     route: &ProxyRoute,
     s3: &S3Route,
+    memory: Option<&MemorySync>,
     clients: &Clients,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
@@ -65,7 +75,7 @@ pub async fn forward(
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    let decided = match authorize(s3, &method, host, &path, &query, request.headers()) {
+    let decided = match authorize(s3, memory, &method, host, &path, &query, request.headers()) {
         Ok(target) => target,
         Err(_denial) => {
             record(&method, &path, StatusCode::FORBIDDEN, 0, started);
@@ -157,9 +167,12 @@ struct Target {
 }
 
 /// Decides a request: the bucket must be the org bucket and the key must sit
-/// inside a granted prefix with enough access (§11c.2).
+/// inside a granted prefix with enough access (§11c.2) — except under
+/// `memory/`, which no grant ever covers and the sidecar's own sync opens
+/// with its internal credential (§11c.3).
 fn authorize(
     s3: &S3Route,
+    memory: Option<&MemorySync>,
     method: &Method,
     host: Option<&str>,
     path: &str,
@@ -180,7 +193,7 @@ fn authorize(
     let operation = operation(method, query);
     let write = operation.writes();
     if let Some(source) = copy_source(headers)? {
-        authorize_copy_source(s3, &source)?;
+        authorize_copy_source(s3, memory, &source, headers)?;
     }
     if key.is_empty() {
         // A bucket-level list names its prefix as the client sent it. A list
@@ -190,15 +203,15 @@ fn authorize(
             Some(raw) => query_decode(raw).ok_or(Denial::Unsupported)?,
             None => String::new(),
         };
-        return if listable(s3, &prefix, write) {
+        return if listable(s3, memory, headers, &prefix, write) {
             Ok(Target { key, write })
         } else {
             Err(Denial::OutsidePrefix)
         };
     }
     let key = daimyo_types::files::normalize(&key).map_err(|_| Denial::OutsidePrefix)?;
-    if !granted(s3, &key, write) {
-        return Err(if write && granted(s3, &key, false) {
+    if !granted(s3, memory, headers, &key, write) {
+        return Err(if write && granted(s3, memory, headers, &key, false) {
             Denial::ReadOnly
         } else {
             Denial::OutsidePrefix
@@ -223,9 +236,15 @@ fn copy_source(headers: &HeaderMap) -> Result<Option<String>, Denial> {
 }
 
 /// A copy reads its source, so the source must be an object of this bucket
-/// inside a granted prefix with read access (§11c.2). A source that names a
-/// version, or that the decoding changes, is refused.
-fn authorize_copy_source(s3: &S3Route, source: &str) -> Result<(), Denial> {
+/// inside a granted prefix with read access (§11c.2), or inside a mounted
+/// store's prefix under the sync's internal credential (§11c.3). A source
+/// that names a version, or that the decoding changes, is refused.
+fn authorize_copy_source(
+    s3: &S3Route,
+    memory: Option<&MemorySync>,
+    source: &str,
+    headers: &HeaderMap,
+) -> Result<(), Denial> {
     if source.contains('?') {
         return Err(Denial::Unsupported);
     }
@@ -237,7 +256,7 @@ fn authorize_copy_source(s3: &S3Route, source: &str) -> Result<(), Denial> {
         return Err(Denial::Unsupported);
     }
     let key = daimyo_types::files::normalize(&key).map_err(|_| Denial::OutsidePrefix)?;
-    if granted(s3, &key, false) {
+    if granted(s3, memory, headers, &key, false) {
         Ok(())
     } else {
         Err(Denial::OutsidePrefix)
@@ -245,7 +264,20 @@ fn authorize_copy_source(s3: &S3Route, source: &str) -> Result<(), Denial> {
 }
 
 /// Whether `key` sits inside some granted prefix with enough access.
-fn granted(s3: &S3Route, key: &str, write: bool) -> bool {
+///
+/// A key under `memory/` is never inside a granted one: the memory stores are
+/// the sidecar's sync's alone, so a memory key is decided by the credential
+/// instead (§11c.3).
+fn granted(
+    s3: &S3Route,
+    memory: Option<&MemorySync>,
+    headers: &HeaderMap,
+    key: &str,
+    write: bool,
+) -> bool {
+    if is_memory_key(key) {
+        return sync_granted(memory, headers, key, write);
+    }
     s3.prefixes.iter().any(|prefix| {
         let enough = !write || matches!(prefix.access, S3Access::Write);
         enough && daimyo_types::files::key_within(key, &prefix.prefix)
@@ -253,11 +285,60 @@ fn granted(s3: &S3Route, key: &str, write: bool) -> bool {
 }
 
 /// Whether a bucket-level request on `prefix` stays inside a granted directory
-/// with enough access. A list reads, and `write` includes `read`.
-fn listable(s3: &S3Route, prefix: &str, write: bool) -> bool {
+/// with enough access, or inside a mounted store's directory under the sync's
+/// internal credential. A list reads, and `write` includes `read`.
+fn listable(
+    s3: &S3Route,
+    memory: Option<&MemorySync>,
+    headers: &HeaderMap,
+    prefix: &str,
+    write: bool,
+) -> bool {
+    if !prefix.is_empty() && is_memory_key(prefix) {
+        return sync_granted(memory, headers, prefix, write);
+    }
     s3.prefixes.iter().any(|grant| {
         let enough = !write || matches!(grant.access, S3Access::Write);
         enough && daimyo_types::files::prefix_within(prefix, &grant.prefix)
+    })
+}
+
+/// The header the sidecar's own sync adds to its S3 requests (§11c.3).
+///
+/// The grants file carrying the token is mounted only in the sidecar
+/// container, so the agent process cannot learn it: the endpoint an agent
+/// reaches on 127.0.0.1:15007 therefore never opens `memory/`, whatever the
+/// sidecar's own traffic is allowed to do.
+pub(crate) const SYNC_HEADER: HeaderName = HeaderName::from_static("x-daimyo-memory-sync");
+
+/// Whether `key` addresses the `memory/` prefix of the org layout (§11c.1).
+fn is_memory_key(key: &str) -> bool {
+    key == "memory" || key.starts_with("memory/")
+}
+
+/// Whether the sync's internal credential opens `key` (§11c.3).
+///
+/// The credential is the grants file's memory section itself: it opens a
+/// mount's prefix at the mount's access — a `write` mount is the only one
+/// the sync ever writes, and the version prefix it never covers, since the
+/// sync's mounts never fetch or report it. A caller who presents no token, a
+/// wrong one, or one the pod's grants do not carry opens nothing.
+fn sync_granted(memory: Option<&MemorySync>, headers: &HeaderMap, key: &str, write: bool) -> bool {
+    let Some(memory) = memory else {
+        return false;
+    };
+    let Some(presented) = headers
+        .get(&SYNC_HEADER)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    if presented != memory.token.expose() {
+        return false;
+    }
+    memory.mounts.iter().any(|mount| {
+        let enough = !write || mount.access.is_write();
+        enough && daimyo_types::files::key_within(key, &mount.prefix)
     })
 }
 
@@ -669,9 +750,11 @@ mod tests {
         }
     }
 
+    use daimyo_types::memory::{MemoryAccess, SyncMount};
+
     /// A path-style request with no copy source.
     fn decide(s3: &S3Route, method: &Method, path: &str, query: &str) -> Result<Target, Denial> {
-        authorize(s3, method, None, path, query, &HeaderMap::new())
+        authorize(s3, None, method, None, path, query, &HeaderMap::new())
     }
 
     /// A PUT of `/daimyo-qa/users/ada/dst.txt` copying from `source`.
@@ -680,12 +763,62 @@ mod tests {
         headers.insert(COPY_SOURCE, HeaderValue::from_str(source).unwrap());
         authorize(
             s3,
+            None,
             &Method::PUT,
             None,
             "/daimyo-qa/users/ada/dst.txt",
             "",
             &headers,
         )
+    }
+
+    /// A request of a pod whose grants carry `memory`, with `headers`.
+    fn decide_mounts(
+        s3: &S3Route,
+        memory: &MemorySync,
+        method: &Method,
+        path: &str,
+        query: &str,
+        headers: &HeaderMap,
+    ) -> Result<Target, Denial> {
+        authorize(s3, Some(memory), method, None, path, query, headers)
+    }
+
+    /// The headers the sync presents: its internal credential only.
+    fn sync_headers(memory: &MemorySync) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            SYNC_HEADER,
+            HeaderValue::from_str(memory.token.expose()).unwrap(),
+        );
+        headers
+    }
+
+    /// A grants file's memory section: one writable mount of `memory/notes/`.
+    fn memory_section() -> MemorySync {
+        MemorySync {
+            bucket: "daimyo-qa".to_owned(),
+            token: SecretString::new("sync-token"),
+            interval_secs: 60,
+            mounts: vec![SyncMount {
+                store: "notes".to_owned(),
+                dir: "/memory/notes".to_owned(),
+                access: MemoryAccess::Write,
+                prefix: "memory/notes/".to_owned(),
+                baseline: Vec::new(),
+            }],
+        }
+    }
+
+    /// An `s3` route that names the mount's prefix, as a grant that compiled
+    /// before the decision never to grant `memory/` would.
+    fn memory_granted_route() -> S3Route {
+        let mut route = route();
+        route.prefixes.push(S3Prefix {
+            prefix: "memory/notes/".to_owned(),
+            access: S3Access::Write,
+        });
+        route
     }
 
     #[test]
@@ -767,6 +900,7 @@ mod tests {
         for host in ["daimyo-qa.s3.local", "daimyo-qa.s3.local:15007"] {
             let target = authorize(
                 &route,
+                None,
                 &Method::PUT,
                 Some(host),
                 "/users/ada/notes.txt",
@@ -780,6 +914,7 @@ mod tests {
         for host in ["127.0.0.1:15007", "localhost:15007", "[::1]:15007"] {
             let target = authorize(
                 &route,
+                None,
                 &Method::PUT,
                 Some(host),
                 "/daimyo-qa/users/ada/notes.txt",
@@ -795,6 +930,7 @@ mod tests {
     fn a_virtual_hosted_request_for_another_bucket_is_refused() {
         let denial = authorize(
             &route(),
+            None,
             &Method::GET,
             Some("daimyo-other.s3.local"),
             "/users/ada/x",
@@ -813,6 +949,7 @@ mod tests {
         assert!(
             authorize(
                 &route,
+                None,
                 &Method::GET,
                 host,
                 "/users/ada/../../x",
@@ -823,6 +960,7 @@ mod tests {
         );
         let denial = authorize(
             &route,
+            None,
             &Method::GET,
             host,
             "/",
@@ -833,6 +971,7 @@ mod tests {
         assert_eq!(denial, Denial::OutsidePrefix);
         let target = authorize(
             &route,
+            None,
             &Method::GET,
             host,
             "/",
@@ -875,6 +1014,7 @@ mod tests {
         );
         let denial = authorize(
             &route,
+            None,
             &Method::PUT,
             None,
             "/daimyo-qa/projects/qa/copy.txt",
@@ -901,6 +1041,7 @@ mod tests {
         );
         let denial = authorize(
             &route(),
+            None,
             &Method::PUT,
             None,
             "/daimyo-qa/users/ada/dst.txt",
@@ -1040,6 +1181,211 @@ mod tests {
         assert_eq!(
             canonical_path("daimyo-test", "a/b-c_d.e~f"),
             "/daimyo-test/a/b-c_d.e~f"
+        );
+    }
+
+    /// The agent's S3 endpoint never opens `memory/`, read or write, even
+    /// when a grant names the prefix: a store's write-back path is the
+    /// sidecar's sync alone, under an internal credential (§11c.3).
+    #[test]
+    fn a_memory_key_is_refused_without_the_sync_credential() {
+        let mount = memory_granted_route();
+        let memory = memory_section();
+        for method in [&Method::PUT, &Method::DELETE, &Method::GET] {
+            let path = format!("/daimyo-qa/memory/notes/{method:?}.md");
+            assert_eq!(
+                decide(&mount, method, &path, "").unwrap_err(),
+                Denial::OutsidePrefix,
+                "{method} {path}"
+            );
+            // The agent's spelling of the sync's own request: no credential.
+            assert_eq!(
+                decide_mounts(&mount, &memory, method, &path, "", &HeaderMap::new()).unwrap_err(),
+                Denial::OutsidePrefix,
+                "{method} {path} without the credential"
+            );
+        }
+        // A list of the mounted store is the sync's too.
+        assert_eq!(
+            decide(
+                &mount,
+                &Method::GET,
+                "/daimyo-qa",
+                "list-type=2&prefix=memory/notes/"
+            )
+            .unwrap_err(),
+            Denial::OutsidePrefix
+        );
+        // A wrong credential opens nothing.
+        let mut wrong = HeaderMap::new();
+        wrong.insert(SYNC_HEADER, HeaderValue::from_static("not-the-token"));
+        assert_eq!(
+            decide_mounts(
+                &mount,
+                &memory,
+                &Method::PUT,
+                "/daimyo-qa/memory/notes/x.md",
+                "",
+                &wrong
+            )
+            .unwrap_err(),
+            Denial::OutsidePrefix
+        );
+    }
+
+    /// The credential opens exactly the mounted prefixes at their access, and
+    /// nothing else: version bodies and another store stay the engine's
+    /// alone, and a read mount is not writable even with it (§11c.3).
+    #[test]
+    fn the_sync_credential_opens_only_the_mount_prefixes() {
+        let mount = memory_granted_route();
+        let memory = memory_section();
+        let headers = sync_headers(&memory);
+        let decided = decide_mounts(
+            &mount,
+            &memory,
+            &Method::PUT,
+            "/daimyo-qa/memory/notes/x.md",
+            "",
+            &headers,
+        )
+        .unwrap();
+        assert_eq!(decided.key, "memory/notes/x.md");
+        assert!(decided.write);
+        assert!(
+            decide_mounts(
+                &mount,
+                &memory,
+                &Method::GET,
+                "/daimyo-qa/memory/notes/x.md",
+                "",
+                &headers
+            )
+            .is_ok()
+        );
+        assert!(
+            decide_mounts(
+                &mount,
+                &memory,
+                &Method::DELETE,
+                "/daimyo-qa/memory/notes/x.md",
+                "",
+                &headers
+            )
+            .is_ok()
+        );
+        assert!(
+            decide_mounts(
+                &mount,
+                &memory,
+                &Method::GET,
+                "/daimyo-qa",
+                "list-type=2&prefix=memory/notes/",
+                &headers
+            )
+            .is_ok()
+        );
+        // The version bodies and any other store stay closed to it.
+        for key in ["memory/.versions/notes/ab12", "memory/other/x.md"] {
+            let path = format!("/daimyo-qa/{key}");
+            assert_eq!(
+                decide_mounts(&mount, &memory, &Method::PUT, &path, "", &headers).unwrap_err(),
+                Denial::OutsidePrefix,
+                "{key}"
+            );
+            let listed = format!("list-type=2&prefix={key}/");
+            assert_eq!(
+                decide_mounts(
+                    &mount,
+                    &memory,
+                    &Method::GET,
+                    "/daimyo-qa",
+                    &listed,
+                    &headers
+                )
+                .unwrap_err(),
+                Denial::OutsidePrefix,
+                "listing {key}"
+            );
+        }
+        // A list one level above the mount's directory is refused too.
+        assert_eq!(
+            decide_mounts(
+                &mount,
+                &memory,
+                &Method::GET,
+                "/daimyo-qa",
+                "list-type=2&prefix=memory/",
+                &headers
+            )
+            .unwrap_err(),
+            Denial::OutsidePrefix
+        );
+        // A copy source under the mount is readable with it; one under the
+        // version prefix is not.
+        let mut source = HeaderMap::new();
+        source.insert(
+            COPY_SOURCE,
+            HeaderValue::from_static("/daimyo-qa/memory/notes/src.md"),
+        );
+        source.insert(
+            SYNC_HEADER,
+            HeaderValue::from_str(memory.token.expose()).unwrap(),
+        );
+        assert!(
+            authorize(
+                &mount,
+                Some(&memory),
+                &Method::PUT,
+                None,
+                "/daimyo-qa/memory/notes/dst.md",
+                "",
+                &source
+            )
+            .is_ok()
+        );
+        source.insert(
+            COPY_SOURCE,
+            HeaderValue::from_static("/daimyo-qa/memory/.versions/notes/ab12"),
+        );
+        assert!(
+            authorize(
+                &mount,
+                Some(&memory),
+                &Method::PUT,
+                None,
+                "/daimyo-qa/memory/notes/dst.md",
+                "",
+                &source
+            )
+            .is_err()
+        );
+        // A read-only mount reads with the credential but is never writable.
+        let mut read = memory_section();
+        read.mounts[0].access = MemoryAccess::Read;
+        let read_headers = sync_headers(&read);
+        assert!(
+            decide_mounts(
+                &mount,
+                &read,
+                &Method::GET,
+                "/daimyo-qa/memory/notes/x.md",
+                "",
+                &read_headers
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            decide_mounts(
+                &mount,
+                &read,
+                &Method::PUT,
+                "/daimyo-qa/memory/notes/x.md",
+                "",
+                &read_headers
+            )
+            .unwrap_err(),
+            Denial::ReadOnly
         );
     }
 }

@@ -189,7 +189,7 @@ pub async fn dispatch(
     for route in &listener.routes {
         // The `s3` grant decides and re-signs the request itself (§9.1).
         if let crate::config::PathRule::S3(s3) = &route.rule {
-            return crate::s3::forward(route, s3, clients, request).await;
+            return crate::s3::forward(route, s3, memory, clients, request).await;
         }
         if let Some(target) = route.rule.target(&path) {
             return forward(

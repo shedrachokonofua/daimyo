@@ -2053,17 +2053,9 @@ impl Guard {
         let operation = self.operation()?;
         // The session pod acts for the session's owner, so the task token's
         // chain names them: the file read rule (§11c.2) walks it to the
-        // caller the session was opened by. The same head names the session's
-        // `perUser` memory directories (§11c.3).
+        // caller the session was opened by.
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
-        let caller = act.chain().pop();
-        // Memory mounts are granted as `s3` prefixes exactly as for a task
-        // (§9.1, §11c.3).
-        let grants = crate::memory::with_memory_grants(
-            self.compiled.grants.clone(),
-            &self.compiled.memory,
-            caller.as_deref(),
-        );
+        let grants = self.compiled.grants.as_slice();
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
         let set = self
@@ -2073,7 +2065,7 @@ impl Guard {
                 &self.deps.store,
                 &context,
                 Some(self.row.owner.as_str()),
-                &grants,
+                grants,
                 &operation,
                 Some(act),
             )

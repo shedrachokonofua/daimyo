@@ -22,6 +22,7 @@ use daimyo_types::crd::{
 use daimyo_types::events::CloudEvent;
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId, TaskId};
+use daimyo_types::memory::{MemoryAccess, MemoryMount, MemoryScope};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::SessionState;
@@ -140,6 +141,18 @@ impl Harness {
         quota: u32,
         extra: Vec<GrantSpec>,
     ) -> Self {
+        Self::with_grants_and_mounts(idle, lifetime, quota, extra, Vec::new()).await
+    }
+
+    /// A harness whose agent's revision also carries `mounts` memory mounts
+    /// (§11c.3).
+    async fn with_grants_and_mounts(
+        idle: Duration,
+        lifetime: Duration,
+        quota: u32,
+        extra: Vec<GrantSpec>,
+        mounts: Vec<MemoryMount>,
+    ) -> Self {
         let owner_url = fresh_database().await;
         Store::migrate(&owner_url).await.expect("migrate");
         let store = Store::connect(
@@ -185,7 +198,7 @@ impl Harness {
         daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 1)
             .await
             .expect("org");
-        seed(&mut conn, &org, &project, idle, lifetime, extra).await;
+        seed(&mut conn, &org, &project, idle, lifetime, extra, mounts).await;
         conn.close().await.expect("close");
 
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
@@ -296,6 +309,7 @@ async fn seed(
     idle: Duration,
     lifetime: Duration,
     extra: Vec<GrantSpec>,
+    mounts: Vec<MemoryMount>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
         image: "registry.example/marrow@sha256:4f".to_owned(),
@@ -339,7 +353,7 @@ async fn seed(
         }),
         config_contents: json!({}),
         content_hash: "hash".into(),
-        memory: Vec::new(),
+        memory: mounts,
     };
     daimyo_store::agents::upsert(
         conn,
@@ -2554,6 +2568,7 @@ async fn a_renewal_keeps_the_journal_sink_and_the_memory_block() {
     .expect("journal sink");
     let memory: daimyo_types::memory::MemorySync = serde_json::from_value(json!({
         "bucket": "daimyo-acme",
+        "token": "sync-token",
         "intervalSecs": 60,
         "mounts": [{
             "store": "notes",
@@ -3874,6 +3889,91 @@ async fn a_session_grant_self_prefix_covers_the_sessions_workspace() {
     assert!(
         prefixes.contains(&format!("agents/{AGENT}/")),
         "{prefixes:?}"
+    );
+}
+
+/// Runs a session on an agent whose revision carries `mounts` memory mounts
+/// and, when given, one `s3` grant, until its pod launches: returns the
+/// session's id and every s3 prefix the pod was granted (§11c.3).
+async fn launched_mount_prefixes(
+    grant: Option<GrantSpec>,
+    mounts: Vec<MemoryMount>,
+) -> (SessionId, Vec<String>) {
+    let harness = Harness::with_grants_and_mounts(
+        Duration::from_secs(600),
+        Duration::from_secs(86_400),
+        5,
+        grant.into_iter().collect(),
+        mounts,
+    )
+    .await;
+    let backend = RecordingBackend::new();
+    // A memory mount is resolved at launch, so the engine needs the archive.
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        backend: backend.clone(),
+        broker: storage_broker(&harness),
+        // A memory mount is resolved at launch, so the engine needs the archive.
+        archive: Some(Arc::new(daimyo_archive::TaskArchive::new(
+            daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env()),
+        ))),
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg: harness.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let prefixes = backend
+        .specs()
+        .iter()
+        .flat_map(|spec| spec.grants.grants.iter())
+        .filter_map(|grant| match grant {
+            IssuedGrant::S3 { prefixes, .. } => Some(
+                prefixes
+                    .iter()
+                    .map(|one| one.prefix.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    (created.id, prefixes)
+}
+
+/// A memory mount grants no `s3` prefix: the agent-facing S3 endpoint never
+/// opens `memory/`, so a pod's only write-back path is its mounted directory,
+/// synced by the sidecar under the internal credential the agent cannot use
+/// (§11c.3, N3-01).
+#[tokio::test]
+async fn a_memory_mount_grants_no_s3_prefix() {
+    let mounts = vec![MemoryMount {
+        store: "notes".into(),
+        scope: MemoryScope::Shared,
+        access: MemoryAccess::Write,
+        description: None,
+    }];
+    // Without a declared s3 grant, none is minted for the mounts.
+    let (id, prefixes) = launched_mount_prefixes(None, mounts.clone()).await;
+    assert!(
+        prefixes.is_empty(),
+        "session {id} was granted memory prefixes: {prefixes:?}"
+    );
+    // A declared s3 grant keeps its own prefixes and gains no memory one.
+    let (id, prefixes) =
+        launched_mount_prefixes(Some(s3_grant("<self>", S3Access::Write)), mounts).await;
+    assert!(
+        !prefixes.iter().any(|one| one.starts_with("memory/")),
+        "session {id} was granted memory prefixes: {prefixes:?}"
     );
 }
 
