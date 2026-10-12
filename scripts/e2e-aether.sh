@@ -101,6 +101,81 @@ resolve_tag() { # <tag>
   printf '%s\n' "$full"
 }
 
+# Image digest of <repo> at <tag> (the strict form takes no main fallback).
+digest() { # <repo> <tag> [strict: no main fallback]
+  local repo="$1" tag="$2" rid
+  rid=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+    "projects/so%2Fdaimyo/registry/repositories?per_page=100" 2>/dev/null \
+    | python3 -c "
+import json, sys
+for r in json.load(sys.stdin):
+    if r['name'] == '$repo':
+        print(r['id'])
+        break
+")
+  local out
+  out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+    "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
+  if [ -z "$out" ] && [ -z "${3:-}" ]; then
+    # Image jobs are path-filtered and a superseded pipeline is canceled
+    # before `tag-unchanged` runs, so a commit may tag only the images it
+    # rebuilt. Fall back to the repo's `main` (its latest build) and say so.
+    # (The tag list is name-sorted, not by age: never pick from it.)
+    out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
+      "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/main" 2>/dev/null \
+      | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
+    log "WARN: $repo has no tag $tag; using its main tag instead"
+  fi
+  [ -n "$out" ] || { echo "no digest for $repo" >&2; return 1; }
+  printf '%s' "$out"
+}
+# The built-in workflow runner executes every script workflow (campaign 2 RD2-01),
+# so its image is pinned in config.harness.images like the harness kinds. It
+# resolves at --tag like the server and sidecar (main fallback). Prints the
+# `config.harness.images.workflow-runner=<image>` Helm value.
+runner_image_pin() { # <tag>
+  local d
+  d="$(digest daimyo-harness-workflow-runner "$1")" || return 1
+  printf '%s' "config.harness.images.workflow-runner=${REGISTRY}/daimyo-harness-workflow-runner@${d}"
+}
+# The M8 slot check (campaign 2 RD2-02). Fired slots come from the database, one
+# schedule fire row per slot. The server's daimyo_schedule_fires_total is a
+# per-process counter that restarts at zero with the server, so it is not read.
+m8_check_slots() { # <fires-log> <row-log> <kill-utc> <principal>
+  python3 - "$@" <<'EOF'
+import sys
+from datetime import datetime, timezone
+
+fires, row, kill_done, prin = sys.argv[1:5]
+rows = [line.split("|") for line in open(fires).read().splitlines() if line.strip()]
+assert len(rows) >= 3, f"expected >=3 fired slots, got {len(rows)}"
+slots = []
+for key, task, state, created, principal, kind, text in rows:
+    slot_text = key.rsplit("/", 1)[1]
+    slot = datetime.strptime(slot_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    created_at = datetime.strptime(created, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    assert principal == prin, f"{task}: principal {principal!r} != {prin!r}"
+    assert kind == "schedule", f"{task}: trigger kind {kind!r}"
+    rfc = slot.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    assert rfc in text, f"{task}: input {text!r} does not name its slot {rfc}"
+    late = (created_at - slot).total_seconds()
+    assert -5 <= late < 120, f"{task}: slot {slot_text} fired {late:.0f}s from its minute"
+    slots.append((slot, created_at, task, state))
+assert len({s for s, _, _, _ in slots}) == len(slots), "a slot fired twice"
+kill = datetime.strptime(kill_done, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+after = [t for _, c, t, _ in slots if c >= kill]
+assert after, "no task was created after the server came back"
+for s, c, t, state in sorted(slots):
+    print(f"slot {s:%H:%M:%S} task {t} state={state} created {c:%H:%M:%S} (+{(c - s).total_seconds():.0f}s)")
+last_slot, next_fire, paused, last_run = open(row).read().strip().split("|")
+newest = max(s for s, _, _, _ in slots)
+assert last_slot == f"{newest:%Y%m%dT%H%M%SZ}", f"row last_slot {last_slot!r} != newest slot"
+assert paused == "f", f"schedule is paused: {paused!r}"
+print(f"{len(slots)} slots on time, one task each, {len(after)} created after the kill")
+EOF
+}
+
 # The Org is deleted before its namespaces (campaign 2 S3-04). Its finalizer
 # (`daimyo.shdr.ch/org`) holds the delete until the controller sees the
 # confirmation annotation, and that controller runs in $SYS_NS: deleting the
@@ -251,38 +326,11 @@ trap teardown EXIT
 
 # --- 0. digests -------------------------------------------------------------
 log "resolving image digests for tag $TAG"
-digest() { # <repo> <tag> [strict: no main fallback]
-  local repo="$1" tag="$2" rid
-  rid=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-    "projects/so%2Fdaimyo/registry/repositories?per_page=100" 2>/dev/null \
-    | python3 -c "
-import json, sys
-for r in json.load(sys.stdin):
-    if r['name'] == '$repo':
-        print(r['id'])
-        break
-")
-  local out
-  out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-    "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/${tag}" 2>/dev/null \
-    | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
-  if [ -z "$out" ] && [ -z "${3:-}" ]; then
-    # Image jobs are path-filtered and a superseded pipeline is canceled
-    # before `tag-unchanged` runs, so a commit may tag only the images it
-    # rebuilt. Fall back to the repo's `main` (its latest build) and say so.
-    # (The tag list is name-sorted, not by age: never pick from it.)
-    out=$(GITLAB_HOST=gitlab.home.shdr.ch glab api \
-      "projects/so%2Fdaimyo/registry/repositories/${rid}/tags/main" 2>/dev/null \
-      | python3 -c "import json,sys; print(json.load(sys.stdin).get('digest') or '')")
-    log "WARN: $repo has no tag $tag; using its main tag instead"
-  fi
-  [ -n "$out" ] || { echo "no digest for $repo" >&2; return 1; }
-  printf '%s' "$out"
-}
 SERVER_DIGEST="$(digest daimyo-server "$TAG")"
 SIDECAR_DIGEST="$(digest daimyo-sidecar "$TAG")"
 CTL_DIGEST="$(digest daimyoctl "$TAG")"
 ECHO_DIGEST="$(digest echo-agent "$TAG")"
+RUNNER_PIN="$(runner_image_pin "$TAG")"
 OLD_SERVER_DIGEST=""
 OLD_SIDECAR_DIGEST=""
 if [ -n "$HELM_FROM" ]; then
@@ -294,7 +342,9 @@ SERVER_IMAGE="${REGISTRY}/daimyo-server@${SERVER_DIGEST}"
 SIDECAR_IMAGE="${REGISTRY}/daimyo-sidecar@${SIDECAR_DIGEST}"
 CTL_IMAGE="${REGISTRY}/daimyoctl@${CTL_DIGEST}"
 ECHO_IMAGE="${REGISTRY}/echo-agent@${ECHO_DIGEST}"
-HARNESS_SETS=()
+# The built-in workflow runner runs every script workflow (RD2-01): pin it like the server.
+HARNESS_SETS=(--set "$RUNNER_PIN")
+log "workflow-runner: ${RUNNER_PIN#*=}"
 for pin in ${HARNESS_PINS[@]+"${HARNESS_PINS[@]}"}; do
   kind="${pin%%=*}"
   htag="${pin#*=}"
@@ -961,14 +1011,6 @@ print(urllib.request.urlopen(req, timeout=10).read().decode())
 ' "http://${API_SVC}:80" "$1" "$2" "$CLI_TOKEN"
 }
 
-# An unauthenticated GET on the metrics port (Q7), from the issuer pod.
-metrics_get() { # <path>
-  "${KUBECTL[@]}" -n "$SYS_NS" exec "$ISSUER_POD" -- python3 -c '
-import sys, urllib.request
-print(urllib.request.urlopen(sys.argv[1] + sys.argv[2], timeout=10).read().decode())
-' "http://${API_SVC}:9090" "$1"
-}
-
 # The store, as the dev Postgres superuser (the e2e install's own database).
 psql_q() { # <sql>
   "${KUBECTL[@]}" -n "$SYS_NS" exec "${PG_SVC}-0" -- psql -U daimyo -d daimyo -At -c "$1"
@@ -1283,50 +1325,7 @@ if [ "$M8" -eq 1 ]; then
   cat "$WORK/sched-fires.log" >&2
   psql_q "SELECT last_slot, next_fire_at, paused, last_run_id FROM schedules WHERE ${SCHED_WHERE}" > "$WORK/sched-row.log"
   cat "$WORK/sched-row.log" >&2
-  metrics_get /metrics | grep "^daimyo_schedule_" > "$WORK/sched-metrics.log" || true
-  cat "$WORK/sched-metrics.log" >&2
-  python3 - "$WORK/sched-fires.log" "$WORK/sched-row.log" "$WORK/sched-metrics.log" "$KILL_DONE" "$SCHED_PRIN" <<'EOF'
-import sys
-from datetime import datetime, timezone
-
-fires, row, metrics, kill_done, prin = sys.argv[1:6]
-rows = [line.split("|") for line in open(fires).read().splitlines() if line.strip()]
-assert len(rows) >= 3, f"expected >=3 fired slots, got {len(rows)}"
-slots = []
-for key, task, state, created, principal, kind, text in rows:
-    slot_text = key.rsplit("/", 1)[1]
-    slot = datetime.strptime(slot_text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-    created_at = datetime.strptime(created, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
-    assert principal == prin, f"{task}: principal {principal!r} != {prin!r}"
-    assert kind == "schedule", f"{task}: trigger kind {kind!r}"
-    rfc = slot.strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    assert rfc in text, f"{task}: input {text!r} does not name its slot {rfc}"
-    late = (created_at - slot).total_seconds()
-    assert -5 <= late < 120, f"{task}: slot {slot_text} fired {late:.0f}s from its minute"
-    slots.append((slot, created_at, task, state))
-assert len({s for s, _, _, _ in slots}) == len(slots), "a slot fired twice"
-kill = datetime.strptime(kill_done, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
-after = [t for _, c, t, _ in slots if c >= kill]
-assert after, "no task was created after the server came back"
-for s, c, t, state in sorted(slots):
-    print(f"slot {s:%H:%M:%S} task {t} state={state} created {c:%H:%M:%S} (+{(c - s).total_seconds():.0f}s)")
-last_slot, next_fire, paused, last_run = open(row).read().strip().split("|")
-newest = max(s for s, _, _, _ in slots)
-assert last_slot == f"{newest:%Y%m%dT%H%M%SZ}", f"row last_slot {last_slot!r} != newest slot"
-assert paused == "f", f"schedule is paused: {paused!r}"
-mtext = open(metrics).read()
-if not mtext.strip():
-    print("WARN: the metrics scrape came back empty; skipping the metric assertion")
-else:
-    fired = sum(
-        int(float(line.rsplit(" ", 1)[1]))
-        for line in mtext.splitlines()
-        if line.startswith("daimyo_schedule_fires_total") and 'result="fired"' in line
-    )
-    assert fired >= len(slots), f"metrics fired={fired} < {len(slots)} fired slots"
-    print(f'metrics: daimyo_schedule_fires_total{{result="fired"}} = {fired}')
-print(f"{len(slots)} slots on time, one task each, {len(after)} created after the kill")
-EOF
+  m8_check_slots "$WORK/sched-fires.log" "$WORK/sched-row.log" "$KILL_DONE" "$SCHED_PRIN"
 
   # 13b. Pause, run-now and resume through the API (§12.6). Pausing first
   # freezes next_fire_at, so "run-now does not move it" is checkable.

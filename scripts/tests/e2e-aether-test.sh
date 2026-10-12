@@ -7,6 +7,10 @@
 #     a bounded wait, and its finalizer is removed by hand only for an Org of
 #     this install whose controller is gone (S3-04), against a fake kubectl;
 #   - run_sandbox_pods: only this run's sandbox is picked (G-N5).
+#   - runner_image_pin: the built-in workflow runner is pinned at --tag, with the
+#     main fallback (campaign 2 RD2-01);
+#   - m8_check_slots: the M8 fired slots are counted from the database rows, not the
+#     server's per-process metrics (campaign 2 RD2-02).
 #
 #   bash scripts/tests/e2e-aether-test.sh
 set -euo pipefail
@@ -27,6 +31,7 @@ RELEASE="daimyo-e2e-$ID"
 FULLNAME="$RELEASE"
 KUBECTL=(kubectl --context ctx)
 ROOT="$work/repo"
+REGISTRY="registry.test/so/daimyo"
 log() { printf 'log: %s\n' "$*" >&2; }
 # shellcheck source=/dev/null
 source "$work/lib.sh"
@@ -168,6 +173,56 @@ else bad "sandbox: want '01BBB sb-new', got '$got'"; fi
 got="$(run_sandbox_pods /dev/null < "$work/pods.json")"
 if [ "$got" = "$(printf '01AAA sb-old\n01BBB sb-new')" ]; then pass "sandbox: empty baseline lists every sandbox"
 else bad "sandbox: empty baseline got '$got'"; fi
+# --- 4. workflow-runner image pin (campaign 2 RD2-01) -------------------------------
+# The fake glab serves one registry repo (id 7, the runner). Tag FAKE_TAG has digest
+# sha256:2222, `main` has sha256:1111 (no main at all when FAKE_NO_MAIN=1).
+mkdir -p "$work/bin"
+cat > "$work/bin/glab" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *"repositories?per_page=100"*) echo '[{"id": 7, "name": "daimyo-harness-workflow-runner"}]' ;;
+  *"repositories/7/tags/main"*)
+    if [ "${FAKE_NO_MAIN:-0}" = 1 ]; then echo '{}'; else echo '{"digest": "sha256:1111"}'; fi ;;
+  *"repositories/7/tags/${FAKE_TAG}"*) echo '{"digest": "sha256:2222"}' ;;
+  *) echo '{}' ;;
+esac
+FAKE
+chmod +x "$work/bin/glab"
+export PATH="$work/bin:$PATH"
+runner_at_tag="config.harness.images.workflow-runner=${REGISTRY}/daimyo-harness-workflow-runner@sha256:2222"
+runner_at_main="config.harness.images.workflow-runner=${REGISTRY}/daimyo-harness-workflow-runner@sha256:1111"
+got="$( export FAKE_TAG="$full"; runner_image_pin "$full" 2>"$work/pin.err")" || got=""
+if [ "$got" = "$runner_at_tag" ]; then pass "runner: pinned to the digest of its image at --tag"
+else bad "runner: want '$runner_at_tag', got '$got'"; fi
+got="$( export FAKE_TAG=none; runner_image_pin deadbeef 2>"$work/pin.err")" || got=""
+if [ "$got" = "$runner_at_main" ] && grep -q 'has no tag deadbeef; using its main tag' "$work/pin.err"; then
+  pass "runner: a tag without the runner image falls back to main, with a warning"
+else bad "runner: main fallback got '$got': $(cat "$work/pin.err")"; fi
+if ( export FAKE_TAG=none FAKE_NO_MAIN=1; runner_image_pin deadbeef ) >/dev/null 2>&1; then
+  bad "runner: a pin with no digest anywhere succeeded"
+else pass "runner: no digest anywhere fails the pin"; fi
+# --- 5. M8 fired slots from the database (campaign 2 RD2-02) ------------------------
+# Three slots fired on time across a server kill. The server's counter restarts at
+# zero with it, so no metrics are an input: the check reads only the fire rows and
+# the schedule row.
+m8="$work/m8"
+mkdir -p "$m8"
+prin="schedule:e2etest/agent/ticker/every-minute"
+cat > "$m8/fires.log" <<FIRES
+schedule/agent/ticker/every-minute/20261011T025000Z|t-1|succeeded|20261011025002|$prin|schedule|{"at": "2026-10-11T02:50:00+00:00"}
+schedule/agent/ticker/every-minute/20261011T025100Z|t-2|succeeded|20261011025102|$prin|schedule|{"at": "2026-10-11T02:51:00+00:00"}
+schedule/agent/ticker/every-minute/20261011T025200Z|t-3|succeeded|20261011025202|$prin|schedule|{"at": "2026-10-11T02:52:00+00:00"}
+FIRES
+echo "20261011T025200Z|2026-10-11 02:53:00|f|01RUN" > "$m8/row.log"
+if m8_check_slots "$m8/fires.log" "$m8/row.log" 20261011T025030 "$prin" > "$m8/out" 2>&1; then
+  pass "m8: three slots across a kill pass on the database rows alone"
+else bad "m8: three healthy slots across a kill failed: $(cat "$m8/out")"; fi
+head -n 2 "$m8/fires.log" > "$m8/two.log"
+echo "20261011T025100Z|2026-10-11 02:53:00|f|01RUN" > "$m8/row2.log"
+if m8_check_slots "$m8/two.log" "$m8/row2.log" 20261011T025030 "$prin" > "$m8/out" 2>&1; then
+  bad "m8: two fired slots passed the three-slot check"
+else pass "m8: fewer than three fired slots fail the check"; fi
+
 
 if [ "$failures" -ne 0 ]; then
   printf '%s e2e-aether helper test(s) failed\n' "$failures" >&2
