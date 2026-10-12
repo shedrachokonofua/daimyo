@@ -275,6 +275,37 @@ async fn an_allowlist_refuses_every_other_port() {
     shutdown.cancel();
 }
 
+/// `localhost` dev servers often bind only the IPv6 loopback (Node resolves
+/// `localhost` to `::1` first, so Vite listens on `[::1]`): the tunnel still
+/// reaches them.
+#[tokio::test]
+async fn a_server_bound_only_to_the_ipv6_loopback_is_reached() {
+    let listener = TcpListener::bind("[::1]:0")
+        .await
+        .expect("an IPv6 loopback");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = tcp.write_all(b"from-ipv6").await;
+        }
+    });
+    let mut server = FakeServer::start(false).await;
+    let shutdown = start_client(&server, None);
+    until_controls(&server, 1).await;
+    server.open(STREAM_ID, port);
+    let (_, mut data) = server
+        .opened_data(Duration::from_secs(5))
+        .await
+        .expect("the client relays to [::1]");
+    let greeting = tokio::time::timeout(Duration::from_secs(5), data.next())
+        .await
+        .expect("bytes in time")
+        .expect("a frame")
+        .expect("a good frame");
+    assert_eq!(greeting, Message::Binary(b"from-ipv6".to_vec().into()));
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn a_port_nothing_listens_on_is_unreachable() {
     let mut server = FakeServer::start(false).await;

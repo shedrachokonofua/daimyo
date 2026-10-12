@@ -567,7 +567,7 @@ A `tunnel` grant lets a browser session the task owns in an upstream service (De
 - **Control channel.** The sidecar opens a WebSocket to `url` with `Authorization: Bearer <task token>` and subprotocol `deskplane-tunnel.v1`, and reconnects with exponential backoff (0.5 s to 15 s plus jitter) until the sidecar stops or the token's `exp` passes.
 - **Opening a stream.** For each server frame `{"type":"open","id":"<id>","port":<port>}` the sidecar answers `{"type":"refused","id":"<id>","reason":…}` with:
   - `denied` for a platform port (`contract::ports::RESERVED`: the sidecar's 15000–15008 and the agent's 8080), and for a port outside the grant's `ports` allowlist when one is set;
-  - `unreachable` when 64 streams are already open, or when a TCP connect to `127.0.0.1:<port>` fails or exceeds 2 s.
+  - `unreachable` when 64 streams are already open, or when a TCP connect to the loopback at `<port>` fails or exceeds 2 s. The sidecar tries `127.0.0.1`, then `[::1]`: a dev server bound to `localhost` often listens on the IPv6 loopback only (Node resolves `localhost` to `::1` first).
 
   An `id` that is not 32 hex characters is ignored, so a server can never steer the data URL.
 - **Data channel.** Otherwise the sidecar dials `<url>/streams/<id>` (same bearer and subprotocol) and relays bytes between the TCP connection and binary WebSocket frames until either side closes, which closes the other.

@@ -5,11 +5,13 @@
 //! `deskplane-tunnel.v1`. For each `open {id, port}` the server sends, the
 //! sidecar either refuses (`denied` for the platform's own loopback ports or a
 //! port outside the grant's allowlist, `unreachable` when nothing answers or
-//! the stream cap is reached) or connects TCP to `127.0.0.1:<port>`, opens the
+//! the stream cap is reached) or connects TCP to the loopback (`127.0.0.1`,
+//! then `[::1]`, where `localhost` dev servers often bind) at that port, opens the
 //! data WebSocket `<control url>/streams/<id>`, and relays bytes both ways.
 //! Nothing ever connects into the pod; the agent just serves on loopback.
 
 use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +45,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(15);
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
-    /// Server → client: relay a new connection to `127.0.0.1:<port>`.
+    /// Server → client: relay a new connection to the loopback at `port`.
     Open {
         /// Stream id, 128-bit lowercase hex.
         id: String,
@@ -182,7 +184,13 @@ async fn accept(
     let permit = Arc::clone(streams)
         .try_acquire_owned()
         .map_err(|_| Refusal::Unreachable)?;
-    match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(("127.0.0.1", port))).await {
+    // Dev servers bind "localhost", which Node resolves to ::1 first (Vite
+    // listens on [::1] only): try both loopbacks, IPv4 then IPv6, in one budget.
+    let loopbacks = [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ];
+    match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&loopbacks[..])).await {
         Ok(Ok(tcp)) => Ok((tcp, permit)),
         _ => Err(Refusal::Unreachable),
     }
