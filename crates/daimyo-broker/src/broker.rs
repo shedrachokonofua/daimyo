@@ -576,7 +576,7 @@ async fn org_git_base_url(conn: &mut PgConnection, org: &OrgName) -> Result<Opti
         .and_then(serde_json::Value::as_str)
         .map(Url::parse)
         .transpose()
-        .map_err(|err| BrokerError::Model(format!("org git baseUrl does not parse: {err}")))?;
+        .map_err(|err| BrokerError::Grant(format!("org git baseUrl does not parse: {err}")))?;
     Ok(base)
 }
 
@@ -592,7 +592,7 @@ async fn org_tool_policies(conn: &mut PgConnection, org: &OrgName) -> Result<Vec
         return Ok(Vec::new());
     };
     serde_json::from_value(value.clone()).map_err(|err| {
-        BrokerError::Model(format!("org {org} spec.toolPolicies does not parse: {err}"))
+        BrokerError::Grant(format!("org {org} spec.toolPolicies does not parse: {err}"))
     })
 }
 
@@ -616,7 +616,7 @@ async fn revision_tool_policies(
         return Ok(Vec::new());
     };
     serde_json::from_value(value.clone()).map_err(|err| {
-        BrokerError::Model(format!(
+        BrokerError::Grant(format!(
             "revision {} toolPolicies does not parse: {err}",
             task.revision
         ))
@@ -643,19 +643,19 @@ impl Broker {
         s3: &daimyo_types::crd::S3Grant,
     ) -> Result<IssuedGrant> {
         let storage = self.cfg.storage.as_ref().ok_or_else(|| {
-            BrokerError::Model(format!(
+            BrokerError::Grant(format!(
                 "grant {}: the server has no S3 credential to mint an s3 grant",
                 spec.name
             ))
         })?;
         let bucket = org_bucket(conn, &task.org).await?.ok_or_else(|| {
-            BrokerError::Model(format!(
+            BrokerError::Grant(format!(
                 "grant {}: org {} has no storage bucket",
                 spec.name, task.org
             ))
         })?;
         let prefixes = resolve_s3_prefixes(&s3.prefixes, task, owner)
-            .map_err(|reason| BrokerError::Model(format!("grant {}: {reason}", spec.name)))?;
+            .map_err(|reason| s3_refusal(&spec.name, reason))?;
         Ok(IssuedGrant::S3 {
             name: spec.name.clone(),
             endpoint: storage.endpoint.clone(),
@@ -681,10 +681,10 @@ impl Broker {
         guard: Vec<InterruptedToolCall>,
     ) -> Result<JournalSink> {
         let storage = self.cfg.storage.as_ref().ok_or_else(|| {
-            BrokerError::Model("the server has no S3 credential to journal with".to_owned())
+            BrokerError::Grant("the server has no S3 credential to journal with".to_owned())
         })?;
         let bucket = org_bucket(conn, &context.org).await?.ok_or_else(|| {
-            BrokerError::Model(format!("org {} has no storage bucket", context.org))
+            BrokerError::Grant(format!("org {} has no storage bucket", context.org))
         })?;
         Ok(JournalSink {
             endpoint: storage.endpoint.clone(),
@@ -698,6 +698,11 @@ impl Broker {
             resume_guard: guard,
         })
     }
+}
+
+/// The refusal of the s3 grant `name`, named as the grant that failed.
+fn s3_refusal(name: &str, reason: String) -> BrokerError {
+    BrokerError::Grant(format!("grant {name}: {reason}"))
 }
 
 /// The org's bucket: `spec.storage.bucket` of the mirrored org row (§11c.1).
@@ -976,5 +981,40 @@ mod tests {
     fn an_org_or_harness_entry_carries_the_block() {
         assert!(carries_policy_block(&[entry("bash")], &[], &[]));
         assert!(carries_policy_block(&[], &[entry("web")], &[]));
+    }
+
+    /// P3-03: an s3 grant whose prefix does not resolve is refused as that
+    /// grant, not reported as a model gateway failure.
+    #[test]
+    fn an_invalid_s3_prefix_is_refused_as_the_grant_it_is() {
+        use daimyo_types::crd::{S3Access, S3Prefix};
+        use daimyo_types::ids::{AgentName, ProjectName, RevisionId};
+        use daimyo_types::task::{TriggerInfo, TriggerKind};
+        let task = TaskContext {
+            id: TaskId::generate(),
+            org: OrgName::new("seven30").expect("a valid org"),
+            project: ProjectName::new("marrow").expect("a valid project"),
+            agent: AgentName::new("marrow").expect("a valid agent"),
+            revision: RevisionId::new("r-1").expect("a valid revision"),
+            config_version: 1,
+            deadline: Utc::now(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            session: None,
+            resume: None,
+        };
+        let prefixes = [S3Prefix {
+            prefix: "agents/<self>/home/".to_owned(),
+            access: S3Access::Read,
+        }];
+        let reason =
+            resolve_s3_prefixes(&prefixes, &task, None).expect_err("the prefix is refused");
+        let error = s3_refusal("s3home", reason).to_string();
+        assert!(
+            error.starts_with(
+                "grant s3home: prefix \"agents/agents/marrow//home/\" is not a valid object prefix"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("model gateway"), "{error}");
     }
 }

@@ -9,6 +9,10 @@ pub enum BrokerError {
     /// The model gateway rejected a key create or delete.
     #[error("model gateway request failed: {0}")]
     Model(String),
+    /// A grant or journal sink the broker refuses to mint, or an org setting
+    /// one needs that does not parse. The message names the cause.
+    #[error("{0}")]
+    Grant(String),
 
     /// A task token could not be issued.
     #[error("task token could not be issued: {0}")]
