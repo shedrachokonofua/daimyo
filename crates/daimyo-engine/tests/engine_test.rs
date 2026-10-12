@@ -5386,6 +5386,11 @@ async fn a_presigned_put_accepts_exactly_the_declared_length() {
 async fn prefix_inputs_are_authorized_by_the_directory_they_name() {
     let harness = Harness::new(None).await;
     point_org_at_dev_bucket(&harness).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    daimyo_store::projects::upsert(&mut tx, ORG, PROJECT, &json!({}), 1)
+        .await
+        .expect("the project exists");
+    tx.commit().await.expect("committed");
     let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
     let principal = harness.principal();
     let input = |prefix: String| daimyo_types::files::FileInput {
@@ -5414,6 +5419,54 @@ async fn prefix_inputs_are_authorized_by_the_directory_they_name() {
             .expect_err("refused");
         assert_eq!(problem.kind, ProblemKind::PolicyDenied, "{prefix}");
     }
+}
+
+/// N3-02, N3-03: a prefix input under a project the org does not have is
+/// `invalid`, as an upload under it is. An engine-owned directory (`datasets/`,
+/// `agents/`, …) is `policy-denied` for a person, as its key is, and never
+/// `invalid`. A directory outside the §11c.1 prefixes is `invalid`.
+#[tokio::test]
+async fn prefix_inputs_refuse_unknown_projects_and_deny_engine_directories() {
+    let harness = Harness::new(None).await;
+    point_org_at_dev_bucket(&harness).await;
+    let admission = Admission::new(harness.deps_with_archive(Duration::from_secs(30)));
+    let principal = harness.principal();
+    let input = |prefix: &str| daimyo_types::files::FileInput {
+        key: None,
+        prefix: Some(prefix.to_owned()),
+        path: "in".to_owned(),
+    };
+    let admit = |prefix: &str| {
+        let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
+        request.files = vec![input(prefix)];
+        let admission = &admission;
+        let principal = &principal;
+        async move { admission.create_task(principal, &request).await }
+    };
+
+    let problem = admit("projects/nosuchproject/")
+        .await
+        .expect_err("a project the org does not have is refused");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput, "{problem:?}");
+    assert!(
+        problem
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("does not exist")),
+        "{problem:?}"
+    );
+
+    for prefix in ["datasets/", "agents/", "tasks/", "sessions/", "memory/"] {
+        let problem = admit(prefix)
+            .await
+            .expect_err("an engine-owned directory is refused");
+        assert_eq!(problem.kind, ProblemKind::PolicyDenied, "{prefix}");
+    }
+
+    let problem = admit("secret/")
+        .await
+        .expect_err("a directory outside the storage prefixes is refused");
+    assert_eq!(problem.kind, ProblemKind::InvalidInput, "secret/");
 }
 
 /// An empty prefix lists the files the caller may read, across pages, and

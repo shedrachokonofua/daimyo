@@ -768,12 +768,38 @@ fn unavailable(err: impl std::fmt::Display) -> Box<Problem> {
 
 /// The directory a prefix input names, with exactly one trailing `/`. A
 /// listing of `users/ada` must not reach `users/ada2/…`, so the list and the
-/// authorization both use the directory (§11c.2).
+/// authorization both use the directory (§11c.2). A directory outside the
+/// §11c.1 prefixes is `invalid`. An engine-owned one (`agents/`, `datasets/`,
+/// …) passes to authorization, which denies it as it denies its keys (N3-03).
 fn input_dir(prefix: &str) -> Result<String, Box<Problem>> {
-    let normalized = files::normalize(prefix).map_err(|err| invalid(err.to_string()))?;
-    let trimmed = normalized.trim_end_matches('/');
-    files::validate_key(trimmed).map_err(|err| invalid(err.to_string()))?;
-    Ok(format!("{trimmed}/"))
+    let normalized = files::normalize(prefix).map_err(|err| Box::new(invalid(err.to_string())))?;
+    let dir = format!("{}/", normalized.trim_end_matches('/'));
+    if !files::PREFIXES.iter().any(|known| dir.starts_with(known)) {
+        return Err(Box::new(invalid(format!(
+            "prefix {prefix} is outside the org's storage prefixes (§11c.1)"
+        ))));
+    }
+    Ok(dir)
+}
+
+/// Refuses a prefix input under a project the org does not have, as the upload
+/// path does (N3-02). Called after authorization, as the upload path orders it.
+async fn ensure_project(deps: &EngineDeps, org: &OrgName, dir: &str) -> Result<(), Problem> {
+    let project = files::key_project(dir);
+    if project.is_empty() {
+        return Ok(());
+    }
+    let mut tx = deps
+        .store
+        .engine_tx()
+        .await
+        .map_err(|err| *unavailable(err))?;
+    let found = daimyo_store::projects::get(&mut tx, org.as_str(), project)
+        .await
+        .map_err(|err| *unavailable(err))?;
+    found
+        .map(|_| ())
+        .ok_or_else(|| invalid(format!("project {project} does not exist in this org")))
 }
 
 /// Checks a task's or turn's file inputs before admission (§11c.2).
@@ -822,6 +848,7 @@ pub async fn check_inputs(
             (None, Some(prefix)) => {
                 let dir = input_dir(prefix).map_err(|err| *err)?;
                 authorize(deps, principal, org, &dir, Action::FileRead, None).await?;
+                ensure_project(deps, org, &dir).await?;
                 let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
                 while let Some(item) = listed.next().await {
                     let meta = item.map_err(|err| *unavailable(err))?;
