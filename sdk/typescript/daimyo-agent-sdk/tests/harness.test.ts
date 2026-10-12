@@ -292,7 +292,11 @@ describe("claude-code runner", () => {
       "TodoWrite,Skill,Bash,TaskOutput,TaskStop,Read,Write,Edit,Glob,Grep,NotebookEdit,WebFetch,WebSearch",
     );
     expect(flag(call.argv, "--allowedTools")?.split(",")).toContain("mcp__web");
-    expect(flag(call.argv, "--append-system-prompt")).toBe("You research topics and write cited reports.");
+    // The system prompt is read from a file: on the command line, an agent's
+    // own `pkill -f <word>` would match and kill the harness.
+    const systemPromptFile = flag(call.argv, "--append-system-prompt-file");
+    expect(readFileSync(systemPromptFile ?? "", "utf8")).toBe("You research topics and write cited reports.");
+    expect(call.argv.join(" ")).not.toContain("You research topics");
     expect(flag(call.argv, "--max-turns")).toBe("200");
     expect(call.argv).toContain("--strict-mcp-config");
     expect(call.argv).toContain("--no-session-persistence");
@@ -879,10 +883,13 @@ describe("codex and omp runners", () => {
       { type: "reasoning", text: "omp error: 503 upstream busy" },
     ]);
   });
-  test("omp: the system prompt is appended with --append-system-prompt", async () => {
+  test("omp: the system prompt is appended from a file, never on the command line", async () => {
     await run(agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp" }), { prompt: "hi" });
     const [call] = recorded();
-    expect(call?.argv).toContain("--append-system-prompt=You research topics and write cited reports.");
+    const appended = call?.argv.find((arg) => arg.startsWith("--append-system-prompt="));
+    const path = appended?.slice("--append-system-prompt=".length) ?? "";
+    expect(readFileSync(path, "utf8")).toBe("You research topics and write cited reports.");
+    expect(call?.argv.join(" ")).not.toContain("You research topics");
   });
 
   test("codex: an answer past maxTurns that fails the output schema ends the task with that answer", async () => {

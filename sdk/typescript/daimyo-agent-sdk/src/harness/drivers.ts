@@ -212,7 +212,9 @@ export function claudeGroupTools(config: HarnessConfig): string[] {
  * - Config: `CLAUDE_CONFIG_DIR` under the state dir (skills in its
  *   `skills/`, sessions in its `projects/`), `--setting-sources user` so a
  *   repository's `.claude/settings.json` cannot widen permissions, and
- *   `--strict-mcp-config` with only the granted servers.
+ *   `--strict-mcp-config` with only the granted servers. The system prompt
+ *   goes in a file (`--append-system-prompt-file`), never on the command
+ *   line, where the agent's own `pkill -f <word>` could match and kill it.
  * - Sessions: `--resume <session_id>`; one-shot tasks run with
  *   `--no-session-persistence`.
  * - Limits: `--max-turns` natively. A structured answer goes through the
@@ -223,6 +225,7 @@ export function claudeGroupTools(config: HarnessConfig): string[] {
 function claudeDriver(ctx: DriverContext): HarnessDriver {
   const home = join(ctx.stateDir, "claude");
   const mcpPath = join(ctx.stateDir, "claude-mcp.json");
+  const systemPromptPath = join(ctx.stateDir, "claude-system-prompt.md");
   const baseUrl = ctx.modelBaseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
   return {
     kind: "claude-code",
@@ -274,7 +277,10 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
       ];
       if (servers.length > 0) argv.push("--strict-mcp-config", "--mcp-config", mcpPath);
       else argv.push("--strict-mcp-config");
-      if (ctx.config.systemPrompt !== undefined) argv.push("--append-system-prompt", ctx.config.systemPrompt);
+      if (ctx.config.systemPrompt !== undefined) {
+        writeFileSync(systemPromptPath, ctx.config.systemPrompt);
+        argv.push("--append-system-prompt-file", systemPromptPath);
+      }
       if (ctx.config.maxTurns !== undefined) argv.push("--max-turns", String(ctx.config.maxTurns));
       if (turn.outputSchema !== undefined) argv.push("--json-schema", JSON.stringify(turn.outputSchema));
       if (turn.resume !== undefined) argv.push("--resume", turn.resume);
@@ -505,7 +511,8 @@ export const OMP_TOOL_GROUPS = {
  * provider on the sidecar's OpenAI-compatible chat completions API with
  * the agent's alias as its one model and a placeholder key), `mcp.json`
  * (the granted servers), and `skills/`. `--tools` enables the declared
- * groups, `--append-system-prompt` carries the system prompt, and
+ * groups, `--append-system-prompt` names a file holding the system prompt
+ * (kept off the command line, as for Claude Code), and
  * sessions live in `--session-dir` and resume with `--resume <id>`.
  *
  * omp has no turn limit: the runner counts model calls (`turn_start`; a
@@ -514,6 +521,7 @@ export const OMP_TOOL_GROUPS = {
  */
 function ompDriver(ctx: DriverContext): HarnessDriver {
   const agentDir = join(ctx.stateDir, "omp");
+  const systemPromptPath = join(ctx.stateDir, "omp-system-prompt.md");
   const sessionDir = join(agentDir, "sessions");
   // The extension ships with the SDK, so omp loads it straight from the
   // image; it reads the endpoint from `DAIMYO_PERMISSION_URL`.
@@ -561,7 +569,10 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         ctx.workspace,
       ];
       argv.push(...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]));
-      if (ctx.config.systemPrompt !== undefined) argv.push(`--append-system-prompt=${ctx.config.systemPrompt}`);
+      if (ctx.config.systemPrompt !== undefined) {
+        writeFileSync(systemPromptPath, ctx.config.systemPrompt);
+        argv.push(`--append-system-prompt=${systemPromptPath}`);
+      }
       // The permission extension decides every built-in call through the
       // sidecar's endpoint, so omp's own approval prompts never appear (§9.4).
       if (turn.permissionUrl !== undefined && tools.length > 0) argv.push("--extension", permissionExtension);
