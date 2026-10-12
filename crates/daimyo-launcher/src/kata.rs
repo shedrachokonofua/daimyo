@@ -451,6 +451,11 @@ impl KataPodBackend {
         let deadline = Instant::now() + budget;
         loop {
             let pending = match pods.get(&handle.pod).await {
+                // Deleted while waiting: its containers may still be exiting,
+                // but nothing can start on it, so the task is lost now (§8.7).
+                Ok(pod) if pod.metadata.deletion_timestamp.is_some() => {
+                    return Err(LaunchError::PodVanished(handle.pod.clone()));
+                }
                 Ok(pod) if pod_failed(&pod) => {
                     return Err(start_error(
                         handle,
@@ -464,8 +469,11 @@ impl KataPodBackend {
                     }
                     pod_pending(&pod)
                 }
-                // Created a moment ago; the apiserver may not list it yet.
-                Err(kube::Error::Api(status)) if status.is_not_found() => false,
+                // This start created the pod and a read after a successful
+                // create sees it, so a not-found answer means it is gone.
+                Err(kube::Error::Api(status)) if status.is_not_found() => {
+                    return Err(LaunchError::PodVanished(handle.pod.clone()));
+                }
                 Err(error) => return Err(LaunchError::Kubernetes(error)),
             };
             if Instant::now() >= deadline {

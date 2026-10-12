@@ -24,6 +24,11 @@ pub enum LaunchError {
     /// engine retries the launch with backoff until the task's deadline.
     #[error("no capacity for the task: {0}")]
     Capacity(String),
+    /// The task's pod disappeared while it was starting: deleted before it
+    /// became ready, or no longer listed. Nothing can start on it, so the
+    /// engine treats it as a lost pod at once.
+    #[error("the task's pod {0} disappeared before it became ready")]
+    PodVanished(String),
     /// The agent could not be reached for a readiness probe.
     #[error("agent readiness probe: {0}")]
     Probe(#[source] reqwest::Error),

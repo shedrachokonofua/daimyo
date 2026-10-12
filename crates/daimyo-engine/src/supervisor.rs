@@ -542,11 +542,11 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) -> Result<SuperviseOutcome, StepError> {
         let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
-            return self.lost_or_resume().await;
+            return self.lost_or_resume(None).await;
         };
         let url = match self.deps.backend.locate(&handle).await {
             Ok(Some(url)) => url,
-            Ok(None) => return self.lost_or_resume().await,
+            Ok(None) => return self.lost_or_resume(None).await,
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
@@ -566,7 +566,7 @@ impl Supervisor {
             Ok(stream) => stream,
             Err(err) => {
                 warn!(error = %err, "reattach failed; the instance is treated as gone");
-                return self.lost_or_resume().await;
+                return self.lost_or_resume(None).await;
             }
         };
         // The resubscribe's opening item is the replayed A2A task, already
@@ -580,13 +580,13 @@ impl Supervisor {
             let first = opened.next().await;
             let same = matches!(first, Some(Ok(StreamItem::Started { task_id: ref a2a_task_id })) if a2a_task_id == &recorded);
             if !same {
-                return self.fail_start("the backend instance was replaced").await;
+                return self.replaced_instance().await;
             }
             let Some(Ok(StreamItem::Started {
                 task_id: a2a_task_id,
             })) = first
             else {
-                return self.fail_start("the backend instance was replaced").await;
+                return self.replaced_instance().await;
             };
             let replayed: A2aStream = Box::pin(
                 futures::stream::iter(vec![Ok(StreamItem::Started {
@@ -667,7 +667,7 @@ impl Supervisor {
                         Some(Err(err)) => {
                             return self.stream_severed(err).await;
                         }
-                        None => return self.lost_or_resume().await,
+                        None => return self.lost_or_resume(None).await,
                     }
                 }
             }
@@ -692,15 +692,15 @@ impl Supervisor {
         let relayed = self.relayed;
         if self.reattached > 0 {
             warn!(error = %err, relayed, "stream failed; the instance is treated as gone");
-            return self.lost_or_resume().await;
+            return self.lost_or_resume(None).await;
         }
         if self.row.a2a_task_id.is_none() {
             warn!(error = %err, relayed, "stream failed before the A2A task id was recorded; the instance is treated as gone");
-            return self.lost_or_resume().await;
+            return self.lost_or_resume(None).await;
         }
         let alive = match self.row.backend_handle.clone().map(Handle) {
             Some(handle) => self.deps.backend.locate(&handle).await,
-            None => return self.lost_or_resume().await,
+            None => return self.lost_or_resume(None).await,
         };
         match alive {
             Ok(Some(_)) => {
@@ -710,7 +710,7 @@ impl Supervisor {
             }
             Ok(None) => {
                 warn!(error = %err, relayed, "stream failed and the instance is gone");
-                self.lost_or_resume().await
+                self.lost_or_resume(None).await
             }
             Err(locate_err) => Err(StepError::Failed(locate_err.to_string())),
         }
@@ -1177,10 +1177,15 @@ impl Supervisor {
     /// it `lost` (§8.5, §8.7). A durable task with budget left answers
     /// [`SuperviseOutcome::Resume`] for `run` to relaunch.
     ///
-    /// Only a confirmed-gone instance resumes — a live one whose stream broke
-    /// reattaches or ends `lost` exactly as before, so an agent is never
-    /// executed twice.
-    async fn lost_or_resume(&mut self) -> Result<SuperviseOutcome, StepError> {
+    /// `relaunch` names the relaunch that failed, when the loss is one: a task
+    /// with no spare budget then says why it ended instead of only that its pod
+    /// disappeared. Only a confirmed-gone instance resumes — a live one whose
+    /// stream broke reattaches or ends `lost` exactly as before, so an agent is
+    /// never executed twice.
+    async fn lost_or_resume(
+        &mut self,
+        relaunch: Option<String>,
+    ) -> Result<SuperviseOutcome, StepError> {
         if self.row.state == TaskState::Running
             && self
                 .compiled
@@ -1192,7 +1197,7 @@ impl Supervisor {
         {
             return Ok(SuperviseOutcome::Resume);
         }
-        self.lost().await
+        self.lost(relaunch).await
     }
 
     /// Whether the task's instance is gone, waiting out a pod still terminating
@@ -1445,10 +1450,10 @@ impl Supervisor {
     ///
     /// From `admitted` the only conforming route is through `starting`, so the
     /// engine takes ownership first and then reports the start failure.
-    async fn lost(&mut self) -> Result<SuperviseOutcome, StepError> {
+    async fn lost(&mut self, relaunch: Option<String>) -> Result<SuperviseOutcome, StepError> {
         match self.row.state {
             TaskState::Running => {
-                self.transition(TaskInput::PodGone, TaskPatch::default())
+                self.transition_noted(TaskInput::PodGone, TaskPatch::default(), relaunch)
                     .await?
             }
             TaskState::Canceling => {
@@ -1478,6 +1483,15 @@ impl Supervisor {
         &mut self,
         err: impl std::fmt::Display,
     ) -> Result<SuperviseOutcome, StepError> {
+        // A task that is already running has started once: a launch of it that
+        // fails is a relaunch (§8.7), and its pod never became the task's. That
+        // is the loss of the task's pod, so it takes the lost-or-resume decision
+        // a vanished pod gets, the failed attempt counted against the budget.
+        if self.row.state == TaskState::Running {
+            let message = format!("the relaunch of the task failed to start: {err}");
+            warn!(error = %err, "the task's relaunch failed to start");
+            return self.lost_or_resume(Some(message)).await;
+        }
         warn!(error = %err, "task failed to start");
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())
@@ -1490,6 +1504,16 @@ impl Supervisor {
         )
         .await?;
         Ok(SuperviseOutcome::Terminal(TaskState::Failed))
+    }
+
+    /// The recorded A2A task answers from another instance: the pod the task
+    /// ran on was replaced (§8.5). A running task has lost that pod; a starting
+    /// one never started.
+    async fn replaced_instance(&mut self) -> Result<SuperviseOutcome, StepError> {
+        if self.row.state == TaskState::Running {
+            return self.lost_or_resume(None).await;
+        }
+        self.fail_start("the backend instance was replaced").await
     }
 
     /// Applies one state-machine edge and persists it (§8.1).

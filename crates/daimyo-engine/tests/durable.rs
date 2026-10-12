@@ -2355,3 +2355,81 @@ async fn an_unreadable_session_journal_ends_the_turn_lost_and_the_session_cold()
     );
     assert!(rig.session_row(&created.id).await.pod_handle.is_none());
 }
+/// Starts an engine over `deps` on its own task.
+fn spawn_engine(deps: Arc<daimyo_engine::EngineDeps>) -> (JoinHandle<()>, CancellationToken) {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let handle = tokio::spawn(async move { Engine::new(deps).run(token).await });
+    (handle, shutdown)
+}
+
+/// A relaunch that fails to start is a pod loss at once: the replacement pod
+/// vanishes before it is ready, the task resumes again within its budget and
+/// completes (§8.7).
+#[tokio::test]
+async fn a_replacement_pod_lost_before_ready_resumes_again_within_budget() {
+    let rig = Rig::new(resume_durable(Some(2))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = spawn_engine(deps);
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend.fail_starts.store(1, Ordering::SeqCst);
+    rig.backend.kill(created.id.as_str());
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(
+        rig.backend.failed_starts.load(Ordering::SeqCst),
+        1,
+        "the first relaunch failed to start"
+    );
+    assert_eq!(
+        row.state,
+        TaskState::Succeeded,
+        "the second relaunch completes"
+    );
+    assert_eq!(row.resumes_used, 2, "the failed relaunch spent a resume");
+}
+
+/// The same loss at budget: the task ends `lost` at once, and the message
+/// names the relaunch that failed.
+#[tokio::test]
+async fn a_replacement_pod_lost_before_ready_at_budget_ends_lost_naming_the_relaunch() {
+    let rig = Rig::new(resume_durable(Some(1))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = spawn_engine(deps);
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend.fail_starts.store(1, Ordering::SeqCst);
+    rig.backend.kill(created.id.as_str());
+    let started = tokio::time::Instant::now();
+    let row = rig.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the loss is settled within seconds, not after a readiness timeout"
+    );
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert_eq!(row.resumes_used, 1, "no resume past the budget");
+    assert!(
+        row.failure_message.as_deref().is_some_and(
+            |message| message.contains("relaunch") && message.contains("failed to start")
+        ),
+        "{:?}",
+        row.failure_message
+    );
+}

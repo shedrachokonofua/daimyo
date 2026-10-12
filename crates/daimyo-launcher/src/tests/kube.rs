@@ -258,10 +258,18 @@ async fn a_ready_pod_is_located_by_its_ip() {
 #[tokio::test]
 async fn the_readiness_wait_ends_at_the_task_deadline() {
     let mut steps = creates();
-    steps.push(Step::Body(
-        StatusCode::OK,
-        serde_json::to_string(&pending_pod()).unwrap(),
-    ));
+    // The pod stays pending for the whole wait, as a real one does.
+    for _ in 0..2 {
+        steps.push(Step::Body(
+            StatusCode::OK,
+            serde_json::to_string(&pending_pod()).unwrap(),
+        ));
+    }
+    // The wait reads the pod at the start and once more at the deadline; the
+    // cleanup then deletes the pod, the Secret and the ConfigMap.
+    for _ in 0..3 {
+        steps.push(Step::Body(StatusCode::OK, status("Success", 200)));
+    }
     // The default start timeout is minutes; the deadline is a second away.
     let backend = KataPodBackend::new(scripted(steps), config());
     let mut spec = spec();
@@ -271,7 +279,49 @@ async fn the_readiness_wait_ends_at_the_task_deadline() {
         .await
         .expect("the wait ends at the deadline, not the start timeout")
         .unwrap_err();
-    assert!(matches!(error, LaunchError::Start { .. }), "{error}");
+    assert!(matches!(error, LaunchError::Capacity(_)), "{error}");
+}
+
+/// A pod deleted while the engine waits for its readiness is gone at once:
+/// the wait ends `PodVanished` within seconds, not at the start timeout (§8.7).
+#[tokio::test]
+async fn a_pod_deleted_while_waiting_for_readiness_is_gone_at_once() {
+    let mut steps = creates();
+    steps.push(Step::Body(
+        StatusCode::OK,
+        serde_json::to_string(&pending_pod()).unwrap(),
+    ));
+    // Then the pod is gone: the apiserver answers NotFound.
+    steps.push(not_found());
+    let backend = KataPodBackend::new(scripted(steps), config());
+    let started = std::time::Instant::now();
+    let mut spec = spec();
+    spec.deadline = chrono::Utc::now() + chrono::TimeDelta::seconds(60);
+    let error = tokio::time::timeout(Duration::from_secs(30), backend.start(&spec))
+        .await
+        .expect("the wait ends when the pod vanishes")
+        .unwrap_err();
+    assert!(matches!(error, LaunchError::PodVanished(_)), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A pod already marked for deletion while the engine waits is gone too.
+#[tokio::test]
+async fn a_pod_marked_for_deletion_while_waiting_is_gone_at_once() {
+    let mut steps = creates();
+    let mut terminating = serde_json::to_value(pending_pod()).unwrap();
+    terminating["metadata"]["deletionTimestamp"] = json!("2026-10-11T00:00:00Z");
+    steps.push(Step::Body(StatusCode::OK, terminating.to_string()));
+    let backend = KataPodBackend::new(scripted(steps), config());
+    let error = tokio::time::timeout(Duration::from_secs(30), backend.start(&spec()))
+        .await
+        .expect("the wait ends at once")
+        .unwrap_err();
+    assert!(matches!(error, LaunchError::PodVanished(_)), "{error}");
 }
 
 #[tokio::test]
