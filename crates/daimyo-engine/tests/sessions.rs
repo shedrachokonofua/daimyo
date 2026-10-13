@@ -4749,7 +4749,11 @@ async fn warming_a_cold_session_launches_one_pod_and_writes_no_turn() {
         .warm_session(&principal, &created.id)
         .await
         .expect("warmed");
-    assert_eq!(warmed.state, SessionState::Hot);
+    assert_eq!(warmed.view.state, SessionState::Hot);
+    assert!(
+        warmed.launched,
+        "a cold warm reports the cold->hot transition"
+    );
     let (engine, shutdown) = start(deps.clone());
     // Exactly one new launch, and it restores the saved workspace.
     until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
@@ -4829,7 +4833,8 @@ async fn warming_a_hot_session_launches_nothing_and_a_closed_one_conflicts() {
         .warm_session(&principal, &created.id)
         .await
         .expect("already hot");
-    assert_eq!(warmed.state, SessionState::Hot);
+    assert_eq!(warmed.view.state, SessionState::Hot);
+    assert!(!warmed.launched, "an already-hot warm launches nothing");
     assert!(
         backend.specs().is_empty(),
         "warming a hot session launches nothing itself: {:?}",
@@ -4877,7 +4882,11 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
         .warm_session(&principal, &created.id)
         .await
         .expect("warmed");
-    assert_eq!(warmed.state, SessionState::Hot);
+    assert_eq!(warmed.view.state, SessionState::Hot);
+    assert!(
+        warmed.launched,
+        "a cold warm reports the cold->hot transition"
+    );
     let warm_row = harness.row(&created.id).await;
     assert!(
         warm_row.last_activity_at > cold_at,
@@ -4910,10 +4919,14 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
     force_cold(&harness, &created.id).await;
     let starts_before_warm = backend.starts();
 
-    sessions
+    let warmed = sessions
         .warm_session(&principal, &created.id)
         .await
         .expect("warmed");
+    assert!(
+        warmed.launched,
+        "a cold warm reports the cold->hot transition"
+    );
     let (engine, shutdown) = start(deps.clone());
     until_starts(&backend, |starts| starts > starts_before_warm).await;
     // The warm launch is blocked in `start`; queue the message now.
@@ -4971,7 +4984,11 @@ async fn warming_while_a_pod_is_starting_launches_no_second_pod() {
         .warm_session(&principal, &created.id)
         .await
         .expect("warm while starting");
-    assert_eq!(warmed.state, SessionState::Hot);
+    assert_eq!(warmed.view.state, SessionState::Hot);
+    assert!(
+        !warmed.launched,
+        "warming while starting launches nothing new"
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(backend.starts(), 1, "no second launch while starting");
     backend.release();

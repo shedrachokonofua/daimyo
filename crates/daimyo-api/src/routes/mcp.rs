@@ -1818,11 +1818,11 @@ struct SessionWarmArgs {
 async fn session_warm(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionWarmArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let view = state
+    let warmed = state
         .sessions()
         .warm_session(principal, &args.session_id)
         .await?;
-    Ok(serde_json::to_value(&view).unwrap_or(Value::Null))
+    Ok(serde_json::to_value(&warmed.view).unwrap_or(Value::Null))
 }
 
 /// Parses an optional Kubernetes-style duration from a tool argument.

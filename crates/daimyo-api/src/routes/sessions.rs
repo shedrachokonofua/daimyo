@@ -527,22 +527,18 @@ pub async fn warm_session(
     let Some(session) = action_target(&session, ":warm") else {
         return crate::problem_response(not_found("session", session));
     };
-    // The status tells a cold start apart from a no-op: the engine view
-    // alone cannot (both say `hot`), so read the state first under the
-    // same `session::use` authorization the warm itself performs. A
-    // denied or missing session answers here exactly as it would there.
-    let was_hot = match state.sessions().get(&principal, &session).await {
-        Ok(view) => view.state == SessionState::Hot,
-        Err(problem) => return crate::problem_response(problem),
-    };
+    // The engine reports whether this call moved the session cold→hot,
+    // decided under the session row's lock: 202 for that transition,
+    // 200 for the already-hot no-op. Not-found and forbidden come from
+    // the engine's own load and `session::use` authorization.
     match state.sessions().warm_session(&principal, &session).await {
-        Ok(view) => {
-            let status = if was_hot {
-                StatusCode::OK
-            } else {
+        Ok(warmed) => {
+            let status = if warmed.launched {
                 StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
             };
-            (status, Json(session_doc(&view))).into_response()
+            (status, Json(session_doc(&warmed.view))).into_response()
         }
         Err(problem) => crate::problem_response(problem),
     }

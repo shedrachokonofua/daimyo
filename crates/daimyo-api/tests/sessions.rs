@@ -1289,7 +1289,9 @@ async fn warming_a_session_answers_accepted_then_ok_and_closed_conflicts() {
         "warm queues no turn"
     );
 
-    // Warming again is the hot no-op.
+    // Warming again is the hot no-op: the 202 above came from the engine
+    // reporting the cold->hot transition it made under the row lock, and
+    // this 200 from it reporting no transition (no route pre-read).
     let response = fixture
         .call(request(
             "POST",

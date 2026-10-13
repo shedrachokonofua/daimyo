@@ -188,6 +188,21 @@ pub struct TurnView {
     pub turn: u32,
 }
 
+/// The result of [`Sessions::warm_session`]: the session after the warm,
+/// and whether this call moved it `cold` → `hot`.
+///
+/// `launched` is decided under the session row's lock inside the warm,
+/// so it names exactly the transition this call made: `true` means the
+/// supervisor will launch (or is launching) a pod for a session that was
+/// cold, `false` means the session was already hot and nothing launched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warmed {
+    /// The session after the warm.
+    pub view: SessionView,
+    /// Whether this call moved the session from `cold` to `hot`.
+    pub launched: bool,
+}
+
 /// Filters for [`Sessions::list`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListSessions {
@@ -684,7 +699,7 @@ impl Sessions {
         &self,
         principal: &Principal,
         id: &SessionId,
-    ) -> Result<SessionView, Problem> {
+    ) -> Result<Warmed, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let mut row = load_row(&mut tx, id).await?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -709,13 +724,14 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(closed(id));
         }
-        if row.state == SessionState::Cold {
+        let launched = row.state == SessionState::Cold;
+        if launched {
             warm(&self.deps, &mut tx, &mut row).await?;
         }
         sessions::touch(&mut tx, id).await.map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        Ok(Warmed { view, launched })
     }
 }
 
