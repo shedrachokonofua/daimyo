@@ -3364,16 +3364,13 @@ mod tests {
 
     #[test]
     fn snapshot_results_parse_changed_file_counts() {
-        let result = super::snapshot_result(
-            br#"{"bytes":4,"sha256":"abc","changed_files":3}"#,
-        )
-        .unwrap();
+        let result =
+            super::snapshot_result(br#"{"bytes":4,"sha256":"abc","changed_files":3}"#).unwrap();
         assert_eq!(result.changed_files, 3);
         assert!(result.journal_position.is_none());
-        assert!(super::snapshot_result(
-            br#"{"bytes":4,"sha256":"abc","changed_files":-1}"#,
-        )
-        .is_none());
+        assert!(
+            super::snapshot_result(br#"{"bytes":4,"sha256":"abc","changed_files":-1}"#,).is_none()
+        );
     }
 
     #[test]

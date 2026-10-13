@@ -375,12 +375,13 @@ mod watermark_tests {
 
     #[test]
     fn snapshot_result_preserves_changed_file_count() {
-        let result: SnapshotResult = serde_json::from_str(
-            r#"{"bytes":1,"sha256":"abc","changed_files":3}"#,
-        )
-        .unwrap();
+        let result: SnapshotResult =
+            serde_json::from_str(r#"{"bytes":1,"sha256":"abc","changed_files":3}"#).unwrap();
         assert_eq!(result.changed_files, 3);
         let encoded = serde_json::to_string(&result).unwrap();
-        assert_eq!(serde_json::from_str::<SnapshotResult>(&encoded).unwrap(), result);
+        assert_eq!(
+            serde_json::from_str::<SnapshotResult>(&encoded).unwrap(),
+            result
+        );
     }
 }

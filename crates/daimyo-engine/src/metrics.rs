@@ -915,9 +915,11 @@ mod tests {
     #[test]
     fn snapshot_changed_files_count_files_per_org() {
         let metrics = Metrics::new();
-        assert!(metrics.render().contains(
-            "# TYPE daimyo_session_snapshot_changed_files_total counter"
-        ));
+        assert!(
+            metrics
+                .render()
+                .contains("# TYPE daimyo_session_snapshot_changed_files_total counter")
+        );
         metrics.observe_snapshot_changed_files("o", 3);
         metrics.observe_snapshot_changed_files("o", 2);
         metrics.observe_snapshot_changed_files("other", 1);

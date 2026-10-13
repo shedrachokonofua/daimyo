@@ -190,12 +190,8 @@ pub(crate) struct ListedAnnotations {
 }
 
 impl Journal {
-    /// Opens the journal: adopts the manifest the sink's prefix holds, or
-    /// starts an empty one.
-    ///
-    /// A pod that could not read its manifest (a transient S3 failure) starts
-    /// empty but keeps the engine's `start_sequence`, so event numbering
-    /// stays continuous; the chain it orphaned is left to retention.
+    /// Opens the journal, starting fresh only when S3 reports NotFound.
+    /// An unreadable or invalid existing manifest must never reset its chain.
     pub async fn open(
         sink: JournalSink,
         workspace: PathBuf,
@@ -203,16 +199,20 @@ impl Journal {
     ) -> Result<Self, Error> {
         let client = reqwest::Client::new();
         let manifest_key = format!("{}{MANIFEST_KEY}", sink.prefix);
-        let manifest = match get_object(&client, &sink, &manifest_key).await {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, "the journal manifest did not parse; starting empty");
-                Manifest::default()
-            }),
-            Ok(None) => Manifest::default(),
-            Err(error) => {
-                tracing::warn!(%error, "reading the journal manifest failed; starting empty");
-                Manifest::default()
+        let manifest = match get_object(&client, &sink, &manifest_key).await? {
+            Some(bytes) => {
+                let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| {
+                    Error::Upload(format!("journal manifest {manifest_key}: {error}"))
+                })?;
+                if manifest.version != MANIFEST_VERSION {
+                    return Err(Error::Upload(format!(
+                        "journal manifest {manifest_key}: unsupported version {}",
+                        manifest.version
+                    )));
+                }
+                manifest
             }
+            None => Manifest::default(),
         };
         let guard = sink.resume_guard.iter().cloned().map(normalized).collect();
         Ok(Self {
@@ -348,7 +348,9 @@ impl Journal {
         })?;
         let changed: Vec<String> = current
             .iter()
-            .filter(|(path, state)| self.dirty.contains(*path) || self.snapshot.get(*path) != Some(*state))
+            .filter(|(path, state)| {
+                self.dirty.contains(*path) || self.snapshot.get(*path) != Some(*state)
+            })
             .map(|(path, _)| path.clone())
             .collect();
         let deleted: Vec<String> = self
@@ -415,9 +417,18 @@ impl Journal {
         } else if let Some(chain) = self.manifest.chains.last_mut() {
             chain.increments.push(stored);
         }
-        self.snapshot = current;
-        self.dirty = packed.changed_files.into_iter().collect();
-        self.commit().await
+        let dirty = packed.changed_files.into_iter().collect();
+        match self.commit().await {
+            Ok(()) => {
+                self.snapshot = current;
+                self.dirty = dirty;
+                Ok(())
+            }
+            Err(error) => {
+                self.dirty.extend(dirty);
+                Err(error)
+            }
+        }
     }
 
     /// Rewrites the manifest after the objects it names are stored.
@@ -583,13 +594,35 @@ fn interrupted_result(call: &InterruptedToolCall) -> Value {
 }
 
 /// Opens the pod's journal when the grants file carries a sink (§8.7).
-pub async fn open(sink: Option<JournalSink>) -> Result<Option<JournalHandle>, Error> {
+/// Failed reads remain not-ready and retry using the approval poll's capped
+/// exponential-backoff convention (200 ms to 2 s), until shutdown.
+pub async fn open(
+    sink: Option<JournalSink>,
+    shutdown: CancellationToken,
+) -> Result<Option<JournalHandle>, Error> {
     let Some(sink) = sink else {
         return Ok(None);
     };
-    Ok(Some(Arc::new(Mutex::new(
-        Journal::open(sink, workspace_dir(), spool_dir().join("journal")).await?,
-    ))))
+    let mut retry = Duration::from_millis(200);
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(None),
+            result = Journal::open(sink.clone(), workspace_dir(), spool_dir().join("journal")) => result,
+        };
+        match result {
+            Ok(journal) => return Ok(Some(Arc::new(Mutex::new(journal)))),
+            Err(error) => {
+                tracing::warn!(%error, retry_ms = retry.as_millis() as u64, "opening the journal failed; retrying without resetting the manifest");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(None),
+                    _ = tokio::time::sleep(retry) => {}
+                }
+                retry = (retry * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 /// Serves one `/journal/…` request on the readiness port (§8.7).
@@ -1065,15 +1098,15 @@ fn pack_changed_into(
             let path = workspace.join(relative);
             // A path already gone before open has no body to tear; retain
             // the existing preflight behavior for transient workspace files.
-            if path.symlink_metadata().is_ok() {
-                if archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
+            if path.symlink_metadata().is_ok()
+                && archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
                     |source| Error::Io {
                         context: format!("archiving {relative}"),
                         source,
                     },
-                )? {
-                    changed_files.push(relative.clone());
-                }
+                )?
+            {
+                changed_files.push(relative.clone());
             }
         }
         builder.finish().map_err(|source| Error::Io {

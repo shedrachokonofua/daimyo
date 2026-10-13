@@ -739,3 +739,573 @@ async fn corrupt_state_archive_restore_reports_object_key_and_tar_error() {
     assert!(!workspace.path().join("saved.txt").exists());
     assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
 }
+
+/// A local S3-shaped endpoint: every real signed GET and streamed PUT is
+/// recorded, and manifest reads follow the supplied failure/recovery script.
+struct ManifestEndpoint {
+    url: url::Url,
+    requests: std::sync::Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+    read: std::sync::Arc<tokio::sync::Notify>,
+    fail_manifest_put: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum ManifestReply {
+    Response(hyper::StatusCode, Vec<u8>),
+    Hang,
+}
+
+impl ManifestEndpoint {
+    async fn new(replies: Vec<ManifestReply>) -> Self {
+        use http_body_util::{BodyExt, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let requests = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let replies = std::sync::Arc::new(parking_lot::Mutex::new(
+            std::collections::VecDeque::from(replies),
+        ));
+        let read = std::sync::Arc::new(tokio::sync::Notify::new());
+        let observed = read.clone();
+        let fail_manifest_put = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_put = fail_manifest_put.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let recorded = recorded.clone();
+                let replies = replies.clone();
+                let observed = observed.clone();
+                let fail_put = fail_put.clone();
+                connections.spawn(async move {
+                    let service =
+                        service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                            let recorded = recorded.clone();
+                            let replies = replies.clone();
+                            let observed = observed.clone();
+                            let fail_put = fail_put.clone();
+                            async move {
+                                let method = request.method().to_string();
+                                let path = request.uri().path().to_owned();
+                                request.into_body().collect().await.unwrap();
+                                recorded.lock().push((method.clone(), path.clone()));
+                                let reply = if method == "GET" {
+                                    let reply =
+                                        replies.lock().pop_front().expect("scripted manifest read");
+                                    observed.notify_one();
+                                    reply
+                                } else {
+                                    assert_eq!(
+                                        method, "PUT",
+                                        "only journal reads and writes are expected"
+                                    );
+                                    let status = if path.ends_with("/manifest.json")
+                                        && fail_put.swap(false, std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        hyper::StatusCode::SERVICE_UNAVAILABLE
+                                    } else {
+                                        hyper::StatusCode::OK
+                                    };
+                                    ManifestReply::Response(status, Vec::new())
+                                };
+                                let (status, body) = match reply {
+                                    ManifestReply::Response(status, body) => (status, body),
+                                    ManifestReply::Hang => std::future::pending().await,
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(status)
+                                        .body(Full::new(bytes::Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            url,
+            requests,
+            read,
+            fail_manifest_put,
+            task,
+        }
+    }
+
+    fn sink(&self) -> JournalSink {
+        JournalSink {
+            endpoint: self.url.clone(),
+            region: "test-region".to_owned(),
+            bucket: "test-bucket".to_owned(),
+            prefix: "journal/".to_owned(),
+            access_key_id: "test-key".to_owned(),
+            secret_access_key: SecretString::new("test-secret"),
+            interval_secs: 5,
+            start_sequence: 1,
+            resume_guard: Vec::new(),
+        }
+    }
+
+    fn assert_reads_only(&self, count: usize) {
+        let requests = self.requests.lock();
+        assert_eq!(requests.len(), count);
+        assert!(
+            requests
+                .iter()
+                .all(|(method, path)| method == "GET"
+                    && path == "/test-bucket/journal/manifest.json")
+        );
+    }
+}
+
+impl Drop for ManifestEndpoint {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn prior_manifest() -> Manifest {
+    serde_json::from_value(json!({
+        "version": 1,
+        "lastSequence": 42,
+        "segments": [],
+        "chains": [{
+            "generation": 7,
+            "base": {"key": "journal/state/base-7.tar.zst", "bytes": 12, "sha256": "a".repeat(64)},
+            "increments": []
+        }],
+        "updated": "2026-10-13T00:00:00Z"
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn manifest_read_failure_cannot_write_a_fresh_chain_and_recovery_keeps_the_prior_chain() {
+    let prior = prior_manifest();
+    let endpoint = ManifestEndpoint::new(vec![
+        ManifestReply::Response(hyper::StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+        ManifestReply::Response(hyper::StatusCode::OK, serde_json::to_vec(&prior).unwrap()),
+    ])
+    .await;
+    let workspace = TempDir::new("manifest-recovery-ws");
+    let staging = TempDir::new("manifest-recovery-staging");
+    std::fs::write(workspace.path().join("notes.txt"), b"recovered").unwrap();
+    let failed = Journal::open(
+        endpoint.sink(),
+        workspace.path().to_owned(),
+        staging.path().to_owned(),
+    )
+    .await;
+    assert!(
+        failed.is_err(),
+        "an unavailable manifest cannot produce a writable journal"
+    );
+    endpoint.assert_reads_only(1);
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+    let mut journal = Journal::open(
+        endpoint.sink(),
+        workspace.path().to_owned(),
+        staging.path().to_owned(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(journal.manifest(), &prior);
+    journal.sync().await.unwrap();
+    assert_eq!(journal.manifest().chains.first(), prior.chains.first());
+    assert_eq!(journal.manifest().chains.last().unwrap().generation, 8);
+    let requests = endpoint.requests.lock();
+    assert!(
+        requests
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.ends_with("state/base-8.tar.zst"))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.ends_with("state/base-1.tar.zst"))
+    );
+}
+
+#[tokio::test]
+async fn malformed_and_unsupported_manifests_fail_closed_without_writes() {
+    for body in [
+        b"not json".to_vec(),
+        br#"{"version":99,"lastSequence":42}"#.to_vec(),
+        b"{}".to_vec(),
+    ] {
+        let endpoint =
+            ManifestEndpoint::new(vec![ManifestReply::Response(hyper::StatusCode::OK, body)]).await;
+        let workspace = TempDir::new("invalid-manifest-ws");
+        let staging = TempDir::new("invalid-manifest-staging");
+        assert!(
+            Journal::open(
+                endpoint.sink(),
+                workspace.path().to_owned(),
+                staging.path().to_owned()
+            )
+            .await
+            .is_err()
+        );
+        endpoint.assert_reads_only(1);
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn authoritative_manifest_not_found_still_starts_fresh() {
+    let endpoint = ManifestEndpoint::new(vec![ManifestReply::Response(
+        hyper::StatusCode::NOT_FOUND,
+        Vec::new(),
+    )])
+    .await;
+    let workspace = TempDir::new("missing-manifest-ws");
+    let staging = TempDir::new("missing-manifest-staging");
+    std::fs::write(workspace.path().join("notes.txt"), b"fresh").unwrap();
+    let mut journal = Journal::open(
+        endpoint.sink(),
+        workspace.path().to_owned(),
+        staging.path().to_owned(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(journal.manifest(), &Manifest::default());
+    journal.sync().await.unwrap();
+    assert_eq!(journal.manifest().chains.last().unwrap().generation, 1);
+    assert!(
+        endpoint
+            .requests
+            .lock()
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.ends_with("state/base-1.tar.zst"))
+    );
+}
+
+#[tokio::test]
+async fn journal_startup_retries_and_adopts_the_existing_manifest() {
+    let prior = prior_manifest();
+    let endpoint = ManifestEndpoint::new(vec![
+        ManifestReply::Response(hyper::StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+        ManifestReply::Response(hyper::StatusCode::OK, serde_json::to_vec(&prior).unwrap()),
+    ])
+    .await;
+    let handle = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        journal::open(
+            Some(endpoint.sink()),
+            tokio_util::sync::CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(handle.lock().await.manifest(), &prior);
+    endpoint.assert_reads_only(2);
+}
+
+#[tokio::test]
+async fn journal_startup_shutdown_interrupts_both_backoff_and_an_inflight_read() {
+    for reply in [
+        ManifestReply::Response(hyper::StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+        ManifestReply::Hang,
+    ] {
+        let endpoint = ManifestEndpoint::new(vec![reply]).await;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let startup = tokio::spawn(journal::open(Some(endpoint.sink()), shutdown.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(1), endpoint.read.notified())
+            .await
+            .unwrap();
+        shutdown.cancel();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), startup)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        endpoint.assert_reads_only(1);
+    }
+}
+
+/// Restore only through the committed S3 manifest and the objects it names.
+async fn restore_streaming_test_journal(prefix: &str, workspace: &Path) -> TempDir {
+    let manifest = adopted(prefix, workspace).await;
+    let chain = manifest.restore_chain().expect("a committed restore chain");
+    let mut objects = vec![presign(&chain.base.key).await];
+    for increment in &chain.increments {
+        objects.push(presign(&increment.key).await);
+    }
+    let restored = TempDir::new("streaming-restored");
+    let spool = TempDir::new("streaming-restore-spool");
+    let summary = journal::restore_journal(
+        &presign(&format!("{prefix}{MANIFEST_KEY}")).await,
+        &objects,
+        restored.path(),
+        spool.path(),
+    )
+    .await
+    .expect("the committed archive chain unpacks successfully");
+    assert_eq!(summary.objects as usize, objects.len());
+    restored
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_growth_and_shrink_restore_header_length_then_recapture() {
+    use std::io::Write;
+
+    for growing in [true, false] {
+        let prefix = prefix();
+        let workspace = TempDir::new("streaming-ws");
+        let file = workspace.path().join("changing.txt");
+        std::fs::write(&file, b"base").unwrap();
+        let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+        journal.sync().await.unwrap();
+        std::fs::write(&file, b"increment").unwrap();
+
+        let changing = file.clone();
+        crate::archive::on_next_file_read(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .append(growing)
+                .open(changing)?;
+            if growing {
+                file.write_all(b"-appended")
+            } else {
+                file.set_len(3)
+            }
+        });
+        journal
+            .sync()
+            .await
+            .expect("a concurrent size change still commits");
+        assert_eq!(
+            journal.manifest().restore_chain().unwrap().increments.len(),
+            1
+        );
+        let restored = restore_streaming_test_journal(&prefix, workspace.path()).await;
+        let expected = if growing {
+            b"increment".to_vec()
+        } else {
+            let mut bytes = b"inc".to_vec();
+            bytes.resize(b"increment".len(), 0);
+            bytes
+        };
+        assert_eq!(
+            std::fs::read(restored.path().join("changing.txt")).unwrap(),
+            expected
+        );
+
+        let settled = std::fs::read(&file).unwrap();
+        journal
+            .sync()
+            .await
+            .expect("the changed file is recaptured");
+        assert_eq!(
+            journal.manifest().restore_chain().unwrap().increments.len(),
+            2
+        );
+        let restored = restore_streaming_test_journal(&prefix, workspace.path()).await;
+        assert_eq!(
+            std::fs::read(restored.path().join("changing.txt")).unwrap(),
+            settled
+        );
+        journal.sync().await.unwrap();
+        assert_eq!(
+            journal.manifest().restore_chain().unwrap().increments.len(),
+            2,
+            "a settled file does not produce another increment"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dirty_file_is_recaptured_even_when_its_stat_matches_the_baseline() {
+    use std::io::Write;
+
+    let prefix = prefix();
+    let workspace = TempDir::new("dirty-equal-stat-ws");
+    let file = workspace.path().join("changing.txt");
+    std::fs::write(&file, b"base").unwrap();
+    let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+    journal.sync().await.unwrap();
+    std::fs::write(&file, b"increment").unwrap();
+    let baseline = std::fs::metadata(&file).unwrap();
+    let changing = file.clone();
+    crate::archive::on_next_file_read(move || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(changing)?
+            .write_all(b"-appended")
+    });
+    journal.sync().await.unwrap();
+    assert_eq!(
+        journal.manifest().restore_chain().unwrap().increments.len(),
+        1
+    );
+
+    // Match both fields used by the stat scan: only the explicit dirty set can
+    // distinguish this settled content from the pre-streaming baseline.
+    std::fs::write(&file, b"settled!!").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(baseline.modified().unwrap()))
+        .unwrap();
+    let settled = std::fs::metadata(&file).unwrap();
+    assert_eq!(settled.len(), baseline.len());
+    assert_eq!(settled.modified().unwrap(), baseline.modified().unwrap());
+
+    journal
+        .sync()
+        .await
+        .expect("dirty state overrides an unchanged stat");
+    assert_eq!(
+        journal.manifest().restore_chain().unwrap().increments.len(),
+        2
+    );
+    let restored = restore_streaming_test_journal(&prefix, workspace.path()).await;
+    assert_eq!(
+        std::fs::read(restored.path().join("changing.txt")).unwrap(),
+        b"settled!!"
+    );
+    journal.sync().await.unwrap();
+    assert_eq!(
+        journal.manifest().restore_chain().unwrap().increments.len(),
+        2,
+        "successful recapture clears the dirty state"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deleting_a_dirty_file_records_a_deletion_in_the_following_manifest() {
+    use std::io::Write;
+
+    let prefix = prefix();
+    let workspace = TempDir::new("dirty-delete-ws");
+    let file = workspace.path().join("changing.txt");
+    std::fs::write(&file, b"base").unwrap();
+    let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+    journal.sync().await.unwrap();
+    std::fs::write(&file, b"increment").unwrap();
+    let changing = file.clone();
+    crate::archive::on_next_file_read(move || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(changing)?
+            .write_all(b"-appended")
+    });
+    journal.sync().await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    journal.sync().await.expect("a dirty file can be deleted");
+
+    let manifest = adopted(&prefix, workspace.path()).await;
+    let chain = manifest.restore_chain().unwrap();
+    assert_eq!(chain.increments.len(), 2);
+    assert_eq!(chain.increments[1].deleted, vec!["changing.txt".to_owned()]);
+    let restored = restore_streaming_test_journal(&prefix, workspace.path()).await;
+    assert!(!restored.path().join("changing.txt").exists());
+    journal.sync().await.unwrap();
+    assert_eq!(
+        journal.manifest().restore_chain().unwrap().increments.len(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_recapture_manifest_put_keeps_the_file_dirty_for_the_next_sync() {
+    use std::io::Write;
+
+    let endpoint = ManifestEndpoint::new(vec![ManifestReply::Response(
+        hyper::StatusCode::NOT_FOUND,
+        Vec::new(),
+    )])
+    .await;
+    let workspace = TempDir::new("dirty-failed-commit-ws");
+    let staging = TempDir::new("dirty-failed-commit-staging");
+    let file = workspace.path().join("changing.txt");
+    std::fs::write(&file, b"base").unwrap();
+    let mut journal = Journal::open(
+        endpoint.sink(),
+        workspace.path().to_owned(),
+        staging.path().to_owned(),
+    )
+    .await
+    .unwrap();
+    journal.sync().await.unwrap();
+    std::fs::write(&file, b"increment").unwrap();
+    let baseline = std::fs::metadata(&file).unwrap();
+    let changing = file.clone();
+    crate::archive::on_next_file_read(move || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(changing)?
+            .write_all(b"-appended")
+    });
+    journal.sync().await.unwrap();
+
+    // Make the recapture depend on dirty state, not a natural stat difference.
+    std::fs::write(&file, b"settled!!").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(baseline.modified().unwrap()))
+        .unwrap();
+    let settled = std::fs::metadata(&file).unwrap();
+    assert_eq!(settled.len(), baseline.len());
+    assert_eq!(settled.modified().unwrap(), baseline.modified().unwrap());
+    endpoint
+        .fail_manifest_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    journal
+        .sync()
+        .await
+        .expect_err("the recapture manifest PUT fails");
+    assert!(
+        !endpoint
+            .fail_manifest_put
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let after_failure = endpoint.requests.lock().len();
+
+    // No source changes occur between the failed commit and this quiet retry.
+    journal
+        .sync()
+        .await
+        .expect("the next sync retries and commits the settled file");
+    let after_retry = endpoint.requests.lock().len();
+    {
+        let requests = endpoint.requests.lock();
+        let retry = &requests[after_failure..];
+        assert_eq!(
+            retry.len(),
+            2,
+            "retry must upload the file and commit its manifest"
+        );
+        assert_eq!(retry[0].0, "PUT");
+        assert!(retry[0].1.contains("/state/inc-"));
+        assert_eq!(
+            retry[1],
+            (
+                "PUT".to_owned(),
+                "/test-bucket/journal/manifest.json".to_owned()
+            )
+        );
+    }
+    journal.sync().await.unwrap();
+    assert_eq!(
+        endpoint.requests.lock().len(),
+        after_retry,
+        "only a successful manifest commit clears dirty state"
+    );
+}
