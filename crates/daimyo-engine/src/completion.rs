@@ -13,6 +13,11 @@
 //! retries whatever did not complete: ledger reconciliation for provisional
 //! rows, revocation for unrevoked grants, and finish for terminal tasks that
 //! still carry a backend handle.
+//!
+//! A session turn settles the same way through [`settle_session_terminal`],
+//! except the archive record is not written inline: it is held in a
+//! [`TerminalArchive`] the supervisor writes ([`TerminalArchive::write`])
+//! off the turn's path, so a slow archive store never blocks a turn.
 
 use std::sync::Arc;
 
@@ -38,12 +43,62 @@ use crate::deps::EngineDeps;
 /// Failures are logged, never returned: the terminal transition already
 /// committed, and the sweeper retries each step independently.
 pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
-    let row = match load_row(deps, task).await {
-        Some(row) => row,
-        None => return,
-    };
-    if !row.state.is_terminal() {
+    let Some((row, recorded)) = settle_inline(deps, task).await else {
         return;
+    };
+    write_archive(deps, &row, recorded.and_then(|recorded| recorded.usd)).await;
+    observe(deps, &row, recorded);
+}
+
+/// Settles a terminal session turn without writing the archive inline
+/// (§8.4, §11c.3): the same settlement runs here, the terminal metrics are
+/// metered with it, and the archive record comes back held in a
+/// [`TerminalArchive`] for the supervisor to write off the turn's path, so a
+/// slow archive store never blocks a turn.
+///
+/// `None` when there is nothing to settle — no row, or it is not terminal —
+/// or when no archive store is configured, so there is no record to write.
+pub(crate) async fn settle_session_terminal(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+) -> Option<TerminalArchive> {
+    let (row, recorded) = settle_inline(deps, task).await?;
+    observe(deps, &row, recorded);
+    deps.archive.is_some().then_some(TerminalArchive {
+        row,
+        spend: recorded.and_then(|recorded| recorded.usd),
+    })
+}
+
+/// A settled terminal task's archive record, held until its writer is off
+/// the turn's path (§15.1).
+pub(crate) struct TerminalArchive {
+    /// The settled row the record is built from at write time.
+    row: TaskRow,
+    /// The figure the ledger recorded: final, or provisional until the
+    /// sweeper settles it.
+    spend: Option<f64>,
+}
+
+impl TerminalArchive {
+    /// Writes the held record to the org bucket.
+    pub(crate) async fn write(self, deps: &Arc<EngineDeps>) {
+        write_archive(deps, &self.row, self.spend).await;
+    }
+}
+
+/// The inline half of a terminal settle (§8.4, §11c.3): the ledger record,
+/// memory sync, dream hook, revocation, backend finish and sandbox cleanup.
+/// Returns the settled row with what its ledger record said, so the caller
+/// can archive and meter it. `None` when there is no row or it is not
+/// terminal, so there is nothing to archive or meter.
+async fn settle_inline(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+) -> Option<(TaskRow, Option<Recorded>)> {
+    let row = load_row(deps, task).await?;
+    if !row.state.is_terminal() {
+        return None;
     }
     let recorded = record_spend(deps, &row).await;
     let compiled = compiled_revision(deps, &row).await;
@@ -58,16 +113,7 @@ pub async fn settle_terminal(deps: &Arc<EngineDeps>, task: &TaskId) {
     revoke(deps, task).await;
     finish_backend(deps, &row).await;
     cleanup_task_sandboxes(deps, task).await;
-    write_archive(deps, &row, recorded.and_then(|recorded| recorded.usd)).await;
-    // Only a final figure is metered now; a provisional one is metered when
-    // the sweeper settles it.
-    observe(
-        deps,
-        &row,
-        recorded
-            .filter(|recorded| recorded.settled)
-            .and_then(|recorded| recorded.usd),
-    );
+    Some((row, recorded))
 }
 
 /// Finishes a task that just reached a terminal state (§8.4, §11.3).
@@ -1194,8 +1240,13 @@ async fn write_archive(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>
     }
 }
 
-/// Records the terminal metrics for the task (§15.4).
-fn observe(deps: &Arc<EngineDeps>, row: &TaskRow, spend: Option<f64>) {
+/// Records the terminal metrics for a settled task (§15.4). Only a final
+/// figure is metered when the row settles; a provisional one is metered
+/// when the sweeper settles it.
+fn observe(deps: &Arc<EngineDeps>, row: &TaskRow, recorded: Option<Recorded>) {
+    let spend = recorded
+        .filter(|recorded| recorded.settled)
+        .and_then(|recorded| recorded.usd);
     let duration = row
         .ended_at
         .unwrap_or_else(Utc::now)

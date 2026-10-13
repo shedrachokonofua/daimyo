@@ -43,6 +43,9 @@ use crate::machine::{TaskInput, next_state};
 use crate::session::{GRANT_RENEW_LEAD, GRANT_WINDOW, HISTORY_CAP_BYTES, PRESIGN_TTL};
 use daimyo_store::tasks::TaskPatch;
 
+/// Best-effort archives drain on shutdown, but cannot hold the engine open.
+const ARCHIVE_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
 /// How a turn reaches the pod its supervisor drives (§8.5).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -169,6 +172,7 @@ impl SessionEngine {
     /// included, claims and supervises it again.
     pub async fn run(self, shutdown: CancellationToken) {
         let mut supervisors = JoinSet::new();
+        let (completed_tx, mut completed_rx) = tokio::sync::mpsc::unbounded_channel();
         // The session each live supervisor drives, by its tokio task id.
         let mut held: HashMap<tokio::task::Id, SessionId> = HashMap::new();
         // Consecutive failed supervisions per session, reset by a clean end.
@@ -178,6 +182,11 @@ impl SessionEngine {
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                Some((id, outcome)) = completed_rx.recv() => {
+                    if let Some(session) = held.remove(&id) {
+                        self.finished(&mut failures, session, outcome).await;
+                    }
+                }
                 Some(done) = supervisors.join_next_with_id() => {
                     let (id, outcome) = match done {
                         Ok((id, outcome)) => (id, outcome),
@@ -186,18 +195,7 @@ impl SessionEngine {
                     let Some(session) = held.remove(&id) else {
                         continue;
                     };
-                    match outcome {
-                        Ok(()) => {
-                            failures.remove(&session);
-                        }
-                        Err(err) => {
-                            let attempt = failures.entry(session.clone()).or_default();
-                            *attempt += 1;
-                            let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
-                            warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
-                            self.defer(&session, backoff).await;
-                        }
-                    }
+                    self.finished(&mut failures, session, outcome).await;
                 }
                 _ = poll.tick() => {
                     let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
@@ -208,13 +206,42 @@ impl SessionEngine {
                             session.clone(),
                             shutdown.clone(),
                             failed,
+                            completed_tx.clone(),
                         ));
                         held.insert(task.id(), session);
                     }
                 }
             }
         }
+        if tokio::time::timeout(ARCHIVE_DRAIN_GRACE, async {
+            while supervisors.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            warn!("session shutdown grace expired; aborting remaining work");
+        }
         supervisors.abort_all();
+    }
+
+    async fn finished(
+        &self,
+        failures: &mut HashMap<SessionId, u32>,
+        session: SessionId,
+        outcome: Result<(), String>,
+    ) {
+        match outcome {
+            Ok(()) => {
+                failures.remove(&session);
+            }
+            Err(err) => {
+                let attempt = failures.entry(session.clone()).or_default();
+                *attempt += 1;
+                let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
+                warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
+                self.defer(&session, backoff).await;
+            }
+        }
     }
 
     /// Claims unsupervised hot sessions.
@@ -286,15 +313,37 @@ async fn supervise(
     session: SessionId,
     shutdown: CancellationToken,
     failed: u32,
+    completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<(), String>)>,
 ) -> Result<(), String> {
-    let mut guard = Guard::load(&deps, &session).await?;
+    let (archive_tx, mut archive_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut guard = Guard::load(&deps, &session, archive_tx).await?;
     guard.failed = failed;
     let lost = guard.lost.clone();
-    tokio::select! {
+    // One worker per supervisor serializes archives without blocking turns.
+    // Keeping it in this future makes cancellation drop any in-flight PUT.
+    let archives = async {
+        while let Some(archive) = archive_rx.recv().await {
+            archive.write(&deps).await;
+        }
+    };
+    tokio::pin!(archives);
+    let outcome = tokio::select! {
         biased;
         outcome = guard.run(&shutdown) => outcome,
         never = hold_lease(&deps, &session, &lost) => match never {},
+        () = &mut archives => Err("session archive worker stopped unexpectedly".to_owned()),
+    };
+    drop(guard);
+    // Archive draining is tracked, but no longer owns the session's claim.
+    // Keep the join result too, covering a join racing this notification.
+    let _ = completed.send((tokio::task::id(), outcome.clone()));
+    if tokio::time::timeout(ARCHIVE_DRAIN_GRACE, archives)
+        .await
+        .is_err()
+    {
+        warn!(%session, "session archive drain grace expired; dropping remaining writes");
     }
+    outcome
 }
 
 /// Renews `session`'s lease every `lease_renew` while its supervisor runs.
@@ -371,11 +420,16 @@ struct Guard {
     cold_resume: Option<ColdResume>,
     /// An old pod detached by a cold commit whose cleanup was interrupted.
     retiring_pod: Option<Value>,
+    archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
 impl Guard {
     /// Loads the session and checks the lease is still this replica's.
-    async fn load(deps: &Arc<EngineDeps>, session: &SessionId) -> Result<Self, String> {
+    async fn load(
+        deps: &Arc<EngineDeps>,
+        session: &SessionId,
+        archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
+    ) -> Result<Self, String> {
         let mut tx = deps
             .store
             .engine_tx()
@@ -411,6 +465,7 @@ impl Guard {
             resume: None,
             cold_resume: None,
             retiring_pod,
+            archive_tx,
         })
     }
 
@@ -957,6 +1012,14 @@ impl Guard {
         Ok(())
     }
 
+    async fn settle_terminal(&self, task: &TaskId) {
+        if let Some(archive) = crate::completion::settle_session_terminal(&self.deps, task).await
+            && self.archive_tx.send(archive).is_err()
+        {
+            warn!(%task, "session archive worker unavailable");
+        }
+    }
+
     /// Records the cold-resume span this supervisor served (§15.4): seconds
     /// since the cold→hot transition that woke the session.
     fn observe_cold_resume(&self, resume: &ColdResume) {
@@ -1129,7 +1192,7 @@ impl Guard {
             },
         )
         .await?;
-        crate::completion::settle_terminal(&self.deps, task).await;
+        self.settle_terminal(task).await;
         Ok(())
     }
 
@@ -1302,7 +1365,7 @@ impl Guard {
                             };
                             self.transition_turn(task, turn, events, input, patch)
                                 .await?;
-                            crate::completion::settle_terminal(&self.deps, task).await;
+                            self.settle_terminal(task).await;
                             return Ok(TurnFlow::Ended);
                         }
                         TurnGrade::None => {}
@@ -1365,7 +1428,7 @@ impl Guard {
             self.transition_turn(task, turn, events, input, patch)
                 .await?;
         }
-        crate::completion::settle_terminal(&self.deps, task).await;
+        self.settle_terminal(task).await;
         Ok(TurnFlow::Ended)
     }
     /// Grades a turn's schema-valid result and applies the outcome loop (§6.4).
@@ -1459,7 +1522,7 @@ impl Guard {
             )
             .await?;
         }
-        crate::completion::settle_terminal(&self.deps, task).await;
+        self.settle_terminal(task).await;
         Ok(())
     }
 
@@ -2260,7 +2323,7 @@ impl Guard {
         tx.commit().await.map_err(|e| e.to_string())?;
         crate::completion::settle_admitted_calls(&self.deps, &calls).await;
         for task in &lost {
-            crate::completion::settle_terminal(&self.deps, task).await;
+            self.settle_terminal(task).await;
         }
         Ok(())
     }
@@ -2338,7 +2401,7 @@ impl Guard {
         self.row.state = SessionState::Cold;
         self.row.evict_requested_at = None;
         for task in &failed {
-            crate::completion::settle_terminal(&self.deps, task).await;
+            self.settle_terminal(task).await;
         }
         Ok(())
     }
@@ -2371,7 +2434,7 @@ impl Guard {
         if moved {
             // The ended turns settle while the session's keys still read.
             for task in &ended {
-                crate::completion::settle_terminal(&self.deps, task).await;
+                self.settle_terminal(task).await;
             }
         }
         release_pod(&self.deps, &session).await;

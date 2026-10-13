@@ -121,3 +121,24 @@ Campaign 1 defects, status now: D1 snapshot binary, D2 restore binary, D3 unsupe
 - Prod: closed every session I created (`e2-notes` ×4, `e2-echo` ×2, `e2-chat` parent and fork, `e2-asker`, `e2-echo` A2A and MCP sessions, the interrupt test). Deleted Agents `e2-notes`, `e2-notes71`, `e2-echo`, `e2-asker`, `e2-chat`. Deleted memory stores `e2-mem` and `e2-ro` (REST 204). Deleted file `projects/qa/e2-inputs/brief.txt` (204). Deleted Policy `e2-forbid-echo-use`. No `e2-*` session is left open (`select count(*) … state<>'closed'` = 0).
 - Disposable: closed sessions, deleted namespaces `daimyo-e2e-e2e2e5a1`, `org-e2ee2e2e`, `e2ee2e2e-tasks`, the Org `e2ee2e2e`, ClusterRole and ClusterRoleBinding `daimyo-e2e-e2e2e5a1-server`, and GitLab deploy token 105 (GET reports gone). Stopped the port-forward. Shared CRDs untouched.
 - Left alone: `qa-tasks` pods of other testers' sessions (`c2-sess`) and one-shot tasks.
+
+## Post-terminal archive isolation (2026-10-13)
+
+The session supervisor discovers queued messages by polling, not by a notification.
+A terminal task state is committed before terminal settlement finishes. Previously,
+settlement awaited four S3 archive PUTs on the turn-driving path. A blocked PUT
+therefore left the next message pending while the concurrent lease heartbeat kept
+the session hot and owned. A gated archive endpoint reproduces this shape without
+timing-dependent sleeps; this establishes the production stall path, not the exact
+network cause of the earlier intermittent cold-resume metric-test failure.
+
+Session turns now settle spend, grants, backend handles and memory inline, then
+queue best-effort archives to one sequential worker per supervisor. Ordinary task
+settlement retains its existing ordering. The worker is owned by the supervisor
+future (not detached); completed supervision releases claim exclusion before its
+archive queue drains for up to five seconds. Engine shutdown has the same bounded
+grace before aborting remaining supervision.
+Archive errors and abandoned drains are logged. The regression gates the first
+archive PUT, requires the next hot turn to succeed before releasing it, checks
+that only one PUT is in flight, and checks all eight objects drain at shutdown.
+
