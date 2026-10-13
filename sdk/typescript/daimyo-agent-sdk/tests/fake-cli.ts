@@ -10,7 +10,9 @@
  * SIGTERM takes that long to exit (a CLI flushing its transcript) and then
  * appends `{exitedAt}` to `$FAKE_CLI_RECORD.exits`. With
  * `$FAKE_CLI_MODEL_CALL` it first POSTs one Anthropic Messages request to
- * `$ANTHROPIC_BASE_URL`, as Claude Code would.
+ * `$ANTHROPIC_BASE_URL`, as Claude Code would. `$FAKE_CLI_LINGER_MS` keeps it
+ * running that long after the transcript, like a CLI that has answered but
+ * waits on a background shell.
  */
 
 import { appendFileSync, readFileSync } from "node:fs";
@@ -56,4 +58,6 @@ if (transcript) {
     process.stdout.write(text);
   }
 }
+const linger = Number(process.env["FAKE_CLI_LINGER_MS"] ?? "0");
+if (linger > 0) await Bun.sleep(linger);
 process.exit(Number(process.env["FAKE_CLI_EXIT"] ?? "0"));

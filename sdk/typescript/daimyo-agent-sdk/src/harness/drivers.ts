@@ -101,6 +101,11 @@ export type Observation = {
   rejected: boolean;
   /** The text of the last agent message a Codex run emitted: its answer if the run ends now. */
   lastMessage?: string;
+  /**
+   * The CLI printed its terminal record (Claude Code's `result`): the turn's
+   * answer is complete, whether or not the process exits.
+   */
+  answered?: boolean;
 };
 
 /** A fresh {@link Observation} for one CLI run. */
@@ -313,6 +318,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
     adapt: fromClaudeStreamJson,
     observe(line, into) {
       if (typeof line["session_id"] === "string" && line["type"] === "system") into.sessionId = line["session_id"];
+      if (line["type"] === "result") into.answered = true;
       const failure = claudeModelError(line);
       if (failure !== undefined) {
         into.modelErrors += 1;

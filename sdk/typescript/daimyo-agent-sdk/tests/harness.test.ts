@@ -135,6 +135,7 @@ function agentFor(
     holdMs?: number;
     holdLines?: number;
     termMs?: number;
+    lingerMs?: number;
     mcp?: boolean;
     maxModelErrors?: number;
     modelBaseUrl?: string;
@@ -160,6 +161,7 @@ function agentFor(
       FAKE_CLI_HOLD_MS: String(opts.holdMs ?? 0),
       FAKE_CLI_HOLD_LINES: String(opts.holdLines ?? 1),
       FAKE_CLI_TERM_MS: String(opts.termMs ?? 0),
+      FAKE_CLI_LINGER_MS: String(opts.lingerMs ?? 0),
       FAKE_CLI_MODEL_CALL: opts.modelCall === true ? "1" : undefined,
     },
   });
@@ -279,6 +281,16 @@ describe("claude-code runner", () => {
     expect(outcome.events[2]).toMatchObject({ type: "tool_result", ok: true, summary: "hello-from-the-harness" });
     expect(outcome.terminal).toEqual({ result: { text: "The command printed: hello-from-the-harness" } });
   });
+
+  test("a CLI that answered but stays up (a background dev server) ends the turn with its answer", async () => {
+    // The fake prints the whole transcript, `result` included, then lingers
+    // for a minute like Claude Code waiting on a background shell.
+    const started = Date.now();
+    const outcome = await run(agentFor(`${FIXTURES}/claude-harness.jsonl`, { lingerMs: 60_000 }), { prompt: "hi" });
+    expect(outcome.state).toBe("completed");
+    expect(outcome.terminal).toEqual({ result: { text: "The command printed: hello-from-the-harness" } });
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 20_000);
 
   test("launches claude headless on the sidecar's model grant with only the granted tools", async () => {
     await run(agentFor(`${FIXTURES}/claude-harness.jsonl`), { prompt: "Summarize", files: ["notes.md", { path: "data/x.csv" }] });

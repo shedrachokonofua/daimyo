@@ -54,6 +54,13 @@ import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-
 /** Seconds between SIGTERM and SIGKILL when a task is canceled (§13.5 allows 60). */
 const KILL_GRACE_MS = 10_000;
 
+/**
+ * How long a CLI that has printed its final answer may take to exit before
+ * the runner ends it. Claude Code can stay up after its `result` while a
+ * shell it started in the background (a dev server) keeps running.
+ */
+const ANSWERED_GRACE_MS = 5_000;
+
 /** Failed model calls in a row after which a task fails. */
 export const DEFAULT_MAX_MODEL_ERRORS = 10;
 
@@ -403,6 +410,10 @@ async function runCli(
     lines.close();
     terminate(child);
   };
+  // Set when the runner ends a CLI that had already answered: its exit status
+  // is then the runner's doing, not a failure of the turn.
+  let endedAfterAnswer = false;
+  let answeredTimer: NodeJS.Timeout | undefined;
   const unwatch = proxy.watch((failure) => {
     upstream = failure;
     // A spent budget does not recover: fail now instead of letting the CLI retry.
@@ -443,6 +454,15 @@ async function runCli(
     lines.push(line);
     const reason = haltFor(driver, limits, operation, observation, upstream);
     if (reason !== undefined) stop(reason);
+    if (observation.answered === true && answeredTimer === undefined) {
+      answeredTimer = setTimeout(() => {
+        if (halt !== undefined || child.exitCode !== null || child.signalCode !== null) return;
+        endedAfterAnswer = true;
+        lines.close();
+        terminate(child);
+      }, ANSWERED_GRACE_MS);
+      answeredTimer.unref();
+    }
   });
   reader.once("close", () => lines.close());
 
@@ -468,6 +488,7 @@ async function runCli(
     }
   }
   const exit = await exited;
+  clearTimeout(answeredTimer);
   unwatch();
 
   if (ctx.cancelled) {
@@ -492,7 +513,7 @@ async function runCli(
   }
   if (exit.error !== undefined) throw new Error(`${driver.kind}: cannot start ${command}: ${exit.error.message}`);
   if (observation.error !== undefined) throw new Error(observation.error);
-  if (exit.code !== 0) {
+  if (exit.code !== 0 && !endedAfterAnswer) {
     const how = exit.signal !== null ? `signal ${exit.signal}` : `status ${exit.code}`;
     throw new Error(`${driver.kind} exited with ${how}: ${stderr.trim().slice(-1024)}`);
   }
