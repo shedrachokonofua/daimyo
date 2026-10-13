@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -180,15 +180,7 @@ pub async fn workflow_run_events(
             }
         })
     });
-    let body = axum::body::Body::from_stream(frames);
-
-    Response::builder()
-        .status(axum::http::StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(body)
-        .expect("static response builds")
+    crate::sse_response(axum::body::Body::from_stream(frames))
 }
 
 /// The workflow run a `:cancel` request addresses, or `None` when the segment

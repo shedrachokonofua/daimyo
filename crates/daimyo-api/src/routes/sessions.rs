@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId};
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -398,13 +398,7 @@ pub async fn session_events(
             }
         })
     });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(axum::body::Body::from_stream(frames))
-        .expect("static response builds")
+    crate::sse_response(axum::body::Body::from_stream(frames))
 }
 
 /// `POST /v1/sessions/{id}:close`, `POST /v1/sessions/{id}:upgrade`,
