@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn FROM sessions WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR agent = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR id < $4) ORDER BY id DESC LIMIT $5",
+  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND (lease_expires_at IS NULL OR lease_expires_at < now()) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn",
   "describe": {
     "columns": [
       {
@@ -137,6 +137,17 @@
       },
       {
         "ordinal": 12,
+        "name": "workspace_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "workspace_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
         "name": "checkpoint",
         "type_info": "Jsonb",
         "origin": {
@@ -147,7 +158,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "snapshot_seq",
         "type_info": "Int4",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "next_turn",
         "type_info": "Int4",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "pod_handle",
         "type_info": "Jsonb",
         "origin": {
@@ -180,7 +191,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "grants_expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "last_activity_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "evict_requested_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -213,7 +224,29 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
+        "name": "warmed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "warmed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "warm_trigger",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "warm_trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
         "name": "lease_owner",
         "type_info": "Text",
         "origin": {
@@ -224,7 +257,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 23,
         "name": "lease_expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -235,7 +268,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 24,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -246,7 +279,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 25,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -257,7 +290,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 26,
         "name": "ended_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -268,7 +301,7 @@
         }
       },
       {
-        "ordinal": 24,
+        "ordinal": 27,
         "name": "forked_from",
         "type_info": "Text",
         "origin": {
@@ -279,7 +312,7 @@
         }
       },
       {
-        "ordinal": 25,
+        "ordinal": 28,
         "name": "forked_at_turn",
         "type_info": "Int4",
         "origin": {
@@ -293,9 +326,7 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text",
-        "Text",
-        "Text",
+        "Timestamptz",
         "Int8"
       ]
     },
@@ -313,11 +344,14 @@
       false,
       true,
       true,
+      true,
       false,
       false,
       true,
       true,
       false,
+      true,
+      true,
       true,
       true,
       true,
@@ -328,5 +362,5 @@
       true
     ]
   },
-  "hash": "b96b359510a7b98ce9ae7ccbe43c1d69ec9c72072231f855861aeb59921f426e"
+  "hash": "cc52a2022b977f8c9a1cb578156fc23a3735a5882482eca958e4ad7c63a2f90f"
 }

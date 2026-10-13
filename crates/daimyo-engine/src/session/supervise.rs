@@ -52,6 +52,43 @@ enum Delivery {
     Adopt,
 }
 
+/// The cold resume in flight (§15.4): the session moved `cold` → `hot`, and
+/// this supervisor is serving the wake. Stamped by [`crate::session::warm`]
+/// in the store before the claim; the pod its launch serves owes an
+/// observation the moment it is ready (a `:warm`) or produces its first
+/// agent event (a queued message).
+struct ColdResume {
+    /// When the cold→hot transition happened — the histogram's span start.
+    warmed_at: DateTime<Utc>,
+    /// `message` or `warm`: what woke the session.
+    trigger: String,
+    /// The `workspace` label: the restored workspace's saved size bucket.
+    workspace: &'static str,
+}
+
+/// The `workspace` label of a cold resume (§15.4), from the size the restore
+/// already knows: the journal chain's archives when the launch replays a
+/// journal, else the saved snapshot's recorded size, else nothing saved.
+fn restored_bucket(
+    journal: Option<&daimyo_archive::journal::Manifest>,
+    row: &sessions::SessionRow,
+) -> &'static str {
+    let bytes = match journal.and_then(daimyo_archive::journal::Manifest::restore_chain) {
+        Some(chain) => chain.base.bytes.saturating_add(
+            chain
+                .increments
+                .iter()
+                .map(|increment| increment.bytes)
+                .sum::<u64>(),
+        ),
+        None => row
+            .workspace_ref
+            .as_ref()
+            .map_or(0, |_| row.workspace_bytes.unwrap_or(0).max(0) as u64),
+    };
+    crate::metrics::workspace_bucket(bytes)
+}
+
 /// How an idle session leaves its hot period (§11a.2, see [`Guard::go_cold`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IdleExit {
@@ -315,6 +352,8 @@ struct Guard {
     /// Persisted resume intent awaiting a replacement pod.
     resume_turn: Option<tasks::TaskRow>,
     resume: Option<TaskResume>,
+    /// The cold resume whose first turn is in flight (§15.4).
+    cold_resume: Option<ColdResume>,
 }
 
 impl Guard {
@@ -350,6 +389,7 @@ impl Guard {
             replay_skip: 0,
             resume_turn: None,
             resume: None,
+            cold_resume: None,
         })
     }
 
@@ -412,7 +452,12 @@ impl Guard {
                         };
                         url = relaunched;
                     }
-                    self.drive_turn(&url, turn, delivery, shutdown).await?
+                    self.drive_turn(&url, turn, delivery, shutdown).await?;
+                    // The cold-resume span's first turn is over (§15.4): if
+                    // no agent event ended it — a canceled turn, a lost pod —
+                    // the resume records nothing, and a later turn of the hot
+                    // session never does.
+                    self.cold_resume = None;
                 }
                 None if self.evict_requested() => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
@@ -525,6 +570,24 @@ impl Guard {
             self.restore_url().await?
         };
         let resumed = restore.is_some() || journal_restore.is_some();
+        // A cold→hot transition this supervisor is the first to serve
+        // starts the cold-resume span (§15.4): the stamp names when the
+        // turn or `:warm` woke the session, and the restore names the size
+        // bucket. Fresh creates carry no stamp, and a relaunched pod of a
+        // session already hot never does — the stamp was cleared by the
+        // launch that served the resume — so hot turns never record.
+        if self.cold_resume.is_none()
+            && let (Some(warmed_at), Some(trigger)) = (self.row.warmed_at, &self.row.warm_trigger)
+        {
+            self.cold_resume = Some(ColdResume {
+                warmed_at,
+                trigger: trigger.clone(),
+                workspace: restored_bucket(
+                    journal_restore.as_ref().and(journal_manifest.as_ref()),
+                    &self.row,
+                ),
+            });
+        }
         let (inputs, presigned) = self.next_turn_inputs().await?;
         let (set, grants_expire) = match self.mint_set().await {
             Ok(minted) => minted,
@@ -621,6 +684,13 @@ impl Guard {
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
             .map_err(|e| e.to_string())?;
+        if self.cold_resume.is_some() {
+            // The resumed pod is up: the stamp has been served, so its
+            // relaunch while hot never starts a second span (§15.4).
+            sessions::clear_warm(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let queued = if self.resume_turn.is_none() {
             sessions::next_pending_turn(&mut tx, &session)
                 .await
@@ -643,6 +713,10 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
+        if self.cold_resume.is_some() {
+            self.row.warmed_at = None;
+            self.row.warm_trigger = None;
+        }
         self.row.pod_handle = Some(handle.0);
         self.row.grants_expires_at = Some(grants_expire);
         self.inputs_loaded = inputs;
@@ -652,6 +726,14 @@ impl Guard {
         // session held is superseded now.
         self.grants_set = Some(set.id);
         self.revoke_superseded().await;
+        // A `:warm` resume ends with the pod ready (§15.4); a message resume
+        // stays armed until its first turn's first agent event.
+        if let Some(resume) = self
+            .cold_resume
+            .take_if(|resume| resume.trigger == crate::session::WARMED_BY_WARM)
+        {
+            self.observe_cold_resume(&resume);
+        }
         Ok(Some(url))
     }
 
@@ -774,6 +856,20 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Records the cold-resume span this supervisor served (§15.4): seconds
+    /// since the cold→hot transition that woke the session.
+    fn observe_cold_resume(&self, resume: &ColdResume) {
+        let seconds = (Utc::now() - resume.warmed_at)
+            .to_std()
+            .map_or(0.0, |span| span.as_secs_f64());
+        self.deps.metrics.observe_cold_resume(
+            &self.row.org_id,
+            &resume.trigger,
+            resume.workspace,
+            seconds,
+        );
     }
 
     /// Sends the turn's message to the pod under the turn's delivery id (§8.5).
@@ -1038,6 +1134,11 @@ impl Guard {
                             if self.replay_skip > 0 {
                                 self.replay_skip -= 1;
                                 continue;
+                            }
+                            // The resumed pod's first agent event ends a
+                            // message-triggered cold resume (§15.4).
+                            if let Some(resume) = self.cold_resume.take() {
+                                self.observe_cold_resume(&resume);
                             }
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {
                                 self.note_checkpoint(label, state).await?;
@@ -2847,7 +2948,7 @@ async fn save_workspace(
         Ok(output) => match snapshot_result(&output.stdout) {
             Some(result) => {
                 tracing::info!(%session, %key, bytes = result.bytes, sha256 = %result.sha256, "saved the session workspace");
-                record_workspace(deps, &session, &key, seq).await
+                record_workspace(deps, &session, &key, seq, result.bytes).await
             }
             None => Err(format!(
                 "the snapshot exited 0 but printed no result: {}",
@@ -2885,17 +2986,26 @@ fn snapshot_result(stdout: &[u8]) -> Option<SnapshotResult> {
         .find_map(|line| serde_json::from_str(line.trim()).ok())
 }
 
-/// Records the saved workspace object `key` as the session's latest.
+/// Records the saved workspace object `key` as the session's latest, with
+/// the size the sidecar printed: the cold-resume histogram's `workspace`
+/// bucket comes from it (§15.4).
 async fn record_workspace(
     deps: &EngineDeps,
     session: &SessionId,
     key: &str,
     seq: i32,
+    bytes: u64,
 ) -> Result<(), String> {
     let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
-    sessions::set_workspace(&mut tx, session, key, seq)
-        .await
-        .map_err(|e| e.to_string())?;
+    sessions::set_workspace(
+        &mut tx,
+        session,
+        key,
+        seq,
+        Some(i64::try_from(bytes).unwrap_or(i64::MAX)),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())
 }
 

@@ -191,6 +191,7 @@ async fn session_crud_round_trips() {
         &session.parse().unwrap(),
         "sessions/marrow/notes/01JA0EXK2CHVARG90P8QW3S7D5/workspace-1.tar.zst",
         1,
+        Some(447),
     )
     .await
     .expect("workspace");
@@ -224,6 +225,9 @@ async fn session_crud_round_trips() {
         Some("sessions/marrow/notes/01JA0EXK2CHVARG90P8QW3S7D5/workspace-1.tar.zst")
     );
     assert_eq!(row.snapshot_seq, 1);
+    assert_eq!(row.workspace_bytes, Some(447));
+    assert!(row.warmed_at.is_none());
+    assert_eq!(row.warm_trigger, None);
     assert!(row.grants_expires_at.is_some());
     assert_eq!(row.revision, "r-4");
     assert_eq!(row.next_turn, 3);
@@ -239,6 +243,26 @@ async fn session_crud_round_trips() {
         .await
         .expect("transition cold")
     );
+    // The cold-resume stamp (§15.4): written with the cold→hot transition,
+    // cleared when the resumed pod is up.
+    sessions::mark_warm(&mut conn, &session.parse().unwrap(), "message")
+        .await
+        .expect("mark warm");
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert!(row.warmed_at.is_some());
+    assert_eq!(row.warm_trigger.as_deref(), Some("message"));
+    sessions::clear_warm(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("clear warm");
+    let row = sessions::get(&mut conn, &session.parse().unwrap())
+        .await
+        .expect("get")
+        .expect("row");
+    assert!(row.warmed_at.is_none());
+    assert_eq!(row.warm_trigger, None);
     assert!(
         !sessions::transition(
             &mut conn,

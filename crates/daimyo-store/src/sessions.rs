@@ -52,6 +52,7 @@ macro_rules! session_row {
             max_lifetime_s: row.max_lifetime_s,
             expires_at: row.expires_at,
             workspace_ref: row.workspace_ref,
+            workspace_bytes: row.workspace_bytes,
             checkpoint: row.checkpoint,
             snapshot_seq: row.snapshot_seq,
             next_turn: row.next_turn,
@@ -59,6 +60,8 @@ macro_rules! session_row {
             grants_expires_at: row.grants_expires_at,
             last_activity_at: row.last_activity_at,
             evict_requested_at: row.evict_requested_at,
+            warmed_at: row.warmed_at,
+            warm_trigger: row.warm_trigger,
             lease_owner: row.lease_owner,
             lease_expires_at: row.lease_expires_at,
             created_at: row.created_at,
@@ -97,6 +100,8 @@ pub struct SessionRow {
     pub expires_at: DateTime<Utc>,
     /// S3 key of the latest saved workspace, once snapshotted.
     pub workspace_ref: Option<String>,
+    /// Size in bytes of the latest saved workspace object (§15.4).
+    pub workspace_bytes: Option<i64>,
     /// The agent's last `checkpoint` event state.
     pub checkpoint: Option<Value>,
     /// How many workspace snapshots have been saved.
@@ -114,6 +119,13 @@ pub struct SessionRow {
     /// stamped session no longer counts toward the org's hot limit, and
     /// its supervisor takes it cold through the ordinary go-cold path.
     pub evict_requested_at: Option<DateTime<Utc>>,
+    /// When the cold→hot transition that woke the session happened (§15.4);
+    /// `None` while no cold resume is pending. The supervisor that launches
+    /// the resumed pod clears it once the pod is up.
+    pub warmed_at: Option<DateTime<Utc>>,
+    /// What woke the cold session: `message` (a queued turn) or `warm`
+    /// (`:warm`); `None` while no cold resume is pending (§15.4).
+    pub warm_trigger: Option<String>,
     /// Replica currently supervising the session.
     pub lease_owner: Option<String>,
     /// When the current lease expires.
@@ -211,8 +223,9 @@ pub async fn insert(conn: &mut PgConnection, session: &NewSession) -> Result<()>
 pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions WHERE id = $1",
@@ -227,8 +240,9 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
 pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions \
@@ -271,6 +285,41 @@ pub async fn transition(
     .execute(conn)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Stamps the cold→hot transition that woke session `id` (§11a.2, §15.4):
+/// when it happened, and what caused it — a queued message or `:warm`.
+///
+/// The stamp is the start of the `daimyo_session_cold_resume_seconds`
+/// observation: the supervisor that claims the session reads it when it
+/// launches the resumed pod, and clears it once that pod is up, so a pod
+/// relaunched while the session stays hot is never a cold resume. Callers
+/// write it in the transaction that moves the session `hot`, so the stamp
+/// carries that transition's `now()`.
+pub async fn mark_warm(conn: &mut PgConnection, id: &SessionId, trigger: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET warmed_at = now(), warm_trigger = $2, updated_at = now() \
+         WHERE id = $1",
+        id.as_str(),
+        trigger
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Clears the cold→hot transition stamp once the resumed pod is up (§15.4):
+/// the observation it started has ended, and nothing later — a pod relaunched
+/// after a loss, an inputs restart, another turn — is a cold resume.
+pub async fn clear_warm(conn: &mut PgConnection, id: &SessionId) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET warmed_at = NULL, warm_trigger = NULL \
+         WHERE id = $1 AND warmed_at IS NOT NULL",
+        id.as_str()
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Records (or clears, when `None`) the backend handle of the session's pod (X2).
@@ -325,18 +374,22 @@ pub async fn set_checkpoint(
     Ok(())
 }
 
-/// Records a saved workspace: its S3 key and the snapshot sequence (§11a.2).
+/// Records a saved workspace: its S3 key, size in bytes and the snapshot
+/// sequence (§11a.2).
 pub async fn set_workspace(
     conn: &mut PgConnection,
     id: &SessionId,
     workspace_ref: &str,
     snapshot_seq: i32,
+    bytes: Option<i64>,
 ) -> Result<()> {
     sqlx::query!(
-        "UPDATE sessions SET workspace_ref = $2, snapshot_seq = $3, updated_at = now() WHERE id = $1",
+        "UPDATE sessions SET workspace_ref = $2, snapshot_seq = $3, workspace_bytes = $4, \
+         updated_at = now() WHERE id = $1",
         id.as_str(),
         workspace_ref,
-        snapshot_seq
+        snapshot_seq,
+        bytes
     )
     .execute(conn)
     .await?;
@@ -547,8 +600,9 @@ pub async fn claim_hot(
              ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 \
          ) \
          RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
-                   idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                   snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
+                   idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                   snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                   evict_requested_at, warmed_at, warm_trigger, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                    forked_from, forked_at_turn",
         owner,
@@ -567,8 +621,9 @@ pub async fn claim_hot(
 pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SessionRow>> {
     let rows = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions \
@@ -642,8 +697,9 @@ pub async fn pick_eviction_victim(
 ) -> Result<Option<SessionRow>> {
     let row = sqlx::query!(
         "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
-                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, checkpoint, \
-                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn \
          FROM sessions \
