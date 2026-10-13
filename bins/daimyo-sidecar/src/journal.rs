@@ -19,6 +19,15 @@
 //! a crash between a data PUT and the manifest loses only the uncommitted
 //! flush: the recovery point is always a consistent prefix.
 //!
+//! A pod whose workspace `restore-journal` replayed adopts it as the
+//! journal's baseline: the restored state is already the committed chain,
+//! so the first sync archives only what the agent changes, not the whole
+//! restore. The restore leaves a marker naming the manifest it replayed,
+//! and the sidecar adopts only while that names the manifest it just read
+//! — a sidecar that restarts mid-pod, or a manifest that moved since the
+//! restore, re-bases the workspace instead of adopting changes the
+//! journal has not committed.
+//!
 //! On a resumed pod the replay guard answers every tool call the crash left
 //! open, each once. The agent retries a call exactly as before; the sidecar
 //! forwards it only when it is known to be safe — an MCP tool whose
@@ -45,7 +54,7 @@ use http::header::HeaderValue;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -192,6 +201,11 @@ pub(crate) struct ListedAnnotations {
 impl Journal {
     /// Opens the journal, starting fresh only when S3 reports NotFound.
     /// An unreadable or invalid existing manifest must never reset its chain.
+    ///
+    /// A workspace this pod restored from the manifest — `restore-journal`
+    /// left its marker, and the marker names the manifest just read — is
+    /// adopted as the baseline: the restored state is already the committed
+    /// chain, so the first sync archives only what the agent changes (§8.7).
     pub async fn open(
         sink: JournalSink,
         workspace: PathBuf,
@@ -199,7 +213,7 @@ impl Journal {
     ) -> Result<Self, Error> {
         let client = reqwest::Client::new();
         let manifest_key = format!("{}{MANIFEST_KEY}", sink.prefix);
-        let manifest = match get_object(&client, &sink, &manifest_key).await? {
+        let (manifest, manifest_sha) = match get_object(&client, &sink, &manifest_key).await? {
             Some(bytes) => {
                 let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| {
                     Error::Upload(format!("journal manifest {manifest_key}: {error}"))
@@ -210,11 +224,28 @@ impl Journal {
                         manifest.version
                     )));
                 }
-                manifest
+                (manifest, hex::encode(Sha256::digest(&bytes)))
             }
-            None => Manifest::default(),
+            None => (Manifest::default(), String::new()),
         };
         let guard = sink.resume_guard.iter().cloned().map(normalized).collect();
+        // The marker is consumed whichever way it answers: a journal opened
+        // again over the same pod — a sidecar restarted mid-turn — must
+        // re-base the workspace, never adopt changes the journal has not
+        // committed.
+        let mut snapshot = HashMap::new();
+        let mut based = false;
+        if manifest.restore_chain().is_some() && restored_baseline(&staging, &manifest_sha) {
+            snapshot = scan(&workspace).map_err(|detail| Error::Io {
+                context: "scanning the restored workspace for the journal".to_owned(),
+                source: std::io::Error::other(detail),
+            })?;
+            based = true;
+            tracing::info!(
+                files = snapshot.len(),
+                "the restored workspace is the journal baseline"
+            );
+        }
         Ok(Self {
             next_sequence: sink.start_sequence.max(manifest.last_sequence + 1),
             sink,
@@ -224,12 +255,12 @@ impl Journal {
             pending: Vec::new(),
             guard,
             annotations: ToolAnnotationStore::default(),
-            snapshot: HashMap::new(),
+            snapshot,
             dirty: HashSet::new(),
             workspace,
             staging,
             turn: None,
-            based: false,
+            based,
         })
     }
 
@@ -340,7 +371,9 @@ impl Journal {
     ///
     /// The first archive of a pod is a full base; later ones are increments
     /// until the chain reaches [`COMPACT_AFTER`], then a fresh base starts a
-    /// new generation. Deletions ride on the manifest entry, not the archive.
+    /// new generation. A pod that adopted its restored baseline never
+    /// writes that first base: its increments continue the restored chain.
+    /// Deletions ride on the manifest entry, not the archive.
     async fn archive_state(&mut self) -> Result<(), Error> {
         let current = scan(&self.workspace).map_err(|detail| Error::Io {
             context: "scanning the workspace for the journal".to_owned(),
@@ -608,7 +641,7 @@ pub async fn open(
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(None),
-            result = Journal::open(sink.clone(), workspace_dir(), spool_dir().join("journal")) => result,
+            result = Journal::open(sink.clone(), workspace_dir(), staging_dir(&spool_dir())) => result,
         };
         match result {
             Ok(journal) => return Ok(Some(Arc::new(Mutex::new(journal)))),
@@ -1160,6 +1193,8 @@ pub struct RestoreSummary {
 /// The base is extracted first, then each increment in manifest order; the
 /// paths an increment records as deleted are removed after it. Every archive
 /// is checked against the manifest's SHA-256 before the next one is applied.
+/// A successful replay leaves the baseline marker (see [`RESTORED_MARKER`])
+/// in the spool's staging directory, naming the manifest it replayed.
 pub async fn restore_journal(
     manifest_url: &Url,
     objects: &[Url],
@@ -1178,6 +1213,7 @@ pub async fn restore_journal(
     let body = download(&client, manifest_url).await?;
     let manifest: Manifest = serde_json::from_slice(&body)
         .map_err(|error| Error::SnapshotRequest(format!("the journal manifest: {error}")))?;
+    let manifest_sha = hex::encode(Sha256::digest(&body));
     let Some(chain) = manifest.restore_chain() else {
         return Ok(RestoreSummary {
             objects: 0,
@@ -1214,10 +1250,63 @@ pub async fn restore_journal(
         dir = %dir.display(),
         "restored the journal chain"
     );
+    // The restored workspace is exactly the chain this manifest commits.
+    // Leave the marker naming it, so the sidecar adopts the workspace as
+    // the journal's baseline instead of re-archiving the whole restore on
+    // its first sync (§8.7). The staging directory is on the spool volume
+    // this init container shares with the sidecar.
+    let staging = staging_dir(spool);
+    std::fs::create_dir_all(&staging).map_err(|source| Error::Io {
+        context: format!("creating {}", staging.display()),
+        source,
+    })?;
+    let marker = serde_json::to_vec(&RestoredBaseline {
+        manifest_sha256: manifest_sha,
+    })
+    .expect("the restore marker is JSON");
+    std::fs::write(staging.join(RESTORED_MARKER), marker).map_err(|source| Error::Io {
+        context: "writing the journal restore marker".to_owned(),
+        source,
+    })?;
     Ok(RestoreSummary {
         objects: restored_objects,
         bytes,
     })
+}
+
+/// The journal's staging directory under a pod's spool root: the sidecar
+/// spools its uploads there, and a `restore-journal` replay leaves its
+/// baseline marker there for the sidecar of the same pod to consume — the
+/// spool volume is shared between the init container and the sidecar.
+pub(crate) fn staging_dir(spool: &Path) -> PathBuf {
+    spool.join("journal")
+}
+
+/// The file a successful `restore-journal` leaves in [`staging_dir`]: the
+/// SHA-256 of the manifest it replayed. The sidecar adopts the restored
+/// workspace as its baseline only while this names the manifest it reads
+/// (§8.7).
+const RESTORED_MARKER: &str = "restored.json";
+
+/// The marker a restore leaves (see [`RESTORED_MARKER`]).
+#[derive(Serialize, Deserialize)]
+struct RestoredBaseline {
+    /// The SHA-256 of the manifest bytes the restore replayed.
+    manifest_sha256: String,
+}
+
+/// Whether the restore marker in `staging` names the manifest the journal
+/// just read — whether this pod's `restore-journal` replayed exactly the
+/// committed chain into the workspace. The marker is consumed either way:
+/// it must never adopt a second time (§8.7).
+fn restored_baseline(staging: &Path, manifest_sha: &str) -> bool {
+    let marker = staging.join(RESTORED_MARKER);
+    let Ok(bytes) = std::fs::read(&marker) else {
+        return false;
+    };
+    let _ = std::fs::remove_file(&marker);
+    serde_json::from_slice::<RestoredBaseline>(&bytes)
+        .is_ok_and(|restored| restored.manifest_sha256 == manifest_sha)
 }
 
 /// `--manifest` is required; `--object` repeats; `--dir` defaults to `/workspace`.

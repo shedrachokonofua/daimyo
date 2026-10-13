@@ -76,6 +76,24 @@ async fn open(prefix: &str, start_sequence: u64, workspace: &Path) -> (Journal, 
     (journal, staging)
 }
 
+/// Opens the journal of a pod whose `restore-journal` init container
+/// replayed into `workspace` with `spool` as the pod's spool volume: the
+/// staging directory is the one the restore left its marker in.
+async fn open_restored(
+    prefix: &str,
+    start_sequence: u64,
+    workspace: &Path,
+    spool: &Path,
+) -> Journal {
+    Journal::open(
+        sink(prefix, start_sequence, Vec::new()),
+        workspace.to_path_buf(),
+        journal::staging_dir(spool),
+    )
+    .await
+    .expect("the journal opens")
+}
+
 /// One posted event.
 fn posted(event: AgentEvent) -> IncomingEvent {
     IncomingEvent { turn: None, event }
@@ -1307,5 +1325,194 @@ async fn a_failed_recapture_manifest_put_keeps_the_file_dirty_for_the_next_sync(
         endpoint.requests.lock().len(),
         after_retry,
         "only a successful manifest commit clears dirty state"
+    );
+}
+
+/// Writes `count` files of `mebibytes` of incompressible data under `dir`:
+/// a journal archive of them cannot shrink, so a re-upload is plain to see.
+fn write_blobs(dir: &Path, count: usize, mebibytes: usize) {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut chunk = vec![0_u64; mebibytes * 1024 * 1024 / 8];
+    for word in chunk.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *word = state;
+    }
+    let bytes: Vec<u8> = chunk.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for index in 0..count {
+        std::fs::write(dir.join(format!("blob-{index}.bin")), &bytes).unwrap();
+    }
+}
+
+/// A resumed pod's first begin_turn archives nothing: the restored
+/// workspace is already the committed chain, so the sidecar adopts it as
+/// its baseline instead of re-packing and re-uploading the whole restore
+/// (§8.7). Before that fix a 160 MiB restore made the turn start take
+/// minutes against a real bucket — longer than any SDK was willing to
+/// wait — for an archive the journal already held.
+#[tokio::test]
+async fn a_resumed_pod_adopts_the_restored_workspace_as_its_baseline() {
+    let prefix = prefix();
+    let workspace = TempDir::new("large-ws");
+    write_blobs(workspace.path(), 8, 20);
+    let (mut first, _staging) = open(&prefix, 1, workspace.path()).await;
+    first.append(vec![posted(tool_result("t1"))]).await.unwrap();
+    let manifest = first.manifest().clone();
+    let chain = manifest.restore_chain().expect("a chain");
+    let mut objects = vec![presign(&chain.base.key).await];
+    for inc in &chain.increments {
+        objects.push(presign(&inc.key).await);
+    }
+    // The resumed pod: the init container replays the chain, the sidecar
+    // opens over the same pod's spool, and the runner starts the next turn.
+    let restored = TempDir::new("large-restored");
+    let spool = TempDir::new("large-spool");
+    journal::restore_journal(
+        &presign(&format!("{prefix}{MANIFEST_KEY}")).await,
+        &objects,
+        restored.path(),
+        spool.path(),
+    )
+    .await
+    .expect("the chain restores");
+    let mut resumed = open_restored(
+        &prefix,
+        manifest.last_sequence + 1,
+        restored.path(),
+        spool.path(),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    resumed.begin_turn(1).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        resumed.manifest().chains,
+        manifest.chains,
+        "the first begin_turn after a restore archives no state"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "the first begin_turn after a restore is a scan, not a re-archive: {elapsed:?}"
+    );
+    // What the agent really changes is still archived — as one increment
+    // on the restored chain, tagged with the turn that wrote it.
+    std::fs::write(restored.path().join("notes.txt"), b"changed by the agent").unwrap();
+    resumed.begin_turn(2).await.unwrap();
+    let changed = resumed.manifest().restore_chain().expect("a chain");
+    assert_eq!(changed.generation, chain.generation, "no fresh base");
+    assert_eq!(changed.increments.len(), 1, "one increment, not a base");
+    assert_eq!(changed.increments[0].turn, Some(1));
+    assert!(
+        changed.increments[0].bytes < 64 * 1024,
+        "the increment carries the change, not the workspace"
+    );
+}
+
+/// The restore marker is consumed at open: a journal opened again over the
+/// same pod — a sidecar restarted mid-turn, over a workspace that may hold
+/// changes the journal has not committed — re-bases instead of adopting
+/// (§8.7).
+#[tokio::test]
+async fn a_reopened_journal_re_bases_the_workspace() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("a.txt"), b"one").unwrap();
+    let (mut first, _staging) = open(&prefix, 1, workspace.path()).await;
+    first.append(vec![posted(tool_result("t1"))]).await.unwrap();
+    let manifest = first.manifest().clone();
+    let chain = manifest.restore_chain().expect("a chain");
+    let mut objects = vec![presign(&chain.base.key).await];
+    for inc in &chain.increments {
+        objects.push(presign(&inc.key).await);
+    }
+    let restored = TempDir::new("restored");
+    let spool = TempDir::new("spool");
+    journal::restore_journal(
+        &presign(&format!("{prefix}{MANIFEST_KEY}")).await,
+        &objects,
+        restored.path(),
+        spool.path(),
+    )
+    .await
+    .expect("the chain restores");
+    let mut resumed = open_restored(
+        &prefix,
+        manifest.last_sequence + 1,
+        restored.path(),
+        spool.path(),
+    )
+    .await;
+    resumed.begin_turn(1).await.unwrap();
+    assert_eq!(
+        resumed.manifest().chains,
+        manifest.chains,
+        "the first open adopts the restored baseline"
+    );
+    // The sidecar restarts: the marker is gone, so nothing says the
+    // workspace still equals the committed chain.
+    let mut restarted = open_restored(
+        &prefix,
+        manifest.last_sequence + 1,
+        restored.path(),
+        spool.path(),
+    )
+    .await;
+    restarted.begin_turn(1).await.unwrap();
+    assert_eq!(
+        restarted.manifest().chains.len(),
+        manifest.chains.len() + 1,
+        "a reopen without a restore re-bases the workspace"
+    );
+}
+
+/// A marker that names a manifest the journal no longer holds — the
+/// restore's manifest moved before the sidecar opened — adopts nothing:
+/// the workspace may not equal the chain the manifest now commits, so the
+/// first sync re-bases (§8.7).
+#[tokio::test]
+async fn a_manifest_that_moved_since_the_restore_is_not_adopted() {
+    let prefix = prefix();
+    let workspace = TempDir::new("ws");
+    std::fs::write(workspace.path().join("a.txt"), b"one").unwrap();
+    let (mut first, _staging) = open(&prefix, 1, workspace.path()).await;
+    first.append(vec![posted(tool_result("t1"))]).await.unwrap();
+    let manifest = first.manifest().clone();
+    let chain = manifest.restore_chain().expect("a chain");
+    let mut objects = vec![presign(&chain.base.key).await];
+    for inc in &chain.increments {
+        objects.push(presign(&inc.key).await);
+    }
+    let restored = TempDir::new("restored");
+    let spool = TempDir::new("spool");
+    journal::restore_journal(
+        &presign(&format!("{prefix}{MANIFEST_KEY}")).await,
+        &objects,
+        restored.path(),
+        spool.path(),
+    )
+    .await
+    .expect("the chain restores");
+    // The manifest advances after the restore: the writer commits a new
+    // generation while the restored pod is starting.
+    std::fs::write(workspace.path().join("b.txt"), b"two").unwrap();
+    let (mut writer, _staging) = open(&prefix, manifest.last_sequence + 1, workspace.path()).await;
+    writer
+        .append(vec![posted(tool_result("t2"))])
+        .await
+        .unwrap();
+    let mut resumed = open_restored(
+        &prefix,
+        manifest.last_sequence + 1,
+        restored.path(),
+        spool.path(),
+    )
+    .await;
+    let moved = resumed.manifest().clone();
+    resumed.begin_turn(1).await.unwrap();
+    assert_eq!(
+        resumed.manifest().chains.len(),
+        moved.chains.len() + 1,
+        "a manifest the restore did not name is never adopted: the first sync re-bases"
     );
 }
