@@ -14,12 +14,13 @@ mod exec;
 mod manifest;
 mod path;
 mod service;
+mod session_pod;
 #[cfg(test)]
 mod tests;
 mod ttl;
 
 pub use error::{Result, SandboxError};
-pub use exec::BoxStream;
+pub use exec::{BoxStream, EntryKind as PodEntryKind, ListingEntry};
 pub use manifest::{PodRequest, pod_name, sandbox_pod};
 pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use service::{

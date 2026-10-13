@@ -16,6 +16,7 @@ pub mod openapi;
 pub mod sandboxes;
 pub mod schedules;
 pub mod scripts;
+pub mod session_files;
 pub mod sessions;
 pub mod tasks;
 pub mod tool_calls;
@@ -83,6 +84,12 @@ fn authenticated_routes() -> Routes {
             get(sessions::get_session).post(sessions::session_action),
         )
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
+        .route("/v1/sessions/{id}/files", get(session_files::list_files))
+        .route(
+            "/v1/sessions/{id}/files/{*path}",
+            get(session_files::read_file),
+        )
+        .route("/v1/sessions/{id}/archive", get(session_files::get_archive))
         .route("/v1/sessions/{id}/events", get(sessions::session_events))
         .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",

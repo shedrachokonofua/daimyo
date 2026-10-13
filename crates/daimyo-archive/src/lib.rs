@@ -15,6 +15,7 @@ mod jsonl;
 mod record;
 mod session;
 mod store;
+mod workspace;
 
 pub use archive::{DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, validate_name};
 pub use audit::{AuditExporter, ExportReport};

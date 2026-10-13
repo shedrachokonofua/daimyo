@@ -22,6 +22,7 @@ use crate::routes::attestations::{
 use crate::routes::audit::{AuditBreakDoc, AuditVerifyDoc};
 use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDoc, SandboxDoc};
 use crate::routes::schedules::{ScheduleDoc, ScheduleRunDoc, ScheduleTarget};
+use crate::routes::session_files::{FileEntryDoc, FileListingDoc};
 use crate::routes::sessions::{CreateSessionRequest, SendMessageRequest, SessionDoc, TurnDoc};
 use crate::state::ApiState;
 
@@ -50,6 +51,9 @@ use crate::state::ApiState;
         crate::routes::sessions::upgrade_session,
         crate::routes::sessions::warm_session,
         crate::routes::sessions::fork_session,
+        crate::routes::session_files::read_file,
+        crate::routes::session_files::list_files,
+        crate::routes::session_files::get_archive,
         crate::routes::datasets::list_datasets,
         crate::routes::datasets::put_dataset,
         crate::routes::datasets::get_dataset,
@@ -177,6 +181,8 @@ use crate::state::ApiState;
         CreateSessionRequest,
         SendMessageRequest,
         TurnDoc,
+        FileListingDoc,
+        FileEntryDoc,
     )),
     modifiers(&BearerSecurity),
     tags(

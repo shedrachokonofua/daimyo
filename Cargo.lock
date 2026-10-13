@@ -1035,6 +1035,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -1048,6 +1049,7 @@ dependencies = [
  "ulid 3.0.0",
  "url",
  "utoipa",
+ "zstd",
 ]
 
 [[package]]
@@ -1068,11 +1070,13 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "ulid 3.0.0",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -1232,6 +1236,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -1241,6 +1246,7 @@ dependencies = [
  "tracing-subscriber",
  "ulid 3.0.0",
  "url",
+ "zstd",
 ]
 
 [[package]]

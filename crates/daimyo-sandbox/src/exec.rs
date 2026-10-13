@@ -30,6 +30,9 @@ pub struct Target<'a> {
     pub sandbox: &'a str,
     /// The sandbox's pod.
     pub pod: &'a str,
+    /// The container to exec in: `sandbox` for a sandbox pod, `agent`
+    /// for a session pod (§11a).
+    pub container: &'a str,
 }
 
 impl Target<'_> {
@@ -40,7 +43,7 @@ impl Target<'_> {
         T: Into<String>,
     {
         self.pods
-            .exec(self.pod, command, &attach_params(stdin))
+            .exec(self.pod, command, &attach_params_in(stdin, self.container))
             .await
             .map_err(|err| site.fail(err.into()))
     }
@@ -215,9 +218,15 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[cfg(test)]
 fn attach_params(stdin: bool) -> AttachParams {
+    attach_params_in(stdin, crate::manifest::CONTAINER)
+}
+
+/// Attach parameters naming `container`.
+fn attach_params_in(stdin: bool, container: &str) -> AttachParams {
     AttachParams {
-        container: Some(crate::manifest::CONTAINER.to_owned()),
+        container: Some(container.to_owned()),
         stdin,
         stdout: true,
         stderr: true,
@@ -302,6 +311,115 @@ fn drive(
         };
         yield Ok(ExecEvent::Exit { exit_code, timed_out });
     }
+}
+
+/// Whether a listing entry is a file or a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// A symbolic link; its target is on the entry.
+    Symlink,
+}
+
+/// One entry of a pod workspace listing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListingEntry {
+    /// Workspace-relative path.
+    pub path: String,
+    /// File or directory.
+    pub kind: EntryKind,
+    /// Size in bytes; 0 for a directory.
+    pub size: u64,
+    /// Last modification time, when the guest reported one.
+    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    /// The link target, for a symlink.
+    pub target: Option<String>,
+}
+
+/// Lists 'relative' (or the workspace root) of the pod: direct children, or
+/// the whole subtree when 'recursive'.
+///
+/// Runs 'find -printf' in the guest and streams its NUL-separated records;
+/// ['parse_listing'] turns them into entries. A missing directory is a 404
+/// and a file in its place a 422, via the same preflight as a file read.
+pub async fn list(
+    target: Target<'_>,
+    relative: Option<&str>,
+    recursive: bool,
+) -> Result<BoxStream<std::result::Result<Bytes, SandboxError>>> {
+    let dir = match relative {
+        Some(relative) => path::guest_path(relative),
+        None => WORKSPACE.to_owned(),
+    };
+    let site = target.site("list");
+    if let Some(relative) = relative {
+        preflight(target, &site, &dir, relative, Expect::Directory).await?;
+    }
+    // %y is f/d/l; a link reports as a file (its target's bytes are not the
+    // workspace's to read here). %T@ is the mtime as epoch seconds.
+    let depth = if recursive {
+        String::new()
+    } else {
+        " -maxdepth 1".to_owned()
+    };
+    let script = format!(
+        "find {} {} -mindepth 1 -printf '%P\\t%y\\t%s\\t%T@\\0'",
+        shell_quote(&dir),
+        depth
+    );
+    let attached = target.attach(&site, ["sh", "-c", &script], false).await?;
+    Ok(Box::pin(collect_stdout(site, attached)))
+}
+
+/// Parses ['list'] output: NUL-separated 'path<TAB>type<TAB>size<TAB>mtime' records.
+///
+/// Directory sizes are reported as 0 (a guest directory's own block size is
+/// not content); a malformed record is skipped, never fatal.
+pub fn parse_listing(bytes: &[u8]) -> Vec<ListingEntry> {
+    let mut entries = Vec::new();
+    for record in bytes.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let mut fields = text.split('\t');
+        let (Some(path), Some(kind), Some(size), Some(mtime)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let target = fields.next().filter(|target| !target.is_empty());
+        let kind = match kind {
+            "d" => EntryKind::Dir,
+            "l" => EntryKind::Symlink,
+            _ => EntryKind::File,
+        };
+        entries.push(ListingEntry {
+            path: path.to_owned(),
+            kind,
+            size: if kind == EntryKind::File {
+                size.parse().unwrap_or(0)
+            } else {
+                0
+            },
+            modified: parse_mtime(mtime),
+            target: target.map(str::to_owned),
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
+fn parse_mtime(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    let (secs, _) = text.split_once('.').unwrap_or((text, ""));
+    chrono::Utc.timestamp_opt(secs.parse().ok()?, 0).single()
 }
 
 /// What a read expects at its path.
@@ -797,5 +915,25 @@ mod tests {
         assert_eq!(run("missing", Expect::Directory), Some(404));
         assert_eq!(run("file.txt", Expect::Directory), Some(422));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn listing_records_parse_and_sort() {
+        let bytes =
+            b"dir\td\t4096\t1700000000.5\0a.txt\tf\t3\t1700000001\0dir/b.txt\tf\t1\t1700000002\0";
+        let entries = parse_listing(bytes);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "a.txt");
+        assert_eq!(entries[0].kind, EntryKind::File);
+        assert_eq!(entries[0].size, 3);
+        assert!(entries[0].modified.is_some());
+        assert_eq!(entries[1].path, "dir");
+        assert_eq!(entries[1].kind, EntryKind::Dir);
+        assert_eq!(
+            entries[1].size, 0,
+            "a directory's block size is not content"
+        );
+        assert_eq!(entries[2].path, "dir/b.txt");
+        assert!(parse_listing(b"garbage").is_empty());
     }
 }
