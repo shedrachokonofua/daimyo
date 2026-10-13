@@ -38,26 +38,38 @@ pub struct SnapshotResult {
     pub bytes: u64,
     /// Lowercase hex SHA-256 of the uploaded bytes.
     pub sha256: String,
+    /// Files that changed while packing the crash-consistent snapshot.
+    #[serde(default)]
+    pub changed_files: u64,
+    /// Present only when the committed recovery point stayed fixed throughout
+    /// packing and upload. Old sidecars and unavailable journals prove nothing.
+    #[serde(default)]
+    pub journal_position: Option<daimyo_archive::journal::JournalPosition>,
 }
 
 /// Runs `snapshot --url <presigned PUT> [--dir <path>]`.
 ///
 /// Packs `dir` (default [`DEFAULT_WORKSPACE`]) and PUTs it. On success prints
-/// `{bytes, sha256}` as one JSON line on stdout.
+/// `{bytes, sha256, changed_files, journal_position}` as one JSON line on stdout.
 pub async fn snapshot_command(args: &[String]) -> Result<(), Error> {
     let (url, dir) = parse_url_dir(args, "snapshot")?;
+    let before = committed_position().await;
     let packed = archive::pack(&dir, &spool_dir())?;
     if packed.bytes > MAX_WORKSPACE_BYTES {
         packed.remove();
         return Err(Error::TooLarge);
     }
-    let result = SnapshotResult {
+    let mut result = SnapshotResult {
         bytes: packed.bytes,
         sha256: packed.sha256.clone(),
+        changed_files: packed.changed_files.len() as u64,
+        journal_position: None,
     };
     let uploaded = upload(&url, &packed).await;
     packed.remove();
     uploaded?;
+    let after = committed_position().await;
+    result.journal_position = stable_position(before, after);
     println!(
         "{}",
         serde_json::to_string(&result).map_err(|error| Error::Io {
@@ -67,6 +79,33 @@ pub async fn snapshot_command(args: &[String]) -> Result<(), Error> {
     );
 
     Ok(())
+}
+
+async fn committed_position() -> Option<daimyo_archive::journal::JournalPosition> {
+    committed_position_at("http://127.0.0.1:15000/journal/position").await
+}
+
+async fn committed_position_at(endpoint: &str) -> Option<daimyo_archive::journal::JournalPosition> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .ok()?
+        .get(endpoint)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Option<daimyo_archive::journal::JournalPosition>>()
+        .await
+        .ok()?
+}
+
+fn stable_position(
+    before: Option<daimyo_archive::journal::JournalPosition>,
+    after: Option<daimyo_archive::journal::JournalPosition>,
+) -> Option<daimyo_archive::journal::JournalPosition> {
+    before.filter(|position| after.as_ref() == Some(position))
 }
 
 /// Runs `restore --url <presigned GET> [--dir <path>]`.
@@ -226,6 +265,8 @@ async fn download_and_unpack(url: &Url, dir: &Path, spool: &Path) -> Result<Snap
     Ok(SnapshotResult {
         bytes,
         sha256: hex::encode(hasher.finalize()),
+        changed_files: 0,
+        journal_position: None,
     })
 }
 
@@ -241,4 +282,106 @@ pub fn spool_dir() -> PathBuf {
     std::env::var_os(SPOOL_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SPOOL))
+}
+
+#[cfg(test)]
+mod watermark_tests {
+    use super::*;
+    use daimyo_archive::journal::JournalPosition;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn sample_pair(bodies: [String; 2]) -> Option<JournalPosition> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/journal/position", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in bodies {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                let mut used = 0;
+                loop {
+                    assert!(
+                        used < request.len(),
+                        "test request headers exceed bounded buffer"
+                    );
+                    let received = connection.read(&mut request[used..]).await.unwrap();
+                    assert!(received > 0, "test request ended before complete headers");
+                    used += received;
+                    if request[..used].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                connection.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let before = committed_position_at(&endpoint).await;
+        let after = committed_position_at(&endpoint).await;
+        server.await.unwrap();
+        stable_position(before, after)
+    }
+
+    #[tokio::test]
+    async fn stable_committed_samples_prove_snapshot_coverage() {
+        let position = JournalPosition {
+            last_sequence: 9,
+            generation: 2,
+            increments: 1,
+            base_sha256: "base-sha".to_owned(),
+            state_lineage: vec!["base".to_owned(), "inc-1".to_owned()],
+        };
+        let body = serde_json::to_string(&position).unwrap();
+        assert_eq!(sample_pair([body.clone(), body]).await, Some(position));
+    }
+
+    #[tokio::test]
+    async fn state_only_commit_during_snapshot_invalidates_watermark() {
+        let before = JournalPosition {
+            last_sequence: 9,
+            generation: 2,
+            increments: 1,
+            base_sha256: "base-sha".to_owned(),
+            state_lineage: vec!["base".to_owned(), "inc-1".to_owned()],
+        };
+        let mut after = before.clone();
+        after.increments = 2;
+        after.state_lineage.push("inc-2".to_owned());
+        assert_eq!(
+            sample_pair([
+                serde_json::to_string(&before).unwrap(),
+                serde_json::to_string(&after).unwrap(),
+            ])
+            .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_or_invalid_journal_samples_never_prove_coverage() {
+        assert_eq!(
+            sample_pair(["null".to_owned(), "null".to_owned()]).await,
+            None
+        );
+        assert_eq!(
+            sample_pair(["invalid JSON".to_owned(), "null".to_owned()]).await,
+            None
+        );
+        let legacy: SnapshotResult = serde_json::from_str(r#"{"bytes":1,"sha256":"abc"}"#).unwrap();
+        assert_eq!(legacy.journal_position, None);
+        assert_eq!(legacy.changed_files, 0);
+    }
+
+    #[test]
+    fn snapshot_result_preserves_changed_file_count() {
+        let result: SnapshotResult =
+            serde_json::from_str(r#"{"bytes":1,"sha256":"abc","changed_files":3}"#).unwrap();
+        assert_eq!(result.changed_files, 3);
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SnapshotResult>(&encoded).unwrap(),
+            result
+        );
+    }
 }

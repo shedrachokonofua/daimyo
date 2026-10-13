@@ -16,6 +16,17 @@ pub enum LaunchError {
         /// What was observed instead of readiness.
         detail: String,
     },
+    /// A workspace restore init container exited unsuccessfully. Retrying the
+    /// same saved state cannot safely produce a usable workspace.
+    #[error("workspace restore {container} failed (exit {exit_code}): {detail}")]
+    Restore {
+        /// The workspace or journal restore init container that exited.
+        container: String,
+        /// Its unsuccessful process exit code.
+        exit_code: i32,
+        /// The termination message and available bounded container logs.
+        detail: String,
+    },
     /// The Kubernetes API rejected a call.
     #[error("kubernetes api: {0}")]
     Kubernetes(#[source] kube::Error),

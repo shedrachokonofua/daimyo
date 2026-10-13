@@ -49,7 +49,10 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         config.grants.clone(),
     ));
     // The journal of a durable task or a session (section 8.7); absent otherwise.
-    let journal = journal::open(config.grants.journal.clone()).await?;
+    let journal = journal::open(config.grants.journal.clone(), shutdown.clone()).await?;
+    if shutdown.is_cancelled() {
+        return Ok(());
+    }
     // The policy engine of the grants on disk, rebuilt when they change
     // (§9.4). `None` for a file with no policy block: the sidecar then
     // enforces the per-grant allowlists only.

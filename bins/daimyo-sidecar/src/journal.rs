@@ -27,7 +27,7 @@
 //! journaled, so the agent decides. The answer is journaled as the call's
 //! `tool_result` (§8.7).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,8 +35,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use daimyo_archive::journal::{
-    CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, MANIFEST_KEY, MANIFEST_VERSION, Manifest,
-    SEGMENTS_KEPT, Segment, StateObject, now_rfc3339,
+    CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, JournalPosition, MANIFEST_KEY,
+    MANIFEST_VERSION, Manifest, SEGMENTS_KEPT, Segment, StateObject, now_rfc3339,
 };
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use daimyo_types::grants::JournalSink;
@@ -65,6 +65,8 @@ pub struct Journal {
     sink: JournalSink,
     client: reqwest::Client,
     manifest: Manifest,
+    /// Advances only after the manifest PUT succeeds, never on a failed sync.
+    committed_position: Option<JournalPosition>,
     /// Events accepted since the last flush, in order.
     pending: Vec<JournalLine>,
     /// The sequence the next accepted event gets.
@@ -76,6 +78,8 @@ pub struct Journal {
     annotations: ToolAnnotationStore,
     /// The workspace as the last sync archived it, keyed by relative path.
     snapshot: HashMap<String, FileState>,
+    /// Entries captured during a write must be archived again, even if stat is unchanged.
+    dirty: HashSet<String>,
     workspace: PathBuf,
     staging: PathBuf,
     /// The session turn the pod is serving, when it serves turns.
@@ -186,12 +190,8 @@ pub(crate) struct ListedAnnotations {
 }
 
 impl Journal {
-    /// Opens the journal: adopts the manifest the sink's prefix holds, or
-    /// starts an empty one.
-    ///
-    /// A pod that could not read its manifest (a transient S3 failure) starts
-    /// empty but keeps the engine's `start_sequence`, so event numbering
-    /// stays continuous; the chain it orphaned is left to retention.
+    /// Opens the journal, starting fresh only when S3 reports NotFound.
+    /// An unreadable or invalid existing manifest must never reset its chain.
     pub async fn open(
         sink: JournalSink,
         workspace: PathBuf,
@@ -199,27 +199,33 @@ impl Journal {
     ) -> Result<Self, Error> {
         let client = reqwest::Client::new();
         let manifest_key = format!("{}{MANIFEST_KEY}", sink.prefix);
-        let manifest = match get_object(&client, &sink, &manifest_key).await {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, "the journal manifest did not parse; starting empty");
-                Manifest::default()
-            }),
-            Ok(None) => Manifest::default(),
-            Err(error) => {
-                tracing::warn!(%error, "reading the journal manifest failed; starting empty");
-                Manifest::default()
+        let manifest = match get_object(&client, &sink, &manifest_key).await? {
+            Some(bytes) => {
+                let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| {
+                    Error::Upload(format!("journal manifest {manifest_key}: {error}"))
+                })?;
+                if manifest.version != MANIFEST_VERSION {
+                    return Err(Error::Upload(format!(
+                        "journal manifest {manifest_key}: unsupported version {}",
+                        manifest.version
+                    )));
+                }
+                manifest
             }
+            None => Manifest::default(),
         };
         let guard = sink.resume_guard.iter().cloned().map(normalized).collect();
         Ok(Self {
             next_sequence: sink.start_sequence.max(manifest.last_sequence + 1),
             sink,
             client,
+            committed_position: manifest.committed_position(),
             manifest,
             pending: Vec::new(),
             guard,
             annotations: ToolAnnotationStore::default(),
             snapshot: HashMap::new(),
+            dirty: HashSet::new(),
             workspace,
             staging,
             turn: None,
@@ -342,7 +348,9 @@ impl Journal {
         })?;
         let changed: Vec<String> = current
             .iter()
-            .filter(|(path, state)| self.snapshot.get(*path) != Some(*state))
+            .filter(|(path, state)| {
+                self.dirty.contains(*path) || self.snapshot.get(*path) != Some(*state)
+            })
             .map(|(path, _)| path.clone())
             .collect();
         let deleted: Vec<String> = self
@@ -409,8 +417,18 @@ impl Journal {
         } else if let Some(chain) = self.manifest.chains.last_mut() {
             chain.increments.push(stored);
         }
-        self.snapshot = current;
-        self.commit().await
+        let dirty = packed.changed_files.into_iter().collect();
+        match self.commit().await {
+            Ok(()) => {
+                self.snapshot = current;
+                self.dirty = dirty;
+                Ok(())
+            }
+            Err(error) => {
+                self.dirty.extend(dirty);
+                Err(error)
+            }
+        }
     }
 
     /// Rewrites the manifest after the objects it names are stored.
@@ -425,7 +443,9 @@ impl Journal {
             Bytes::from(body),
             "application/json",
         )
-        .await
+        .await?;
+        self.committed_position = self.manifest.committed_position();
+        Ok(())
     }
 
     /// The annotation store the journal learns `tools/list` answers into.
@@ -574,13 +594,35 @@ fn interrupted_result(call: &InterruptedToolCall) -> Value {
 }
 
 /// Opens the pod's journal when the grants file carries a sink (§8.7).
-pub async fn open(sink: Option<JournalSink>) -> Result<Option<JournalHandle>, Error> {
+/// Failed reads remain not-ready and retry using the approval poll's capped
+/// exponential-backoff convention (200 ms to 2 s), until shutdown.
+pub async fn open(
+    sink: Option<JournalSink>,
+    shutdown: CancellationToken,
+) -> Result<Option<JournalHandle>, Error> {
     let Some(sink) = sink else {
         return Ok(None);
     };
-    Ok(Some(Arc::new(Mutex::new(
-        Journal::open(sink, workspace_dir(), spool_dir().join("journal")).await?,
-    ))))
+    let mut retry = Duration::from_millis(200);
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(None),
+            result = Journal::open(sink.clone(), workspace_dir(), spool_dir().join("journal")) => result,
+        };
+        match result {
+            Ok(journal) => return Ok(Some(Arc::new(Mutex::new(journal)))),
+            Err(error) => {
+                tracing::warn!(%error, retry_ms = retry.as_millis() as u64, "opening the journal failed; retrying without resetting the manifest");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(None),
+                    _ = tokio::time::sleep(retry) => {}
+                }
+                retry = (retry * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 /// Serves one `/journal/…` request on the readiness port (§8.7).
@@ -590,6 +632,16 @@ pub async fn serve(
     journal: &Option<JournalHandle>,
     request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
+    if request.method() == Method::GET && request.uri().path() == "/journal/position" {
+        let position = match journal {
+            Some(journal) => journal.lock().await.committed_position.clone(),
+            None => None,
+        };
+        return json_response(
+            StatusCode::OK,
+            serde_json::to_value(position).expect("JSON"),
+        );
+    }
     let Some(journal) = journal else {
         return json_response(StatusCode::NOT_FOUND, json!({"error": "no journal"}));
     };
@@ -976,6 +1028,7 @@ fn spool_events(staging: &Path, lines: &[JournalLine]) -> Result<archive::Packed
             path: spool.clone(),
             bytes: writer.bytes,
             sha256: hex::encode(writer.hash.finalize()),
+            changed_files: Vec::new(),
         })
     })();
     if result.is_err() {
@@ -1015,7 +1068,19 @@ fn pack_changed(
         source,
     })?;
     let spool = staging.join(format!("inc-{}.tar.zst", std::process::id()));
-    let file = std::fs::File::create(&spool).map_err(|source| Error::Io {
+    let result = pack_changed_into(workspace, paths, &spool);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&spool);
+    }
+    result
+}
+
+fn pack_changed_into(
+    workspace: &Path,
+    paths: &[String],
+    spool: &Path,
+) -> Result<archive::Packed, Error> {
+    let file = std::fs::File::create(spool).map_err(|source| Error::Io {
         context: format!("creating {}", spool.display()),
         source,
     })?;
@@ -1025,18 +1090,23 @@ fn pack_changed(
             context: "starting zstd".to_owned(),
             source,
         })?;
+    let mut changed_files = Vec::new();
     let result = (|| {
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
         for relative in paths {
             let path = workspace.join(relative);
-            if path.symlink_metadata().is_ok() {
-                builder
-                    .append_path_with_name(&path, relative)
-                    .map_err(|source| Error::Io {
+            // A path already gone before open has no body to tear; retain
+            // the existing preflight behavior for transient workspace files.
+            if path.symlink_metadata().is_ok()
+                && archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
+                    |source| Error::Io {
                         context: format!("archiving {relative}"),
                         source,
-                    })?;
+                    },
+                )?
+            {
+                changed_files.push(relative.clone());
             }
         }
         builder.finish().map_err(|source| Error::Io {
@@ -1051,9 +1121,10 @@ fn pack_changed(
     let (bytes, sha256) = hashing.finish()?;
     result?;
     Ok(archive::Packed {
-        path: spool,
+        path: spool.to_path_buf(),
         bytes,
         sha256,
+        changed_files,
     })
 }
 
@@ -1117,7 +1188,14 @@ pub async fn restore_journal(
     let mut restored_objects = 0_u64;
     for object in std::iter::once(&chain.base).chain(chain.increments.iter()) {
         let url = object_url(objects, &object.key)?;
-        let restored = crate::snapshot::restore(&url, &dir, spool).await?;
+        let restored = crate::snapshot::restore(&url, &dir, spool)
+            .await
+            .map_err(|error| {
+                Error::Upload(format!(
+                    "journal object {} restore failed: {error}",
+                    object.key
+                ))
+            })?;
         if restored.sha256 != object.sha256 {
             return Err(Error::Upload(format!(
                 "journal object {} restored as {}, the manifest says {}",

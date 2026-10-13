@@ -6573,3 +6573,189 @@ async fn session_turns_publish_live_deltas_and_skip_storing_them() {
         "the final event is stamped with the turn"
     );
 }
+
+/// Models the launcher's typed failure after an init container reads a corrupt
+/// state object; a snapshot-only replacement is allowed to launch normally.
+struct CorruptJournalBackend {
+    inner: FakeBackend,
+    specs: parking_lot::Mutex<Vec<LaunchSpec>>,
+    corrupt_key: String,
+}
+
+#[async_trait]
+impl Backend for CorruptJournalBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.specs.lock().push(spec.clone());
+        if spec.journal_restore.is_some() {
+            return Err(LaunchError::Restore {
+                container: "restore-journal".to_owned(),
+                exit_code: 1,
+                detail: format!("{}: invalid tar header numeric field", self.corrupt_key),
+            });
+        }
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+async fn journal_restore_fixture(
+    position: Option<(u64, u64, u64)>,
+) -> (
+    Harness,
+    Arc<EngineDeps>,
+    SessionId,
+    Arc<CorruptJournalBackend>,
+    String,
+) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, created.id.as_str());
+    let corrupt_key = format!("{prefix}state/base-3.tar.zst");
+    let snapshot_key = format!(
+        "sessions/{PROJECT}/{AGENT}/{}/workspace-2.tar.zst",
+        created.id
+    );
+    let backend = Arc::new(CorruptJournalBackend {
+        inner: FakeBackend::new(),
+        specs: parking_lot::Mutex::new(Vec::new()),
+        corrupt_key: corrupt_key.clone(),
+    });
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    let manifest = json!({
+        "version": 1, "lastSequence": 12, "segments": [],
+        "chains": [{"generation": 3,
+            "base": {"key": corrupt_key, "bytes": 7, "sha256": "00"}, "increments": []}],
+        "updated": "2026-10-13T00:00:00Z"
+    });
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "saved.txt", &b"saved"[..])
+        .unwrap();
+    let complete_snapshot = zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+    for (key, body) in [
+        (
+            format!("{prefix}manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        ),
+        (backend.corrupt_key.clone(), b"corrupt".to_vec()),
+        (snapshot_key.clone(), complete_snapshot),
+    ] {
+        daimyo_archive::journal::write_object(
+            &stores,
+            "daimyo-dev",
+            &key,
+            bytes::Bytes::from(body),
+        )
+        .await
+        .unwrap();
+    }
+    let manifest: daimyo_archive::journal::Manifest = serde_json::from_value(manifest).unwrap();
+    let watermark = position.map(|(last_sequence, generation, increments)| {
+        let mut position = manifest.committed_position().unwrap();
+        position.last_sequence = last_sequence;
+        position.generation = generation;
+        position.increments = increments;
+        json!({"workspace": snapshot_key, "position": position})
+    });
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET workspace_ref = $2, workspace_bytes = 447, workspace_journal_position = $3 WHERE id = $1")
+        .bind(created.id.as_str()).bind(&snapshot_key).bind(watermark)
+        .execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    (harness, deps, created.id, backend, snapshot_key)
+}
+
+#[tokio::test]
+async fn corrupt_journal_restore_uses_newer_complete_snapshot_once() {
+    let (harness, deps, session, backend, snapshot) =
+        journal_restore_fixture(Some((13, 3, 0))).await;
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &session, |turn| turn.state.is_terminal()).await;
+    assert_eq!(turns[0].state, TaskState::Succeeded, "{turns:?}");
+    assert_eq!(harness.row(&session).await.state, SessionState::Hot);
+    {
+        let specs = backend.specs.lock();
+        assert_eq!(specs.len(), 2, "exactly one covering-snapshot replacement");
+        assert!(specs[0].journal_restore.is_some());
+        assert!(specs[1].journal_restore.is_none());
+        assert!(
+            specs[1]
+                .restore
+                .as_ref()
+                .unwrap()
+                .path()
+                .ends_with(&snapshot)
+        );
+    }
+    assert!(
+        deps.metrics
+            .render()
+            .contains("outcome=\"snapshot_fallback\"} 1")
+    );
+    shutdown.cancel();
+    engine.await.unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_journal_restore_with_older_or_unproven_snapshot_fails_cold_without_loop() {
+    for position in [None, Some((12, 2, 100))] {
+        let (harness, deps, session, backend, snapshot) = journal_restore_fixture(position).await;
+        let (engine, shutdown) = start(deps.clone());
+        let turns = until_turn(&harness, &session, |turn| turn.state.is_terminal()).await;
+        assert_eq!(turns[0].state, TaskState::Failed);
+        assert_eq!(turns[0].failure_reason, Some(FailureReason::Start));
+        let message = turns[0].failure_message.as_deref().unwrap();
+        assert!(message.contains(&backend.corrupt_key), "{message}");
+        assert!(message.contains("no proven covering snapshot"), "{message}");
+        let row = until_row(&harness, &session, |row| {
+            row.state == SessionState::Cold && row.lease_owner.is_none()
+        })
+        .await;
+        assert_eq!(row.workspace_ref.as_deref(), Some(snapshot.as_str()));
+        assert!(row.pod_handle.is_none());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            backend.specs.lock().len(),
+            1,
+            "no supervisor restore retry loop"
+        );
+        assert!(deps.metrics.render().contains("outcome=\"cold\"} 1"));
+        // A deliberate new message gets a new attempt, not a closed session.
+        send(&Sessions::new(deps.clone()), &harness, &session, 2).await;
+        until_turn(&harness, &session, |turn| {
+            numbered(turn, 2) && turn.state == TaskState::Failed
+        })
+        .await;
+        assert_eq!(backend.specs.lock().len(), 2);
+        shutdown.cancel();
+        engine.await.unwrap();
+    }
+}

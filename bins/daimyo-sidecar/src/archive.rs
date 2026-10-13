@@ -6,7 +6,8 @@
 //! outside it.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -25,6 +26,8 @@ pub struct Packed {
     pub bytes: u64,
     /// Lowercase hex SHA-256 of the archive bytes.
     pub sha256: String,
+    /// Relative paths whose content changed while the fixed-size entry was read.
+    pub changed_files: Vec<String>,
 }
 
 impl Packed {
@@ -54,10 +57,11 @@ pub fn pack(workspace: &Path, spool_dir: &Path) -> Result<Packed, Error> {
     })?;
     let result = pack_into(workspace, file);
     match result {
-        Ok((written, sha256)) => Ok(Packed {
+        Ok((written, sha256, changed_files)) => Ok(Packed {
             path: spool,
             bytes: written,
             sha256,
+            changed_files,
         }),
         Err(error) => {
             let _ = std::fs::remove_file(&spool);
@@ -101,22 +105,23 @@ fn dir_bytes(workspace: &Path) -> Result<u64, Error> {
 }
 
 /// Writes the archive to `file`, hashing and counting as it goes.
-fn pack_into(workspace: &Path, file: File) -> Result<(u64, String), Error> {
+fn pack_into(workspace: &Path, file: File) -> Result<(u64, String, Vec<String>), Error> {
     let hashing = HashingWriter::new(file);
     let mut encoder =
         zstd::stream::write::Encoder::new(hashing, 3).map_err(|source| Error::Io {
             context: "starting zstd".to_owned(),
             source,
         })?;
+    let mut changed_files = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
-        builder
-            .append_dir_all(".", workspace)
-            .map_err(|source| Error::Io {
+        append_tree(&mut builder, workspace, Path::new("."), &mut changed_files).map_err(
+            |source| Error::Io {
                 context: format!("archiving {}", workspace.display()),
                 source,
-            })?;
+            },
+        )?;
         builder.finish().map_err(|source| Error::Io {
             context: "finishing the tar archive".to_owned(),
             source,
@@ -126,7 +131,145 @@ fn pack_into(workspace: &Path, file: File) -> Result<(u64, String), Error> {
         context: "finishing zstd".to_owned(),
         source,
     })?;
-    hashing.finish()
+    let (bytes, sha256) = hashing.finish()?;
+    Ok((bytes, sha256, changed_files))
+}
+
+/// Keep every entry at its declared size even while the source changes.
+/// Growth is excluded; truncation is zero-padded like a live GNU tar backup.
+pub(crate) fn append_entry<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    name: &Path,
+) -> io::Result<bool> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        builder.append_path_with_name(path, name)?;
+        return Ok(false);
+    }
+    #[cfg(test)]
+    NEXT_FILE_OPEN.with(|action| {
+        if let Some(action) = action.borrow_mut().take() {
+            action()?;
+        }
+        Ok::<_, io::Error>(())
+    })?;
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    // A concurrent write is a live backup; a swapped identity may point at
+    // sidecar-only credentials and must never be read into the workspace.
+    if !before.is_file() || metadata.dev() != before.dev() || metadata.ino() != before.ino() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archive entry changed identity before open",
+        ));
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(&before);
+    let mut reader = PaddedReader {
+        inner: (&mut file).take(before.len()),
+        remaining: before.len(),
+        padded: false,
+    };
+    builder.append_data(&mut header, name, &mut reader)?;
+    let changed = reader.padded
+        || !same_file_state(&metadata, &before)
+        || !file
+            .metadata()
+            .is_ok_and(|after| same_file_state(&before, &after))
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|after| same_file_state(&before, &after));
+    Ok(changed)
+}
+
+struct PaddedReader<R> {
+    inner: R,
+    remaining: u64,
+    padded: bool,
+}
+
+impl<R: Read> Read for PaddedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        NEXT_FILE_READ.with(|action| {
+            if let Some(action) = action.borrow_mut().take() {
+                action()?;
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        let capacity = self.remaining.min(buffer.len() as u64) as usize;
+        if capacity == 0 {
+            return Ok(0);
+        }
+        let mut read = if self.padded {
+            0
+        } else {
+            self.inner.read(&mut buffer[..capacity])?
+        };
+        if read == 0 {
+            buffer[..capacity].fill(0);
+            read = capacity;
+            self.padded = true;
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+#[cfg(test)]
+type ReadMutation = Box<dyn FnOnce() -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_FILE_READ: std::cell::RefCell<Option<ReadMutation>> = const { std::cell::RefCell::new(None) };
+    static NEXT_FILE_OPEN: std::cell::RefCell<Option<ReadMutation>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn on_next_file_read(action: impl FnOnce() -> io::Result<()> + 'static) {
+    NEXT_FILE_READ.with(|pending| *pending.borrow_mut() = Some(Box::new(action)));
+}
+
+fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
+
+fn append_tree<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    name: &Path,
+    changed_files: &mut Vec<String>,
+) -> io::Result<()> {
+    if path.symlink_metadata()?.is_dir() {
+        builder.append_dir(name, path)?;
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            append_tree(
+                builder,
+                &entry.path(),
+                &name.join(entry.file_name()),
+                changed_files,
+            )?;
+        }
+        Ok(())
+    } else {
+        if append_entry(builder, path, name)? {
+            changed_files.push(
+                name.strip_prefix(".")
+                    .unwrap_or(name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Extracts a tar.zst from `archive` into `dest`, preserving modes and links.
@@ -375,5 +518,182 @@ impl<W: Write> Write for HashingWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod consistency_tests {
+    use super::*;
+    use std::io::Read;
+
+    struct MutatingWriter {
+        bytes: Vec<u8>,
+        path: PathBuf,
+        grow: bool,
+        mutated: bool,
+    }
+
+    impl Write for MutatingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            // tar writes the stat-derived header before reading file data.
+            if !self.mutated {
+                self.mutated = true;
+                if self.grow {
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+                    file.write_all(&[0xb5; 1024])?;
+                } else {
+                    File::options().write(true).open(&self.path)?.set_len(512)?;
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captures_changed_file(grow: bool) {
+        let root =
+            std::env::temp_dir().join(format!("daimyo-pack-race-{}", ulid::Ulid::generate()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("changing.bin");
+        std::fs::write(&path, [0xa5; 1024]).unwrap();
+        let writer = MutatingWriter {
+            bytes: Vec::new(),
+            path: path.clone(),
+            grow,
+            mutated: false,
+        };
+        let mut builder = tar::Builder::new(writer);
+        assert!(append_entry(&mut builder, &path, Path::new("changing.bin")).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "sentinel", &b"done"[..])
+            .unwrap();
+        let bytes = builder.into_inner().unwrap().bytes;
+        let mut tar = tar::Archive::new(&bytes[..]);
+        let entries: Vec<_> = tar
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().into_owned();
+                let mut body = Vec::new();
+                entry.read_to_end(&mut body).unwrap();
+                (name, body)
+            })
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, Path::new("changing.bin"));
+        assert_eq!(entries[0].1.len(), 1024);
+        assert!(entries[0].1[..512].iter().all(|byte| *byte == 0xa5));
+        assert!(
+            entries[0].1[512..]
+                .iter()
+                .all(|byte| *byte == if grow { 0xa5 } else { 0 })
+        );
+        assert_eq!(entries[1], (PathBuf::from("sentinel"), b"done".to_vec()));
+        // The next settled capture supersedes the crash-consistent entry.
+        let packed = pack(&root, &root.with_extension("spool")).unwrap();
+        let restored = root.with_extension("restored");
+        unpack(&packed.path, &restored).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(restored.join("changing.bin")).unwrap()
+        );
+        packed.remove();
+        std::fs::remove_dir_all(root.with_extension("spool")).unwrap();
+        std::fs::remove_dir_all(restored).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn growing_file_produces_valid_fixed_size_archive() {
+        captures_changed_file(true);
+    }
+
+    #[test]
+    fn truncated_file_produces_valid_zero_padded_archive() {
+        captures_changed_file(false);
+    }
+
+    #[test]
+    fn continuously_appended_file_never_prevents_valid_packs() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root =
+            std::env::temp_dir().join(format!("daimyo-pack-live-{}", ulid::Ulid::generate()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("live.log");
+        File::create(&path)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        let running = Arc::new(AtomicBool::new(true));
+        let writing = running.clone();
+        let (ready, started) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut file = File::options().append(true).open(path).unwrap();
+            file.write_all(&[0xa5; 4096]).unwrap();
+            ready.send(()).unwrap();
+            while writing.load(Ordering::Relaxed) {
+                file.write_all(&[0xa5; 4096]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        started.recv().unwrap();
+        let mut changed = 0;
+        for index in 0..8 {
+            let packed = pack(&root, &root.with_extension("spool")).unwrap();
+            changed += packed.changed_files.len();
+            let restored = root.with_extension(format!("restored-{index}"));
+            unpack(&packed.path, &restored).unwrap();
+            assert!(restored.join("live.log").metadata().unwrap().len() >= 8 * 1024 * 1024);
+            packed.remove();
+            std::fs::remove_dir_all(restored).unwrap();
+        }
+        running.store(false, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(
+            changed > 0,
+            "at least one capture overlaps the continuous writer"
+        );
+        std::fs::remove_dir_all(root.with_extension("spool")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_symlink_is_never_read() {
+        let root =
+            std::env::temp_dir().join(format!("daimyo-pack-identity-{}", ulid::Ulid::generate()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("regular");
+        let secret = root.with_extension("secret");
+        std::fs::write(&path, b"workspace bytes").unwrap();
+        std::fs::write(&secret, b"sidecar-only secret").unwrap();
+        let swapped = path.clone();
+        let target = secret.clone();
+        NEXT_FILE_OPEN.with(|action| {
+            *action.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&swapped)?;
+                std::os::unix::fs::symlink(target, swapped)
+            }))
+        });
+        let mut builder = tar::Builder::new(Vec::new());
+        let error = append_entry(&mut builder, &path, Path::new("regular")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            builder.get_ref().is_empty(),
+            "no header or secret bytes may be written"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_file(secret).unwrap();
     }
 }

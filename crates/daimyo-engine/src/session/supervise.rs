@@ -659,9 +659,55 @@ impl Guard {
                 return Ok(None);
             }
         };
-        let spec = self.launch_spec(set.file, restore, journal_restore, presigned, memory)?;
+        let mut spec = self.launch_spec(set.file, restore, journal_restore, presigned, memory)?;
         let (handle, url) = match self.deps.backend.start(&spec).await {
             Ok(started) => started,
+            Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
+                let fallback = if matches!(&err, daimyo_launcher::LaunchError::Restore { container, .. } if container == "restore-journal")
+                {
+                    match self.covered_snapshot().await {
+                        Ok(fallback) => fallback,
+                        Err(proof_error) => {
+                            warn!(session = %self.row.id, error = %proof_error, "covering snapshot could not be proven");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(url) = fallback {
+                    warn!(session = %self.row.id, error = %err, workspace = ?self.row.workspace_ref,
+                        "bypassing failed journal restore with a covering complete snapshot");
+                    spec.journal_restore = None;
+                    spec.restore = Some(url);
+                    if let Some(resume) = &mut self.cold_resume {
+                        resume.workspace = restored_bucket(None, &self.row);
+                    }
+                    match self.deps.backend.start(&spec).await {
+                        Ok(started) => {
+                            self.deps
+                                .metrics
+                                .observe_restore_failure(&self.row.org_id, "snapshot_fallback");
+                            started
+                        }
+                        Err(fallback_error) => {
+                            self.deps
+                                .metrics
+                                .observe_restore_failure(&self.row.org_id, "cold");
+                            self.fail_start(&format!("workspace restore failed: {err}; covering snapshot restore failed: {fallback_error}; saved workspace preserved"))
+                                .await?;
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    self.deps
+                        .metrics
+                        .observe_restore_failure(&self.row.org_id, "cold");
+                    self.fail_start(&format!("workspace restore failed; no proven covering snapshot; saved workspace preserved: {err}"))
+                        .await?;
+                    return Ok(None);
+                }
+            }
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
                 // Usually transient (a full ResourceQuota, a node short of
                 // memory): hand the grants back and let the run loop retry
@@ -753,6 +799,41 @@ impl Guard {
             self.observe_cold_resume(&resume);
         }
         Ok(Some(url))
+    }
+
+    /// Re-read the current committed manifest: a snapshot must cover state-only
+    /// flushes too, and its proof must name exactly the object being restored.
+    async fn covered_snapshot(&self) -> Result<Option<url::Url>, String> {
+        let Some(key) = &self.row.workspace_ref else {
+            return Ok(None);
+        };
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let saved: Option<Value> = sqlx::query_scalar(
+            "SELECT workspace_journal_position FROM sessions WHERE id = $1 AND workspace_ref = $2",
+        )
+        .bind(&self.row.id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .flatten();
+        drop(tx);
+        let Some(current) = self
+            .journal_manifest()
+            .await
+            .and_then(|manifest| manifest.committed_position())
+        else {
+            return Ok(None);
+        };
+        if !snapshot_covers(saved.as_ref(), key, &current) {
+            return Ok(None);
+        }
+        self.restore_url().await
     }
 
     /// Runs one turn against the session pod and settles it.
@@ -2238,6 +2319,7 @@ impl Guard {
                     reason,
                     TaskPatch {
                         ended: to.is_terminal(),
+                        failure_message: to.is_terminal().then(|| error.to_owned()),
                         ..TaskPatch::default()
                     },
                     events.state(to, reason),
@@ -3009,10 +3091,19 @@ async fn save_workspace(
         // stdout says what it stored. Logs go to stderr and are ignored.
         Ok(output) => match snapshot_result(&output.stdout) {
             Some(result) => {
+                deps.metrics
+                    .observe_snapshot_changed_files(&row.org_id, result.changed_files);
                 tracing::info!(%session, %key, bytes = result.bytes, sha256 = %result.sha256, "saved the session workspace");
-                record_workspace(deps, &session, &key, seq, result.bytes)
-                    .await
-                    .map_err(|err| failed(SnapshotFailureReason::Record, err))
+                record_workspace(
+                    deps,
+                    &session,
+                    &key,
+                    seq,
+                    result.bytes,
+                    result.journal_position,
+                )
+                .await
+                .map_err(|err| failed(SnapshotFailureReason::Record, err))
             }
             None => Err(failed(
                 SnapshotFailureReason::Result,
@@ -3050,11 +3141,15 @@ fn snapshot_failure(
 }
 
 /// What `daimyo-sidecar snapshot` prints on stdout once the object is
-/// stored: one JSON line `{bytes, sha256}` (§11a.2).
+/// stored: one JSON line `{bytes, sha256, changed_files, journal_position}` (§11a.2).
 #[derive(serde::Deserialize)]
 struct SnapshotResult {
     bytes: u64,
     sha256: String,
+    #[serde(default)]
+    changed_files: u64,
+    #[serde(default)]
+    journal_position: Option<daimyo_archive::journal::JournalPosition>,
 }
 
 /// The last stdout line that is a snapshot result.
@@ -3074,6 +3169,7 @@ async fn record_workspace(
     key: &str,
     seq: i32,
     bytes: u64,
+    position: Option<daimyo_archive::journal::JournalPosition>,
 ) -> Result<(), String> {
     let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
     sessions::set_workspace(
@@ -3085,7 +3181,32 @@ async fn record_workspace(
     )
     .await
     .map_err(|e| e.to_string())?;
+    let watermark = position.map(|position| json!({"workspace": key, "position": position}));
+    sqlx::query("UPDATE sessions SET workspace_journal_position = $2 WHERE id = $1")
+        .bind(session.as_str())
+        .bind(watermark)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())
+}
+
+fn snapshot_covers(
+    saved: Option<&Value>,
+    key: &str,
+    current: &daimyo_archive::journal::JournalPosition,
+) -> bool {
+    let Some(saved) = saved else { return false };
+    if saved.get("workspace").and_then(Value::as_str) != Some(key) {
+        return false;
+    }
+    saved
+        .get("position")
+        .and_then(|position| {
+            serde_json::from_value::<daimyo_archive::journal::JournalPosition>(position.clone())
+                .ok()
+        })
+        .is_some_and(|position| position.covers(current))
 }
 
 /// The bucket an org's workspace objects live in.
@@ -3162,6 +3283,109 @@ mod tests {
     use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
     use chrono::{Duration as Span, Utc};
     use std::time::Duration;
+
+    #[test]
+    fn journal_restore_fallback_requires_covering_snapshot_bound_to_object() {
+        use daimyo_archive::journal::JournalPosition;
+        use serde_json::json;
+
+        let current = JournalPosition {
+            last_sequence: 12,
+            generation: 3,
+            increments: 2,
+            base_sha256: "base-sha".to_owned(),
+            state_lineage: vec!["base".to_owned(), "inc-1".to_owned(), "inc-2".to_owned()],
+        };
+        let saved = |position: &JournalPosition| json!({"workspace": "workspace-2.tar.zst", "position": position});
+        assert!(!super::snapshot_covers(
+            None,
+            "workspace-2.tar.zst",
+            &current
+        ));
+        assert!(super::snapshot_covers(
+            Some(&saved(&current)),
+            "workspace-2.tar.zst",
+            &current
+        ));
+        let mut newer = current.clone();
+        newer.last_sequence = 13;
+        newer.increments = 3;
+        newer.state_lineage.push("inc-3".to_owned());
+        assert!(super::snapshot_covers(
+            Some(&saved(&newer)),
+            "workspace-2.tar.zst",
+            &current
+        ));
+        let mut older_event = current.clone();
+        older_event.last_sequence = 11;
+        let mut older_state = current.clone();
+        older_state.increments = 1;
+        older_state.state_lineage.pop();
+        let mut different_base = newer.clone();
+        different_base.base_sha256 = "other-base-sha".to_owned();
+        let mut divergent_increment = newer.clone();
+        divergent_increment.state_lineage[1] = "different-inc-1".to_owned();
+        let mut missing_lineage = newer.clone();
+        missing_lineage.state_lineage.clear();
+        for unsafe_position in [
+            older_event,
+            older_state,
+            different_base,
+            divergent_increment,
+            missing_lineage,
+        ] {
+            assert!(!super::snapshot_covers(
+                Some(&saved(&unsafe_position)),
+                "workspace-2.tar.zst",
+                &current
+            ));
+        }
+        assert!(!super::snapshot_covers(
+            Some(&saved(&current)),
+            "different-snapshot",
+            &current
+        ));
+        let legacy = json!({"workspace": "workspace-2.tar.zst", "position": {
+            "lastSequence": 99, "generation": 99, "increments": 99
+        }});
+        assert!(!super::snapshot_covers(
+            Some(&legacy),
+            "workspace-2.tar.zst",
+            &current
+        ));
+    }
+
+    #[test]
+    fn old_snapshot_results_do_not_prove_journal_coverage() {
+        let result = super::snapshot_result(br#"{"bytes":4,"sha256":"abc"}"#).unwrap();
+        assert!(result.journal_position.is_none());
+        assert_eq!(result.changed_files, 0);
+    }
+
+    #[test]
+    fn snapshot_results_parse_changed_file_counts() {
+        let result =
+            super::snapshot_result(br#"{"bytes":4,"sha256":"abc","changed_files":3}"#).unwrap();
+        assert_eq!(result.changed_files, 3);
+        assert!(result.journal_position.is_none());
+        assert!(
+            super::snapshot_result(br#"{"bytes":4,"sha256":"abc","changed_files":-1}"#,).is_none()
+        );
+    }
+
+    #[test]
+    fn restore_recovery_outcomes_are_visible_in_metrics() {
+        let metrics = crate::metrics::Metrics::new();
+        metrics.observe_restore_failure("org", "cold");
+        metrics.observe_restore_failure("org", "snapshot_fallback");
+        let body = metrics.render();
+        assert!(
+            body.contains("daimyo_session_restore_failures_total{org=\"org\",outcome=\"cold\"} 1")
+        );
+        assert!(body.contains(
+            "daimyo_session_restore_failures_total{org=\"org\",outcome=\"snapshot_fallback\"} 1"
+        ));
+    }
 
     #[test]
     fn snapshot_failures_expose_preparation_and_exec_reasons_without_changing_errors() {
