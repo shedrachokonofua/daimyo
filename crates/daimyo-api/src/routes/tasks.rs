@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use daimyo_engine::{CreateTask, ListTasks, TaskView};
 use daimyo_events::task_event_stream;
@@ -266,15 +266,7 @@ pub async fn task_events(
             }
         })
     });
-    let body = axum::body::Body::from_stream(frames);
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(body)
-        .expect("static response builds")
+    crate::sse_response(axum::body::Body::from_stream(frames))
 }
 
 /// Query parameters of the events route.

@@ -29,7 +29,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use daimyo_a2a::{
     AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
@@ -641,14 +641,7 @@ async fn stream_task(
             }
         }
     };
-    let body = Body::from_stream(frames);
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(body)
-        .expect("static response builds")
+    crate::sse_response(Body::from_stream(frames))
 }
 
 /// Answers `tasks/get` with the current task.

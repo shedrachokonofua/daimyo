@@ -422,7 +422,7 @@ pub async fn exec_sandbox(
         .exec(&principal, &path.id, request, stdin)
         .await
     {
-        Ok(stream) => sse_response(stream),
+        Ok(stream) => exec_response(stream),
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -667,7 +667,7 @@ async fn exec_octet_stream(
         timeout_seconds: query.timeout_seconds,
     };
     match state.sandbox().exec(&principal, &id, request, stdin).await {
-        Ok(stream) => sse_response(stream),
+        Ok(stream) => exec_response(stream),
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -702,7 +702,7 @@ fn request_stream(body: Body) -> daimyo_sandbox::BoxStream<Result<bytes::Bytes, 
 ///
 /// Framing mirrors the tasks routes: `event: <type>\ndata: <json>\n\n`, with
 /// `stdout`, `stderr` and `exit` event types.
-fn sse_response(stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError>>) -> Response {
+fn exec_response(stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError>>) -> Response {
     let frames = stream.map(|item| {
         Ok::<_, std::convert::Infallible>(match item {
             Ok(event) => sse_frame(&event),
@@ -712,14 +712,7 @@ fn sse_response(stream: daimyo_sandbox::BoxStream<Result<ExecEvent, SandboxError
             }
         })
     });
-    let body = Body::from_stream(frames);
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(body)
-        .expect("static response builds")
+    crate::sse_response(Body::from_stream(frames))
 }
 
 /// One SSE frame for an exec event.

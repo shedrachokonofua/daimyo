@@ -152,6 +152,20 @@ pub fn problem_response(problem: Problem) -> Response {
     response
 }
 
+/// A `text/event-stream` response over `body` (§14.1): the one place SSE
+/// headers are decided. `Cache-Control: no-cache` keeps proxies from
+/// buffering the stream. No `Connection` header: it is hop-by-hop, HTTP/2
+/// forbids it (RFC 9113 §8.2.2, a client may treat the response as
+/// malformed), and HTTP/1.1 keeps connections open by default.
+pub fn sse_response(body: axum::body::Body) -> Response {
+    Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(body)
+        .expect("static response builds")
+}
+
 /// The wait a 429 tells the caller to observe: the problem's `retry_after`
 /// member in seconds (§16), or [`DEFAULT_RETRY_AFTER_SECS`] when the quota
 /// names none. The header and the body carry the same number.
@@ -187,6 +201,20 @@ mod tests {
     use super::*;
     use daimyo_types::problem::ProblemKind;
     use serde_json::json;
+
+    /// Every SSE route answers through `sse_response`; HTTP/2 forbids the
+    /// hop-by-hop `Connection` header, so it must never appear.
+    #[test]
+    fn sse_responses_carry_no_connection_header() {
+        let response = sse_response(axum::body::Body::empty());
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+        assert!(!response.headers().contains_key(header::CONNECTION));
+    }
 
     #[test]
     fn a_429_carries_the_problems_retry_after_as_a_header() {
