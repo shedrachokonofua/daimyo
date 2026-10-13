@@ -350,6 +350,30 @@ spec:
                   model:
                     description: Model alias resolved by the agent's model grant (LiteLLM).
                     type: string
+                  models:
+                    description: |-
+                      Model slots the CLI's own secondary calls run on (§6.3): each alias
+                      must be in a model grant, and the kind must support the slot.
+                    properties:
+                      compaction:
+                        description: |-
+                          The model the CLI compacts context with (omp's per-model
+                          `compactionModel`).
+                        nullable: true
+                        type: string
+                      small:
+                        description: |-
+                          The CLI's small/fast model (Claude Code's `ANTHROPIC_SMALL_FAST_MODEL`
+                          and `ANTHROPIC_DEFAULT_HAIKU_MODEL`, omp's `smol` role).
+                        nullable: true
+                        type: string
+                      subagent:
+                        description: |-
+                          The model the CLI's sub-agents run on (Claude Code's
+                          `CLAUDE_CODE_SUBAGENT_MODEL`, omp's `task` role).
+                        nullable: true
+                        type: string
+                    type: object
                   skills:
                     description: 'Skills: directories under `skills/` in the pinned ConfigBundle version.'
                     items:

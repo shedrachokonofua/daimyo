@@ -57,6 +57,34 @@ pub(crate) async fn render(
         ));
     }
 
+    // A slot the CLI has no dial for is refused here, not silently ignored
+    // (§6.3): the runner can only set slots the pinned CLI reads.
+    for (slot, alias) in harness.models.filled() {
+        if !harness.kind.supports(slot) {
+            conditions.push(not_ready(
+                ConditionReason::HarnessModelSlotUnsupported,
+                format!(
+                    "harness model slot {slot} is not supported by the {} harness",
+                    harness.kind
+                ),
+            ));
+            continue;
+        }
+        let granted = agent
+            .grants
+            .iter()
+            .filter_map(|grant| grant.model.as_ref())
+            .any(|model| model.models.iter().any(|granted| granted == alias));
+        if !granted {
+            conditions.push(not_ready(
+                ConditionReason::HarnessModelSlotNotGranted,
+                format!(
+                    "harness model slot {slot} alias {alias:?} is not in any model grant's models"
+                ),
+            ));
+        }
+    }
+
     let system_prompt = match &harness.system_prompt {
         None => None,
         Some(PromptSource::Inline(text)) => Some(text.clone()),
@@ -150,6 +178,10 @@ pub(crate) async fn render(
     }
     if let Some(max_turns) = harness.max_turns {
         document["maxTurns"] = json!(max_turns);
+    }
+    if !harness.models.is_empty() {
+        document["models"] =
+            serde_json::to_value(&harness.models).expect("harness model slots serialize");
     }
     Ok(json!({ "harness": document }))
 }

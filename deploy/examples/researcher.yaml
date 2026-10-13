@@ -42,6 +42,12 @@ spec:
   harness:
     kind: claude-code
     model: moira/strong
+    models:
+      small: moira/smol
+      subagent: moira/smol
+
+    # Model slots (§6.3): the CLI's lightweight calls and its own sub-agents
+    # run on the cheaper alias; both aliases are in the model grant below.
     systemPrompt: |
       You research topics and write cited reports. Use the web tools to find
       and read primary sources, and cite every claim with its URL. Finish
@@ -54,7 +60,7 @@ spec:
       deadline: 2h
   grants:
     - name: models
-      model: {models: [moira/strong], budgetUsd: 5}
+      model: {models: [moira/strong, moira/smol], budgetUsd: 5}
     - name: web
       mcp:
         url: http://web-mcp.example.svc:8000/mcp

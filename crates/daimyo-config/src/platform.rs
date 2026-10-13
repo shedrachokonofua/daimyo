@@ -115,6 +115,7 @@ pub fn dreamer_spec(model: &str, budget_usd: f64) -> AgentSpec {
             skills: Vec::new(),
             tools: HarnessTools::default(),
             max_turns: Some(DREAMER_MAX_TURNS),
+            models: Default::default(),
         }),
         resources: Resources::default(),
         operations: vec![OperationSpec {

@@ -41,6 +41,16 @@ const POLICIES: readonly ToolPolicyName[] = ["allow", "deny", "ask", "auto"];
 /** The built-in groups, in declaration order. */
 export const TOOL_GROUPS: readonly ToolGroup[] = ["bash", "files", "web"];
 
+/** One model slot a harness can point at another alias (§6.3): the CLI's own
+ * lightweight calls, its delegated sub-agents and context compaction. */
+export type HarnessModelSlot = "small" | "subagent" | "compaction";
+
+/** The harness's model slots (§6.3): each alias is granted with the main model. */
+export type HarnessModelSlots = Partial<Record<HarnessModelSlot, string>>;
+
+/** The model slots, in declaration order. */
+export const MODEL_SLOTS: readonly HarnessModelSlot[] = ["small", "subagent", "compaction"];
+
 /** One served operation with its resolved schemas. */
 export type HarnessOperation = {
   name: string;
@@ -57,6 +67,8 @@ export type HarnessConfig = {
   kind: HarnessKind;
   /** Model alias the model grant resolves (LiteLLM). */
   model: string;
+  /** Model slots the revision pins (§6.3); unset slots stay on `model`. */
+  models?: HarnessModelSlots;
   systemPrompt?: string;
   /** Skill name → relative path → file text; each has a `SKILL.md`. */
   skills: Record<string, Record<string, string>>;
@@ -153,9 +165,22 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     throw new Error("harness config: maxTurns must be a positive integer");
   }
   const systemPrompt = harness["systemPrompt"];
+  let models: HarnessModelSlots | undefined;
+  if (harness["models"] !== undefined) {
+    const slots = object(harness["models"], "models");
+    const parsed: HarnessModelSlots = {};
+    for (const [key, alias] of Object.entries(slots)) {
+      if (!MODEL_SLOTS.includes(key as HarnessModelSlot)) {
+        throw new Error(`harness config: unknown model slot ${JSON.stringify(key)}`);
+      }
+      parsed[key as HarnessModelSlot] = string(alias, `models.${key}`);
+    }
+    models = parsed;
+  }
   return {
     kind: kind as HarnessKind,
     model: string(harness["model"], "model"),
+    models,
     systemPrompt: systemPrompt === undefined ? undefined : string(systemPrompt, "systemPrompt"),
     skills,
     tools: {

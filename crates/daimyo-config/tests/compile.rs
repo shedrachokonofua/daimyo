@@ -1014,6 +1014,143 @@ async fn harness_agent_is_ready_pinned_to_the_harness_digest() {
     );
 }
 
+/// The `researcher` with `harness.models` merged in and a grant covering
+/// `moira/strong` and `moira/smol` (§6.3).
+fn researcher_with_slots(kind: &str, models: Value) -> daimyo_types::crd::AgentSpec {
+    let mut harness = json!({
+        "kind": kind,
+        "model": "moira/strong",
+        "systemPrompt": "You research topics and write cited reports.",
+        "tools": {"bash": true, "files": true, "web": true},
+        "maxTurns": 200
+    });
+    harness["models"] = models;
+    serde_json::from_value(json!({
+        "project": "personal",
+        "harness": harness,
+        "grants": [
+            {"name": "models", "model": {"models": ["moira/strong", "moira/smol"], "budgetUsd": 5}}
+        ],
+        "sessions": {"enabled": true},
+        "endpoints": {"stable": {"revision": "latest"}}
+    }))
+    .expect("the slot spec parses")
+}
+
+/// Every kind's harness image for slot tests.
+fn slot_images() -> HarnessImages {
+    HarnessImages::from([
+        (
+            HarnessKind::ClaudeCode,
+            format!("registry.example/daimyo-harness-claude-code@{DIGEST}"),
+        ),
+        (
+            HarnessKind::Codex,
+            format!("registry.example/daimyo-harness-codex@{DIGEST}"),
+        ),
+        (
+            HarnessKind::Omp,
+            format!("registry.example/daimyo-harness-omp@{DIGEST}"),
+        ),
+    ])
+}
+
+/// A slot alias outside the model grant refuses the revision with
+/// `HarnessModelSlotNotGranted` (§6.3): the grant is the allowlist the
+/// sidecar's model key is minted with, so the CLI could never call it.
+#[tokio::test]
+async fn harness_model_slot_outside_the_grant_is_refused() {
+    let mut spec = researcher_with_slots("claude-code", json!({}));
+    let harness = spec.harness.as_mut().expect("harness");
+    harness.models.small = Some("moira/unknown".to_owned());
+    harness.models.subagent = Some("moira/unknown".to_owned());
+    let failure = compile_revision(&spec, None, &InMemorySchemas::new(), &slot_images())
+        .await
+        .expect_err("a slot outside the grant must refuse the revision");
+    let refused: Vec<&daimyo_types::crd::Condition> = failure
+        .iter()
+        .filter(|condition| condition.reason == reason::HARNESS_MODEL_SLOT_NOT_GRANTED)
+        .collect();
+    assert_eq!(refused.len(), 2, "{failure:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|condition| condition.r#type == "Ready" && condition.status == "False")
+    );
+    assert!(
+        refused
+            .iter()
+            .any(|condition| condition.message.contains("small")),
+        "{failure:?}"
+    );
+    assert!(
+        refused
+            .iter()
+            .any(|condition| condition.message.contains("subagent")),
+        "{failure:?}"
+    );
+}
+
+/// A slot the kind's CLI has no dial for is refused with
+/// `HarnessModelSlotUnsupported` (§6.3), not silently ignored: Claude Code
+/// 2.1.123 compacts on the conversation model, and Codex 0.125.0 exposes no
+/// secondary-model config at all.
+#[tokio::test]
+async fn harness_model_slot_unsupported_by_the_kind_is_refused() {
+    let cases = [
+        researcher_with_slots("claude-code", json!({"compaction": "moira/smol"})),
+        researcher_with_slots("codex", json!({"small": "moira/smol"})),
+        researcher_with_slots("codex", json!({"subagent": "moira/smol"})),
+        researcher_with_slots("codex", json!({"compaction": "moira/smol"})),
+    ];
+    for spec in &cases {
+        let failure = compile_revision(spec, None, &InMemorySchemas::new(), &slot_images())
+            .await
+            .expect_err("an unsupported slot must refuse the revision");
+        assert!(
+            failure.iter().any(|condition| {
+                condition.r#type == "Ready"
+                    && condition.status == "False"
+                    && condition.reason == reason::HARNESS_MODEL_SLOT_UNSUPPORTED
+            }),
+            "{failure:?}"
+        );
+    }
+}
+
+/// Granted slots on a supporting kind compile, and the rendered harness
+/// config the revision pins carries exactly the set slots (§6.3).
+#[tokio::test]
+async fn harness_model_slots_compile_into_the_config() {
+    let claude = researcher_with_slots(
+        "claude-code",
+        json!({"small": "moira/smol", "subagent": "moira/smol"}),
+    );
+    let compiled = compile_revision(&claude, None, &InMemorySchemas::new(), &slot_images())
+        .await
+        .expect("granted slots compile");
+    assert_eq!(
+        compiled.config_contents["harness"]["models"],
+        json!({"small": "moira/smol", "subagent": "moira/smol"})
+    );
+    let omp = researcher_with_slots(
+        "omp",
+        json!({"small": "moira/smol", "subagent": "moira/smol", "compaction": "moira/smol"}),
+    );
+    let compiled = compile_revision(&omp, None, &InMemorySchemas::new(), &slot_images())
+        .await
+        .expect("omp takes every slot");
+    assert_eq!(
+        compiled.config_contents["harness"]["models"],
+        json!({"small": "moira/smol", "subagent": "moira/smol", "compaction": "moira/smol"})
+    );
+    let bare = researcher_with_slots("claude-code", json!({}));
+    let compiled = compile_revision(&bare, None, &InMemorySchemas::new(), &slot_images())
+        .await
+        .expect("a harness without slots compiles");
+    assert!(compiled.config_contents["harness"].get("models").is_none());
+}
+
 /// An http grant reading `secret.path` under org `seven30`.
 fn http_secret_grant(path: &str) -> daimyo_types::crd::GrantSpec {
     daimyo_types::crd::GrantSpec {
