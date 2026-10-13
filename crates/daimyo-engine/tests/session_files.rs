@@ -143,6 +143,7 @@ impl LiveWorkspace for LiveDouble {
                 kind: WorkspaceEntryKind::File,
                 size: 3,
                 modified: None,
+                target: None,
             })
             .collect())
     }
@@ -405,13 +406,39 @@ fn pack_journal(files: &[(&str, &[u8])]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+/// `pack_journal` plus a `link.txt -> keep.txt` symlink entry.
+fn pack_journal_linked(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    {
+        let mut builder = tar::Builder::new(&mut encoder);
+        for (path, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            builder
+                .append_data(&mut header, path, std::io::Cursor::new(*bytes))
+                .unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_mode(0o777);
+        header.set_size(0);
+        header.set_link_name("keep.txt").unwrap();
+        builder
+            .append_data(&mut header, "link.txt", std::io::empty())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
 /// Journals base (turn 1) + increment (turn 2: keep.txt modified, gone.txt
 /// deleted) for the session, with the existing journal object code.
 async fn seed_journal(session: &SessionId) {
     use sha2::{Digest, Sha256};
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
     let prefix = daimyo_archive::journal::session_prefix(PROJECT, AGENT, session.as_str());
-    let base = pack_journal(&[("keep.txt", b"v1"), ("gone.txt", b"old")]);
+    let base = pack_journal_linked(&[("keep.txt", b"v1"), ("gone.txt", b"old")]);
     let inc = pack_journal(&[("keep.txt", b"v2-longer")]);
     let state =
         |key: &str, bytes: &[u8], deleted: Vec<String>| daimyo_archive::journal::StateObject {
@@ -522,6 +549,24 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
         .await
         .expect_err("deleted");
     assert_eq!(gone.kind, ProblemKind::NotFound);
+    // A symlink in the journal is not a regular file: 422, like the live
+    // path's non-regular-file answer, and it lists as a symlink.
+    let link = sessions
+        .read_workspace_file(&owner, &created.id, "link.txt")
+        .await
+        .expect_err("symlink");
+    assert_eq!(link.kind, ProblemKind::InvalidInput);
+    let listing = sessions
+        .list_workspace(&owner, &created.id, None, true)
+        .await
+        .expect("listing with link");
+    let link_entry = listing
+        .entries
+        .iter()
+        .find(|e| e.path == "link.txt")
+        .expect("the link lists");
+    assert_eq!(link_entry.kind, WorkspaceEntryKind::Symlink);
+    assert_eq!(link_entry.target.as_deref(), Some("keep.txt"));
     let escape = sessions
         .read_workspace_file(&owner, &created.id, "../secret")
         .await
@@ -545,7 +590,7 @@ async fn hot_reads_from_the_live_pod_and_falls_back_to_the_journal() {
         .expect("listing");
     assert_eq!(listing.source, WorkspaceSource::Journal);
     let paths: Vec<&str> = listing.entries.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(paths, vec!["keep.txt"]);
+    assert_eq!(paths, vec!["keep.txt", "link.txt"]);
     let archive = sessions
         .workspace_archive(&owner, &created.id, None)
         .await

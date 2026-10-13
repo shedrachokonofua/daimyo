@@ -320,6 +320,8 @@ pub enum EntryKind {
     File,
     /// A directory.
     Dir,
+    /// A symbolic link; its target is on the entry.
+    Symlink,
 }
 
 /// One entry of a pod workspace listing.
@@ -333,6 +335,8 @@ pub struct ListingEntry {
     pub size: u64,
     /// Last modification time, when the guest reported one.
     pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    /// The link target, for a symlink.
+    pub target: Option<String>,
 }
 
 /// Lists 'relative' (or the workspace root) of the pod: direct children, or
@@ -390,20 +394,22 @@ pub fn parse_listing(bytes: &[u8]) -> Vec<ListingEntry> {
         if path.is_empty() {
             continue;
         }
-        let kind = if kind == "d" {
-            EntryKind::Dir
-        } else {
-            EntryKind::File
+        let target = fields.next().filter(|target| !target.is_empty());
+        let kind = match kind {
+            "d" => EntryKind::Dir,
+            "l" => EntryKind::Symlink,
+            _ => EntryKind::File,
         };
         entries.push(ListingEntry {
             path: path.to_owned(),
             kind,
-            size: if kind == EntryKind::Dir {
-                0
-            } else {
+            size: if kind == EntryKind::File {
                 size.parse().unwrap_or(0)
+            } else {
+                0
             },
             modified: parse_mtime(mtime),
+            target: target.map(str::to_owned),
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));

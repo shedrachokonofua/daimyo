@@ -54,6 +54,9 @@ pub struct WorkspaceEntry {
     /// Last modification time, when the source records one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modified: Option<DateTime<Utc>>,
+    /// The link target, for a `symlink` entry whose source carried one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// Whether a listing entry is a file or a directory.
@@ -64,6 +67,8 @@ pub enum WorkspaceEntryKind {
     File,
     /// A directory.
     Dir,
+    /// A symbolic or hard link.
+    Symlink,
 }
 
 /// One file read from a session workspace, with its provenance.
@@ -164,14 +169,25 @@ impl Sessions {
                 Err(problem) => return Err(problem),
             }
         }
-        let (tree, synced_at) = self.journal_tree(&row).await?;
-        match tree.file(&relative) {
-            Some(bytes) => Ok(WorkspaceFile {
-                bytes: bytes.to_vec(),
+        let (tree, synced_at) = self
+            .journal_tree(
+                &row,
+                &daimyo_archive::journal::WorkspaceQuery::File(&relative),
+            )
+            .await?;
+        match tree.kind_of(&relative) {
+            Some(daimyo_archive::journal::EntryKind::File) => Ok(WorkspaceFile {
+                bytes: tree.file(&relative).unwrap_or(&[]).to_vec(),
                 source: WorkspaceSource::Journal,
                 synced_at,
             }),
-            None if tree.is_dir(&relative) => {
+            // A link is not a regular file: the live path answers the same
+            // 422 for a non-regular file (its preflight), so do not serve
+            // the target's bytes or an empty body (§11a).
+            Some(daimyo_archive::journal::EntryKind::Symlink) => Err(invalid(format!(
+                "{relative} is a symlink, not a regular file"
+            ))),
+            Some(daimyo_archive::journal::EntryKind::Dir) => {
                 Err(invalid(format!("{relative} is a directory, not a file")))
             }
             None => Err(not_found_path(&relative)),
@@ -200,7 +216,12 @@ impl Sessions {
                 Err(problem) => return Err(problem),
             }
         }
-        let (tree, synced_at) = self.journal_tree(&row).await?;
+        let (tree, synced_at) = self
+            .journal_tree(
+                &row,
+                &daimyo_archive::journal::WorkspaceQuery::Archive(relative.as_deref()),
+            )
+            .await?;
         let bytes = tree.archive(relative.as_deref()).map_err(map_tree_error)?;
         Ok(WorkspaceArchive {
             bytes,
@@ -232,7 +253,15 @@ impl Sessions {
                 Err(problem) => return Err(problem),
             }
         }
-        let (tree, synced_at) = self.journal_tree(&row).await?;
+        let (tree, synced_at) = self
+            .journal_tree(
+                &row,
+                &daimyo_archive::journal::WorkspaceQuery::Listing {
+                    root: relative.as_deref(),
+                    recursive,
+                },
+            )
+            .await?;
         let entries = tree
             .list(relative.as_deref(), recursive)
             .map_err(map_tree_error)?
@@ -242,9 +271,11 @@ impl Sessions {
                 kind: match entry.kind {
                     daimyo_archive::journal::EntryKind::File => WorkspaceEntryKind::File,
                     daimyo_archive::journal::EntryKind::Dir => WorkspaceEntryKind::Dir,
+                    daimyo_archive::journal::EntryKind::Symlink => WorkspaceEntryKind::Symlink,
                 },
                 size: entry.size,
                 modified: entry.modified,
+                target: entry.target,
             })
             .collect();
         Ok(WorkspaceListing {
@@ -341,10 +372,12 @@ impl Sessions {
         Some((live, handle, org))
     }
 
-    /// The journal-reconstructed workspace of the row's session.
+    /// The journal workspace of the row's session, walked keeping only
+    /// what `query` selects (§8.7).
     async fn journal_tree(
         &self,
         row: &daimyo_store::sessions::SessionRow,
+        query: &daimyo_archive::journal::WorkspaceQuery<'_>,
     ) -> Result<
         (
             daimyo_archive::journal::WorkspaceTree,
@@ -369,9 +402,10 @@ impl Sessions {
         let synced_at = DateTime::parse_from_rfc3339(&manifest.updated)
             .map(|time| time.with_timezone(&Utc))
             .ok();
-        let tree = daimyo_archive::journal::read_workspace(archive.stores(), &bucket, &manifest)
-            .await
-            .map_err(|err| unavailable(format!("the journal could not be read: {err}")))?;
+        let tree =
+            daimyo_archive::journal::query_workspace(archive.stores(), &bucket, &manifest, query)
+                .await
+                .map_err(|err| unavailable(format!("the journal could not be read: {err}")))?;
         Ok((tree, synced_at))
     }
 }

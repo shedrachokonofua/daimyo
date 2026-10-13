@@ -75,6 +75,9 @@ pub struct FileEntryDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    /// The link target, for a `symlink` entry whose source carried one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 /// The listing the API returns.
@@ -239,6 +242,7 @@ fn listing_doc(listing: &WorkspaceListing) -> FileListingDoc {
                 kind: entry.kind,
                 size: entry.size,
                 modified: entry.modified,
+                target: entry.target.clone(),
             })
             .collect(),
     }
@@ -304,9 +308,11 @@ impl daimyo_engine::session::workspace::LiveWorkspace for SessionPodReader {
                 kind: match entry.kind {
                     daimyo_sandbox::PodEntryKind::File => WorkspaceEntryKind::File,
                     daimyo_sandbox::PodEntryKind::Dir => WorkspaceEntryKind::Dir,
+                    daimyo_sandbox::PodEntryKind::Symlink => WorkspaceEntryKind::Symlink,
                 },
                 size: entry.size,
                 modified: entry.modified,
+                target: entry.target,
             })
             .collect())
     }
