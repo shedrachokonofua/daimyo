@@ -256,12 +256,14 @@ impl Supervisor {
         // spin; the wait is bounded by `maxResumes` and the deadline.
         while matches!(outcome, Ok(SuperviseOutcome::Resume)) {
             let backoff = resume_backoff(self.row.resumes_used + 1);
-            match self.wait_for_resume(backoff, shutdown).await {
+            // Both paths can settle/archive the task. Keep their large
+            // state machines out of the supervisor's inline future.
+            match Box::pin(self.wait_for_resume(backoff, shutdown)).await {
                 Ok(Some(ended)) => {
                     outcome = Ok(ended);
                     break;
                 }
-                Ok(None) => outcome = self.resume(shutdown).await,
+                Ok(None) => outcome = Box::pin(self.resume(shutdown)).await,
                 Err(err) => {
                     outcome = Err(err);
                     break;
@@ -1715,7 +1717,9 @@ impl Supervisor {
             // abdicates on the cleared owner. The expiry is pushed just past
             // now so a scan that already read the row sees it as expired.
             self.clear_lease().await;
-            crate::completion::finish_task(&self.deps, &self.row).await;
+            // Settlement includes the archive's HTTP stack. Isolate its
+            // large future from the nested supervision/state-transition path.
+            Box::pin(crate::completion::finish_task(&self.deps, &self.row)).await;
         }
         Ok(())
     }
