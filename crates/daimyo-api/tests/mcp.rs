@@ -297,6 +297,7 @@ impl Fixture {
         ));
         let deps = Arc::new(EngineDeps {
             store: store.share(),
+            live: None,
             backend: Arc::new(FakeBackend::new()),
             broker,
             archive: Some(Arc::new(daimyo_archive::TaskArchive::new(

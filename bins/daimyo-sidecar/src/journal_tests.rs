@@ -84,6 +84,8 @@ fn posted(event: AgentEvent) -> IncomingEvent {
 fn text(body: &str) -> AgentEvent {
     AgentEvent::Text {
         text: body.to_owned(),
+        msg: None,
+        block: None,
     }
 }
 
@@ -116,6 +118,36 @@ async fn presign(key: &str) -> url::Url {
         .presign_key(BUCKET, key, DEFAULT_PRESIGN_TTL, http::Method::GET)
         .await
         .expect("the object presigns")
+}
+
+#[tokio::test]
+async fn live_deltas_reject_the_entire_batch_without_advancing_sequence() {
+    let prefix = prefix();
+    let workspace = TempDir::new("delta-ws");
+    let (mut journal, _staging) = open(&prefix, 1, workspace.path()).await;
+    let delta = AgentEvent::TextDelta {
+        msg: "m1".to_owned(),
+        block: 0,
+        kind: daimyo_types::contract::DeltaKind::Text,
+        offset: 0,
+        text: "live".to_owned(),
+    };
+    let error = journal
+        .append(vec![posted(text("must not persist")), posted(delta)])
+        .await
+        .expect_err("live deltas cannot enter the journal");
+    assert!(matches!(error, crate::error::Error::SnapshotRequest(_)));
+    journal.sync().await.unwrap();
+    assert_eq!(journal.manifest().last_sequence, 0);
+    assert!(journal.manifest().segments.is_empty());
+
+    journal.append(vec![posted(text("durable"))]).await.unwrap();
+    journal.sync().await.unwrap();
+    let manifest = adopted(&prefix, workspace.path()).await;
+    assert_eq!(manifest.last_sequence, 1);
+    assert_eq!(manifest.segments.len(), 1);
+    assert_eq!(manifest.segments[0].first_sequence, 1);
+    assert_eq!(manifest.segments[0].last_sequence, 1);
 }
 
 #[tokio::test]

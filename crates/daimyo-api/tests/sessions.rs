@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use daimyo_api::routes::router;
 use daimyo_api::{ApiState, BaselineAuthz, StoreAuthz, WorkflowSetup};
 use daimyo_engine::{EngineConfig, EngineDeps};
 use daimyo_events::{NatsConfig, NatsConn, NatsRouter};
@@ -20,6 +19,11 @@ use daimyo_types::ids::{OrgName, TaskId};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use url::Url;
+
+// Reuse the engine's protocol agent so this acceptance exercises the same wire path.
+#[allow(dead_code)]
+#[path = "../../daimyo-engine/tests/agent.rs"]
+mod scripted_agent;
 
 /// The org the fixtures use.
 const ORG: &str = "seven30";
@@ -184,20 +188,30 @@ struct Fixture {
     issuer: TestIssuer,
     base: String,
     store: Store,
+    nats: NatsRouter,
+    engine: Arc<EngineDeps>,
 }
 
 impl Fixture {
     async fn new() -> Self {
-        Self::build(false).await
+        Self::build(false, std::time::Duration::from_secs(15)).await
     }
 
     /// A fixture whose engine deps carry the archive, so a turn's file inputs
     /// are checked against the object store (§11c.2).
     async fn with_archive() -> Self {
-        Self::build(true).await
+        Self::build(true, std::time::Duration::from_secs(15)).await
     }
 
-    async fn build(archive: bool) -> Self {
+    async fn build(archive: bool, ping_period: std::time::Duration) -> Self {
+        Self::build_with_agent(archive, ping_period, None).await
+    }
+
+    async fn build_with_agent(
+        archive: bool,
+        ping_period: std::time::Duration,
+        agent: Option<Url>,
+    ) -> Self {
         let admin = database_url();
         let database = daimyo_store::create_test_database(&admin)
             .await
@@ -241,7 +255,11 @@ impl Fixture {
         ));
         let deps = Arc::new(EngineDeps {
             store: store.share(),
-            backend: Arc::new(daimyo_launcher::FakeBackend::new()),
+            live: Some(nats.clone()),
+            backend: match agent {
+                Some(url) => Arc::new(StreamingBackend { url }),
+                None => Arc::new(daimyo_launcher::FakeBackend::new()),
+            },
             broker,
             archive: archive.then(|| {
                 let stores =
@@ -257,9 +275,9 @@ impl Fixture {
             workflow: None,
         });
         let state = ApiState::new(
-            deps,
+            deps.clone(),
             signer,
-            nats,
+            nats.clone(),
             Url::parse(BASE_URL).unwrap(),
             Arc::new(daimyo_sandbox::SandboxService::new(
                 kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
@@ -281,7 +299,7 @@ impl Fixture {
         .expect("the api state builds");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = router(state);
+        let app = daimyo_api::routes::router_with_session_ping(state, ping_period);
         let served = app.clone();
         tokio::spawn(async move {
             axum::serve(listener, served).await.ok();
@@ -291,6 +309,8 @@ impl Fixture {
             issuer,
             base,
             store,
+            nats,
+            engine: deps,
         }
     }
 
@@ -1593,4 +1613,356 @@ async fn a_cold_session_reads_its_workspace_from_the_journal() {
         let response = fixture.call(request("GET", &path, Some(&bob), None)).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
+}
+
+async fn live_client() -> async_nats::Client {
+    async_nats::connect(nats_url())
+        .await
+        .expect("dev NATS connects")
+}
+
+async fn publish_delta(
+    client: &async_nats::Client,
+    session: &str,
+    turn: u32,
+    msg: &str,
+    block: u32,
+    kind: &str,
+) {
+    let session = session.parse().unwrap();
+    let subject = daimyo_types::events::session_live_subject(&OrgName::new(ORG).unwrap(), &session);
+    client
+        .publish(
+            subject,
+            serde_json::to_vec(&json!({
+                "type": "text_delta", "turn": turn, "msg": msg, "block": block,
+                "kind": kind, "offset": 0, "text": "hello",
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_delta_frame_has_turn_and_no_sse_id() {
+    use futures::StreamExt;
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "live-delta").await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events?after=1000000"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let client = live_client().await;
+    publish_delta(&client, &session, 7, "message-1", 2, "text").await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame = std::str::from_utf8(&frame).unwrap();
+    assert!(frame.starts_with("event: delta\n"), "{frame}");
+    assert!(
+        !frame.lines().any(|line| line.starts_with("id:")),
+        "{frame}"
+    );
+    let data: Value = serde_json::from_str(
+        frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        data,
+        json!({"type":"text_delta", "turn":7, "msg":"message-1", "block":2, "kind":"text", "offset":0, "text":"hello"})
+    );
+}
+
+#[tokio::test]
+async fn replayed_finals_drop_only_the_matching_delta_triple() {
+    use futures::StreamExt;
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "live-finalized").await;
+    let id = session.parse().unwrap();
+    let mut tx = fixture.store.engine_tx().await.unwrap();
+    for (block, kind) in [(2, "text"), (3, "reasoning")] {
+        let event = daimyo_types::events::CloudEvent::new(
+            "/test",
+            "/test",
+            daimyo_types::events::TASK_EVENT_V1,
+            0,
+            json!({"type":kind,"turn":7,"msg":"message-1","block":block,"text":"final"}),
+        );
+        daimyo_store::sessions::append_event(&mut tx, &id, event, None)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let client = live_client().await;
+    // These arrive before the response body is polled: replay must win first.
+    publish_delta(&client, &session, 7, "message-1", 2, "text").await;
+    publish_delta(&client, &session, 7, "message-1", 3, "reasoning").await;
+    publish_delta(&client, &session, 8, "message-1", 2, "text").await;
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut frames = String::new();
+        loop {
+            let bytes = body.next().await.unwrap().unwrap();
+            frames.push_str(std::str::from_utf8(&bytes).unwrap());
+            if frames.contains("event: delta\n") {
+                break frames;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let deltas: Vec<Value> = frames
+        .split("\n\n")
+        .filter(|frame| frame.starts_with("event: delta\n"))
+        .map(|frame| {
+            serde_json::from_str(
+                frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(deltas.len(), 1, "{frames}");
+    assert_eq!(deltas[0]["turn"], 8, "{frames}");
+    assert!(
+        frames.contains("\"type\":\"text\"") && frames.contains("\"type\":\"reasoning\""),
+        "{frames}"
+    );
+}
+
+#[tokio::test]
+async fn idle_session_stream_emits_short_injected_ping_comment() {
+    use futures::StreamExt;
+    let fixture = Fixture::build(false, std::time::Duration::from_millis(20)).await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "live-ping").await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events?after=1000000"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&frame[..], b": ping\n\n");
+}
+
+#[tokio::test]
+async fn unavailable_live_broker_still_replays_and_pings() {
+    use futures::StreamExt;
+    let fixture = Fixture::build(false, std::time::Duration::from_millis(20)).await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "durable-only").await;
+    fixture
+        .nats
+        .client_for_org(&OrgName::new(ORG).unwrap())
+        .drain()
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        fixture.call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events"),
+            Some(&token),
+            None,
+        )),
+    )
+    .await
+    .expect("unavailable live delivery does not block durable SSE");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut frames = String::new();
+        loop {
+            let bytes = body.next().await.unwrap().unwrap();
+            frames.push_str(std::str::from_utf8(&bytes).unwrap());
+            if frames.contains(": ping\n\n") {
+                break frames;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(frames.contains("id: 1\n"), "{frames}");
+    assert!(frames.contains("event: daimyo.session.v1\n"), "{frames}");
+}
+
+struct StreamingBackend {
+    url: Url,
+}
+
+#[async_trait::async_trait]
+impl daimyo_launcher::Backend for StreamingBackend {
+    async fn start(
+        &self,
+        _spec: &daimyo_launcher::LaunchSpec,
+    ) -> Result<(daimyo_launcher::Handle, Url), daimyo_launcher::LaunchError> {
+        Ok((
+            daimyo_launcher::Handle(json!({"agent":"streaming"})),
+            self.url.clone(),
+        ))
+    }
+
+    async fn locate(
+        &self,
+        _handle: &daimyo_launcher::Handle,
+    ) -> Result<Option<Url>, daimyo_launcher::LaunchError> {
+        Ok(Some(self.url.clone()))
+    }
+
+    async fn finish(
+        &self,
+        _handle: &daimyo_launcher::Handle,
+    ) -> Result<(), daimyo_launcher::LaunchError> {
+        Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &daimyo_launcher::Handle,
+        _argv: &[String],
+        _timeout: std::time::Duration,
+    ) -> Result<std::process::Output, daimyo_launcher::LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &daimyo_launcher::Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), daimyo_launcher::LaunchError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn session_turn_agent_deltas_reach_open_sse_without_durable_storage() {
+    use futures::StreamExt;
+    let (agent, final_gate) = scripted_agent::ScriptedAgent::spawn_live_final_gated().await;
+    let fixture = Fixture::build_with_agent(
+        false,
+        std::time::Duration::from_secs(15),
+        Some(agent.url().clone()),
+    )
+    .await;
+    let token = fixture.token("alice");
+    let session = create_session(&fixture, &token, "engine-live-sse").await;
+    let response = fixture
+        .call(request(
+            "GET",
+            &format!("/v1/sessions/{session}/events"),
+            Some(&token),
+            None,
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(std::str::from_utf8(&first).unwrap().contains("id: 1\n"));
+    let mut sent = request(
+        "POST",
+        &format!("/v1/sessions/{session}/messages"),
+        Some(&token),
+        Some(json!({"input":{"liveDeltas":true,"n":1}})),
+    );
+    sent.headers_mut()
+        .insert("idempotency-key", "engine-live-turn".parse().unwrap());
+    let response = fixture.call(sent).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let turn = json_body(response).await;
+    assert_eq!(turn["turn"], 1);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let engine = daimyo_engine::session::SessionEngine::new(fixture.engine.clone());
+    let engine_shutdown = shutdown.clone();
+    let engine = tokio::spawn(async move { engine.run(engine_shutdown).await });
+    let deltas = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut deltas = Vec::new();
+        loop {
+            let frame = body.next().await.unwrap().unwrap();
+            let frame = std::str::from_utf8(&frame).unwrap();
+            if frame.starts_with("event: delta\n") {
+                assert!(
+                    !frame.lines().any(|line| line.starts_with("id:")),
+                    "{frame}"
+                );
+                let data: Value = serde_json::from_str(
+                    frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(data["turn"], 1, "{data}");
+                assert_eq!(data["type"], "text_delta", "{data}");
+                deltas.push(data);
+                if deltas.len() == 4 {
+                    final_gate.notify_one();
+                }
+            } else if frame.contains("\"type\":\"text\"") {
+                break deltas;
+            }
+        }
+    })
+    .await
+    .expect("agent deltas and authoritative final reach the open API stream");
+    assert_eq!(deltas.len(), 4, "{deltas:?}");
+    let session = session.parse().unwrap();
+    let (_, durable) = daimyo_engine::session::session_log_page(&fixture.store, &session, 0, 500)
+        .await
+        .unwrap();
+    assert!(
+        durable
+            .iter()
+            .all(|event| event.data["type"] != "text_delta")
+    );
+    assert!(
+        durable
+            .iter()
+            .any(|event| event.data["type"] == "text" && event.data["turn"] == 1)
+    );
+    shutdown.cancel();
+    engine.await.expect("session engine stops");
 }

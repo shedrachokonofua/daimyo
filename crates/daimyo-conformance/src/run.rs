@@ -342,6 +342,7 @@ impl Conformance {
                     record.task_id = Some(task_id);
                 }
                 Some(Ok(StreamItem::Event(_))) => record.events += 1,
+                Some(Ok(StreamItem::TextDelta(_))) => {}
                 Some(Ok(StreamItem::Terminal(terminal))) => {
                     record.terminal = Some(terminal);
                     break;
@@ -475,6 +476,7 @@ impl Conformance {
             match tokio::time::timeout(wait, stream.next()).await {
                 Ok(Some(Ok(StreamItem::Started { task_id }))) => return Ok(task_id),
                 Ok(Some(Ok(StreamItem::Event(_)))) => seen.events += 1,
+                Ok(Some(Ok(StreamItem::TextDelta(_)))) => {}
                 Ok(Some(Ok(StreamItem::Terminal(_)))) => {
                     return Err(format!("the long task of {op} ended before it started"));
                 }
@@ -539,6 +541,7 @@ impl Conformance {
                     return fail(format!("the terminal was {kind}, want canceled"));
                 }
                 Ok(Some(Ok(StreamItem::Event(_)))) => seen.events += 1,
+                Ok(Some(Ok(StreamItem::TextDelta(_)))) => {}
                 Ok(Some(Ok(StreamItem::Started { .. }))) => {}
                 Ok(Some(Err(error))) => {
                     errors.push(format!("{op}: {error}"));
@@ -979,6 +982,7 @@ async fn collect_replay(
                 replay.started |= id == task_id;
             }
             Ok(Some(Ok(StreamItem::Event(_)))) => replay.events += 1,
+            Ok(Some(Ok(StreamItem::TextDelta(_)))) => {}
             Ok(Some(Ok(StreamItem::Terminal(terminal)))) => {
                 replay.terminal = Some(terminal);
                 break;

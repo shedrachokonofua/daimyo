@@ -326,6 +326,7 @@ async fn fake_backend_serves_the_echo_agent() {
         match item.unwrap() {
             StreamItem::Started { .. } => {}
             StreamItem::Event(_) => saw_event = true,
+            StreamItem::TextDelta(_) => {}
             StreamItem::Terminal(done) => terminal = Some(done),
         }
     }

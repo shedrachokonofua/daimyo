@@ -957,6 +957,7 @@ fn truncate_text(text: &str, max: usize) -> (&str, bool) {
 fn engine_arc(deps: &EngineDeps) -> std::sync::Arc<EngineDeps> {
     std::sync::Arc::new(EngineDeps {
         store: deps.store.clone(),
+        live: deps.live.clone(),
         backend: deps.backend.clone(),
         broker: deps.broker.clone(),
         archive: deps.archive.clone(),

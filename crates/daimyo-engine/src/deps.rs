@@ -59,6 +59,9 @@ impl SandboxCleaner for daimyo_sandbox::SandboxService {
 pub struct EngineDeps {
     /// The database, engine pool for the loops and API pool for admission.
     pub store: Store,
+    /// Best-effort core NATS delivery for session deltas; no durable outbox.
+    /// `None` disables live delivery in deployments without messaging.
+    pub live: Option<daimyo_events::NatsRouter>,
     /// The runtime that starts and finishes agent instances.
     pub backend: Arc<dyn Backend>,
     /// Mints and revokes the task's grants.

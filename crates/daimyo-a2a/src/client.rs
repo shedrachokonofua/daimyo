@@ -35,6 +35,8 @@ pub enum StreamItem {
     },
     /// One progress event (§13.4).
     Event(AgentEvent),
+    /// Live-only incremental content, excluded from durable progress counts.
+    TextDelta(AgentEvent),
     /// The stream's final event (`final: true`).
     Terminal(Terminal),
 }
@@ -308,8 +310,8 @@ fn rpc_error(body: &str) -> Option<A2aError> {
 /// non-final status updates, and exactly one `Terminal` from the final event,
 /// after which it ends. A `done` event is the terminal payload, so it is not
 /// also yielded as an `Event`. A malformed frame fails only that item;
-/// consumers may log it and continue. Contract violations, such as a data
-/// part that is not an [`AgentEvent`], still end the stream.
+/// consumers may log it and continue. Unknown agent event types are skipped;
+/// malformed known events and contract violations end the stream.
 fn map_stream<S>(responses: S) -> impl Stream<Item = Result<StreamItem, A2aError>>
 where
     S: Stream<Item = Result<JsonRpcResponse<StreamResult>, A2aError>> + Unpin,
@@ -366,6 +368,12 @@ where
                                 (responses, started, finished),
                             ));
                         }
+                        Ok(MapOutcome::TextDelta(item)) => {
+                            return Some((
+                                Ok(StreamItem::TextDelta(item)),
+                                (responses, started, finished),
+                            ));
+                        }
                         Ok(MapOutcome::Terminal(terminal)) => {
                             finished = true;
                             return Some((
@@ -384,6 +392,7 @@ where
 
 enum MapOutcome {
     Event(AgentEvent),
+    TextDelta(AgentEvent),
     Terminal(Terminal),
     Ignore,
 }
@@ -399,17 +408,37 @@ fn map_status(event: &TaskStatusUpdateEvent) -> Result<MapOutcome, A2aError> {
         let Some(data) = data else {
             return Ok(MapOutcome::Ignore);
         };
+        if let Some(event_type) = data.get("type").and_then(Value::as_str)
+            && !matches!(
+                event_type,
+                "text"
+                    | "reasoning"
+                    | "text_delta"
+                    | "tool_call"
+                    | "tool_result"
+                    | "file_change"
+                    | "artifact"
+                    | "checkpoint"
+                    | "done"
+            )
+        {
+            tracing::debug!(event_type, "skipping unknown agent event type");
+            return Ok(MapOutcome::Ignore);
+        }
         if data.contains_key("result") || data.contains_key("blocked") {
             return Err(A2aError::Contract(
                 "result payload arrived before the final event".to_owned(),
             ));
         }
         let value = Value::Object(data.clone());
-        let agent_event: AgentEvent = serde_json::from_value(value.clone()).map_err(|error| {
+        let agent_event: AgentEvent = serde_json::from_value(value).map_err(|error| {
             A2aError::Malformed(format!("status data is not an agent event: {error}"))
         })?;
         if matches!(agent_event, AgentEvent::Done { .. }) {
             return Err(A2aError::Contract("`done` event was not final".to_owned()));
+        }
+        if matches!(agent_event, AgentEvent::TextDelta { .. }) {
+            return Ok(MapOutcome::TextDelta(agent_event));
         }
         return Ok(MapOutcome::Event(agent_event));
     }
@@ -489,6 +518,92 @@ mod tests {
     fn frame(result: Value) -> Result<JsonRpcResponse<StreamResult>, A2aError> {
         serde_json::from_value(json!({"jsonrpc": "2.0", "id": "1", "result": result}))
             .map_err(|error| A2aError::Malformed(error.to_string()))
+    }
+
+    fn status_frame(
+        data: Value,
+        is_final: bool,
+    ) -> Result<JsonRpcResponse<StreamResult>, A2aError> {
+        frame(json!({
+            "kind": "status-update", "taskId": "a2a-1", "contextId": "c-1",
+            "status": {
+                "state": if is_final { "completed" } else { "working" },
+                "message": {
+                    "kind": "message", "role": "agent", "messageId": "m1",
+                    "parts": [{"kind": "data", "data": data}]
+                }
+            },
+            "final": is_final
+        }))
+    }
+
+    #[tokio::test]
+    async fn unknown_event_types_are_skipped_before_completion() {
+        let frames = vec![
+            status_frame(json!({"type": "future_event", "text": 42}), false),
+            status_frame(json!({"type": "text", "text": "final text"}), false),
+            status_frame(json!({"result": {"ok": true}}), true),
+        ];
+        let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            &items[0],
+            Ok(StreamItem::Event(AgentEvent::Text { .. }))
+        ));
+        assert!(matches!(
+            &items[1],
+            Ok(StreamItem::Terminal(Terminal::Result(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn deltas_do_not_enter_durable_progress_events() {
+        let frames = vec![
+            status_frame(
+                json!({
+                    "type": "text_delta", "msg": "m1", "block": 0,
+                    "kind": "text", "offset": 0, "text": "chunk"
+                }),
+                false,
+            ),
+            status_frame(json!({"type": "text", "text": "complete"}), false),
+            status_frame(json!({"result": {}}), true),
+        ];
+        let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+        assert_eq!(items.len(), 3);
+        assert!(matches!(
+            &items[0],
+            Ok(StreamItem::TextDelta(AgentEvent::TextDelta { .. }))
+        ));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, Ok(StreamItem::Event(_))))
+                .count(),
+            1
+        );
+        assert!(matches!(&items[2], Ok(StreamItem::Terminal(_))));
+    }
+
+    #[tokio::test]
+    async fn malformed_known_events_still_fail_and_end_the_stream() {
+        for data in [
+            json!({"type": "text", "text": 42}),
+            json!({"type": "text_delta", "msg": "m1", "block": 0,
+                "kind": "future_kind", "offset": 0, "text": "chunk"}),
+            json!({"type": "text_delta", "msg": "m1", "block": 0,
+                "kind": "text", "offset": -1, "text": "chunk"}),
+            json!({"type": "text_delta", "block": 0,
+                "kind": "text", "offset": 0, "text": "chunk"}),
+        ] {
+            let frames = vec![
+                status_frame(data, false),
+                status_frame(json!({"result": {}}), true),
+            ];
+            let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+            assert_eq!(items.len(), 1);
+            assert!(matches!(&items[0], Err(A2aError::Malformed(_))));
+        }
     }
 
     /// Regression (campaign 2 I-D1): a canceled terminal whose artifact carries

@@ -131,13 +131,13 @@ async fn the_kit_names_the_broken_agents_failures() {
         detail(&report, "agent-card")
     );
     assert!(
-        detail(&report, "stream:say").contains("bogus_event"),
-        "the stream failure must name the unknown event: {}",
+        detail(&report, "stream:say").contains("missing field `text`"),
+        "the stream failure must name the malformed known event: {}",
         detail(&report, "stream:say")
     );
     assert!(
-        detail(&report, "events").contains("bogus_event"),
-        "the vocabulary failure must name the unknown event: {}",
+        detail(&report, "events").contains("missing field `text`"),
+        "the vocabulary failure must name the malformed known event: {}",
         detail(&report, "events")
     );
     assert!(

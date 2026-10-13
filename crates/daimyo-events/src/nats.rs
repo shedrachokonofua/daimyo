@@ -64,8 +64,8 @@ pub struct NatsConfig {
 /// A JetStream [`Context`] per distinct NATS connection, keyed by org (P7).
 #[derive(Clone)]
 pub struct NatsRouter {
-    default: Context,
-    orgs: HashMap<OrgName, Context>,
+    default: (async_nats::Client, Context),
+    orgs: HashMap<OrgName, (async_nats::Client, Context)>,
 }
 
 impl NatsRouter {
@@ -81,16 +81,21 @@ impl NatsRouter {
 
     /// The JetStream context for `org`: its override, or the default account.
     pub fn for_org(&self, org: &OrgName) -> &Context {
-        self.orgs.get(org).unwrap_or(&self.default)
+        &self.orgs.get(org).unwrap_or(&self.default).1
+    }
+
+    /// The core NATS client in the same account as `org`'s JetStream context.
+    pub fn client_for_org(&self, org: &OrgName) -> &async_nats::Client {
+        &self.orgs.get(org).unwrap_or(&self.default).0
     }
 
     /// The default account's JetStream context, for probes that have no org.
     pub fn default_context(&self) -> &Context {
-        &self.default
+        &self.default.1
     }
 }
 
-async fn connect_context(conn: &NatsConn) -> Result<Context> {
+async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context)> {
     let mut options = async_nats::ConnectOptions::new();
     match &conn.auth {
         NatsAuth::None => {}
@@ -118,11 +123,13 @@ async fn connect_context(conn: &NatsConn) -> Result<Context> {
         .connect(&conn.url)
         .await
         .map_err(|err| Error::Nats(Box::new(err)))?;
-    Ok(async_nats::jetstream::new(client))
+    let context = async_nats::jetstream::new(client.clone());
+    Ok((client, context))
 }
 
 /// Creates or reconciles the org's `TASKS`, `WORKFLOWS`, `TRIGGERS` and
-/// `AUDIT` streams (§12.2), so every subject Daimyo publishes lands in one.
+/// `AUDIT` streams (§12.2), so every durable subject Daimyo publishes lands in
+/// one. Live deltas use core NATS and must never overlap these streams.
 ///
 /// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>` and
 /// `daimyo.<org>.sandboxes.>` (execution events) for 30 days. `WORKFLOWS`
@@ -231,5 +238,90 @@ fn stream_missing(err: &async_nats::jetstream::context::GetStreamError) -> bool 
             js.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // For valid NATS patterns, `*` consumes one token and terminal `>` consumes
+    // one or more. Compare their languages, not a sample concrete subject.
+    fn subjects_overlap(left: &str, right: &str) -> bool {
+        let mut left = left.split('.');
+        let mut right = right.split('.');
+        loop {
+            match (left.next(), right.next()) {
+                (None, None) => return true,
+                (Some(_), None) | (None, Some(_)) => return false,
+                (Some(">"), Some(_)) | (Some(_), Some(">")) => return true,
+                (Some(a), Some(b)) if a == b || a == "*" || b == "*" => {}
+                _ => return false,
+            }
+        }
+    }
+
+    #[test]
+    fn subject_overlap_obeys_token_wildcards() {
+        for (left, right, overlaps) in [
+            ("a.*.c", "a.b.c", true),
+            ("a.*.c", "a.b.d.c", false),
+            ("a.*", "a", false),
+            ("a.>", "a", false),
+            ("a.>", "a.b", true),
+            ("a.>", "a.b.c", true),
+            ("a.*", "a.>", true),
+            ("a.*.>", "a.b", false),
+            ("a.*.>", "a.b.c", true),
+            ("a.>", "b.>", false),
+            ("a.b", "a.b", true),
+            ("a.b", "a.bc", false),
+        ] {
+            assert_eq!(subjects_overlap(left, right), overlaps, "{left} / {right}");
+            assert_eq!(subjects_overlap(right, left), overlaps, "{right} / {left}");
+        }
+    }
+
+    #[test]
+    fn live_namespace_rejects_broad_patterns_but_accepts_tasks() {
+        let live = "daimyo.alpha.live.>";
+        for broad in [
+            ">",
+            "daimyo.>",
+            "daimyo.*.>",
+            "daimyo.alpha.>",
+            "daimyo.alpha.*.>",
+            "daimyo.*.live.>",
+            "daimyo.alpha.live.*.*",
+            "daimyo.alpha.live.sessions.*",
+        ] {
+            assert!(subjects_overlap(broad, live), "must reject {broad}");
+        }
+        for safe in [
+            "daimyo.alpha.tasks.>",
+            "daimyo.*.tasks.>",
+            "daimyo.alpha.sessions.>",
+            "daimyo.beta.live.>",
+            "daimyo.alpha.live",
+        ] {
+            assert!(!subjects_overlap(safe, live), "must accept {safe}");
+        }
+    }
+
+    #[test]
+    fn stream_configs_never_retain_live_deltas() {
+        for name in ["alpha", "beta"] {
+            let org = OrgName::new(name).expect("org");
+            let live = format!("daimyo.{org}.live.>");
+            for config in stream_configs(&org) {
+                for subject in &config.subjects {
+                    assert!(
+                        !subjects_overlap(subject, &live),
+                        "stream {} captures live deltas through {subject}",
+                        config.name,
+                    );
+                }
+            }
+        }
     }
 }

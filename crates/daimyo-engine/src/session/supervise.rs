@@ -98,6 +98,8 @@ enum TurnGrade {
 const CLAIM_BATCH: i64 = 8;
 /// How often a supervisor looks for an interrupt while a turn streams.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
+/// Live traffic must not hold up durable turn supervision during a NATS outage.
+const LIVE_PUBLISH_TIMEOUT: Duration = Duration::from_millis(100);
 /// The longest a session waits before it is claimed again after its
 /// supervisor failed; the wait doubles from the poll interval per failure.
 const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
@@ -930,6 +932,17 @@ impl Guard {
         events: &TaskEvents,
         shutdown: &CancellationToken,
     ) -> Result<TurnFlow, String> {
+        let number = self.turn_number(turn).await?;
+        let live = if let Some(router) = &self.deps.live {
+            let org = self.org()?;
+            let session = self.session()?;
+            Some((
+                router.client_for_org(&org).clone(),
+                daimyo_types::events::session_live_subject(&org, &session),
+            ))
+        } else {
+            None
+        };
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let lost = self.lost.clone();
@@ -972,6 +985,27 @@ impl Guard {
                                 turn.state = TaskState::Running;
                             }
                         }
+                        StreamItem::TextDelta(event) => {
+                            // Live traffic is never replay-counted or persisted.
+                            if let Some((client, subject)) = &live {
+                                if client.connection_state() != async_nats::connection::State::Connected {
+                                    continue;
+                                }
+                                let delta = daimyo_types::events::SessionLiveDelta {
+                                    turn: number,
+                                    event,
+                                };
+                                let payload = serde_json::to_vec(&delta).expect("session delta serializes");
+                                match tokio::time::timeout(
+                                    LIVE_PUBLISH_TIMEOUT,
+                                    client.publish(subject.clone(), payload.into()),
+                                ).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => warn!(task_id = %task, error = %err, "publishing live session delta failed"),
+                                    Err(_) => warn!(task_id = %task, "publishing live session delta timed out"),
+                                }
+                            }
+                        }
                         StreamItem::Event(event) => {
                             if self.replay_skip > 0 {
                                 self.replay_skip -= 1;
@@ -980,7 +1014,11 @@ impl Guard {
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event {
                                 self.note_checkpoint(label, state).await?;
                             }
-                            self.relay(task, events, &serde_json::to_value(&event).unwrap_or(Value::Null)).await?;
+                            let mut data = serde_json::to_value(&event).expect("agent event serializes");
+                            if matches!(event, daimyo_types::contract::AgentEvent::Text { .. } | daimyo_types::contract::AgentEvent::Reasoning { .. }) {
+                                data["turn"] = Value::from(number);
+                            }
+                            self.relay(task, events, &data).await?;
                         }
                         StreamItem::Terminal(terminal) => {
                             return self.finish_turn(client, task, turn, events, terminal).await;

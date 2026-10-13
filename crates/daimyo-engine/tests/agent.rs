@@ -109,6 +109,40 @@ impl ScriptedAgent {
         Self { base }
     }
 
+    /// Holds the stream after its opening until the test releases progress.
+    #[allow(dead_code)]
+    pub async fn spawn_gated() -> (Self, std::sync::Arc<tokio::sync::Notify>) {
+        Self::spawn_gated_at(1).await
+    }
+
+    /// Holds final text and result after the four `liveDeltas` events.
+    #[allow(dead_code)]
+    pub async fn spawn_live_final_gated() -> (Self, std::sync::Arc<tokio::sync::Notify>) {
+        Self::spawn_gated_at(5).await
+    }
+
+    async fn spawn_gated_at(gate_index: usize) -> (Self, std::sync::Arc<tokio::sync::Notify>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let base = format!("http://127.0.0.1:{port}").parse().expect("url");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = gate.clone();
+        let router = Router::new()
+            .route("/readyz", get(|| async { StatusCode::OK }))
+            .route(
+                "/",
+                post(move |headers: HeaderMap, body: String| {
+                    rpc_with_gate(headers, body, None, Some((gate.clone(), gate_index)))
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+        (Self { base }, release)
+    }
+
     /// The base URL, with no trailing slash.
     pub fn url(&self) -> &Url {
         &self.base
@@ -166,6 +200,15 @@ fn router() -> Router {
 /// Answers one A2A request. `pinned` answers every message in that mode
 /// instead of the one its input selects.
 async fn rpc(headers: HeaderMap, body: String, pinned: Option<Mode>) -> Response {
+    rpc_with_gate(headers, body, pinned, None).await
+}
+
+async fn rpc_with_gate(
+    headers: HeaderMap,
+    body: String,
+    pinned: Option<Mode>,
+    gate: Option<(std::sync::Arc<tokio::sync::Notify>, usize)>,
+) -> Response {
     if !headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -201,11 +244,22 @@ async fn rpc(headers: HeaderMap, body: String, pinned: Option<Mode>) -> Response
     if mode == Mode::Refuse {
         return failure(request.id.clone(), -32601, "unknown operation explode");
     }
-    sse(
-        request.id,
-        events(mode, message.input),
-        mode == Mode::Malformed,
-    )
+    let mut stream = events(mode, message.input);
+    if let Some((gate, gate_index)) = gate {
+        stream = stream
+            .enumerate()
+            .then(move |(index, item)| {
+                let gate = gate.clone();
+                async move {
+                    if index == gate_index {
+                        gate.notified().await;
+                    }
+                    item
+                }
+            })
+            .boxed();
+    }
+    sse(request.id, stream, mode == Mode::Malformed)
 }
 
 /// The mode a message's input selects. A grader's input carries the rubric
@@ -259,6 +313,7 @@ fn resubscribe(request: &JsonRpcRequest<Value>) -> Response {
 /// The stream one mode produces: the opening task, one event, one terminal.
 fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, StreamResult> {
     let task_id = scripted_task_id(&input);
+    let live_deltas = input["liveDeltas"].as_bool().unwrap_or(false);
     let opening = StreamResult::Task(Task {
         kind: KIND_TASK.to_owned(),
         id: task_id.clone(),
@@ -275,7 +330,11 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
     let working = status_event(
         &task_id,
         TaskState::Working,
-        json!({"type": "text", "text": "working"}),
+        if live_deltas {
+            json!({"type": "text", "msg": "live-msg", "block": 0, "text": "working"})
+        } else {
+            json!({"type": "text", "text": "working"})
+        },
         false,
     );
     let terminal = match mode {
@@ -349,6 +408,23 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
                 .boxed();
         }
     };
+    if live_deltas {
+        let deltas = ["text", "reasoning", "tool_args", "tool_output"]
+            .into_iter()
+            .map(|kind| {
+                status_event(
+                    &task_id,
+                    TaskState::Working,
+                    json!({"type": "text_delta", "msg": "live-msg", "block": 0,
+                        "kind": kind, "offset": 0, "text": "x".repeat(2048), "turn": 999}),
+                    false,
+                )
+            });
+        let mut items = vec![opening];
+        items.extend(deltas);
+        items.extend([working, terminal]);
+        return futures::stream::iter(items).boxed();
+    }
     futures::stream::iter([opening, working, terminal]).boxed()
 }
 
