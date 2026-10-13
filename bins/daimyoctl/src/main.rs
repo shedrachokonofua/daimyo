@@ -60,6 +60,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         Command::Agents { action } => {
             daimyoctl::commands::agents(&client, action, org, format).await
         }
+        Command::Projects { action } => {
+            daimyoctl::commands::projects(&client, action, org, format).await
+        }
         Command::Run {
             target,
             file,

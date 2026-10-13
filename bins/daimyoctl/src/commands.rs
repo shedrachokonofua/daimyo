@@ -10,7 +10,7 @@ use crate::client::{self, Client};
 use crate::output::{Format, Page, print, print_json};
 use crate::{
     AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, FilesAction, MemoryAction,
-    SandboxAction, SchedulesAction, SessionsAction, TasksAction, WorkflowsAction,
+    ProjectsAction, SandboxAction, SchedulesAction, SessionsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -229,6 +229,122 @@ pub async fn agents(
                     format,
                 );
             }
+        }
+        AgentsAction::Apply {
+            org: action,
+            agent,
+            project,
+            file,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let bytes = std::fs::read(&file)
+                .with_context(|| format!("agent file {} could not be read", file.display()))?;
+            let document: Value = serde_yaml::from_slice(&bytes)
+                .context("agent file must contain one YAML or JSON object")?;
+            let (agent, project, spec) = agent_apply_document(document, agent, project)?;
+            let doc: Value = client
+                .put(
+                    &format!("/v1/orgs/{org}/projects/{project}/agents/{agent}"),
+                    &spec,
+                )
+                .await?;
+            print_json(&doc, format);
+        }
+        AgentsAction::Delete {
+            org: action,
+            agent,
+            project,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let doc: Value = client
+                .delete_json(&format!("/v1/orgs/{org}/projects/{project}/agents/{agent}"))
+                .await?;
+            print_json(&doc, format);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Resolves an Agent manifest or a bare spec into the API write target and body.
+fn agent_apply_document(
+    document: Value,
+    agent: Option<String>,
+    project: Option<String>,
+) -> Result<(String, String, Value)> {
+    if !document.is_object() {
+        bail!("agent file must contain an object");
+    }
+    let manifest = document.get("kind").is_some()
+        || document.get("metadata").is_some()
+        || document.get("apiVersion").is_some();
+    if manifest {
+        if document.get("kind").and_then(Value::as_str) != Some("Agent") {
+            bail!("agent manifest must have kind Agent");
+        }
+        if document.get("apiVersion").and_then(Value::as_str) != Some("daimyo.shdr.ch/v1alpha1") {
+            bail!("agent manifest must have apiVersion daimyo.shdr.ch/v1alpha1");
+        }
+    }
+    let manifest_agent = document.pointer("/metadata/name").and_then(Value::as_str);
+    if let (Some(explicit), Some(declared)) = (agent.as_deref(), manifest_agent)
+        && explicit != declared
+    {
+        bail!("agent argument conflicts with metadata.name");
+    }
+    let agent = agent
+        .or_else(|| manifest_agent.map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .context("the command needs an agent: pass its name or set metadata.name")?;
+    let mut spec = if manifest {
+        document
+            .get("spec")
+            .cloned()
+            .context("agent manifest needs spec")?
+    } else {
+        document
+    };
+    let fields = spec
+        .as_object_mut()
+        .context("agent spec must be an object")?;
+    let declared_project = fields
+        .get("project")
+        .map(|value| value.as_str().context("spec.project must be a string"))
+        .transpose()?;
+    if let (Some(explicit), Some(declared)) = (project.as_deref(), declared_project)
+        && explicit != declared
+    {
+        bail!("--project conflicts with spec.project");
+    }
+    let project = project
+        .or_else(|| declared_project.map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .context("the command needs a project: pass --project or set spec.project")?;
+    fields.insert("project".to_owned(), json!(project));
+    Ok((agent, project, spec))
+}
+
+/// Creates an API-managed project; acceptance does not imply reconciliation.
+pub async fn projects(
+    client: &Client,
+    action: ProjectsAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    match action {
+        ProjectsAction::Create {
+            org: action,
+            name,
+            description,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            let mut body = json!({"name": name});
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            let doc: Value = client
+                .post(&format!("/v1/orgs/{org}/projects"), Some(&body))
+                .await?;
+            print_json(&doc, format);
         }
     }
     Ok(ExitCode::SUCCESS)

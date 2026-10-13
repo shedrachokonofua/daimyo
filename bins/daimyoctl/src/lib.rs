@@ -56,11 +56,17 @@ pub enum Command {
         #[arg(long, default_value = "daimyo")]
         client_id: String,
     },
-    /// List or read agents.
+    /// List, read, apply or delete agents.
     Agents {
-        /// `ls` lists every agent; `get <agent>` reads one.
+        /// The subcommand.
         #[command(subcommand)]
         action: AgentsAction,
+    },
+    /// Create projects.
+    Projects {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: ProjectsAction,
     },
     /// Start a task.
     Run {
@@ -292,6 +298,47 @@ pub enum AgentsAction {
         org: Option<String>,
         /// The agent.
         agent: String,
+    },
+    /// Apply an Agent manifest or spec through the API (accepted asynchronously).
+    Apply {
+        /// The agent name; defaults to the manifest's metadata.name.
+        agent: Option<String>,
+        /// Agent manifest or spec in YAML or JSON.
+        #[arg(short, long)]
+        file: PathBuf,
+        /// The project; defaults to spec.project.
+        #[arg(long)]
+        project: Option<String>,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Delete an API-managed agent (accepted asynchronously).
+    Delete {
+        /// The agent name.
+        agent: String,
+        /// The project the agent belongs to.
+        #[arg(long)]
+        project: String,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+/// The `projects` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ProjectsAction {
+    /// Create an API-managed project (accepted asynchronously).
+    Create {
+        /// The project name.
+        name: String,
+        /// What the project is for.
+        #[arg(long)]
+        description: Option<String>,
+        /// The organization (defaults to the global --org).
+        #[arg(long)]
+        org: Option<String>,
     },
 }
 

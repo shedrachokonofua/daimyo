@@ -8,10 +8,20 @@ use std::fmt;
 /// action names from §7.4 verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// `project::create` - create a project inside an organization.
+    ProjectCreate,
+    /// `project::delete` - delete a project inside an organization.
+    ProjectDelete,
     /// `agent::invoke` — start a task of an operation.
     AgentInvoke,
     /// `agent::read` — read an agent's configuration.
     AgentRead,
+    /// `agent::create` - create an agent inside a project.
+    AgentCreate,
+    /// `agent::update` - update an agent's configuration.
+    AgentUpdate,
+    /// `agent::delete` - delete an agent inside a project.
+    AgentDelete,
     /// `task::read` — read a task and its events.
     TaskRead,
     /// `task::cancel` — cancel a running task.
@@ -84,8 +94,13 @@ impl Action {
     /// The Cedar action id, e.g. `agent::invoke`.
     pub fn cedar_id(self) -> &'static str {
         match self {
+            Self::ProjectCreate => "project::create",
+            Self::ProjectDelete => "project::delete",
             Self::AgentInvoke => "agent::invoke",
             Self::AgentRead => "agent::read",
+            Self::AgentCreate => "agent::create",
+            Self::AgentUpdate => "agent::update",
+            Self::AgentDelete => "agent::delete",
             Self::TaskRead => "task::read",
             Self::TaskCancel => "task::cancel",
             Self::WorkflowStart => "workflow::start",

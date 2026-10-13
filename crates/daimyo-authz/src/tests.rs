@@ -102,6 +102,184 @@ fn authorizer(policies: &[(&str, &str)]) -> Authorizer {
     Authorizer::new(&owned).expect("policies validate")
 }
 
+fn configuration_writes(org_name: &str) -> Vec<(Action, Resource, &'static str)> {
+    let project_resource = Resource::Project {
+        org: org(org_name),
+        project: project("marrow"),
+    };
+    vec![
+        (
+            Action::ProjectCreate,
+            project_resource.clone(),
+            "baseline-default-project-admin-write",
+        ),
+        (
+            Action::ProjectDelete,
+            project_resource,
+            "baseline-default-project-admin-write",
+        ),
+        (
+            Action::AgentCreate,
+            agent_resource(org_name),
+            "baseline-default-agent-admin-write",
+        ),
+        (
+            Action::AgentUpdate,
+            agent_resource(org_name),
+            "baseline-default-agent-admin-write",
+        ),
+        (
+            Action::AgentDelete,
+            agent_resource(org_name),
+            "baseline-default-agent-admin-write",
+        ),
+    ]
+}
+
+#[test]
+fn configuration_writes_default_to_org_admins_only() {
+    let authz = authorizer(&[]);
+    for (action, resource, policy_id) in configuration_writes("seven30") {
+        let allowed = authz.evaluate(&request(
+            user("seven30", "shdrch", &["admin"]),
+            action,
+            resource.clone(),
+        ));
+        assert!(allowed.allowed, "admin {action}: {allowed:?}");
+        assert_eq!(allowed.policy_ids, vec![policy_id.to_owned()]);
+        for principal in [
+            user("seven30", "shdrch", &[]),
+            user("seven30", "shdrch", &["reader"]),
+            service("seven30", "ci:seven30/marrow"),
+            task_principal("seven30"),
+        ] {
+            let denied = authz.evaluate(&request(principal, action, resource.clone()));
+            assert!(!denied.allowed, "nonadmin {action}: {denied:?}");
+            assert!(denied.policy_ids.is_empty());
+        }
+        let cross_org = authz.evaluate(&request(
+            user("attaining", "shdrch", &["admin"]),
+            action,
+            resource,
+        ));
+        assert!(
+            !cross_org.allowed,
+            "cross-org admin {action}: {cross_org:?}"
+        );
+        assert!(
+            cross_org
+                .policy_ids
+                .iter()
+                .any(|id| id == "baseline-org-boundary")
+        );
+    }
+}
+
+#[test]
+fn org_policies_can_grant_or_forbid_configuration_writes() {
+    let permitting = authorizer(&[("org-writer", "permit(principal, action, resource);")]);
+    let forbidding = authorizer(&[("org-no-writes", "forbid(principal, action, resource);")]);
+    for (action, resource, _) in configuration_writes("seven30") {
+        let allowed = permitting.evaluate(&request(
+            user("seven30", "shdrch", &[]),
+            action,
+            resource.clone(),
+        ));
+        assert!(allowed.allowed, "explicit writer {action}: {allowed:?}");
+        let denied = forbidding.evaluate(&request(
+            user("seven30", "shdrch", &["admin"]),
+            action,
+            resource,
+        ));
+        assert!(!denied.allowed, "org forbid {action}: {denied:?}");
+        assert!(denied.policy_ids.iter().any(|id| id == "org-no-writes#0"));
+    }
+}
+
+#[test]
+fn configuration_write_defaults_leave_agent_reads_unchanged() {
+    let authz = authorizer(&[]);
+    for groups in [vec![], vec!["admin"], vec!["reader"]] {
+        let decision = authz.evaluate(&request(
+            user("seven30", "shdrch", &groups),
+            Action::AgentRead,
+            agent_resource("seven30"),
+        ));
+        assert!(decision.allowed);
+        assert_eq!(
+            decision.policy_ids,
+            vec!["baseline-default-agent-read".to_owned()]
+        );
+    }
+}
+
+#[test]
+fn configuration_write_actions_have_stable_wire_names() {
+    for (action, name) in [
+        (Action::ProjectCreate, "project::create"),
+        (Action::ProjectDelete, "project::delete"),
+        (Action::AgentCreate, "agent::create"),
+        (Action::AgentUpdate, "agent::update"),
+        (Action::AgentDelete, "agent::delete"),
+    ] {
+        assert_eq!(action.cedar_id(), name);
+        assert_eq!(action.to_string(), name);
+    }
+}
+
+#[test]
+fn configuration_write_actions_reject_wrong_resource_types() {
+    let authz = authorizer(&[("org-allow-all", "permit(principal, action, resource);")]);
+    let project_resource = Resource::Project {
+        org: org("seven30"),
+        project: project("marrow"),
+    };
+    for action in [Action::ProjectCreate, Action::ProjectDelete] {
+        assert!(
+            authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    project_resource.clone(),
+                ))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    agent_resource("seven30"),
+                ))
+                .allowed
+        );
+    }
+    for action in [
+        Action::AgentCreate,
+        Action::AgentUpdate,
+        Action::AgentDelete,
+    ] {
+        assert!(
+            authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    agent_resource("seven30"),
+                ))
+                .allowed
+        );
+        assert!(
+            !authz
+                .evaluate(&request(
+                    user("seven30", "shdrch", &[]),
+                    action,
+                    project_resource.clone(),
+                ))
+                .allowed
+        );
+    }
+}
+
 #[test]
 fn cross_org_is_denied_even_when_an_org_policy_permits_it() {
     let authz = authorizer(&[("org-allow-all", r#"permit(principal, action, resource);"#)]);

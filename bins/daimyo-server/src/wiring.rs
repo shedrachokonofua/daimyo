@@ -182,6 +182,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        let managed_client = kube::Client::try_default().await.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "no Kubernetes cluster configured; managed CR writes are unavailable");
+            kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().expect("loopback url parses"))).expect("loopback kube client builds")
+        });
         let api_state = ApiState::new(
             deps.clone(),
             signer.clone(),
@@ -197,6 +201,13 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         .await
         .map_err(|err| Error::Messaging(format!("the api state could not be built: {err:?}")))?
         .with_attestation_gating(config.require_attestations)
+        .with_managed_store(
+            Arc::new(daimyo_api::routes::managed::KubeManagedCrStore::new(
+                managed_client,
+                config.controller.instance.clone(),
+            )),
+            config.harness.harness_images(),
+        )
         .with_mcp_allowed_hosts(config.mcp_hosts())
         .with_nats_health(nats_health);
         let router = daimyo_api::router_with_logging(api_state);

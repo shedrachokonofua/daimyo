@@ -95,6 +95,14 @@ impl Client {
         Ok(())
     }
 
+    /// `PUT {path}` with a JSON body, decoding the JSON response.
+    pub async fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        let response = self
+            .request(self.http.put(self.url(path)).json(body))
+            .await?;
+        decode(response).await
+    }
+
     /// `PUT {path}` with raw bytes (files, archives).
     pub async fn put_bytes(&self, path: &str, body: Vec<u8>) -> Result<()> {
         let request = self.http.put(self.url(path)).body(body);
@@ -128,6 +136,12 @@ impl Client {
         let response = self.request(self.http.delete(self.url(path))).await?;
         let _ = response.bytes().await;
         Ok(())
+    }
+
+    /// `DELETE {path}`, decoding the JSON response.
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self.request(self.http.delete(self.url(path))).await?;
+        decode(response).await
     }
 
     /// Streams the SSE body of an exec request, invoking `on_event` per frame.
