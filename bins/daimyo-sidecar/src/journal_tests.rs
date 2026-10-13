@@ -507,7 +507,7 @@ async fn a_different_call_is_the_agents_own() {
 
 #[tokio::test]
 async fn an_mcp_name_is_guarded_as_the_servers_tool() {
-    // Claude Code journals mcp__<server>__<tool> and Codex or omp <server>/<tool>,
+    // Claude Code journals mcp__<server>__<tool> and omp <server>/<tool>,
     // both without a server field: the guard matches the tool the proxy sees.
     for name in ["mcp__tools__shell", "tools/shell"] {
         let (mut journal, _workspace, _staging) =

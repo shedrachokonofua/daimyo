@@ -15,18 +15,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   claudeModelError,
-  codexError,
   fromClaudeStreamJson,
-  fromCodexExecJson,
   fromPiOmp,
   piOmpModelError,
   type AdapterOutput,
 } from "../adapters.ts";
 import type { McpServer } from "../env.ts";
-import { claudeMcpConfig, codexMcpToml, piOmpMcpJson } from "../mcp.ts";
+import { claudeMcpConfig, piOmpMcpJson } from "../mcp.ts";
 import { TOOL_GROUPS, resolveTools, type HarnessConfig, type HarnessKind } from "./config.ts";
 import { createClaudeSession } from "./claude-session.ts";
-import { createCodexSession } from "./codex-session.ts";
 import { createOmpSession } from "./omp-session.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 
@@ -103,8 +100,6 @@ export type Observation = {
   attempt?: { id: string; output: unknown };
   /** The CLI's schema check rejected {@link attempt}. */
   rejected: boolean;
-  /** The text of the last agent message a Codex run emitted: its answer if the run ends now. */
-  lastMessage?: string;
   /**
    * The CLI printed its terminal record (Claude Code's `result`): the turn's
    * answer is complete, whether or not the process exits.
@@ -122,9 +117,8 @@ export type HarnessDriver = {
   readonly kind: HarnessKind;
   /**
    * Whether the prompt must spell out a structured operation's output
-   * schema. Only Claude Code enforces it by itself (its `StructuredOutput`
-   * tool); Codex's `--output-schema` is a response format the model grant's
-   * provider may drop, so its prompt carries the schema too.
+   * schema. Claude Code enforces it by itself (its `StructuredOutput`
+   * tool); omp's prompt carries the schema.
    */
   readonly schemaInPrompt: boolean;
   /** Whether the CLI enforces `maxTurns` itself; otherwise the runner stops it from {@link Observation.turns}. */
@@ -142,8 +136,8 @@ export type HarnessDriver = {
 
 /** Builds the driver for `ctx.config.kind`. */
 export function createDriver(ctx: DriverContext): HarnessDriver {
-  const driver = ctx.config.kind === "claude-code" ? claudeDriver(ctx) : ctx.config.kind === "codex" ? codexDriver(ctx) : ompDriver(ctx);
-  const factory = ctx.config.kind === "claude-code" ? createClaudeSession : ctx.config.kind === "codex" ? createCodexSession : createOmpSession;
+  const driver = ctx.config.kind === "claude-code" ? claudeDriver(ctx) : ompDriver(ctx);
+  const factory = ctx.config.kind === "claude-code" ? createClaudeSession : createOmpSession;
   driver.sessionProtocol = (turn) => factory(driver.invocation(turn), turn);
   return driver;
 }
@@ -363,164 +357,6 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
   };
 }
 
-/**
- * A one-entry Codex model catalog whose slug no model alias starts with.
- * Codex matches the model against its catalog by prefix (ignoring a
- * `provider/` part), and a matched entry such as `gpt-5.2` brings an
- * `apply_patch` tool no flag removes; with this catalog every alias gets
- * Codex's fallback model settings, which have none.
- */
-export const CODEX_NO_MATCH_CATALOG = {
-  models: [
-    {
-      slug: "daimyo-no-catalog-match",
-      display_name: "daimyo-no-catalog-match",
-      supported_reasoning_levels: [],
-      shell_type: "default",
-      visibility: "hide",
-      supported_in_api: true,
-      priority: 0,
-      base_instructions: "",
-      supports_reasoning_summaries: false,
-      support_verbosity: false,
-      truncation_policy: { mode: "tokens", limit: 10000 },
-      supports_parallel_tool_calls: false,
-      experimental_supported_tools: [],
-    },
-  ],
-};
-
-/** Codex items that are tool calls; Codex makes one per model call (`parallel_tool_calls: false`). */
-const CODEX_TOOL_ITEMS: Record<string, true> = { command_execution: true, file_change: true, mcp_tool_call: true, web_search: true };
-
-/**
- * Codex: `codex exec --json`, the prompt on stdin (`-`).
- *
- * `CODEX_HOME` under the state dir holds `config.toml` (a `daimyo` model
- * provider on the sidecar's OpenAI-compatible Responses API with a
- * placeholder key, the granted MCP servers, web search per `tools.web`),
- * `AGENTS.md` (the system prompt), and `skills/`. Codex 0.125.0's config
- * schema has no small, sub-agent or compaction model dial, so admission
- * refuses every model slot on a codex agent (§6.3).
- *
- * Tools: without `bash` the shell tools are switched off (features
- * `shell_tool` and `unified_exec`); without `files` so is `apply_patch`
- * (`include_apply_patch_tool`, feature `apply_patch_freeform`, and
- * {@link CODEX_NO_MATCH_CATALOG}). With `bash` or `files` Codex runs without
- * its own sandbox (the Kata VM is the sandbox), otherwise in its read-only
- * sandbox as well. The granted MCP servers are approved in `config.toml`
- * (`codexMcpToml`): Codex's approval gate would otherwise cancel their calls.
- *
- * Codex has no turn limit: the runner counts model calls (the first, then
- * one after each tool call) and stops it past `maxTurns`. `--output-schema`
- * passes the output schema as the response format, and the prompt spells
- * it out too for providers that drop the format. Sessions resume with
- * `codex exec resume <thread_id>`.
- *
- * `--json` is final-only: the pinned Codex 0.125.0 exec vocabulary is eight
- * `ThreadEvent`s (thread/turn/item lifecycle plus `error`) with no delta
- * variant, and its processor drops the app-server's delta notifications
- * (`item/agentMessage/delta`, `item/commandExecution/outputDelta`). A
- * 0.125.0 probe with a Responses endpoint streaming `output_text` deltas
- * still emits each message once, complete, in `item.completed`. Live
- * streaming would need the long-lived app-server protocol (later task).
- */
-function codexDriver(ctx: DriverContext): HarnessDriver {
-  const home = join(ctx.stateDir, "codex");
-  const schemaPath = join(ctx.stateDir, "codex-output-schema.json");
-  const catalogPath = join(home, "daimyo-model-catalog.json");
-  return {
-    kind: "codex",
-    schemaInPrompt: true,
-    nativeMaxTurns: false,
-    prepare() {
-      mkdirSync(home, { recursive: true });
-      // Codex exec has no approval channel a headless run can answer, so an
-      // `ask` or `auto` group cannot park: it is switched off, the same as a
-      // denied one (§9.4).
-      const tools = resolveTools(ctx.config.tools);
-      const bash = tools.bash.enabled && tools.bash.policy === "allow";
-      const files = tools.files.enabled && tools.files.policy === "allow";
-      const web = tools.web.enabled && tools.web.policy === "allow";
-      const config = [
-        `model = ${JSON.stringify(ctx.config.model)}`,
-        `model_provider = "daimyo"`,
-        `approval_policy = "never"`,
-        `web_search = ${JSON.stringify(web ? "live" : "disabled")}`,
-      ];
-      if (!files) {
-        writeFileSync(catalogPath, JSON.stringify(CODEX_NO_MATCH_CATALOG));
-        config.push("include_apply_patch_tool = false", `model_catalog_json = ${JSON.stringify(catalogPath)}`);
-      }
-      const features = [
-        ...(bash ? [] : ["shell_tool = false", "unified_exec = false"]),
-        ...(files ? [] : ["apply_patch_freeform = false"]),
-      ];
-      if (features.length > 0) config.push("", "[features]", ...features);
-      config.push(
-        "",
-        "[model_providers.daimyo]",
-        `name = "Daimyo model grant"`,
-        `base_url = ${JSON.stringify(ctx.modelBaseUrl)}`,
-        `env_key = "DAIMYO_MODEL_API_KEY"`,
-        `wire_api = "responses"`,
-        "",
-        codexMcpToml(ctx.mcpServers),
-      );
-      writeFileSync(join(home, "config.toml"), config.join("\n"));
-      if (ctx.config.systemPrompt !== undefined) writeFileSync(join(home, "AGENTS.md"), ctx.config.systemPrompt);
-      writeSkills(join(home, "skills"), ctx.config);
-    },
-    invocation(turn) {
-      const argv = [ctx.binary ?? "codex", "exec", "--json", "--skip-git-repo-check", "--cd", ctx.workspace];
-      const tools = resolveTools(ctx.config.tools);
-      if (
-        (tools.bash.enabled && tools.bash.policy === "allow") ||
-        (tools.files.enabled && tools.files.policy === "allow")
-      ) {
-        argv.push("--dangerously-bypass-approvals-and-sandbox");
-      } else {
-        argv.push("--sandbox", "read-only");
-      }
-      if (turn.outputSchema !== undefined) {
-        writeFileSync(schemaPath, JSON.stringify(turn.outputSchema));
-        argv.push("--output-schema", schemaPath);
-      }
-      if (!turn.persist && turn.resume === undefined) argv.push("--ephemeral");
-      if (turn.resume !== undefined) argv.push("resume", turn.resume);
-      argv.push("-");
-      return {
-        argv,
-        cwd: ctx.workspace,
-        stdin: turn.prompt,
-        env: definedEnv({ ...ctx.env, CODEX_HOME: home, DAIMYO_MODEL_API_KEY: PLACEHOLDER_KEY }),
-      };
-    },
-    adapt: fromCodexExecJson,
-    observe(line, into) {
-      const type = line["type"];
-      if (type === "thread.started" && typeof line["thread_id"] === "string") into.sessionId = line["thread_id"];
-      if (type === "turn.started") into.turns += 1;
-      if (type === "turn.completed") into.error = undefined;
-      if (type === "item.completed") {
-        into.modelErrors = 0;
-        const item = line["item"];
-        const itemType = typeof item === "object" && item !== null ? (item as Record<string, unknown>)["type"] : undefined;
-        if (typeof itemType === "string" && CODEX_TOOL_ITEMS[itemType] === true) into.turns += 1;
-        const text = typeof item === "object" && item !== null ? (item as Record<string, unknown>)["text"] : undefined;
-        if (itemType === "agent_message" && typeof text === "string") into.lastMessage = text;
-      }
-      const failure = codexError(line);
-      if (failure === undefined) return;
-      into.error = `codex: ${failure}`;
-      if (type === "error") {
-        into.modelErrors += 1;
-        into.modelError = failure;
-      }
-    },
-  };
-}
-
 /** omp built-in tools per declared group (§6.3), as omp 18.8 names them. */
 export const OMP_TOOL_GROUPS = {
   bash: ["bash"],
@@ -569,7 +405,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       // the `compactionModel` the pinned omp reads first (§6.3).
       const aliases = [...new Set([model, small, subagent, compaction])];
       // Image input is declared: the granted model accepts images (LiteLLM `supports_vision`), and
-      // Claude Code and Codex send an MCP screenshot's image to it. Without this line omp replaces the image
+      // Claude Code sends an MCP screenshot's image to it. Without this line omp replaces the image
       // with "[image omitted: the active model does not support image input]" (R3-01).
       const models = [
         "providers:",

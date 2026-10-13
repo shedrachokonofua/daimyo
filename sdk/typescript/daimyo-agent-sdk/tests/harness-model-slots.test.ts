@@ -123,11 +123,3 @@ describe("omp model slots", () => {
   });
 });
 
-test("codex config pins the main alias without secondary slots", () => {
-  const driver = prepare("codex");
-  const invocation = driver.invocation({ prompt: "hi", persist: false });
-  expect(invocation.env["CODEX_HOME"]).toBe(join(dir, "codex"));
-  const config = readFileSync(join(dir, "codex", "config.toml"), "utf-8");
-  expect(config).toContain('model = "moira/strong"');
-  expect(config).toContain('model_provider = "daimyo"');
-});

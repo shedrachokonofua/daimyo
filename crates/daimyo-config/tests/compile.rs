@@ -1045,10 +1045,6 @@ fn slot_images() -> HarnessImages {
             format!("registry.example/daimyo-harness-claude-code@{DIGEST}"),
         ),
         (
-            HarnessKind::Codex,
-            format!("registry.example/daimyo-harness-codex@{DIGEST}"),
-        ),
-        (
             HarnessKind::Omp,
             format!("registry.example/daimyo-harness-omp@{DIGEST}"),
         ),
@@ -1093,16 +1089,13 @@ async fn harness_model_slot_outside_the_grant_is_refused() {
 
 /// A slot the kind's CLI has no dial for is refused with
 /// `HarnessModelSlotUnsupported` (§6.3), not silently ignored: Claude Code
-/// 2.1.123 compacts on the conversation model, and Codex 0.125.0 exposes no
-/// secondary-model config at all.
+/// 2.1.123 compacts on the conversation model.
 #[tokio::test]
 async fn harness_model_slot_unsupported_by_the_kind_is_refused() {
-    let cases = [
-        researcher_with_slots("claude-code", json!({"compaction": "moira/smol"})),
-        researcher_with_slots("codex", json!({"small": "moira/smol"})),
-        researcher_with_slots("codex", json!({"subagent": "moira/smol"})),
-        researcher_with_slots("codex", json!({"compaction": "moira/smol"})),
-    ];
+    let cases = [researcher_with_slots(
+        "claude-code",
+        json!({"compaction": "moira/smol"}),
+    )];
     for spec in &cases {
         let failure = compile_revision(spec, None, &InMemorySchemas::new(), &slot_images())
             .await

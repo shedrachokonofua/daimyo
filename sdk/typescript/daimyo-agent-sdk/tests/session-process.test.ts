@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AdapterOutput } from "../src/adapters.ts";
 import { createClaudeSession } from "../src/harness/claude-session.ts";
-import { createCodexSession } from "../src/harness/codex-session.ts";
 import { createOmpSession } from "../src/harness/omp-session.ts";
 import { parseHarnessConfig, type HarnessKind } from "../src/harness/config.ts";
 import { createDriver, newObservation, type HarnessDriver, type Turn } from "../src/harness/drivers.ts";
@@ -34,7 +33,7 @@ function driverFor(kind: HarnessKind) {
     env: { PATH: process.env["PATH"], HOME: dir, SESSION_CLI_KIND: kind, SESSION_CLI_RECORD: record, SESSION_CLI_GATE: join(dir, "release") },
   });
 }
-const factories = { "claude-code": createClaudeSession, omp: createOmpSession, codex: createCodexSession };
+const factories = { "claude-code": createClaudeSession, omp: createOmpSession };
 function spawnSession(kind: HarnessKind, driver: HarnessDriver, turn: Turn) {
   const child = new SessionProcess(factories[kind](driver.invocation(turn), turn));
   children.push(child);
@@ -62,7 +61,7 @@ function textOf(outputs: AdapterOutput[]) {
   return outputs.filter((output) => output.frame === "event" && output.event["type"] === "text").map((output) => output.frame === "event" ? output.event["text"] : "").join("");
 }
 
-for (const kind of ["claude-code", "omp", "codex"] as const) {
+for (const kind of ["claude-code", "omp"] as const) {
   describe(`${kind} real SessionProcess`, () => {
     test("two turns share one live process and stream deltas before the boundary", async () => {
       const driver = driverFor(kind);

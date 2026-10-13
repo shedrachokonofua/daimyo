@@ -338,7 +338,6 @@ spec:
                     description: The CLI to run.
                     enum:
                     - claude-code
-                    - codex
                     - omp
                     type: string
                   maxTurns:

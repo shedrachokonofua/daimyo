@@ -3,7 +3,6 @@
  * the §13.4 vocabulary, plus a final result.
  *
  * - `fromPiOmp`: pi `pi --mode json` / omp `--mode rpc` session events.
- * - `fromCodexExecJson`: Codex `codex exec --json` thread/item events.
  * - `fromClaudeStreamJson`: Claude Code `--output-format stream-json`.
  */
 
@@ -110,13 +109,6 @@ export function piOmpModelError(message: JsonRecord): string | undefined {
   return (stringField(message, "errorMessage") ?? "model error").slice(0, 2000);
 }
 
-/** The failure a Codex `error` / `turn.failed` line reports, or `undefined`. */
-export function codexError(line: JsonRecord): string | undefined {
-  const type = line["type"];
-  if (type !== "error" && type !== "turn.failed") return undefined;
-  const err = record(line["error"]);
-  return stringField(line, "message") ?? (err ? stringField(err, "message") : undefined) ?? "failed";
-}
 
 /**
  * pi `pi --mode json` / omp `--mode rpc` session events.
@@ -271,111 +263,6 @@ function resultContent(result: unknown): unknown {
   return result;
 }
 
-/**
- * Codex `codex exec --json` thread/item events (`thread.started`,
- * `turn.started`, `turn.completed`, `turn.failed`, `item.started`,
- * `item.updated`, `item.completed`, `error`).
- *
- * Only `item.completed` items are mapped (started/updated are progress
- * noise); the final result is the last `agent_message` text. Errors
- * (`error`, then usually `turn.failed` with the same message) are reported
- * once per distinct text as `reasoning`.
- */
-export async function* fromCodexExecJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
-  let lastMessage: string | null = null;
-  const fresh = distinctErrors();
-  for await (const line of lines) {
-    const event = record(line);
-    if (!event) continue;
-    const type = stringField(event, "type");
-    if (type === "_text_delta") {
-      yield { frame: "event", event: { type: "text_delta", msg: event["msg"], block: event["block"], kind: event["kind"], offset: event["offset"], text: event["delta"] } };
-      continue;
-    }
-    if (type === "item.completed") {
-      const item = record(event["item"]);
-      if (!item) continue;
-      const itemType = stringField(item, "type");
-      const address = typeof item["msg"] === "string" && typeof item["block"] === "number"
-        ? { msg: item["msg"], block: item["block"] } : {};
-      if (itemType === "agent_message") {
-        const text = stringField(item, "text") ?? "";
-        lastMessage = text;
-        if (text) yield { frame: "event", event: { type: "text", text, ...address } };
-      } else if (itemType === "reasoning") {
-        const text = stringField(item, "text") ?? "";
-        if (text) yield { frame: "event", event: { type: "reasoning", text, ...address } };
-      } else if (itemType === "command_execution") {
-        const id = stringField(item, "id") ?? crypto.randomUUID();
-        const command = stringField(item, "command") ?? "";
-        yield { frame: "event", event: { type: "tool_call", id, name: "exec", args: { command } } };
-        const status = stringField(item, "status");
-        const output = stringField(item, "aggregated_output") ?? "";
-        yield {
-          frame: "event",
-          event: {
-            type: "tool_result",
-            id,
-            ok: status === "completed",
-            summary: output.slice(0, 200) || `exit ${stringField(item, "exit_code") ?? "?"}`,
-            ...address,
-          },
-        };
-      } else if (itemType === "file_change") {
-        const changes = Array.isArray(item["changes"]) ? (item["changes"] as unknown[]) : [];
-        for (const change of changes) {
-          const c = record(change);
-          if (!c) continue;
-          const path = stringField(c, "path");
-          if (!path) continue;
-          const kind = stringField(c, "kind");
-          yield {
-            frame: "event",
-            event: { type: "file_change", path, kind: codexFileKind(kind) },
-          };
-        }
-      } else if (itemType === "mcp_tool_call") {
-        const id = stringField(item, "id") ?? crypto.randomUUID();
-        const server = stringField(item, "server") ?? "";
-        const tool = stringField(item, "tool") ?? "tool";
-        yield {
-          frame: "event",
-          event: { type: "tool_call", id, name: server ? `${server}/${tool}` : tool, args: item["arguments"] ?? {} },
-        };
-        const status = stringField(item, "status");
-        const err = record(item["error"]);
-        yield {
-          frame: "event",
-          event: {
-            type: "tool_result",
-            id,
-            ok: status === "completed",
-            summary: (err ? stringField(err, "message") : undefined) ?? (status === "completed" ? "ok" : status ?? "failed"),
-          },
-        };
-      } else if (itemType === "web_search") {
-        const id = stringField(item, "id") ?? crypto.randomUUID();
-        const query = stringField(item, "query") ?? "";
-        yield { frame: "event", event: { type: "tool_call", id, name: "web_search", args: { query } } };
-        yield { frame: "event", event: { type: "tool_result", id, ok: true, summary: query.slice(0, 200) } };
-      } else if (itemType === "error") {
-        const text = stringField(item, "message") ?? "error";
-        if (fresh(text)) yield { frame: "event", event: { type: "reasoning", text: `codex error: ${text}` } };
-      }
-      // todo_list items are plan bookkeeping; turns carry no extra signal.
-    } else {
-      const text = codexError(event);
-      if (text !== undefined && fresh(text)) yield { frame: "event", event: { type: "reasoning", text: `codex error: ${text}` } };
-    }
-  }
-  yield { frame: "result", result: lastMessage ?? "" };
-}
-
-function codexFileKind(kind: string | undefined): "create" | "modify" | "delete" {
-  if (kind === "add") return "create";
-  if (kind === "delete") return "delete";
-  return "modify";
-}
 
 /**
  * Claude Code `claude -p --output-format stream-json --verbose` events:

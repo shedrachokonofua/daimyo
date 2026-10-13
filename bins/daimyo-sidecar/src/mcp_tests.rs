@@ -1252,7 +1252,7 @@ async fn a_claude_mcp_name_is_guarded_as_its_server_tool() {
 }
 
 #[tokio::test]
-async fn a_codex_mcp_name_is_guarded_as_its_server_tool() {
+async fn an_omp_mcp_name_is_guarded_as_its_server_tool() {
     let (json, requests) = retried_under_guard(unattributed("web/desktop_delete")).await;
     assert_eq!(
         json["result"]["structuredContent"]["status"], "tool_interrupted",

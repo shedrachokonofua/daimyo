@@ -15,10 +15,6 @@
 //!   text is `{"behavior":"allow","updatedInput":{}}` or
 //!   `{"behavior":"deny","message":"…"}`.
 //!
-//! Codex `exec` has no approval channel a headless run can answer, so the
-//! runner degrades an `ask`/`auto` built-in to `deny` there and never calls
-//! this endpoint for it (§9.4).
-//!
 //! The endpoint binds loopback only, like every other sidecar port, and
 //! carries no credential: the policy block in the grants file is what it
 //! enforces, and the task token stays inside the sidecar.

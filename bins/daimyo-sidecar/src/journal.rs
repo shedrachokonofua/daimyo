@@ -580,7 +580,7 @@ fn matches_call(call: &InterruptedToolCall, server: &str, name: &str, args: &Val
 
 /// Splits the name a harness gives an MCP tool into its server and tool (§8.7).
 ///
-/// Claude Code names one `mcp__<server>__<tool>`; Codex and omp name one
+/// Claude Code names one `mcp__<server>__<tool>`; omp names one
 /// `<server>/<tool>`. Any other name is not an MCP tool.
 fn split_mcp_name(name: &str) -> Option<(&str, &str)> {
     let split = match name.strip_prefix("mcp__") {
