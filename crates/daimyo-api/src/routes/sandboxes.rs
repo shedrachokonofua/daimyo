@@ -477,6 +477,7 @@ pub async fn read_file(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such sandbox.", body = crate::dto::ProblemDoc),
+        (status = 413, description = "The body is too large.", body = crate::dto::ProblemDoc),
         (status = 422, description = "Invalid input.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),

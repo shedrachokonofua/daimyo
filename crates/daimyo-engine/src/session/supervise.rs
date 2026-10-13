@@ -94,10 +94,8 @@ fn restored_bucket(
 enum IdleExit {
     /// The session is cold and its supervisor is done.
     Cold,
-    /// A turn was queued during the snapshot: it runs on the pod still up.
+    /// Activity or a turn won the cooling race: the existing pod stays up.
     Pod,
-    /// A turn was queued during the pod's teardown: a relaunched pod runs it.
-    Relaunch,
 }
 
 /// Session turns keep delivery context in their otherwise-unused task handle.
@@ -227,6 +225,12 @@ impl SessionEngine {
             return Vec::new();
         };
         let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
+        let Ok(retiring) =
+            sessions::claim_retiring(&mut tx, &self.deps.cfg.replica_id, expires, CLAIM_BATCH)
+                .await
+        else {
+            return Vec::new();
+        };
         let Ok(rows) =
             sessions::claim_hot(&mut tx, &self.deps.cfg.replica_id, expires, CLAIM_BATCH).await
         else {
@@ -235,8 +239,10 @@ impl SessionEngine {
         if tx.commit().await.is_err() {
             return Vec::new();
         }
-        rows.into_iter()
-            .filter_map(|row| row.session_id().ok())
+        retiring
+            .into_iter()
+            .filter_map(|id| SessionId::new(id).ok())
+            .chain(rows.into_iter().filter_map(|row| row.session_id().ok()))
             .collect()
     }
 
@@ -354,6 +360,8 @@ struct Guard {
     resume: Option<TaskResume>,
     /// The cold resume whose first turn is in flight (§15.4).
     cold_resume: Option<ColdResume>,
+    /// An old pod detached by a cold commit whose cleanup was interrupted.
+    retiring_pod: Option<Value>,
 }
 
 impl Guard {
@@ -371,6 +379,9 @@ impl Guard {
         if row.lease_owner.as_deref() != Some(deps.cfg.replica_id.as_str()) {
             return Err(format!("session {session} is leased to another replica"));
         }
+        let retiring_pod = sessions::retiring_pod(&mut tx, session)
+            .await
+            .map_err(|err| err.to_string())?;
         let compiled = load_compiled(&mut tx, &row).await?;
         drop(tx);
         Ok(Self {
@@ -390,11 +401,28 @@ impl Guard {
             resume_turn: None,
             resume: None,
             cold_resume: None,
+            retiring_pod,
         })
     }
 
     /// Drives the session: launch, drain turns, go cold or close.
     async fn run(&mut self, shutdown: &CancellationToken) -> Result<(), String> {
+        if let Some(handle) = self.retiring_pod.take() {
+            let cleaned = tear_down_pod(&self.deps, &self.session()?, Some(handle)).await;
+            let outcome = if cleaned {
+                self.clear_retiring_pod().await
+            } else {
+                Err("retiring session pod cleanup failed".to_owned())
+            };
+            // Retain ownership on a recovery error so the engine's
+            // owner-guarded defer can apply its normal retry backoff.
+            outcome?;
+            self.reload().await?;
+        }
+        if self.row.state != SessionState::Hot {
+            self.release_lease().await;
+            return Ok(());
+        }
         if self.row.expires_at <= Utc::now() {
             return self.close_expired().await;
         }
@@ -462,24 +490,10 @@ impl Guard {
                 None if self.evict_requested() => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
-                    IdleExit::Relaunch => {
-                        self.inputs_loaded = None;
-                        let Some(relaunched) = self.ensure_pod().await? else {
-                            return Ok(());
-                        };
-                        url = relaunched;
-                    }
                 },
                 None if self.idle() => match self.go_cold().await? {
                     IdleExit::Cold => return Ok(()),
                     IdleExit::Pod => {}
-                    IdleExit::Relaunch => {
-                        self.inputs_loaded = None;
-                        let Some(relaunched) = self.ensure_pod().await? else {
-                            return Ok(());
-                        };
-                        url = relaunched;
-                    }
                 },
                 None => tokio::time::sleep(self.deps.cfg.poll_interval).await,
             }
@@ -518,11 +532,8 @@ impl Guard {
                     // Going cold is decided again under the session's lock: a
                     // turn queued since `lose_inflight` keeps the session hot,
                     // and this pod is relaunched for it.
-                    if cold {
-                        tear_down_pod(&self.deps, &self.session()?, None).await;
-                        if self.go_cold_unless_queued().await? {
-                            return Ok(None);
-                        }
+                    if cold && self.go_cold_unless_queued(None).await? {
+                        return Ok(None);
                     }
                 }
                 Err(err) => return Err(err.to_string()),
@@ -554,9 +565,7 @@ impl Guard {
                 // nothing to run does (D-K2-4).
                 None => {
                     self.resume_turn = None;
-                    if !self.has_queued_turn().await? {
-                        tear_down_pod(&self.deps, &self.session()?, None).await;
-                        self.go_cold_unless_queued().await?;
+                    if self.go_cold_unless_queued(None).await? {
                         return Ok(None);
                     }
                 }
@@ -1794,27 +1803,20 @@ impl Guard {
             .map_err(|err| err.to_string())
     }
 
-    /// Snapshots the workspace, finishes the pod and revokes the grants, then
-    /// takes the session cold (§11a.2). This is the one go-cold path: the
-    /// idle timer and an eviction stamp (`evict_requested_at`, set by
-    /// hot-slot admission at the org limit) both end here, so an evicted
-    /// session is saved and torn down exactly like an idle one; its cold
-    /// transition clears the stamp; admission already logged the eviction. A turn queued
-    /// meanwhile keeps the session hot: one queued before the pod is
-    /// finished runs on that pod, one queued after it on a relaunched
-    /// pod — so a message that arrives while an eviction is going to
-    /// sleep is served, on the still-up pod or by resuming the session
-    /// cold, never stranded. Neither is stranded in a cold session.
+    /// Takes the session cold (§11a.2). Idle expiry and eviction share this
+    /// path: snapshot, then re-check pending turns and activity under the
+    /// session lock before committing cold and clearing the eviction stamp.
+    /// An abort preserves the live pod, including writes made after the
+    /// snapshot. The cold commit retains the renewed lease until teardown
+    /// and grant revocation finish: a concurrent warm/send may admit hot,
+    /// but `claim_hot` cannot launch its replacement during cleanup.
     async fn go_cold(&mut self) -> Result<IdleExit, String> {
+        let decided_activity = self.row.last_activity_at;
         self.snapshot().await?;
-        if self.has_queued_turn().await? {
-            return Ok(IdleExit::Pod);
-        }
-        self.tear_down().await;
-        if self.go_cold_unless_queued().await? {
+        if self.go_cold_unless_queued(Some(decided_activity)).await? {
             Ok(IdleExit::Cold)
         } else {
-            Ok(IdleExit::Relaunch)
+            Ok(IdleExit::Pod)
         }
     }
 
@@ -1848,15 +1850,16 @@ impl Guard {
     }
 
     /// Finishes the pod and revokes the grants minted for this hot period.
-    async fn tear_down(&mut self) {
+    async fn tear_down(&mut self) -> bool {
         let Ok(session) = self.session() else {
-            return;
+            return false;
         };
-        tear_down_pod(&self.deps, &session, self.row.pod_handle.clone()).await;
+        let cleaned = tear_down_pod(&self.deps, &session, self.row.pod_handle.clone()).await;
         self.row.pod_handle = None;
         // Every set of the session is revoked now; none is left to supersede.
         self.grants_set = None;
         self.revoke_superseded_at = None;
+        cleaned
     }
 
     /// Commit the attempt, event and obsolete delivery/pod removal together.
@@ -1999,10 +2002,9 @@ impl Guard {
         Ok(!queued)
     }
 
-    /// Whether a turn is queued for the session's next pod, read under the
-    /// session's lock: a `send` queues its turn under the same lock (see
-    /// `queue_turn`).
-    async fn has_queued_turn(&self) -> Result<bool, String> {
+    /// Clears the durable cleanup intent only after pod finish and grant
+    /// revocation succeed, and only while this supervisor retains the lease.
+    async fn clear_retiring_pod(&self) -> Result<(), String> {
         let session = self.session()?;
         let mut tx = self
             .deps
@@ -2010,28 +2012,30 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
-        let queued = sessions::next_pending_turn(&mut tx, &session)
+        if !sessions::clear_retiring_pod(&mut tx, &session, &self.deps.cfg.replica_id)
             .await
             .map_err(|e| e.to_string())?
-            .is_some();
-        tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(queued)
+        {
+            return Err(format!("session {session} cleanup lease was lost"));
+        }
+        tx.commit().await.map_err(|e| e.to_string())
     }
 
-    /// Takes a session whose pod is finished to `cold` unless a turn is queued
-    /// (§11a.2). A pod loss goes cold without a snapshot: the last saved
-    /// workspace and journal are what the next turn restores. An idle session
-    /// has just saved its workspace. Releases the lease, as going cold does.
-    ///
-    /// `false`, with the session left hot, when a turn is queued by now: the
-    /// caller runs it on a relaunched pod. The check holds the session's lock
-    /// until the transition commits, so a turn `send` queues meanwhile either
-    /// shows here or finds the session cold and warms it.
-    async fn go_cold_unless_queued(&mut self) -> Result<bool, String> {
+    /// Commits cold under the session lock unless a pending turn or activity
+    /// invalidates the decision, then tears down before releasing the lease.
+    /// Pod-loss callers have no live workspace to preserve and pass `None`;
+    /// on abort they relaunch for the pending turn instead of stranding it.
+    async fn go_cold_unless_queued(
+        &mut self,
+        decided_activity: Option<chrono::DateTime<Utc>>,
+    ) -> Result<bool, String> {
         let session = self.session()?;
+        let has_pod = self.row.pod_handle.is_some();
+        // Pod loss has no handle to retire durably. Revoke while the row is
+        // still hot, so a crash/failure remains claimable for cleanup retry.
+        if !has_pod && !self.tear_down().await {
+            return Err(format!("session {session} lost-pod cleanup failed"));
+        }
         let mut tx = self
             .deps
             .store
@@ -2041,6 +2045,18 @@ impl Guard {
         sessions::lock_state(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?;
+        let current = sessions::get(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("session {session} is gone"))?;
+        if current.state != SessionState::Hot
+            || current.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
+        {
+            return Err(format!("session {session} is no longer held hot"));
+        }
+        if decided_activity.is_some_and(|at| current.last_activity_at > at) {
+            return Ok(false);
+        }
         if sessions::next_pending_turn(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?
@@ -2054,16 +2070,26 @@ impl Guard {
         sessions::clear_eviction(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?;
+        // Hide the dying pod from live workspace requests after a warm;
+        // the guard retains its private handle until teardown completes.
+        if has_pod {
+            sessions::retire_pod(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         self.emit(&mut tx, SessionState::Cold).await?;
-        sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
-            .await
-            .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        self.grants_set = None;
-        self.revoke_superseded_at = None;
+        // A warmed row remains unclaimable while this lease is renewed, even
+        // after the cold event commits. Cleanup must precede lease release.
+        if has_pod
+            && self.tear_down().await
+            && let Err(err) = self.clear_retiring_pod().await
+        {
+            warn!(%session, error = %err, "completing retiring session pod cleanup failed");
+        }
+        self.release_lease().await;
         self.row.state = SessionState::Cold;
         self.row.evict_requested_at = None;
-        self.row.pod_handle = None;
         Ok(true)
     }
 
@@ -2604,11 +2630,16 @@ impl Guard {
     /// Drops the lease so another replica adopts the session at once.
     async fn release_lease(&self) {
         let Ok(session) = self.session() else { return };
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return;
-        };
-        let _ = sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id).await;
-        let _ = tx.commit().await;
+        let result = async {
+            let mut tx = self.deps.store.engine_tx().await?;
+            sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id).await?;
+            tx.commit().await?;
+            Ok::<_, daimyo_store::StoreError>(())
+        }
+        .await;
+        if let Err(err) = result {
+            warn!(%session, error = %err, "releasing the session lease failed");
+        }
     }
 
     fn session(&self) -> Result<SessionId, String> {
@@ -2750,23 +2781,38 @@ fn agent_env(
 
 /// Finishes a session's pod and revokes the grants minted for its hot
 /// period. Failures are logged; the pod's own deadline is the backstop.
-async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Option<Value>) {
+async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Option<Value>) -> bool {
+    let mut finished = true;
     if let Some(handle) = pod_handle.map(Handle)
         && let Err(err) = deps.backend.finish(&handle).await
     {
         warn!(%session, error = %err, "finishing the session pod failed");
+        finished = false;
     }
     // The session's last spend is read before its keys are revoked (§8.4).
     crate::completion::settle_session_spend(deps, session, true).await;
-    if let Ok(task) = TaskId::new(session.to_string())
-        && let Ok(mut tx) = deps.store.engine_tx().await
-    {
-        let _ = deps.broker.revoke(&mut tx, &task).await;
-        let _ = sessions::set_pod_handle(&mut tx, session, None).await;
-        let _ = sessions::set_grants_expires_at(&mut tx, session, None).await;
-        let _ = tx.commit().await;
+    let cleanup = async {
+        let task = TaskId::new(session.to_string()).map_err(|e| e.to_string())?;
+        let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
+        deps.broker
+            .revoke(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::set_pod_handle(&mut tx, session, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::set_grants_expires_at(&mut tx, session, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    }
+    .await;
+    if let Err(err) = &cleanup {
+        warn!(%session, error = %err, "revoking the session grants and clearing its pod failed");
     }
     crate::completion::rebase_session_spend(deps, session).await;
+    finished && cleanup.is_ok()
 }
 
 /// Ends every open turn of a closing session, in the caller's transaction

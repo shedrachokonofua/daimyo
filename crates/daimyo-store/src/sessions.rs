@@ -358,6 +358,66 @@ pub async fn take_pod_handle(conn: &mut PgConnection, id: &SessionId) -> Result<
     Ok(taken.flatten())
 }
 
+/// Detaches the live pod while retaining its handle for crash-safe cleanup.
+/// Called under the same row lock as the cold transition.
+pub async fn retire_pod(conn: &mut PgConnection, id: &SessionId) -> Result<()> {
+    sqlx::query(
+        "UPDATE sessions SET retiring_pod_handle = pod_handle, pod_handle = NULL, updated_at = now() WHERE id = $1",
+    )
+    .bind(id.as_str())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The old pod awaiting cleanup, separate from the public live handle.
+pub async fn retiring_pod(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Value>> {
+    Ok(sqlx::query_scalar::<_, Option<Value>>(
+        "SELECT retiring_pod_handle FROM sessions WHERE id = $1",
+    )
+    .bind(id.as_str())
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Completes cleanup only while the caller still owns its lease.
+pub async fn clear_retiring_pod(
+    conn: &mut PgConnection,
+    id: &SessionId,
+    owner: &str,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE sessions SET retiring_pod_handle = NULL, updated_at = now() WHERE id = $1 AND lease_owner = $2",
+    )
+    .bind(id.as_str())
+    .bind(owner)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Claims expired cleanup intents in any state, including cold sessions
+/// which ordinary hot supervision would never pick up.
+pub async fn claim_retiring(
+    conn: &mut PgConnection,
+    owner: &str,
+    expires_at: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
+         WHERE id IN (SELECT id FROM sessions \
+             WHERE retiring_pod_handle IS NOT NULL \
+               AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
+             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3) RETURNING id",
+    )
+    .bind(owner)
+    .bind(expires_at)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Records the agent's last `checkpoint` event state.
 pub async fn set_checkpoint(
     conn: &mut PgConnection,
@@ -596,7 +656,8 @@ pub async fn claim_hot(
          SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
          WHERE id IN ( \
              SELECT id FROM sessions \
-             WHERE state = 'hot' AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
+             WHERE state = 'hot' AND retiring_pod_handle IS NULL \
+               AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
              ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 \
          ) \
          RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
