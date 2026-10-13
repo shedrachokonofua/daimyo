@@ -316,6 +316,7 @@ async fn hot_lease_claim_renew_release_and_idle() {
         "engine-1",
         Utc::now() + ChronoDuration::minutes(2),
         10,
+        &[],
     )
     .await
     .expect("claim");
@@ -329,6 +330,7 @@ async fn hot_lease_claim_renew_release_and_idle() {
         "engine-2",
         Utc::now() + ChronoDuration::minutes(2),
         10,
+        &[],
     )
     .await
     .expect("reclaim");
@@ -371,6 +373,7 @@ async fn hot_lease_claim_renew_release_and_idle() {
         "engine-2",
         Utc::now() + ChronoDuration::minutes(2),
         10,
+        &[],
     )
     .await
     .expect("claim after release");
