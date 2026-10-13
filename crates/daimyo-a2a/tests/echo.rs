@@ -235,6 +235,116 @@ async fn malformed_event_preserves_following_progress_and_terminal() {
     );
 }
 
+/// The byte stream behind a response body errors mid-transfer (the
+/// production shape: reqwest's `error decoding response body` while the
+/// pod was gone): the stream surfaces it as a transport failure, not a
+/// malformed event supervisors would skip and keep reading past. This
+/// drives the real reqwest body: a raw server sends one whole event,
+/// promises more bytes than it delivers, then closes.
+#[tokio::test]
+async fn a_body_error_mid_transfer_is_transport_not_malformed() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // Read the request headers, then answer and truncate the body.
+        let mut request = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            use tokio::io::AsyncReadExt;
+            if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                return;
+            }
+            request.push(byte[0]);
+        }
+        let opening = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "kind": "task", "id": "task-1", "contextId": "ctx",
+            "status": {"state": "submitted"}
+        }});
+        let frame = format!("event: message\ndata: {opening}\n\n");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+            frame.len() + 64
+        );
+        socket.write_all(head.as_bytes()).await.ok();
+        socket.write_all(frame.as_bytes()).await.ok();
+        // The socket closes here with 64 promised bytes undelivered.
+    });
+    let agent = client(&format!("http://127.0.0.1:{port}").parse().unwrap());
+    let items: Vec<_> = agent
+        .message_stream(&message(json!({})))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(&items[0], Ok(StreamItem::Started { task_id }) if task_id == "task-1"),
+        "got {:?}",
+        items[0]
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, Err(A2aError::Transport(_)))),
+        "a mid-transfer body error must be Transport, got {items:?}"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Err(A2aError::Malformed(_)))),
+        "a mid-transfer body error must not be Malformed, got {items:?}"
+    );
+}
+
+/// A stream that ends inside an event (a pod deleted mid-write) is a
+/// transport failure too, for the same reason.
+#[tokio::test]
+async fn a_stream_ending_inside_an_event_is_transport_not_malformed() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::routing::post;
+
+    let app = Router::new().route(
+        "/",
+        post(|| async {
+            let opening = json!({"jsonrpc": "2.0", "id": 1, "result": {
+                "kind": "task", "id": "task-1", "contextId": "ctx",
+                "status": {"state": "submitted"}
+            }});
+            let frames = futures::stream::iter([Ok::<_, std::convert::Infallible>(format!(
+                "event: message\ndata: {opening}\n\ndata: {{\"partial\":"
+            ))]);
+            axum::response::Response::builder()
+                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(frames))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let agent = client(&format!("http://127.0.0.1:{port}").parse().unwrap());
+    let items: Vec<_> = agent
+        .message_stream(&message(json!({})))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(&items[0], Ok(StreamItem::Started { task_id }) if task_id == "task-1"),
+        "got {:?}",
+        items[0]
+    );
+    assert!(
+        matches!(items.last(), Some(Err(A2aError::Transport(_)))),
+        "a stream ending inside an event must be Transport, got {items:?}"
+    );
+}
+
 /// An agent that refuses `message/stream` with a plain JSON-RPC error (an
 /// operation it does not implement) reports its own verdict: the client
 /// surfaces it as [`A2aError::Rpc`] with the agent's message, not as a

@@ -94,6 +94,11 @@ enum TurnGrade {
     /// The turn ends with this edge.
     Edge(Box<(TaskInput, TaskPatch, Option<String>)>),
 }
+/// Consecutive malformed stream items after which the stream is treated as
+/// severed (§8.5): a stream that yields only garbage cannot spin forever.
+/// A single malformed item between good ones is still skipped; any good
+/// item resets the count.
+const MALFORMED_BOUND: u32 = 3;
 /// How many sessions one claim round takes.
 const CLAIM_BATCH: i64 = 8;
 /// How often a supervisor looks for an interrupt while a turn streams.
@@ -957,6 +962,8 @@ impl Guard {
         let mut cancel_poll = tokio::time::interval(CANCEL_POLL);
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let lost = self.lost.clone();
+        // Consecutive malformed items with no good item between (§8.5).
+        let mut malformed = 0_u32;
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(TurnFlow::Ended),
@@ -977,8 +984,18 @@ impl Guard {
                 item = stream.next() => {
                     let Some(item) = item else { return Err("the agent stream ended before its verdict".to_owned()) };
                     let item = match item {
-                        Ok(item) => item,
-                        Err(daimyo_a2a::A2aError::Malformed(err)) => {
+                        Ok(item) => {
+                            malformed = 0;
+                            item
+                        }
+                        Err(err @ daimyo_a2a::A2aError::Malformed(_)) => {
+                            malformed += 1;
+                            if malformed > MALFORMED_BOUND {
+                                warn!(error = %err, consecutive = malformed, "too many malformed agent events in a row; treating the stream as severed");
+                                return Err(format!(
+                                    "the agent stream yielded {malformed} malformed events in a row: {err}"
+                                ));
+                            }
                             warn!(error = %err, "skipping malformed agent event");
                             continue;
                         }

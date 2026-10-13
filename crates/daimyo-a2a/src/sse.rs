@@ -69,16 +69,32 @@ where
                 if this.buf.iter().all(u8::is_ascii_whitespace) {
                     return Poll::Ready(None);
                 }
+                // A last event without its closing blank line is still
+                // delivered when its data is whole JSON (every A2A payload
+                // is). Anything else means the stream stopped in the middle
+                // of an event: the agent may be gone (a pod deleted
+                // mid-write, a reset connection), so this is a transport
+                // failure, not malformed content.
                 let raw = std::mem::take(&mut this.buf);
-                return Poll::Ready(Some(parse_event(&raw)?.ok_or_else(|| {
-                    A2aError::Malformed("stream ended inside an event".to_owned())
-                })));
+                return Poll::Ready(Some(match parse_event(&raw) {
+                    Ok(Some(event))
+                        if serde_json::from_str::<serde::de::IgnoredAny>(&event.data).is_ok() =>
+                    {
+                        Ok(event)
+                    }
+                    _ => Err(A2aError::Transport(
+                        "stream ended inside an event".to_owned(),
+                    )),
+                }));
             }
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => this.finished = true,
                 Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Some(Err(A2aError::Malformed(error.to_string()))));
+                    // The byte stream itself failed (a reqwest body/transport
+                    // error, e.g. "error decoding response body"): the agent
+                    // may be gone, so this is a transport failure.
+                    return Poll::Ready(Some(Err(A2aError::Transport(error.to_string()))));
                 }
                 Poll::Ready(Some(Ok(chunk))) => this.buf.extend_from_slice(&chunk),
             }
@@ -195,5 +211,46 @@ mod tests {
             SseDecoder::new(futures::stream::iter([Ok::<_, String>(Bytes::from(raw))]));
         let event = decoded.next().await.unwrap().unwrap();
         assert_eq!(event.data, "{\"ok\":true}");
+    }
+
+    #[tokio::test]
+    async fn a_body_error_mid_transfer_is_transport_not_malformed() {
+        let chunks = vec![
+            Ok::<_, String>(Bytes::from("data: {\"a\":1}\n\n")),
+            Err("error decoding response body".to_owned()),
+        ];
+        let mut decoded = SseDecoder::new(futures::stream::iter(chunks));
+        assert!(decoded.next().await.unwrap().is_ok());
+        let error = decoded.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, A2aError::Transport(message) if message.contains("error decoding response body")),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_ending_inside_an_event_is_transport_not_malformed() {
+        let chunks = vec![Ok::<_, String>(Bytes::from("data: {\"a\":"))];
+        let mut decoded = SseDecoder::new(futures::stream::iter(chunks));
+        let error = decoded.next().await.unwrap().unwrap_err();
+        assert!(matches!(&error, A2aError::Transport(_)), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_last_event_without_its_blank_line_is_delivered() {
+        let chunks = vec![Ok::<_, String>(Bytes::from("data: {\"final\":true}"))];
+        let mut decoded = SseDecoder::new(futures::stream::iter(chunks));
+        let event = decoded.next().await.unwrap().unwrap();
+        assert_eq!(event.data, "{\"final\":true}");
+        assert!(decoded.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bad_json_in_a_complete_event_stays_malformed() {
+        let chunks = vec![Ok::<_, String>(Bytes::from("data: {not-json\n\n"))];
+        let mut decoded = SseDecoder::new(futures::stream::iter(chunks));
+        let event = decoded.next().await.unwrap().unwrap();
+        let error = decode_data::<serde_json::Value>(&event.data).unwrap_err();
+        assert!(matches!(&error, A2aError::Malformed(_)), "got {error:?}");
     }
 }

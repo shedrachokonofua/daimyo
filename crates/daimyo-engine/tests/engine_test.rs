@@ -2874,6 +2874,7 @@ async fn listing_tasks_pages_newest_first() {
 struct ScriptedBackend {
     agent: ScriptedAgent,
     calls: Mutex<Vec<String>>,
+    gone: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedBackend {
@@ -2886,7 +2887,13 @@ impl ScriptedBackend {
         Self {
             agent: ScriptedAgent::spawn().await,
             calls: Mutex::new(Vec::new()),
+            gone: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes every instance look gone, as if the pod had been deleted.
+    fn vanish(&self) {
+        self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn count(&self, call: &str) -> usize {
@@ -2911,6 +2918,9 @@ impl Backend for ScriptedBackend {
 
     async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
         self.calls.lock().expect("lock").push("locate".to_owned());
+        if self.gone.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
         Ok(Some(self.agent.url().clone()))
     }
 
@@ -4974,6 +4984,63 @@ async fn one_malformed_agent_event_does_not_lose_the_task() {
         !harness.progress(&created.id).await.is_empty(),
         "valid events after the malformed event are relayed"
     );
+}
+
+/// A stream that ends inside an event is a transport failure (§8.5): with
+/// the pod gone, the supervisor treats it as severed, finds the instance
+/// missing, and the task ends `lost` instead of hanging or spinning on
+/// skipped malformed events.
+#[tokio::test]
+async fn a_stream_ending_inside_an_event_with_the_pod_gone_ends_lost() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Truncated).await);
+    backend.vanish();
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "truncated"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert!(
+        backend.count("locate") >= 1,
+        "a transport failure checks whether the instance is still there"
+    );
+}
+
+/// A stream that yields only malformed events is treated as severed after
+/// the consecutive bound (§8.5), not skipped forever. This agent never
+/// acknowledged the task, so the loss is a start failure: the task ends
+/// instead of spinning on garbage.
+#[tokio::test]
+async fn a_stream_of_only_malformed_events_is_treated_as_severed() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Garbage).await);
+    backend.vanish();
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "garbage"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    // No A2A task id was ever recorded, so there is nothing to reattach:
+    // the severed path ends the task without consulting `locate`.
+    assert_eq!(backend.count("locate"), 0);
 }
 
 /// A mount of `store` in the harness's project, as the revision compiles it (§11c.3).
