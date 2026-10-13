@@ -565,6 +565,14 @@ async fn a_second_hot_session_past_the_quota_is_rejected() {
 /// least-recently-used hot session without waiting out a real idle window.
 async fn backdate_activity(harness: &Harness, id: &SessionId, hours: i64) {
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let turns = daimyo_store::sessions::turns(&mut conn, id).await.unwrap();
+    assert!(turns.iter().all(|turn| turn.state.is_terminal()));
+    if let Some(ended_at) = turns.iter().filter_map(|turn| turn.ended_at).max() {
+        // The terminal transaction touches activity at exactly ended_at;
+        // drive_turn touches it again after settlement and memory sync.
+        // Only that later committed stamp makes backdating safe.
+        until_row(harness, id, |row| row.last_activity_at > ended_at).await;
+    }
     sqlx::query(
         "UPDATE sessions SET last_activity_at = now() - ($2 * interval '1 hour') WHERE id = $1",
     )
