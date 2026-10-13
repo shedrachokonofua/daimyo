@@ -999,11 +999,119 @@ impl HarnessKind {
             Self::Omp => "omp",
         }
     }
+
+    /// Whether the kind's pinned CLI has a dial for `slot` (§6.3): Claude
+    /// Code 2.1.123 reads `ANTHROPIC_SMALL_FAST_MODEL` /
+    /// `ANTHROPIC_DEFAULT_HAIKU_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` and
+    /// compacts on the conversation model; omp 18.8.7 has `smol` and `task`
+    /// model roles and a per-model `compactionModel`; Codex 0.125.0 has no
+    /// secondary-model config at all.
+    pub fn supports(self, slot: HarnessModelSlot) -> bool {
+        matches!(
+            (self, slot),
+            (
+                Self::ClaudeCode,
+                HarnessModelSlot::Small | HarnessModelSlot::Subagent
+            ) | (Self::Omp, _)
+        )
+    }
 }
 
 impl fmt::Display for HarnessKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// One model slot a harness can point at another alias (§6.3): the CLI's
+/// own lightweight calls, its delegated sub-agents and context compaction.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessModelSlot {
+    /// The CLI's small/fast model for its lightweight background calls.
+    Small,
+    /// The model the CLI's own sub-agents run on.
+    Subagent,
+    /// The model the CLI compacts context with.
+    Compaction,
+}
+
+impl HarnessModelSlot {
+    /// Every slot, in declaration order.
+    pub const ALL: [HarnessModelSlot; 3] = [Self::Small, Self::Subagent, Self::Compaction];
+
+    /// The wire name: `small`, `subagent` or `compaction`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Subagent => "subagent",
+            Self::Compaction => "compaction",
+        }
+    }
+}
+
+impl fmt::Display for HarnessModelSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The harness's model slots (§6.3): each alias must be allowed by the
+/// agent's model grant, and the kind must support the slot — a slot the
+/// CLI has no dial for is refused at admission, not silently ignored. An
+/// unset slot stays on the main [`HarnessSpec::model`] alias.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelSlots {
+    /// The CLI's small/fast model (Claude Code's `ANTHROPIC_SMALL_FAST_MODEL`
+    /// and `ANTHROPIC_DEFAULT_HAIKU_MODEL`, omp's `smol` role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small: Option<String>,
+    /// The model the CLI's sub-agents run on (Claude Code's
+    /// `CLAUDE_CODE_SUBAGENT_MODEL`, omp's `task` role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    /// The model the CLI compacts context with (omp's per-model
+    /// `compactionModel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
+}
+
+impl HarnessModelSlots {
+    /// The alias `slot` is pinned to.
+    pub fn get(&self, slot: HarnessModelSlot) -> Option<&str> {
+        match slot {
+            HarnessModelSlot::Small => self.small.as_deref(),
+            HarnessModelSlot::Subagent => self.subagent.as_deref(),
+            HarnessModelSlot::Compaction => self.compaction.as_deref(),
+        }
+    }
+
+    /// The set slots and their aliases, in declaration order.
+    pub fn filled(&self) -> impl Iterator<Item = (HarnessModelSlot, &str)> {
+        HarnessModelSlot::ALL.into_iter().filter_map(|slot| {
+            let alias = self.get(slot)?;
+            Some((slot, alias))
+        })
+    }
+
+    /// Whether every slot is unset.
+    pub fn is_empty(&self) -> bool {
+        self.get(HarnessModelSlot::Small).is_none()
+            && self.get(HarnessModelSlot::Subagent).is_none()
+            && self.get(HarnessModelSlot::Compaction).is_none()
     }
 }
 
@@ -1110,6 +1218,10 @@ pub struct HarnessSpec {
     /// Maximum agent turns per task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Model slots the CLI's own secondary calls run on (§6.3): each alias
+    /// must be in a model grant, and the kind must support the slot.
+    #[serde(default, skip_serializing_if = "HarnessModelSlots::is_empty")]
+    pub models: HarnessModelSlots,
 }
 
 impl HarnessSpec {
@@ -1902,6 +2014,69 @@ spec:
     }
 
     #[test]
+    fn harness_model_slots_round_trip_and_default_absent() {
+        let harness: HarnessSpec = serde_json::from_value(json!({
+            "kind": "claude-code",
+            "model": "moira/strong",
+            "models": { "small": "moira/smol", "subagent": "moira/smol" }
+        }))
+        .unwrap();
+        assert_eq!(harness.models.small.as_deref(), Some("moira/smol"));
+        assert_eq!(harness.models.subagent.as_deref(), Some("moira/smol"));
+        assert_eq!(harness.models.compaction, None);
+        assert_eq!(
+            harness.models.filled().collect::<Vec<_>>(),
+            [
+                (HarnessModelSlot::Small, "moira/smol"),
+                (HarnessModelSlot::Subagent, "moira/smol"),
+            ]
+        );
+        let rendered = serde_json::to_value(&harness).unwrap();
+        assert_eq!(
+            rendered["models"],
+            json!({ "small": "moira/smol", "subagent": "moira/smol" })
+        );
+        assert_eq!(
+            serde_json::from_value::<HarnessSpec>(rendered).unwrap(),
+            harness
+        );
+        let bare: HarnessSpec = serde_json::from_value(json!({
+            "kind": "claude-code",
+            "model": "moira/strong"
+        }))
+        .unwrap();
+        assert!(bare.models.is_empty(), "absent slots default empty");
+        let rendered = serde_json::to_value(&bare).unwrap();
+        assert!(rendered.get("models").is_none(), "empty slots stay absent");
+    }
+
+    #[test]
+    fn harness_kind_knows_its_model_slots() {
+        assert_eq!(
+            HarnessModelSlot::ALL.map(|slot| slot.as_str()),
+            ["small", "subagent", "compaction"]
+        );
+        assert!(HarnessKind::ClaudeCode.supports(HarnessModelSlot::Small));
+        assert!(HarnessKind::ClaudeCode.supports(HarnessModelSlot::Subagent));
+        assert!(
+            !HarnessKind::ClaudeCode.supports(HarnessModelSlot::Compaction),
+            "Claude Code 2.1.123 compacts on the conversation model"
+        );
+        assert!(
+            !HarnessKind::Codex.supports(HarnessModelSlot::Small)
+                && !HarnessKind::Codex.supports(HarnessModelSlot::Subagent)
+                && !HarnessKind::Codex.supports(HarnessModelSlot::Compaction),
+            "Codex 0.125.0 has no secondary-model config"
+        );
+        assert!(
+            HarnessKind::Omp.supports(HarnessModelSlot::Small)
+                && HarnessKind::Omp.supports(HarnessModelSlot::Subagent)
+                && HarnessKind::Omp.supports(HarnessModelSlot::Compaction),
+            "omp 18.8.7 has smol/task roles and compactionModel"
+        );
+    }
+
+    #[test]
     fn agent_crd_admits_harness_agents() {
         use kube::CustomResourceExt;
         let crd = serde_json::to_value(Agent::crd()).unwrap();
@@ -1922,6 +2097,13 @@ spec:
             harness["properties"]["systemPrompt"]["x-kubernetes-preserve-unknown-fields"],
             true
         );
+        let models = &harness["properties"]["models"];
+        assert_eq!(
+            models["properties"]["small"]["type"], "string",
+            "harness.models.small is declared in the CRD"
+        );
+        assert_eq!(models["properties"]["subagent"]["type"], "string");
+        assert_eq!(models["properties"]["compaction"]["type"], "string");
     }
 
     #[test]

@@ -208,9 +208,14 @@ export function claudeGroupTools(config: HarnessConfig): string[] {
  * prompt on stdin.
  *
  * - Model: `ANTHROPIC_BASE_URL` is the sidecar's model port (LiteLLM's
- *   Anthropic `/v1/messages`), every model slot (`--model`, the haiku/
- *   sonnet/opus defaults, subagents) is the agent's alias, and a
- *   placeholder `ANTHROPIC_AUTH_TOKEN` the sidecar replaces.
+ *   Anthropic `/v1/messages`), and a placeholder `ANTHROPIC_AUTH_TOKEN` the
+ *   sidecar replaces. The main alias is `--model` (and the opus/sonnet
+ *   defaults); the `small` slot is `ANTHROPIC_SMALL_FAST_MODEL` and
+ *   `ANTHROPIC_DEFAULT_HAIKU_MODEL`, which Claude Code 2.1.123 reads for
+ *   its lightweight calls, and the `subagent` slot is
+ *   `CLAUDE_CODE_SUBAGENT_MODEL`; an unset slot stays on the main alias.
+ *   Claude Code has no compaction-model dial, and admission refuses the
+ *   `compaction` slot (§6.3).
  * - Tools: `--tools` limits the built-in set, `--allowedTools` pre-approves
  *   it plus every granted MCP server (`mcp__<grant>`), and
  *   `--permission-mode dontAsk` denies anything else without prompting.
@@ -302,9 +307,9 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
           ANTHROPIC_MODEL: ctx.config.model,
           ANTHROPIC_DEFAULT_OPUS_MODEL: ctx.config.model,
           ANTHROPIC_DEFAULT_SONNET_MODEL: ctx.config.model,
-          ANTHROPIC_DEFAULT_HAIKU_MODEL: ctx.config.model,
-          ANTHROPIC_SMALL_FAST_MODEL: ctx.config.model,
-          CLAUDE_CODE_SUBAGENT_MODEL: ctx.config.model,
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: ctx.config.models?.small ?? ctx.config.model,
+          ANTHROPIC_SMALL_FAST_MODEL: ctx.config.models?.small ?? ctx.config.model,
+          CLAUDE_CODE_SUBAGENT_MODEL: ctx.config.models?.subagent ?? ctx.config.model,
           CLAUDE_CONFIG_DIR: home,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1",
@@ -391,7 +396,9 @@ const CODEX_TOOL_ITEMS: Record<string, true> = { command_execution: true, file_c
  * `CODEX_HOME` under the state dir holds `config.toml` (a `daimyo` model
  * provider on the sidecar's OpenAI-compatible Responses API with a
  * placeholder key, the granted MCP servers, web search per `tools.web`),
- * `AGENTS.md` (the system prompt), and `skills/`.
+ * `AGENTS.md` (the system prompt), and `skills/`. Codex 0.125.0's config
+ * schema has no small, sub-agent or compaction model dial, so admission
+ * refuses every model slot on a codex agent (§6.3).
  *
  * Tools: without `bash` the shell tools are switched off (features
  * `shell_tool` and `unified_exec`); without `files` so is `apply_patch`
@@ -515,7 +522,9 @@ export const OMP_TOOL_GROUPS = {
  *
  * `PI_CODING_AGENT_DIR` under the state dir holds `models.yml` (a `daimyo`
  * provider on the sidecar's OpenAI-compatible chat completions API with
- * the agent's alias as its one model and a placeholder key), `mcp.json`
+ * the agent's alias plus one entry per distinct model-slot alias and a
+ * placeholder key), `config.yml` (the `modelRoles` for the slots: `smol`
+ * is the `small` slot and `task` the `subagent` slot §6.3), `mcp.json`
  * (the granted servers), and `skills/`. `--tools` enables the declared
  * groups, `--append-system-prompt` names a file holding the system prompt
  * (kept off the command line, as for Claude Code), and
@@ -538,6 +547,15 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     nativeMaxTurns: false,
     prepare() {
       mkdirSync(sessionDir, { recursive: true });
+      const model = ctx.config.model;
+      // Unset slots stay on the main alias (§6.3).
+      const small = ctx.config.models?.small ?? model;
+      const subagent = ctx.config.models?.subagent ?? model;
+      const compaction = ctx.config.models?.compaction ?? model;
+      // Roles resolve `daimyo/<alias>` against this registry, so every
+      // distinct slot alias needs its own entry; the main entry also gets
+      // the `compactionModel` the pinned omp reads first (§6.3).
+      const aliases = [...new Set([model, small, subagent, compaction])];
       // Image input is declared: the granted model accepts images (LiteLLM `supports_vision`), and
       // Claude Code and Codex send an MCP screenshot's image to it. Without this line omp replaces the image
       // with "[image omitted: the active model does not support image input]" (R3-01).
@@ -548,12 +566,24 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "    apiKey: DAIMYO_MODEL_API_KEY",
         "    api: openai-completions",
         "    models:",
-        `      - id: ${JSON.stringify(ctx.config.model)}`,
-        `        name: ${JSON.stringify(ctx.config.model)}`,
-        "        input: [text, image]",
+        ...aliases.flatMap((alias) => [
+          `      - id: ${JSON.stringify(alias)}`,
+          `        name: ${JSON.stringify(alias)}`,
+          "        input: [text, image]",
+          ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
+        ]),
         "",
       ];
       writeFileSync(join(agentDir, "models.yml"), models.join("\n"));
+      // Assigned roles keep the slots from omp's own role defaults, which
+      // name catalog models the grant never covers (§6.3).
+      const config = [
+        "modelRoles:",
+        `  smol: ${JSON.stringify(`daimyo/${small}`)}`,
+        `  task: ${JSON.stringify(`daimyo/${subagent}`)}`,
+        "",
+      ];
+      writeFileSync(join(agentDir, "config.yml"), config.join("\n"));
       writeFileSync(join(agentDir, "mcp.json"), piOmpMcpJson(ctx.mcpServers));
       writeSkills(join(agentDir, "skills"), ctx.config);
     },

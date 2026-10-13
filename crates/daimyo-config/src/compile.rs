@@ -47,6 +47,10 @@ pub mod reason {
     pub const HARNESS_IMAGE_MISSING: &str = "HarnessImageMissing";
     /// The harness model alias is in no model grant (§6.3).
     pub const HARNESS_MODEL_NOT_GRANTED: &str = "HarnessModelNotGranted";
+    /// A harness model slot alias is in no model grant (§6.3).
+    pub const HARNESS_MODEL_SLOT_NOT_GRANTED: &str = "HarnessModelSlotNotGranted";
+    /// A harness model slot the kind's CLI has no dial for (§6.3).
+    pub const HARNESS_MODEL_SLOT_UNSUPPORTED: &str = "HarnessModelSlotUnsupported";
     /// The harness system prompt ConfigMap key could not be resolved.
     pub const PROMPT_REF_MISSING: &str = "PromptRefMissing";
     /// A harness skill is missing from the bundle or has an invalid path.
@@ -120,6 +124,10 @@ pub enum ConditionReason {
     HarnessImageMissing,
     /// The harness model is in no model grant.
     HarnessModelNotGranted,
+    /// A harness model slot is in no model grant.
+    HarnessModelSlotNotGranted,
+    /// A harness model slot the kind's CLI has no dial for.
+    HarnessModelSlotUnsupported,
     /// The system prompt ConfigMap key resolved to nothing.
     PromptRefMissing,
     /// A skill is missing from the bundle or has an invalid path.
@@ -162,6 +170,8 @@ impl ConditionReason {
             Self::ImageMissing => reason::IMAGE_MISSING,
             Self::HarnessImageMissing => reason::HARNESS_IMAGE_MISSING,
             Self::HarnessModelNotGranted => reason::HARNESS_MODEL_NOT_GRANTED,
+            Self::HarnessModelSlotNotGranted => reason::HARNESS_MODEL_SLOT_NOT_GRANTED,
+            Self::HarnessModelSlotUnsupported => reason::HARNESS_MODEL_SLOT_UNSUPPORTED,
             Self::PromptRefMissing => reason::PROMPT_REF_MISSING,
             Self::SkillInvalid => reason::SKILL_INVALID,
             Self::PromptTemplateWithoutHarness => reason::PROMPT_TEMPLATE_WITHOUT_HARNESS,
@@ -1000,6 +1010,7 @@ mod tests {
                 web: daimyo_types::tool_policy::HarnessTool::Toggle(true),
             },
             max_turns: Some(200),
+            models: Default::default(),
         });
         spec.grants = vec![GrantSpec {
             name: "models".to_owned(),
