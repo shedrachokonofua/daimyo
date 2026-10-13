@@ -35,8 +35,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use daimyo_archive::journal::{
-    CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, MANIFEST_KEY, MANIFEST_VERSION, Manifest,
-    SEGMENTS_KEPT, Segment, StateObject, now_rfc3339,
+    CHAINS_KEPT, COMPACT_AFTER, Chain, JournalLine, JournalPosition, MANIFEST_KEY,
+    MANIFEST_VERSION, Manifest, SEGMENTS_KEPT, Segment, StateObject, now_rfc3339,
 };
 use daimyo_types::contract::{AgentEvent, InterruptedToolCall};
 use daimyo_types::grants::JournalSink;
@@ -65,6 +65,8 @@ pub struct Journal {
     sink: JournalSink,
     client: reqwest::Client,
     manifest: Manifest,
+    /// Advances only after the manifest PUT succeeds, never on a failed sync.
+    committed_position: Option<JournalPosition>,
     /// Events accepted since the last flush, in order.
     pending: Vec<JournalLine>,
     /// The sequence the next accepted event gets.
@@ -215,6 +217,7 @@ impl Journal {
             next_sequence: sink.start_sequence.max(manifest.last_sequence + 1),
             sink,
             client,
+            committed_position: manifest.committed_position(),
             manifest,
             pending: Vec::new(),
             guard,
@@ -425,7 +428,9 @@ impl Journal {
             Bytes::from(body),
             "application/json",
         )
-        .await
+        .await?;
+        self.committed_position = self.manifest.committed_position();
+        Ok(())
     }
 
     /// The annotation store the journal learns `tools/list` answers into.
@@ -590,6 +595,16 @@ pub async fn serve(
     journal: &Option<JournalHandle>,
     request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
+    if request.method() == Method::GET && request.uri().path() == "/journal/position" {
+        let position = match journal {
+            Some(journal) => journal.lock().await.committed_position.clone(),
+            None => None,
+        };
+        return json_response(
+            StatusCode::OK,
+            serde_json::to_value(position).expect("JSON"),
+        );
+    }
     let Some(journal) = journal else {
         return json_response(StatusCode::NOT_FOUND, json!({"error": "no journal"}));
     };
@@ -1015,7 +1030,19 @@ fn pack_changed(
         source,
     })?;
     let spool = staging.join(format!("inc-{}.tar.zst", std::process::id()));
-    let file = std::fs::File::create(&spool).map_err(|source| Error::Io {
+    let result = pack_changed_into(workspace, paths, &spool);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&spool);
+    }
+    result
+}
+
+fn pack_changed_into(
+    workspace: &Path,
+    paths: &[String],
+    spool: &Path,
+) -> Result<archive::Packed, Error> {
+    let file = std::fs::File::create(spool).map_err(|source| Error::Io {
         context: format!("creating {}", spool.display()),
         source,
     })?;
@@ -1030,13 +1057,15 @@ fn pack_changed(
         builder.follow_symlinks(false);
         for relative in paths {
             let path = workspace.join(relative);
+            // A path already gone before open has no body to tear; retain
+            // the existing preflight behavior for transient workspace files.
             if path.symlink_metadata().is_ok() {
-                builder
-                    .append_path_with_name(&path, relative)
-                    .map_err(|source| Error::Io {
+                archive::append_entry(&mut builder, &path, Path::new(relative)).map_err(
+                    |source| Error::Io {
                         context: format!("archiving {relative}"),
                         source,
-                    })?;
+                    },
+                )?;
             }
         }
         builder.finish().map_err(|source| Error::Io {
@@ -1051,7 +1080,7 @@ fn pack_changed(
     let (bytes, sha256) = hashing.finish()?;
     result?;
     Ok(archive::Packed {
-        path: spool,
+        path: spool.to_path_buf(),
         bytes,
         sha256,
     })
@@ -1117,7 +1146,14 @@ pub async fn restore_journal(
     let mut restored_objects = 0_u64;
     for object in std::iter::once(&chain.base).chain(chain.increments.iter()) {
         let url = object_url(objects, &object.key)?;
-        let restored = crate::snapshot::restore(&url, &dir, spool).await?;
+        let restored = crate::snapshot::restore(&url, &dir, spool)
+            .await
+            .map_err(|error| {
+                Error::Upload(format!(
+                    "journal object {} restore failed: {error}",
+                    object.key
+                ))
+            })?;
         if restored.sha256 != object.sha256 {
             return Err(Error::Upload(format!(
                 "journal object {} restored as {}, the manifest says {}",

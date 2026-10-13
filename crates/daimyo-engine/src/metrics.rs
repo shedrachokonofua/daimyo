@@ -37,7 +37,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 27] = [
+const INSTRUMENTS: [(&str, &str, &str); 28] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -79,6 +79,11 @@ const INSTRUMENTS: [(&str, &str, &str); 27] = [
     (
         "daimyo_session_snapshot_failures_total",
         "Session workspace snapshot failures by org and failure stage.",
+        "counter",
+    ),
+    (
+        "daimyo_session_restore_failures_total",
+        "Session restore failures by org and recovery outcome.",
         "counter",
     ),
     (
@@ -239,6 +244,7 @@ pub struct Metrics {
     lease_adoptions_total: IntCounterVec,
     session_snapshots_total: IntCounterVec,
     session_snapshot_failures_total: IntCounterVec,
+    session_restore_failures_total: IntCounterVec,
     session_evictions_total: IntCounterVec,
     session_cold_resume_seconds: HistogramVec,
     workflow_steps_total: IntCounterVec,
@@ -310,6 +316,14 @@ impl Metrics {
                 "Session workspace snapshot failures by org and failure stage.",
             ),
             &["org", "reason"],
+        )
+        .expect("metric names are valid");
+        let session_restore_failures_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "daimyo_session_restore_failures_total",
+                "Session restore failures by org and recovery outcome.",
+            ),
+            &["org", "outcome"],
         )
         .expect("metric names are valid");
         let session_evictions_total = IntCounterVec::new(
@@ -475,6 +489,7 @@ impl Metrics {
             lease_adoptions_total.clone(),
             session_snapshots_total.clone(),
             session_snapshot_failures_total.clone(),
+            session_restore_failures_total.clone(),
             session_evictions_total.clone(),
             workflow_steps_total.clone(),
             schedule_fires_total.clone(),
@@ -520,6 +535,7 @@ impl Metrics {
             lease_adoptions_total,
             session_snapshots_total,
             session_snapshot_failures_total,
+            session_restore_failures_total,
             session_evictions_total,
             session_cold_resume_seconds,
             workflow_steps_total,
@@ -596,6 +612,13 @@ impl Metrics {
     /// `failed`, or `timed_out` when the sidecar did not finish in time.
     pub fn observe_snapshot(&self, org: &str, outcome: &str) {
         self.session_snapshots_total
+            .with_label_values(&[org, outcome])
+            .inc();
+    }
+
+    /// `snapshot_fallback` bypasses a broken journal; `cold` refuses an unsafe save.
+    pub(crate) fn observe_restore_failure(&self, org: &str, outcome: &str) {
+        self.session_restore_failures_total
             .with_label_values(&[org, outcome])
             .inc();
     }

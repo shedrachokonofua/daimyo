@@ -457,7 +457,7 @@ impl KataPodBackend {
                 Ok(pod) if pod.metadata.deletion_timestamp.is_some() => {
                     return Err(LaunchError::PodVanished(handle.pod.clone()));
                 }
-                Ok(pod) if pod_failed(&pod) => {
+                Ok(pod) if pod_failed(&pod) && restore_failure(&pod).is_none() => {
                     return Err(start_error(
                         handle,
                         self.start_timeout,
@@ -465,6 +465,24 @@ impl KataPodBackend {
                     ));
                 }
                 Ok(pod) => {
+                    if let Some(mut error) = restore_failure(&pod) {
+                        if let LaunchError::Restore {
+                            container, detail, ..
+                        } = &mut error
+                        {
+                            let params = kube::api::LogParams {
+                                container: Some(container.clone()),
+                                tail_lines: Some(20),
+                                limit_bytes: Some(8192),
+                                ..Default::default()
+                            };
+                            if let Ok(logs) = pods.logs(&handle.pod, &params).await {
+                                detail.push_str(": ");
+                                detail.push_str(logs.trim());
+                            }
+                        }
+                        return Err(error);
+                    }
                     if let Some(url) = self.probe_if_running(&pod, handle).await? {
                         return Ok(url);
                     }
@@ -722,6 +740,49 @@ pub(crate) fn pod_pending(pod: &Pod) -> bool {
         })
 }
 
+/// Restartable init containers retain the previous exit while backing off.
+/// Inspect both states, otherwise a corrupt archive loops until readiness timeout.
+pub(crate) fn restore_failure(pod: &Pod) -> Option<LaunchError> {
+    let statuses = pod.status.as_ref()?.init_container_statuses.as_ref()?;
+    for container in statuses {
+        if !matches!(
+            container.name.as_str(),
+            "restore-workspace" | "restore-journal"
+        ) {
+            continue;
+        }
+        if container
+            .state
+            .as_ref()
+            .and_then(|state| state.terminated.as_ref())
+            .is_some_and(|exit| exit.exit_code == 0)
+        {
+            continue;
+        }
+        for state in [container.state.as_ref(), container.last_state.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(exit) = &state.terminated
+                && exit.exit_code != 0
+            {
+                return Some(LaunchError::Restore {
+                    container: container.name.clone(),
+                    exit_code: exit.exit_code,
+                    detail: exit
+                        .message
+                        .clone()
+                        .or_else(|| exit.reason.clone())
+                        .unwrap_or_else(|| {
+                            "restore init container exited unsuccessfully".to_owned()
+                        }),
+                });
+            }
+        }
+    }
+    None
+}
+
 fn pod_failed(pod: &Pod) -> bool {
     let phase = pod
         .status
@@ -832,5 +893,63 @@ mod pod_state_tests {
             ..Default::default()
         };
         assert!(!agent_exited(&pod_in("Running", running)));
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn never_restart_restore_current_exit_is_classified_before_generic_pod_failure() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {},
+            "spec": {"restartPolicy": "Never", "containers": []},
+            "status": {"phase": "Failed", "initContainerStatuses": [{
+                "name": "restore-journal", "image": "sidecar", "imageID": "", "ready": false,
+                "restartCount": 0,
+                "state": {"terminated": {"exitCode": 1, "reason": "Error",
+                    "message": "state/base-3.tar.zst: invalid tar header"}}
+            }]}
+        }))
+        .unwrap();
+        assert!(pod_failed(&pod));
+        assert!(matches!(
+            restore_failure(&pod),
+            Some(LaunchError::Restore { exit_code: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn detects_restore_crash_loop_from_previous_exit_without_waiting_for_pod_failure() {
+        for name in ["restore-journal", "restore-workspace"] {
+            let pod: Pod = serde_json::from_value(serde_json::json!({
+                "metadata": {},
+                "status": {"phase": "Pending", "initContainerStatuses": [{
+                    "name": name, "image": "sidecar", "imageID": "", "ready": false,
+                    "restartCount": 7,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {"exitCode": 1, "reason": "Error",
+                        "message": "state/base-3.tar.zst: invalid tar header"}}
+                }]}
+            }))
+            .unwrap();
+            assert!(
+                matches!(restore_failure(&pod), Some(LaunchError::Restore { container, exit_code: 1, .. }) if container == name)
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_init_failure_is_not_a_workspace_restore_error() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {},
+            "status": {"initContainerStatuses": [{
+                "name": "fetch-inputs", "image": "sidecar", "imageID": "", "ready": false,
+                "restartCount": 1, "state": {"terminated": {"exitCode": 1}}
+            }]}
+        }))
+        .unwrap();
+        assert!(restore_failure(&pod).is_none());
     }
 }

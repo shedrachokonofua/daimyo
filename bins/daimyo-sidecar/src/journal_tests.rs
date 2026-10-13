@@ -677,3 +677,65 @@ async fn a_streamed_archive_is_sent_with_its_length() {
         "the archive was stored as the chain's base"
     );
 }
+
+#[tokio::test]
+async fn corrupt_state_archive_restore_reports_object_key_and_tar_error() {
+    use sha2::{Digest, Sha256};
+
+    let prefix = prefix();
+    let object_key = format!("{prefix}state/base-1.tar.zst");
+    let manifest_key = format!("{prefix}{MANIFEST_KEY}");
+    let mut header = tar::Header::new_gnu();
+    header.set_path("saved.txt").unwrap();
+    header.set_mode(0o644);
+    header.set_size(5);
+    // A valid checksum cannot conceal an invalid octal numeric header field.
+    header.as_mut_bytes()[124..136].fill(b'x');
+    header.set_cksum();
+    let mut raw = header.as_bytes().to_vec();
+    raw.extend_from_slice(b"saved");
+    raw.resize(2048, 0);
+    let packed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+    let digest = hex::encode(Sha256::digest(&packed));
+    let manifest = json!({
+        "version": 1,
+        "lastSequence": 1,
+        "segments": [],
+        "chains": [{
+            "generation": 1,
+            "base": {"key": object_key, "bytes": packed.len(), "sha256": digest},
+            "increments": []
+        }],
+        "updated": "2026-10-13T00:00:00Z"
+    });
+    let stores = ObjectStores::new(&StorageConfig::from_env());
+    for (key, body) in [
+        (object_key.clone(), packed),
+        (manifest_key.clone(), serde_json::to_vec(&manifest).unwrap()),
+    ] {
+        daimyo_archive::journal::write_object(&stores, BUCKET, &key, bytes::Bytes::from(body))
+            .await
+            .unwrap();
+    }
+    let workspace = TempDir::new("corrupt-restore-workspace");
+    let spool = TempDir::new("corrupt-restore-spool");
+    let result = journal::restore_journal(
+        &presign(&manifest_key).await,
+        &[presign(&object_key).await],
+        workspace.path(),
+        spool.path(),
+    )
+    .await;
+    let error = match result {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a corrupt tar numeric field must fail real journal extraction"),
+    };
+    assert!(error.contains(&object_key), "{error}");
+    assert!(error.contains("restore failed"), "{error}");
+    assert!(
+        error.contains("numeric") || error.contains("size") || error.contains("header"),
+        "{error}"
+    );
+    assert!(!workspace.path().join("saved.txt").exists());
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+}

@@ -6,7 +6,8 @@
 //! outside it.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -111,12 +112,10 @@ fn pack_into(workspace: &Path, file: File) -> Result<(u64, String), Error> {
     {
         let mut builder = tar::Builder::new(&mut encoder);
         builder.follow_symlinks(false);
-        builder
-            .append_dir_all(".", workspace)
-            .map_err(|source| Error::Io {
-                context: format!("archiving {}", workspace.display()),
-                source,
-            })?;
+        append_tree(&mut builder, workspace, Path::new(".")).map_err(|source| Error::Io {
+            context: format!("archiving {}", workspace.display()),
+            source,
+        })?;
         builder.finish().map_err(|source| Error::Io {
             context: "finishing the tar archive".to_owned(),
             source,
@@ -127,6 +126,73 @@ fn pack_into(workspace: &Path, file: File) -> Result<(u64, String), Error> {
         source,
     })?;
     hashing.finish()
+}
+
+/// A changed file invalidates the entire spool. Publishing padded or skipped
+/// entries could turn a transient write into the final saved workspace.
+pub(crate) fn append_entry<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    name: &Path,
+) -> io::Result<()> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        return builder.append_path_with_name(path, name);
+    }
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    if !same_file_state(&metadata, &before) {
+        return Err(changed_file(path));
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(&before);
+    let mut reader = (&mut file).take(before.len());
+    builder.append_data(&mut header, name, &mut reader)?;
+    let remaining = reader.limit();
+    if remaining != 0
+        || !same_file_state(&before, &file.metadata()?)
+        || !same_file_state(&before, &path.symlink_metadata()?)
+    {
+        return Err(changed_file(path));
+    }
+    Ok(())
+}
+
+fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
+
+fn changed_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} changed while being archived; retry after the write settles",
+            path.display()
+        ),
+    )
+}
+
+fn append_tree<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    name: &Path,
+) -> io::Result<()> {
+    if path.symlink_metadata()?.is_dir() {
+        builder.append_dir(name, path)?;
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            append_tree(builder, &entry.path(), &name.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        append_entry(builder, path, name)
+    }
 }
 
 /// Extracts a tar.zst from `archive` into `dest`, preserving modes and links.
@@ -375,5 +441,105 @@ impl<W: Write> Write for HashingWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod consistency_tests {
+    use super::*;
+    use std::io::Read;
+
+    struct MutatingWriter {
+        bytes: Vec<u8>,
+        path: PathBuf,
+        grow: bool,
+        mutated: bool,
+    }
+
+    impl Write for MutatingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            // tar writes the stat-derived header before reading file data.
+            if !self.mutated {
+                self.mutated = true;
+                if self.grow {
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+                    file.write_all(&[0xb5; 1024])?;
+                } else {
+                    File::options().write(true).open(&self.path)?.set_len(512)?;
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn rejects_changed_file(grow: bool) {
+        let root =
+            std::env::temp_dir().join(format!("daimyo-pack-race-{}", ulid::Ulid::generate()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("changing.bin");
+        std::fs::write(&path, [0xa5; 1024]).unwrap();
+        let writer = MutatingWriter {
+            bytes: Vec::new(),
+            path: path.clone(),
+            grow,
+            mutated: false,
+        };
+        let mut builder = tar::Builder::new(writer);
+        let result = append_entry(&mut builder, &path, Path::new("changing.bin"));
+        if result.is_ok() {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "sentinel", &b"done"[..])
+                .unwrap();
+            let bytes = builder.into_inner().unwrap().bytes;
+            let mut tar = tar::Archive::new(&bytes[..]);
+            let parsed: io::Result<Vec<_>> = tar
+                .entries()
+                .unwrap()
+                .map(|entry| {
+                    let mut entry = entry?;
+                    let name = entry.path()?.into_owned();
+                    let mut body = Vec::new();
+                    entry.read_to_end(&mut body)?;
+                    Ok((name, body))
+                })
+                .collect();
+            std::fs::remove_dir_all(root).unwrap();
+            panic!(
+                "packing accepted a {} file; tar parse: {parsed:?}",
+                if grow { "growing" } else { "truncated" }
+            );
+        }
+        // A settled retry must produce a complete extractable file, not the
+        // bytes from the rejected attempt or a permanently skipped entry.
+        let packed = pack(&root, &root.with_extension("spool")).unwrap();
+        let restored = root.with_extension("restored");
+        unpack(&packed.path, &restored).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(restored.join("changing.bin")).unwrap()
+        );
+        packed.remove();
+        std::fs::remove_dir_all(root.with_extension("spool")).unwrap();
+        std::fs::remove_dir_all(restored).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn growing_file_is_not_published_as_final_state() {
+        rejects_changed_file(true);
+    }
+
+    #[test]
+    fn truncated_file_is_not_published_as_final_state() {
+        rejects_changed_file(false);
     }
 }

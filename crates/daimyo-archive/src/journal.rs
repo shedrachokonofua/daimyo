@@ -78,6 +78,59 @@ pub struct Manifest {
     pub updated: String,
 }
 
+/// A committed recovery point, including state-only flushes with no new events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalPosition {
+    /// The last event sequence successfully committed by the manifest PUT.
+    pub last_sequence: u64,
+    /// The generation of the newest committed workspace base archive.
+    pub generation: u64,
+    /// The number of committed increments after that base archive.
+    pub increments: u64,
+    /// Content identity of the base; old snapshots without lineage prove nothing.
+    #[serde(default)]
+    pub base_sha256: String,
+    /// Ordered fingerprints of base and increments, including deletion metadata.
+    #[serde(default)]
+    pub state_lineage: Vec<String>,
+}
+
+impl JournalPosition {
+    /// Both the event and workspace recovery points must be covered.
+    pub fn covers(&self, other: &Self) -> bool {
+        !self.base_sha256.is_empty()
+            && self.base_sha256 == other.base_sha256
+            && !other.state_lineage.is_empty()
+            && self.increments.checked_add(1) == Some(self.state_lineage.len() as u64)
+            && other.increments.checked_add(1) == Some(other.state_lineage.len() as u64)
+            && self
+                .state_lineage
+                .iter()
+                .all(|fingerprint| !fingerprint.is_empty())
+            && self.state_lineage.starts_with(&other.state_lineage)
+            && self.last_sequence >= other.last_sequence
+            && (self.generation, self.increments) >= (other.generation, other.increments)
+    }
+}
+
+fn state_fingerprint(object: &StateObject) -> Option<String> {
+    use sha2::Digest;
+    struct HashWriter(sha2::Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(sha2::Sha256::new());
+    serde_json::to_writer(&mut writer, object).ok()?;
+    Some(hex::encode(writer.0.finalize()))
+}
+
 /// One event segment of a journal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +198,21 @@ impl Manifest {
     /// The chain a restore replays: the newest one, when the journal has any.
     pub fn restore_chain(&self) -> Option<&Chain> {
         self.chains.last()
+    }
+
+    /// The position represented by this manifest once its PUT succeeds.
+    pub fn committed_position(&self) -> Option<JournalPosition> {
+        let chain = self.restore_chain()?;
+        Some(JournalPosition {
+            last_sequence: self.last_sequence,
+            generation: chain.generation,
+            increments: chain.increments.len() as u64,
+            base_sha256: chain.base.sha256.clone(),
+            state_lineage: std::iter::once(&chain.base)
+                .chain(chain.increments.iter())
+                .map(state_fingerprint)
+                .collect::<Option<Vec<_>>>()?,
+        })
     }
 
     /// The manifest of a session forked from this one at `turn` (§8.7).
@@ -347,5 +415,64 @@ mod tests {
             session_prefix("marrow", "marrow", "01J9Z9"),
             "sessions/marrow/marrow/01J9Z9/journal/"
         );
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    fn manifest() -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "lastSequence": 12,
+            "chains": [{"generation": 1,
+                "base": {"key": "state/base-1.tar.zst", "bytes": 1, "sha256": "base-sha"},
+                "increments": [{"key": "state/inc-1-1.tar.zst", "bytes": 1,
+                    "sha256": "inc-sha", "deleted": ["old.txt"]}]
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn newer_numeric_position_cannot_cover_different_base_or_divergent_increment() {
+        let current = manifest().committed_position().unwrap();
+        let mut reset = manifest();
+        reset.last_sequence = 99;
+        reset.chains[0].increments[0].sha256 = "divergent-inc".to_owned();
+        assert!(!reset.committed_position().unwrap().covers(&current));
+        reset.chains[0].base.sha256 = "other-base".to_owned();
+        assert!(!reset.committed_position().unwrap().covers(&current));
+    }
+
+    #[test]
+    fn deletion_metadata_is_part_of_state_ancestry() {
+        let current = manifest().committed_position().unwrap();
+        let mut different_deletions = manifest();
+        different_deletions.chains[0].increments[0].deleted = vec!["different.txt".to_owned()];
+        assert!(
+            !different_deletions
+                .committed_position()
+                .unwrap()
+                .covers(&current)
+        );
+    }
+
+    #[test]
+    fn same_ancestry_newer_increment_covers_prior_recovery_point() {
+        let current = manifest().committed_position().unwrap();
+        let mut newer = manifest();
+        let mut increment = newer.chains[0].increments[0].clone();
+        increment.key = "state/inc-1-2.tar.zst".to_owned();
+        increment.sha256 = "new-inc-sha".to_owned();
+        newer.chains[0].increments.push(increment);
+        let newer = newer.committed_position().unwrap();
+        assert!(newer.covers(&current));
+        assert!(!current.covers(&newer));
+        let legacy: JournalPosition = serde_json::from_value(serde_json::json!({
+            "lastSequence": 99, "generation": 99, "increments": 99
+        }))
+        .unwrap();
+        assert!(!legacy.covers(&current));
     }
 }
