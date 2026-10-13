@@ -1026,12 +1026,17 @@ async fn a_message_to_a_stamped_session_with_no_idle_alternative_is_served_then_
         .expect("busy created");
     until_turn(&harness, &victim.id, |turn| turn.state.is_terminal()).await;
     until_turn(&harness, &busy.id, |turn| turn.state == TaskState::Running).await;
+    // Freeze the victim's supervisor: without this it can take the session
+    // cold on the stamp between the busy turn starting and the send, so the
+    // send's re-admission clears the stamp and the served turn never goes
+    // cold. The sibling warming test freezes for the same reason; here the
+    // send is what must find the session hot and stamped, so hand the lease
+    // back only after the message is queued.
+    freeze_lease(&harness, &victim.id).await;
     stamp_for_eviction(&harness, &victim.id).await;
-
-    // The message is served (not rejected) on the still-up pod; with no
-    // idle session to evict in its place the stamp stands, so the
-    // session goes cold once the turn ends.
+    assert_eq!(harness.row(&victim.id).await.state, SessionState::Hot);
     send(&sessions, &harness, &victim.id, 2).await;
+    unfreeze_lease(&harness, &victim.id).await;
     until_turn(&harness, &victim.id, |turn| {
         numbered(turn, 2) && turn.state.is_terminal()
     })
@@ -2002,6 +2007,26 @@ async fn until_row(
         assert!(
             tokio::time::Instant::now() < deadline,
             "the session row never matched: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits up to 10 s until `needle` appears in the rendered `metrics` body,
+/// returning the body. A supervisor records some observations only after
+/// the store change a caller can already see (a pod handle, a terminal
+/// turn), so polling the rendered body instead of reading it once waits on
+/// the observation itself rather than racing the supervisor's next step.
+async fn until_metric(metrics: &Metrics, needle: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let body = metrics.render();
+        if body.contains(needle) {
+            return body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the metric {needle:?} was never recorded:\n{body}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -5993,7 +6018,7 @@ async fn a_message_driven_cold_resume_records_one_observation_and_hot_turns_none
     })
     .await;
     assert_eq!(turns.len(), 2);
-    let body = metrics.render();
+    let body = until_metric(&metrics, "daimyo_session_cold_resume_seconds_count").await;
     assert!(
         body.contains(
             "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"message\",workspace=\"lt_10mb\"} 1"
@@ -6059,7 +6084,9 @@ async fn a_warm_triggered_cold_resume_records_warm_at_pod_ready() {
     let _ = backend;
     let (engine, shutdown) = start(deps.clone());
     until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
-    let body = metrics.render();
+    // The observation lands after the pod-handle commit (the supervisor
+    // supersedes the grants first), so wait for the sample itself.
+    let body = until_metric(&metrics, "daimyo_session_cold_resume_seconds_count").await;
     assert!(
         body.contains(
             "daimyo_session_cold_resume_seconds_count{org=\"seven30\",trigger=\"warm\",workspace=\"empty\"} 1"
