@@ -69,13 +69,23 @@ where
                 if this.buf.iter().all(u8::is_ascii_whitespace) {
                     return Poll::Ready(None);
                 }
-                // A non-whitespace remainder means the stream stopped in
-                // the middle of an event: the agent may be gone (a pod
-                // deleted mid-write, a reset connection), so this is a
-                // transport failure, not malformed content.
-                return Poll::Ready(Some(Err(A2aError::Transport(
-                    "stream ended inside an event".to_owned(),
-                ))));
+                // A last event without its closing blank line is still
+                // delivered when its data is whole JSON (every A2A payload
+                // is). Anything else means the stream stopped in the middle
+                // of an event: the agent may be gone (a pod deleted
+                // mid-write, a reset connection), so this is a transport
+                // failure, not malformed content.
+                let raw = std::mem::take(&mut this.buf);
+                return Poll::Ready(Some(match parse_event(&raw) {
+                    Ok(Some(event))
+                        if serde_json::from_str::<serde::de::IgnoredAny>(&event.data).is_ok() =>
+                    {
+                        Ok(event)
+                    }
+                    _ => Err(A2aError::Transport(
+                        "stream ended inside an event".to_owned(),
+                    )),
+                }));
             }
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -224,6 +234,15 @@ mod tests {
         let mut decoded = SseDecoder::new(futures::stream::iter(chunks));
         let error = decoded.next().await.unwrap().unwrap_err();
         assert!(matches!(&error, A2aError::Transport(_)), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_whole_last_event_without_its_blank_line_is_delivered() {
+        let chunks = vec![Ok::<_, String>(Bytes::from("data: {\"final\":true}"))];
+        let mut decoded = SseDecoder::new(futures::stream::iter(chunks));
+        let event = decoded.next().await.unwrap().unwrap();
+        assert_eq!(event.data, "{\"final\":true}");
+        assert!(decoded.next().await.is_none());
     }
 
     #[tokio::test]

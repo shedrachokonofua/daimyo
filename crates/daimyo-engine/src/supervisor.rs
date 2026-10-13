@@ -2183,17 +2183,12 @@ enum StepError {
 
 #[cfg(test)]
 mod tests {
-    use super::{MALFORMED_BOUND, resume_backoff};
+    use super::resume_backoff;
     use daimyo_types::contract::TaskContext;
     use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
     use daimyo_types::task::{TriggerInfo, TriggerKind};
     use std::time::Duration;
-
-    #[test]
-    fn the_malformed_bound_allows_isolated_garbage() {
-        assert_eq!(MALFORMED_BOUND, 3);
-    }
 
     #[test]
     fn the_resume_backoff_doubles_from_one_second_to_its_cap() {

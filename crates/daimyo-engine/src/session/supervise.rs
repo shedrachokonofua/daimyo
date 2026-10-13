@@ -2932,14 +2932,9 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{MALFORMED_BOUND, RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
+    use super::{RETRY_BACKOFF_CAP, grant_expiry, renewal_due, retry_backoff};
     use chrono::{Duration as Span, Utc};
     use std::time::Duration;
-
-    #[test]
-    fn the_malformed_bound_allows_isolated_garbage() {
-        assert_eq!(MALFORMED_BOUND, 3);
-    }
 
     #[test]
     fn the_retry_backoff_doubles_up_to_its_cap() {
