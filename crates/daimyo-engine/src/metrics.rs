@@ -14,7 +14,7 @@
 //! - `lease_adoptions_total{result}`: the adoption scan's claims;
 //! - `session_snapshots_total{org,outcome}`: every session workspace
 //!   snapshot the engine asked a sidecar for ([`Metrics::observe_snapshot`]);
-//! - `session_evictions_total{org}`: every idle hot session evicted to
+//! - `session_evictions_total{org,result}`: every idle hot session evicted to
 //!   free a hot slot at the org limit ([`Metrics::observe_eviction`]);
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
@@ -237,7 +237,7 @@ impl Metrics {
                 "daimyo_session_evictions_total",
                 "Idle hot sessions evicted to free a hot slot by org.",
             ),
-            &["org"],
+            &["org", "result"],
         )
         .expect("metric names are valid");
         let workflow_steps_total = IntCounterVec::new(
@@ -510,7 +510,17 @@ impl Metrics {
     /// Records one idle hot session evicted to free a hot slot at the
     /// org's concurrent-session limit (§11a.2).
     pub fn observe_eviction(&self, org: &str) {
-        self.session_evictions_total.with_label_values(&[org]).inc();
+        self.session_evictions_total
+            .with_label_values(&[org, "evicted"])
+            .inc();
+    }
+
+    /// Records one eviction canceled because a message reached the
+    /// stamped session while it was still hot (§11a.2).
+    pub fn observe_eviction_canceled(&self, org: &str) {
+        self.session_evictions_total
+            .with_label_values(&[org, "canceled"])
+            .inc();
     }
 
     /// Records one workflow step transition.
@@ -761,10 +771,12 @@ mod tests {
         metrics.observe_eviction("seven30");
         metrics.observe_eviction("seven30");
         metrics.observe_eviction("other");
+        metrics.observe_eviction_canceled("seven30");
         let body = metrics.render();
         for sample in [
-            "daimyo_session_evictions_total{org=\"seven30\"} 2",
-            "daimyo_session_evictions_total{org=\"other\"} 1",
+            "daimyo_session_evictions_total{org=\"seven30\",result=\"evicted\"} 2",
+            "daimyo_session_evictions_total{org=\"other\",result=\"evicted\"} 1",
+            "daimyo_session_evictions_total{org=\"seven30\",result=\"canceled\"} 1",
         ] {
             assert!(body.contains(sample), "missing {sample} in:\n{body}");
         }

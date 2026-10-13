@@ -796,15 +796,29 @@ async fn queue_turn(
     // goes cold after a pod loss takes too: this turn is either seen by that
     // supervisor's queued check, or the session is found cold here and warmed.
     let mut row = row.clone();
-    row.state = sessions::lock_state(conn, &session)
+    let (state, stamped) = sessions::lock_state(conn, &session)
         .await
         .map_err(unavailable)?
         .ok_or_else(|| not_found(&session))?;
+    row.state = state;
     if row.state.is_terminal() {
         return Err(closed(&session));
     }
     if row.state == SessionState::Cold {
         warm(deps, conn, &mut row).await?;
+    } else if stamped {
+        // A message reached this session while it was stamped for
+        // eviction and still hot (its pod is up, or its supervisor is
+        // mid-snapshot): the session is in use again, so it re-admits
+        // itself — clearing the stamp and taking a counted hot slot,
+        // evicting another idle session when the org is still at its
+        // limit. When no slot can be freed (every other hot session is
+        // busy) the stamp stays and today's behavior holds: the turn is
+        // served on the up pod and the session goes cold after, rather
+        // than rejecting a message to a session that is still hot.
+        if readmit_stamped(deps, conn, &org, &session).await? {
+            row.evict_requested_at = None;
+        }
     }
     sessions::touch(conn, &session).await.map_err(unavailable)?;
 
@@ -997,6 +1011,58 @@ async fn admit_hot(
         "evicting the least-recently-used idle hot session to free a hot slot"
     );
     Ok(())
+}
+
+/// Re-admits a hot session that was stamped for eviction and then
+/// received a message (§11a.2): clears the stamp so the session counts
+/// toward the org's limit again, freeing a slot first when the org is
+/// at its limit by evicting another idle hot session through
+/// [`admit_hot`].
+///
+/// The caller holds the session's row lock (see `queue_turn`), and the
+/// stamp is cleared before `admit_hot` counts: unstamping raises the
+/// count by one, so at the limit `admit_hot` evicts the new LRU idle
+/// session (never this one — a message is being queued on it under its
+/// row lock, so it is not idle, and it is also passed as `exclude`).
+/// `false`, with the stamp left in place, when `admit_hot` cannot free
+/// a slot: the caller then serves the turn on the still-up pod and the
+/// session goes cold after, as an evicted session does. No event names
+/// the un-eviction: the victim never left `hot`, and its eviction event
+/// is followed by the turns the message queued; the cancellation is
+/// counted in `session_evictions_total{org, result="canceled"}`.
+async fn readmit_stamped(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    org: &OrgName,
+    session: &SessionId,
+) -> Result<bool, Problem> {
+    sessions::clear_eviction(conn, session)
+        .await
+        .map_err(unavailable)?;
+    match admit_hot(conn, deps, org, Some(session)).await {
+        Ok(()) => {
+            deps.metrics.observe_eviction_canceled(org.as_str());
+            tracing::info!(
+                org = %org,
+                session = %session,
+                "a message re-admitted a session stamped for eviction; eviction canceled"
+            );
+            Ok(true)
+        }
+        Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
+            // Re-stamp: no slot could be freed, so the eviction stands.
+            // `admit_hot` already counted this as a rejection; the stamp
+            // keeps the session uncounted while its last turn runs.
+            if !sessions::mark_eviction(conn, session, Utc::now())
+                .await
+                .map_err(unavailable)?
+            {
+                return Err(unavailable("re-stamping a session for eviction failed"));
+            }
+            Ok(false)
+        }
+        Err(problem) => Err(problem),
+    }
 }
 
 /// Appends the victim's eviction event to its session log and the outbox

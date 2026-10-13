@@ -442,19 +442,28 @@ pub async fn bump_next_turn(conn: &mut PgConnection, id: &SessionId) -> Result<O
     Ok(turn)
 }
 
-/// Locks the session row until the transaction ends and returns its state, or
-/// `None` when there is no such session. A writer that decides on a session's
-/// state takes this lock first, so the decision and its write cannot interleave
-/// with a turn queued on the same session.
-pub async fn lock_state(conn: &mut PgConnection, id: &SessionId) -> Result<Option<SessionState>> {
-    let state =
-        sqlx::query_scalar::<_, String>("SELECT state FROM sessions WHERE id = $1 FOR UPDATE")
-            .bind(id.as_str())
-            .fetch_optional(conn)
-            .await?;
-    state
-        .map(|state| parse_enum("session state", &state))
-        .transpose()
+/// Locks the session row until the transaction ends and returns its state
+/// and eviction stamp, or `None` when there is no such session. A writer
+/// that decides on a session's state takes this lock first, so the
+/// decision and its write cannot interleave with a turn queued on the
+/// same session.
+pub async fn lock_state(
+    conn: &mut PgConnection,
+    id: &SessionId,
+) -> Result<Option<(SessionState, bool)>> {
+    let row = sqlx::query!(
+        "SELECT state, evict_requested_at FROM sessions WHERE id = $1 FOR UPDATE",
+        id.as_str()
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| {
+        Ok::<_, StoreError>((
+            parse_enum("session state", &row.state)?,
+            row.evict_requested_at.is_some(),
+        ))
+    })
+    .transpose()
 }
 
 /// Stamps `last_activity_at`, restarting the idle timer (§11a.2).
