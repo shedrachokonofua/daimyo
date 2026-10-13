@@ -600,16 +600,22 @@ fn runtime_default() -> SeccompProfile {
     }
 }
 
+/// Resources for the sidecar and the sidecar-image init steps.
+///
+/// They reserve 50m but may burst to 500m. Under Kata the pod's host cgroup
+/// quota is the sum of its containers' CPU limits and the micro-VM boots
+/// inside it, so a 50m limit throttled every task's start by seconds (the
+/// sidecar alone took 5.5 s to log its first line). 500m keeps 20 small tasks
+/// (250m agents) within an org's `limits.cpu` quota of 16.
 fn small_resources() -> ResourceRequirements {
-    let cpu = Quantity("50m".to_owned());
     let memory = Quantity("64Mi".to_owned());
     ResourceRequirements {
         requests: Some(BTreeMap::from([
-            ("cpu".to_owned(), cpu.clone()),
+            ("cpu".to_owned(), Quantity("50m".to_owned())),
             ("memory".to_owned(), memory.clone()),
         ])),
         limits: Some(BTreeMap::from([
-            ("cpu".to_owned(), cpu),
+            ("cpu".to_owned(), Quantity("500m".to_owned())),
             ("memory".to_owned(), memory),
         ])),
         ..ResourceRequirements::default()

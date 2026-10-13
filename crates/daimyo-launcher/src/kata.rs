@@ -19,8 +19,9 @@ use crate::spec::{KataConfig, LaunchSpec, agent_url};
 
 /// How long `start` waits for the sidecar and the agent to answer `/readyz`.
 pub const START_TIMEOUT: Duration = Duration::from_secs(300);
-/// How often the pod is read while waiting for readiness.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the pod is read and `/readyz` probed while waiting for
+/// readiness: a task is `running` at most this long after it is ready.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Launches each task as a Kata pod with a native sidecar (§8.3, §22).
 ///

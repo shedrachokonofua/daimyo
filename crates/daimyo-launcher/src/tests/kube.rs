@@ -27,6 +27,9 @@ enum Step {
     DeletePodImmediately,
     /// Respond with these bytes.
     Body(StatusCode, String),
+    /// Answer every GET with this object, however often the code under test
+    /// polls; the first other request moves on to the next step.
+    WhileGetting(String),
 }
 
 /// A kube client whose requests are answered by `steps`, in order.
@@ -42,9 +45,22 @@ fn recording(steps: Vec<Step>) -> (Client, mpsc::UnboundedReceiver<String>) {
     handle.allow(1024);
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut steps = steps.into_iter();
+        let mut steps = steps.into_iter().peekable();
         while let Some((request, send)) = handle.next_request().await {
             let _ = tx.send(format!("{} {}", request.method(), request.uri()));
+            if let Some(Step::WhileGetting(body)) = steps.peek() {
+                if request.method() == http::Method::GET {
+                    let bytes = body.clone().into_bytes();
+                    send.send_response(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from(bytes))
+                            .unwrap(),
+                    );
+                    continue;
+                }
+                steps.next();
+            }
             let (status, bytes) = match steps.next() {
                 Some(Step::EchoCreated) => {
                     let kind = kind_of(&request);
@@ -60,6 +76,7 @@ fn recording(steps: Vec<Step>) -> (Client, mpsc::UnboundedReceiver<String>) {
                     (StatusCode::OK, status_body("Success", 200))
                 }
                 Some(Step::Body(status, body)) => (status, body.into_bytes()),
+                Some(Step::WhileGetting(_)) => panic!("two WhileGetting steps in a row"),
                 None => (StatusCode::NOT_FOUND, status_body("NotFound", 404)),
             };
             send.send_response(
@@ -258,15 +275,12 @@ async fn a_ready_pod_is_located_by_its_ip() {
 #[tokio::test]
 async fn the_readiness_wait_ends_at_the_task_deadline() {
     let mut steps = creates();
-    // The pod stays pending for the whole wait, as a real one does.
-    for _ in 0..2 {
-        steps.push(Step::Body(
-            StatusCode::OK,
-            serde_json::to_string(&pending_pod()).unwrap(),
-        ));
-    }
-    // The wait reads the pod at the start and once more at the deadline; the
-    // cleanup then deletes the pod, the Secret and the ConfigMap.
+    // The pod stays pending for the whole wait, as a real one does, however
+    // often the wait polls it; the cleanup then deletes the pod, the Secret
+    // and the ConfigMap.
+    steps.push(Step::WhileGetting(
+        serde_json::to_string(&pending_pod()).unwrap(),
+    ));
     for _ in 0..3 {
         steps.push(Step::Body(StatusCode::OK, status("Success", 200)));
     }
