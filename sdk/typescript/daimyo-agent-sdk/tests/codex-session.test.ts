@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { fromCodexExecJson } from "../src/adapters.ts";
 import { createCodexSession } from "../src/harness/codex-session.ts";
 import type { Invocation, Turn } from "../src/harness/drivers.ts";
 
@@ -137,5 +138,119 @@ describe("Codex 0.125.0 app-server session", () => {
     const h = harness(); h.ready();
     expect(h.receive({ id: "server-1", method: "item/commandExecution/requestApproval", params: {} }).done).toBe(true);
     expect(h.sent.at(-1)).toEqual({ id: "server-1", error: { code: -32601, message: "Unsupported server request: item/commandExecution/requestApproval" } });
+  });
+  test.each([false, true])("two assistant items preserve both finals, including omitted first completion (%s)", async (omitFirst) => {
+    const h = harness(); h.ready();
+    const transcript = (await Bun.file(`${import.meta.dir}/../fixtures/codex-two-messages.jsonl`).text()).trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+    const lines: Record<string, unknown>[] = [];
+    for (const notification of transcript) {
+      const params = notification.params as Record<string, unknown>;
+      const item = params.item as Record<string, unknown> | undefined;
+      if (omitFirst && notification.method === "item/completed" && item?.id === "msg_A") continue;
+      const output = h.receive(notification);
+      if (notification.method === "item/started" && item?.id === "msg_B" && omitFirst) {
+        expect(output.lines).toEqual([{ type: "item.completed", item: { type: "agent_message", id: "msg_A", msg: "msg_A", block: 0, text: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\nseventeen\neighteen\n" } }]);
+      }
+      lines.push(...output.lines ?? []);
+    }
+    async function* feed() { yield* lines; }
+    const events: Record<string, unknown>[] = [];
+    let result: unknown;
+    for await (const output of fromCodexExecJson(feed())) {
+      if (output.frame === "event") events.push(output.event);
+      else result = output.result;
+    }
+    const finals = events.filter(event => event.type === "text");
+    expect(finals.map(event => [event.msg, event.block])).toEqual([["msg_A", 0], ["msg_B", 0]]);
+    for (const final of finals) {
+      const streamed = events.filter(event => event.type === "text_delta" && event.msg === final.msg);
+      expect(streamed.every(event => event.block === final.block)).toBe(true);
+      expect(final.text).toBe(streamed.map(event => event.text).join(""));
+    }
+    expect(events.indexOf(finals[0]!)).toBeLessThan(events.findIndex(event => event.msg === "msg_B"));
+    expect(finals.map(event => event.text).join("")).toStartWith("one\ntwo\nthree\n");
+    expect(finals.map(event => event.text).join("")).toEndWith("thirty\n\nDONE");
+    expect(result).toBe(finals[1]!.text);
+  });
+
+  test("a tool start closes orphaned text before tool events and drops late completion", () => {
+    const h = harness(); h.ready();
+    h.notify("item/agentMessage/delta", { itemId: "msg_A", delta: "before tool" });
+    const output = h.notify("item/started", { item: { type: "commandExecution", id: "cmd", command: "pwd", status: "inProgress" } });
+    expect(output.lines?.map(line => (line.item as Record<string, unknown>).type)).toEqual(["agent_message", "command_execution"]);
+    expect(output.lines?.[0]).toMatchObject({ item: { msg: "msg_A", block: 0, text: "before tool" } });
+    const debug = spyOn(console, "error").mockImplementation(() => {});
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(h.notify("item/completed", { item: { type: "agentMessage", id: "msg_A", text: "before tool" } })).toEqual({});
+      expect(debug).toHaveBeenCalledWith(expect.stringContaining("msg_A"));
+      expect(h.notify("item/completed", { item: { type: "agentMessage", id: "msg_A", text: "different" } })).toEqual({});
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("msg_A"));
+    } finally { debug.mockRestore(); warn.mockRestore(); }
+    h.notify("item/agentMessage/delta", { itemId: "msg_B", delta: "after tool" });
+    expect(h.notify("turn/completed", { turn: { id: "turn", status: "completed" } }).lines).toEqual([
+      { type: "item.completed", item: { type: "agent_message", id: "msg_B", msg: "msg_B", block: 0, text: "after tool" } },
+      { type: "turn.completed", usage: {} },
+    ]);
+  });
+
+  test.each(["reasoning", "unknownFutureItem"])("%s start preserves orphaned text even without mapped start events", type => {
+    const h = harness(); h.ready();
+    h.notify("item/agentMessage/delta", { itemId: "msg_A", delta: "earlier" });
+    expect(h.notify("item/started", { item: { type, id: "next" } }).lines?.[0]).toMatchObject({ item: { msg: "msg_A", text: "earlier" } });
+  });
+
+  test.each(["interrupted", "failed"])("%s turns do not finalize unfinished deltas", status => {
+    const h = harness(); h.ready();
+    h.notify("item/agentMessage/delta", { itemId: "msg_A", delta: "partial" });
+    const output = h.notify("turn/completed", { turn: { id: "turn", status } });
+    expect(output.lines?.some(line => line.type === "item.completed")).toBe(false);
+  });
+
+  test("native completions stay authoritative and recovery state is per turn", () => {
+    const h = harness(); h.ready();
+    h.notify("item/agentMessage/delta", { itemId: "native", delta: "provisional" });
+    expect(h.notify("item/completed", { item: { type: "agentMessage", id: "native", text: "authoritative" } }).lines?.[0]).toMatchObject({ item: { msg: "native", text: "authoritative" } });
+    h.notify("item/agentMessage/delta", { itemId: "reused", delta: "first turn" });
+    h.notify("turn/completed", { turn: { id: "turn", status: "completed" } });
+    h.protocol.start({ prompt: "second", persist: true }, h.send);
+    h.receive({ id: 3, result: { turn: { id: "turn2" } } });
+    expect(h.notify("item/agentMessage/delta", { turnId: "turn2", itemId: "reused", delta: "second turn" }).lines?.[0]).toMatchObject({ msg: "reused", offset: 0 });
+    expect(h.notify("item/completed", { turnId: "turn2", item: { type: "agentMessage", id: "reused", text: "second turn" } }).lines?.[0]).toMatchObject({ item: { msg: "reused", text: "second turn" } });
+    expect(h.notify("turn/completed", { turnId: "turn2", turn: { id: "turn2", status: "completed" } }).lines).toEqual([{ type: "turn.completed", usage: {} }]);
+  });
+
+  test("an unknown done ID completes the sole open message at its delta address", async () => {
+    const h = harness(); h.ready();
+    const lines: Record<string, unknown>[] = [];
+    lines.push(...h.notify("item/agentMessage/delta", { itemId: "stream-id", delta: "provisional" }).lines ?? []);
+    const completion = h.notify("item/completed", { item: { type: "agentMessage", id: "done-id", text: "authoritative" } });
+    expect(completion.lines).toEqual([{ type: "item.completed", item: { type: "agent_message", id: "done-id", msg: "stream-id", block: 0, text: "authoritative" } }]);
+    lines.push(...completion.lines ?? []);
+    const terminal = h.notify("turn/completed", { turn: { id: "turn", status: "completed" } });
+    expect(terminal.lines).toEqual([{ type: "turn.completed", usage: {} }]);
+    lines.push(...terminal.lines ?? []);
+    async function* feed() { yield* lines; }
+    const outputs = await Array.fromAsync(fromCodexExecJson(feed()));
+    const finals = outputs.filter(output => output.frame === "event" && output.event.type === "text");
+    expect(finals).toEqual([{ frame: "event", event: { type: "text", msg: "stream-id", block: 0, text: "authoritative" } }]);
+    expect(outputs.at(-1)).toEqual({ frame: "result", result: "authoritative" });
+  });
+
+  test("unknown completions with zero or multiple open messages remain their own messages", () => {
+    const h = harness(); h.ready();
+    expect(h.notify("item/completed", { item: { type: "agentMessage", id: "standalone", text: "alone" } }).lines?.[0]).toMatchObject({ item: { msg: "standalone", text: "alone" } });
+    h.notify("item/agentMessage/delta", { itemId: "A", delta: "a" });
+    h.notify("item/agentMessage/delta", { itemId: "B", delta: "b" });
+    expect(h.notify("item/completed", { item: { type: "agentMessage", id: "unknown", text: "separate" } }).lines?.[0]).toMatchObject({ item: { msg: "unknown", text: "separate" } });
+    expect(h.notify("turn/completed", { turn: { id: "turn", status: "completed" } }).lines?.length).toBe(3);
+  });
+
+  test("a known distinct item is not reconciled to an open message", () => {
+    const h = harness(); h.ready();
+    h.notify("item/started", { item: { type: "agentMessage", id: "known", text: "" } });
+    h.notify("item/agentMessage/delta", { itemId: "open", delta: "streamed" });
+    expect(h.notify("item/completed", { item: { type: "agentMessage", id: "known", text: "different message" } }).lines?.[0]).toMatchObject({ item: { msg: "known", text: "different message" } });
+    expect(h.notify("turn/completed", { turn: { id: "turn", status: "completed" } }).lines?.[0]).toMatchObject({ item: { msg: "open", text: "streamed" } });
   });
 });
